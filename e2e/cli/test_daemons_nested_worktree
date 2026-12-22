@@ -148,14 +148,14 @@ cat >>"$main_root/mise.toml" <<'TOML'
 [tasks.below]
 dir = "{{cwd}}/sub"
 daemons = ["db"]
-run = "echo below-port=$DB_PORT"
+run = "echo below-port=$DB_PORT wt=$FROM_WT"
 TOML
 git -C "$main_root" worktree add -q "$main_root/.claude/worktrees/bare"
 cd "$main_root/.claude/worktrees/bare" || exit 1
 mkdir sub
-printf '[daemons.db]\nrun = "sleep 30"\nport = 27000\n' >sub/mise.local.toml
+printf '[env]\nFROM_WT = "1"\n[daemons.db]\nrun = "sleep 30"\nport = 27000\n' >sub/mise.local.toml
 mise trust -q sub/mise.local.toml
-assert_contains "mise run below" "below-port=27000"
+assert_contains "mise run below" "below-port=27000 wt=1"
 cd "$main_root/apps/wt" || exit 1
 
 # An inherited file task runs in the main checkout, so it gets the variables of the
@@ -168,6 +168,15 @@ echo file-port=$DB_PORT
 SH
 chmod +x "$main_root/mise-tasks/dbfile"
 assert_contains "mise run dbfile" "file-port=25000"
+# Config env still overrides the variables a daemon exports.
+printf '[env]\nDB_PORT = "31000"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+assert_contains "mise run dbfile" "file-port=31000"
+rm "$main_root/mise.local.toml"
+# A worktree with no config of its own is no different.
+cd "$main_root/.claude/worktrees/bare" || exit 1
+assert_contains "mise run dbfile" "file-port=25000"
+cd "$main_root/apps/wt" || exit 1
 
 # The worktree's own task keeps its own daemons wherever it runs.
 cat >mise.local.toml <<TOML

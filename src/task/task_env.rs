@@ -299,7 +299,6 @@ impl Task {
         &self,
         config: &Arc<Config>,
         ts: &Toolset,
-        daemon_env: Vec<(EnvDirective, PathBuf)>,
     ) -> Result<(
         EnvMap,
         Vec<(String, String)>,
@@ -322,9 +321,7 @@ impl Task {
         // `_.file = ".env"` resolve relative to the overlay's config file.
         // Values that use `{{ secrets.X }}` are left out: they are rendered just before
         // spawn, so they never reach the env map, the Tera context or any cache.
-        // `daemon_env` goes first, so the task's own env overrides it.
-        let mut env_directives = daemon_env;
-        env_directives.extend(self.render_env_directives());
+        let env_directives = self.render_env_directives();
 
         // Resolve environment directives using the same system as global env
         let env_results = EnvResults::resolve(
