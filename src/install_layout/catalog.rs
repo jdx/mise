@@ -484,12 +484,14 @@ fn receipt_path(install_dir: &Path) -> Option<PathBuf> {
 /// Whether there is a receipt for the installation `install_dir`, readable or
 /// not. One left in the catalog by a removed directory does not count.
 pub(crate) fn has_receipt(install_dir: &Path) -> bool {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     install_dir.join(RECEIPT_FILE).exists()
         || (install_dir.is_dir() && receipt_path(install_dir).is_some_and(|p| p.exists()))
 }
 
 /// Whether this user may not tell if `install_dir` has a receipt.
 pub(crate) fn receipt_hidden(install_dir: &Path) -> bool {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     install_dir.join(RECEIPT_FILE).try_exists().is_err()
         || receipt_path(install_dir).is_some_and(|p| p.try_exists().is_err())
 }
@@ -501,6 +503,7 @@ pub(crate) fn receipt_hidden(install_dir: &Path) -> bool {
 /// A receipt inside the directory comes first: an earlier mise wrote it there,
 /// and [`write_receipt`] removes it, so it is the newer of the two.
 pub(crate) fn read_receipt(install_dir: &Path) -> Option<Receipt> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     let name = install_dir.file_name()?.to_str()?;
     let read = |path: PathBuf| {
         let body = std::fs::read_to_string(path).ok()?;
@@ -524,23 +527,33 @@ pub(crate) fn write_receipt(install_dir: &Path, receipt: &Receipt) -> Result<()>
     // An earlier mise's receipt of this installation would put itself on `PATH`
     // and take precedence. One naming another directory is not this one's to
     // remove: an install directory can be a link into a shared extraction.
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     let inside = install_dir.join(RECEIPT_FILE);
-    let own = std::fs::read_to_string(&inside)
-        .ok()
-        .and_then(|body| toml::from_str::<Receipt>(&body).ok())
-        .is_some_and(|old| old.record.dir == receipt.record.dir);
-    if own {
+    if is_receipt_of(&inside, &receipt.record.dir) {
         file::remove_file(&inside)?;
     }
     Ok(())
 }
 
+/// Whether the file at `path` is a mise receipt for the directory named `dir`.
+fn is_receipt_of(path: &Path, dir: &str) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|body| toml::from_str::<Receipt>(&body).ok())
+        .is_some_and(|receipt| receipt.record.dir == dir)
+}
+
 /// Remove the catalog's receipt of `install_dir`. It outlives the directory, so
 /// this has to run before anything is installed there again. A receipt inside
 /// the directory is left to go with it.
+///
+/// Only a file that is a receipt for this directory is removed: the
+/// destination of `mise install-into` is anywhere, and what is beside it is
+/// not necessarily mise's.
 pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
-    match receipt_path(install_dir) {
-        Some(path) if path.symlink_metadata().is_ok() => file::remove_file(path),
+    let name = install_dir.file_name().and_then(|name| name.to_str());
+    match (receipt_path(install_dir), name) {
+        (Some(path), Some(name)) if is_receipt_of(&path, name) => file::remove_file(path),
         _ => Ok(()),
     }
 }
@@ -548,6 +561,7 @@ pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
 /// Remove every receipt of `install_dir`, so the installation reads as
 /// incomplete.
 pub(crate) fn remove_receipt(install_dir: &Path) -> Result<()> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     forget_receipt(install_dir)?;
     let inside = install_dir.join(RECEIPT_FILE);
     if inside.symlink_metadata().is_ok() {
@@ -706,6 +720,12 @@ mod tests {
         forget_receipt(&dir).unwrap();
         std::fs::create_dir(&dir).unwrap();
         assert!(read_receipt(&dir).is_none());
+
+        // a file there that is not this directory's receipt is left alone
+        let foreign = receipt_path(&dir).unwrap();
+        std::fs::write(&foreign, "not a receipt").unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(foreign.exists());
     }
 
     #[test]

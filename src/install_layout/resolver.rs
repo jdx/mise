@@ -1093,6 +1093,7 @@ pub(crate) fn purge_installs(ba: &crate::args::BackendArg) -> Result<()> {
     }
     for (_, dir) in installs_of(ba) {
         if is_primary_install(&dir) {
+            forget_receipt(&dir)?;
             file::remove_all(&dir)?;
         }
     }

@@ -3736,6 +3736,11 @@ pub trait Backend: Debug + Send + Sync {
             if !dryrun && !keep_marker {
                 self.cleanup_install_resources(tv)?;
             }
+            // Before the directory: the receipt is outside it, and one left by
+            // an interrupted removal would vouch for whatever comes next.
+            if !dryrun {
+                crate::install_layout::catalog::forget_receipt(&install_path)?;
+            }
             rmdir(&install_path)?;
         }
         if !dryrun {
@@ -3743,10 +3748,6 @@ pub trait Backend: Debug + Send + Sync {
             // linked it. The catalog record stays, so a reinstall lands on the
             // same path.
             crate::install_layout::resolver::unlink_installation(&install_path);
-            // Best effort: a reinstall removes what is left before it starts.
-            if let Err(err) = crate::install_layout::catalog::forget_receipt(&install_path) {
-                debug!("could not remove the receipt: {err:#}");
-            }
             // Removing a system copy beside the user's leaves the marker
             // alone, so nothing else forgets that this path was installed.
             install_state::forget_installed_checks();

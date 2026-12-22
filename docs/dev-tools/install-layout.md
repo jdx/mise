@@ -515,13 +515,19 @@ directories where they are. While it is off:
 - `mise uninstall` removes only that link and leaves the hashed directory.
 - Turning the layout back on finds the installation again through the catalog.
 
-Older mise versions do not read the catalog, so they treat installations made
-by this version as incomplete in the hashed directory. Like a current mise with
-the layout off, they see an installation only through its version link and
-runtime aliases. A link can point at only one variant, so when a version has
-several variants an older mise cannot guarantee that it picks the one your
-configuration means. If you need to go back to an older mise, expect to reinstall
-tools that have more than one variant of a version.
+An older mise that already has the identity layout looks for the receipt inside
+the installation, so it treats every installation made by this version as
+incomplete and installs it again, including versions with a single variant.
+
+A mise from before the identity layout does not read the catalog. Like a current
+mise with the layout off, it sees an installation only through its version link
+and runtime aliases. A link can point at only one variant, so when a version has
+several variants it cannot guarantee that it picks the one your configuration
+means. If you go back to such a version, expect to reinstall tools that have more
+than one variant of a version.
+
+If `mise installs migrate` was interrupted, run it again with this version
+before you downgrade.
 
 ## Known limits
 
