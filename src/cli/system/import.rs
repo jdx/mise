@@ -161,6 +161,10 @@ impl SystemImport {
             &config,
             &path,
             &target_packages.clone().into_iter().collect(),
+            // an override config ranks above the files import writes
+            |path| {
+                crate::config::is_global_config(path) && !crate::config::is_override_config(path)
+            },
         );
         let formulae = formulae
             .into_iter()

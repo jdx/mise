@@ -22,6 +22,10 @@ use crate::{
 // `[bootstrap]` as parsed from a single mise.toml.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapTomlConfig {
+    // Package skips without `names` that an included declaration has already answered for, so
+    // that a lower include, which that declaration replaces, cannot name them.
+    #[serde(skip)]
+    pub bound_skips: std::collections::HashSet<String>,
     /// Managed system files keyed by absolute target path
     #[serde(default)]
     pub files: IndexMap<String, managed_files::ManagedFileTomlConfig>,

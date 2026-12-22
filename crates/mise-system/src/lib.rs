@@ -238,7 +238,19 @@ impl BootstrapMerge for BootstrapTomlConfig {
         for (key, value) in lower.packages {
             match self.packages.entry(key) {
                 indexmap::map::Entry::Occupied(mut own) => {
-                    inherit_skip_names(own.get_mut(), &value)
+                    // an entry whose selectors do not match is as if it were not there
+                    if value.is_skip() && !skip_applies(&value) {
+                        continue;
+                    }
+                    if own.get().is_skip() && !skip_applies(own.get()) {
+                        own.insert(value);
+                    } else if own.get().is_skip() && !self.bound_skips.contains(own.key()) {
+                        inherit_skip_names(own.get_mut(), &value);
+                        // a lower skip without names says nothing about them
+                        if !value.is_skip() {
+                            self.bound_skips.insert(own.key().clone());
+                        }
+                    }
                 }
                 indexmap::map::Entry::Vacant(slot) => {
                     slot.insert(value);
@@ -1421,23 +1433,26 @@ pub fn skipped_packages_for_import(
     config: &Config,
     target: &Path,
     target_packages: &IndexMap<String, PackageTomlConfig>,
+    ranks_below_unloaded: impl Fn(&Path) -> bool,
 ) -> std::collections::HashSet<(String, String)> {
-    skipped_identities_for_target(&config.config_files(), target, target_packages)
+    let config_files = config.config_files();
+    skipped_identities_for_target(&config_files, target, target_packages, ranks_below_unloaded)
 }
 
 fn skipped_identities_for_target(
     config_files: &ConfigMap,
     target: &Path,
     target_packages: &IndexMap<String, PackageTomlConfig>,
+    ranks_below_unloaded: impl Fn(&Path) -> bool,
 ) -> std::collections::HashSet<(String, String)> {
     let mut packages = match config_files.get_index_of(target) {
         Some(index) => merge_package_configs(config_files.values().skip(index)),
-        // nothing says where a file that is not loaded ranks: only the global
-        // and system configs are certainly not more local than it
+        // nothing says where a file that is not loaded ranks: count only the
+        // configs the caller knows are not more local than it
         None => merge_package_configs(
             config_files
                 .iter()
-                .filter(|(path, _)| crate::host::is_global_config(path))
+                .filter(|(path, _)| ranks_below_unloaded(path))
                 .map(|(_, cf)| cf),
         ),
     };
@@ -3731,19 +3746,46 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 
     #[cfg(unix)]
     #[test]
+    fn included_skips_take_names_only_from_the_entry_they_replace() -> Result<()> {
+        let parse = |toml: &str| toml::from_str::<BootstrapTomlConfig>(toml);
+        let named = "[packages]\njq = { names = { brew = \"gojq\" } }\n";
+
+        // a nearer include without names replaces the farther one that has them
+        let mut own = parse("[packages]\njq = { skip = true }\n")?;
+        own.merge_below(parse("[packages]\njq = \"latest\"\n")?);
+        own.merge_below(parse(named)?);
+        assert_eq!(own.packages["jq"].name_for("brew"), None);
+
+        // an included skip for another OS gives no names
+        let mut own = parse("[packages]\njq = { skip = true }\n")?;
+        own.merge_below(parse(
+            "[packages]\njq = { skip = true, os = \"windows\", names = { brew = \"other\" } }\n",
+        )?);
+        own.merge_below(parse(named)?);
+        assert_eq!(own.packages["jq"].name_for("brew"), Some("gojq"));
+
+        // nor does a skip for another OS hide the included declaration
+        let mut own = parse("[packages]\njq = { skip = true, os = \"windows\" }\n")?;
+        own.merge_below(parse(named)?);
+        assert!(!own.packages["jq"].is_skip());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn import_ignores_skips_more_local_than_an_unloaded_target() -> Result<()> {
         let (_dir, files) = config_map_from_toml(&[(
             "project.toml",
             "[bootstrap.packages]\n\"brew:jq\" = { skip = true }\n",
         )])?;
         let target = Path::new("/nonexistent/config.toml");
-        let skipped = skipped_identities_for_target(&files, target, &IndexMap::new());
+        let skipped = skipped_identities_for_target(&files, target, &IndexMap::new(), |_| false);
         assert!(skipped.is_empty(), "{skipped:?}");
         // an inapplicable skip in the target takes no part
         let own: BootstrapTomlConfig =
             toml::from_str("[packages]\n\"brew:wget\" = { skip = true, os = \"windows\" }\n")?;
         let own = own.packages.into_iter().collect();
-        assert!(skipped_identities_for_target(&files, target, &own).is_empty());
+        assert!(skipped_identities_for_target(&files, target, &own, |_| false).is_empty());
         Ok(())
     }
 
