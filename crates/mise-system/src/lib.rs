@@ -2802,8 +2802,10 @@ fn packages_from_specs_with_config_files(
     let brew_homebrew_metadata = brew_homebrew_metadata_from_config_files(config_files);
     // Naming a package installs it, so a skip does not hide how it is declared.
     // The declaration it skips stays as it is; a skipped entry's own keys count
-    // only when nothing below declares that key.
+    // only when no entry that is not skipped declares that key, the highest
+    // such skip winning.
     let mut package_configs: IndexMap<String, PackageTomlConfig> = IndexMap::new();
+    let mut from_skip = std::collections::HashSet::new();
     for (spec, mut package) in config_files
         .values()
         .rev()
@@ -2811,12 +2813,16 @@ fn packages_from_specs_with_config_files(
         .flat_map(|sys| sys.packages)
     {
         if package.is_skip() {
-            if package_configs.contains_key(&spec) || !package.declares_options() {
+            let declared = package_configs.contains_key(&spec) && !from_skip.contains(&spec);
+            if declared || !package.declares_options() {
                 continue;
             }
+            from_skip.insert(spec.clone());
             if let PackageTomlConfig::Options(options) = &mut package {
                 options.skip = false;
             }
+        } else {
+            from_skip.remove(&spec);
         }
         package_configs.insert(spec, package);
     }
@@ -3901,6 +3907,20 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             let result = packages_from_specs_with_config_files(&specs, &files);
             assert!(result.is_ok(), "{local}: {:?}", result.err());
         }
+
+        // among skips alone, the higher one is the declaration
+        let (_dir, files) = config_map_from_toml(&[
+            (
+                "local.toml",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, cask = \"figma\" }\n",
+            ),
+            (
+                "base.toml",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, cask = \"Not A Cask\" }\n",
+            ),
+        ])?;
+        let result = packages_from_specs_with_config_files(&specs, &files);
+        assert!(result.is_ok(), "{:?}", result.err());
 
         // the skipped entry may be the only declaration
         let (_dir, files) = config_map_from_toml(&[(
