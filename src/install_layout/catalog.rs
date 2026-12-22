@@ -504,6 +504,9 @@ pub(crate) fn receipt_hidden(install_dir: &Path) -> bool {
 /// and [`write_receipt`] removes it, so it is the newer of the two.
 pub(crate) fn read_receipt(install_dir: &Path) -> Option<Receipt> {
     crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    if removal_marker(install_dir).is_some() {
+        return None;
+    }
     let name = install_dir.file_name()?.to_str()?;
     let read = |path: PathBuf| {
         let body = std::fs::read_to_string(path).ok()?;
@@ -553,44 +556,49 @@ fn is_receipt_of(path: &Path, dir: &str) -> bool {
 pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
     let name = install_dir.file_name().and_then(|name| name.to_str());
     match (receipt_path(install_dir), name) {
-        (Some(path), Some(name)) if is_receipt_of(&path, name) => file::remove_file(path),
+        (Some(path), Some(name))
+            if is_receipt_of(&path, name) || removal_marker(install_dir).is_some() =>
+        {
+            file::remove_file(path)
+        }
         _ => Ok(()),
     }
 }
 
-/// The spelling an installation was requested with, including one whose receipt
-/// [`void_receipt`] has blanked.
-pub(crate) fn requested_as(install_dir: &Path) -> Option<String> {
-    if let Some(receipt) = read_receipt(install_dir) {
-        return receipt.requested_as;
-    }
+/// The key of the marker [`void_receipt`] writes in place of a receipt.
+const REMOVING: &str = "removing";
+
+/// The marker of an installation whose removal has begun.
+fn removal_marker(install_dir: &Path) -> Option<toml::Table> {
     let body = std::fs::read_to_string(receipt_path(install_dir)?).ok()?;
     let table: toml::Table = toml::from_str(&body).ok()?;
-    Some(table.get("requested_as")?.as_str()?.to_string())
+    (table.get(REMOVING).and_then(|v| v.as_bool()) == Some(true)).then_some(table)
 }
 
-/// Blank the receipt of an installation about to be deleted. One that cannot be
-/// deleted in full then reads as incomplete, and is still listed, so deleting it
-/// can be tried again. Only `requested_as` is kept, which tells whose
-/// installation it is. [`drop_receipt`] takes the blank one away.
+/// The spelling an installation was requested with, including one whose removal
+/// has begun.
+pub(crate) fn requested_as(install_dir: &Path) -> Option<String> {
+    match removal_marker(install_dir) {
+        Some(marker) => Some(marker.get("requested_as")?.as_str()?.to_string()),
+        None => read_receipt(install_dir)?.requested_as,
+    }
+}
+
+/// Replace the receipt of an installation about to be deleted with a marker.
+/// One that cannot be deleted in full then reads as incomplete, whatever is left
+/// inside it, and is still listed, so deleting it can be tried again. The marker
+/// keeps `requested_as`, which tells whose installation it is.
+/// [`drop_receipt`] takes it away.
 pub(crate) fn void_receipt(install_dir: &Path) -> Result<()> {
-    crate::remove_by!("2027.12.0", "receipt-inside-installation");
-    if let Some(path) = receipt_path(install_dir) {
-        let mut kept = toml::Table::new();
-        if let Some(short) = requested_as(install_dir) {
-            kept.insert("requested_as".into(), short.into());
-        }
-        write_file(&path, toml::to_string(&kept)?)?;
+    let Some(path) = receipt_path(install_dir) else {
+        return Ok(());
+    };
+    let mut marker = toml::Table::new();
+    if let Some(short) = requested_as(install_dir) {
+        marker.insert("requested_as".into(), short.into());
     }
-    // Best effort: a read-only tree refuses this, and removing the tree, which
-    // comes next, restores owner access first.
-    let inside = install_dir.join(RECEIPT_FILE);
-    if inside.symlink_metadata().is_ok()
-        && let Err(err) = file::remove_file(&inside)
-    {
-        debug!("could not remove {}: {err:#}", inside.display());
-    }
-    Ok(())
+    marker.insert(REMOVING.into(), true.into());
+    write_file(&path, toml::to_string(&marker)?)
 }
 
 /// Remove the catalog's receipt of a deleted installation, whatever is in it.
@@ -762,15 +770,15 @@ mod tests {
             ..found.clone()
         };
         write_receipt(&dir, &aliased).unwrap();
-        // twice: a retried removal blanks an already blank receipt
+        // twice: a retried removal marks an installation already marked
         void_receipt(&dir).unwrap();
         void_receipt(&dir).unwrap();
         assert!(has_receipt(&dir) && read_receipt(&dir).is_none());
         assert_eq!(requested_as(&dir).as_deref(), Some("my-age"));
-        // something there that cannot be unlinked does not stop the removal
-        std::fs::create_dir(&inside).unwrap();
-        void_receipt(&dir).unwrap();
-        std::fs::remove_dir(&inside).unwrap();
+        // a receipt left inside, as when it could not be deleted, does not count
+        std::fs::write(&inside, toml::to_string(&aliased).unwrap()).unwrap();
+        assert!(read_receipt(&dir).is_none());
+        std::fs::remove_file(&inside).unwrap();
         drop_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
         write_receipt(&dir, &found).unwrap();
