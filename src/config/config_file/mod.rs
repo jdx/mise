@@ -824,8 +824,10 @@ pub(super) async fn detection_requires_trust(path: &Path, detection: &ConfigFile
 /// safe mode, which loads without trust by leaving things out.
 pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
     let current = Settings::get();
-    // Paranoid `env_files` holds back a dotenv file that `env_file` finds until it is approved.
+    // Paranoid `config` needs trust for every file, so none is read to decide this. Paranoid
+    // `env_files` holds back a dotenv file that `env_file` finds until it is approved.
     if Settings::safe_mode()
+        || current.paranoid.config()
         || is_ignored(root)
         || (current.paranoid.env_files() && current.env_file.is_some())
     {
@@ -838,7 +840,7 @@ pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
         if trust_root != root {
             // Another config can name task directories that load here, from a trust root
             // that need not contain this one, such as a parent's `.config/mise`.
-            if may_set_task_config(path) {
+            if may_set_task_config(path, &settings).await {
                 return false;
             }
             continue;
@@ -873,9 +875,12 @@ fn sets_only_tools(path: &Path) -> bool {
     })
 }
 
-fn may_set_task_config(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "toml")
-        && read_toml_table(path).is_none_or(|table| table.contains_key("task_config"))
+async fn may_set_task_config(path: &Path, settings: &IdiomaticVersionFileSettings) -> bool {
+    // by kind, since an overridden config filename need not end in `.toml`
+    matches!(
+        detect_config_file_with_settings(path, settings).await,
+        ConfigFileDetection::Recognized(ConfigFileType::MiseToml)
+    ) && read_toml_table(path).is_none_or(|table| table.contains_key("task_config"))
 }
 
 /// The trust root `mise trust` and `mise untrust` act on for a path the user named.
