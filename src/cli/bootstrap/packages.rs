@@ -11,7 +11,9 @@ use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
 use crate::config::Config;
 use crate::dirs;
-use crate::plugins::{PluginDrift, PluginTable, PluginType, SetAsidePlugin, plugin_drift};
+use crate::plugins::{
+    PluginDrift, PluginTable, PluginType, SetAsidePlugin, plugin_drift, with_plugin_lock,
+};
 use crate::system;
 use crate::system::history::OperationScope;
 use crate::ui::table::MiseTable;
@@ -191,9 +193,14 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
     // plugin is discarded or restored.
     let plugin_path = dirs::PLUGINS.join(crate::backend::tool_directory_name(name));
     let _lock = crate::lock_file::get(&plugin_path, false)?;
-    // `force` skips the installer's own lock, which is already held.
+    // `force` reinstalls over whatever is there.
     let full = format!("package:{name}");
-    let install = || install_plugin(config, &full, Some(url.clone()), true, false);
+    let install = || {
+        with_plugin_lock(
+            plugin_path.clone(),
+            install_plugin(config, &full, Some(url.clone()), true, false),
+        )
+    };
     // Another process may have replaced or removed the plugin while this one
     // waited.
     let Some(drift) = bootstrap_plugin_drift(config).remove(name) else {

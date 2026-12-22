@@ -728,6 +728,28 @@ pub fn warn_plugin_drift(config: &Config) {
     }
 }
 
+tokio::task_local! {
+    static LOCKED_PLUGIN: PathBuf;
+}
+
+/// Takes the lock that serializes installs into `plugin_path`, unless the
+/// caller already holds it through [`with_plugin_lock`].
+pub(crate) fn lock_plugin(plugin_path: &Path) -> Result<Option<fslock::LockFile>> {
+    let held = LOCKED_PLUGIN
+        .try_with(|locked| locked == plugin_path)
+        .unwrap_or(false);
+    crate::lock_file::get(plugin_path, held)
+}
+
+/// Runs `install` for a caller that holds the lock on `plugin_path`, so the
+/// installer doesn't wait for it again.
+pub async fn with_plugin_lock<F: std::future::Future>(
+    plugin_path: PathBuf,
+    install: F,
+) -> F::Output {
+    LOCKED_PLUGIN.scope(plugin_path, install).await
+}
+
 /// An installed git plugin moved out of the way while its replacement is
 /// installed. Dropping it puts the old plugin back, so neither a ref that can't
 /// be fetched nor an interrupted install costs the working one. Call
@@ -1014,6 +1036,19 @@ pub(crate) fn install_local_plugin_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_lock_plugin_is_not_retaken_by_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin");
+        let held = lock_plugin(&path).unwrap();
+        assert!(held.is_some());
+        let nested = with_plugin_lock(path.clone(), async { lock_plugin(&path) }).await;
+        assert!(nested.unwrap().is_none());
+        let other = dir.path().join("other");
+        let nested = with_plugin_lock(path.clone(), async { lock_plugin(&other) }).await;
+        assert!(nested.unwrap().is_some());
+    }
 
     #[test]
     fn test_display_git_url_strips_credentials() {

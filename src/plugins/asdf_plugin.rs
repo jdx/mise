@@ -6,15 +6,15 @@ use crate::git::Git;
 use crate::http::HTTP;
 use crate::plugins::{
     Plugin, PluginSource, PluginType, Script, ScriptManager, install_git_plugin_source,
-    install_local_plugin_source, local_plugin_source_path, managed_git_plugin_repo_path,
-    remove_git_plugin_source, validate_local_plugin_source,
+    install_local_plugin_source, local_plugin_source_path, lock_plugin,
+    managed_git_plugin_repo_path, remove_git_plugin_source, validate_local_plugin_source,
 };
 use crate::result::Result;
 use crate::toolset::install_state;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::ui::prompt;
-use crate::{backend, dirs, env, file, lock_file, registry};
+use crate::{backend, dirs, env, file, registry};
 use async_trait::async_trait;
 use console::style;
 use contracts::requires;
@@ -314,7 +314,7 @@ impl Plugin for AsdfPlugin {
         let prefix = format!("plugin:{}", style(&self.name).blue().for_stderr());
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
-            let _lock = lock_file::get(&self.plugin_path, force)?;
+            let _lock = lock_plugin(&self.plugin_path)?;
             self.install(config, pr.as_ref()).await?;
             let Some(plugin_type) = PluginType::from_plugin_path(&self.plugin_path) else {
                 // Not a plugin at all (e.g. a plain tool repo): drop the clone
