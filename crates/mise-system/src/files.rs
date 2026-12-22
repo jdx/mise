@@ -6432,18 +6432,55 @@ fn plan_apply_after<'a>(
     })
 }
 
-/// Why a forced apply of `req` is refused: another entry's target is where
-/// `req`'s backup goes, so that entry would overwrite or chmod what was kept.
+/// Why a forced apply of `req` is refused: some entry writes where one of
+/// `req`'s backups goes, so it would overwrite or chmod what was kept. That
+/// includes a file a source directory places there, `req`'s own too.
 fn backup_claimed(req: &FileRequest, active: &[FileRequest]) -> Option<String> {
+    // what `req` may move aside: its target, and whatever it places beneath
+    let moved = placed_paths(req)
+        .iter()
+        .flat_map(|path| {
+            path.ancestors()
+                .take_while(|ancestor| ancestor.starts_with(&req.target))
+                .map(Path::to_path_buf)
+        })
+        // only a real file or directory that is there is ever moved aside
+        .filter(|path| path.symlink_metadata().is_ok() && !file::is_symlink_or_junction(path))
+        .map(|path| any_case(&path))
+        .collect::<HashSet<_>>();
     let claimant = active.iter().find(|other| {
         other.mode != FileMode::Track
-            && (crate::apply_backup::is_backup_of(&other.target, &req.target)
-                || crate::history::tracked::is_apply_backup(&req.target, &other.target))
+            && placed_paths(other).iter().any(|path| {
+                let path = any_case(path);
+                moved
+                    .iter()
+                    .any(|original| crate::apply_backup::is_backup_of(&path, original))
+            })
     })?;
     Some(format!(
-        "  [dotfiles].\"{}\": \"{}\" writes where --force keeps backups; rename that target",
+        "  [dotfiles].\"{}\": \"{}\" writes where --force keeps backups; rename that file or target",
         req.target_raw, claimant.target_raw
     ))
+}
+
+/// `path` as a filesystem that ignores case would match it, where the
+/// platform's usually does: `Conf.mise-bak` there is the backup of `conf`.
+fn any_case(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(path) if cfg!(any(windows, target_os = "macos")) => path.to_lowercase().into(),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `req`'s target, and each file its source directory places under it.
+fn placed_paths(req: &FileRequest) -> Vec<PathBuf> {
+    let mut paths = vec![req.target.clone()];
+    if walks_source_dir(req) {
+        // a source that cannot be walked is reported by the plan itself
+        let files = walk_source_files(req).unwrap_or_default();
+        paths.extend(files.into_iter().map(|(_, target)| target));
+    }
+    paths
 }
 
 /// The plan classified a removal's target before the confirmation prompt; an
@@ -10269,12 +10306,34 @@ source = "oldrc""#,
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
         let req = link_req(&source, &dir.path().join("conf"), FileMode::Symlink);
-        for claimed in ["conf.mise-bak", "conf.mise-bak.3/inner", "conf/a.mise-bak"] {
+        // nothing is there to move aside yet, so no name is spoken for
+        let early = link_req(&source, &dir.path().join("conf.mise-bak"), FileMode::Copy);
+        assert_eq!(backup_claimed(&req, std::slice::from_ref(&early)), None);
+        file::write(dir.path().join("conf"), "mine")?;
+        if cfg!(any(windows, target_os = "macos")) {
+            let other = link_req(&source, &dir.path().join("CONF.mise-bak"), FileMode::Copy);
+            assert!(backup_claimed(&req, &[other]).is_some());
+        }
+        for claimed in ["conf.mise-bak", "conf.mise-bak.3/inner"] {
             let other = link_req(&source, &dir.path().join(claimed), FileMode::Copy);
             assert!(backup_claimed(&req, &[other]).is_some(), "{claimed}");
         }
         let other = link_req(&source, &dir.path().join("conf.d"), FileMode::Copy);
         assert_eq!(backup_claimed(&req, &[req.clone(), other]), None);
+        // a sibling's backup name in a source directory claims it too
+        file::create_dir_all(&source)?;
+        file::write(source.join("conf.mise-bak"), "managed")?;
+        for mode in [FileMode::Copy, FileMode::SymlinkEach] {
+            let other = link_req(&source, dir.path(), mode);
+            assert!(backup_claimed(&req, &[other]).is_some());
+        }
+        // and within one entry, only beside the file it would be a backup of
+        let own = link_req(&source, &dir.path().join("each"), FileMode::SymlinkEach);
+        assert_eq!(backup_claimed(&own, std::slice::from_ref(&own)), None);
+        file::write(source.join("conf"), "managed")?;
+        file::create_dir_all(dir.path().join("each"))?;
+        file::write(dir.path().join("each/conf"), "mine")?;
+        assert!(backup_claimed(&own, std::slice::from_ref(&own)).is_some());
         assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
         Ok(())
     }

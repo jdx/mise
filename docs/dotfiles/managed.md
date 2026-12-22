@@ -229,8 +229,10 @@ mv ~/.zshrc.mise-bak ~/.zshrc
 
 An apply killed partway can leave an empty backup name behind, with the
 original still at the target and a later backup under the next number. Check
-what a backup holds before putting it back. No other entry may target a
-backup's path: `--force` refuses to replace a target if one does.
+what a backup holds before putting it back. No entry may write to a
+backup's path, including through a file in its source directory: `--force`
+refuses to replace a target if one would. A rollback or sync likewise refuses
+to remove a directory that holds a backup.
 
 mise never deletes backups, so remove the ones you no longer need.
 [History](/dotfiles/history.html) does not save them, and a rollback does not

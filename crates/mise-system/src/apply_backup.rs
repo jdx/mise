@@ -6,6 +6,7 @@
 //! attributes, and it stays in the same directory, so the backup is readable
 //! by nobody who could not read the original.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -18,9 +19,22 @@ const SUFFIX: &str = ".mise-bak";
 const MAX_BACKUPS: usize = 1000;
 
 /// Whether `name` is the name [`move_aside`] gives a backup.
-pub(crate) fn is_backup_name(name: &str) -> bool {
-    name.rsplit_once(SUFFIX)
-        .is_some_and(|(stem, rest)| !stem.is_empty() && (rest.is_empty() || is_numbered(rest)))
+/// Compared as bytes: a name that is not UTF-8 is a backup name all the same.
+pub(crate) fn is_backup_name(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    // the last suffix, after a stem that is not empty
+    (1..name.len())
+        .rev()
+        .find_map(|at| name[at..].strip_prefix(SUFFIX.as_bytes()))
+        .is_some_and(is_backup_tail)
+}
+
+/// Whether what follows the suffix is nothing, or `.<number>`.
+fn is_backup_tail(rest: &[u8]) -> bool {
+    rest.is_empty()
+        || rest
+            .strip_prefix(b".")
+            .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
 }
 
 /// Whether `path` is a backup of `original`, or lies inside one.
@@ -39,12 +53,7 @@ pub(crate) fn is_backup_of(path: &Path, original: &Path) -> bool {
                 .strip_prefix(name.as_encoded_bytes())
         })
         .and_then(|rest| rest.strip_prefix(SUFFIX.as_bytes()))
-        .is_some_and(|rest| rest.is_empty() || std::str::from_utf8(rest).is_ok_and(is_numbered))
-}
-
-fn is_numbered(rest: &str) -> bool {
-    rest.strip_prefix('.')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(is_backup_tail)
 }
 
 /// Move the real file or directory at `path` to a backup name beside it and
@@ -133,8 +142,16 @@ fn rename_into_free(from: &Path, to: &Path, is_dir: bool) -> Result<bool> {
     }
     // not every Windows filesystem renames a directory over an empty one
     if cfg!(windows) && is_dir {
-        std::fs::rename(from, to)?;
-        return Ok(true);
+        // there a directory also renames over a file, so look again
+        let taken = || std::fs::symlink_metadata(to).is_ok();
+        if taken() {
+            return Ok(false);
+        }
+        return match std::fs::rename(from, to) {
+            Ok(()) => Ok(true),
+            Err(_) if taken() => Ok(false),
+            Err(err) => Err(err.into()),
+        };
     }
     Err(err.into())
 }
@@ -249,11 +266,22 @@ mod tests {
 
     #[test]
     fn backup_names() {
-        assert!(is_backup_name(".zshrc.mise-bak"));
-        assert!(is_backup_name("server.key.mise-bak.12"));
-        assert!(!is_backup_name(".mise-bak"));
-        assert!(!is_backup_name("zshrc.mise-bak.old"));
-        assert!(!is_backup_name("zshrc.mise-bak."));
-        assert!(!is_backup_name("zshrc.bak"));
+        assert!(is_backup_name(".zshrc.mise-bak".as_ref()));
+        assert!(is_backup_name("server.key.mise-bak.12".as_ref()));
+        assert!(!is_backup_name(".mise-bak".as_ref()));
+        assert!(!is_backup_name("zshrc.mise-bak.old".as_ref()));
+        assert!(!is_backup_name("zshrc.mise-bak.".as_ref()));
+        assert!(!is_backup_name("zshrc.bak".as_ref()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = OsStr::from_bytes(b"conf\xff.mise-bak.1");
+            assert!(is_backup_name(name));
+            assert!(crate::history::tracked::is_apply_backup(
+                Path::new("/h"),
+                &Path::new("/h/dir").join(name)
+            ));
+            assert!(!is_backup_name(OsStr::from_bytes(b"conf.mise-bak.\xff")));
+        }
     }
 }

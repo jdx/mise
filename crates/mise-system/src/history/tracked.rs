@@ -2396,12 +2396,8 @@ pub(crate) const APPLY_BACKUP_REASON: &str = "a backup made by `mise dot apply -
 /// the user's choice and is not one.
 pub(crate) fn is_apply_backup(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|rel| {
-        rel.components().any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(crate::apply_backup::is_backup_name)
-        })
+        rel.components()
+            .any(|component| crate::apply_backup::is_backup_name(component.as_os_str()))
     })
 }
 
