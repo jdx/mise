@@ -5,43 +5,38 @@ export MISE_TRUSTED_CONFIG_PATHS=""
 export MISE_YES=0
 unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
 
-mkdir -p plain env tools templated/mise-tasks static/mise-tasks ignored
-printf '[tools]\njq = "1"\n[tasks.hello]\nrun = "echo hello"\n' >plain/mise.toml
-printf '[env]\nFOO = "bar"\n' >env/mise.toml
+mkdir -p plain env tools tasks templated task-dir/mise-tasks ignored
+printf '[tools]\njq = "1"\n' >plain/mise.toml
 echo 'jq 1' >tools/.tool-versions
-cp plain/mise.toml templated/mise.toml
-printf '#!/usr/bin/env bash\n#MISE description="{{ 1 + 1 }}"\n' >templated/mise-tasks/t
-cp plain/mise.toml static/mise.toml
-printf '#!/usr/bin/env bash\necho hi\n' >static/mise-tasks/t
-chmod +x templated/mise-tasks/t static/mise-tasks/t
+printf '[env]\nFOO = "bar"\n' >env/mise.toml
+printf '[tools]\njq = "1"\n[tasks.hello]\nrun = "echo hello"\n' >tasks/mise.toml
+printf '[tools]\njq = "{{ 1 }}"\n' >templated/mise.toml
+cp plain/mise.toml task-dir/mise.toml
 cp plain/mise.toml ignored/mise.toml
 
 assert_contains "mise -C plain trust --show" "plain: untrusted (trust not needed)"
 assert_contains "mise -C tools trust --show" "tools: untrusted (trust not needed)"
-assert_contains "mise -C static trust --show" "static: untrusted (trust not needed)"
-assert_not_contains "mise -C env trust --show" "not needed"
-assert_not_contains "mise -C templated trust --show" "not needed"
 assert_contains "MISE_PARANOID=1 mise -C plain trust --show" "plain/mise.toml: untrusted"
 assert_not_contains "MISE_PARANOID=1 mise -C plain trust --show" "not needed"
+assert_not_contains "MISE_SAFE=1 mise -C plain trust --show" "not needed"
 
-# a script a task names by `file` is not read, so nothing is claimed
-mkdir -p named toml-named/mise-tasks
-printf '[tasks.hello]\nfile = "scripts/hello"\n' >named/mise.toml
-cp plain/mise.toml toml-named/mise.toml
-printf '[hello]\nfile = "../scripts/hello"\n' >toml-named/mise-tasks/t.toml
-assert_not_contains "mise -C named trust --show" "not needed"
-assert_not_contains "mise -C toml-named trust --show" "not needed"
+# anything beyond tools has trust rules of its own, so nothing is claimed
+for dir in env tasks templated task-dir; do
+  assert_not_contains "mise -C $dir trust --show" "not needed"
+done
 
 # a nested root shares its project's task directories
-mkdir -p nested/.config/mise nested/mise-tasks
+mkdir -p nested/.config/mise
 cp plain/mise.toml nested/.config/mise/mise.toml
 assert_contains "mise -C nested trust --show" "not needed"
-cp templated/mise-tasks/t nested/mise-tasks/t
+mkdir nested/mise-tasks
 assert_not_contains "mise -C nested trust --show" "not needed"
 
-# safe mode loads by leaving things out, so it claims nothing
-assert_not_contains "MISE_SAFE=1 mise -C env trust --show" "not needed"
-assert_not_contains "MISE_SAFE=1 mise -C plain trust --show" "not needed"
+# a config above can name task directories that load below it
+mkdir -p parent/child
+printf '[task_config]\nincludes = ["ci-tasks"]\n' >parent/mise.toml
+cp plain/mise.toml parent/child/mise.toml
+assert_not_contains "mise -C parent/child trust --show" "not needed"
 
 # an enabled idiomatic file can need trust where the configs do not
 mkdir -p idiomatic
@@ -50,30 +45,9 @@ echo 'path:./node' >idiomatic/.nvmrc
 assert_contains "mise -C idiomatic trust --show" "not needed"
 assert_not_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise -C idiomatic trust --show" "not needed"
 
-# files the task loader skips decide nothing
-mkdir -p skipped/mise-tasks/sub skipped/mise-tasks/off
-cp plain/mise.toml skipped/mise.toml
-printf '[env]\nA = "{{ 1 }}"\n' >skipped/mise-tasks/sub/mise.toml
-assert_contains "mise -C skipped trust --show" "not needed"
-cp templated/mise-tasks/t skipped/mise-tasks/off/t
-assert_not_contains "mise -C skipped trust --show" "not needed"
-assert_contains "MISE_TASK_DISABLE_PATHS=$PWD/skipped/mise-tasks/off mise -C skipped trust --show" "not needed"
-
-# in a task file `tasks` is a task name, and in a config `file` elsewhere is not a task's
-mkdir -p flat/mise-tasks
-cp plain/mise.toml flat/mise.toml
-printf '[tasks]\nrun = "echo"\n[hello]\nfile = "../scripts/hello"\n' >flat/mise-tasks/t.toml
-assert_not_contains "mise -C flat trust --show" "not needed"
-mkdir -p toolfile
-printf '[tools]\nfile = "1"\n' >toolfile/mise.toml
-assert_contains "mise -C toolfile trust --show" "not needed"
-
 # paranoid env_files holds back a dotenv file until it is approved
-mkdir -p dotenv
-cp plain/mise.toml dotenv/mise.toml
-echo 'A=1' >dotenv/.env
-assert_contains "MISE_ENV_FILE=.env mise -C dotenv trust --show" "not needed"
-assert_not_contains "MISE_ENV_FILE=.env MISE_PARANOID=env_files mise -C dotenv trust --show" "not needed"
+assert_contains "MISE_ENV_FILE=.env mise -C plain trust --show" "not needed"
+assert_not_contains "MISE_ENV_FILE=.env MISE_PARANOID=env_files mise -C plain trust --show" "not needed"
 
 assert_succeed "mise trust --ignore ignored"
 assert_not_contains "mise -C ignored trust --show" "not needed"

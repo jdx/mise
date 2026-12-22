@@ -814,60 +814,67 @@ pub(super) async fn detection_requires_trust(path: &Path, detection: &ConfigFile
     }
 }
 
-/// Whether nothing in the untrusted trust root `root` waits for trust: each of its config files
-/// in `paths`, and each file in the default task directories of the project, loads without it.
-/// A task that names a `file` counts as waiting, since that script is not read here.
+/// Whether the untrusted trust root `root` is one that trusting would change nothing about: it
+/// only picks tools, in files that load without trust. `paths` are the config files mise finds,
+/// global and system ones aside.
 ///
-/// Never true for what the user ignored: that stays unloaded until it is trusted. Nor in safe
-/// mode, which loads without trust by leaving out what would have needed it.
+/// This deliberately answers for less than what loads without trust. Tasks, task directories,
+/// `task_config` and dotenv files each have trust rules of their own, so where one is present
+/// nothing is claimed. Nor for what the user ignored, which stays unloaded until trusted, or in
+/// safe mode, which loads without trust by leaving things out.
 pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
-    if Settings::safe_mode() || is_ignored(root) {
+    let current = Settings::get();
+    // Paranoid `env_files` holds back a dotenv file that `env_file` finds until it is approved.
+    if Settings::safe_mode()
+        || is_ignored(root)
+        || (current.paranoid.env_files() && current.env_file.is_some())
+    {
         return false;
     }
     let settings = IdiomaticVersionFileSettings::current();
     let mut projects = IndexSet::from([root.to_path_buf()]);
-    for path in paths.iter().filter(|p| config_trust_root(p) == root) {
+    for path in paths {
+        let trust_root = config_trust_root(path);
+        if trust_root != root {
+            // a config above can name task directories that load here
+            if root.starts_with(&trust_root) && may_set_task_config(path) {
+                return false;
+            }
+            continue;
+        }
         if is_ignored(path) || project_is_ignored(path) {
             return false;
         }
         // A nested root such as `.config/mise` shares its project's task directories.
         projects.extend(config_root::nested_root_project(path));
         let detection = detect_config_file_with_settings(path, &settings).await;
-        // Trusting the config alone does not cover a script its tasks name.
-        if matches!(
-            detection,
-            ConfigFileDetection::Recognized(ConfigFileType::MiseToml)
-        ) && config::names_task_file(path, true)
-        {
-            return false;
-        }
-        if is_path_trusted(path) {
-            continue;
-        }
-        // the loader rejects the first three, trusted or not
-        if matches!(
-            detection,
-            ConfigFileDetection::DisabledIdiomatic
-                | ConfigFileDetection::Unknown
-                | ConfigFileDetection::DiscoveryFailed(_)
-        ) || detection_requires_trust(path, &detection).await
-        {
+        let only_tools = match detection {
+            ConfigFileDetection::Recognized(ConfigFileType::MiseToml) => sets_only_tools(path),
+            ConfigFileDetection::Recognized(_) => true,
+            _ => false,
+        };
+        if !only_tools || detection_requires_trust(path, &detection).await {
             return false;
         }
     }
-    // Paranoid `env_files` holds back a dotenv file that `env_file` finds here until approved.
-    let current = Settings::get();
-    if current.paranoid.env_files()
-        && projects
-            .iter()
-            .flat_map(|dir| current.env_files_from(dir))
-            .any(|file| !is_env_file_trusted(&file))
-    {
-        return false;
-    }
-    !projects
-        .iter()
-        .any(|dir| config::default_task_dirs_need_trust(dir))
+    !projects.iter().any(|dir| config::has_default_task_dir(dir))
+}
+
+fn read_toml_table(path: &Path) -> Option<toml::Table> {
+    toml::from_str(&file::read_config_to_string(path).ok()?).ok()
+}
+
+fn sets_only_tools(path: &Path) -> bool {
+    read_toml_table(path).is_some_and(|table| {
+        table
+            .keys()
+            .all(|key| matches!(key.as_str(), "tools" | "min_version"))
+    })
+}
+
+fn may_set_task_config(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "toml")
+        && read_toml_table(path).is_none_or(|table| table.contains_key("task_config"))
 }
 
 /// The trust root `mise trust` and `mise untrust` act on for a path the user named.

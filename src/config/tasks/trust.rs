@@ -15,7 +15,6 @@ use super::includes::{collect_task_files, default_task_includes, is_user_global_
 use crate::config::discovery::{all_dirs_from, config_files_in_dir};
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_root;
-use crate::config::tasks::includes::select_task_include_files;
 use crate::config::{Config, ConfigMap, config_file, remote_include};
 
 /// Whether `dir` is a project by its default task directories (`mise-tasks`, `.mise/tasks`, ...):
@@ -67,55 +66,14 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
     })
 }
 
-/// Whether a file in the default task directories of `dir` waits for trust before it loads, such
-/// as a task script with a template in its `#MISE` headers. A TOML task file that names a `file`
-/// counts too.
-pub(crate) fn default_task_dirs_need_trust(dir: &Path) -> bool {
+/// Whether `dir` has any of the default task directories, global ones aside.
+pub(crate) fn has_default_task_dir(dir: &Path) -> bool {
     default_task_includes()
         .iter()
         .map(|include| dir.join(include))
-        .filter(|path| {
-            path.is_dir() && !is_global_task_include_path(path) && !is_user_global_task_dir(path)
+        .any(|path| {
+            path.is_dir() && !is_global_task_include_path(&path) && !is_user_global_task_dir(&path)
         })
-        .any(|task_dir| {
-            // The loader's own selection, so a file it skips decides nothing. A directory
-            // that cannot be listed may hold anything.
-            let Ok(files) = select_task_include_files(&task_dir, &[], None, true) else {
-                return true;
-            };
-            files
-                .toml_files
-                .iter()
-                .map(|file| (&file.path, true))
-                .chain(files.scripts.iter().map(|file| (&file.path, false)))
-                .any(|(file, is_toml)| {
-                    // trusting a task file alone does not cover a script it names
-                    (!is_path_trusted(file) && task_include_requires_trust(file))
-                        || is_toml && names_task_file(file, false)
-                })
-        })
-}
-
-/// Whether a task in the config or TOML task file at `path` names a script by `file`, which has
-/// its own need for trust wherever it is. True for a file that cannot be read or parsed.
-pub(crate) fn names_task_file(path: &Path, is_config: bool) -> bool {
-    let Some(table) = file::read_config_to_string(path)
-        .ok()
-        .and_then(|body| toml::from_str::<toml::Table>(&body).ok())
-    else {
-        return true;
-    };
-    // A config has its tasks under `tasks`, a task file at the top level, where `tasks` is
-    // one more task name.
-    let tasks = if is_config {
-        table.get("tasks").and_then(toml::Value::as_table)
-    } else {
-        Some(&table)
-    };
-    tasks
-        .into_iter()
-        .flat_map(|tasks| tasks.values())
-        .any(|task| task.get("file").is_some())
 }
 
 /// Whether a loaded task comes from config the user trusts, by the rules the task loader uses:
