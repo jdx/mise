@@ -573,6 +573,10 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub task_history: Option<Arc<crate::task::task_history::TaskHistory>>,
 
+    /// Daemons to stop once the run ends
+    #[usage(skip)]
+    pub stop_after: Arc<crate::daemons::tasks::StopAfter>,
+
     /// Set by launchers that start tasks without a person asking for them.
     #[usage(skip)]
     pub secrets_denied: Option<crate::secrets::SecretsDenied>,
@@ -2012,6 +2016,8 @@ impl Run {
             exec: Arc::new(std::sync::OnceLock::new()),
         });
         let remote_exec = on_host.as_ref().map(|on_host| on_host.exec.clone());
+        // Likewise for the daemons to stop.
+        let stop_after = self.stop_after.clone();
         let result = if let Some(timeout) = timeout {
             let run = self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host);
             tokio::pin!(run);
@@ -2052,6 +2058,7 @@ impl Run {
         if let Some(remote) = remote_exec.as_ref().and_then(|exec| exec.get()) {
             remote.close().await;
         }
+        stop_after.stop().await;
         if let Some(t) = telemetry {
             t.finish();
         }
@@ -2123,6 +2130,7 @@ impl Run {
                     self.silent
                         || self.quiet
                         || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                    &self.stop_after,
                 ),
             )
             .await?;
@@ -2164,6 +2172,12 @@ impl Run {
                 .wrap_err_with(|| format!("failed to validate task {}", task.name))?;
         }
         executor.preflight_secrets(&config, tasks.all()).await?;
+
+        // An interrupt during installs is only recorded while daemons wait to be
+        // stopped, and the reset below would forget it.
+        if !self.stop_after.is_empty() && ctrlc::is_cancelled() {
+            return Err(crate::request_exit(130));
+        }
 
         // Disable exit-on-ctrl-c so tasks can handle SIGINT gracefully
         ctrlc::exit_on_ctrl_c(false);

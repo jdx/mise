@@ -165,7 +165,7 @@ fn requires_daemons(task: &Task) -> Option<&'static str> {
         .as_ref()
         .is_some_and(|daemons| match daemons {
             TaskDaemons::All(all) => *all,
-            named => !named.names().is_empty(),
+            named => !named.entries().is_empty(),
         })
         .then_some(
             "it requires `daemons`, which mise would start on this machine and not on the host",
@@ -1165,7 +1165,7 @@ mod tests {
         assert!(unsupported(&separator).unwrap().contains(":::"));
 
         let mut daemons = task("h");
-        daemons.daemons = Some(TaskDaemons::One("db".to_string()));
+        daemons.daemons = Some(TaskDaemons::One("db".into()));
         assert!(unsupported(&daemons).unwrap().contains("`daemons`"));
         daemons.daemons = Some(TaskDaemons::All(false));
         assert_eq!(unsupported(&daemons), None);

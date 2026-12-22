@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# `daemons = [{ name, stop = "after" }]` stops what the run started, and only that
+export MISE_EXPERIMENTAL=1
+
+# Set MISE_TEST_PITCHFORK to test a local build instead of the released version.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  # Exercise this exact release even during the default release-age delay.
+  mise install pitchfork@2.25.0 --minimum-release-age 0s
+  MISE_TEST_PITCHFORK="$(mise which pitchfork --tool pitchfork@2.25.0)"
+fi
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+export PITCHFORK_PROXY_ENABLE=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR"
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+cat <<'EOF2' >mise.toml
+[tools]
+pitchfork = "system"
+
+[daemons.api]
+run = "exec sleep 600"
+ready_delay = 0
+
+[daemons.db]
+run = "exec sleep 600"
+ready_delay = 0
+
+[tasks.test]
+daemons = [{ name = "api", stop = "after" }, "db"]
+run = "mise daemons ls --json > during.json"
+
+[tasks.fail]
+daemons = { name = "api", stop = "after" }
+run = "exit 3"
+
+[tasks.slow]
+daemons = { name = "api", stop = "after" }
+run = "sleep 60"
+
+[tasks.first]
+daemons = { name = "api", stop = "after" }
+run = "echo first"
+
+[tasks.second]
+daemons = { name = "api", stop = "after" }
+depends = ["first"]
+run = "mise daemons ls --json > during.json"
+
+[tasks.keep]
+daemons = "api"
+run = "echo keep"
+EOF2
+
+running='[.[] | select(.status == "running") | .name] | sort | join(",")'
+up() {
+  assert "mise daemons ls --json | jq -r '$running'" "$1"
+}
+
+# Started by the run: stopped after it. The other requirement stays up.
+mise run test
+assert "jq -r '$running' during.json" "api,db"
+up "db"
+
+# Already running: left running.
+mise daemons start api
+mise run test
+up "api,db"
+mise daemons stop api db
+
+# Failure and timeout stop it too.
+assert_fail "mise run fail"
+up ""
+assert_fail "mise run --timeout 3s slow" "timed out"
+up ""
+
+# Ctrl-C reaches the whole foreground process group.
+set -m
+mise run slow &
+pid=$!
+set +m
+for _ in $(seq 100); do
+  [[ $(mise daemons ls --json | jq -r "$running") == api ]] && break
+  sleep 0.1
+done
+up "api"
+sleep 1
+kill -INT -- "-$pid"
+status=0
+wait "$pid" || status=$?
+assert "test $status -ne 0"
+up ""
+
+# Several tasks of one run share it.
+mise run second
+assert "jq -r '$running' during.json" "api"
+up ""
+
+# A task of the same run that does not ask to stop it keeps it.
+mise run first ::: keep
+up "api"
+mise daemons stop api
+
+assert_contains "mise run --dry-run test 2>&1" "would stop daemon api after the run"
+assert_contains "mise tasks info test" "api (stop after), db"

@@ -440,6 +440,30 @@ impl Runtime {
         Ok(serde_json::from_str(&out)?)
     }
 
+    /// Whether pitchfork has `id` up. None when it cannot say, so that a
+    /// caller never takes a failed probe for a stopped daemon.
+    pub async fn is_up(&self, root: &Path, id: &str) -> Option<bool> {
+        let args = ["status".into(), id.into(), "--json".into()];
+        let output = self.raw_output(root, &args).await.ok()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return super::prune::names_this_as_unknown(&stderr, id).then_some(false);
+        }
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        Some(matches!(
+            status["status"].as_str()?,
+            "running" | "waiting" | "stopping"
+        ))
+    }
+
+    /// Stop `ids`. Unlike [`Self::exec`] the command is not tracked, so it
+    /// still runs once mise has terminated everything a timed out run started.
+    pub async fn stop(&self, root: &Path, ids: &[String]) -> Result<()> {
+        let args = [vec!["stop".to_string()], ids.to_vec()].concat();
+        self.output(root, &args).await?;
+        Ok(())
+    }
+
     /// Drops the ids, and their port claims, of daemons that are no longer
     /// declared and that pitchfork no longer knows. There is nothing left to
     /// query or stop under them, and kept, they would be listed forever and

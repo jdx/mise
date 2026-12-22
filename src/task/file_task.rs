@@ -1075,9 +1075,7 @@ echo "test"
         assert_eq!(task.depends.len(), 2);
         assert_eq!(
             task.daemons,
-            Some(crate::task::TaskDaemons::Names(vec![
-                "postgres".to_string()
-            ]))
+            Some(crate::task::TaskDaemons::Names(vec!["postgres".into()]))
         );
         assert_eq!(
             task.secrets,

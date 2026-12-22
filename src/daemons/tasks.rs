@@ -9,10 +9,11 @@ use super::glue::DaemonSetExt;
 use super::{DaemonSet, runtime};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::Task;
+use crate::ui::ctrlc;
 use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Whether a task asks for any daemon. `false` and an empty list ask for none,
 /// so such a task never touches daemon configuration and must not be judged
@@ -84,14 +85,66 @@ pub(super) async fn expand_wanted(
     Ok(added)
 }
 
-/// Daemons required by `tasks`, in declaration order, as keys into `set`.
-pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<String>> {
-    let mut names = IndexSet::new();
+/// Daemons this run started for a `stop = "after"` requirement, to be stopped
+/// when it ends. The run holds this, so that it outlives a run cancelled by
+/// `--timeout`.
+#[derive(Default)]
+pub struct StopAfter(Mutex<Vec<Started>>);
+
+struct Started {
+    rt: Arc<runtime::Runtime>,
+    root: PathBuf,
+    ids: Vec<String>,
+    quiet: bool,
+}
+
+impl StopAfter {
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    /// Stop them, last started first. A failure is a warning: the run already
+    /// has its own result.
+    pub async fn stop(&self) {
+        let started = std::mem::take(&mut *self.0.lock().unwrap());
+        for Started {
+            rt,
+            root,
+            ids,
+            quiet,
+        } in started.into_iter().rev()
+        {
+            match rt.stop(&root, &ids).await {
+                Ok(()) if !quiet => info!("stopped daemon {}", ids.join(", ")),
+                Ok(()) => {}
+                Err(err) => {
+                    // A daemon that never came up is reported as an error
+                    // by some versions, and leaves nothing to clean up.
+                    let mut left = vec![];
+                    for id in &ids {
+                        if rt.is_up(&root, id).await != Some(false) {
+                            left.push(id.as_str());
+                        }
+                    }
+                    if !left.is_empty() {
+                        warn!("failed to stop daemon {}: {err}", left.join(", "));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Daemons required by `tasks`, in declaration order, as keys into `set`, and
+/// whether to stop each after the run. One requirement that does not ask for
+/// that keeps the daemon running.
+pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexMap<String, bool>> {
+    let mut names = IndexMap::new();
     for task in tasks {
         let Some(daemons) = &task.daemons else {
             continue;
         };
-        let requested: Vec<String> = match daemons {
+        let requested: Vec<(String, bool)> = match daemons {
             crate::task::TaskDaemons::All(false) => continue,
             // "every daemon" means the ones this project declares. A daemon
             // imported from elsewhere belongs to that project, and starting it
@@ -111,20 +164,23 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<Strin
                 set.daemons
                     .iter()
                     .filter(|(_, d)| !d.imported || set.is_shared(d))
-                    .map(|(key, _)| key.clone())
+                    .map(|(key, _)| (key.clone(), false))
                     .collect()
             }
-            crate::task::TaskDaemons::One(name) => vec![name.clone()],
-            crate::task::TaskDaemons::Names(requested) => requested.clone(),
+            crate::task::TaskDaemons::One(_) | crate::task::TaskDaemons::Names(_) => daemons
+                .entries()
+                .iter()
+                .map(|entry| (entry.name().to_string(), entry.stops_after()))
+                .collect(),
         };
-        for name in requested {
+        for (name, stop) in requested {
             let Some(key) = key_for(set, &name) else {
                 bail!(
                     "task {} requires daemon {name:?}, which is not defined in [daemons]",
                     task.display_name
                 );
             };
-            names.insert(key);
+            *names.entry(key).or_insert(true) &= stop;
         }
     }
     Ok(names)
@@ -160,6 +216,7 @@ pub async fn start(
     dry_run: bool,
     install_tools: bool,
     quiet: bool,
+    stop_after: &StopAfter,
 ) -> Result<()> {
     // This run is the body of a task-backed daemon. Starting daemons again from
     // here is what would recurse, so stop at this one point and leave the rest
@@ -191,14 +248,36 @@ pub async fn start(
     // its daemons.
     let mut foreign: IndexSet<PathBuf> = IndexSet::new();
     let mut owned: IndexSet<PathBuf> = IndexSet::new();
+    // What to stop after the run, and what has to stay up regardless. The
+    // latter takes its dependencies with it, so stopping never pulls a daemon
+    // out from under one that stays.
+    let mut stopping: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
+    let mut keeping: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
     for (project, tasks) in by_project {
         let scoped = super::glue::config_for_root(config, &project).await?;
         let set = scoped.daemons()?;
         let keys = required(&tasks, set)?;
         // Pitchfork starts a daemon's dependencies with it, so this covers what
         // comes along and not only what the task named.
-        let starting = set.with_dependencies(&keys.iter().cloned().collect::<Vec<_>>());
+        let starting = set.with_dependencies(&keys.keys().cloned().collect::<Vec<_>>());
         super::ensure_not_blocked(set, &starting, None)?;
+        let mut kept = vec![];
+        for (key, stop) in &keys {
+            if !stop {
+                kept.push(key.clone());
+            } else if let Some(daemon) = set.daemons.get(key) {
+                stopping
+                    .entry(daemon.root.clone())
+                    .or_default()
+                    .insert(daemon.name.clone());
+            }
+        }
+        for daemon in set.with_dependencies(&kept).daemons.values() {
+            keeping
+                .entry(daemon.root.clone())
+                .or_default()
+                .insert(daemon.name.clone());
+        }
         // Take the closure, not only the names the task gave. A dependency can
         // live in a project reached by `project =`, and that project has to be
         // registered and started or the daemon comes up without it.
@@ -219,6 +298,14 @@ pub async fn start(
     // Reaching a root through one project's own daemon settles it, whether or
     // not something else reached the same root through an import.
     foreign.retain(|root| !owned.contains(root));
+    if !stopping.is_empty() {
+        expand_wanted(config, &mut keeping).await?;
+        for (root, names) in &mut stopping {
+            if let Some(kept) = keeping.get(root) {
+                names.retain(|name| !kept.contains(name));
+            }
+        }
+    }
     if dry_run {
         for (root, names) in &wanted {
             let scoped = super::glue::config_for_root(config, root).await?;
@@ -235,6 +322,11 @@ pub async fn start(
             super::ensure_not_blocked(&set, &starting, Some(root))?;
             for name in names {
                 info!("[dry-run] would start daemon {name} in {}", root.display());
+            }
+            for name in stopping.get(root).into_iter().flatten() {
+                info!(
+                    "[dry-run] would stop daemon {name} after the run, unless it is already running"
+                );
             }
         }
         return Ok(());
@@ -332,7 +424,26 @@ pub async fn start(
             })
             .cloned()
             .collect();
-        pending.push((rt, root, ids, checked, state.ports, _project_lock));
+        // Asked under the project lock, before anything is started: only a
+        // daemon that is down now is this run's to stop.
+        let mut ours = vec![];
+        if let Some(names) = stopping.get(&root) {
+            for id in &ids {
+                let name = id.rsplit('/').next().unwrap_or(id);
+                if names.contains(name) && rt.is_up(&root, id).await == Some(false) {
+                    ours.push(id.clone());
+                }
+            }
+        }
+        pending.push((
+            Arc::new(rt),
+            root,
+            ids,
+            checked,
+            state.ports,
+            ours,
+            _project_lock,
+        ));
     }
     // `--quiet` and `--silent` hide mise's own messages; the supervisor's
     // startup log lines belong with them.
@@ -345,13 +456,33 @@ pub async fn start(
             .task
             .output
             .is_some_and(|o| o.is_quiet() || o.is_silent());
-    for (rt, root, ids, checked, ports, _project_lock) in pending {
+    // Recorded before the first start, so a start that fails or is interrupted
+    // still has its daemons stopped. Pitchfork can start one root's daemon as
+    // another's dependency, so all of them go in at once.
+    for (rt, root, .., ours, _) in &pending {
+        if !ours.is_empty() {
+            stop_after.0.lock().unwrap().push(Started {
+                rt: rt.clone(),
+                root: root.clone(),
+                ids: ours.clone(),
+                quiet: hush,
+            });
+        }
+    }
+    // Ctrl-C now has to reach the cleanup instead of exiting at once.
+    if !stop_after.is_empty() {
+        ctrlc::exit_on_ctrl_c(false);
+    }
+    for (rt, root, ids, checked, ports, _, _project_lock) in pending {
         let mut args = vec!["start".to_string()];
         if hush {
             args.push("--quiet".into());
         }
         rt.start(&root, [args, ids].concat(), &checked, &ports)
             .await?;
+    }
+    if !stop_after.is_empty() && ctrlc::is_cancelled() {
+        return Err(crate::request_exit(130));
     }
     Ok(())
 }
@@ -361,6 +492,7 @@ mod tests {
     use super::*;
     use crate::daemons::Daemon;
     use crate::task::TaskDaemons;
+    use mise_config::task::{TaskDaemon, TaskDaemonOptions, TaskDaemonStop};
 
     fn task(name: &str, daemons: Option<TaskDaemons>) -> Task {
         Task {
@@ -400,7 +532,7 @@ mod tests {
         assert_eq!(
             required(&by_alias, &set)
                 .unwrap()
-                .into_iter()
+                .into_keys()
                 .collect::<Vec<_>>(),
             ["mirror/worker"]
         );
@@ -409,7 +541,7 @@ mod tests {
         assert_eq!(
             required(&by_id, &set)
                 .unwrap()
-                .into_iter()
+                .into_keys()
                 .collect::<Vec<_>>(),
             ["mirror/worker"]
         );
@@ -419,7 +551,7 @@ mod tests {
         assert_eq!(
             required(&all, &set)
                 .unwrap()
-                .into_iter()
+                .into_keys()
                 .collect::<Vec<_>>(),
             ["api"]
         );
@@ -475,7 +607,7 @@ mod tests {
         assert_eq!(
             required(&tasks, &set)
                 .unwrap()
-                .into_iter()
+                .into_keys()
                 .collect::<Vec<_>>(),
             ["postgres", "nats"]
         );
@@ -488,6 +620,31 @@ mod tests {
         let unknown = [task("dev", Some(TaskDaemons::One("redis".into())))];
         let err = required(&unknown, &set).unwrap_err().to_string();
         assert!(err.contains("task dev requires daemon \"redis\""), "{err}");
+    }
+
+    #[test]
+    fn a_daemon_is_stopped_only_when_every_requirement_asks_for_it() {
+        let set = set(&["postgres", "api"]);
+        let stop = |name: &str| {
+            TaskDaemon::Options(TaskDaemonOptions {
+                name: name.into(),
+                stop: Some(TaskDaemonStop::After),
+            })
+        };
+        let tasks = [
+            task(
+                "test",
+                Some(TaskDaemons::Names(vec![stop("api"), stop("postgres")])),
+            ),
+            task("dev", Some(TaskDaemons::One("postgres".into()))),
+        ];
+        assert_eq!(
+            required(&tasks, &set)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [("api".to_string(), true), ("postgres".to_string(), false)]
+        );
     }
 
     #[test]
