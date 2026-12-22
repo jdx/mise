@@ -187,8 +187,8 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | `project`, `name`      | reference                       | Another project's directory, and the daemon's name there. See [Use a daemon from another project](/daemons/sharing.html#use-a-daemon-from-another-project).                                                                                      |
 | `provider`, `resource` | provider                        | A shared server, and the database or account to use on it. See [Shared server providers](/daemons/sharing.html#shared-server-providers).                                                                                                         |
 
-Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`, or
-`boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
+Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`,
+[`hooks`](#hooks), or `boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
 `depends` entry that names a [`project` reference](/daemons/sharing.html#use-a-daemon-from-another-project)
 to the referenced daemon's full ID, and it runs `ready_cmd` and `health_cmd`
 through `mise x`, so they see the project's tools and `[env]`, unless the
@@ -300,6 +300,33 @@ migrations.
 Readiness checks start after setup, so tasks and daemons that wait for this
 daemon also wait for `init`. On a preset, the preset's own data initialization
 runs before your `init` commands, even when you override `run`.
+
+## Run a command when a daemon is ready {#hooks}
+
+pitchfork's [lifecycle hooks](https://pitchfork.jdx.dev/guides/lifecycle-hooks)
+work in a mise daemon: mise passes the `hooks` table through. Use `on_ready` to
+do something that needs the daemon's port, such as writing it into an editor's
+data source file in each [Git worktree](/daemons/worktrees.html):
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+port = "auto"
+hooks = { on_ready = "mise run ide:datasource" }
+
+[tasks."ide:datasource"]
+run = 'sed -i.bak -E "s/localhost:[0-9]+/localhost:$PGPORT/" .idea/dataSources.xml && rm .idea/dataSources.xml.bak'
+```
+
+The task sees the variables the daemon exports, here `PGPORT`. The hook command
+itself also gets `PITCHFORK_PORT`, the daemon's first port.
+
+`on_ready` runs each time the daemon starts and passes its readiness check, so
+make the command safe to repeat. It does not run when the daemon is already
+running. It runs in the background: `mise daemons start` and tasks that
+[require the daemon](#tasks-that-require-daemons) do not wait for it, and a
+failing hook does not fail the start. Its output is discarded.
 
 ## Manage daemons {#manage-running-daemons}
 
