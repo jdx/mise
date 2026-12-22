@@ -224,7 +224,7 @@ class CaskContext
     @token = token
     @version = Version.new(MISE_BREW_CASK_VERSION)
     @hooks = {}
-    @arch = Hardware::CPU.arch.to_s
+    @arch = nil
     @languages = {}
     @default_language = nil
   end
@@ -240,9 +240,9 @@ class CaskContext
     return @arch if mapping.nil?
 
     @arch = if Hardware::CPU.arm?
-      mapping.fetch(:arm, mapping.fetch("arm", @arch))
+      mapping[:arm] || mapping["arm"]
     else
-      mapping.fetch(:intel, mapping.fetch("intel", @arch))
+      mapping[:intel] || mapping["intel"]
     end
   end
 

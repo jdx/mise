@@ -2629,6 +2629,57 @@ end"##,
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        for (stanza, arm, intel) in [
+            ("", "", ""),
+            (r#"arch intel: "-x86_64""#, "", "-x86_64"),
+            (r#"arch arm: "-arm64""#, "-arm64", ""),
+            (
+                r#"arch arm: "-arm64", intel: "-x86_64""#,
+                "-arm64",
+                "-x86_64",
+            ),
+        ] {
+            for (cpu, suffix) in [("aarch64", arm), ("x86_64", intel)] {
+                let source = format!(
+                    r##"cask "widget" do
+  version "1.2.3"
+  {stanza}
+  url "https://example.invalid/widget-#{{version}}#{{arch}}.dmg"
+  app "Widget.app"
+end"##
+                );
+                let mut runner = CmdLineRunner::new(&ruby)
+                    .with_on_stderr(|line| eprintln!("{line}"))
+                    .arg("--disable-gems")
+                    .arg("-e")
+                    .arg(CASK_METADATA_SHIM_RB)
+                    .stdin_string(source)
+                    .env("MISE_BREW_TOKEN", "widget")
+                    .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+                    .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+                    .env("MISE_BREW_TAP_COMMIT", "fixture")
+                    .env("MISE_BREW_MACOS_VERSION", "26")
+                    .env("MISE_BREW_OS", "macos")
+                    .env("MISE_BREW_ARCH", cpu)
+                    .with_sandbox(metadata_sandbox()?);
+                runner.apply_sandbox().await?;
+                let metadata: serde_json::Value = serde_json::from_str(&runner.read().await?)?;
+                assert_eq!(
+                    metadata["url"],
+                    format!("https://example.invalid/widget-1.2.3{suffix}.dmg"),
+                    "{stanza:?} on {cpu}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn metadata_evaluation_is_fully_sandboxed() {
         let config = metadata_sandbox().unwrap();
