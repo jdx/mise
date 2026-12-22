@@ -31,6 +31,11 @@ assert_succeed "mise bootstrap plan"
 assert_succeed "mise env"
 assert_fail "test -e '$runs'"
 
+# nor does a dry run given to `bootstrap` itself
+assert_contains "mise bootstrap --dry-run files apply --yes" "echo one >>$runs"
+assert_fail "test -e '$runs'"
+assert_fail "test -e ~/on-change/one"
+
 # a failing command leaves what it did not finish pending
 assert_fail "mise bootstrap files apply --yes" "on_change command failed"
 assert "cat ~/on-change/two" "two"

@@ -563,6 +563,13 @@ impl BootstrapAccountsStatus {
 }
 
 impl BootstrapFiles {
+    /// `mise bootstrap --dry-run files apply`
+    pub(super) fn set_dry_run(&mut self) {
+        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
+            apply.dry_run = true;
+        }
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFilesCommands::Apply(command) => command.run().await,
@@ -577,6 +584,8 @@ impl BootstrapFilesApply {
     }
 
     async fn run_inner(self) -> Result<()> {
+        // read before this command takes its config
+        let pending_on_change = system::on_change::snapshot();
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let (files, directories, not_inspected) = if self.dry_run {
@@ -639,6 +648,7 @@ impl BootstrapFilesApply {
             &report,
             self.dry_run,
             super::bootstrap_hooks_enabled(),
+            &pending_on_change,
         )
         .await?;
         if let Some(services) = &mut services {

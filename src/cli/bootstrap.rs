@@ -573,6 +573,8 @@ impl Bootstrap {
     }
 
     async fn run_with_notices(mut self) -> Result<()> {
+        // read as early as this command can, ahead of a config another apply may outdate
+        let pending_on_change = system::on_change::snapshot();
         // `--from` and `--adopt` hand the flag to the full run they start in the
         // checkout, so only a subcommand can't use it.
         if self.prompt_vars && self.command.is_some() {
@@ -664,6 +666,7 @@ impl Bootstrap {
                     Commands::Ssh(BootstrapSsh {
                         command: BootstrapSshCommands::Apply(apply),
                     }) => apply.dry_run = true,
+                    Commands::Files(files) => files.set_dry_run(),
                     _ => {}
                 }
             }
@@ -683,7 +686,7 @@ impl Bootstrap {
             Config::reset().await?;
         }
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
-        let mut result = self.run_phases().await;
+        let mut result = self.run_phases(pending_on_change).await;
         if !system::bootstrap_user::running_as_user() {
             // a sudo grant an interrupted `bootstrap remote --initial-user`
             // run could not remove goes at the end, however the run went: it
@@ -736,7 +739,7 @@ impl Bootstrap {
 
     /// Every bootstrap part in order. Returns what ran for the generation
     /// record; declined prompts end the run early with a note.
-    async fn run_phases(&self) -> Result<Summary> {
+    async fn run_phases(&self, pending_on_change: system::on_change::Snapshot) -> Result<Summary> {
         let mut config = checked(Config::get().await?)?;
         let mut hooks = system::hooks_from_config(&config);
         let skip = self.skip_parts();
@@ -797,7 +800,7 @@ impl Bootstrap {
         // the files phases run `on_change` only when they have entries, so drop
         // the pending commands of removed declarations here
         if files_enabled && !self.dry_run {
-            system::on_change::forget_undeclared_entries(&config);
+            system::on_change::forget_undeclared_entries(&config, &pending_on_change);
         }
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
@@ -1009,6 +1012,7 @@ impl Bootstrap {
                     &report,
                     self.dry_run,
                     bootstrap_hooks_enabled(),
+                    &pending_on_change,
                 )
                 .await?;
                 notified_services.extend(report.notified_services);
@@ -1112,6 +1116,7 @@ impl Bootstrap {
                     &report,
                     self.dry_run,
                     bootstrap_hooks_enabled(),
+                    &pending_on_change,
                 )
                 .await?;
                 notified_services.extend(report.notified_services);

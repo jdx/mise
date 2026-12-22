@@ -56,6 +56,17 @@ struct Stored {
 
 type Pending = BTreeMap<Entry, String>;
 
+/// What was pending when this command started.
+///
+/// Only those are retried or pruned. A later write belongs to an apply running
+/// meanwhile, whose config may be newer than the one loaded here.
+pub struct Snapshot(Pending);
+
+/// Take a [`Snapshot`], as early in the command as possible.
+pub fn snapshot() -> Snapshot {
+    Snapshot(read(&default_path()))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Where [`default_path`] points in this test thread.
@@ -125,6 +136,7 @@ pub async fn run(
     report: &ApplyReport,
     dry_run: bool,
     enabled: bool,
+    before: &Snapshot,
 ) -> Result<()> {
     if report.declined {
         return Ok(());
@@ -134,14 +146,16 @@ pub async fn run(
         return Ok(());
     }
     if !dry_run {
-        forget_undeclared(config, &path);
+        forget_undeclared(config, &path, before);
     }
+    let mut pending = read_after_writes(&path, dry_run);
+    pending.retain(|entry, id| before.0.get(entry) == Some(id));
     let due = due(
         files,
         directories,
         &report.changed,
         report.recorded.as_deref(),
-        &read_after_writes(&path, dry_run),
+        &pending,
     );
     if due.is_empty() {
         return Ok(());
@@ -317,11 +331,16 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
 ///
 /// [`run`] does this, and `mise bootstrap` also does it when neither files
 /// phase has an entry left to apply.
-pub fn forget_undeclared_entries(config: &Config) {
-    forget_undeclared(config, &default_path());
+pub fn forget_undeclared_entries(config: &Config, before: &Snapshot) {
+    forget_undeclared(config, &default_path(), before);
 }
 
-fn forget_undeclared(config: &Config, path: &Path) {
+fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
+    // a `[bootstrap.repeat]` block that does not expand declares nothing, which
+    // is not the same as its entries having been removed
+    if crate::repeat::check(config).is_err() {
+        return;
+    }
     let mut loaded = BTreeSet::new();
     let mut declared = BTreeSet::new();
     for config_files in config.bootstrap_config_maps() {
@@ -355,7 +374,11 @@ fn forget_undeclared(config: &Config, path: &Path) {
         }
     }
     update(path, |pending| {
-        pending.retain(|entry, _| !loaded.contains(&entry.config) || declared.contains(entry));
+        pending.retain(|entry, id| {
+            before.0.get(entry) != Some(id)
+                || !loaded.contains(&entry.config)
+                || declared.contains(entry)
+        });
     });
 }
 
@@ -372,21 +395,20 @@ fn read_after_writes(path: &Path, dry_run: bool) -> Pending {
 
 /// The record, or none when there is no record or it cannot be read.
 fn read(path: &Path) -> Pending {
-    let record = match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|err| {
-            warn!(
-                "on_change: ignoring {}, which could not be read: {err}",
-                path.display()
-            );
-            Record::default()
-        }),
+    load(path).unwrap_or_else(|err| {
+        warn!("on_change: ignoring {}: {err:#}", path.display());
+        Pending::new()
+    })
+}
+
+/// The record, or none when there is no record.
+fn load(path: &Path) -> Result<Pending> {
+    let record: Record = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).wrap_err("it could not be parsed")?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Record::default(),
-        Err(err) => {
-            warn!("on_change: could not read {}: {err}", path.display());
-            Record::default()
-        }
+        Err(err) => return Err(err).wrap_err("it could not be read"),
     };
-    record
+    Ok(record
         .pending
         .into_iter()
         .map(|stored| {
@@ -396,7 +418,7 @@ fn read(path: &Path) -> Pending {
             };
             (entry, stored.id)
         })
-        .collect()
+        .collect())
 }
 
 fn lock(path: &Path) -> Result<fslock::LockFile> {
@@ -417,7 +439,8 @@ fn update(path: &Path, change: impl FnOnce(&mut Pending)) {
 
 /// Change the record at `path`, whose lock the caller holds.
 fn change_locked(path: &Path, change: impl FnOnce(&mut Pending)) -> Result<()> {
-    let mut pending = read(path);
+    // an error leaves the file alone, rather than replacing what it holds
+    let mut pending = load(path)?;
     change(&mut pending);
     if pending.is_empty() {
         if path.exists() {
@@ -501,5 +524,8 @@ mod tests {
         let path = dir.path().join("pending.toml");
         std::fs::write(&path, "not = [toml").unwrap();
         assert!(read(&path).is_empty());
+        // and is never written over, so nothing changes without a record
+        assert!(record(&path, &[entry("/etc/a")]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
     }
 }

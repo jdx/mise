@@ -418,7 +418,8 @@ before the reloads and restarts that `notify` asks for. In
 Entries that list the same command run it once per phase, and once in
 `mise bootstrap files apply`, which applies both phases together. Where entries list
 several commands, the order within each list is kept, so `["a", "reload"]` and
-`["b", "reload"]` run `a`, `b`, then `reload`. A command that removes a unit or
+`["b", "reload"]` run `a`, `b`, then `reload`. Lists that put the same commands
+in opposite orders cannot both be kept, and each command still runs once. A command that removes a unit or
 rule can use the same key on a `state = "absent"` entry.
 
 A command stays pending until it succeeds. mise records the entry in its state
