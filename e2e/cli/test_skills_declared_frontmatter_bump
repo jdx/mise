@@ -84,7 +84,7 @@ for path in skills/pdf 'skills/*'; do
   touch released
   cd "$HOME/project${#path}" || exit 1
   mise cache clear
-  assert_contains "mise skills upgrade --bump 2>&1" 'skill pdf: upstream changed `description`'
+  assert "mise skills upgrade --bump 2>&1 | grep -c 'skill pdf: upstream changed'" "1"
   cd - >/dev/null || exit 1
 done
 
@@ -95,6 +95,6 @@ for path in skills/pdf 'skills/*'; do
   assert_contains "cat mise.toml" 'version = "2"'
   sed -i.bak 's/^version = .*/version = "1"/' mise.toml
   assert_succeed "mise install"
-  assert_contains "mise skills upgrade --bump 2>&1" 'skill pdf: upstream changed `description`'
+  assert "mise skills upgrade --bump 2>&1 | grep -c 'skill pdf: upstream changed'" "1"
   cd - >/dev/null || exit 1
 done
