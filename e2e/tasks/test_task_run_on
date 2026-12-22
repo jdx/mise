@@ -16,7 +16,7 @@ mise_bin=$(command -v mise)
 cat >fakebin/ssh <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$SSH_LOG"
-unset MODE LOCAL_ONLY
+unset MODE LOCAL_ONLY MISE_DEPS_AUTO
 while test "$#" -gt 0; do
   case "$1" in
   -o | -p | -i | -S)
@@ -345,6 +345,22 @@ ln -s ../private linked
 assert_fail_contains "mise run --on box through-link 2>&1" "is reached through a link that leaves"
 assert_fail_contains "mise run --on box linked-dir 2>&1" "is a link that leaves"
 assert_empty "cat $ssh_log"
+
+# Whether the [deps] providers run is decided on this machine: MISE_DEPS_AUTO set
+# here wins over the project's deps.auto, which the host also reads.
+sed -i 's/^experimental = true$/&\ndeps.auto = false/' mise.toml
+cat >>mise.toml <<EOF
+
+[deps.marker]
+auto = true
+run = "echo ran >>$PWD/../deps-ran"
+EOF
+assert_succeed "mise run --on box --force build"
+assert_fail "test -e ../deps-ran"
+assert_succeed "MISE_DEPS_AUTO=true mise run --on box --force build"
+# once here and once on the host
+assert "cat ../deps-ran" "ran
+ran"
 
 # The feature is experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --on box build 2>&1" "experimental"

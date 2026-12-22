@@ -1651,8 +1651,10 @@ impl Run {
         if !self.skip_deps {
             self.skip_deps = Settings::get().task.skip_depends;
         }
-        // Set here, not where providers run, so `--on` passes it to the host.
-        if !self.no_deps {
+        // Set here, not where providers run, so `--on` passes it to the host. There
+        // this machine's decision stands: it sends `--no-deps` or wants providers run,
+        // and the host does not see a `MISE_DEPS_AUTO` that was set here.
+        if !self.no_deps && !self.remote_worker {
             self.no_deps = !Settings::get().deps.auto;
         }
 
