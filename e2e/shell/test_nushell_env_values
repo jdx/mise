@@ -40,3 +40,4 @@ script = "print reset,NUMBERLIKE,changed"
 TOML
 assert "nu -n $HOME/check.nu 2>/dev/null" '{"values":["001","true","","red,blue","say \"hi\"","one\nset,INJECTED,no","one\r\ntwo","a,b"],"injected":false}'
 assert_contains "nu -n $HOME/check.nu 2>&1" "skipped output that is not an environment change"
+assert_not_contains "nu -n $HOME/check.nu 2>&1" "print reset"

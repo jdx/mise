@@ -10,7 +10,7 @@ def "parse vars" [] {
   )
   let skipped = ($lines | where {|l| ($l.op | is-empty) and ($l.other | is-not-empty) } | get other)
   if ($skipped | is-not-empty) {
-    print -e $"mise: skipped output that is not an environment change:\n($skipped | str join (char newline))"
+    print -e $"mise: skipped output that is not an environment change; lines: ($skipped | length)"
   }
   $lines
   | where {|l| $l.op | is-not-empty }
