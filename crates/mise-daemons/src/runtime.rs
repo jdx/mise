@@ -348,6 +348,39 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
     });
 }
 
+/// Saves the releases that registering `mine` caused in other roots. Which root
+/// had an ID last is only known while the new owner still declares it, so
+/// working it out again later is too late. A root in use by another process is
+/// skipped; that process reads this registration itself.
+fn save_handoffs(base: &Path, mine: &Path) {
+    let entries = std::fs::read_dir(base).into_iter().flatten().flatten();
+    for dir in entries.map(|entry| entry.path()) {
+        if dir == mine || !dir.join("state.json").is_file() {
+            continue;
+        }
+        if let Err(err) = save_handoff(base, &dir) {
+            debug!(
+                "cannot save released daemon IDs in {}: {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
+fn save_handoff(base: &Path, dir: &Path) -> Result<()> {
+    let Some(_lock) = super::ProjectLock::try_acquire(dir)? else {
+        return Ok(());
+    };
+    let path = dir.join("state.json");
+    let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let released = state.claimed.clone();
+    disown_claimed(base, dir, &mut state);
+    if state.claimed != released {
+        write_if_changed(&path, &serde_json::to_vec_pretty(&state)?)?;
+    }
+    Ok(())
+}
+
 /// The names the other roots of a namespace hold.
 #[derive(Default)]
 struct Holders {
@@ -739,7 +772,9 @@ impl Runtime {
             }
             // What runs under an ID this root has registered and another has
             // released is this root's own daemon.
-            if is_taken_over(&other, other_daemon, &registered) {
+            if claim_daemon(name) == other_daemon
+                && is_taken_over(&other, other_daemon, &registered)
+            {
                 continue;
             }
             let id = other
@@ -1114,6 +1149,7 @@ impl Runtime {
             &state_dir(root).join("state.json"),
             &serde_json::to_vec_pretty(&state)?,
         )?;
+        save_handoffs(&mise_util::dirs::STATE.join("daemons"), &state_dir(root));
         Ok((state, lock))
     }
 
@@ -1667,6 +1703,39 @@ mod tests {
         disown_claimed(&base, &dir, &mut gone);
         assert_eq!(gone.ids, ["shop/kept", "shop/elsewhere"]);
         assert_eq!(gone.claimed, ["shop/own", "shop/moved"]);
+    }
+
+    #[test]
+    fn a_handoff_is_saved_before_the_new_owner_drops_the_declaration() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let root = |name: &str, config: &str| {
+            let root = temp.path().join(name);
+            let dir = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("pitchfork.toml"), config).unwrap();
+            let state = State {
+                root,
+                namespace: "shop".into(),
+                ids: vec!["shop/db".into()],
+                ..State::default()
+            };
+            std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            (dir, state)
+        };
+        let (api, _) = root("api", "");
+        let (web, _) = root("web", "[daemons.db]\n");
+
+        save_handoffs(&base, &web);
+        let saved = std::fs::read(api.join("state.json")).unwrap();
+        let saved: State = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved.claimed, ["shop/db"]);
+
+        std::fs::write(web.join("pitchfork.toml"), "").unwrap();
+        let mut state = saved;
+        disown_claimed(&base, &api, &mut state);
+        assert_eq!(state.claimed, ["shop/db"]);
     }
 
     #[test]
