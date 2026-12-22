@@ -82,6 +82,10 @@ it and shares one proxy project name, as in `http://api.shop.localhost`. Each
 daemon still runs from its own project directory. A parent config above the git
 repository is not registered; each project then registers its own directory.
 
+Entering one such project starts only its own `auto = ["start"]` daemons, not
+those of the other projects in the namespace. mise starts them, so they do not
+start from pitchfork's shell hook alone; activate mise in your shell.
+
 pitchfork 2.39.0 and older cannot move a namespace that is already registered to
 another directory. A project that older mise registered keeps working where it
 is, and mise warns that you need a newer pitchfork before the other projects in

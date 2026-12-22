@@ -261,7 +261,70 @@ pub fn read_state(root: &Path) -> Result<State> {
             ..State::default()
         });
     }
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let mut state = serde_json::from_slice(&std::fs::read(path)?)?;
+    disown_claimed(
+        &mise_util::dirs::STATE.join("daemons"),
+        &state_dir(root),
+        &mut state,
+    );
+    Ok(state)
+}
+
+/// The daemon names in the configuration last generated into a state directory.
+fn declared_names(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(dir.join("pitchfork.toml"))
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+        .and_then(|mut config| config.remove("daemons"))
+        .and_then(|daemons| match daemons {
+            toml::Value::Table(daemons) => {
+                Some(daemons.into_iter().map(|(name, _)| name).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Lets go of the IDs a root retired whose name another root of the namespace
+/// now declares. Roots can share a namespace, so such an ID names the other
+/// root's daemon, and stopping it from here would stop that one. A root whose
+/// directory is gone declares nothing.
+pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
+    let declared = if state.root.is_dir() {
+        declared_names(mine)
+    } else {
+        BTreeSet::new()
+    };
+    let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    let retired: BTreeSet<String> = state
+        .ids
+        .iter()
+        .map(|id| name(id))
+        .filter(|name| !declared.contains(name))
+        .collect();
+    // The common case, which reads no other project's state.
+    if retired.is_empty() {
+        return;
+    }
+    let claimed: BTreeSet<String> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| dir != mine)
+        .filter(|dir| {
+            std::fs::read(dir.join("state.json"))
+                .ok()
+                .and_then(|content| serde_json::from_slice::<State>(&content).ok())
+                .is_some_and(|other| other.namespace == state.namespace && other.root.is_dir())
+        })
+        .flat_map(|dir| declared_names(&dir))
+        .filter(|name| retired.contains(name))
+        .collect();
+    state.ids.retain(|id| !claimed.contains(&name(id)));
+    state
+        .ports
+        .retain(|key, _| !claimed.contains(claim_daemon(key)));
 }
 
 /// Fail before registering configuration when another project root on this
@@ -1186,6 +1249,15 @@ fn is_move_refusal(error: &str) -> bool {
         .contains("conflicts with namespace")
 }
 
+/// Pitchfork starts every `auto = ["start"]` daemon it can see from a shell's
+/// directory, which under a registration shared with sibling projects includes
+/// theirs. mise starts such a root's own daemons itself instead.
+fn without_auto_start(table: &mut toml::Table) {
+    if let Some(auto) = table.get_mut("auto").and_then(toml::Value::as_array_mut) {
+        auto.retain(|value| value.as_str() != Some("start"));
+    }
+}
+
 /// `named_depends` says whether the pitchfork that reads the file accepts
 /// `{ id, as }` entries in `depends`; when it does not they are written as IDs.
 pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<String> {
@@ -1252,6 +1324,7 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
         }
         if !state.dir.as_os_str().is_empty() {
             anchor_paths(&mut table, &state.root);
+            without_auto_start(&mut table);
         }
         daemons.insert(daemon.name.clone(), toml::Value::Table(table));
     }
@@ -1382,6 +1455,54 @@ fn schema_accepts_argv_run(schema: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_id_another_root_declares_is_let_go() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("daemons");
+        let root = |name: &str, namespace: &str, declared: &[&str]| {
+            let root = temp.path().join(name);
+            let dir = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let daemons: String = declared
+                .iter()
+                .map(|daemon| format!("[daemons.{daemon}]\nrun = \"true\"\n"))
+                .collect();
+            std::fs::write(dir.join("pitchfork.toml"), daemons).unwrap();
+            let state = State {
+                root,
+                namespace: namespace.into(),
+                ids: ["own", "moved", "kept", "elsewhere"]
+                    .map(|daemon| format!("{namespace}/{daemon}"))
+                    .into(),
+                ..State::default()
+            };
+            std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            (dir, state)
+        };
+        let (dir, state) = root("api", "shop", &["own"]);
+        root("web", "shop", &["moved"]);
+        root("other", "another", &["elsewhere"]);
+
+        let mut current = state.clone();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.ids, ["shop/own", "shop/kept", "shop/elsewhere"]);
+
+        // Once its directory is gone it no longer declares anything.
+        root("twin", "shop", &["own"]);
+        std::fs::remove_dir(&state.root).unwrap();
+        let mut gone = state.clone();
+        disown_claimed(&base, &dir, &mut gone);
+        assert_eq!(gone.ids, ["shop/kept", "shop/elsewhere"]);
+    }
+
+    #[test]
+    fn a_shared_registration_leaves_starting_to_mise() {
+        let mut table: toml::Table = toml::from_str(r#"auto = ["start", "stop"]"#).unwrap();
+        without_auto_start(&mut table);
+        assert_eq!(table["auto"], toml::Value::Array(vec!["stop".into()]));
+    }
 
     #[test]
     fn a_bound_loopback_port_is_taken() {

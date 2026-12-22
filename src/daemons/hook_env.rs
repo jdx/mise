@@ -81,8 +81,11 @@ pub async fn emit(
             continue;
         }
         match share(config, &root, &wanted, force).await {
-            Ok(Shared::Join(bin)) => {
+            Ok(Shared::Join(bin, ids)) => {
                 output.push_str(&session_command(&bin, &root, pid, true));
+                if !ids.is_empty() {
+                    output.push_str(&start_command(&bin, &root, &ids));
+                }
                 joined.insert(root.clone());
                 next.roots.insert(root, bin);
             }
@@ -153,15 +156,19 @@ pub async fn emit(
                 .map(|daemon| daemon.name.clone())
                 .collect();
             // Only this project's own roots reach here, so it owns the profile.
-            let (_state, _lock) = runtime
+            let (state, _lock) = runtime
                 .prepare(&root, &scoped_set, force, true, &auto_start)
                 .await?;
-            Ok::<_, eyre::Report>(runtime.bin)
+            let ids = unjoined_ids(&scoped_set, &state);
+            Ok::<_, eyre::Report>((runtime.bin, ids))
         }
         .await;
         match result {
-            Ok(bin) => {
+            Ok((bin, ids)) => {
                 output.push_str(&session_command(&bin, &root, pid, true));
+                if !ids.is_empty() {
+                    output.push_str(&start_command(&bin, &root, &ids));
+                }
                 next.roots.insert(root, bin);
             }
             Err(err) => {
@@ -215,7 +222,8 @@ fn shared_roots(set: &DaemonSet) -> BTreeMap<PathBuf, BTreeSet<String>> {
 /// How a worktree's shell takes part in its main checkout's daemons.
 enum Shared {
     /// As a shell in the main checkout does.
-    Join(PathBuf),
+    /// The IDs are those pitchfork does not start on joining, which mise does.
+    Join(PathBuf, Vec<String>),
     /// Joining would also start daemons the worktree does not share, so only
     /// these IDs are started.
     Start(PathBuf, Vec<String>),
@@ -258,9 +266,10 @@ async fn share(
     let mut up = IndexMap::from([(root.to_path_buf(), start.iter().cloned().collect())]);
     super::tasks::expand_wanted(config, &mut up).await?;
     let up: Vec<String> = up[root].iter().cloned().collect();
-    let (bin, namespace) = register(&scoped, root, &needed, &up, force).await?;
+    let (bin, state) = register(&scoped, root, &needed, &up, force).await?;
+    let namespace = &state.namespace;
     Ok(if join {
-        Shared::Join(bin)
+        Shared::Join(bin, unjoined_ids(&set, &state))
     } else {
         let ids = start
             .iter()
@@ -271,14 +280,14 @@ async fn share(
 }
 
 /// Register another root's daemons with pitchfork, checking the ones `needed`
-/// here. Returns the pitchfork to use and the root's namespace.
+/// here. Returns the pitchfork to use and the registration's state.
 async fn register(
     scoped: &Arc<Config>,
     root: &Path,
     needed: &[String],
     start: &[String],
     force: bool,
-) -> Result<(PathBuf, String)> {
+) -> Result<(PathBuf, runtime::State)> {
     // The root's whole set: its generated configuration is rewritten whole, so
     // registering only what is needed would drop its other daemons.
     let set = scoped.daemons()?.for_root(root);
@@ -303,7 +312,20 @@ async fn register(
     .map(|daemon| daemon.name.clone())
     .collect();
     let (state, _lock) = runtime.prepare(root, &set, force, false, &starting).await?;
-    Ok((runtime.bin, state.namespace))
+    Ok((runtime.bin, state))
+}
+
+/// The auto-start daemons of a root registered at an ancestor directory, whose
+/// generated configuration leaves starting them to mise.
+fn unjoined_ids(set: &crate::daemons::DaemonSet, state: &runtime::State) -> Vec<String> {
+    if state.dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    set.daemons
+        .values()
+        .filter(|daemon| daemon.auto_starts())
+        .map(|daemon| format!("{}/{}", state.namespace, daemon.name))
+        .collect()
 }
 
 fn start_command(bin: &Path, root: &Path, ids: &[String]) -> String {

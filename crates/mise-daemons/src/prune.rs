@@ -234,7 +234,10 @@ pub fn scan(base: &Path) -> Result<Vec<Entry>> {
             }
         };
         match serde_json::from_slice::<State>(&bytes) {
-            Ok(state) => entries.push(Entry { dir, state }),
+            Ok(mut state) => {
+                super::runtime::disown_claimed(base, &dir, &mut state);
+                entries.push(Entry { dir, state });
+            }
             Err(err) => warn!(
                 "cannot understand {}, so it will not be pruned: {err}",
                 display_path(&path)
