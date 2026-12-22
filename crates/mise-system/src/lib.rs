@@ -827,9 +827,12 @@ fn prune_declarations_from_config_files(
         let mut file_taps = brew_taps.clone();
         file_taps.extend(brew_taps_from_config_files(&file));
         // a skip is read alone like the rest of its file, but names what the
-        // entry below it in the current hierarchy does
-        let below = current.get_index_of(path).map_or(0, |index| index + 1);
-        let below = merge_package_configs(current.values().skip(below));
+        // entry below it in the current hierarchy does. A tracked file outside
+        // that hierarchy takes nothing from it: its skip keeps its own key.
+        let below = current
+            .get_index_of(path)
+            .map(|index| merge_package_configs(current.values().skip(index + 1)))
+            .unwrap_or_default();
         let (mut by_mgr, file_options) = package_requests_collecting(
             &file,
             &file_taps,
@@ -2784,7 +2787,14 @@ fn packages_from_specs_with_config_files(
     let brew_adopt = brew_adopt_from_config_files(config_files);
     #[cfg(unix)]
     let brew_homebrew_metadata = brew_homebrew_metadata_from_config_files(config_files);
-    let package_configs = package_configs_from_config_files(config_files);
+    // naming a package installs it, so a skip does not hide how it is declared
+    let package_configs: IndexMap<String, PackageTomlConfig> = config_files
+        .values()
+        .rev()
+        .filter_map(|cf| cf.bootstrap_config())
+        .flat_map(|sys| sys.packages)
+        .filter(|(_, package)| !package.is_skip())
+        .collect();
     let mut snap_options = BTreeMap::new();
     #[cfg(unix)]
     let mut cask_adopt = BTreeSet::new();
@@ -3769,24 +3779,64 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     #[cfg(unix)]
     #[test]
     fn prune_keeps_the_names_a_minimal_skip_inherits() -> Result<()> {
+        // a name for every manager, so whichever this host has resolves it
+        let names = r#"names = { apt = "libssl-dev", dnf = "libssl-dev", pacman = "libssl-dev", apk = "libssl-dev", brew = "libssl-dev" }"#;
+        let base = format!("[bootstrap.packages]\nssl = {{ state = \"absent\", {names} }}\n");
         let (_dir, files) = config_map_from_toml(&[
             (
                 "local.toml",
-                "[bootstrap.packages]\nssl = { skip = true }\n\"apt:jq\" = \"latest\"\n",
+                "[bootstrap.packages]\nssl = { skip = true }\n",
+            ),
+            ("base.toml", &base),
+        ])?;
+        let tracked = ConfigMap::default();
+        let managers = ["apt", "dnf", "pacman", "apk", "brew"];
+        let mut declared = prune_declarations_from_config_files(&files, &tracked, &managers)?;
+        let kept: Vec<String> = managers
+            .iter()
+            .flat_map(|manager| declared.take(manager))
+            .map(|request| request.name)
+            .collect();
+        assert_eq!(kept, vec!["libssl-dev"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_skip_takes_no_names_from_the_current_project() -> Result<()> {
+        let names = r#"names = { apt = "gojq", dnf = "gojq", pacman = "gojq", apk = "gojq", brew = "gojq" }"#;
+        let project = format!("[bootstrap.packages]\njq = {{ state = \"absent\", {names} }}\n");
+        let (_dir, current) = config_map_from_toml(&[("project.toml", &project)])?;
+        let (_other, tracked) = config_map_from_toml(&[(
+            "other.toml",
+            "[bootstrap.packages]\njq = { skip = true }\n",
+        )])?;
+        let managers = ["apt", "dnf", "pacman", "apk", "brew"];
+        let mut declared = prune_declarations_from_config_files(&current, &tracked, &managers)?;
+        let kept: Vec<String> = managers
+            .iter()
+            .flat_map(|manager| declared.take(manager))
+            .map(|request| request.name)
+            .collect();
+        assert_eq!(kept, vec!["jq"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_package_keeps_the_declaration_a_skip_replaces() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[
+            (
+                "local.toml",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true }\n",
             ),
             (
                 "base.toml",
-                "[bootstrap.packages]\nssl = { state = \"absent\", names = { apt = \"libssl-dev\" } }\n",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { cask = \"figma\" }\n",
             ),
         ])?;
-        let tracked = ConfigMap::default();
-        let mut declared = prune_declarations_from_config_files(&files, &tracked, &["apt"])?;
-        assert!(
-            declared
-                .take("apt")
-                .iter()
-                .any(|request| request.name == "libssl-dev")
-        );
+        let specs = ["macos-app:figma".to_string()];
+        assert!(packages_from_specs_with_config_files(&specs, &files).is_ok());
         Ok(())
     }
 
