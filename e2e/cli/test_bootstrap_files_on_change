@@ -123,3 +123,48 @@ on_change = "echo '{{ repeat.item.value }}' >>$runs"
 EOF
 assert_succeed "mise bootstrap files apply --yes"
 assert "cat '$runs'" "{{ config_root }}"
+
+# a repeat block that does not expand keeps only its own file's pending commands
+rm -f "$runs"
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/dropped"]
+content = "dropped"
+on_change = "false"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+mkdir -p ~/.config/mise/conf.d
+cat <<EOF >~/.config/mise/conf.d/broken.toml
+[bootstrap.repeat.broken]
+for_each = [{ value = "x" }]
+
+[bootstrap.repeat.broken.files."~/on-change/{{ repeat.item.nope }}"]
+content = "x"
+EOF
+printf '[bootstrap.files."~/on-change/quiet"]\ncontent = "quiet"\n' >mise.toml
+assert_succeed "mise bootstrap files apply --yes"
+rm ~/.config/mise/conf.d/broken.toml
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/dropped"]
+content = "dropped"
+on_change = "echo dropped >>$runs"
+EOF
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# a pending command waits while its permissions-only target is left alone
+rm -f "$runs"
+echo kept >"$HOME/on-change/perms"
+chmod 600 "$HOME/on-change/perms"
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/perms"]
+mode = "0644"
+on_change = "test -e $PWD/ready && echo perms >>$runs"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+rm "$HOME/on-change/perms"
+touch ready
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+echo kept >"$HOME/on-change/perms"
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "perms"

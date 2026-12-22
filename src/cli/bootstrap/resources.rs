@@ -580,12 +580,17 @@ impl BootstrapFiles {
 
 impl BootstrapFilesApply {
     async fn run(self) -> Result<()> {
-        OperationScope::wrap("bootstrap files apply", self.dry_run, self.run_inner()).await
+        // read before anything loads the config, which opening the scope does
+        let pending_on_change = system::on_change::snapshot();
+        OperationScope::wrap(
+            "bootstrap files apply",
+            self.dry_run,
+            self.run_inner(pending_on_change),
+        )
+        .await
     }
 
-    async fn run_inner(self) -> Result<()> {
-        // read before this command takes its config
-        let pending_on_change = system::on_change::snapshot();
+    async fn run_inner(self, pending_on_change: system::on_change::Snapshot) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let (files, directories, not_inspected) = if self.dry_run {

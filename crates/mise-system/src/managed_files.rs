@@ -174,9 +174,18 @@ pub struct ApplyReport {
     pub(crate) recorded: Option<String>,
     /// The prompt was declined, so nothing changed.
     pub(crate) declined: bool,
+    /// The entries with `on_change` whose target this apply reported and left.
+    pub(crate) skipped: Vec<crate::on_change::Entry>,
 }
 
 impl ApplyReport {
+    fn skip_on_change(&mut self, path: &Path, origin: &ResourceOrigin) {
+        self.skipped.push(crate::on_change::Entry {
+            config: origin.config.clone(),
+            path: path.to_path_buf(),
+        });
+    }
+
     fn note_on_change(&mut self, path: &Path, origin: &ResourceOrigin, on_change: &OnChange) {
         if !on_change.commands.is_empty() {
             self.changed.push(crate::on_change::Entry {
@@ -1729,6 +1738,7 @@ pub(crate) fn apply_labeled(
                 "not setting permissions on {}: it is absent; its content is not managed by mise",
                 file.path.display()
             );
+            report.skip_on_change(&file.path, &file.origin);
             continue;
         }
         let resource = file.plan()?;
@@ -1746,6 +1756,7 @@ pub(crate) fn apply_labeled(
                 "not setting permissions on {}: {reason}",
                 file.path.display()
             );
+            report.skip_on_change(&file.path, &file.origin);
             continue;
         }
         if let Some(action) = file.operation()? {

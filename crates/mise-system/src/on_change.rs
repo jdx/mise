@@ -149,7 +149,8 @@ pub async fn run(
         forget_undeclared(config, &path, before);
     }
     let mut pending = read_after_writes(&path, dry_run);
-    pending.retain(|entry, id| before.0.get(entry) == Some(id));
+    // a target the writer left alone is not known to be as declared
+    pending.retain(|entry, id| before.0.get(entry) == Some(id) && !report.skipped.contains(entry));
     let due = due(
         files,
         directories,
@@ -336,17 +337,16 @@ pub fn forget_undeclared_entries(config: &Config, before: &Snapshot) {
 }
 
 fn forget_undeclared(config: &Config, path: &Path, before: &Snapshot) {
-    // a `[bootstrap.repeat]` block that does not expand declares nothing, which
-    // is not the same as its entries having been removed
-    if crate::repeat::check(config).is_err() {
-        return;
-    }
     let mut loaded = BTreeSet::new();
     let mut declared = BTreeSet::new();
     for config_files in config.bootstrap_config_maps() {
         for cf in config_files.values() {
             let config = cf.get_path().to_path_buf();
-            if crate::host::safe_mode_ignores_bootstrap(&config) {
+            // a `[bootstrap.repeat]` block that does not expand declares nothing,
+            // which is not the same as its entries having been removed
+            if crate::host::safe_mode_ignores_bootstrap(&config)
+                || cf.check_bootstrap_config().is_err()
+            {
                 continue;
             }
             if let Some(bootstrap) = cf.bootstrap_config() {

@@ -431,6 +431,9 @@ commands that are safe to repeat. A run that stops before it writes the file
 can leave the command pending too. If mise cannot write the record, the apply
 fails before changing any file.
 
+A [`notify`](#restart-a-service-after-a-change) reload or restart does not wait for these
+commands: a `mise bootstrap services apply` run after one fails still sends it.
+
 The record holds the entry's path and config file, not the command. A later run
 uses the command the config declares then, so you can correct a command that
 failed, and removing `on_change` or the entry drops it.
