@@ -97,10 +97,11 @@ watch = ["~/.local/share/mise/installs/github-acme-my-server/latest"]
 restarts the daemon when it does. This needs pitchfork 2.39 or later, with its
 supervisor running, for example as the user service above.
 
-The watched path is `latest` inside the tool's directory under `installs/`,
-which is named after the tool with `:` and `/` turned into `-`. That holds in
-both [install layouts](/dev-tools/install-layout.html), so do not build the path
-from [`mise where`](/cli/where.html), which can print a directory elsewhere. To
+The watched path is `latest` inside the tool's directory under `installs/`. That
+directory's name comes from the tool name but does not always match it, so list
+`~/.local/share/mise/installs/` to find yours. Do not build the path from
+[`mise where`](/cli/where.html), which can print a directory elsewhere with the
+[identity install layout](/dev-tools/install-layout.html). To
 run a command each time the new process is ready, use pitchfork's
 [`on_ready` hook](https://pitchfork.jdx.dev/guides/lifecycle-hooks#on_ready).
 
