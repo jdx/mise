@@ -1362,9 +1362,9 @@ impl Bootstrap {
             let activations = dry_run_config_files
                 .as_ref()
                 .map(|files| {
-                    system::shell_activation_from_config_files(&system::bootstrap_host::view_map(
-                        files,
-                    ))
+                    system::shell_activation_from_config_files(
+                        &system::bootstrap_host::view_map_of(&config, files),
+                    )
                 })
                 .unwrap_or_else(|| system::shell_activation_from_config(&config));
             if activations.is_empty() {

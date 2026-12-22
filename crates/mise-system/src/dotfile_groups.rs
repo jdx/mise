@@ -298,9 +298,17 @@ fn expand_group(
     let root = group_root(group.root.as_deref().unwrap_or(name));
     // a template target is rendered as a variant's is, so the tree, its
     // entries, and what the group records all use the rendered directory
+    // where this group deploys depends on vars that are not in effect yet
+    if group
+        .target
+        .as_deref()
+        .is_some_and(files::unknown_until_in_effect)
+    {
+        return Ok((vec![], vec![]));
+    }
     let target_raw = match group.target {
         Some(target) => files::render_group_target(&target, origin, vars).inspect_err(|err| {
-            if target.contains("vars") {
+            if files::template_reads_vars(&target) {
                 files::record_template_error(
                     Some(name),
                     format!(

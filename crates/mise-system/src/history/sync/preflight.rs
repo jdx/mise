@@ -107,7 +107,13 @@ pub(super) fn prospective(
         exclude: excludes,
         ..Default::default()
     };
-    declarations.add_requests(requests);
+    // a templated source claims its target above and names no file to require
+    declarations.add_requests(
+        requests
+            .into_iter()
+            .filter(|request| !crate::files::has_unrendered_source(request))
+            .collect::<Vec<_>>(),
+    );
     let mut overlay = std::collections::BTreeMap::new();
     let selected = super::super::select::active_environments();
     for (path, object) in &incoming {

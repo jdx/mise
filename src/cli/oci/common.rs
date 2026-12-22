@@ -99,9 +99,18 @@ pub(super) async fn perform_build(opts: BuildOptions, include_global: bool) -> R
     let ts = build_project_toolset(&config, project_files.clone()).await?;
     let oci = merged_oci_config_from(project_files.values());
     reject_unsupported_system_defaults(&project_files)?;
-    let files = system::files::files_from_config_files_strict(&system::bootstrap_host::view_map(
-        &project_files,
-    ))?;
+    // path templates choose what goes into a shareable image, so they read only the
+    // project's vars, never those of the personal or system config
+    let declares_dotfiles = system::bootstrap_host::view_map(&project_files)
+        .values()
+        .any(|cf| cf.dotfiles_config().is_some() || cf.dotfile_groups_config().is_some());
+    let dotfile_views = if declares_dotfiles {
+        let ctx = config.tera_ctx_of(project_files.clone()).await;
+        system::bootstrap_host::view_map_with_ctx(&project_files, ctx)
+    } else {
+        system::bootstrap_host::view_map(&project_files)
+    };
+    let files = system::files::files_from_config_files_strict(&dotfile_views)?;
     let packages =
         system::packages_from_config_files(&system::bootstrap_host::view_map(&project_files))?;
     Builder::new(config.clone(), ts, oci, opts)

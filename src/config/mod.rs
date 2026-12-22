@@ -891,6 +891,29 @@ impl Config {
             })
     }
 
+    /// The template context of `config_files` alone: `vars` holds what those files declare,
+    /// without what other configs add. Vars that do not resolve are left out with a warning.
+    pub async fn tera_ctx_of(&self, config_files: ConfigMap) -> tera::Context {
+        let mut vars_config = self.with_config_files(config_files);
+        let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
+        own.tera_ctx.remove("vars");
+        own.vars.clear();
+        let vars: IndexMap<String, String> = match load_vars(&vars_config).await {
+            Ok(results) => results
+                .vars
+                .into_iter()
+                .map(|(key, (value, _))| (key, value))
+                .collect(),
+            Err(err) => {
+                warn!("failed to resolve the project's vars: {err:#}");
+                Default::default()
+            }
+        };
+        let mut ctx = self.tera_ctx.clone();
+        ctx.insert("vars", &vars);
+        ctx
+    }
+
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
     /// from the current directory: its vars, env, dotenv files and aliases.
     /// With `best_effort`, vars or env that do not resolve are left out with a warning.

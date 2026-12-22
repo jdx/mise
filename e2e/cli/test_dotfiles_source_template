@@ -114,3 +114,60 @@ assert_fail "test -e $HOME/pwned"
 rm "$MISE_CONFIG_DIR/config.local.toml"
 printf 'x\n' >"$HOME/.other"
 assert_fail "mise dot add ~/.other --source '$repo/{{ vars.theme }}/other'" "not a template"
+
+# a declaration keeps its startup file from shell activation even while its
+# source does not render
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[bootstrap.mise_shell_activate]
+zshrc = true
+bashrc = true
+
+[dotfiles]
+"~/.zshrc" = "{{ vars.nope }}"
+"~/.bashrc/activate" = { source = "{{ vars.nope }}", template = "tera" }
+EOF
+assert_succeed "mise bootstrap mise-shell-activate apply --yes"
+assert_fail "test -e ~/.zshrc"
+assert_fail "test -e ~/.bashrc"
+
+# a target that only names "vars" in its path warns and is skipped, as before
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.vars-dir" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/vars/{{ env.MISSING_DIR }}" }] }
+EOF
+assert_succeed "mise dot status"
+
+# an unselected group does not hide the same failure in a selected one
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"mise:dotfile_groups" = ["b"]
+
+[dotfile_groups.a]
+root = "$repo/extra"
+
+[dotfile_groups.a.entries]
+"~/same" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/{{ vars.nope }}" }] }
+
+[dotfile_groups.b]
+root = "$repo/extra"
+
+[dotfile_groups.b.entries]
+"~/same" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/{{ vars.nope }}" }] }
+EOF
+assert_fail "mise dot status" "[dotfile_groups.b.entries]"
+
+# a replaced declaration that does not render does not block history sync
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[dotfiles]
+"~/.replaced" = "{{ vars.nope }}"
+EOF
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.replaced" = "$repo/extra/light"
+EOF
+export MISE_HISTORY_NOTIFY=false
+git init -q --bare -b main "$HOME/origin.git"
+printf 'tracked\n' >"$HOME/.tracked"
+assert_succeed "mise bootstrap dotfiles track ~/.tracked"
+assert_succeed "mise bootstrap dotfiles origin set file://$HOME/origin.git --sync manual --yes"
+assert_succeed "mise bootstrap dotfiles sync"

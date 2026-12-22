@@ -247,6 +247,10 @@ for the build with the
 [`system_packages.managers`](/configuration/settings.html#system_packages.managers)
 setting, for example `MISE_SYSTEM_PACKAGES_MANAGERS=apt mise oci build`.
 
+A [templated `source` or `target`](/dotfiles/managed.html) that reads `vars`
+sees only the vars the project's configs declare, unless you pass
+`--include-global`.
+
 Dotfiles are written as files in the image:
 
 - `symlink` and `symlink-each` entries are copied as file contents, because a

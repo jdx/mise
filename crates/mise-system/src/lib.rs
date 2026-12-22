@@ -2179,8 +2179,13 @@ pub fn shell_activation_from_config(config: &Config) -> Vec<ShellActivationReque
 }
 
 pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<ShellActivationRequest> {
-    let explicit_files = files::files_from_config_files(config_files);
-    let explicit_edits = edits::edits_from_config_files(config_files);
+    // a declaration owns its target even while its source does not render
+    let (explicit_files, explicit_edits) = files::keeping_source_templates(|| {
+        (
+            files::files_from_config_files(config_files),
+            edits::edits_from_config_files(config_files),
+        )
+    });
     let mut merged: IndexMap<ShellActivationTarget, Option<ShellActivationMode>> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for cf in config_files.values().rev() {
@@ -3379,6 +3384,41 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             config_files.insert(path, cf);
         }
         Ok((tmp, config_files))
+    }
+
+    #[test]
+    fn test_incoming_files_leave_out_destinations_that_read_vars() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "config.toml",
+            r#"
+                [vars]
+                name = "here"
+
+                [dotfiles]
+                "~/literal" = "literal"
+                "~/templated" = "{{ vars.name }}"
+                "~/variant" = { source = "s", variants = [{ default = true, target = "~/{{ vars.name }}" }] }
+
+                [dotfile_groups.g]
+                root = "g"
+                target = "~/{{ vars.name }}"
+
+                [dotfile_groups.g.entries]
+                "entry" = "s"
+            "#,
+        )])?;
+        let requests = files::files_from_incoming_config_files(&config_files)
+            .into_iter()
+            .map(|request| {
+                let unrendered = files::has_unrendered_source(&request);
+                (request.target_raw, unrendered)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            [("~/literal".into(), false), ("~/templated".into(), true)]
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
