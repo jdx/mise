@@ -60,6 +60,7 @@ type Pending = BTreeMap<Entry, String>;
 ///
 /// Only those are retried or pruned. A later write belongs to an apply running
 /// meanwhile, whose config may be newer than the one loaded here.
+#[derive(Debug)]
 pub struct Snapshot(Pending);
 
 /// Take a [`Snapshot`], as early in the command as possible.
@@ -149,6 +150,19 @@ pub async fn run(
         forget_undeclared(config, &path, before);
     }
     let mut pending = read_after_writes(&path, dry_run);
+    // an unreadable record may hide pending commands, so do not report success
+    let declares = files.iter().any(|file| !file.on_change.commands.is_empty())
+        || directories
+            .iter()
+            .any(|directory| !directory.on_change.commands.is_empty());
+    if !dry_run && declares {
+        load(&path).wrap_err_with(|| {
+            format!(
+                "on_change: cannot tell which commands are pending in {}",
+                path.display()
+            )
+        })?;
+    }
     // a target the writer left alone is not known to be as declared
     pending.retain(|entry, id| before.0.get(entry) == Some(id) && !report.skipped.contains(entry));
     let due = due(

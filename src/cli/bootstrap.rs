@@ -670,6 +670,9 @@ impl Bootstrap {
                     _ => {}
                 }
             }
+            if let Commands::Files(files) = &mut command {
+                files.set_pending_on_change(pending_on_change);
+            }
             return command.run().await;
         }
         if self.save_env {

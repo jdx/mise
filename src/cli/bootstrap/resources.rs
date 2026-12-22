@@ -105,6 +105,10 @@ struct BootstrapFilesApply {
     /// Prompt securely for missing bootstrap secret inputs
     #[usage(long)]
     prompt_secrets: bool,
+
+    /// Pending commands as read before the command loaded any config
+    #[usage(skip)]
+    pending_on_change: Option<system::on_change::Snapshot>,
 }
 
 /// Show the state of the configured system files and directories
@@ -570,6 +574,12 @@ impl BootstrapFiles {
         }
     }
 
+    pub(super) fn set_pending_on_change(&mut self, snapshot: system::on_change::Snapshot) {
+        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
+            apply.pending_on_change = Some(snapshot);
+        }
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFilesCommands::Apply(command) => command.run().await,
@@ -579,9 +589,12 @@ impl BootstrapFiles {
 }
 
 impl BootstrapFilesApply {
-    async fn run(self) -> Result<()> {
+    async fn run(mut self) -> Result<()> {
         // read before anything loads the config, which opening the scope does
-        let pending_on_change = system::on_change::snapshot();
+        let pending_on_change = self
+            .pending_on_change
+            .take()
+            .unwrap_or_else(system::on_change::snapshot);
         OperationScope::wrap(
             "bootstrap files apply",
             self.dry_run,

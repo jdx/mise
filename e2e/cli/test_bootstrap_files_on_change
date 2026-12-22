@@ -171,3 +171,11 @@ rmdir "$HOME/on-change/perms"
 echo kept >"$HOME/on-change/perms"
 assert_succeed "mise bootstrap files apply --yes"
 assert "cat '$runs'" "perms"
+
+# an unreadable record may hide pending commands, so the apply does not succeed
+record="${MISE_STATE_DIR:-$HOME/.local/state/mise}/bootstrap/pending-on-change.toml"
+mkdir -p "$(dirname "$record")"
+echo "not [ toml" >"$record"
+assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
+rm "$record"
+assert_succeed "mise bootstrap files apply --yes"
