@@ -2002,7 +2002,18 @@ impl Upgrade {
                         Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
                     }
                 }
-                result?
+                let mut needed = result?;
+                let removing = to_remove
+                    .iter()
+                    .filter(|(o, _)| {
+                        successful_versions
+                            .iter()
+                            .any(|v| v.ba() == o.tool_version.ba())
+                    })
+                    .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
+                    .collect::<Vec<_>>();
+                crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
+                needed
             };
 
             // Only uninstall old versions of tools that were successfully upgraded

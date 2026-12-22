@@ -1774,13 +1774,7 @@ fn keep_released_env_pythons(
         .keys()
         .map(|(_, path)| canonical(path))
         .collect::<HashSet<_>>();
-    let surviving = needed
-        .keys()
-        .filter(|(short, _)| short == RELEASED_ENV)
-        .map(|(_, dir)| PathBuf::from(dir))
-        .filter(|dir| !deleting.contains(&canonical(dir)))
-        .collect::<Vec<_>>();
-    let pythons = EnvPythons::of(surviving)?;
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
     to_delete.retain(|(key, _), (_, tv)| {
         let Some(env) = pythons.env_running_on(key, tv) else {
             return true;
@@ -1792,6 +1786,39 @@ fn keep_released_env_pythons(
         false
     });
     Ok(())
+}
+
+/// For a caller that removes only `removing`: mark as needed the Pythons among
+/// them that a replaced environment outside that list still runs on.
+pub fn need_released_env_pythons(
+    removing: &[ToolVersion],
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let deleting = removing
+        .iter()
+        .map(|tv| canonical(&tv.install_path()))
+        .collect::<HashSet<_>>();
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
+    for tv in removing {
+        if let Some(env) = pythons.env_running_on(&needed_key(tv), tv) {
+            needed
+                .entry(needed_key(tv))
+                .or_default()
+                .insert(env.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// The replaced environments in `needed` that are not among `deleting`.
+fn surviving_released_envs(needed: &NeededVersions, deleting: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    needed
+        .keys()
+        .filter(|(short, _)| short == RELEASED_ENV)
+        .map(|(_, dir)| PathBuf::from(dir))
+        .filter(|dir| !deleting.contains(&dir.canonicalize().unwrap_or_else(|_| dir.clone())))
+        .collect()
 }
 
 /// Drop from `to_delete` the Pythons that environments staying after all run on:
