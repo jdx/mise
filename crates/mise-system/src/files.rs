@@ -6366,9 +6366,10 @@ fn plan_apply_after<'a>(
         todo.push((req, rendered));
     }
     if opts.force {
+        let claims = backup_claims(active_requests);
         broken.extend(
             todo.iter()
-                .filter_map(|(req, _)| backup_claimed(req, active_requests)),
+                .filter_map(|(req, rendered)| backup_claimed(req, rendered.as_deref(), &claims)),
         );
     }
     let mut problems = vec![];
@@ -6432,43 +6433,107 @@ fn plan_apply_after<'a>(
     })
 }
 
-/// Why a forced apply of `req` is refused: some entry writes where one of
-/// `req`'s backups goes, so it would overwrite or chmod what was kept. That
-/// includes a file a source directory places there, `req`'s own too.
-fn backup_claimed(req: &FileRequest, active: &[FileRequest]) -> Option<String> {
-    // what `req` may move aside: its target, and whatever it places beneath
-    let moved = placed_paths(req)
+/// The paths whose backups some entry writes into, each with the entry that
+/// does. That includes a file a source directory places there. Built once per
+/// apply, so no source is walked again for every entry it is checked against.
+fn backup_claims(active: &[FileRequest]) -> HashMap<Vec<u8>, &str> {
+    let mut claims = HashMap::new();
+    for req in active.iter().filter(|req| req.mode != FileMode::Track) {
+        for path in placed_paths(req) {
+            for ancestor in any_case(&path).ancestors() {
+                if let Some(original) = crate::apply_backup::backed_up_path(ancestor) {
+                    claims
+                        .entry(original.to_vec())
+                        .or_insert(req.target_raw.as_str());
+                }
+            }
+        }
+    }
+    claims
+}
+
+/// Why a forced apply of `req` is refused: an entry writes where one of
+/// `req`'s backups goes, so it would overwrite or chmod what was kept.
+fn backup_claimed(
+    req: &FileRequest,
+    rendered: Option<&str>,
+    claims: &HashMap<Vec<u8>, &str>,
+) -> Option<String> {
+    let claimant = moved_aside(req, rendered)
         .iter()
-        .flat_map(|path| {
-            path.ancestors()
-                .take_while(|ancestor| ancestor.starts_with(&req.target))
-                .map(Path::to_path_buf)
-        })
-        // only a real file or directory that is there is ever moved aside
-        .filter(|path| path.symlink_metadata().is_ok() && !file::is_symlink_or_junction(path))
-        .map(|path| any_case(&path))
-        .collect::<HashSet<_>>();
-    let claimant = active.iter().find(|other| {
-        other.mode != FileMode::Track
-            && placed_paths(other).iter().any(|path| {
-                let path = any_case(path);
-                moved
-                    .iter()
-                    .any(|original| crate::apply_backup::is_backup_of(&path, original))
-            })
-    })?;
+        .find_map(|path| claims.get(any_case(path).as_os_str().as_encoded_bytes()))?;
     Some(format!(
-        "  [dotfiles].\"{}\": \"{}\" writes where --force keeps backups; rename that file or target",
-        req.target_raw, claimant.target_raw
+        "  [dotfiles].\"{}\": \"{claimant}\" writes where --force keeps backups; rename that file or target",
+        req.target_raw
     ))
 }
 
-/// `path` as a filesystem that ignores case would match it, where the
-/// platform's usually does: `Conf.mise-bak` there is the backup of `conf`.
+/// What [`apply_one`] would move to a backup for a forced `req`, going by what
+/// is on disk. What it merely overwrites, merges into or chmods is not here.
+fn moved_aside(req: &FileRequest, rendered: Option<&str>) -> Vec<PathBuf> {
+    // a link holds only its destination, so it is never moved aside
+    let real = |path: &Path| {
+        path.symlink_metadata()
+            .ok()
+            .filter(|_| !file::is_symlink_or_junction(path))
+    };
+    let target = &req.target;
+    let moves_target = if removes_target(req, rendered) {
+        // a file mise wrote is deleted; anyone else's is kept
+        !matches!(
+            empty_render_target(req),
+            Ok(EmptyRenderTarget::Absent | EmptyRenderTarget::Owned)
+        ) && real(target).is_some()
+    } else {
+        match req.mode {
+            FileMode::Symlink => real(target).is_some(),
+            FileMode::SymlinkEach => {
+                // files where links go, and whatever blocks a directory
+                let mut moved = vec![];
+                for (source, leaf) in walk_source_files(req).unwrap_or_default() {
+                    if real(&leaf).is_some()
+                        && !matches!(
+                            check_symlink(&source, &leaf, req.relative),
+                            Ok(FileState::Applied)
+                        )
+                    {
+                        moved.push(leaf.clone());
+                    }
+                    moved.extend(
+                        leaf.ancestors()
+                            .skip(1)
+                            .take_while(|dir| dir.starts_with(target))
+                            .filter(|dir| real(dir).is_some_and(|meta| !meta.is_dir()))
+                            .map(Path::to_path_buf),
+                    );
+                }
+                // the target too, when the source holds no file
+                if real(target).is_some_and(|meta| !meta.is_dir()) {
+                    moved.push(target.clone());
+                }
+                return moved;
+            }
+            // a copied directory is merged into, a file at its root is not
+            FileMode::Copy if req.source.is_dir() => {
+                real(target).is_some_and(|meta| !meta.is_dir())
+            }
+            // writing a file overwrites a file, and moves only a directory
+            FileMode::Copy | FileMode::Template | FileMode::Content | FileMode::Fnox => {
+                real(target).is_some_and(|meta| meta.is_dir())
+            }
+            FileMode::Permissions | FileMode::Absent | FileMode::Track => false,
+        }
+    };
+    moves_target.then(|| target.clone()).into_iter().collect()
+}
+
+/// `path` spelled one way, and in one case where the platform's filesystems
+/// usually ignore it: `Conf.mise-bak` there is the backup of `conf`.
 fn any_case(path: &Path) -> PathBuf {
+    let path = path.components().collect::<PathBuf>();
     match path.to_str() {
         Some(path) if cfg!(any(windows, target_os = "macos")) => path.to_lowercase().into(),
-        _ => path.to_path_buf(),
+        _ => path,
     }
 }
 
@@ -10301,6 +10366,10 @@ source = "oldrc""#,
         Ok(())
     }
 
+    fn refusal(req: &FileRequest, active: &[FileRequest]) -> Option<String> {
+        backup_claimed(req, None, &backup_claims(active))
+    }
+
     #[test]
     fn an_entry_may_not_write_where_a_backup_goes() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -10308,33 +10377,49 @@ source = "oldrc""#,
         let req = link_req(&source, &dir.path().join("conf"), FileMode::Symlink);
         // nothing is there to move aside yet, so no name is spoken for
         let early = link_req(&source, &dir.path().join("conf.mise-bak"), FileMode::Copy);
-        assert_eq!(backup_claimed(&req, std::slice::from_ref(&early)), None);
+        assert_eq!(refusal(&req, std::slice::from_ref(&early)), None);
         file::write(dir.path().join("conf"), "mine")?;
         if cfg!(any(windows, target_os = "macos")) {
             let other = link_req(&source, &dir.path().join("CONF.mise-bak"), FileMode::Copy);
-            assert!(backup_claimed(&req, &[other]).is_some());
+            assert!(refusal(&req, &[other]).is_some());
         }
         for claimed in ["conf.mise-bak", "conf.mise-bak.3/inner"] {
             let other = link_req(&source, &dir.path().join(claimed), FileMode::Copy);
-            assert!(backup_claimed(&req, &[other]).is_some(), "{claimed}");
+            assert!(refusal(&req, &[other]).is_some(), "{claimed}");
         }
         let other = link_req(&source, &dir.path().join("conf.d"), FileMode::Copy);
-        assert_eq!(backup_claimed(&req, &[req.clone(), other]), None);
+        assert_eq!(refusal(&req, &[req.clone(), other]), None);
         // a sibling's backup name in a source directory claims it too
         file::create_dir_all(&source)?;
         file::write(source.join("conf.mise-bak"), "managed")?;
         for mode in [FileMode::Copy, FileMode::SymlinkEach] {
             let other = link_req(&source, dir.path(), mode);
-            assert!(backup_claimed(&req, &[other]).is_some());
+            assert!(refusal(&req, &[other]).is_some());
         }
         // and within one entry, only beside the file it would be a backup of
         let own = link_req(&source, &dir.path().join("each"), FileMode::SymlinkEach);
-        assert_eq!(backup_claimed(&own, std::slice::from_ref(&own)), None);
+        assert_eq!(refusal(&own, std::slice::from_ref(&own)), None);
         file::write(source.join("conf"), "managed")?;
         file::create_dir_all(dir.path().join("each"))?;
         file::write(dir.path().join("each/conf"), "mine")?;
-        assert!(backup_claimed(&own, std::slice::from_ref(&own)).is_some());
+        assert!(refusal(&own, std::slice::from_ref(&own)).is_some());
         assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
+        // what is only overwritten, merged into or chmodded claims nothing
+        let beside = link_req(&source, &dir.path().join("conf.mise-bak"), FileMode::Copy);
+        for mode in [FileMode::Copy, FileMode::Content, FileMode::Permissions] {
+            let file = link_req(&source.join("conf"), &dir.path().join("conf"), mode);
+            assert_eq!(refusal(&file, std::slice::from_ref(&beside)), None);
+        }
+        let merged = link_req(&source, &dir.path().join("each"), FileMode::Copy);
+        assert_eq!(refusal(&merged, std::slice::from_ref(&merged)), None);
+        // a directory in the way of a file is moved aside
+        let over_dir = link_req(
+            &source.join("conf"),
+            &dir.path().join("each"),
+            FileMode::Copy,
+        );
+        let beside = link_req(&source, &dir.path().join("each.mise-bak"), FileMode::Copy);
+        assert!(refusal(&over_dir, &[beside]).is_some());
         Ok(())
     }
 

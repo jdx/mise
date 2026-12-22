@@ -37,23 +37,18 @@ fn is_backup_tail(rest: &[u8]) -> bool {
             .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
 }
 
-/// Whether `path` is a backup of `original`, or lies inside one.
-pub(crate) fn is_backup_of(path: &Path, original: &Path) -> bool {
-    let (Some(dir), Some(name)) = (original.parent(), original.file_name()) else {
-        return false;
-    };
-    path.strip_prefix(dir)
-        .ok()
-        .and_then(|rest| rest.components().next())
-        // compared as bytes, so two non-UTF-8 names are never taken for one
-        .and_then(|first| {
-            first
-                .as_os_str()
-                .as_encoded_bytes()
-                .strip_prefix(name.as_encoded_bytes())
-        })
-        .and_then(|rest| rest.strip_prefix(SUFFIX.as_bytes()))
-        .is_some_and(is_backup_tail)
+/// The path `path` is a backup of, if its name is a backup's, as encoded
+/// bytes so two names that are not UTF-8 are never taken for one.
+pub(crate) fn backed_up_path(path: &Path) -> Option<&[u8]> {
+    if !is_backup_name(path.file_name()?) {
+        return None;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let suffix = SUFFIX.as_bytes();
+    let at = bytes
+        .windows(suffix.len())
+        .rposition(|window| window == suffix)?;
+    Some(&bytes[..at])
 }
 
 /// Move the real file or directory at `path` to a backup name beside it and
@@ -248,19 +243,17 @@ mod tests {
 
     #[test]
     fn a_backup_belongs_to_the_exact_name() {
-        let original = Path::new("dir/conf");
-        assert!(is_backup_of(Path::new("dir/conf.mise-bak"), original));
-        assert!(is_backup_of(Path::new("dir/conf.mise-bak.2/x"), original));
-        assert!(!is_backup_of(Path::new("dir/conf2.mise-bak"), original));
-        assert!(!is_backup_of(Path::new("other/conf.mise-bak"), original));
+        let of = |path: &'static str| backed_up_path(Path::new(path));
+        assert_eq!(of("/h/conf.mise-bak"), Some(&b"/h/conf"[..]));
+        assert_eq!(of("/h/conf.mise-bak.3"), Some(&b"/h/conf"[..]));
+        assert_eq!(of("/h/a.mise-bak.mise-bak"), Some(&b"/h/a.mise-bak"[..]));
+        assert_eq!(of("/h/conf.mise-bak/inner"), None);
+        assert_eq!(of("/h/conf"), None);
         #[cfg(unix)]
         {
-            use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
-            assert!(!is_backup_of(
-                Path::new(OsStr::from_bytes(b"dir/a\xfe.mise-bak")),
-                Path::new(OsStr::from_bytes(b"dir/a\xff")),
-            ));
+            let path = Path::new(OsStr::from_bytes(b"/h/conf\xff.mise-bak"));
+            assert_eq!(backed_up_path(path), Some(&b"/h/conf\xff"[..]));
         }
     }
 
