@@ -375,16 +375,18 @@ impl TaskContextBuilder {
         task: &Task,
         task_cf: &Arc<dyn ConfigFile>,
     ) -> Result<(Toolset, Toolset)> {
-        let build = |project_tools_only| {
-            self.build_toolset_for_task(config, task, Some(task_cf), &[], project_tools_only)
-        };
-        let all = build(ProjectToolsOnly::Off).await?;
-        let own = build(if task.global {
+        let task_tools = task.tool_args()?;
+        let all = self
+            .build_toolset_for_task(config, task, Some(task_cf), &[], ProjectToolsOnly::Off)
+            .await?;
+        let own_scope = if task.global {
             ProjectToolsOnly::Off
         } else {
             ProjectToolsOnly::FromConfig
-        })
-        .await?;
+        };
+        let own = self
+            .build_toolset_for_task(config, task, Some(task_cf), &task_tools, own_scope)
+            .await?;
         Ok((all, own))
     }
 

@@ -28,7 +28,8 @@ use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
 use crate::task::{Deps, Task, TaskCacheMode, usage_command_for_args};
 use crate::toolset::{
-    InstallOptions, ProjectToolsOnly, ResolveOptions, ToolVersion, ToolsetBuilder,
+    InstallOptions, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ResolveOptions, ToolVersion,
+    ToolsetBuilder,
 };
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
@@ -1962,7 +1963,11 @@ impl Run {
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {
-            let (env, env_remove) = ts.env_with_path_and_removals(&config).await?;
+            let (mut env, mut env_remove) = ts.env_with_path_and_removals(&config).await?;
+            // Setup is not limited by the task that started this run, and neither is a
+            // `mise x` or shim in a deps command.
+            env.remove(PROJECT_TOOLS_ONLY_ENV);
+            env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
             let result = otel::TaskRunTelemetry::phase(
                 telemetry.as_ref(),
                 "deps",

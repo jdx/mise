@@ -84,7 +84,7 @@ run = "mise run global-tiny"
 
 [deps.probe]
 auto = true
-run = "rtx-tiny > probe.txt"
+run = "mise x -- rtx-tiny > probe.txt"
 outputs = ["probe.txt"]
 TOML
 assert_succeed "mise run --no-deps outer"
@@ -95,4 +95,23 @@ cd .. || exit 1
 assert_fail "MISE_SHIMS_FALLBACK_TO_INSTALLED=1 PATH=\"$MISE_DATA_DIR/shims:\$PATH\" mise run undeclared" "rtx-tiny"
 # nor through an install dir carried in on PATH
 tiny_bin="$(dirname "$(cd .. && mise which rtx-tiny)")"
+assert_fail "PATH=\"$tiny_bin:\$PATH\" mise run undeclared" "rtx-tiny"
+
+# an env cached by an unrestricted call is not reused by a restricted task
+cd .. && mkdir cached && cd cached || exit 1
+cat <<'TOML' >mise.toml
+[task_config]
+project_tools_only = true
+
+[env]
+_.path = { path = "{{ env.PATH }}", tools = true }
+
+[tasks.undeclared]
+run = "rtx-tiny"
+TOML
+: >"$MISE_CONFIG_DIR/config.toml"
+export MISE_ENV_CACHE=1
+__MISE_ENV_CACHE_KEY="$(openssl rand -base64 32)"
+export __MISE_ENV_CACHE_KEY
+assert_succeed "PATH=\"$tiny_bin:\$PATH\" mise env"
 assert_fail "PATH=\"$tiny_bin:\$PATH\" mise run undeclared" "rtx-tiny"

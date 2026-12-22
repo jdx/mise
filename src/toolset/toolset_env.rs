@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -41,6 +41,16 @@ fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `path` is a `node_modules/.bin` of the package `cwd` is in: what a package
+/// manager adds for the lifecycle scripts it runs while installing a tool. (#16946)
+fn is_own_package_bin(path: &Path, cwd: &Path) -> bool {
+    path.ends_with("node_modules/.bin")
+        && path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|root| cwd.starts_with(root))
+}
+
 /// The part of `Toolset::env_with_path`'s PATH that does not depend on any tool:
 /// the `_.path` entries and the inherited PATH. For looking up a command before
 /// tools are installed, without running anything that may expect them.
@@ -63,7 +73,11 @@ impl Toolset {
         let mut path = pristine_path_without_install_dirs();
         if self.project_tools_only {
             let install_dirs = crate::path_env::mise_install_dirs();
-            path.retain(|p| !crate::path_env::is_mise_install_path(p, &install_dirs));
+            let cwd = env::current_dir().ok();
+            path.retain(|p| {
+                !crate::path_env::is_mise_install_path(p, &install_dirs)
+                    || cwd.as_deref().is_some_and(|cwd| is_own_package_bin(p, cwd))
+            });
         }
         path
     }
@@ -680,10 +694,16 @@ impl Toolset {
             "env hook trust".to_string(),
             format!("{cwd_trust} {hook_root:?}"),
         );
+        // A project-only toolset filters the inherited PATH even when it selects the same
+        // tools, and `_.path` entries made from that PATH are cached.
+        let project_tools_only = self
+            .project_tools_only
+            .then(|| ("project tools only".to_string(), String::new()));
         let tool_versions: Vec<(String, String)> = tool_versions
             .into_iter()
             .chain(project_trust)
             .chain([hook_trust])
+            .chain(project_tools_only)
             .collect();
 
         // Get settings hash
@@ -983,5 +1003,24 @@ impl Toolset {
             .into_iter()
             .map(|(k, (v, _))| (k, v))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_package_being_installed_keeps_its_bins() {
+        let bins = Path::new("/installs/npm-a/1/node_modules/.bin");
+        assert!(is_own_package_bin(
+            bins,
+            Path::new("/installs/npm-a/1/node_modules/dep")
+        ));
+        assert!(!is_own_package_bin(bins, Path::new("/project")));
+        assert!(!is_own_package_bin(
+            Path::new("/installs/tiny/1/bin"),
+            Path::new("/installs/tiny/1")
+        ));
     }
 }
