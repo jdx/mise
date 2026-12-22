@@ -960,9 +960,12 @@ pub fn render_init(steps: &mut [String], vars: &IndexMap<String, String>) {
 
 /// Replace each `{{ runtime }}` outside quotes with `"<runtime>"`. One inside
 /// quotes is left for [`substitute_str`], since more quotes would end them.
+/// Quoting starts over inside `$(...)` and backticks, even within double quotes.
 fn quote_unquoted_runtime(step: &mut String, runtime: &str) {
     let mut out = String::with_capacity(step.len());
     let mut quote = None;
+    // What closes each open `(` or backtick, and the quote to return to then.
+    let mut open = Vec::new();
     let mut word_start = true;
     let mut rest = step.as_str();
     while let Some(ch) = rest.chars().next() {
@@ -977,17 +980,39 @@ fn quote_unquoted_runtime(step: &mut String, runtime: &str) {
             continue;
         }
         let mut len = ch.len_utf8();
+        let mut opened = false;
         match (quote, ch) {
             (None | Some('"'), '\\') => {
                 len += rest[len..].chars().next().map_or(0, char::len_utf8);
             }
+            (None | Some('"'), '$') if rest.starts_with("$(") => {
+                len += 1;
+                open.push((')', quote.take()));
+                opened = true;
+            }
+            (None, '(') => {
+                open.push((')', None));
+                opened = true;
+            }
+            (None, ')' | '`') if open.last().is_some_and(|(close, _)| *close == ch) => {
+                quote = open.pop().and_then(|(_, before)| before);
+            }
+            (None | Some('"'), '`') => {
+                open.push(('`', quote.take()));
+                opened = true;
+            }
             (None, '\'' | '"') => quote = Some(ch),
-            (Some(open), _) if ch == open => quote = None,
+            (Some(current), _) if ch == current => quote = None,
             // A comment, whose apostrophes open nothing.
-            (None, '#') if word_start => len = rest.find('\n').unwrap_or(rest.len()),
+            (None, '#') if word_start => {
+                let backticks = open.last().is_some_and(|(close, _)| *close == '`');
+                len = rest
+                    .find(|c| c == '\n' || (backticks && c == '`'))
+                    .unwrap_or(rest.len());
+            }
             _ => {}
         }
-        word_start = quote.is_none() && (ch.is_whitespace() || ";&|(".contains(ch));
+        word_start = opened || (quote.is_none() && (ch.is_whitespace() || ";&|".contains(ch)));
         out.push_str(&rest[..len]);
         rest = &rest[len..];
     }
@@ -1584,6 +1609,19 @@ mod tests {
         assert_eq!(
             render("echo \\\" # don't\n{{ runtime }} ps"),
             format!("echo \\\" # don't\n\"{runtime}\" ps")
+        );
+        // A command substitution is parsed afresh, then the outer quotes resume.
+        assert_eq!(
+            render("echo \"$({{ runtime }} ps) {{ runtime }}\""),
+            format!("echo \"$(\"{runtime}\" ps) {runtime}\"")
+        );
+        assert_eq!(
+            render("echo \"`{{ runtime }} ps # a`{{ runtime }}\""),
+            format!("echo \"`\"{runtime}\" ps # a`{runtime}\"")
+        );
+        assert_eq!(
+            render("echo \"$( (true); {{ runtime }} ps )\" '$({{ runtime }})'"),
+            format!("echo \"$( (true); \"{runtime}\" ps )\" '$({runtime})'")
         );
     }
 }
