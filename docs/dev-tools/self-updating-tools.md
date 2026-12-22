@@ -29,12 +29,24 @@ work with or without it.
 
 Resolve the real path of your executable (for a script, of the script, not of
 its interpreter) and walk up its parent directories. mise installed it if one
-of them contains either file:
+of them contains either file below, or has an identity-layout receipt beside it
+(the second location listed under the table):
 
-| File                 | Layout                                                          | Tool name              |
-| -------------------- | --------------------------------------------------------------- | ---------------------- |
-| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/` | the `short` key        |
-| `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html)           | the `requested_as` key |
+| File                 | Layout                                                           | Tool name              |
+| -------------------- | ---------------------------------------------------------------- | ---------------------- |
+| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/`  | the `short` key        |
+| `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html), see below | the `requested_as` key |
+
+In the identity layout, the receipt is a TOML file. Try these in order, where
+`<store>` is the parent of the installation directory and `<dir>` is its name:
+
+1. `<store>/<dir>/.mise-install.toml`, inside the installation, where older mise
+   versions wrote it.
+2. `<store>/.mise-receipts/<dir>`, which is the receipt file itself.
+
+Use the first one that parses and whose `dir` key equals `<dir>`. A file at the
+first location that names another directory is not this installation's receipt,
+so go on to the second.
 
 Pass that tool name to the commands below. Don't detect mise from environment
 variables: child processes inherit them, so a tool started by yours would think
