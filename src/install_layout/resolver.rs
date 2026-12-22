@@ -1093,8 +1093,10 @@ pub(crate) fn purge_installs(ba: &crate::args::BackendArg) -> Result<()> {
     }
     for (_, dir) in installs_of(ba) {
         if is_primary_install(&dir) {
-            forget_receipt(&dir)?;
+            // The receipt goes second: a directory that could not be removed
+            // is only found again, to purge it, by its receipt.
             file::remove_all(&dir)?;
+            forget_receipt(&dir)?;
         }
     }
     reset_cache();

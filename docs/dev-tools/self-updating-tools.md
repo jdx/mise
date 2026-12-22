@@ -36,15 +36,16 @@ of them contains either file:
 | `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/`  | the `short` key        |
 | `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html), see below | the `requested_as` key |
 
-In the identity layout, the receipt is a TOML file. Read the first of these that
-exists, where `<store>` is the parent of the installation directory and `<dir>`
-is its name:
+In the identity layout, the receipt is a TOML file. Try these in order, where
+`<store>` is the parent of the installation directory and `<dir>` is its name:
 
 1. `<store>/<dir>/.mise-install.toml`, inside the installation, where older mise
    versions wrote it.
 2. `<store>/.mise-receipts/<dir>`, which is the receipt file itself.
 
-Use it only if its `dir` key equals `<dir>`.
+Use the first one that parses and whose `dir` key equals `<dir>`. A file at the
+first location that names another directory is not this installation's receipt,
+so go on to the second.
 
 Pass that tool name to the commands below. Don't detect mise from environment
 variables: child processes inherit them, so a tool started by yours would think
