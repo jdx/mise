@@ -1,0 +1,49 @@
+# Temporary: finds out what git says when these tests fail on the self-hosted runner.
+name: tmp-remote-repository-stress
+on:
+  pull_request:
+    paths: [".github/workflows/tmp-remote-repository-stress.yml"]
+concurrency:
+  group: tmp-stress-${{ github.ref }}
+  cancel-in-progress: true
+permissions: {}
+jobs:
+  stress:
+    if: github.actor == 'jdx' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ["self-hosted", "jdx-win-trusted-v1"]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      MBX_DISABLE: "0"
+      MBX_TARGET_VIEWS: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:8000000 -C target-feature=+crt-static -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: mbx test --workspace --exclude mise --lib --no-run
+        shell: pwsh
+      - name: loop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exe = (Get-ChildItem target/debug -Recurse -Filter 'mise_system-*.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+          Set-Location crates/mise-system
+          $end = (Get-Date).AddMinutes(15); $n = 0; $failed = 0
+          while ((Get-Date) -lt $end) {
+            $n++
+            # every fourth run is the whole suite, as in windows-unit
+            $filter = if ($n % 4) { @('remote_repository') } else { @() }
+            $out = & $exe @filter --test-threads=1 2>&1 | Out-String
+            if ($LASTEXITCODE) {
+              $failed++
+              $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+              "RUN $n FAILED at $(Get-Date -Format o); available $($m.AvailableMBytes) MB, commit $([math]::Round($m.CommittedBytes/1GB))/$([math]::Round($m.CommitLimit/1GB)) GB"
+              ($out -split "`n" | Select-String -Pattern 'panicked at' -Context 0,12 | Out-String)
+            }
+          }
+          "$n runs, $failed failed"
+          if ($failed) { exit 1 }
