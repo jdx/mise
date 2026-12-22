@@ -469,6 +469,10 @@ const DEFAULT_MANAGER_PREFERENCE: &[&str] = &[
 /// Nothing moves on to the next manager. `system_packages.managers` still
 /// excludes managers.
 fn available_manager_names() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(names) = TEST_AVAILABLE_MANAGERS.with_borrow(Clone::clone) {
+        return names;
+    }
     let builtin: std::collections::HashSet<String> = packages::builtin_managers()
         .iter()
         .map(|manager| manager.name().to_string())
@@ -481,6 +485,13 @@ fn available_manager_names() -> Vec<String> {
         })
         .map(|manager| manager.name().to_string())
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the host's managers, so a test plans the same everywhere.
+    static TEST_AVAILABLE_MANAGERS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Pick the one manager for a `[bootstrap.packages]` key without a prefix.
@@ -3735,6 +3746,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             Ok((declared, declaring))
         };
         // a skip renamed per manager declares nothing
+        let _managers = OnlyApt::new();
         let names = available_manager_names()
             .iter()
             .map(|manager| format!("\"{manager}\" = \"renamed-pkg\""))
@@ -3776,27 +3788,39 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         Ok(())
     }
 
+    /// Makes apt the only manager this test's thread sees, whatever the host has.
+    struct OnlyApt;
+
+    impl OnlyApt {
+        fn new() -> Self {
+            TEST_AVAILABLE_MANAGERS.set(Some(vec!["apt".to_string()]));
+            Self
+        }
+    }
+
+    impl Drop for OnlyApt {
+        fn drop(&mut self) {
+            TEST_AVAILABLE_MANAGERS.set(None);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn prune_keeps_the_names_a_minimal_skip_inherits() -> Result<()> {
-        // a name for every manager, so whichever this host has resolves it
-        let names = r#"names = { apt = "libssl-dev", dnf = "libssl-dev", pacman = "libssl-dev", apk = "libssl-dev", brew = "libssl-dev" }"#;
-        let base = format!("[bootstrap.packages]\nssl = {{ state = \"absent\", {names} }}\n");
+        let _managers = OnlyApt::new();
         let (_dir, files) = config_map_from_toml(&[
             (
                 "local.toml",
                 "[bootstrap.packages]\nssl = { skip = true }\n",
             ),
-            ("base.toml", &base),
+            (
+                "base.toml",
+                "[bootstrap.packages]\nssl = { state = \"absent\", names = { apt = \"libssl-dev\" } }\n",
+            ),
         ])?;
         let tracked = ConfigMap::default();
-        let managers = ["apt", "dnf", "pacman", "apk", "brew"];
-        let mut declared = prune_declarations_from_config_files(&files, &tracked, &managers)?;
-        let kept: Vec<String> = managers
-            .iter()
-            .flat_map(|manager| declared.take(manager))
-            .map(|request| request.name)
-            .collect();
+        let mut declared = prune_declarations_from_config_files(&files, &tracked, &["apt"])?;
+        let kept: Vec<String> = declared.take("apt").into_iter().map(|r| r.name).collect();
         assert_eq!(kept, vec!["libssl-dev"]);
         Ok(())
     }
@@ -3804,20 +3828,17 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     #[cfg(unix)]
     #[test]
     fn a_tracked_skip_takes_no_names_from_the_current_project() -> Result<()> {
-        let names = r#"names = { apt = "gojq", dnf = "gojq", pacman = "gojq", apk = "gojq", brew = "gojq" }"#;
-        let project = format!("[bootstrap.packages]\njq = {{ state = \"absent\", {names} }}\n");
-        let (_dir, current) = config_map_from_toml(&[("project.toml", &project)])?;
+        let _managers = OnlyApt::new();
+        let (_dir, current) = config_map_from_toml(&[(
+            "project.toml",
+            "[bootstrap.packages]\njq = { state = \"absent\", names = { apt = \"gojq\" } }\n",
+        )])?;
         let (_other, tracked) = config_map_from_toml(&[(
             "other.toml",
             "[bootstrap.packages]\njq = { skip = true }\n",
         )])?;
-        let managers = ["apt", "dnf", "pacman", "apk", "brew"];
-        let mut declared = prune_declarations_from_config_files(&current, &tracked, &managers)?;
-        let kept: Vec<String> = managers
-            .iter()
-            .flat_map(|manager| declared.take(manager))
-            .map(|request| request.name)
-            .collect();
+        let mut declared = prune_declarations_from_config_files(&current, &tracked, &["apt"])?;
+        let kept: Vec<String> = declared.take("apt").into_iter().map(|r| r.name).collect();
         assert_eq!(kept, vec!["jq"]);
         Ok(())
     }
