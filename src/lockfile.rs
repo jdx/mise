@@ -5742,6 +5742,11 @@ pub(crate) fn lockfile_variant_paths_in_dir(dir: &Path) -> Vec<PathBuf> {
     paths.into_iter().collect()
 }
 
+/// The legacy monorepo lockfile that reads for `config_path` also merge in.
+pub(crate) fn legacy_lockfile_path(config: &Config, config_path: &Path) -> Option<PathBuf> {
+    legacy_lockfile_path_for_config(config_path, &config.monorepo_lockfile_root()?)
+}
+
 fn legacy_lockfile_path_for_config(config_path: &Path, monorepo_root: &Path) -> Option<PathBuf> {
     if !config_path.starts_with(monorepo_root) {
         return None;

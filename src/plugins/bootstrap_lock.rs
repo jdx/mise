@@ -66,8 +66,11 @@ impl PluginPin {
             return Ok(None);
         };
         // The merged read below only warns about a file it can't parse.
-        Lockfile::read(&lockfile)
-            .wrap_err_with(|| format!("failed to read {}", display_path(&lockfile)))?;
+        let legacy = lockfile::legacy_lockfile_path(config, config_path);
+        for file in std::iter::once(&lockfile).chain(&legacy) {
+            Lockfile::read(file)
+                .wrap_err_with(|| format!("failed to read {}", display_path(file)))?;
+        }
         let locked = lockfile::read_lockfile_for_config_path(config, config_path)
             .locked_plugin(name, &without_credentials(source))
             .map(|entry| entry.commit.clone());
@@ -172,15 +175,20 @@ impl PluginPin {
     }
 }
 
-/// `source` with `commit` in place of `git_ref`, wherever the entry spells it.
+/// `source` with `commit` in place of `git_ref`, where [`PluginSource::parse`]
+/// reads it from: `?ref=` of a `git::` source with a subdirectory, else the
+/// fragment.
 fn with_ref(source: &str, git_ref: &str, commit: &str) -> Option<String> {
-    ["?ref=", "&ref=", "#"].iter().find_map(|marker| {
-        let spelled = format!("{marker}{git_ref}");
-        let start = source.rfind(&spelled)?;
-        let rest = &source[start + spelled.len()..];
-        (rest.is_empty() || rest.starts_with(['&', '#']))
-            .then(|| format!("{}{marker}{commit}{rest}", &source[..start]))
-    })
+    let marker = match PluginSource::parse(source) {
+        PluginSource::Git {
+            subdir: Some(_), ..
+        } => "?ref=",
+        _ => "#",
+    };
+    let (prefix, rest) = source.split_once(marker)?;
+    let rest = rest.strip_prefix(git_ref)?;
+    (rest.is_empty() || (marker == "?ref=" && rest.starts_with('&')))
+        .then(|| format!("{prefix}{marker}{commit}{rest}"))
 }
 
 /// The entry as the lockfile keys it: no password or token, which a committed
@@ -238,8 +246,8 @@ mod tests {
                 Some("git::https://h/r.git//sub?ref=abc&depth=1"),
             ),
             (
-                "git::https://h/r.git//sub?depth=1&ref=v1",
-                Some("git::https://h/r.git//sub?depth=1&ref=abc"),
+                "https://h/r.git?ref=v1#v1",
+                Some("https://h/r.git?ref=v1#abc"),
             ),
             ("https://h/r.git#v10", None),
         ] {
