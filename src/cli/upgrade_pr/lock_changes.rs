@@ -13,7 +13,7 @@ use serde::Deserialize;
 /// Rows beyond this are only counted.
 const MAX_ROWS: usize = 100;
 /// What `section` writes around its rows, at most.
-const FRAME: usize = 200;
+const FRAME: usize = 300;
 /// A longer section is folded away.
 const FOLD_ROWS: usize = 20;
 
@@ -192,8 +192,16 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
     // A lockfile's text is shown literally, so it cannot add links or mentions,
     // and must not read as one of the description's markers.
     let code = |text: &str| {
-        let text = super::cell(text).replace('`', "").replace("<!--", "<! --");
-        format!("`{text}`")
+        let text = super::cell(text).replace("<!--", "<! --");
+        // A code span ends at a run of backticks as long as the one that
+        // opened it, so open with a longer run than any in the text.
+        let longest = text.split(|c| c != '`').map(str::len).max();
+        let fence = "`".repeat(longest.unwrap_or_default() + 1);
+        let pad = match text.starts_with('`') || text.ends_with('`') {
+            true => " ",
+            false => "",
+        };
+        format!("{fence}{pad}{text}{pad}{fence}")
     };
     let versions = |versions: &[String]| match versions.is_empty() {
         true => "-".to_string(),
@@ -215,7 +223,8 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
         rows.push_str(&row);
         written += 1;
     }
-    let mut body = "### Lockfile changes\n\n".to_string();
+    // Commits pushed on top of mise's, such as fixups, are not read.
+    let mut body = "### Lockfile changes\n\nIn the commit mise made.\n\n".to_string();
     let fold = changes.len() > FOLD_ROWS;
     if fold {
         let _ = write!(
@@ -306,6 +315,13 @@ mod tests {
             table.contains("| `b` | `file:one` | `file:two` |"),
             "{table}"
         );
+    }
+
+    #[test]
+    fn keeps_backticks_in_versions() {
+        let gems = |version: &str| format!("    a ({version})\n");
+        let table = table("Gemfile.lock", &gems("1`"), &gems("1"));
+        assert!(table.contains("| `a` | `` 1` `` | `1` |"), "{table}");
     }
 
     #[test]
