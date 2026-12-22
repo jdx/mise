@@ -2277,6 +2277,10 @@ end
               source_base: :appdir, target_base: :homebrew_prefix, remove_on_uninstall: true
     end
     symlink "a", "{{appdir}}/b"
+    symlink "#{appdir}/a", "#{HOMEBREW_PREFIX}/bin/a"
+    on_macos do
+      run "#{HOMEBREW_PREFIX}/bin/a", guards: [{ condition: "on", value: "linux" }]
+    end
   end
 end"##,
             )
@@ -2305,6 +2309,21 @@ end"##,
         assert!(steps[2].get("guards").is_none());
         assert_eq!(steps[2]["source"]["base"], "staged_path");
         assert!(steps[2]["target"].get("base").is_none());
+        // Interpolated roots are not staged files.
+        assert!(steps[3]["source"].get("base").is_none());
+        assert!(steps[3]["target"].get("base").is_none());
+        assert_eq!(
+            steps[4]["command"],
+            serde_json::json!({"base": "homebrew_prefix", "path": "bin/a"})
+        );
+        // A block's guards add to the step's own.
+        assert_eq!(
+            steps[4]["guards"],
+            serde_json::json!([
+                {"condition": "on", "value": "macos"},
+                {"condition": "on", "value": "linux"}
+            ])
+        );
         Ok(())
     }
 

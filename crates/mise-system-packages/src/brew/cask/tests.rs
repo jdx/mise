@@ -13133,6 +13133,15 @@ fn run_steps_that_read_homebrew_library_get_the_tap() {
 
     assert!(step_tap_library(&cask, &reads).is_some());
     assert!(step_tap_library(&cask, &step("true")).is_none());
+    let mut other_os = reads.clone();
+    if let FlightStep::Run { guards, .. } = &mut other_os {
+        guards.push(if cfg!(target_os = "macos") {
+            FlightGuard::OnLinux
+        } else {
+            FlightGuard::OnMacos
+        });
+    }
+    assert!(step_tap_library(&cask, &other_os).is_none());
     // The official tap is never checked out for this.
     cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
     assert!(step_tap_library(&cask, &reads).is_none());

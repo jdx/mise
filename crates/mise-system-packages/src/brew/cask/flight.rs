@@ -994,11 +994,25 @@ pub(super) fn execute_terminate_process(
 /// and such a step runs one of its scripts.
 pub(super) fn step_tap_library(cask: &Cask, step: &FlightStep) -> Option<PathBuf> {
     let FlightStep::Run {
-        command, args, env, ..
+        command,
+        args,
+        env,
+        guards,
+        ..
     } = step
     else {
         return None;
     };
+    // A step for another OS never runs. Path guards are left to the run, since
+    // an earlier step can change their answer.
+    let other_os = guards.iter().any(|guard| match guard {
+        FlightGuard::OnMacos => !cfg!(target_os = "macos"),
+        FlightGuard::OnLinux => !cfg!(target_os = "linux"),
+        FlightGuard::IfExists(_) | FlightGuard::UnlessExists(_) => false,
+    });
+    if other_os {
+        return None;
+    }
     let reads_library = std::iter::once(&command.path)
         .chain(args)
         .chain(env.values())

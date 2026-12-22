@@ -176,6 +176,9 @@ class CaskFlightSteps
     elsif path[:path].start_with?("$APPDIR/")
       base = :appdir if base.nil?
       path[:path] = path[:path].delete_prefix("$APPDIR/") if base == :appdir
+    elsif path[:path].start_with?("#{HOMEBREW_PREFIX}/")
+      base = :homebrew_prefix if base.nil?
+      path[:path] = path[:path].delete_prefix("#{HOMEBREW_PREFIX}/") if base == :homebrew_prefix
     end
     path[:base] = base.to_s unless base.nil?
     add_step(**options, type: "run", command: path)
@@ -212,15 +215,20 @@ class CaskFlightSteps
   private
 
   def add_step(**step)
-    step[:guards] = @guards unless @guards.empty?
+    step[:guards] = @guards + Array(step[:guards]) unless @guards.empty?
     @steps << step
   end
 
   # Homebrew resolves a relative path against the staged files unless it
-  # says otherwise; absolute paths and `{{...}}` roots name their own.
+  # says otherwise; absolute paths and roots such as `{{appdir}}`, `$APPDIR`
+  # and `$HOMEBREW_PREFIX` name their own.
   def path_spec(path, base)
     path = path.to_s
-    base ||= "staged_path" unless path.start_with?("/", "~", "{{")
+    if path.start_with?("$APPDIR", HOMEBREW_PREFIX)
+      base = nil
+    else
+      base ||= "staged_path" unless path.start_with?("/", "~", "{{")
+    end
     base.nil? ? { path: path } : { base: base.to_s, path: path }
   end
 
