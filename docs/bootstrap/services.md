@@ -80,7 +80,8 @@ a tool's `postinstall` runs
 [too early to restart it](/hooks.html#preinstall-postinstall-hook). To keep
 `mise up` as the only command you run, run the server as a
 [pitchfork](https://pitchfork.jdx.dev/) daemon that watches the tool's `latest`
-directory. For a tool declared as `"github:acme/my-server" = "latest"`:
+directory. For a tool declared in your
+[global config](/configuration.html#global-config) as `"github:acme/my-server" = "latest"`:
 
 <!-- schema: skip -->
 
@@ -94,10 +95,13 @@ watch = ["~/.local/share/mise/installs/github-acme-my-server/latest"]
 
 `mise up` points `latest` at the new version after it installs, and pitchfork
 restarts the daemon when it does. This needs pitchfork 2.39 or later, with its
-supervisor running, for example as the user service above. The directory is
-named after the tool: [`mise where`](/cli/where.html) prints the installed
-version's path, and `latest` sits beside it. To run a command each time the new
-process is ready, use pitchfork's
+supervisor running, for example as the user service above.
+
+The watched path is `latest` inside the tool's directory under `installs/`,
+which is named after the tool with `:` and `/` turned into `-`. That holds in
+both [install layouts](/dev-tools/install-layout.html), so do not build the path
+from [`mise where`](/cli/where.html), which can print a directory elsewhere. To
+run a command each time the new process is ready, use pitchfork's
 [`on_ready` hook](https://pitchfork.jdx.dev/guides/lifecycle-hooks#on_ready).
 
 ### Existing user units {#existing-user-units}
