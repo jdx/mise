@@ -107,3 +107,24 @@ cd app || exit 1
 assert_succeed "mise daemons ls"
 cd "$HOME/elsewhere" || exit 1
 assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
+
+# A declaration a nearer config replaces does not cost its parent the other daemons.
+mkdir -p "$HOME/broken/app"
+cd "$HOME/broken" || exit 1
+cat >mise.toml <<'TOML'
+[daemons.c]
+preset = "postgres"
+tool = "dummy"
+version = "3"
+port = 7403
+[daemons.d]
+extends = "missing"
+TOML
+cat >app/mise.toml <<'TOML'
+[daemons.d]
+run = "exec d"
+TOML
+cd app || exit 1
+assert_succeed "mise daemons ls"
+cd "$HOME/elsewhere" || exit 1
+assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
