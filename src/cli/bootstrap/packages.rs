@@ -192,9 +192,16 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
     // plugin is discarded or restored.
     let plugin_path = dirs::PLUGINS.join(crate::backend::tool_directory_name(name));
     let _lock = crate::lock_file::get(&plugin_path, false)?;
-    // Another process may have moved the plugin while this one waited.
+    // `force` skips the installer's own lock, which is already held.
+    let full = format!("package:{name}");
+    let install = || install_plugin(config, &full, Some(url.clone()), true, false);
+    // Another process may have replaced or removed the plugin while this one
+    // waited.
     let Some(drift) = bootstrap_plugin_drift(config).remove(name) else {
-        return Ok(());
+        if plugin_path.exists() {
+            return Ok(());
+        }
+        return install().await;
     };
     info!("reinstalling plugin {name}, which {}", drift.reason);
     let provides_hooks = || {
@@ -205,16 +212,12 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
     };
     let had_hooks = provides_hooks();
     let old = SetAsidePlugin::new(name)?;
-    // `force` skips the installer's own lock, which is already held.
-    let full = format!("package:{name}");
-    let installed = install_plugin(config, &full, Some(url), true, false)
-        .await
-        .and_then(|()| {
-            if had_hooks && !provides_hooks() {
-                bail!("the new source of plugin {name} has no package or settings hooks");
-            }
-            Ok(())
-        });
+    let installed = install().await.and_then(|()| {
+        if had_hooks && !provides_hooks() {
+            bail!("the new source of plugin {name} has no package or settings hooks");
+        }
+        Ok(())
+    });
     match installed {
         Ok(()) => {
             old.discard();
