@@ -786,7 +786,11 @@ fn workspace_tasks(
         .scripts
         .iter()
         .map(|(name, script)| {
-            let command = shell_words::join([package_manager, "run", name, "--"]);
+            // npm needs `--` to forward flags to the script. pnpm and Yarn
+            // Berry would pass it on to the script itself.
+            let separator = (package_manager == "npm").then_some("--");
+            let command =
+                shell_words::join([package_manager, "run", name].into_iter().chain(separator));
             (
                 name.clone(),
                 WorkspaceTask {
@@ -1647,7 +1651,7 @@ snapshots:
         assert_eq!(
             project.tasks.get("build"),
             Some(&WorkspaceTask {
-                command: "pnpm run build --".to_string(),
+                command: "pnpm run build".to_string(),
                 description: "vite build".to_string(),
                 source: PathBuf::from("packages/app/package.json"),
                 provenance: WorkspaceProvenance {
@@ -1662,7 +1666,7 @@ snapshots:
                 .tasks
                 .get("test:unit")
                 .map(|task| task.command.as_str()),
-            Some("pnpm run test:unit --")
+            Some("pnpm run test:unit")
         );
     }
 
@@ -1787,7 +1791,7 @@ snapshots:
                 .unwrap();
             let task = &projects[0].tasks["build"];
 
-            assert_eq!(task.command, "pnpm run build --");
+            assert_eq!(task.command, "pnpm run build");
             assert_eq!(task.suggestions, WorkspaceTaskSuggestions::default());
         }
     }
@@ -1849,7 +1853,7 @@ snapshots:
         assert_eq!(
             project.tasks.get("new"),
             Some(&WorkspaceTask {
-                command: "pnpm run new --".to_string(),
+                command: "pnpm run new".to_string(),
                 description: "new command".to_string(),
                 source: PathBuf::from("overrides/app/package.json"),
                 provenance: WorkspaceProvenance {
@@ -1989,9 +1993,10 @@ snapshots:
                     ("node:app", Path::new("packages/app"), Some(manager)),
                 ]
             );
+            let separator = if manager == "npm" { " --" } else { "" };
             assert_eq!(
                 projects[0].tasks["build"].command,
-                format!("{manager} run build --")
+                format!("{manager} run build{separator}")
             );
         }
     }
