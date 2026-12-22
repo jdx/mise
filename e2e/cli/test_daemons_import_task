@@ -24,8 +24,17 @@ task = "serve"
 
 [daemons.missing]
 task = "only-in-caller"
+
+[daemons.dotted]
+task = "only-in-sub"
+dir = "sub/.."
 TOML
 mkdir -p owner/mise-tasks
+mkdir -p owner/sub
+cat <<'TOML' >owner/sub/mise.toml
+[tasks.only-in-sub]
+run = "echo sub"
+TOML
 cat <<'SH' >owner/mise-tasks/serve.sh
 #!/usr/bin/env bash
 echo serve
@@ -44,6 +53,10 @@ name = "file"
 project = "../owner"
 name = "missing"
 
+[daemons.d]
+project = "../owner"
+name = "dotted"
+
 [tasks.only-in-caller]
 run = "echo caller"
 
@@ -54,6 +67,10 @@ run = "echo client"
 [tasks.broken]
 daemons = ["m"]
 run = "echo broken"
+
+[tasks.dotted]
+daemons = ["d"]
+run = "echo dotted"
 TOML
 mise trust owner/mise.toml
 mise trust caller/mise.toml
@@ -63,3 +80,5 @@ assert_contains "mise run --dry-run client 2>&1" "would start daemon web"
 assert_contains "mise run --dry-run client 2>&1" "would start daemon file"
 # the referring project's task of that name is not the daemon's
 assert_fail_contains "mise run --dry-run broken 2>&1" 'daemon missing runs unknown task "only-in-caller"'
+# `dir = "sub/.."` runs in the project itself, so tasks of `sub` are not the daemon's
+assert_fail_contains "mise run --dry-run dotted 2>&1" 'daemon dotted runs unknown task "only-in-sub"'

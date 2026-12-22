@@ -163,8 +163,15 @@ impl Config {
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<Arc<BTreeMap<String, Task>>> {
         let ctx = self.expand_path_hints(ctx)?;
+        let cache_key = ctx.clone().unwrap_or_default();
+        if let Some(cached) = self.tasks_cache.get(&cache_key) {
+            return Ok(cached.visible.clone());
+        }
         let loading = self.load_all_tasks_with_context(self.clone(), ctx.as_ref(), false);
-        Ok(Box::pin(loading).await?.visible)
+        let tasks = Box::pin(loading).await?;
+        let visible = tasks.visible.clone();
+        self.tasks_cache.insert(cache_key, Arc::new(tasks));
+        Ok(visible)
     }
 
     fn expand_path_hints(

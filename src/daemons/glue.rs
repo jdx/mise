@@ -4,6 +4,7 @@
 //! project's tools are resolved and installed for its daemons, and the host entries that let the
 //! rest call back in.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -492,20 +493,27 @@ impl DaemonSetExt for DaemonSet {
         if self.daemons.values().all(|d| d.task.is_none()) {
             return Ok(());
         }
+        // Daemons sharing a directory share its config, so its env resolves once.
+        let mut seen: HashMap<PathBuf, Arc<Config>> = HashMap::new();
         for daemon in self.daemons.values() {
             let Some(task) = &daemon.task else {
                 continue;
             };
             let dir = match daemon.table.get("dir").and_then(toml::Value::as_str) {
-                Some(dir) => daemon.root.join(dir),
+                // Resolved as the daemon's `chdir` would: `sub/..` must not read `sub`.
+                Some(dir) => {
+                    let dir = daemon.root.join(dir);
+                    dunce::canonicalize(&dir).unwrap_or(dir)
+                }
                 None => daemon.root.clone(),
             };
-            let seen;
             let config = if dirs::CWD.as_deref() == Some(dir.as_path()) {
                 config
             } else {
-                seen = config_seen_from(config, &dir).await?;
-                &seen
+                match seen.entry(dir.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(config_seen_from(config, &dir).await?),
+                }
             };
             if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
