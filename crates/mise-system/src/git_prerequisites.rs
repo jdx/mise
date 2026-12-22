@@ -208,7 +208,10 @@ pub async fn ensure(origin: &str, yes: bool, dry_run: bool) -> Result<()> {
             manager.name()
         );
     }
-    if !yes && !mise_settings::Settings::get().yes {
+    // An explicit yes covers the manager's own prompts too; agreeing to
+    // install the prerequisite does not.
+    let ask = !yes && !mise_settings::Settings::get().yes;
+    if ask {
         let answer = prompt::confirm(format!(
             "{binaries} must be installed to clone {origin}. Install {packages} with {}?",
             manager.name()
@@ -229,7 +232,7 @@ pub async fn ensure(origin: &str, yes: bool, dry_run: bool) -> Result<()> {
             &InstallOpts {
                 dry_run: false,
                 update: false,
-                ask: false,
+                ask,
             },
         )
         .await?;

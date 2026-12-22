@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use eyre::bail;
@@ -53,6 +53,9 @@ fn full_upgrade_args() -> Vec<String> {
     vec!["-Syu".to_string(), "--noconfirm".to_string()]
 }
 
+/// Set once the run has upgraded the system (`true`) or been told not to.
+static UPGRADE: OnceLock<bool> = OnceLock::new();
+
 /// `pacman -Syu`, at most once per run: `pacman` and `aur`, and the install
 /// and upgrade passes of `mise bootstrap --upgrade`, all share one upgrade.
 ///
@@ -60,10 +63,10 @@ fn full_upgrade_args() -> Vec<String> {
 /// names only that manager's packages. A declined upgrade stays declined for
 /// the run, and the packages install against the databases already on disk.
 pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
-    static DECIDED: AtomicBool = AtomicBool::new(false);
-    if DECIDED.load(Ordering::Relaxed) {
+    if UPGRADE.get().is_some() {
         return Ok(());
     }
+    let mut upgraded = true;
     let args = full_upgrade_args();
     if opts.dry_run {
         miseprintln!("{}", sudo::argv("pacman", &args).join(" "));
@@ -73,8 +76,9 @@ pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
         sudo::run("pacman", &args, &[])?;
     } else {
         info!("pacman: system upgrade skipped");
+        upgraded = false;
     }
-    DECIDED.store(true, Ordering::Relaxed);
+    let _ = UPGRADE.set(upgraded);
     Ok(())
 }
 
@@ -582,6 +586,10 @@ impl SystemPackageManager for PacmanManager {
             return Ok(());
         }
         sudo::run("pacman", &args, &[])
+    }
+
+    fn upgrade_declined(&self) -> bool {
+        UPGRADE.get() == Some(&false)
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {

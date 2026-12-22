@@ -352,6 +352,12 @@ pub trait SystemPackageManager: Send + Sync {
         self.install(pkgs, opts).await
     }
 
+    /// Whether the user said no to a prompt of the manager's own, so an upgrade
+    /// that changed nothing is not reported as already up to date.
+    fn upgrade_declined(&self) -> bool {
+        false
+    }
+
     /// Upgrade the given packages (already filtered to installed ones).
     /// Defaults to `install` — for brew that is exactly right (pouring a
     /// formula whose current version differs replaces the old keg), and apt/

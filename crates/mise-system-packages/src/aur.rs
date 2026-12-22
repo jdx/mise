@@ -255,7 +255,7 @@ impl SystemPackageManager for AurManager {
             &InstallOpts {
                 dry_run: opts.dry_run,
                 update: true,
-                ask: false,
+                ask: opts.ask,
             },
         )
         .await
