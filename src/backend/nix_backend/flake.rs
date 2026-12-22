@@ -17,7 +17,9 @@ mod run;
 mod runtime;
 mod shallow;
 
-pub use build::{BuildOptions, build, clean_builds, keep_build, local_builds_enabled};
+pub use build::{
+    BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
+};
 pub use develop::{DevelopOptions, FlakeLayer, GoApprovals, develop, prepare_layer};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;

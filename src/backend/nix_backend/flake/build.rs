@@ -102,13 +102,14 @@ impl BuildOptions {
 }
 
 /// Return the published local object, never its logical /nix/store identity,
-/// and the root to clean with [clean_builds] once the caller is done with it.
+/// the root to clean with [clean_builds] once the caller is done with it, and a
+/// hold on that root to drop before then.
 pub async fn build(
     config: Arc<Config>,
     request: super::Request,
     output: Option<String>,
     options: BuildOptions,
-) -> Result<(PathBuf, Option<PathBuf>)> {
+) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
     with_selection(
         config,
         request,
@@ -134,10 +135,17 @@ pub async fn build(
                     None
                 }
             };
-            Ok((path, cleanup))
+            // Taken while the build's own lease still keeps cleanup out.
+            let held = output::builds::hold(root.path()).wrap_err("locking the Nix root")?;
+            Ok((path, cleanup, held))
         },
     )
     .await
+}
+
+/// Where `-o path` makes its link: see [`output::builds::link_location`].
+pub fn link_location(path: &Path) -> std::io::Result<PathBuf> {
+    output::builds::link_location(path)
 }
 
 /// Remove build outputs in `root` that have gone unused. Call only after

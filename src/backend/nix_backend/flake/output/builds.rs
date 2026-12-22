@@ -116,14 +116,7 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         return Ok(());
     };
     if let Some(link) = link {
-        let mut link = std::path::absolute(link)?;
-        // Record where the link is made: a parent that is itself a link may
-        // later point elsewhere, leaving this one behind.
-        if let (Some(parent), Some(name)) = (link.parent(), link.file_name())
-            && let Ok(parent) = parent.canonicalize()
-        {
-            link = parent.join(name);
-        }
+        let link = std::path::absolute(link)?;
         // An OsString, unlike a path, is stored even when it is not UTF-8.
         let link = link.into_os_string();
         if !record.links.contains(&link) {
@@ -131,6 +124,27 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         }
     }
     records.write(id, &record)
+}
+
+/// Keep cleanup out of `root` until the returned handle is dropped, so that a
+/// finished build cannot lose its output, or its id, before it is linked.
+pub(in super::super) fn hold(root: &Path) -> io::Result<File> {
+    let guard = open_dir(root)?;
+    guard.lock_shared()?;
+    Ok(guard)
+}
+
+/// Where a link at `path` is really made. The caller records and creates it at
+/// this one location, as a parent that is itself a link may later, or between
+/// those two steps, point elsewhere.
+pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return Ok(parent.join(name));
+    }
+    Ok(path)
 }
 
 /// Remove unused outputs. Never turns a finished build into a failure.
@@ -489,11 +503,13 @@ mod tests {
         fs::create_dir(&second)?;
         let alias = fixture.data.join("alias");
         symlink(&first, &alias)?;
-        let link = alias.join("result");
+        let link = link_location(&alias.join("result"))?;
         keep(&prefix, Some(&link))?;
         symlink(&prefix, &link)?;
         fs::remove_file(&alias)?;
         symlink(&second, &alias)?;
+        // The link is made at the location resolved before the parent moved.
+        assert!(link.starts_with(first.canonicalize()?));
         assert_eq!(fixture.collect_after(LATER)?, 0);
         assert!(prefix.exists());
         Ok(())
@@ -506,6 +522,18 @@ mod tests {
         assert_eq!(fixture.collect_after(LATER)?, 1);
         let link = fixture.data.join("result");
         assert!(keep(&prefix, Some(&link)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_root_is_not_cleaned() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let held = hold(&fixture.root)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        assert!(prefix.exists());
+        drop(held);
+        assert_eq!(fixture.collect_after(LATER)?, 1);
         Ok(())
     }
 
