@@ -316,13 +316,14 @@ port = "auto"
 hooks = { on_ready = "mise run ide:datasource" }
 
 [tasks."ide:datasource"]
-run = '''perl -pi -e 's#(jdbc:postgresql://localhost:)\d+#$1$ENV{PGPORT}#g' .idea/dataSources.xml'''
+run = ''': "${PGPORT:?}" && perl -pi -e 's#(jdbc:postgresql://localhost:)\d+#$1$ENV{PGPORT}#g' .idea/dataSources.xml'''
 ```
 
 The example needs a Unix shell and Perl. It rewrites the port of every
 `localhost` PostgreSQL URL in the file that already includes one. A URL without a
 port, such as `jdbc:postgresql://localhost/mydb`, stays as it is, as do other data
-sources.
+sources. The task fails without touching the file if `PGPORT` is empty. Do not
+use it on a symlinked file: `perl -pi` replaces the link with a regular file.
 
 The task sees the variables the daemon exports, here `PGPORT`. The hook command
 itself also gets `PITCHFORK_PORT`, the daemon's first port.
