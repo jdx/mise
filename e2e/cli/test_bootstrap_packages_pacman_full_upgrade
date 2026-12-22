@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e:non-root
 
 # the commands system_packages.pacman_full_upgrade changes, against a fake pacman
 # and yay so it runs on any Linux
@@ -79,6 +80,6 @@ while [ "${1#-}" != "$1" ]; do shift; done
 [ $# -eq 0 ] || exec "$@"
 SH
 chmod +x fakebin/sudo
-assert_fail "mise bootstrap packages upgrade --yes"
+assert_fail "mise bootstrap packages upgrade --yes" "pacman -Syu already failed in this run"
 assert "grep -c run syu.log" "1"
 assert_fail "test -e yay.log"

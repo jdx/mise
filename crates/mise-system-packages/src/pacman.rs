@@ -63,6 +63,16 @@ enum SystemUpgrade {
 /// How this run's one system upgrade went, once it has been tried.
 static UPGRADE: OnceLock<SystemUpgrade> = OnceLock::new();
 
+/// Errors once the system upgrade has failed. A failed `-Syu` can leave newer
+/// sync databases behind, so no later install in this run may use them, even
+/// one that would not have upgraded first.
+pub(super) fn check_upgrade_not_failed() -> Result<()> {
+    if UPGRADE.get() == Some(&SystemUpgrade::Failed) {
+        bail!("pacman -Syu already failed in this run");
+    }
+    Ok(())
+}
+
 pub(super) fn upgrade_declined() -> bool {
     UPGRADE.get() == Some(&SystemUpgrade::Declined)
 }
@@ -75,10 +85,9 @@ pub(super) fn upgrade_declined() -> bool {
 /// the run, and the packages install against the databases already on disk.
 /// A failed upgrade is not retried, and fails every later caller.
 pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
-    match UPGRADE.get() {
-        Some(SystemUpgrade::Failed) => bail!("pacman -Syu already failed in this run"),
-        Some(_) => return Ok(()),
-        None => {}
+    check_upgrade_not_failed()?;
+    if UPGRADE.get().is_some() {
+        return Ok(());
     }
     let mut outcome = SystemUpgrade::Done;
     let args = full_upgrade_args();
@@ -569,6 +578,7 @@ impl SystemPackageManager for PacmanManager {
                  provide the latest version"
             );
         }
+        check_upgrade_not_failed()?;
         if opts.update || dbs_missing() {
             self.refresh(opts)?;
         }

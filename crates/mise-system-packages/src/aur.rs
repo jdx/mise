@@ -201,6 +201,7 @@ impl SystemPackageManager for AurManager {
         let helper = self
             .helper()
             .ok_or_else(|| eyre::eyre!(self.unavailable_reason()))?;
+        super::pacman::check_upgrade_not_failed()?;
         let full_upgrade = super::pacman::full_upgrade_enabled();
         // Upgrade repository packages with pacman itself: a helper's `-Syu`
         // would also upgrade AUR packages that are not configured.
@@ -223,7 +224,11 @@ impl SystemPackageManager for AurManager {
         let manual = std::iter::once(helper.to_string())
             .chain(install_args(pkgs, opts, full_upgrade, None))
             .collect::<Vec<_>>();
-        mise_ui::sudo::ensure_sudo_available(&shell_words::join(&manual))?;
+        let mut manual = shell_words::join(&manual);
+        if upgrade_first {
+            manual = format!("sudo pacman -Syu && {manual}");
+        }
+        mise_ui::sudo::ensure_sudo_available(&manual)?;
         if upgrade_first {
             super::pacman::full_upgrade(opts)?;
         }

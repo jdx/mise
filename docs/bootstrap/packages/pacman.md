@@ -85,6 +85,8 @@ ones, and it runs at most once per mise run. Keep these in mind:
   (on a container with no databases yet, that install fails).
 - `apply --update` runs it only when a package is missing. When everything is
   installed, mise runs nothing; use `upgrade` to upgrade the system.
+- `upgrade` also upgrades the system only when at least one configured `pacman:`
+  or `aur:` package is installed.
 - `--noconfirm` takes pacman's default answer to every question. pacman stops
   when the upgrade needs a decision whose default is no, such as removing a
   conflicting package. Run `sudo pacman -Syu` yourself then.
