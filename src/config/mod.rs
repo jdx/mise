@@ -111,7 +111,7 @@ pub(crate) use tasks::includes::{
 };
 pub use tasks::includes::{
     is_task_path_excluded, skip_remote_task_includes, task_excludes_for_dir,
-    task_includes_and_bounds_for_dir, task_includes_for_dir,
+    task_includes_and_bounds_for_dir, task_includes_for_dir, use_cached_remote_task_includes,
 };
 pub use tasks::load_tasks_in_dir;
 pub(crate) use tasks::trust::{

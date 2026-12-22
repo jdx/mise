@@ -994,10 +994,13 @@ object per platform entry with its `provenance` and `problems`, and still exits
 non-zero when there are any problems.
 
 Remote [task includes](/tasks/task-discovery.html#remote-git-includes)
-(`git::`, `oci::` and `zip::`) are skipped with a warning, because fetching
-them is a network request, so the tools their tasks declare are not checked.
+(`git::`, `oci::` and `zip::`) are read from their cached copy, so the check
+covers the tools their tasks declare. One that was never fetched is skipped
+with a warning, because fetching it is a network request, and so are all of
+them with [`task.remote_no_cache`](/configuration/settings.html#task.remote_no_cache).
+On a fresh checkout such as CI, run `mise tasks ls` first to cache them.
 A remote config [include](/configuration.html#include) is read from its
-cached copy, and the check fails when it was never fetched. Naming a tool that
+cached copy too, and the check fails when it was never fetched. Naming a tool that
 is not configured fails, as it does for `mise lock`.
 
 ## Backend support

@@ -36,9 +36,10 @@ use definitions::{
 };
 use include_glob::expand_bounded_task_include;
 use includes::{
-    LoadTaskIncludesOptions, SKIP_REMOTE_TASK_INCLUDES, default_task_includes,
-    is_remote_task_include, load_tasks_includes, resolve_git_url_to_path, resolve_oci_url_to_path,
-    resolve_task_excludes, user_global_task_includes,
+    CACHED_REMOTE_TASK_INCLUDES, LoadTaskIncludesOptions, SKIP_REMOTE_TASK_INCLUDES,
+    cached_remote_task_include, default_task_includes, is_remote_task_include, load_tasks_includes,
+    resolve_git_url_to_path, resolve_oci_url_to_path, resolve_task_excludes,
+    user_global_task_includes,
 };
 use merge::{merge_file_and_config_tasks, strip_task_extension, tasks_have_same_source};
 use trust::{
@@ -1676,7 +1677,17 @@ async fn load_task_sources_from_configs(
         if remote_source.is_some() && !is_global {
             ensure_remote_task_source_pinned(include)?;
         }
-        let artifacts = if include.starts_with("git::") {
+        let artifacts = if remote_source.is_some()
+            && CACHED_REMOTE_TASK_INCLUDES.load(Ordering::Relaxed)
+        {
+            let cached = cached_remote_task_include(include);
+            if cached.is_none() {
+                warn_once!(
+                    "skipping remote task include `{include}`: it has no cached copy and this command does not fetch one, so it does not see the tasks it defines. `mise tasks ls` in this project fetches and caches it"
+                );
+            }
+            cached.into_iter().collect()
+        } else if include.starts_with("git::") {
             vec![resolve_git_url_to_path(include).await?]
         } else if include.starts_with(OCI_INCLUDE_PREFIX) || include.starts_with(ZIP_INCLUDE_PREFIX)
         {
