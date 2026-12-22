@@ -216,6 +216,11 @@ pub struct State {
     /// by the qualified key.
     #[serde(default)]
     pub named_depends: bool,
+    /// When each daemon name was last added to this root's configuration, in
+    /// nanoseconds since the epoch. Says which of two roots that have both
+    /// dropped a name had it last.
+    #[serde(default)]
+    pub declared_at: BTreeMap<String, u64>,
     /// Databases on shared server providers that mise named after this root.
     /// Kept, like `ids`, after the configuration stops using them, so
     /// `mise daemons prune` can drop them once the root is deleted.
@@ -289,6 +294,23 @@ fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
         })
 }
 
+/// The [`State::declared_at`] of a registration declaring `declared`, after one
+/// that declared `before`.
+fn date_declarations(
+    previous: &BTreeMap<String, u64>,
+    before: &BTreeSet<String>,
+    declared: &BTreeSet<String>,
+    now: u64,
+) -> BTreeMap<String, u64> {
+    let mut dated = previous.clone();
+    for name in declared {
+        if !before.contains(name) || !dated.contains_key(name) {
+            dated.insert(name.clone(), now);
+        }
+    }
+    dated
+}
+
 /// Lets go of the IDs a root retired whose name another root of the namespace
 /// now declares. Roots can share a namespace, so such an ID names the other
 /// root's daemon, and stopping it from here would stop that one. The other root
@@ -340,52 +362,25 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
             return false;
         }
         // A root that dropped the declaration too has only a claim to the ID,
-        // which counts when this root has already given it up or is gone.
+        // which counts when it had the name later than this root did, or this
+        // root has already given it up or is gone.
         let was_released = released.contains(id);
+        let mine = state.declared_at.get(&name).copied().unwrap_or_default();
         others.declared.contains(&name)
-            || (others.registered.contains(&name) && (was_released || gone))
+            || others
+                .registered
+                .get(&name)
+                .is_some_and(|theirs| was_released || gone || *theirs > mine)
             || (was_released && others.unreadable)
     });
-}
-
-/// Saves the releases that registering `mine` caused in other roots. Which root
-/// had an ID last is only known while the new owner still declares it, so
-/// working it out again later is too late. A root in use by another process is
-/// skipped; that process reads this registration itself.
-fn save_handoffs(base: &Path, mine: &Path) {
-    let entries = std::fs::read_dir(base).into_iter().flatten().flatten();
-    for dir in entries.map(|entry| entry.path()) {
-        if dir == mine || !dir.join("state.json").is_file() {
-            continue;
-        }
-        if let Err(err) = save_handoff(base, &dir) {
-            debug!(
-                "cannot save released daemon IDs in {}: {err}",
-                dir.display()
-            );
-        }
-    }
-}
-
-fn save_handoff(base: &Path, dir: &Path) -> Result<()> {
-    let Some(_lock) = super::ProjectLock::try_acquire(dir)? else {
-        return Ok(());
-    };
-    let path = dir.join("state.json");
-    let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
-    let released = state.claimed.clone();
-    disown_claimed(base, dir, &mut state);
-    if state.claimed != released {
-        write_if_changed(&path, &serde_json::to_vec_pretty(&state)?)?;
-    }
-    Ok(())
 }
 
 /// The names the other roots of a namespace hold.
 #[derive(Default)]
 struct Holders {
-    /// Registered with pitchfork, whether or not still declared.
-    registered: BTreeSet<String>,
+    /// Registered with pitchfork, whether or not still declared, with the
+    /// latest [`State::declared_at`] among the roots holding it.
+    registered: BTreeMap<String, u64>,
     /// Registered and still declared.
     declared: BTreeSet<String>,
     /// Some root's state could not be read, so it may hold anything.
@@ -435,7 +430,11 @@ impl Holders {
                     .extend(declared.intersection(&registered).cloned()),
                 None => holders.unreadable |= dir.join("pitchfork.toml").exists(),
             }
-            holders.registered.extend(registered);
+            for name in registered {
+                let declared_at = other.declared_at.get(&name).copied().unwrap_or_default();
+                let latest = holders.registered.entry(name).or_default();
+                *latest = declared_at.max(*latest);
+            }
         }
         holders
     }
@@ -934,6 +933,14 @@ impl Runtime {
             move_refused_by: String::new(),
             named_depends_for: previous.named_depends_for.clone(),
             named_depends: previous.named_depends,
+            declared_at: date_declarations(
+                &previous.declared_at,
+                &declared_names(&state_dir(root)).unwrap_or_default(),
+                &set.daemons.values().map(|d| d.name.clone()).collect(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos() as u64),
+            ),
             resources: previous.resources.clone(),
         };
         for owned in super::providers::owned_resources(root, set) {
@@ -1149,7 +1156,6 @@ impl Runtime {
             &state_dir(root).join("state.json"),
             &serde_json::to_vec_pretty(&state)?,
         )?;
-        save_handoffs(&mise_util::dirs::STATE.join("daemons"), &state_dir(root));
         Ok((state, lock))
     }
 
@@ -1706,36 +1712,45 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_is_saved_before_the_new_owner_drops_the_declaration() {
+    fn the_root_that_declared_a_name_last_keeps_its_id() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("state");
-        let root = |name: &str, config: &str| {
+        let root = |name: &str, declared: u64| {
             let root = temp.path().join(name);
             let dir = base.join(name);
             std::fs::create_dir_all(&root).unwrap();
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("pitchfork.toml"), config).unwrap();
+            // Both have since dropped the declaration.
+            std::fs::write(dir.join("pitchfork.toml"), "").unwrap();
             let state = State {
                 root,
                 namespace: "shop".into(),
                 ids: vec!["shop/db".into()],
+                declared_at: [("db".to_string(), declared)].into(),
                 ..State::default()
             };
             std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
             (dir, state)
         };
-        let (api, _) = root("api", "");
-        let (web, _) = root("web", "[daemons.db]\n");
+        let (api, mut earlier) = root("api", 1);
+        let (web, mut later) = root("web", 2);
 
-        save_handoffs(&base, &web);
-        let saved = std::fs::read(api.join("state.json")).unwrap();
-        let saved: State = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(saved.claimed, ["shop/db"]);
+        disown_claimed(&base, &api, &mut earlier);
+        assert_eq!(earlier.claimed, ["shop/db"]);
+        disown_claimed(&base, &web, &mut later);
+        assert_eq!(later.ids, ["shop/db"]);
+    }
 
-        std::fs::write(web.join("pitchfork.toml"), "").unwrap();
-        let mut state = saved;
-        disown_claimed(&base, &api, &mut state);
-        assert_eq!(state.claimed, ["shop/db"]);
+    #[test]
+    fn a_name_is_dated_from_when_it_was_last_declared() {
+        let previous = [("db".to_string(), 1), ("web".to_string(), 1)].into();
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let dated = date_declarations(&previous, &names(&["db"]), &names(&["db", "web"]), 2);
+        assert_eq!(dated["db"], 1, "declared all along");
+        assert_eq!(dated["web"], 2, "declared again");
+        // A dropped name keeps its date.
+        let dated = date_declarations(&dated, &names(&["db", "web"]), &names(&[]), 3);
+        assert_eq!(dated["web"], 2);
     }
 
     #[test]
