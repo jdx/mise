@@ -291,8 +291,12 @@ fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
 
 /// Lets go of the IDs a root retired whose name another root of the namespace
 /// now declares. Roots can share a namespace, so such an ID names the other
-/// root's daemon, and stopping it from here would stop that one. A root whose
-/// directory is gone declares nothing.
+/// root's daemon, and stopping it from here would stop that one. Once no other
+/// root declares the name, the ID comes back: nothing else would stop a process
+/// still running under it. A root whose directory is gone declares nothing.
+///
+/// Port claims stay, since the process under a released ID may still be this
+/// root's; see [`is_stale_claim`].
 pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
     let declared = if state.root.is_dir() {
         let Some(declared) = declared_names(mine) else {
@@ -306,6 +310,7 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
     let retired: BTreeSet<String> = state
         .ids
         .iter()
+        .chain(&state.claimed)
         .map(|id| name(id))
         .filter(|name| !declared.contains(name))
         .collect();
@@ -335,18 +340,23 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
         })
         .filter(|name| retired.contains(name))
         .collect();
-    let (released, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut state.ids)
-        .into_iter()
-        .partition(|id| claimed.contains(&name(id)));
-    state.ids = kept;
-    for id in released {
-        if !state.claimed.contains(&id) {
-            state.claimed.push(id);
+    let mut all = std::mem::take(&mut state.ids);
+    for id in std::mem::take(&mut state.claimed) {
+        if !all.contains(&id) {
+            all.push(id);
         }
     }
+    (state.claimed, state.ids) = all.into_iter().partition(|id| claimed.contains(&name(id)));
+}
+
+/// A claim under a released ID says nothing by its status, which is now the
+/// other root's to report. It still counts while something holds its port.
+fn is_stale_claim(state: &State, daemon: &str, port: u16) -> bool {
     state
-        .ports
-        .retain(|key, _| !claimed.contains(claim_daemon(key)));
+        .claimed
+        .iter()
+        .any(|id| id.rsplit('/').next() == Some(daemon))
+        && !port_is_taken(port)
 }
 
 /// Fail before registering configuration when another project root on this
@@ -655,6 +665,9 @@ impl Runtime {
             // here. An unreachable supervisor leaves the port available rather
             // than blocking a start that used to work.
             let other_daemon = claim_daemon(&other_name);
+            if is_stale_claim(&other, other_daemon, port) {
+                continue;
+            }
             let id = other
                 .ids
                 .iter()
@@ -1537,6 +1550,16 @@ mod tests {
         assert_eq!(current.ids, ["shop/own", "shop/kept", "shop/elsewhere"]);
         assert_eq!(current.claimed, ["shop/moved"]);
 
+        // The ID comes back once the sibling stops declaring the name.
+        std::fs::write(base.join("web/pitchfork.toml"), "").unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(
+            current.ids,
+            ["shop/own", "shop/kept", "shop/elsewhere", "shop/moved"]
+        );
+        assert!(current.claimed.is_empty());
+        std::fs::write(base.join("web/pitchfork.toml"), "[daemons.moved]\n").unwrap();
+
         // Once its directory is gone it no longer declares anything.
         root("twin", "shop", &["own"]);
         std::fs::remove_dir(&state.root).unwrap();
@@ -1544,6 +1567,21 @@ mod tests {
         disown_claimed(&base, &dir, &mut gone);
         assert_eq!(gone.ids, ["shop/kept", "shop/elsewhere"]);
         assert_eq!(gone.claimed, ["shop/own", "shop/moved"]);
+    }
+
+    #[test]
+    fn a_released_claim_counts_only_while_its_port_is_held() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = listener.local_addr().unwrap().port();
+        let state = State {
+            claimed: vec!["shop/db".into()],
+            ..State::default()
+        };
+        assert!(!is_stale_claim(&state, "db", held));
+        drop(listener);
+        assert!(is_stale_claim(&state, "db", held));
+        // A claim under an ID the root still holds is judged by status alone.
+        assert!(!is_stale_claim(&state, "web", held));
     }
 
     #[test]
