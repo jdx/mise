@@ -168,7 +168,18 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
         .into_values()
         // A linked or workspace package has no version that an update moves.
         .filter(|p| !matches!(p.local_source, Some(aube_lockfile::LocalSource::Link(_))))
-        .map(|p| (p.name, p.version))
+        .map(|p| {
+            // pnpm records no version for some packages from outside the
+            // registry, and the parser marks its placeholder. Name the source.
+            let unknown = p
+                .extra_meta
+                .contains_key(aube_lockfile::EXTRA_UNKNOWN_VERSION);
+            let version = match &p.local_source {
+                Some(source) if unknown => source.specifier(),
+                _ => p.version,
+            };
+            (p.name, version)
+        })
         .collect())
 }
 
@@ -178,12 +189,15 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
     if changes.is_empty() || budget < FRAME {
         return String::new();
     }
-    // A lockfile's text must not read as one of the description's markers.
-    let cell = |text: &str| super::cell(text).replace("<!--", "<! --");
-    let code = |text: &str| format!("`{}`", cell(text));
+    // A lockfile's text is shown literally, so it cannot add links or mentions,
+    // and must not read as one of the description's markers.
+    let code = |text: &str| {
+        let text = super::cell(text).replace('`', "").replace("<!--", "<! --");
+        format!("`{text}`")
+    };
     let versions = |versions: &[String]| match versions.is_empty() {
         true => "-".to_string(),
-        false => versions.iter().map(|v| cell(v)).join(", "),
+        false => versions.iter().map(|v| code(v)).join(", "),
     };
     let mut rows = String::new();
     let mut written = 0;
@@ -244,7 +258,7 @@ mod tests {
             &lock("1.0.0", "7.6.0"),
             &lock("1.0.1", "7.6.1"),
         );
-        assert!(table.contains("| `dep` | 7.6.0 | 7.6.1 | `Cargo.lock` |"));
+        assert!(table.contains("| `dep` | `7.6.0` | `7.6.1` | `Cargo.lock` |"));
         assert!(!table.contains("`app`"));
     }
 
@@ -255,15 +269,15 @@ mod tests {
             "GEM\n  specs:\n    rack (3.0.0)\n      webrick (>= 1)\n",
             "GEM\n  specs:\n    rake (13.0.0)\n",
         );
-        assert!(gems.contains("| `rack` | 3.0.0 | - |"));
-        assert!(gems.contains("| `rake` | - | 13.0.0 |"));
+        assert!(gems.contains("| `rack` | `3.0.0` | - |"));
+        assert!(gems.contains("| `rake` | - | `13.0.0` |"));
         assert!(!gems.contains("webrick"));
         let go = table(
             "go.mod",
             "module a\n\nrequire (\n\tx.dev/b v1.0.0 // indirect\n)\n",
             "module a\n\nrequire x.dev/b v1.1.0\n",
         );
-        assert!(go.contains("| `x.dev/b` | v1.0.0 | v1.1.0 |"));
+        assert!(go.contains("| `x.dev/b` | `v1.0.0` | `v1.1.0` |"));
     }
 
     #[test]
@@ -274,7 +288,24 @@ mod tests {
             )
         };
         let table = table("package-lock.json", &npm("1.0.0"), &npm("1.2.0"));
-        assert!(table.contains("| `@s/b` | 1.0.0 | 1.2.0 |"), "{table}");
+        assert!(table.contains("| `@s/b` | `1.0.0` | `1.2.0` |"), "{table}");
+    }
+
+    #[test]
+    fn names_the_source_of_a_package_without_a_version() {
+        let pnpm = |dir: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\
+                 importers:\n  .:\n    dependencies:\n      b:\n        specifier: file:{dir}\n        version: file:{dir}\n\
+                 packages:\n  b@file:{dir}:\n    resolution: {{directory: {dir}, type: directory}}\n\
+                 snapshots:\n  b@file:{dir}: {{}}\n"
+            )
+        };
+        let table = table("pnpm-lock.yaml", &pnpm("one"), &pnpm("two"));
+        assert!(
+            table.contains("| `b` | `file:one` | `file:two` |"),
+            "{table}"
+        );
     }
 
     #[test]
