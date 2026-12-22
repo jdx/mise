@@ -824,6 +824,10 @@ fn publish_staged_shim_farm(
                 };
                 warn!("{err:#}. Close any process using it, then run `mise reshim {flags}`.");
                 skipped = true;
+                // Written now so that a later failure cannot leave the old
+                // markers in charge. No shim mode has this name, so the next
+                // reshim rebuilds the farm.
+                file::write(shims_dir.join(".mode"), "incomplete")?;
                 Ok(false)
             }
             Err(err) => Err(err),
@@ -879,11 +883,7 @@ fn publish_staged_shim_farm(
             }
         }
     }
-    if skipped {
-        // No shim mode has this name, so the next reshim rebuilds the farm,
-        // even if the settings are back to what the old markers recorded.
-        file::write(shims_dir.join(".mode"), "incomplete")?;
-    } else {
+    if !skipped {
         for entry in &metadata {
             let destination = shims_dir.join(entry.file_name());
             if cfg!(windows) && destination.exists() {
