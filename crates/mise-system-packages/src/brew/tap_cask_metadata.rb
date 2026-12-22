@@ -153,6 +153,7 @@ class CaskFlightSteps
   def initialize(cask)
     @cask = cask
     @steps = []
+    @guards = []
   end
 
   def version = @cask.version
@@ -172,14 +173,67 @@ class CaskFlightSteps
       path[:path] = path[:path].delete_prefix("$APPDIR/") if base == :appdir
     end
     path[:base] = base.to_s unless base.nil?
-    @steps << options.merge(type: "run", command: path)
+    add_step(**options, type: "run", command: path)
   end
+
+  def symlink(source, target, source_base: nil, target_base: nil, force: false, overwrite: false,
+              uninstall: false, remove_on_uninstall: false, source_glob: false, sudo: false)
+    add_step(type: "symlink",
+             source: path_spec(source, source_base),
+             target: path_spec(target, target_base),
+             force: force || overwrite,
+             uninstall: uninstall || remove_on_uninstall,
+             source_glob: source_glob,
+             sudo: sudo.is_a?(Symbol) ? sudo.to_s : sudo)
+  end
+
+  def if_path_exists(path, base: nil, &block)
+    with_path_guard("if_exists", path, base, &block)
+  end
+
+  def unless_path_exists(path, base: nil, &block)
+    with_path_guard("unless_exists", path, base, &block)
+  end
+
+  def on_macos(&block) = with_guard({ condition: "on", value: "macos" }, &block)
+  def on_linux(&block) = with_guard({ condition: "on", value: "linux" }, &block)
 
   def method_missing(name, *, &block)
     raise "unsupported cask flight step DSL `#{name}`"
   end
 
   def respond_to_missing?(*) = true
+
+  private
+
+  def add_step(**step)
+    step[:guards] = @guards unless @guards.empty?
+    @steps << step
+  end
+
+  # Homebrew resolves a relative path against the staged files unless it
+  # says otherwise; absolute paths and `{{...}}` roots name their own.
+  def path_spec(path, base)
+    path = path.to_s
+    base ||= "staged_path" unless path.start_with?("/", "~", "{{")
+    base.nil? ? { path: path } : { base: base.to_s, path: path }
+  end
+
+  def with_path_guard(condition, path, base, &block)
+    first = @steps.length
+    with_guard(path_spec(path, base).merge(condition: condition), &block)
+    # Homebrew checks a guard once for its whole block, but each step here
+    # checks for itself, so an earlier step could change a later one's answer.
+    raise "unsupported cask flight step: several steps under one path guard" if @steps.length > first + 1
+  end
+
+  def with_guard(guard)
+    previous = @guards
+    @guards = previous + [guard]
+    yield
+  ensure
+    @guards = previous
+  end
 end
 
 class CaskMetadata

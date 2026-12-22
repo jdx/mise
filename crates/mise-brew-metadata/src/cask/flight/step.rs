@@ -220,6 +220,10 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                     "guards",
                     "network_access",
                     "must_succeed",
+                    // Homebrew sandbox and output options: mise runs steps
+                    // unsandboxed and always shows their output.
+                    "print_stdout",
+                    "writable_paths",
                 ],
             )?;
             let args = object

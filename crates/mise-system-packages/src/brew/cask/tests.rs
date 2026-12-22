@@ -13112,3 +13112,28 @@ async fn unused_and_failed_prestages_leave_nothing_behind() -> Result<()> {
     assert!(!cask_staging_dir(&broken, "cask-prestage").exists());
     Ok(())
 }
+
+#[test]
+fn run_steps_that_read_homebrew_library_get_the_tap() {
+    let step = |arg: &str| FlightStep::Run {
+        must_succeed: true,
+        command: FlightPath {
+            base: FlightPathBase::Literal,
+            path: "/bin/bash".to_string(),
+        },
+        args: vec!["-c".to_string(), arg.to_string()],
+        env: Default::default(),
+        sudo: false,
+        guards: vec![],
+    };
+    let mut cask = test_cask("widget", "1.0");
+    cask.raw_base = Some("https://raw.githubusercontent.com/Acme/homebrew-tools".to_string());
+    cask.tap_git_head = Some("0".repeat(40));
+    let reads = step("\"${HOMEBREW_LIBRARY:-/x}/Taps/acme/homebrew-tools/run\"");
+
+    assert!(step_tap_library(&cask, &reads).is_some());
+    assert!(step_tap_library(&cask, &step("true")).is_none());
+    // The official tap is never checked out for this.
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    assert!(step_tap_library(&cask, &reads).is_none());
+}

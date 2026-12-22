@@ -875,7 +875,7 @@ pub(super) fn execute_flight_step(
                 .iter()
                 .map(|arg| expand_flight_template(cask, arg, staged_path, appdir))
                 .collect::<Vec<_>>();
-            let env = env
+            let mut env = env
                 .iter()
                 .map(|(key, value)| {
                     (
@@ -884,6 +884,15 @@ pub(super) fn execute_flight_step(
                     )
                 })
                 .collect::<Vec<_>>();
+            if let Some(library) = step_tap_library(cask, step)
+                && library.is_dir()
+                && !env.iter().any(|(key, _)| key == "HOMEBREW_LIBRARY")
+            {
+                env.push((
+                    "HOMEBREW_LIBRARY".to_string(),
+                    library.to_string_lossy().into_owned(),
+                ));
+            }
             let result = if *sudo {
                 sudo::run(&command, &args, &env)
             } else {
@@ -980,6 +989,50 @@ pub(super) fn execute_terminate_process(
 }
 
 /// Every guard is evaluated, so a failure in a later guard still surfaces.
+/// Where a `run` step of a third-party tap cask that reads
+/// `HOMEBREW_LIBRARY` finds that tap. Homebrew has the whole tap cloned there,
+/// and such a step runs one of its scripts.
+pub(super) fn step_tap_library(cask: &Cask, step: &FlightStep) -> Option<PathBuf> {
+    let FlightStep::Run {
+        command, args, env, ..
+    } = step
+    else {
+        return None;
+    };
+    let reads_library = std::iter::once(&command.path)
+        .chain(args)
+        .chain(env.values())
+        .any(|value| value.contains("HOMEBREW_LIBRARY"));
+    let raw_base = cask.raw_base.as_deref()?;
+    if !reads_library || raw_base.eq_ignore_ascii_case(HOMEBREW_CASK_RAW) {
+        return None;
+    }
+    super::super::tap::tap_library_dir(raw_base, cask.tap_git_head.as_deref()?)
+}
+
+/// Check out the tap before any step that reads it runs.
+pub(super) async fn prepare_tap_library(
+    cask: &Cask,
+    artifacts: &CaskArtifacts,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    let needed = artifacts
+        .preflight_steps
+        .iter()
+        .chain(&artifacts.postflight_steps)
+        .any(|step| step_tap_library(cask, step).is_some());
+    let (true, Some(raw_base), Some(commit)) = (
+        needed,
+        cask.raw_base.as_deref(),
+        cask.tap_git_head.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    super::super::tap::tap_library(raw_base, commit, pr)
+        .await
+        .wrap_err_with(|| format!("brew-cask:{}: could not check out its tap", cask.token))
+}
+
 pub(super) fn flight_guards_pass(
     cask: &Cask,
     guards: &[FlightGuard],

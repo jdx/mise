@@ -864,6 +864,7 @@ impl BrewCaskManager {
         for target in &current_completions {
             ensure_completion_target_replaceable(&cask, &artifacts, target)?;
         }
+        prepare_tap_library(&cask, &artifacts, pr).await?;
         // Match Homebrew's artifact phases: preflight runs before app installation.
         // An appdir-based preflight command therefore sees only a previously installed app.
         execute_flight_steps_recording(

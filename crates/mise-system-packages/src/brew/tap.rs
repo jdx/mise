@@ -817,6 +817,57 @@ pub(super) fn needs_tap_checkout(source: &str) -> bool {
     source.contains("require_relative")
 }
 
+/// `<owner>` and `<repo>` of a `raw.githubusercontent.com` base.
+fn raw_base_repository(raw_base: &str) -> Option<(&str, &str)> {
+    let mut parts = raw_base
+        .strip_prefix("https://raw.githubusercontent.com/")?
+        // `<owner>/<repo>`, optionally followed by `HEAD` or a commit.
+        .split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    [owner, repo]
+        .iter()
+        .all(|part| !part.is_empty() && !part.starts_with('.'))
+        .then_some((owner, repo))
+}
+
+/// The `HOMEBREW_LIBRARY` mise offers a tap cask's `run` steps: a directory
+/// holding only that tap, at `commit`, where Homebrew would have cloned it.
+pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
+    let (owner, repo) = raw_base_repository(raw_base)?;
+    Some(
+        mise_util::dirs::CACHE
+            .join("system-brew")
+            .join("tap-library")
+            .join(format!("{owner}-{repo}-{commit}")),
+    )
+}
+
+/// Fill [`tap_library_dir`] with a checkout of the tap.
+pub(super) async fn tap_library(
+    raw_base: &str,
+    commit: &str,
+    pr: Option<&dyn mise_ui::progress_report::SingleReport>,
+) -> Result<()> {
+    let checkout = tap_checkout(raw_base, commit, pr).await?;
+    let (Some(library), Some((owner, repo))) = (
+        tap_library_dir(raw_base, commit),
+        raw_base_repository(raw_base),
+    ) else {
+        bail!("only GitHub taps can be checked out: {raw_base}");
+    };
+    // Homebrew's directory names are lowercase and always `homebrew-<tap>`.
+    let repo = repo.to_lowercase();
+    let repo = if repo.starts_with("homebrew-") {
+        repo
+    } else {
+        format!("homebrew-{repo}")
+    };
+    let owner_dir = library.join("Taps").join(owner.to_lowercase());
+    mise_util::file::create_dir_all(&owner_dir)?;
+    mise_util::file::make_symlink(&checkout, &owner_dir.join(repo))?;
+    Ok(())
+}
+
 /// A checkout of the tap at `commit`, downloaded once and cached. Homebrew
 /// loads a formula by its path inside the tap, so a `require_relative` finds
 /// the tap's own files; mise evaluates and builds from the same layout.
@@ -833,20 +884,8 @@ pub(super) async fn tap_checkout(
     if !is_full_sha(commit) {
         bail!("tap commit '{commit}' is not a full commit SHA");
     }
-    let repository = raw_base
-        .strip_prefix("https://raw.githubusercontent.com/")
-        .and_then(|rest| {
-            // `<owner>/<repo>`, followed by `HEAD` or a commit.
-            let mut parts = rest.split('/');
-            Some((parts.next()?, parts.next()?))
-        })
-        .filter(|(owner, repo)| {
-            [owner, repo]
-                .iter()
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-        })
+    let (owner, repo) = raw_base_repository(raw_base)
         .ok_or_else(|| eyre::eyre!("only GitHub taps can be checked out: {raw_base}"))?;
-    let (owner, repo) = repository;
     let cache = mise_util::dirs::CACHE.join("system-brew").join("tap");
     let dest = cache.join(format!("{owner}-{repo}-{commit}"));
     if dest.is_dir() {
@@ -2217,6 +2256,58 @@ end
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_metadata_records_symlink_steps_and_their_path_guards() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  postflight_steps do
+    run "/bin/bash", args: ["-c", "true"], writable_paths: ["~/.widget"], print_stdout: true
+    unless_path_exists "bin/widget", base: :homebrew_prefix do
+      symlink "Widget.app/Contents/MacOS/widget", "bin/widget",
+              source_base: :appdir, target_base: :homebrew_prefix, remove_on_uninstall: true
+    end
+    symlink "a", "{{appdir}}/b"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let steps = &metadata["artifacts"][0]["postflight_steps"][0]["steps"];
+        assert_eq!(steps[0]["print_stdout"], true);
+        assert_eq!(steps[1]["type"], "symlink");
+        assert_eq!(steps[1]["uninstall"], true);
+        assert_eq!(steps[1]["source"]["base"], "appdir");
+        assert_eq!(
+            steps[1]["guards"],
+            serde_json::json!([
+                {"base": "homebrew_prefix", "path": "bin/widget", "condition": "unless_exists"}
+            ])
+        );
+        // Guards end with their block; relative paths default to the staged files.
+        assert!(steps[2].get("guards").is_none());
+        assert_eq!(steps[2]["source"]["base"], "staged_path");
+        assert!(steps[2]["target"].get("base").is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cask_metadata_supports_csv_version_array_helpers() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
