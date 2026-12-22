@@ -357,7 +357,7 @@ jobs:
             sleep 10
             run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release-windows.yml --event workflow_dispatch \
               --limit 50 --json databaseId,displayTitle \
-              --jq "[.[] | select(.displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")"
+              --jq "[.[] | select(.displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")" || run_id=""
             [ -n "$run_id" ] && break
           done
           if [ -z "$run_id" ]; then
@@ -369,7 +369,31 @@ jobs:
       - name: Wait for release-windows
         env:
           RUN_ID: ${{ steps.dispatch.outputs.run-id }}
-        run: gh run watch "$RUN_ID" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status > /dev/null
+        # `gh run watch` exits on the first failed API request, which would fail the release while
+        # release-windows is still building. Poll instead, and give up only when the run itself fails
+        # or the API has been unreachable for about 10 minutes.
+        run: |
+          failures=0
+          while true; do
+            if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.status) \(.conclusion // "")"')"; then
+              failures=0
+              case "$state" in
+                "completed success") exit 0 ;;
+                "completed "?*)
+                  echo "::error::release-windows run $RUN_ID finished with: ${state#completed }"
+                  exit 1
+                  ;;
+              esac
+            else
+              failures=$((failures + 1))
+              echo "Could not read release-windows run $RUN_ID (failure $failures in a row)"
+              if [ "$failures" -ge 20 ]; then
+                echo "::error::Could not read release-windows run $RUN_ID after $failures attempts"
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           run-id: ${{ steps.dispatch.outputs.run-id }}
