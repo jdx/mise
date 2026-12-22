@@ -1,13 +1,17 @@
 //! `mise bootstrap packages` (the `mise system` package commands) and
 //! `mise bootstrap plugins` (package manager plugins).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eyre::Result;
+use heck::ToKebabCase;
 
 use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
 use crate::config::Config;
+use crate::dirs;
+use crate::plugins::{PluginDrift, PluginTable, SetAsidePlugin, plugin_drift};
 use crate::system;
 use crate::system::history::OperationScope;
 use crate::ui::table::MiseTable;
@@ -50,18 +54,19 @@ enum BootstrapPluginsCommands {
 
 /// Install package manager plugins declared in `[bootstrap.plugins]`
 ///
-/// It does not ask for confirmation.
+/// An installed git plugin whose URL, subdirectory, or ref no longer matches
+/// its entry is reinstalled from it. It does not ask for confirmation.
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapPluginsApply {
-    /// Show which plugins would be installed without installing them
+    /// Show which plugins would be installed or reinstalled without changing anything
     #[usage(long, short = 'n')]
     dry_run: bool,
 }
 
-/// Show whether declared package manager plugins are installed
+/// Show whether declared package manager plugins are installed and match the config
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapPluginsStatus {
-    /// Exit with status 1 if a declared plugin is not installed
+    /// Exit with status 1 if a declared plugin is not installed or differs from the config
     #[usage(long)]
     missing: bool,
 }
@@ -122,6 +127,7 @@ impl BootstrapPluginsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let installed = crate::toolset::install_state::list_plugins();
+        let drift = bootstrap_plugin_drift(&config);
         let mut any_missing = false;
         let mut table = MiseTable::new(false, &["Plugin", "URL", "State"]);
         for (name, url) in system::plugins_from_config(&config) {
@@ -132,14 +138,18 @@ impl BootstrapPluginsStatus {
                         | crate::plugins::PluginType::BootstrapSettings
                 )
             );
-            any_missing |= !present;
-            table.add_row(vec![
-                name,
-                url,
-                if present { "installed" } else { "missing" }.into(),
-            ]);
+            let state = match (present, drift.contains_key(&name)) {
+                (false, _) => "missing",
+                (true, true) => "differs",
+                (true, false) => "installed",
+            };
+            any_missing |= state != "installed";
+            table.add_row(vec![name, url, state.into()]);
         }
         table.print()?;
+        for drift in drift.values() {
+            warn!("{drift}");
+        }
         if self.missing && any_missing {
             return Err(crate::request_exit(1));
         }
@@ -154,15 +164,36 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
         return Ok(());
     }
     info!("bootstrap: package plugins");
+    let drift = bootstrap_plugin_drift(config);
     for (name, url) in plugins {
-        install_plugin(
-            config,
-            &format!("package:{name}"),
-            Some(url),
-            false,
-            dry_run,
-        )
-        .await?;
+        let full = format!("package:{name}");
+        let Some(drift) = drift.get(&name) else {
+            if dirs::PLUGINS.join(name.to_kebab_case()).exists() {
+                debug!("bootstrap: plugin {name} is already installed");
+            } else {
+                install_plugin(config, &full, Some(url), false, dry_run).await?;
+            }
+            continue;
+        };
+        if dry_run {
+            info!("would reinstall plugin {name}, which {}", drift.reason);
+            continue;
+        }
+        info!("reinstalling plugin {name}, which {}", drift.reason);
+        let old = SetAsidePlugin::new(&name)?;
+        if let Err(err) = install_plugin(config, &full, Some(url), false, false).await {
+            old.restore()?;
+            return Err(err);
+        }
     }
     Ok(())
+}
+
+/// Declared plugins whose installed checkout differs from the config, by name.
+fn bootstrap_plugin_drift(config: &Config) -> BTreeMap<String, PluginDrift> {
+    plugin_drift(config)
+        .into_iter()
+        .filter(|drift| drift.table == PluginTable::BootstrapPlugins)
+        .map(|drift| (drift.name.clone(), drift))
+        .collect()
 }

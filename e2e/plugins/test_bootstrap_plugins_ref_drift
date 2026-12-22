@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+
+# Editing a `[bootstrap.plugins]` entry shows up in `status` and `doctor`, and
+# `apply` moves the installed plugin to what the entry names.
+
+export MISE_EXPERIMENTAL=1
+
+# A package plugin at the root of the repository, and in two subdirectories.
+plugin_repo="$TMPDIR/bootstrap-plugin"
+for dir in . sub other; do
+  mkdir -p "$plugin_repo/$dir/hooks"
+  printf 'PLUGIN = { name = "pinned", version = "0.1.0" }\n' >"$plugin_repo/$dir/metadata.lua"
+  printf '[package-manager]\n' >"$plugin_repo/$dir/mise.plugin.toml"
+  echo 'function PLUGIN:PackageInstalled() return { packages = {} } end' \
+    >"$plugin_repo/$dir/hooks/package_installed.lua"
+  echo 'function PLUGIN:PackageInstall() return {} end' \
+    >"$plugin_repo/$dir/hooks/package_install.lua"
+done
+
+commit() {
+  git -C "$plugin_repo" add .
+  git -C "$plugin_repo" -c user.email=t@t -c user.name=t commit -q -m "$1"
+}
+git -C "$plugin_repo" -c init.defaultBranch=main init -q
+commit v1
+v1_sha="$(git -C "$plugin_repo" rev-parse HEAD)"
+git -C "$plugin_repo" tag v1
+echo v2 >"$plugin_repo/version"
+commit v2
+v2_sha="$(git -C "$plugin_repo" rev-parse HEAD)"
+git -C "$plugin_repo" -c user.email=t@t -c user.name=t tag -a -m v2 v2
+
+# git:: subdirectory sources only accept https/ssh URLs, so point one at the
+# local fixture.
+remote="https://example.invalid/org/bootstrap-plugin.git"
+git config --global url."file://$plugin_repo".insteadOf "$remote"
+
+pin() {
+  printf '[bootstrap.plugins]\npinned = "%s"\n' "$1" >mise.toml
+}
+plugin="$MISE_DATA_DIR/plugins/pinned"
+clone="$MISE_DATA_DIR/plugin-repos/pinned"
+
+# Both a plugin cloned into the plugins directory and one linked from a
+# subdirectory of its clone move with their pin.
+for source in "git::$remote//sub?ref=" "file://$plugin_repo#"; do
+  if [[ $source == git::* ]]; then
+    head_sha="git -C '$clone' rev-parse HEAD"
+  else
+    head_sha="git -C '$plugin' rev-parse HEAD"
+  fi
+  rm -rf "$plugin" "$clone"
+
+  pin "${source}v2"
+  mise bootstrap plugins apply
+  assert "$head_sha" "$v2_sha"
+  assert_not_contains "mise bootstrap plugins apply 2>&1" "reinstall"
+  assert_not_contains "mise bootstrap plugins apply 2>&1" "already installed"
+  assert_succeed "mise bootstrap plugins status --missing"
+
+  pin "${source}v1"
+  drift="plugin pinned is checked out at ${v2_sha:0:7}, but [bootstrap.plugins] pins v1"
+  assert_contains "mise bootstrap plugins status 2>&1" "differs"
+  assert_contains "mise bootstrap plugins status 2>&1" "$drift"
+  assert_fail_contains "mise bootstrap plugins status --missing 2>&1" "differs"
+  assert_contains "mise doctor 2>&1 || true" "$drift"
+  assert_contains "mise bootstrap plugins apply --dry-run 2>&1" "would reinstall plugin pinned"
+  assert "$head_sha" "$v2_sha"
+
+  # A pin that can't be checked out keeps the working plugin.
+  pin "${source}no-such-ref"
+  assert_fail "mise bootstrap plugins apply"
+  assert "$head_sha" "$v2_sha"
+  assert_succeed "test -f '$plugin/metadata.lua'"
+
+  pin "${source}v1"
+  mise bootstrap plugins apply
+  assert "$head_sha" "$v1_sha"
+  assert_not_contains "mise doctor 2>&1 || true" "plugin pinned"
+done
+
+# Changing only the subdirectory is a change too.
+rm -rf "$plugin" "$clone"
+pin "git::$remote//sub?ref=v2"
+mise bootstrap plugins apply
+pin "git::$remote//other?ref=v2"
+assert_contains "mise bootstrap plugins status 2>&1" \
+  "is installed from subdirectory sub, but [bootstrap.plugins] names subdirectory other"
+mise bootstrap plugins apply
+assert_contains "readlink '$plugin'" "/other"
+assert_not_contains "mise doctor 2>&1 || true" "plugin pinned"

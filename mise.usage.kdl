@@ -2283,13 +2283,13 @@ install its packages.
             long_help #"""
 Install package manager plugins declared in `[bootstrap.plugins]`
 
-It does not ask for confirmation.
+An installed git plugin whose URL, subdirectory, or ref no longer matches its entry is reinstalled from it. It does not ask for confirmation.
 """#
-            flag "-n --dry-run" help="Show which plugins would be installed without installing them"
+            flag "-n --dry-run" help="Show which plugins would be installed or reinstalled without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show whether declared package manager plugins are installed" effect=read {
-            flag --missing help="Exit with status 1 if a declared plugin is not installed"
+        cmd status help="Show whether declared package manager plugins are installed and match the config" effect=read {
+            flag --missing help="Exit with status 1 if a declared plugin is not installed or differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }

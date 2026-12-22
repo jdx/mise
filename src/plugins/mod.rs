@@ -14,6 +14,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use heck::ToKebabCase;
 use regex::Regex;
 pub(crate) use script_manager::{Script, ScriptManager};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
@@ -638,51 +639,87 @@ fn clone_git_plugin_source(
     Ok(git)
 }
 
-/// An installed plugin whose checkout no longer matches its `[plugins]` entry.
+/// The config table that says where a plugin comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTable {
+    Plugins,
+    BootstrapPlugins,
+}
+
+impl PluginTable {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Plugins => "[plugins]",
+            Self::BootstrapPlugins => "[bootstrap.plugins]",
+        }
+    }
+}
+
+/// An installed plugin whose checkout no longer matches its config entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginDrift {
     pub name: String,
+    pub table: PluginTable,
     pub reason: String,
 }
 
 impl Display for PluginDrift {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            table,
+            reason,
+        } = self;
+        let command = match table {
+            PluginTable::Plugins => format!("mise plugins install --force {name}"),
+            PluginTable::BootstrapPlugins => "mise bootstrap plugins apply".to_string(),
+        };
+        let header = table.header();
         write!(
             f,
-            "plugin {} {}; run `mise plugins install --force {}` to reinstall it from [plugins]",
-            self.name, self.reason, self.name
+            "plugin {name} {reason}; run `{command}` to reinstall it from {header}"
         )
     }
 }
 
-/// Compares installed git plugins with their `[plugins]` entries using only
-/// local git state.
+/// Compares installed git plugins with their `[plugins]` and
+/// `[bootstrap.plugins]` entries using only local git state.
 ///
-/// `[plugins]` is applied when a plugin is installed, so editing an entry
-/// afterwards leaves the old checkout in place. mise doesn't move it on its
-/// own; this lets commands point out the mismatch instead.
+/// Both tables are applied when a plugin is installed, so editing an entry
+/// afterwards leaves the old checkout in place. `mise bootstrap plugins apply`
+/// moves a `[bootstrap.plugins]` one; everything else only points out the
+/// mismatch. A name in both tables is compared with `[bootstrap.plugins]`, so
+/// the two warnings can't undo each other.
 pub fn plugin_drift(config: &Config) -> Vec<PluginDrift> {
-    let mut drift: Vec<_> = config
-        .repo_urls
-        .keys()
-        .filter_map(|key| {
-            let (_, name) = PluginType::from_plugin_config(key);
-            let configured = config.configured_plugin_url(name)?;
-            match git_plugin_drift(name, &configured) {
+    let mut entries: BTreeMap<String, (PluginTable, String)> = BTreeMap::new();
+    for key in config.repo_urls.keys() {
+        let (_, name) = PluginType::from_plugin_config(key);
+        if let Some(url) = config.configured_plugin_url(name) {
+            entries.insert(name.to_string(), (PluginTable::Plugins, url));
+        }
+    }
+    for (name, url) in crate::system::plugins_from_config(config) {
+        entries.insert(name, (PluginTable::BootstrapPlugins, url));
+    }
+    entries
+        .into_iter()
+        .filter_map(
+            |(name, (table, url))| match git_plugin_drift(&name, &url, table) {
                 Ok(reason) => reason.map(|reason| PluginDrift {
-                    name: name.to_string(),
+                    name,
+                    table,
                     reason,
                 }),
                 Err(err) => {
-                    debug!("failed to compare plugin {name} with [plugins]: {err:#}");
+                    debug!(
+                        "failed to compare plugin {name} with {}: {err:#}",
+                        table.header()
+                    );
                     None
                 }
-            }
-        })
-        .collect();
-    drift.sort_by(|a, b| a.name.cmp(&b.name));
-    drift.dedup();
-    drift
+            },
+        )
+        .collect()
 }
 
 pub fn warn_plugin_drift(config: &Config) {
@@ -691,13 +728,76 @@ pub fn warn_plugin_drift(config: &Config) {
     }
 }
 
-fn git_plugin_drift(name: &str, configured: &str) -> Result<Option<String>> {
+/// An installed git plugin moved out of the way while its replacement is
+/// installed, so a ref that can't be fetched doesn't cost the working plugin.
+pub struct SetAsidePlugin {
+    moved: Vec<(tempfile::TempDir, PathBuf)>,
+}
+
+impl SetAsidePlugin {
+    pub fn new(plugin_name: &str) -> Result<Self> {
+        let plugin_path = dirs::PLUGINS.join(plugin_name.to_kebab_case());
+        let repo_path = managed_git_plugin_repo_path(plugin_name, &plugin_path)?;
+        let mut set_aside = Self { moved: vec![] };
+        for path in std::iter::once(plugin_path).chain(repo_path) {
+            if let Err(err) = set_aside.take(&path) {
+                set_aside.restore()?;
+                return Err(err);
+            }
+        }
+        Ok(set_aside)
+    }
+
+    fn take(&mut self, path: &Path) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            bail!("plugin path has no parent: {}", display_path(path));
+        };
+        // Beside the original, so the move stays on one filesystem. It holds
+        // no plugin files of its own, so it isn't listed as a plugin.
+        let holder = tempfile::Builder::new()
+            .prefix(".replaced-")
+            .tempdir_in(parent)?;
+        file::rename(path, holder.path().join("plugin"))?;
+        self.moved.push((holder, path.to_path_buf()));
+        Ok(())
+    }
+
+    /// Puts the old plugin back over whatever the failed install left.
+    pub fn restore(self) -> Result<()> {
+        for (holder, path) in self.moved {
+            let restored = if path.is_symlink() {
+                file::remove_file(&path)
+            } else {
+                file::remove_all(&path)
+            }
+            .and_then(|_| file::rename(holder.path().join("plugin"), &path));
+            if let Err(err) = restored {
+                // Don't let the temporary directory delete the only copy.
+                let kept = holder.keep().join("plugin");
+                bail!(
+                    "failed to restore {}, the old copy is at {}: {err:#}",
+                    display_path(&path),
+                    display_path(&kept)
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn git_plugin_drift(name: &str, configured: &str, table: PluginTable) -> Result<Option<String>> {
     if configured.starts_with("packslip:") || local_plugin_source_path(configured).is_some() {
         return Ok(None);
     }
-    let PluginSource::Git { url, git_ref, .. } = PluginSource::parse(configured) else {
+    let PluginSource::Git {
+        url,
+        git_ref,
+        subdir,
+    } = PluginSource::parse(configured)
+    else {
         return Ok(None);
     };
+    let header = table.header();
     let plugin_path = dirs::PLUGINS.join(name.to_kebab_case());
     if !plugin_path.exists() || packslip::installed(&plugin_path)?.is_some() {
         return Ok(None);
@@ -706,19 +806,37 @@ fn git_plugin_drift(name: &str, configured: &str) -> Result<Option<String>> {
         Some(repo_path) => repo_path,
         // A symlink mise didn't create is a linked local plugin.
         None if plugin_path.is_symlink() => return Ok(None),
-        None => plugin_path,
+        None => plugin_path.clone(),
     };
     let git = Git::new(&repo_path);
     if !git.is_repo() {
         return Ok(None);
     }
     if let Some(installed_url) = git.get_remote_url()
-        && normalize_git_url(&installed_url) != normalize_git_url(&url)
+        && !is_cloned_from(&git, &installed_url, &url)
     {
         return Ok(Some(format!(
-            "is installed from {}, but [plugins] names {}",
+            "is installed from {}, but {header} names {}",
             display_git_url(&installed_url),
             display_git_url(&url)
+        )));
+    }
+    // A plugin from a subdirectory is a link into its clone.
+    let installed_subdir = if plugin_path.is_symlink() {
+        let target = fs::read_link(&plugin_path)?;
+        target.strip_prefix(&repo_path).ok().map(Path::to_path_buf)
+    } else {
+        None
+    };
+    if installed_subdir.as_deref() != subdir.as_deref().map(Path::new) {
+        let describe = |dir: Option<&Path>| match dir {
+            Some(dir) => format!("subdirectory {}", dir.display()),
+            None => "the repository root".to_string(),
+        };
+        return Ok(Some(format!(
+            "is installed from {}, but {header} names {}",
+            describe(installed_subdir.as_deref()),
+            describe(subdir.as_deref().map(Path::new))
         )));
     }
     let Some(git_ref) = git_ref else {
@@ -732,7 +850,7 @@ fn git_plugin_drift(name: &str, configured: &str) -> Result<Option<String>> {
     }
     if git.resolve_commit(&git_ref)?.as_deref() != Some(head.as_str()) {
         return Ok(Some(format!(
-            "is checked out at {head_short}, but [plugins] pins {git_ref}"
+            "is checked out at {head_short}, but {header} pins {git_ref}"
         )));
     }
     // A branch pin also needs HEAD on that branch, or `mise plugins update`
@@ -744,10 +862,27 @@ fn git_plugin_drift(name: &str, configured: &str) -> Result<Option<String>> {
             && git.resolve_commit(&format!("refs/tags/{name}"))?.is_none());
     if is_branch_pin {
         return Ok(Some(format!(
-            "is checked out at {head_short} rather than on branch {name}, which [plugins] pins"
+            "is checked out at {head_short} rather than on branch {name}, which {header} pins"
         )));
     }
     Ok(None)
+}
+
+/// Whether a clone whose origin is `installed_url` came from `url`. A
+/// `url.<base>.insteadOf` rewrite can make the two differ in either direction.
+fn is_cloned_from(git: &Git, installed_url: &str, url: &str) -> bool {
+    let same = |a: &str, b: &str| normalize_git_url(a) == normalize_git_url(b);
+    if same(installed_url, url) {
+        return true;
+    }
+    let stored = git.stored_remote_url();
+    let rewritten = git.rewritten_url(url).ok();
+    [Some(installed_url), stored.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|installed| {
+            same(installed, url) || rewritten.as_deref().is_some_and(|url| same(installed, url))
+        })
 }
 
 /// Strips credentials from a git URL before it is shown to the user, since
