@@ -5,23 +5,6 @@ on:
     branches: [claude/project-thread-nnw4jw]
 permissions: {}
 jobs:
-  store:
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [main, claude/project-thread-nnw4jw]
-    runs-on: namespace-profile-endev-macos-arm64
-    timeout-minutes: 30
-    steps:
-      - shell: bash
-        env:
-          REF: ${{ matrix.ref }}
-        run: |
-          sw_vers
-          rustup update stable --no-self-update && rustup default stable
-          git clone --depth 1 --branch "$REF" https://github.com/jdx/jdix
-          cd jdix && git log -1 --oneline
-          cargo test -p jdix-store --locked --no-fail-fast
   mise:
     runs-on: namespace-profile-endev-macos-arm64
     timeout-minutes: 60
@@ -36,6 +19,6 @@ jobs:
           for c in brew conda core env index nix-build nix-eval nix-runtime relocate store; do
             printf 'jdix-%s = { path = "%s/jdix/crates/jdix-%s" }\n' "$c" "$PWD" "$c" >> patch.toml
           done
-          printf 'jdix-lib = { path = "%s/jdix/crates/jdix" }\n' "$PWD" >> patch.toml
+          printf 'jdix-lib = { path = "%s/jdix" }\n' "$PWD" >> patch.toml
           cat patch.toml; cd mise
           cargo test --config ../patch.toml --all-features --ignore-rust-version --lib packages::nix::tests
