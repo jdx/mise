@@ -247,37 +247,63 @@ impl TaskContextBuilder {
             .map(|(root, _)| root))
     }
 
+    /// The directory whose daemons a task uses in place of the ones left out here.
+    async fn left_out_owner(config: &Arc<Config>, task: &Task) -> Result<Option<PathBuf>> {
+        let Some((root, dir)) = crate::daemons::tasks::left_out_for(config, task).await? else {
+            return Ok(None);
+        };
+        Ok(Some(if mise_util::git::in_linked_worktree(&dir) {
+            dir
+        } else {
+            root
+        }))
+    }
+
     /// For a task that uses daemons the current config left out, the view of daemons it is
     /// started from: its own project's when it runs in the main checkout, and the
     /// worktree's when it runs there. Its env and daemon tools come from the same view.
     async fn left_out_view(config: &Arc<Config>, task: &Task) -> Result<Option<Arc<Config>>> {
-        let Some((root, dir)) = crate::daemons::tasks::left_out_for(config, task).await? else {
-            return Ok(None);
-        };
-        let owner = if mise_util::git::in_linked_worktree(&dir) {
-            dir
-        } else {
-            root
-        };
-        Ok(Some(
-            crate::daemons::glue::config_for_root(config, &owner).await?,
-        ))
+        match Self::left_out_owner(config, task).await? {
+            Some(owner) => Ok(Some(
+                crate::daemons::glue::config_for_root(config, &owner).await?,
+            )),
+            None => Ok(None),
+        }
     }
 
-    /// The config a task's env is resolved from when the task has no hierarchy of its own:
-    /// the current one, unless the task uses daemons it left out and runs anywhere but the
-    /// current worktree's own directory. Then it is the config its daemons come from, so
-    /// that config's `[env]` and daemon variables apply in their usual order.
-    pub(crate) async fn env_config(config: &Arc<Config>, task: &Task) -> Result<Arc<Config>> {
-        let Some(view) = Self::left_out_view(config, task).await? else {
-            return Ok(config.clone());
+    /// Where a task's env comes from when the task has no hierarchy of its own and the
+    /// current config will not do: the task uses daemons it left out and runs anywhere but
+    /// the current worktree's own directory. Returns the directory its daemons come from
+    /// and that directory's config files.
+    pub(crate) async fn redirected_env(
+        config: &Arc<Config>,
+        task: &Task,
+    ) -> Result<Option<(PathBuf, Arc<Config>)>> {
+        let Some(owner) = Self::left_out_owner(config, task).await? else {
+            return Ok(None);
         };
         let dir = task.dir(config).await?;
         let runs_here = dir == config.project_root
             && dir
                 .as_deref()
                 .is_some_and(mise_util::git::in_linked_worktree);
-        Ok(if runs_here { config.clone() } else { view })
+        if runs_here {
+            return Ok(None);
+        }
+        let view = crate::daemons::glue::config_for_root(config, &owner).await?;
+        Ok(Some((owner, view)))
+    }
+
+    /// The config a task's env is resolved from when the task has no hierarchy of its own.
+    /// One from [`Self::redirected_env`] is seen from its own directory, with that
+    /// directory's vars, templates, `[env]` and daemon variables.
+    pub(crate) async fn env_config(config: &Arc<Config>, task: &Task) -> Result<Arc<Config>> {
+        let Some((owner, view)) = Self::redirected_env(config, task).await? else {
+            return Ok(config.clone());
+        };
+        config
+            .seen_from(&owner, view.config_files.clone(), false)
+            .await
     }
 
     /// The config file and directory whose config hierarchy a task's toolset is built from, or

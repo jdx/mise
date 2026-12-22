@@ -153,9 +153,9 @@ TOML
 git -C "$main_root" worktree add -q "$main_root/.claude/worktrees/bare"
 cd "$main_root/.claude/worktrees/bare" || exit 1
 mkdir sub
-printf '[env]\nFROM_WT = "1"\n[daemons.db]\nrun = "sleep 30"\nport = 27000\n' >sub/mise.local.toml
+printf '[vars]\nlabel = "sub"\n[env]\nFROM_WT = "{{ vars.label }}"\n[daemons.db]\nrun = "sleep 30"\nport = 27000\n' >sub/mise.local.toml
 mise trust -q sub/mise.local.toml
-assert_contains "mise run below" "below-port=27000 wt=1"
+assert_contains "mise run below" "below-port=27000 wt=sub"
 cd "$main_root/apps/wt" || exit 1
 
 # An inherited file task runs in the main checkout, so it gets the variables of the
@@ -172,6 +172,28 @@ assert_contains "mise run dbfile" "file-port=25000"
 printf '[env]\nDB_PORT = "31000"\n' >"$main_root/mise.local.toml"
 mise trust -q "$main_root/mise.local.toml"
 assert_contains "mise run dbfile" "file-port=31000"
+# So do the vars it refers to.
+printf '[vars]\nport = "32000"\n[env]\nDB_PORT = "{{ vars.port }}"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+assert_contains "mise run dbfile" "file-port=32000"
+
+# The secrets source is read from the same configs as the env.
+mkdir -p "$HOME/bin"
+printf '#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' "$TEST_ROOT/helpers/scripts/fnox_stub.py" >"$HOME/bin/fnox"
+chmod +x "$HOME/bin/fnox"
+export FNOX_STUB_LOG="$HOME/fnox-calls.jsonl"
+printf '[secrets.fnox]\nprofile = "maincheckout"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+cp mise.local.toml "$HOME/wt-local.toml"
+printf '[secrets.fnox]\nprofile = "worktree"\n' >>mise.local.toml
+mise trust -q mise.local.toml
+printf '#!/usr/bin/env bash\n#MISE daemons=["db"]\n#MISE secrets=["DEPLOY_KEY"]\necho secret-port=$DB_PORT\n' >"$main_root/mise-tasks/dbsecret"
+chmod +x "$main_root/mise-tasks/dbsecret"
+assert_contains "PATH=\"$HOME/bin:\$PATH\" mise run dbsecret </dev/null" "secret-port=25000"
+assert_contains "cat $FNOX_STUB_LOG" "maincheckout"
+assert_not_contains "cat $FNOX_STUB_LOG" '"worktree"'
+cp "$HOME/wt-local.toml" mise.local.toml
+mise trust -q mise.local.toml
 rm "$main_root/mise.local.toml"
 # A worktree with no config of its own is no different.
 cd "$main_root/.claude/worktrees/bare" || exit 1

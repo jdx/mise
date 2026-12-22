@@ -23,7 +23,7 @@ pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Co
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
     ensure_foreign_root_trusted(config, root, &paths)?;
     let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
-    Ok(config.with_daemons_dir(files, root))
+    Ok(config.with_daemons_dir(files, root).await)
 }
 
 /// A root can be one a `project =` reference named, inside this project's
