@@ -159,3 +159,40 @@ TOML
 cd "$linked/app" || exit 1
 assert_succeed "mise trust $linked/other/mise.toml"
 assert_contains "mise env -s bash" 'BUILD_PORT=7502'
+
+# Starting an imported daemon reloads its project, which keeps the templates of
+# global config even where that project also links to it.
+cat >~/bin/pitchfork <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  usage) echo 'cmd config help="External files" {' ;;
+  schema) echo '{"$defs":{"PitchforkTomlDaemon":{"properties":{"run":{"$ref":"#/$defs/RunCommand"}}},"RunCommand":{"anyOf":[{"type":"string"},{"type":"array"}]}}}' ;;
+  status) printf '{"status":"stopped"}\n' ;;
+  supervisor) printf '{"status":"down"}\n' ;;
+  project) echo '[]' ;;
+esac
+SH
+chmod u+x ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_templates.worker]
+run = "sleep 600"
+TOML
+mkdir -p "$linked/owner" "$linked/client"
+cat >"$linked/owner/mise.toml" <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.web]
+extends = "worker"
+TOML
+ln -s "$MISE_CONFIG_DIR/config.toml" "$linked/owner/mise.local.toml"
+cat >"$linked/client/mise.toml" <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.web]
+project = "../owner"
+TOML
+cd "$linked/client" || exit 1
+assert_succeed "mise trust $linked/owner/mise.toml"
+assert_succeed "mise trust $linked/client/mise.toml"
+assert_succeed "mise daemons start web"
