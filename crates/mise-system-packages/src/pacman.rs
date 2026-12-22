@@ -55,18 +55,26 @@ fn full_upgrade_args() -> Vec<String> {
 
 /// `pacman -Syu`, at most once per run: `pacman` and `aur`, and the install
 /// and upgrade passes of `mise bootstrap --upgrade`, all share one upgrade.
+///
+/// An attended run asks first, whichever manager gets here: the package prompt
+/// names only that manager's packages. A declined upgrade stays declined for
+/// the run, and the packages install against the databases already on disk.
 pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.load(Ordering::Relaxed) {
+    static DECIDED: AtomicBool = AtomicBool::new(false);
+    if DECIDED.load(Ordering::Relaxed) {
         return Ok(());
     }
     let args = full_upgrade_args();
     if opts.dry_run {
         miseprintln!("{}", sudo::argv("pacman", &args).join(" "));
-    } else {
+    } else if !opts.ask
+        || mise_ui::prompt::confirm("pacman: upgrade the whole system (pacman -Syu)?")?.is_yes()
+    {
         sudo::run("pacman", &args, &[])?;
+    } else {
+        info!("pacman: system upgrade skipped");
     }
-    DONE.store(true, Ordering::Relaxed);
+    DECIDED.store(true, Ordering::Relaxed);
     Ok(())
 }
 

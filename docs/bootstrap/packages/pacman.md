@@ -80,7 +80,8 @@ mise runs `pacman -Syu --noconfirm` everywhere it would otherwise run
 It upgrades every repository package on the system, not only the configured
 ones, and it runs at most once per mise run. Keep these in mind:
 
-- The confirmation prompt names only the configured packages.
+- In an attended run without `--yes`, mise asks before the system upgrade.
+  Declining skips it, and the packages install without refreshing the databases.
 - `apply --update` runs it only when a package is missing. When everything is
   installed, mise runs nothing; use `upgrade` to upgrade the system.
 - `--noconfirm` takes pacman's default answer to every question. pacman stops
