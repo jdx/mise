@@ -923,6 +923,12 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
         },
     );
     tera.register_filter(
+        "worktree_slot",
+        move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
+            Ok(Value::from(crate::git::worktree_slot(Path::new(s))))
+        },
+    );
+    tera.register_filter(
         "quote",
         move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
             Ok(Value::from(posix_shell_quote(s)))
@@ -1425,6 +1431,13 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
         tera1_path_filter(|p| dunce::canonicalize(p)),
     );
     tera.register_filter(
+        "worktree_slot",
+        move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
+            let p = Path::new(json_path(value)?);
+            Ok(json!(crate::git::worktree_slot(p)))
+        },
+    );
+    tera.register_filter(
         "dirname",
         move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
             let p = Path::new(json_path(value)?);
@@ -1734,11 +1747,17 @@ fn get_tera_v1(dir: Option<&Path>) -> tera1::Tera {
 
 /// What safe mode takes away from templates: running commands, and reading the
 /// operator's environment (see also [`safe_context`]) or files. The filters only
-/// reveal a file's digest, size or age, but that is enough to confirm a guess
-/// about a file outside the project, and reading `/dev/zero` never ends.
+/// reveal a file's digest, size or age, or whether a directory is in a linked
+/// worktree, but that is enough to confirm a guess about a path outside the
+/// project, and reading `/dev/zero` never ends.
 const SAFE_DISABLED_FUNCTIONS: [&str; 3] = ["exec", "read_file", "get_env"];
-const SAFE_DISABLED_FILTERS: [&str; 4] =
-    ["hash_file", "file_size", "last_modified", "canonicalize"];
+const SAFE_DISABLED_FILTERS: [&str; 5] = [
+    "hash_file",
+    "file_size",
+    "last_modified",
+    "canonicalize",
+    "worktree_slot",
+];
 /// The tests that ask whether a path exists, which would let a template probe
 /// files outside the project.
 const SAFE_DISABLED_TESTS: [&str; 3] = ["dir", "file", "exists"];

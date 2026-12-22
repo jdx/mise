@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# `worktree_slot` separates linked worktrees without a daemon.
+
+mkdir -p repo
+cd repo || exit 1
+git init -q .
+cat <<'TOML' >mise.toml
+[env]
+SLOT = "{{ config_root | worktree_slot }}"
+DEV_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
+TOML
+git add mise.toml
+git -c user.email=e2e@example.com -c user.name=e2e commit -qm init
+mise trust
+
+assert "mise env --json | jq -r .SLOT" "0"
+assert "mise env --json | jq -r .DEV_PORT" "9111"
+
+git worktree add -q ../wt
+cd ../wt || exit 1
+slot="$(mise env --json | jq -r .SLOT)"
+assert_succeed "test $slot -ge 1 -a $slot -le 511"
+assert "mise env --json | jq -r .SLOT" "$slot"
+assert "mise env --json | jq -r .DEV_PORT" "$((9111 + slot))"
