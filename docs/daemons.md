@@ -316,10 +316,10 @@ port = "auto"
 hooks = { on_ready = "mise run ide:datasource" }
 
 [tasks."ide:datasource"]
-run = 'sed -i.bak -E "s#(jdbc:postgresql://localhost:)[0-9]+#\1$PGPORT#" .idea/dataSources.xml && rm .idea/dataSources.xml.bak'
+run = '''perl -pi -e 's#(jdbc:postgresql://localhost:)\d+#$1$ENV{PGPORT}#g' .idea/dataSources.xml'''
 ```
 
-The example needs a Unix shell and `sed`. It rewrites the port of every
+The example needs a Unix shell and Perl. It rewrites the port of every
 `localhost` PostgreSQL URL in the file and leaves other data sources alone.
 
 The task sees the variables the daemon exports, here `PGPORT`. The hook command
