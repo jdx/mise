@@ -101,14 +101,15 @@ impl BuildOptions {
     }
 }
 
-/// Return the published local object, never its logical /nix/store identity.
+/// Return the published local object, never its logical /nix/store identity,
+/// and the root to clean with [clean_builds] once the caller is done with it.
 pub async fn build(
     config: Arc<Config>,
     request: super::Request,
     output: Option<String>,
     options: BuildOptions,
-) -> Result<PathBuf> {
-    let (path, root) = with_selection(
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    with_selection(
         config,
         request,
         Target::Package,
@@ -125,16 +126,24 @@ pub async fn build(
                 runtime::transport(),
             )
             .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
-            if let Err(err) = keep_build(&path, None) {
-                debug!("not recording use of {}: {err:#}", path.display());
-            }
-            Ok((path, root.path().to_owned()))
+            // Without a fresh record, cleanup could remove what was just built.
+            let cleanup = match keep_build(&path, None) {
+                Ok(()) => Some(root.path().to_owned()),
+                Err(err) => {
+                    debug!("not recording use of {}: {err:#}", path.display());
+                    None
+                }
+            };
+            Ok((path, cleanup))
         },
     )
-    .await?;
-    // The root guard is gone, so cleanup can lock the root exclusively.
-    output::builds::auto_collect(&root);
-    Ok(path)
+    .await
+}
+
+/// Remove build outputs in `root` that have gone unused. Call only after
+/// [build] returns, as cleanup needs the root to itself.
+pub fn clean_builds(root: &Path) {
+    output::builds::auto_collect(root);
 }
 
 /// Record that the build output at `path`, `<root>/<id>/r/<name>`, was used,

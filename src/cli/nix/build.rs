@@ -133,7 +133,7 @@ impl Build {
             "mise nix build has no dry run, so -n cannot preview --out-link; run it without -n"
         );
         let config = crate::config::Config::get().await?;
-        let path = crate::backend::nix_flake::build(
+        let (path, cleanup) = crate::backend::nix_flake::build(
             config,
             self.source.request(self.approvals.no_build)?,
             self.output,
@@ -146,6 +146,10 @@ impl Build {
             out_link(&path, link)?;
         }
         miseprintln!("{}", path.display());
+        // Last, so the result is not held back by what cleanup removes.
+        if let Some(root) = cleanup {
+            crate::backend::nix_flake::clean_builds(&root);
+        }
         Ok(())
     }
 

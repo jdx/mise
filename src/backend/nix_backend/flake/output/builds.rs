@@ -142,6 +142,10 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
     if guard.try_lock().is_err() {
         return Ok(0);
     }
+    roots::check_locked_directory(&guard, root)?;
+    // The path may by now be another installation's root, whose pins are not
+    // in `data`.
+    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
     let records = Records::open(root)?;
     let stamp = records.dir.join(STAMP);
     match older(&stamp, now, INTERVAL) {
@@ -155,6 +159,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
     }
     File::create(&stamp)?.set_modified(now)?;
 
+    let mut doomed = Vec::new();
     let mut removed = 0;
     for entry in fs::read_dir(&records.dir)? {
         let path = entry?.path();
@@ -163,7 +168,7 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
         };
         // Left behind by an interrupted removal.
         if name.starts_with(REMOVING) {
-            crate::file::remove_all(&path)?;
+            doomed.push(path);
             continue;
         }
         let Some(id) = prefix_id(&path) else {
@@ -184,11 +189,22 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
             continue;
         }
         forget(root, data, id, &record.logical)?;
-        let removing = records.dir.join(format!("{REMOVING}{id}"));
+        // Ids get reused, so the inode keeps leftovers from colliding.
+        let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
         fs::rename(&prefix, &removing)?;
         fs::remove_file(&path)?;
-        crate::file::remove_all(&removing)?;
+        doomed.push(removing);
         removed += 1;
+    }
+    // Deleting whole trees is slow and needs neither lock: what is left is
+    // out of every build's reach. The root stays held shared, which lets
+    // builds run but not the root be removed. A later pass takes over if not.
+    drop(records);
+    guard.unlock()?;
+    if guard.try_lock_shared().is_ok() {
+        for path in doomed {
+            crate::file::remove_all(&path)?;
+        }
     }
     Ok(removed)
 }
@@ -208,12 +224,24 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
 // A link that cannot be read may still be in use, so it counts.
 fn points_into(link: &Path, prefix: &Path) -> bool {
     match fs::read_link(link) {
-        Ok(target) => target.starts_with(prefix),
-        Err(err) => !matches!(
-            err.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
-        ),
+        // A target can reach the prefix by name, or only once resolved, as a
+        // relative link or one through another link does.
+        Ok(target) => {
+            target.starts_with(prefix)
+                || match (link.canonicalize(), prefix.canonicalize()) {
+                    (Ok(target), Ok(prefix)) => target.starts_with(prefix),
+                    (Err(err), _) | (_, Err(err)) => !missing(&err),
+                }
+        }
+        Err(err) => !missing(&err) && err.kind() != io::ErrorKind::InvalidInput,
     }
+}
+
+fn missing(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// Drop what would reuse `id`, before the prefix goes: a later build of the
@@ -242,7 +270,9 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
         temp.persist(&path)?;
         gc::sync_dir(&runtime)?;
     }
-    // Local builds name their prefix in a `.build` pin: the id, then a digest.
+    // Local builds name their prefix in a `<key>.build` pin: the id, then a
+    // digest. Every root shares these, while ids are only unique within one,
+    // so only keys this root has built for are its own.
     let pins = data.join("nix-local-pins");
     let entries = match fs::read_dir(&pins) {
         Ok(entries) => entries,
@@ -251,7 +281,12 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
     };
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "build") {
+        let Some(key) = path.file_stem() else {
+            continue;
+        };
+        if path.extension().is_none_or(|ext| ext != "build")
+            || !runtime.join("local").join(key).try_exists()?
+        {
             continue;
         }
         let meta = path.symlink_metadata()?;
@@ -288,6 +323,7 @@ mod tests {
                 fs::create_dir(dir)?;
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
+            fs::write(root.join(".mise-data"), data.as_os_str().as_encoded_bytes())?;
             Ok(Self {
                 _temp: temp,
                 root,
@@ -336,6 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn leaves_another_installations_root_alone() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        fs::write(fixture.root.join(".mise-data"), "/elsewhere")?;
+        assert!(fixture.collect_after(LATER).is_err());
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_relative_or_indirect_link_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let target = Path::new("../root")
+            .join(prefix_id(&prefix).unwrap())
+            .join("r");
+        fs::create_dir_all(prefix.join("r"))?;
+        let link = fixture.data.join("result");
+        keep(&prefix, Some(&link))?;
+        symlink(&target, &link)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        let other = fixture.data.join("other");
+        symlink(&target, &other)?;
+        fs::remove_file(&link)?;
+        symlink(&other, &link)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
     fn leaves_unrecorded_outputs_and_busy_roots_alone() -> Result<()> {
         let fixture = Fixture::new()?;
         let old = fixture.build()?;
@@ -368,10 +435,14 @@ mod tests {
         fs::create_dir(&pins)?;
         fs::write(pins.join("key"), "kept")?;
         fs::write(pins.join("key.build"), format!("{id}digest"))?;
+        fs::write(pins.join("elsewhere.build"), format!("{id}digest"))?;
+        fs::create_dir_all(fixture.root.join("runtime/local/key"))?;
         assert_eq!(fixture.collect_after(LATER)?, 1);
         assert_eq!(fs::read_to_string(&receipt)?, r#"{"other":1}"#);
         assert!(!pins.join("key.build").exists());
         assert!(pins.join("key").exists());
+        // Another root's build, whose prefix happens to have the same id.
+        assert!(pins.join("elsewhere.build").exists());
         Ok(())
     }
 }
