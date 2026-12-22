@@ -106,17 +106,24 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         return Ok(());
     };
     let records = Records::open(root)?;
+    // Cleanup may have run since the build let go of the root.
+    ensure!(
+        link.is_none() || prefix.is_dir(),
+        "{} was removed; build it again",
+        prefix.display()
+    );
     let Some(mut record) = records.read(id)? else {
         return Ok(());
     };
     if let Some(link) = link {
-        let link = std::path::absolute(link)?;
-        // Cleanup may have run since the build let go of the root.
-        ensure!(
-            prefix.is_dir(),
-            "{} was removed; build it again",
-            prefix.display()
-        );
+        let mut link = std::path::absolute(link)?;
+        // Record where the link is made: a parent that is itself a link may
+        // later point elsewhere, leaving this one behind.
+        if let (Some(parent), Some(name)) = (link.parent(), link.file_name())
+            && let Ok(parent) = parent.canonicalize()
+        {
+            link = parent.join(name);
+        }
         // An OsString, unlike a path, is stored even when it is not UTF-8.
         let link = link.into_os_string();
         if !record.links.contains(&link) {
@@ -470,6 +477,35 @@ mod tests {
         symlink(&fixture.data, prefix.join("r/pkg"))?;
         assert_eq!(fixture.collect_after(LATER * 2)?, 0);
         assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_made_through_a_parent_that_moves_on_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let (first, second) = (fixture.data.join("first"), fixture.data.join("second"));
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        let alias = fixture.data.join("alias");
+        symlink(&first, &alias)?;
+        let link = alias.join("result");
+        keep(&prefix, Some(&link))?;
+        symlink(&prefix, &link)?;
+        fs::remove_file(&alias)?;
+        symlink(&second, &alias)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_output_cannot_be_linked() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        let link = fixture.data.join("result");
+        assert!(keep(&prefix, Some(&link)).is_err());
         Ok(())
     }
 

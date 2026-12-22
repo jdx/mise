@@ -6131,6 +6131,10 @@ at a time. Use --out-link to keep one; a printed path or a link you made
 or moved yourself does not. Outputs built by earlier mise versions are
 never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 MISE_NIX_ROOT is never cleaned.
+
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with --out-link using this
+version, or set MISE_NIX_AUTO_GC=0.
 """#
         flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {

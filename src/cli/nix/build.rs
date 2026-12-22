@@ -25,6 +25,10 @@ use eyre::Result;
 /// or moved yourself does not. Outputs built by earlier mise versions are
 /// never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 /// MISE_NIX_ROOT is never cleaned.
+///
+/// An older mise sharing the root does not record what it links or reuses.
+/// Before cleanup runs again, repeat those builds with --out-link using this
+/// version, or set MISE_NIX_AUTO_GC=0.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,

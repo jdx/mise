@@ -34,6 +34,10 @@ or moved yourself does not. Outputs built by earlier mise versions are
 never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 MISE_NIX_ROOT is never cleaned.
 
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with --out-link using this
+version, or set MISE_NIX_AUTO_GC=0.
+
 ## Arguments
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
