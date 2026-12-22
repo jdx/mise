@@ -1763,42 +1763,115 @@ const RELEASED_ENV: &str = "released-env:";
 
 /// A replaced environment can still survive prune: a lockfile or another config
 /// keeps it, `prune.exclude` or a running process spares it, or only other tools
-/// were named. Keep the Python it runs on then.
+/// or the other installs directory were pruned. Keep the Python it runs on then.
 fn keep_released_env_pythons(
     to_delete: &mut PruneCandidates,
     needed: &mut NeededVersions,
 ) -> Result<()> {
+    // The identity layout also lists an environment through a link to it.
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let deleting = to_delete
         .keys()
-        .map(|(_, path)| path.clone())
+        .map(|(_, path)| canonical(path))
         .collect::<HashSet<_>>();
-    let python_ba = BackendArg::from("python");
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
-    let python_roots = [
-        python_ba.installs_path().to_path_buf(),
-        system_installs.join(python_ba.tool_dir_name()),
-    ];
-    let mut kept = NeededVersions::new();
-    for (short, dir) in needed.keys() {
-        let dir = PathBuf::from(dir);
-        if short != RELEASED_ENV || deleting.contains(&dir) {
-            continue;
-        }
-        if let ReceiptRuntime::Python(key)
-        | ReceiptRuntime::Other {
-            installed: Some(key),
-            ..
-        } = receipt_python_key(&dir, &python_ba, &python_roots)?
-        {
-            kept.entry(key).or_default().insert(dir);
-        }
-    }
-    to_delete
-        .retain(|(key, _), (_, tv)| !kept.contains_key(key) && !kept.contains_key(&needed_key(tv)));
-    for (key, sources) in kept {
-        needed.entry(key).or_default().extend(sources);
-    }
+    let surviving = needed
+        .keys()
+        .filter(|(short, _)| short == RELEASED_ENV)
+        .map(|(_, dir)| PathBuf::from(dir))
+        .filter(|dir| !deleting.contains(&canonical(dir)))
+        .collect::<Vec<_>>();
+    let pythons = EnvPythons::of(surviving)?;
+    to_delete.retain(|(key, _), (_, tv)| {
+        let Some(env) = pythons.env_running_on(key, tv) else {
+            return true;
+        };
+        needed
+            .entry(needed_key(tv))
+            .or_default()
+            .insert(env.to_path_buf());
+        false
+    });
     Ok(())
+}
+
+/// Drop from `to_delete` the Pythons that environments staying after all run on:
+/// ones the user declined to remove, or that the caller left out of the list.
+pub fn keep_pythons_of_kept(
+    kept: &[ToolVersion],
+    to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>,
+) -> Result<()> {
+    let pythons = EnvPythons::of(kept.iter().map(|tv| tv.install_path()))?;
+    to_delete.retain(|(_, tv)| {
+        let Some(env) = pythons.env_running_on(&needed_key(tv), tv) else {
+            return true;
+        };
+        info!("keeping {}: {} runs on it", tv.style(), display_path(env));
+        false
+    });
+    Ok(())
+}
+
+/// The mise Pythons that a set of `pipx:`/`pypi:` environments run on, as their
+/// receipts name them.
+struct EnvPythons(Vec<EnvPython>);
+
+struct EnvPython {
+    env: PathBuf,
+    key: (String, String),
+    interpreter: PathBuf,
+}
+
+impl EnvPythons {
+    fn of(envs: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let python_ba = BackendArg::from("python");
+        let system_installs = Settings::get().system_installs_dir().to_path_buf();
+        let python_roots = [
+            python_ba.installs_path().to_path_buf(),
+            system_installs.join(python_ba.tool_dir_name()),
+        ];
+        let mut pythons = vec![];
+        for env in envs {
+            let (ReceiptRuntime::Python(key)
+            | ReceiptRuntime::Other {
+                installed: Some(key),
+                ..
+            }) = receipt_python_key(&env, &python_ba, &python_roots)?
+            else {
+                continue;
+            };
+            let receipt = env.join(".mise-uv/python.json");
+            let contents = crate::file::read_to_string(&receipt)?;
+            let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
+            pythons.push(EnvPython {
+                env,
+                key,
+                interpreter: resolve_receipt_python(&interpreter),
+            });
+        }
+        Ok(Self(pythons))
+    }
+
+    /// The environment that runs on the installation `tv`, listed under `key`.
+    fn env_running_on(&self, key: &(String, String), tv: &ToolVersion) -> Option<&Path> {
+        let own_key = needed_key(tv);
+        let path = tv.install_path();
+        let store = path.parent()?;
+        let canonical_store = store.canonicalize().ok();
+        self.0
+            .iter()
+            .find(|python| {
+                // A tool/version key names both the user's and the system's
+                // copy, so the interpreter has to be in this one's directory.
+                // An identity key is a directory name of its own.
+                (python.key == *key || python.key == own_key)
+                    && (python.key.0.is_empty()
+                        || python.interpreter.starts_with(store)
+                        || canonical_store
+                            .as_ref()
+                            .is_some_and(|store| python.interpreter.starts_with(store)))
+            })
+            .map(|python| python.env.as_path())
+    }
 }
 
 async fn is_version_satisfied(

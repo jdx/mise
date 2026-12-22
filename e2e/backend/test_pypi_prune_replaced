@@ -34,6 +34,14 @@ assert_contains "mise prune --dry-run 2>&1" "cowsay@6.1~uv~"
 assert_contains "mise prune --dry-run 2>&1" "python@3.13"
 # The old environment is not up for removal here, so neither is its Python.
 assert_not_contains "mise prune --dry-run python 2>&1" "python@3.13"
+# Declining the old environment at the prompt keeps its Python too, even when the
+# Python's removal is confirmed. The prompts come in tool order: cowsay, Python.
+if script -qec true /dev/null >/dev/null 2>&1; then
+  output="$(printf 'ny' | timeout 30 script -qec "MISE_YES=0 mise prune" /dev/null 2>&1)" || true
+  assert_contains_text "$output" "keeping python@3.13"
+  assert "echo $(envs)" "2"
+  assert_contains "mise ls --installed python" "3.13"
+fi
 mise prune --yes
 assert "echo $(envs)" "1"
 assert_contains "mise x -- cowsay -t moo" "moo"
