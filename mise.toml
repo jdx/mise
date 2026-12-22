@@ -38,9 +38,11 @@ node = "26"
 # Dependency update pull requests, opened by `mise upgrade --pr` from the
 # dependency-updates workflow. A tool or package goes to the first group that
 # matches it (tools once among groups with bump, once among those without).
-# automerge merges a group's pull request once the required checks pass, unless
-# someone else pushed to it. New Node.js majors, the perf runner and the
-# breaking updates that `breaking = "separate"` splits off wait for review.
+# automerge has GitHub merge a group's pull request once the required checks
+# pass. That includes commits a maintainer pushes to it afterwards, so turn
+# auto-merge off on the pull request to hold it for review. New Node.js majors,
+# the perf runner and the breaking updates that `breaking = "separate"` splits
+# off wait for review.
 [upgrade_prs]
 minimum_release_age = "7d"
 
