@@ -293,7 +293,8 @@ fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
 /// now declares. Roots can share a namespace, so such an ID names the other
 /// root's daemon, and stopping it from here would stop that one. Once no other
 /// root declares the name, the ID comes back: nothing else would stop a process
-/// still running under it. A root whose directory is gone declares nothing.
+/// still running under it. An ID from a namespace the root has since left stays
+/// released. A root whose directory is gone declares nothing.
 ///
 /// Port claims stay, since the process under a released ID may still be this
 /// root's; see [`is_stale_claim`].
@@ -346,17 +347,17 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
             all.push(id);
         }
     }
-    (state.claimed, state.ids) = all.into_iter().partition(|id| claimed.contains(&name(id)));
+    let namespace = state.namespace.as_str();
+    (state.claimed, state.ids) = all.into_iter().partition(|id| {
+        claimed.contains(&name(id)) || id.split_once('/').is_some_and(|(ns, _)| ns != namespace)
+    });
 }
 
 /// A claim under a released ID says nothing by its status, which is now the
 /// other root's to report. It still counts while something holds its port.
 fn is_stale_claim(state: &State, daemon: &str, port: u16) -> bool {
-    state
-        .claimed
-        .iter()
-        .any(|id| id.rsplit('/').next() == Some(daemon))
-        && !port_is_taken(port)
+    let holds = |ids: &[String]| ids.iter().any(|id| id.rsplit('/').next() == Some(daemon));
+    holds(&state.claimed) && !holds(&state.ids) && !port_is_taken(port)
 }
 
 /// Fail before registering configuration when another project root on this
@@ -805,11 +806,9 @@ impl Runtime {
             } else {
                 previous.ids.clone()
             },
-            claimed: if changed {
-                Vec::new()
-            } else {
-                previous.claimed.clone()
-            },
+            // Kept across a namespace change: the check above cannot ask
+            // whether these still run, and prune has to.
+            claimed: previous.claimed.clone(),
             bin: self.bin.clone(),
             config_hash: String::new(),
             ports,
@@ -1558,6 +1557,10 @@ mod tests {
             ["shop/own", "shop/kept", "shop/elsewhere", "shop/moved"]
         );
         assert!(current.claimed.is_empty());
+        // One from a namespace the root has left is not taken back.
+        current.claimed = vec!["before/gone".into()];
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["before/gone"]);
         std::fs::write(base.join("web/pitchfork.toml"), "[daemons.moved]\n").unwrap();
 
         // Once its directory is gone it no longer declares anything.
