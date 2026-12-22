@@ -4129,6 +4129,52 @@ end
 
 #[test]
 #[cfg(unix)]
+fn cask_shim_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+    let Some(ruby) = working_ruby() else {
+        return Ok(());
+    };
+    let (other, this) = if cfg!(target_arch = "aarch64") {
+        ("intel", "arm")
+    } else {
+        ("arm", "intel")
+    };
+    for (stanza, expected) in [
+        (String::new(), "[]"),
+        (format!(r#"arch {other}: "-other""#), "[]"),
+        (format!(r#"arch {this}: "-this""#), "[-this]"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("cask_shim.rb");
+        let cask = tmp.path().join("example.rb");
+        let result = tmp.path().join("result");
+        file::write(&shim, CASK_SHIM_RB)?;
+        file::write(
+            &cask,
+            format!(
+                r##"cask "example" do
+  version "1.0.0"
+  {stanza}
+  preflight do
+    File.write staged_path/"result", "[#{{arch}}]"
+  end
+end
+"##
+            ),
+        )?;
+
+        let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "1.0.0")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(file::read_to_string(result)?, expected, "{stanza:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
