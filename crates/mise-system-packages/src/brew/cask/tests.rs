@@ -4129,6 +4129,63 @@ end
 
 #[test]
 #[cfg(unix)]
+fn cask_shim_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+    let Some(ruby) = working_ruby() else {
+        return Ok(());
+    };
+    // The CPU the shim sees is Ruby's, which need not be this binary's: an
+    // Intel Ruby runs under Rosetta beside an ARM build.
+    let host_cpu = std::process::Command::new(&ruby)
+        .args(["-rrbconfig", "-e", r#"print RbConfig::CONFIG["host_cpu"]"#])
+        .output()?;
+    assert!(
+        host_cpu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&host_cpu.stderr)
+    );
+    let host_cpu = String::from_utf8(host_cpu.stdout)?;
+    let (other, this) = if host_cpu.contains("arm") || host_cpu.contains("aarch64") {
+        ("intel", "arm")
+    } else {
+        ("arm", "intel")
+    };
+    for (stanza, expected) in [
+        (String::new(), "[]"),
+        (format!(r#"arch {other}: "-other""#), "[]"),
+        (format!(r#"arch {this}: "-this""#), "[-this]"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("cask_shim.rb");
+        let cask = tmp.path().join("example.rb");
+        let result = tmp.path().join("result");
+        file::write(&shim, CASK_SHIM_RB)?;
+        file::write(
+            &cask,
+            format!(
+                r##"cask "example" do
+  version "1.0.0"
+  {stanza}
+  preflight do
+    File.write staged_path/"result", "[#{{arch}}]"
+  end
+end
+"##
+            ),
+        )?;
+
+        let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "1.0.0")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(file::read_to_string(result)?, expected, "{stanza:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
