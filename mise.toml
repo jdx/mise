@@ -38,6 +38,9 @@ node = "26"
 # Dependency update pull requests, opened by `mise upgrade --pr` from the
 # dependency-updates workflow. A tool or package goes to the first group that
 # matches it (tools once among groups with bump, once among those without).
+# automerge merges a group's pull request once the required checks pass, unless
+# someone else pushed to it. New Node.js majors, the perf runner and the
+# breaking updates that `breaking = "separate"` splits off wait for review.
 [upgrade_prs]
 minimum_release_age = "7d"
 
@@ -48,11 +51,13 @@ cargo = ["aube", "aube-*"]
 bump = true
 minimum_release_age = "0s"
 verify = "deps:check-aube"
+automerge = true
 
 # Every other tool, within its requirement, and new Node.js majors on their own.
 [upgrade_prs.groups.tools]
 tools = ["*"]
 exclude_tools = ["aube"]
+automerge = true
 
 [upgrade_prs.groups.node-major]
 tools = ["node"]
@@ -65,6 +70,7 @@ bump = true
 dir = "benchmarks/large-fixture"
 tools = ["*"]
 bump = true
+automerge = true
 
 # A group runs only the configs in its own directory, so the nested package
 # needs one too. Its only update is a Node major, since it has no lockfile.
@@ -77,6 +83,7 @@ bump = true
 dir = "benchmarks/perf-fixture"
 tools = ["*"]
 pin = true
+automerge = true
 
 # Crate families released together, then jdx's own crates, which skip the
 # release age, then every other crate, a breaking requirement on its own. Each
@@ -85,19 +92,23 @@ pin = true
 [upgrade_prs.groups.cargo-rattler]
 cargo = ["rattler", "rattler_*"]
 bump = true
+automerge = true
 
 [upgrade_prs.groups.cargo-sigstore]
 cargo = ["sigstore-*"]
 bump = true
 age_exclude = ["sigstore-verification"]
+automerge = true
 
 [upgrade_prs.groups.cargo-notify]
 cargo = ["notify", "notify-debouncer-full"]
 bump = true
+automerge = true
 
 [upgrade_prs.groups.cargo-phf]
 cargo = ["phf", "phf_codegen"]
 bump = true
+automerge = true
 
 # Every crate jdx publishes (usage, clx, xx, ...), by the repository its
 # Cargo.toml names.
@@ -106,16 +117,19 @@ cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
 bump = true
 minimum_release_age = "0s"
+automerge = true
 
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
 bump = true
 breaking = "separate"
+automerge = true
 
 [upgrade_prs.groups.npm]
 npm = ["*"]
 bump = true
 breaking = "separate"
+automerge = true
 
 [upgrade_prs.groups.actions]
 github-actions = ["*"]
@@ -128,11 +142,13 @@ exclude_packages = [
   "taiki-e/install-action",
   "jdx/workflows/.github/workflows/link-discussions.yml",
 ]
+automerge = true
 
 # Fedora stays on its major until the release builders are tested on the next.
 [upgrade_prs.groups.docker-fedora]
 docker = ["fedora"]
 exclude_paths = ["test", "tests", "examples"]
+automerge = true
 
 [upgrade_prs.groups.docker]
 docker = ["*"]
@@ -143,14 +159,19 @@ age_exclude = ["ghcr.io/jdx/mise"]
 # The copr builder is rebuilt from packaging/copr/Dockerfile, so a digest would
 # go stale; the perf runner has a provider of its own below.
 exclude_packages = ["ghcr.io/jdx/mise:copr", "ghcr.io/jdx/perf-runner"]
+automerge = true
 
-# Pins jdx publishes for CI: the perf runner image (and the TAK_RUNNER name
-# that ends in its digest) and the mise release the docs jobs install with
-# jdx/mise-action.
-[upgrade_prs.groups.ci-pins]
+# The perf runner image, and the TAK_RUNNER name that ends in its digest. It
+# waits for review, since a new runner can move the benchmark numbers.
+[upgrade_prs.groups.perf-runner]
 perf-runner = ["*"]
+minimum_release_age = "0s"
+
+# The mise release the docs jobs install with jdx/mise-action.
+[upgrade_prs.groups.ci-pins]
 mise-action-version = ["*"]
 minimum_release_age = "0s"
+automerge = true
 
 [deps.perf-runner.upgrade]
 files = [".github/workflows/perf.yml", ".github/workflows/perf-pr.yml"]

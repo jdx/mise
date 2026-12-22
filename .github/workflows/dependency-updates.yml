@@ -65,9 +65,9 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
-          # A cached mise older than this ignores [upgrade_prs] and opens a
-          # single pull request; mise-action replaces it with a newer release.
-          min_version: 2026.12.14
+          # A cached mise older than this does not know the groups' automerge
+          # option; mise-action replaces it with a newer release.
+          min_version: 2026.12.15
       - name: Create the publishing token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -101,34 +101,3 @@ jobs:
           REBASE: ${{ github.event.pull_request.number }}
           GROUP: ${{ inputs.group }}
           SCHEDULE: ${{ github.event.schedule }}
-      # Merge the upgrade pull requests once their required checks pass, as the
-      # earlier update policy did. Breaking updates, new Node.js majors and the
-      # perf runner image wait for a review. Turning a pull request into a draft
-      # holds it. This runs even when a group above failed.
-      - name: Turn on auto-merge
-        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
-        shell: bash
-        run: |
-          gh pr list --app jdx-aube-lock --state open --limit 100 \
-            --json number,headRefName,isDraft,autoMergeRequest,files --jq '
-              .[]
-              | select(.headRefName | startswith("mise/upgrade-"))
-              | select((.headRefName | contains("--")) or (.headRefName | endswith("node-major")) | not)
-              | select(.isDraft or .autoMergeRequest != null | not)
-              | select(all(.files[].path; startswith(".github/workflows/perf") | not))
-              | .number' |
-            while read -r number; do
-              # GitHub refuses auto-merge for a pull request it could merge
-              # already, so merge that one now.
-              state=$(gh pr view "$number" --json mergeStateStatus --jq .mergeStateStatus)
-              if [ "$state" = CLEAN ]; then
-                gh pr merge "$number" --squash ||
-                  echo "::warning::could not merge #$number"
-              else
-                gh pr merge "$number" --auto --squash ||
-                  echo "::warning::could not turn on auto-merge for #$number"
-              fi
-            done
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
