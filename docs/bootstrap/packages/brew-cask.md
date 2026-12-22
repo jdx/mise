@@ -201,7 +201,9 @@ error; mise never falls back to running `brew`.
 Some tap casks run a script from their own tap in an install step, and locate it
 with `HOMEBREW_LIBRARY`. mise sets that variable for such a step and checks out
 the tap at the cask's commit under its cache directory. Like other install steps,
-the script runs as your user, without Homebrew's sandbox.
+the script runs as your user, without Homebrew's sandbox. A step that asks for
+`sudo` does not get the checkout, so mise never passes a downloaded tap script to
+root this way.
 
 ## Caveats
 

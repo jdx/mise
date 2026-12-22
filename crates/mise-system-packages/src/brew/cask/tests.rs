@@ -110,6 +110,7 @@ fn test_cask(token: &str, version: &str) -> Cask {
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     }
@@ -10105,6 +10106,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     };
@@ -13142,6 +13144,15 @@ fn run_steps_that_read_homebrew_library_get_the_tap() {
         });
     }
     assert!(step_tap_library(&cask, &other_os).is_none());
+    let (mut as_root, mut own_library) = (reads.clone(), reads.clone());
+    if let FlightStep::Run { sudo, .. } = &mut as_root {
+        *sudo = true;
+    }
+    if let FlightStep::Run { env, .. } = &mut own_library {
+        env.insert("HOMEBREW_LIBRARY".to_string(), "/opt/library".to_string());
+    }
+    assert!(step_tap_library(&cask, &as_root).is_none());
+    assert!(step_tap_library(&cask, &own_library).is_none());
     // The official tap is never checked out for this.
     cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
     assert!(step_tap_library(&cask, &reads).is_none());

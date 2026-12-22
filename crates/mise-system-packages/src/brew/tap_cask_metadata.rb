@@ -220,11 +220,16 @@ class CaskFlightSteps
   end
 
   # Homebrew resolves a relative path against the staged files unless it
-  # says otherwise; absolute paths and roots such as `{{appdir}}`, `$APPDIR`
-  # and `$HOMEBREW_PREFIX` name their own.
+  # says otherwise; absolute paths and roots such as `{{appdir}}`, `$APPDIR`,
+  # `$HOMEBREW_PREFIX` and `$HOME` name their own.
   def path_spec(path, base)
     path = path.to_s
-    if path.start_with?("$APPDIR", HOMEBREW_PREFIX)
+    # Source globs must name the staged files as their base.
+    if path.start_with?("{{staged_path}}/")
+      base = "staged_path"
+      path = path.delete_prefix("{{staged_path}}/")
+    end
+    if path.start_with?("$APPDIR", HOMEBREW_PREFIX, "$HOME/")
       base = nil
     else
       base ||= "staged_path" unless path.start_with?("/", "~", "{{")

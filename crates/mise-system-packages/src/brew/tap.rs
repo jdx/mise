@@ -846,26 +846,48 @@ pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
 pub(super) async fn tap_library(
     raw_base: &str,
     commit: &str,
+    tap_name: Option<&(String, String)>,
     pr: Option<&dyn mise_ui::progress_report::SingleReport>,
 ) -> Result<()> {
     let checkout = tap_checkout(raw_base, commit, pr).await?;
-    let (Some(library), Some((owner, repo))) = (
+    let (Some(library), Some(repository)) = (
         tap_library_dir(raw_base, commit),
         raw_base_repository(raw_base),
     ) else {
         bail!("only GitHub taps can be checked out: {raw_base}");
     };
-    // Homebrew's directory names are lowercase and always `homebrew-<tap>`.
-    let repo = repo.to_lowercase();
-    let repo = if repo.starts_with("homebrew-") {
-        repo
-    } else {
-        format!("homebrew-{repo}")
-    };
-    let owner_dir = library.join("Taps").join(owner.to_lowercase());
-    mise_util::file::create_dir_all(&owner_dir)?;
-    mise_util::file::make_symlink(&checkout, &owner_dir.join(repo))?;
+    for (owner, repo) in tap_library_names(repository, tap_name) {
+        let owner_dir = library.join("Taps").join(owner);
+        mise_util::file::create_dir_all(&owner_dir)?;
+        mise_util::file::make_symlink(&checkout, &owner_dir.join(repo))?;
+    }
     Ok(())
+}
+
+/// The `Taps/<owner>/<repo>` directories a tap's scripts may look for
+/// themselves under: its repository, and the name it was requested by.
+fn tap_library_names(
+    repository: (&str, &str),
+    tap_name: Option<&(String, String)>,
+) -> Vec<(String, String)> {
+    // Homebrew's directory names are lowercase and always `homebrew-<tap>`.
+    let directory = |owner: &str, repo: &str| {
+        let repo = repo.to_lowercase();
+        let repo = if repo.starts_with("homebrew-") {
+            repo
+        } else {
+            format!("homebrew-{repo}")
+        };
+        (owner.to_lowercase(), repo)
+    };
+    let mut names = vec![directory(repository.0, repository.1)];
+    if let Some((owner, tap)) = tap_name {
+        let requested = directory(owner, tap);
+        if !names.contains(&requested) {
+            names.push(requested);
+        }
+    }
+    names
 }
 
 /// A checkout of the tap at `commit`, downloaded once and cached. Homebrew
@@ -2278,6 +2300,7 @@ end
     end
     symlink "a", "{{appdir}}/b"
     symlink "#{appdir}/a", "#{HOMEBREW_PREFIX}/bin/a"
+    symlink staged_path/"bin/*", "$HOME/.local/bin", source_glob: true
     on_macos do
       run "#{HOMEBREW_PREFIX}/bin/a", guards: [{ condition: "on", value: "linux" }]
     end
@@ -2313,18 +2336,37 @@ end"##,
         assert!(steps[3]["source"].get("base").is_none());
         assert!(steps[3]["target"].get("base").is_none());
         assert_eq!(
-            steps[4]["command"],
+            steps[4]["source"],
+            serde_json::json!({"base": "staged_path", "path": "bin/*"})
+        );
+        assert!(steps[4]["target"].get("base").is_none());
+        assert_eq!(
+            steps[5]["command"],
             serde_json::json!({"base": "homebrew_prefix", "path": "bin/a"})
         );
         // A block's guards add to the step's own.
         assert_eq!(
-            steps[4]["guards"],
+            steps[5]["guards"],
             serde_json::json!([
                 {"condition": "on", "value": "macos"},
                 {"condition": "on", "value": "linux"}
             ])
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_tap_library_also_holds_the_requested_tap_name() {
+        let requested = ("Acme".to_string(), "tools".to_string());
+        let own = ("acme".to_string(), "homebrew-tools".to_string());
+        assert_eq!(
+            tap_library_names(("acme", "homebrew-tools"), Some(&requested)),
+            vec![own.clone()]
+        );
+        assert_eq!(
+            tap_library_names(("example", "custom"), Some(&requested)),
+            vec![("example".to_string(), "homebrew-custom".to_string()), own]
+        );
     }
 
     #[tokio::test]

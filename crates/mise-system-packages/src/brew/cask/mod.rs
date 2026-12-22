@@ -1587,6 +1587,7 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })
@@ -1716,6 +1717,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         tap_git_head: None,
         caveats: cask.caveats.clone(),
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })

@@ -998,6 +998,7 @@ pub(super) fn step_tap_library(cask: &Cask, step: &FlightStep) -> Option<PathBuf
         args,
         env,
         guards,
+        sudo,
         ..
     } = step
     else {
@@ -1010,7 +1011,9 @@ pub(super) fn step_tap_library(cask: &Cask, step: &FlightStep) -> Option<PathBuf
         FlightGuard::OnLinux => !cfg!(target_os = "linux"),
         FlightGuard::IfExists(_) | FlightGuard::UnlessExists(_) => false,
     });
-    if other_os {
+    // The checkout is downloaded into the user's cache, so it is never handed
+    // to a step that runs as root. A step that names its own library keeps it.
+    if other_os || *sudo || env.contains_key("HOMEBREW_LIBRARY") {
         return None;
     }
     let reads_library = std::iter::once(&command.path)
@@ -1042,7 +1045,7 @@ pub(super) async fn prepare_tap_library(
     ) else {
         return Ok(());
     };
-    super::super::tap::tap_library(raw_base, commit, pr)
+    super::super::tap::tap_library(raw_base, commit, cask.tap_name.as_ref(), pr)
         .await
         .wrap_err_with(|| format!("brew-cask:{}: could not check out its tap", cask.token))
 }
