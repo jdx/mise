@@ -172,13 +172,28 @@ fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
             .ok_or_else(|| eyre!("`{key}` is not a table"))?;
     }
     table.remove(&path[depth]);
-    if toml::from_str::<toml::Table>(&edited).ok().as_ref() != Some(&expected) {
+    if !toml::from_str::<toml::Table>(&edited).is_ok_and(|t| same_table(&t, &expected)) {
         bail!(
             "cannot remove `{}` without changing other keys; edit the file by hand",
             path.join(".")
         );
     }
     Ok(Some(edited))
+}
+
+/// Equality, except that `nan` is the same as `nan`: it is what the file still says.
+fn same(a: &toml::Value, b: &toml::Value) -> bool {
+    use toml::Value::{Array, Float, Table};
+    match (a, b) {
+        (Float(a), Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        (Table(a), Table(b)) => same_table(a, b),
+        _ => a == b,
+    }
+}
+
+fn same_table(a: &toml::Table, b: &toml::Table) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| same(a, b)))
 }
 
 fn remove_inline(value: &mut Value, path: &[String]) {
@@ -386,6 +401,15 @@ mod tests {
         assert_eq!(
             unset("[a]\r\nx = 1\r\ny = 2\r\n", "a.x").unwrap(),
             "[a]\r\ny = 2\r\n"
+        );
+    }
+
+    #[test]
+    fn a_nan_elsewhere_does_not_block_a_removal() {
+        let raw = "[a]\nx = nan\ny = [{ z = -nan }]\nw = 1\n";
+        assert_eq!(
+            unset(raw, "a.w").unwrap(),
+            "[a]\nx = nan\ny = [{ z = -nan }]\n"
         );
     }
 
