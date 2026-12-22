@@ -389,6 +389,63 @@ file notifies again when a run writes it. `mise bootstrap status` and
 `mise bootstrap plan` show the reloads and restarts that pending file changes,
 and pending notifications, would cause.
 
+## Run a command after a change
+
+Add `on_change` to a file or directory to run a command after mise changes it,
+such as one that makes the system read the new file:
+
+```toml
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+
+[bootstrap.files."/etc/udev/rules.d/70-keyboard.rules"]
+source = "udev/70-keyboard.rules"
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
+```
+
+The value is one command or a list of them. Commands run like
+[bootstrap hooks](/bootstrap.html#hooks): in the default inline shell, as the user
+running mise, with the same template variables. Add `sudo` to a command that
+needs root, even when the file itself is written with it. A config has to be
+[trusted](/cli/trust.html) for any of this to apply.
+
+The commands of each files phase run after all of that phase's files and
+directories are written. In `mise bootstrap`, the `pre-packages` ones run before
+packages are installed, and all of them run before the services step, so
+before the reloads and restarts that `notify` asks for. In
+`mise bootstrap files apply`, they run before those reloads and restarts too.
+Entries that list the same command run it once per phase, and once in
+`mise bootstrap files apply`, which applies both phases together. Where entries list
+several commands, the order within each list is kept, so `["a", "reload"]` and
+`["b", "reload"]` run `a`, `b`, then `reload`. Lists that put the same commands
+in opposite orders cannot both be kept, and each command still runs once. A command that removes a unit or
+rule can use the same key on a `state = "absent"` entry.
+
+A command stays pending until it succeeds. mise records the entry in its state
+directory before it changes the file, so if a command fails or the run stops,
+the next `mise bootstrap` or `mise bootstrap files apply` runs it even though
+the file no longer changes. The first failing command stops the run, and an
+entry runs all of its commands again until all of them succeed, so write
+commands that are safe to repeat. A run that stops before it writes the file
+can leave the command pending too. If mise cannot write the record, the apply
+fails before changing any file.
+
+A [`notify`](#restart-a-service-after-a-change) reload or restart does not wait for these
+commands: a `mise bootstrap services apply` run after one fails still sends it.
+
+The record holds the entry's path and config file, not the command. A later run
+uses the command the config declares then, so you can correct a command that
+failed, and removing `on_change` or the entry drops it.
+
+`--dry-run` prints the commands without running them.
+`mise --no-hooks bootstrap`, the `no_hooks` setting, and safe mode run none,
+and leave them pending; their dry runs print none, as with hooks. Status, plans,
+and shell activation never run them.
+
+`on_change` in [`[bootstrap.services]`](/bootstrap/services.html#system-services)
+is a different key: it picks what a notification does to the service.
+
 ## How configs combine
 
 Entries merge by target path across the
@@ -524,6 +581,7 @@ contents, declare it absent with `recursive = true`.
 | `phase`        | both        | `"pre-packages"` or `"post-packages"`                                       | `"post-packages"`                                         |
 | `os`           | both        | Selector or list of selectors                                               | Every platform                                            |
 | `notify`       | both        | Names of system services in `[bootstrap.services]`                          | `[]`                                                      |
+| `on_change`    | both        | A command or list of commands to run after a change                         | `[]`                                                      |
 
 An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A
 file without `source`, `content`, or `block` that sets no `mode`, `owner`, or

@@ -65,6 +65,7 @@ pub mod accounts;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "accounts_unsupported.rs"]
 pub mod accounts;
+mod apply_backup;
 pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
@@ -96,6 +97,7 @@ pub mod login_shell;
 mod macos_acl;
 pub mod macos_firewall;
 pub mod managed_files;
+pub mod on_change;
 mod package_config;
 pub use mise_system_packages as packages;
 #[cfg(unix)]

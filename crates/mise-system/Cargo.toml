@@ -94,11 +94,10 @@ nix = { version = "0.32", features = [
   "term",
   "user",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 xattr = "1"
 
 [target.'cfg(windows)'.dependencies]
+junction = "2"
 windows-sys = { version = "0.101", features = [
   "Wdk_System_Threading",
   "Win32_Foundation",
@@ -122,9 +121,6 @@ eyre = "0.6"
 minisign-verify = "0.3"
 schemars = "1"
 uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(windows)'.dev-dependencies]
-junction = "2"
 
 [features]
 # Compiles the Lua that vfox embeds instead of linking the Lua 5.1 on the system.

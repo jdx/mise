@@ -30,6 +30,8 @@ pub struct ManagedFileRequest {
     pub state: ManagedState,
     pub replace: bool,
     pub notify: Vec<String>,
+    /// Commands to run after an apply that changed the entry.
+    pub on_change: OnChange,
     pub origin: ResourceOrigin,
     /// A `remove_empty` template rendered to whitespace only, so the declared
     /// present file is removed instead.
@@ -38,6 +40,29 @@ pub struct ManagedFileRequest {
     /// rather than the whole file.
     block: Option<BlockEdit>,
     inspection: Option<PathInspection>,
+}
+
+/// The `on_change` commands of an entry.
+#[derive(Clone, Debug, Default)]
+pub struct OnChange {
+    pub commands: Vec<String>,
+    /// `[bootstrap.repeat]` rendered them: rendering again would evaluate
+    /// template syntax that an item carries as data.
+    pub rendered: bool,
+}
+
+/// The `on_change` commands of the entry at `path`, without empty ones.
+fn commands(path: &Path, on_change: Vec<String>) -> Vec<String> {
+    on_change
+        .into_iter()
+        .map(|command| command.trim().to_string())
+        .filter(|command| {
+            if command.is_empty() {
+                warn!("{}: empty on_change command, ignoring it", path.display());
+            }
+            !command.is_empty()
+        })
+        .collect()
 }
 
 /// The marker comments of a `block` entry, which `content` fills.
@@ -58,6 +83,7 @@ pub struct ManagedDirectoryRequest {
     pub recursive: bool,
     pub replace: bool,
     pub notify: Vec<String>,
+    pub on_change: OnChange,
     pub origin: ResourceOrigin,
     inspection: Option<PathInspection>,
 }
@@ -142,6 +168,32 @@ pub(crate) struct PrivilegedPlan {
 #[derive(Clone, Debug, Default)]
 pub struct ApplyReport {
     pub notified_services: super::services::ServiceNotifications,
+    /// The entries with `on_change` that the apply changed, or would change.
+    pub(crate) changed: Vec<crate::on_change::Entry>,
+    /// The id this apply recorded them under.
+    pub(crate) recorded: Option<String>,
+    /// The prompt was declined, so nothing changed.
+    pub(crate) declined: bool,
+    /// The entries with `on_change` whose target this apply reported and left.
+    pub(crate) skipped: Vec<crate::on_change::Entry>,
+}
+
+impl ApplyReport {
+    fn skip_on_change(&mut self, path: &Path, origin: &ResourceOrigin) {
+        self.skipped.push(crate::on_change::Entry {
+            config: origin.config.clone(),
+            path: path.to_path_buf(),
+        });
+    }
+
+    fn note_on_change(&mut self, path: &Path, origin: &ResourceOrigin, on_change: &OnChange) {
+        if !on_change.commands.is_empty() {
+            self.changed.push(crate::on_change::Entry {
+                config: origin.config.clone(),
+                path: path.to_path_buf(),
+            });
+        }
+    }
 }
 
 pub fn pending_notifications(
@@ -736,6 +788,7 @@ impl ManagedFileRequest {
             state: ManagedState::Present,
             replace: false,
             notify: vec![],
+            on_change: Default::default(),
             origin,
             rendered_empty: false,
             block,
@@ -841,7 +894,7 @@ impl ManagedFileRequest {
             config.state
         };
         Ok(Self {
-            path,
+            path: path.clone(),
             content,
             phase: config.phase,
             owner,
@@ -850,6 +903,10 @@ impl ManagedFileRequest {
             state,
             replace: config.replace,
             notify: config.notify,
+            on_change: OnChange {
+                commands: commands(&path, config.on_change),
+                rendered: config.on_change_rendered,
+            },
             origin,
             rendered_empty,
             block,
@@ -1163,6 +1220,7 @@ impl ManagedDirectoryRequest {
             recursive: false,
             replace: false,
             notify: vec![],
+            on_change: Default::default(),
             origin,
             inspection: None,
         }
@@ -1180,7 +1238,7 @@ impl ManagedDirectoryRequest {
             );
         }
         Ok(Self {
-            path,
+            path: path.clone(),
             phase: config.phase,
             owner: nonempty("owner", config.owner)?,
             group: nonempty("group", config.group)?,
@@ -1189,6 +1247,10 @@ impl ManagedDirectoryRequest {
             recursive: config.recursive,
             replace: config.replace,
             notify: config.notify,
+            on_change: OnChange {
+                commands: commands(&path, config.on_change),
+                rendered: config.on_change_rendered,
+            },
             origin,
             inspection: None,
         })
@@ -1709,6 +1771,7 @@ pub(crate) fn apply_labeled(
             report
                 .notified_services
                 .notify_directory(&directory.path, &directory.notify);
+            report.note_on_change(&directory.path, &directory.origin, &directory.on_change);
         }
     }
     for file in files {
@@ -1717,10 +1780,15 @@ pub(crate) fn apply_labeled(
                 "not setting permissions on {}: it is absent; its content is not managed by mise",
                 file.path.display()
             );
+            report.skip_on_change(&file.path, &file.origin);
             continue;
         }
         let resource = file.plan()?;
         if dry_run && resource.action == ResourceAction::Unknown {
+            // the real apply leaves this target alone, so preview no command
+            if file.is_metadata_only() && file.refusal().is_some() {
+                report.skip_on_change(&file.path, &file.origin);
+            }
             unknown.push(resource);
             continue;
         }
@@ -1734,6 +1802,7 @@ pub(crate) fn apply_labeled(
                 "not setting permissions on {}: {reason}",
                 file.path.display()
             );
+            report.skip_on_change(&file.path, &file.origin);
             continue;
         }
         if let Some(action) = file.operation()? {
@@ -1742,6 +1811,7 @@ pub(crate) fn apply_labeled(
             report
                 .notified_services
                 .notify_file(&file.path, &file.notify);
+            report.note_on_change(&file.path, &file.origin, &file.on_change);
         }
     }
     let mut absent_directories = directories
@@ -1761,6 +1831,7 @@ pub(crate) fn apply_labeled(
             report
                 .notified_services
                 .notify_directory(&directory.path, &directory.notify);
+            report.note_on_change(&directory.path, &directory.origin, &directory.on_change);
         }
     }
     let predicted_sudo = runs_with_sudo(&needs_sudo);
@@ -1797,7 +1868,10 @@ pub(crate) fn apply_labeled(
             .is_yes()
     {
         info!("{label}: skipped");
-        return Ok(ApplyReport::default());
+        return Ok(ApplyReport {
+            declined: true,
+            ..Default::default()
+        });
     }
     // Written down before any file changes: once a file that notifies a
     // service matches, a later run has nothing to notify, so a run that stops
@@ -1810,6 +1884,9 @@ pub(crate) fn apply_labeled(
         &crate::pending_reloads::default_path(),
         &report.notified_services,
     );
+    // the same for `on_change` commands
+    let on_change = crate::on_change::record(&crate::on_change::default_path(), &report.changed)?;
+    report.recorded = on_change.id.clone();
     let change_count = plan.actions.len();
     if elevate {
         plan.run_predicted(&predicted_sudo)?;
@@ -1913,6 +1990,7 @@ impl SystemFile {
                 state: ManagedState::Present,
                 replace: false,
                 notify: vec![],
+                on_change: Default::default(),
                 origin: ResourceOrigin {
                     config: PathBuf::new(),
                     config_root: PathBuf::new(),
@@ -3539,7 +3617,7 @@ impl ManagedPathKind {
     }
 }
 
-fn absolute_target(path: &str) -> Result<PathBuf> {
+pub(crate) fn absolute_target(path: &str) -> Result<PathBuf> {
     let path = mise_util::file::replace_path(Path::new(path));
     validate_privileged_target(&path)
 }
@@ -5026,6 +5104,7 @@ mod tests {
             state,
             replace: false,
             notify: vec![],
+            on_change: Default::default(),
             origin: ResourceOrigin {
                 config: PathBuf::from("/mise.toml"),
                 config_root: PathBuf::from("/"),
@@ -5049,6 +5128,7 @@ mod tests {
             recursive: false,
             replace: false,
             notify: vec![],
+            on_change: Default::default(),
             origin: ResourceOrigin {
                 config: PathBuf::from("/mise.toml"),
                 config_root: PathBuf::from("/"),

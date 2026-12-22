@@ -3611,6 +3611,11 @@
               "type": "string",
               "enum": ["error", "layer"]
             },
+            "pacman_full_upgrade": {
+              "default": false,
+              "description": "Upgrade the whole system with `pacman -Syu` wherever `[bootstrap.packages]` would refresh the pacman databases.",
+              "type": "boolean"
+            },
             "pacman_keep_files": {
               "default": [],
               "description": "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`.",
@@ -9412,6 +9417,20 @@
                   "type": "string"
                 }
               },
+              "on_change": {
+                "description": "command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                 "$ref": "#/$defs/os_filter"
@@ -9594,6 +9613,20 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "on_change": {
+                "description": "command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
               },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
@@ -13283,6 +13316,11 @@
           "description": "what each group's branch name starts with; the group's name follows it",
           "default": "mise/upgrade-"
         },
+        "commit_message": {
+          "type": "string",
+          "description": "the first line of each group's commit message, which is also its pull request's title: a Tera template with `summary` (what mise changed, starting in lowercase, such as \"update node to 26.15.0\"), `group` (the group's name) and `breaking` (true in a breaking update's own pull request)",
+          "default": "chore(deps): {{ summary }}"
+        },
         "fixup_authors": {
           "type": "array",
           "description": "author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it",
@@ -13376,6 +13414,10 @@
               "verify": {
                 "type": "string",
                 "description": "a task to run after upgrading; the group opens no pull request if it fails"
+              },
+              "commit_message": {
+                "type": "string",
+                "description": "the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message"
               },
               "automerge": {
                 "type": "boolean",

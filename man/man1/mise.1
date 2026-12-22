@@ -1797,7 +1797,7 @@ Skip confirmation prompts
 Skip configured repositories with local changes instead of failing
 .TP
 \fB\-\-force\-dotfiles\fR
-Overwrite existing files that conflict with whole\-file dotfile entries
+Replace files that conflict with whole\-file dotfile entries, keeping backups in the state directory
 .TP
 \fB\-\-force\-restart\fR
 Skip `restart_when` checks: restart services that need it without waiting
@@ -3471,7 +3471,7 @@ Another pattern to leave out of the archive; repeat for more
 Stop after the first failed target (the same as `\-\-max\-failures 1`)
 .TP
 \fB\-\-force\-dotfiles\fR
-Overwrite files on each target that conflict with whole\-file dotfile entries
+Replace files on each target that conflict with whole\-file dotfile entries, keeping backups if their mise makes them
 .TP
 \fB\-\-force\-restart\fR
 Skip `restart_when` checks on each target: restart services that need it without waiting
@@ -5513,7 +5513,7 @@ With `\-\-prune`, also removes files that dotfile groups deployed but no active 
 .PP
 .TP
 \fB\-f, \-\-force\fR
-Overwrite existing files that conflict with whole\-file dotfile entries
+Replace files that conflict with whole\-file dotfile entries, keeping backups in the state directory
 .TP
 \fB\-n, \-\-dry\-run\fR
 Print the actions that would run without writing anything
@@ -8989,6 +8989,17 @@ verified (macOS provenance, an SELinux label), the build makes a fresh
 copy at a new path instead, and the labeled one is never used. Requires a
 trusted flake on Linux or macOS. No hooks run, and no result link is made
 in the checkout unless \-\-out\-link names one.
+
+After a build, at most once a day, mise removes build outputs that no
+\-\-out\-link points into and no build has used for seven days, up to eight
+at a time. Use \-\-out\-link to keep one; a printed path or a link you made
+or moved yourself does not. Outputs built by earlier mise versions are
+never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
+MISE_NIX_ROOT is never cleaned.
+
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with \-\-out\-link using this
+version, or set MISE_NIX_AUTO_GC=0.
 .PP
 \fBUsage:\fR mise nix build [OPTIONS] [<FLAKE>]
 .PP
@@ -9363,7 +9374,8 @@ removes up to 32 objects per store. Use \-\-dry\-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. Set
+it created, removing up to eight objects per store per day. After
+`mise nix build`, it likewise removes unused build outputs. Set
 MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 .PP
 \fBUsage:\fR mise nix store gc [OPTIONS]

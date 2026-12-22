@@ -67,7 +67,7 @@ resource-level changes.
   Hooks and the `bootstrap` task are printed instead of run.
 - **`-y --yes`** — Skip confirmation prompts
 - **`--skip-dirty`** — Skip configured repositories with local changes instead of failing
-- **`--force-dotfiles`** — Overwrite existing files that conflict with whole-file dotfile entries
+- **`--force-dotfiles`** — Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
 - **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 
   A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See <https://mise.jdx.dev/bootstrap/services.html#restart-when>.

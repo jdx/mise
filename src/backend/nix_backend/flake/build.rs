@@ -101,13 +101,15 @@ impl BuildOptions {
     }
 }
 
-/// Return the published local object, never its logical /nix/store identity.
+/// Return the published local object, never its logical /nix/store identity,
+/// the root to clean with [clean_builds] once the caller is done with it, and a
+/// hold on that root to drop before then.
 pub async fn build(
     config: Arc<Config>,
     request: super::Request,
     output: Option<String>,
     options: BuildOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
     with_selection(
         config,
         request,
@@ -115,7 +117,7 @@ pub async fn build(
         options,
         move |resolved, root, local| {
             let name = select(resolved, output.as_deref())?;
-            realize(
+            let path = realize(
                 resolved,
                 name,
                 root.path(),
@@ -124,10 +126,41 @@ pub async fn build(
                 local,
                 runtime::transport(),
             )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))
+            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+            // Without a fresh record, cleanup could remove what was just built.
+            let cleanup = match keep_build(&path, None) {
+                Ok(()) => Some(root.path().to_owned()),
+                Err(err) => {
+                    debug!("not recording use of {}: {err:#}", path.display());
+                    None
+                }
+            };
+            // Taken while the build's own lease still keeps cleanup out.
+            let held = output::builds::hold(root.path()).wrap_err("locking the Nix root")?;
+            Ok((path, cleanup, held))
         },
     )
     .await
+}
+
+/// Where `-o path` makes its link: see [`output::builds::link_location`].
+pub fn link_location(path: &Path) -> std::io::Result<PathBuf> {
+    output::builds::link_location(path)
+}
+
+/// Remove build outputs in `root` that have gone unused. Call only after
+/// [build] returns, as cleanup needs the root to itself.
+pub fn clean_builds(root: &Path) {
+    output::builds::auto_collect(root);
+}
+
+/// Record that the build output at `path`, `<root>/<id>/r/<name>`, was used,
+/// and that `link` will point at it, so automatic cleanup keeps it.
+pub fn keep_build(path: &Path, link: Option<&Path>) -> Result<()> {
+    match path.ancestors().nth(2) {
+        Some(prefix) => output::builds::keep(prefix, link),
+        None => Ok(()),
+    }
 }
 
 pub(super) async fn with_selection<T: Send + 'static>(

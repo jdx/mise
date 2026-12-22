@@ -18,7 +18,8 @@ removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. Set
+it created, removing up to eight objects per store per day. After
+`mise nix build`, it likewise removes unused build outputs. Set
 MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 
 ## Flags

@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use eyre::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use eyre::Result;
+use mise_settings::Settings;
 use mise_ui::sudo;
 
 /// Arch-family (Arch, Manjaro, EndeavourOS) via pacman
@@ -17,20 +19,10 @@ impl PacmanManager {
         Self {}
     }
 
-    /// fresh container case: no sync databases, any install would fail
-    fn dbs_missing(&self) -> bool {
-        let sync = Path::new("/var/lib/pacman/sync");
-        !mise_util::file::ls(sync)
-            .unwrap_or_default()
-            .iter()
-            .any(|p| {
-                p.extension()
-                    .map(|e| e.to_string_lossy() == "db")
-                    .unwrap_or(false)
-            })
-    }
-
     fn refresh(&self, opts: &InstallOpts) -> Result<()> {
+        if full_upgrade_enabled() {
+            return full_upgrade(opts);
+        }
         let args = vec!["-Sy".to_string()];
         if opts.dry_run {
             miseprintln!("{}", sudo::argv("pacman", &args).join(" "));
@@ -38,6 +30,81 @@ impl PacmanManager {
         }
         sudo::run("pacman", &args, &[])
     }
+}
+
+/// fresh container case: no sync databases, any install would fail
+pub(super) fn dbs_missing() -> bool {
+    let sync = Path::new("/var/lib/pacman/sync");
+    !mise_util::file::ls(sync)
+        .unwrap_or_default()
+        .iter()
+        .any(|p| {
+            p.extension()
+                .map(|e| e.to_string_lossy() == "db")
+                .unwrap_or(false)
+        })
+}
+
+pub(super) fn full_upgrade_enabled() -> bool {
+    Settings::get().system_packages.pacman_full_upgrade
+}
+
+fn full_upgrade_args() -> Vec<String> {
+    vec!["-Syu".to_string(), "--noconfirm".to_string()]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SystemUpgrade {
+    Done,
+    Declined,
+    Failed,
+}
+
+/// How this run's one system upgrade went, once it has been tried.
+static UPGRADE: OnceLock<SystemUpgrade> = OnceLock::new();
+
+/// Errors once the system upgrade has failed. A failed `-Syu` can leave newer
+/// sync databases behind, so no later install in this run may use them, even
+/// one that would not have upgraded first.
+pub(super) fn check_upgrade_not_failed() -> Result<()> {
+    if UPGRADE.get() == Some(&SystemUpgrade::Failed) {
+        bail!("pacman -Syu already failed in this run");
+    }
+    Ok(())
+}
+
+pub(super) fn upgrade_declined() -> bool {
+    UPGRADE.get() == Some(&SystemUpgrade::Declined)
+}
+
+/// `pacman -Syu`, at most once per run: `pacman` and `aur`, and the install
+/// and upgrade passes of `mise bootstrap --upgrade`, all share one upgrade.
+///
+/// An attended run asks first, whichever manager gets here: the package prompt
+/// names only that manager's packages. A declined upgrade stays declined for
+/// the run, and the packages install against the databases already on disk.
+/// A failed upgrade is not retried, and fails every later caller.
+pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
+    check_upgrade_not_failed()?;
+    if UPGRADE.get().is_some() {
+        return Ok(());
+    }
+    let mut outcome = SystemUpgrade::Done;
+    let args = full_upgrade_args();
+    if opts.dry_run {
+        miseprintln!("{}", sudo::argv("pacman", &args).join(" "));
+    } else if !opts.ask
+        || mise_ui::prompt::confirm("pacman: upgrade the whole system (pacman -Syu)?")?.is_yes()
+    {
+        sudo::run("pacman", &args, &[]).inspect_err(|_| {
+            let _ = UPGRADE.set(SystemUpgrade::Failed);
+        })?;
+    } else {
+        info!("pacman: system upgrade skipped");
+        outcome = SystemUpgrade::Declined;
+    }
+    let _ = UPGRADE.set(outcome);
+    Ok(())
 }
 
 fn parse_pacman_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageStatus> {
@@ -304,6 +371,11 @@ pub(super) async fn pacman_info() -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn is_missing_sync_db_warning(line: &str) -> bool {
+    line.starts_with("warning: database file for '")
+        && line.ends_with("' does not exist (use '-Sy' to download)")
+}
+
 async fn pacman_query(names: &[String]) -> Result<String> {
     if names.is_empty() {
         return Ok(String::new());
@@ -323,8 +395,14 @@ async fn pacman_query(names: &[String]) -> Result<String> {
     // pacman -Q exits 1 for missing packages while still printing installed ones to stdout
     // It also suggests -p/--file when a missing name is a readable file or directory
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing = stderr
+    // `-Q` reads only the local database. A fresh container has no sync
+    // databases yet, which pacman warns about before the install downloads them.
+    let diagnostics = stderr
         .lines()
+        .filter(|line| !is_missing_sync_db_warning(line))
+        .collect::<Vec<_>>();
+    let missing = diagnostics
+        .iter()
         .filter_map(|line| {
             line.strip_prefix("error: package '")?
                 .strip_suffix("' was not found")
@@ -332,17 +410,17 @@ async fn pacman_query(names: &[String]) -> Result<String> {
         .filter(|name| names.iter().any(|requested| requested == name))
         .collect::<HashSet<_>>();
     let only_missing = !missing.is_empty()
-        && stderr.lines().all(|line| {
+        && diagnostics.iter().all(|line| {
             line.trim().is_empty()
                 || missing.iter().any(|name| {
-                    line == format!("error: package '{name}' was not found")
-                        || line
+                    *line == format!("error: package '{name}' was not found")
+                        || *line
                             == format!(
                                 "warning: '{name}' is a file, you might want to use -p/--file."
                             )
                 })
         });
-    let valid_result = (output.status.success() && stderr.is_empty())
+    let valid_result = (output.status.success() && diagnostics.is_empty())
         || (output.status.code() == Some(1) && only_missing);
     if !valid_result {
         bail!("pacman -Q failed: {}", stderr.trim());
@@ -500,7 +578,8 @@ impl SystemPackageManager for PacmanManager {
                  provide the latest version"
             );
         }
-        if opts.update || self.dbs_missing() {
+        check_upgrade_not_failed()?;
+        if opts.update || dbs_missing() {
             self.refresh(opts)?;
         }
         let mut args = vec![
@@ -535,7 +614,16 @@ impl SystemPackageManager for PacmanManager {
         sudo::run("pacman", &args, &[])
     }
 
+    fn upgrade_declined(&self) -> bool {
+        upgrade_declined()
+    }
+
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        // The full upgrade covers every configured package. Naming them in a
+        // following `-S --noconfirm` would also override `IgnorePkg`.
+        if full_upgrade_enabled() {
+            return full_upgrade(opts);
+        }
         let names = pkgs.iter().map(|pkg| pkg.name.clone()).collect::<Vec<_>>();
         let stdout = pacman_query(&names).await?;
         let installed_names = stdout
@@ -601,8 +689,12 @@ mod tests {
         env.set("PATH", path);
         let missing = "error: package 'fish' was not found\n";
         let advisory = "warning: 'fish' is a file, you might want to use -p/--file.\n";
+        let no_db = "warning: database file for 'core' does not exist (use '-Sy' to download)\n";
         let cases = [
             (0, String::new(), true),
+            (0, no_db.to_string(), true),
+            (1, format!("{no_db}{missing}"), true),
+            (1, no_db.to_string(), false),
             (0, advisory.to_string(), false),
             (1, missing.to_string(), true),
             (1, format!("{missing}{advisory}"), true),
@@ -640,6 +732,11 @@ mod tests {
                 assert!(result.is_err(), "accepted exit {code}: {stderr}");
             }
         }
+    }
+
+    #[test]
+    fn test_full_upgrade_args_are_noninteractive() {
+        assert_eq!(full_upgrade_args(), ["-Syu", "--noconfirm"]);
     }
 
     #[test]

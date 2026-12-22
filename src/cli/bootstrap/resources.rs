@@ -105,6 +105,10 @@ struct BootstrapFilesApply {
     /// Prompt securely for missing bootstrap secret inputs
     #[usage(long)]
     prompt_secrets: bool,
+
+    /// Pending commands as read before the command loaded any config
+    #[usage(skip)]
+    pending_on_change: Option<system::on_change::Snapshot>,
 }
 
 /// Show the state of the configured system files and directories
@@ -563,6 +567,19 @@ impl BootstrapAccountsStatus {
 }
 
 impl BootstrapFiles {
+    /// `mise bootstrap --dry-run files apply`
+    pub(super) fn set_dry_run(&mut self) {
+        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
+            apply.dry_run = true;
+        }
+    }
+
+    pub(super) fn set_pending_on_change(&mut self, snapshot: system::on_change::Snapshot) {
+        if let BootstrapFilesCommands::Apply(apply) = &mut self.command {
+            apply.pending_on_change = Some(snapshot);
+        }
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
             BootstrapFilesCommands::Apply(command) => command.run().await,
@@ -572,11 +589,21 @@ impl BootstrapFiles {
 }
 
 impl BootstrapFilesApply {
-    async fn run(self) -> Result<()> {
-        OperationScope::wrap("bootstrap files apply", self.dry_run, self.run_inner()).await
+    async fn run(mut self) -> Result<()> {
+        // read before anything loads the config, which opening the scope does
+        let pending_on_change = self
+            .pending_on_change
+            .take()
+            .unwrap_or_else(system::on_change::snapshot);
+        OperationScope::wrap(
+            "bootstrap files apply",
+            self.dry_run,
+            self.run_inner(pending_on_change),
+        )
+        .await
     }
 
-    async fn run_inner(self) -> Result<()> {
+    async fn run_inner(self, pending_on_change: system::on_change::Snapshot) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let (files, directories, not_inspected) = if self.dry_run {
@@ -632,6 +659,16 @@ impl BootstrapFilesApply {
             system::managed_files::ApplyMode::new(self.dry_run, &not_inspected),
             self.yes,
         )?;
+        system::on_change::run(
+            &config,
+            &files,
+            &directories,
+            &report,
+            self.dry_run,
+            super::bootstrap_hooks_enabled(),
+            &pending_on_change,
+        )
+        .await?;
         if let Some(services) = &mut services {
             system::services::inspect_requests(services);
             system::services::apply_with_notifications(

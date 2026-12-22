@@ -250,7 +250,7 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     skip_dirty: bool,
 
-    /// Overwrite existing files that conflict with whole-file dotfile entries
+    /// Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
     #[usage(long)]
     force_dotfiles: bool,
 
@@ -573,6 +573,8 @@ impl Bootstrap {
     }
 
     async fn run_with_notices(mut self) -> Result<()> {
+        // read as early as this command can, ahead of a config another apply may outdate
+        let pending_on_change = system::on_change::snapshot();
         // `--from` and `--adopt` hand the flag to the full run they start in the
         // checkout, so only a subcommand can't use it.
         if self.prompt_vars && self.command.is_some() {
@@ -664,8 +666,12 @@ impl Bootstrap {
                     Commands::Ssh(BootstrapSsh {
                         command: BootstrapSshCommands::Apply(apply),
                     }) => apply.dry_run = true,
+                    Commands::Files(files) => files.set_dry_run(),
                     _ => {}
                 }
+            }
+            if let Commands::Files(files) = &mut command {
+                files.set_pending_on_change(pending_on_change);
             }
             return command.run().await;
         }
@@ -683,7 +689,7 @@ impl Bootstrap {
             Config::reset().await?;
         }
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
-        let mut result = self.run_phases().await;
+        let mut result = self.run_phases(pending_on_change).await;
         if !system::bootstrap_user::running_as_user() {
             // a sudo grant an interrupted `bootstrap remote --initial-user`
             // run could not remove goes at the end, however the run went: it
@@ -736,7 +742,7 @@ impl Bootstrap {
 
     /// Every bootstrap part in order. Returns what ran for the generation
     /// record; declined prompts end the run early with a note.
-    async fn run_phases(&self) -> Result<Summary> {
+    async fn run_phases(&self, pending_on_change: system::on_change::Snapshot) -> Result<Summary> {
         let mut config = checked(Config::get().await?)?;
         let mut hooks = system::hooks_from_config(&config);
         let skip = self.skip_parts();
@@ -793,6 +799,11 @@ impl Bootstrap {
                 })?,
                 None => system::files::preflight_templates(&config, &files, &secrets)?,
             }
+        }
+        // the files phases run `on_change` only when they have entries, so drop
+        // the pending commands of removed declarations here
+        if files_enabled && !self.dry_run {
+            system::on_change::forget_undeclared_entries(&config, &pending_on_change);
         }
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
@@ -997,6 +1008,16 @@ impl Bootstrap {
                     ),
                     self.yes,
                 )?;
+                system::on_change::run(
+                    &config,
+                    &files,
+                    &directories,
+                    &report,
+                    self.dry_run,
+                    bootstrap_hooks_enabled(),
+                    &pending_on_change,
+                )
+                .await?;
                 notified_services.extend(report.notified_services);
             }
         }
@@ -1091,6 +1112,16 @@ impl Bootstrap {
                     ),
                     self.yes,
                 )?;
+                system::on_change::run(
+                    &config,
+                    &files,
+                    &directories,
+                    &report,
+                    self.dry_run,
+                    bootstrap_hooks_enabled(),
+                    &pending_on_change,
+                )
+                .await?;
                 notified_services.extend(report.notified_services);
             }
         }

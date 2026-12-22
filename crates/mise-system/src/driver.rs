@@ -431,7 +431,10 @@ async fn run_manager(
                     }
                 }
                 if changed.is_empty() {
-                    info!("{name}: already up to date");
+                    // a declined upgrade has already been reported as skipped
+                    if !mp.manager.upgrade_declined() {
+                        info!("{name}: already up to date");
+                    }
                 } else {
                     info!("{name}: upgraded {}", changed.join(", "));
                 }
