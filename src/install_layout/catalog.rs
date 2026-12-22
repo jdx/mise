@@ -621,11 +621,14 @@ pub(crate) fn drop_receipt(install_dir: &Path) -> Result<()> {
 pub(crate) fn remove_receipt(install_dir: &Path) -> Result<()> {
     crate::remove_by!("2027.12.0", "receipt-inside-installation");
     // Inside first: a removal marker stays for as long as that receipt does.
+    // The catalog's goes even when that one cannot.
     let inside = install_dir.join(RECEIPT_FILE);
-    if inside.symlink_metadata().is_ok() {
-        file::remove_file(inside)?;
-    }
-    forget_receipt(install_dir)
+    let removed = match inside.symlink_metadata() {
+        Ok(_) => file::remove_file(inside),
+        Err(_) => Ok(()),
+    };
+    forget_receipt(install_dir)?;
+    removed
 }
 
 #[cfg(test)]
@@ -797,6 +800,15 @@ mod tests {
         std::fs::remove_file(&inside).unwrap();
         forget_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
+        remove_receipt(&dir).unwrap();
+        write_receipt(&dir, &aliased).unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        assert!(remove_receipt(&dir).is_err());
+        assert!(
+            read_receipt(&dir).is_none(),
+            "the catalog's goes regardless"
+        );
+        std::fs::remove_dir(&inside).unwrap();
         drop_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
         write_receipt(&dir, &found).unwrap();
