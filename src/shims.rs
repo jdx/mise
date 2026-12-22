@@ -438,7 +438,8 @@ fn has_stale_windows_shim_variants(shims_dir: &Path, desired: &BTreeSet<String>)
     // sees a dangling symlink that `exists` does not.
     stale_windows_shim_variants(desired).any(|variant| {
         let path = shims_dir.join(variant);
-        path.symlink_metadata().is_ok() || old_shim_path(&path, 0).symlink_metadata().is_ok()
+        path.symlink_metadata().is_ok()
+            || (0..OLD_SHIM_GENERATIONS).any(|n| old_shim_path(&path, n).symlink_metadata().is_ok())
     })
 }
 
@@ -806,7 +807,29 @@ fn publish_staged_shim_farm(
     );
     let metadata_start = entries.partition_point(|entry| !is_hidden_shim_name(&entry.file_name()));
     let metadata = entries.split_off(metadata_start);
-    let publish = |entry: &std::fs::DirEntry| -> Result<()> {
+    // Windows can refuse to replace or delete a shim another process holds.
+    // That must not keep the other shims from being published.
+    let mut skipped = false;
+    let mut remove_unless_locked = |path: &Path| -> Result<bool> {
+        match remove_shim_with_rename_fallback(path) {
+            Ok(()) => Ok(true),
+            Err(err) if cfg!(windows) && is_windows_lock_error(&err) => {
+                let system = dirs::system_shims();
+                let flags = if file::storage_paths_eq(shims_dir, &system)
+                    && !file::storage_paths_eq(&dirs::shims(), &system)
+                {
+                    "--system --force"
+                } else {
+                    "--force"
+                };
+                warn!("{err:#}. Close any process using it, then run `mise reshim {flags}`.");
+                skipped = true;
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    for entry in &entries {
         let source = entry.path();
         let destination = shims_dir.join(entry.file_name());
         let destination_exists = destination.exists() || destination.is_symlink();
@@ -826,10 +849,10 @@ fn publish_staged_shim_farm(
                 "not replacing unmanaged file in shims directory: {}",
                 display_path(&destination)
             );
-            return Ok(());
+            continue;
         }
-        if cfg!(windows) && destination_exists {
-            remove_shim_with_rename_fallback(&destination)?;
+        if cfg!(windows) && destination_exists && !remove_unless_locked(&destination)? {
+            continue;
         }
         // Rename replaces a same-named file atomically. A publication error
         // therefore leaves that live shim untouched; an interrupted rebuild can
@@ -840,21 +863,7 @@ fn publish_staged_shim_farm(
                 display_path(&source),
                 display_path(&destination)
             )
-        })
-    };
-    // Windows can refuse to replace or delete a shim another process holds.
-    // That must not keep the other shims from being published.
-    let mut skipped = false;
-    let mut skip_locked = |result: Result<()>| match result {
-        Err(err) if cfg!(windows) => {
-            warn!("{err:#}. Close any process using it, then run `mise reshim --force`.");
-            skipped = true;
-            Ok(())
-        }
-        result => result,
-    };
-    for entry in &entries {
-        skip_locked(publish(entry))?;
+        })?;
     }
 
     // A shared executable directory can contain arbitrary user and package
@@ -864,7 +873,7 @@ fn publish_staged_shim_farm(
         let path = shims_dir.join(shim);
         if prune_unmanaged || prune_entries.contains(shim) {
             if cfg!(windows) {
-                skip_locked(remove_shim_with_rename_fallback(&path))?;
+                remove_unless_locked(&path)?;
             } else {
                 file::remove_all(&path)?;
             }
@@ -872,7 +881,12 @@ fn publish_staged_shim_farm(
     }
     if !skipped {
         for entry in &metadata {
-            publish(entry)?;
+            let destination = shims_dir.join(entry.file_name());
+            if cfg!(windows) && destination.exists() {
+                remove_shim_with_rename_fallback(&destination)?;
+            }
+            fs::rename(entry.path(), &destination)
+                .wrap_err_with(|| format!("failed to publish {}", display_path(&destination)))?;
         }
     }
 
@@ -1564,9 +1578,8 @@ fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
 
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32)) => {
-            // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32): file is
-            // locked by another process, rename it instead.
+        Err(e) if cfg!(windows) && is_lock_os_error(&e) => {
+            // The file is locked by another process, rename it instead.
             trace!(
                 "cannot delete locked shim {}, renaming to .old",
                 display_path(path)
@@ -1588,14 +1601,28 @@ fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
     }
 }
 
+/// ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32): Windows' answers
+/// for a file another process holds.
+fn is_lock_os_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+fn is_windows_lock_error(err: &eyre::Report) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(is_lock_os_error)
+}
+
 /// How many copies of one shim can be held open by processes at once.
 const OLD_SHIM_GENERATIONS: u32 = 10;
 
-/// `<name>.old`, then `<name>.1.old`, `<name>.2.old`, ...
+/// `<name>.old`, then `<name>.mise-1.old`, `<name>.mise-2.old`, ... The numbered
+/// names carry `mise` so that cleanup in a shared directory cannot match another
+/// owner's file.
 fn old_shim_path(path: &Path, generation: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     if generation > 0 {
-        name.push(format!(".{generation}"));
+        name.push(format!(".mise-{generation}"));
     }
     name.push(".old");
     path.with_file_name(name)
@@ -3156,7 +3183,7 @@ mod tests {
         );
         assert_eq!(
             old_shim_path(Path::new("foo.exe"), 2),
-            PathBuf::from("foo.exe.2.old")
+            PathBuf::from("foo.exe.mise-2.old")
         );
     }
 
