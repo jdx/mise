@@ -1,4 +1,4 @@
-# Temporary diagnostic, never merged: does the jdix fix work on macOS 15?
+# Temporary diagnostic, never merged: does jdix 2a8d0be work on macOS 15?
 name: zz-probe-macos-rename
 on:
   push:
