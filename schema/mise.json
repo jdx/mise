@@ -1876,7 +1876,7 @@
           "deprecated": true
         },
         "auto_env": {
-          "description": "Automatically enable platform config environments (unix, {os}, {os}-{arch}).",
+          "description": "Automatically enable platform config environments (unix, {os}, Linux distro family, wsl, {os}-{arch}).",
           "type": "boolean"
         },
         "auto_install": {

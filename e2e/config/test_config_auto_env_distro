@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# Test auto_env's Linux distro family environment. The host decides the family,
+# so this reads os-release the way mise does.
+
+if [[ "$(uname -s)" != Linux || ! -r /etc/os-release ]]; then
+  echo "skipping: not a Linux distro with /etc/os-release"
+  exit 0
+fi
+
+family=
+# shellcheck disable=SC1091,SC2046
+for id in $(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}"); do
+  case "$id" in
+    alpine | arch | debian | fedora | suse) family="$id" ;;
+    ubuntu) family=debian ;;
+    centos | rhel) family=fedora ;;
+    opensuse) family=suse ;;
+    *) continue ;;
+  esac
+  break
+done
+if [[ -z $family ]]; then
+  echo "skipping: unknown distro family"
+  exit 0
+fi
+# the arch mise was built for, which can differ from `uname -m`
+echo 'env.ARCH = "{{ arch() }}"' >mise.toml
+arch="$(MISE_AUTO_ENV=false mise env --json | jq -r .ARCH)"
+echo 'env.AAA = "base"' >mise.toml
+echo "env.DISTRO = \"$family\"
+env.AAA = \"$family\"" >"mise.$family.toml"
+echo 'env.AAA = "linux"' >mise.linux.toml
+
+MISE_AUTO_ENV=false assert "mise env --json | jq -r .DISTRO" "null"
+# the rollout warning, which goes away once auto_env is on by default
+if [[ "$(mise version --json | jq -r .version | cut -d' ' -f1)" =~ ^(2026\.12\.|2027\.[1-5]\.) ]]; then
+  assert_contains "mise env 2>&1" "mise.$family.toml"
+fi
+
+MISE_AUTO_ENV=true assert "mise env --json | jq -r .DISTRO" "$family"
+# the distro outranks the os, and os-arch outranks the distro
+MISE_AUTO_ENV=true assert "mise env --json | jq -r .AAA" "$family"
+echo 'env.AAA = "os-arch"' >"mise.linux-$arch.toml"
+MISE_AUTO_ENV=true assert "mise env --json | jq -r .AAA" "os-arch"
