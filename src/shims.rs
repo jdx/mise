@@ -640,8 +640,11 @@ pub async fn reshim_for(
         full_rebuild && dedicated,
     )?;
 
-    if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
-        sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild).await?;
+    if matches!(requested_scope, ShimScope::User | ShimScope::Both)
+        && sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild).await?
+    {
+        // A skipped wrapper already exists, so only a rebuild replaces it.
+        file::write(shims_dir.join(".mode"), "incomplete")?;
     }
 
     Ok(())
@@ -1292,12 +1295,13 @@ async fn tracked_command_wrappers(
     })
 }
 
+/// Returns whether a wrapper that needed replacing was skipped because it is locked.
 async fn sync_command_wrapper_shims(
     config: &Config,
     ts: &Toolset,
     mise_bin: &Path,
     force: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut wrappers = load_command_wrappers(
         &config.config_files,
         ts.versions.values().flat_map(|versions| &versions.requests),
@@ -1333,7 +1337,7 @@ async fn sync_command_wrapper_shims(
     // shim with a rename, and only unwanted shims are deleted.
     let wrappers_dir = &*dirs::COMMAND_WRAPPERS;
     if wrappers.is_empty() && !wrappers_dir.is_dir() {
-        return Ok(());
+        return Ok(false);
     }
     let _lock = shim_dir_lock(wrappers_dir).lock()?;
     file::create_dir_all(wrappers_dir)?;
@@ -1349,6 +1353,7 @@ async fn sync_command_wrapper_shims(
     } else {
         desired.difference(&actual).collect()
     };
+    let mut skipped = false;
     if !to_publish.is_empty() {
         let staging = tempfile::Builder::new()
             .prefix(WRAPPER_STAGING_PREFIX)
@@ -1371,6 +1376,7 @@ async fn sync_command_wrapper_shims(
             let mut published = publish();
             if published.is_err() && cfg!(windows) && destination.exists() {
                 if !remove_wrapper_unless_locked(&destination)? {
+                    skipped = true;
                     continue;
                 }
                 published = publish();
@@ -1398,7 +1404,7 @@ async fn sync_command_wrapper_shims(
             "keeping every command wrapper: the wrappers of {} are unknown",
             display_path(path)
         );
-        return Ok(());
+        return Ok(skipped);
     }
     for shim in actual.difference(&desired) {
         let path = wrappers_dir.join(shim);
@@ -1413,10 +1419,10 @@ async fn sync_command_wrapper_shims(
     // Unix it goes whole, with any hidden wrapper the listing skips; on Windows
     // a running wrapper's `.old` copy cannot be deleted and keeps it.
     if !desired.is_empty() {
-        return Ok(());
+        return Ok(skipped);
     }
     if !cfg!(windows) {
-        return file::remove_all(wrappers_dir);
+        return file::remove_all(wrappers_dir).map(|()| skipped);
     }
     // The shim listing skips `.old` copies, so drop them here; one whose
     // wrapper is still running stays locked and is left.
@@ -1440,7 +1446,7 @@ async fn sync_command_wrapper_shims(
             )
         });
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// Only a reshim holding the wrapper directory's lock stages wrappers, so a
