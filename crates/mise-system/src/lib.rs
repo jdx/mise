@@ -2802,8 +2802,8 @@ fn packages_from_specs_with_config_files(
     let brew_homebrew_metadata = brew_homebrew_metadata_from_config_files(config_files);
     // Naming a package installs it, so a skip does not hide how it is declared.
     // The declaration it skips stays as it is; a skipped entry's own keys count
-    // only when no entry that is not skipped declares that key, the highest
-    // such skip winning.
+    // only when no entry that is not skipped declares that key: of those, one
+    // that applies here beats one that does not, then the higher one wins.
     let mut package_configs: IndexMap<String, PackageTomlConfig> = IndexMap::new();
     let mut from_skip = std::collections::HashSet::new();
     for (spec, mut package) in config_files
@@ -2813,8 +2813,14 @@ fn packages_from_specs_with_config_files(
         .flat_map(|sys| sys.packages)
     {
         if package.is_skip() {
-            let declared = package_configs.contains_key(&spec) && !from_skip.contains(&spec);
-            if declared || !package.declares_options() {
+            let applies = |package: &PackageTomlConfig| {
+                package.is_os_supported()
+                    && package.is_env_supported(crate::host::mise_env_with_auto())
+            };
+            let keep = package_configs.get(&spec).is_some_and(|lower| {
+                !from_skip.contains(&spec) || (applies(lower) && !applies(&package))
+            });
+            if keep || !package.declares_options() {
                 continue;
             }
             from_skip.insert(spec.clone());
@@ -3917,6 +3923,20 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             (
                 "base.toml",
                 "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, cask = \"Not A Cask\" }\n",
+            ),
+        ])?;
+        let result = packages_from_specs_with_config_files(&specs, &files);
+        assert!(result.is_ok(), "{:?}", result.err());
+
+        // a higher skip for another OS leaves a lower one that applies here
+        let (_dir, files) = config_map_from_toml(&[
+            (
+                "local.toml",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, os = \"windows\", cask = \"Not A Cask\" }\n",
+            ),
+            (
+                "base.toml",
+                "[bootstrap.packages]\n\"macos-app:figma\" = { skip = true, cask = \"figma\" }\n",
             ),
         ])?;
         let result = packages_from_specs_with_config_files(&specs, &files);
