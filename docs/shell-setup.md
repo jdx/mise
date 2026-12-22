@@ -172,7 +172,9 @@ PowerShell, then open a new window:
 $report = mise doctor --json | ConvertFrom-Json
 $shims = $report.dirs.shims
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not $shims -or $shims.Contains('[redacted]') -or -not $report.PSObject.Properties['config_files']) {
+# doctor leaves these keys out when something fails to load
+$unloaded = 'paths', 'env_files', 'settings' | Where-Object { -not ($report -and $report.PSObject.Properties[$_]) }
+if (-not $shims -or $shims.Contains('[redacted]') -or $unloaded) {
   Write-Error 'mise did not report a usable shims directory; Path was not changed. Run mise doctor to see why.'
 } elseif (($userPath -split ';') -notcontains $shims) {
   [Environment]::SetEnvironmentVariable('Path', "$shims;$userPath", 'User')

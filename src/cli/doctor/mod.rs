@@ -458,7 +458,8 @@ impl Doctor {
         // Printed to stdout, outside the logger, and meant to be shared.
         let data: BTreeMap<String, serde_json::Value> = data
             .into_iter()
-            .map(|(k, v)| (redact_output(&k), redact_json(v)))
+            // The top-level keys are mise's own names, and scripts look them up.
+            .map(|(k, v)| (k, redact_json(v)))
             .collect();
         let out = serde_json::to_string_pretty(&data)?;
         let written = miseprint!("{out}\n");

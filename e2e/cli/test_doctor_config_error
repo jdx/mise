@@ -29,3 +29,8 @@ assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "failed to load to
 report_keys=$(jq -c '[has("config_files"), has("toolset"), has("paths")]' <<<"$doctor_json")
 assert_contains_text "$report_keys" "[true,false,false]"
 assert_fail "MISE_DUMMY_VERSION=-x mise doctor --json"
+
+# A secret that matches part of a report key must not rename the key.
+printf '[tools]\n' >mise.toml
+report_keys=$( (SECRET_TOKEN=config mise doctor --json 2>/dev/null || true) | jq -c '[has("config_files"), has("ignored_config_files")]')
+assert_contains_text "$report_keys" "[true,true]"
