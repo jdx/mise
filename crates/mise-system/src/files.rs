@@ -486,19 +486,39 @@ fn template_error_count() -> usize {
 /// Whether a template reads the `vars` of a config, rather than merely naming
 /// them in its text, as `~/.config/vars/{{ env.HOST }}` does.
 pub(crate) fn template_reads_vars(template: &str) -> bool {
-    static TAG: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        // a quoted string may hold the closing delimiter
-        Regex::new(
-                r#"(?s)\{\{(?:"[^"]*"|'[^']*'|`[^`]*`|[^"'`])*?\}\}|\{%(?:"[^"]*"|'[^']*'|`[^`]*`|[^"'`])*?%\}"#,
-            )
-            .unwrap()
+    // Tera 2 lets a `\` escape the quote that would close a string, Tera 1 does not
+    static STRING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"#).unwrap()
     });
-    static STRING: std::sync::LazyLock<Regex> =
+    static STRING_V1: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r#""[^"]*"|'[^']*'|`[^`]*`"#).unwrap());
     static VARS: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"(^|[^.\w])vars\b").unwrap());
-    TAG.find_iter(template)
-        .any(|tag| VARS.is_match(&STRING.replace_all(tag.as_str(), "")))
+    let string = if Settings::try_get().is_ok_and(|settings| settings.tera_v1) {
+        &*STRING_V1
+    } else {
+        &*STRING
+    };
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        let close = match rest.as_bytes().get(1) {
+            Some(b'{') => Some("}}"),
+            Some(b'%') => Some("%}"),
+            _ => None,
+        };
+        let end = close.and_then(|close| mise_util::tera::template_tag_end(rest, close));
+        match end {
+            Some(end) => {
+                if VARS.is_match(&string.replace_all(&rest[..end], "")) {
+                    return true;
+                }
+                rest = &rest[end..];
+            }
+            None => rest = &rest[1..],
+        }
+    }
+    false
 }
 
 /// Whether what a path `target` renders to is unknown, because it reads the
@@ -531,7 +551,7 @@ thread_local! {
     static INCOMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static KEEP_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static KEEP_FAILED_SOURCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static REFUSE_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_HOST_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Load declarations without leaving out one whose `source` does not render,
@@ -544,13 +564,13 @@ pub(crate) fn keeping_failed_sources<T>(load: impl FnOnce() -> T) -> T {
     loaded
 }
 
-/// Load declarations with templated sources treated as errors, for
-/// `mise oci build` without `--include-global`: a template can read the build
-/// host, and would choose what goes into a shareable image.
-pub fn refusing_source_templates<T>(load: impl FnOnce() -> T) -> T {
-    let before = REFUSE_SOURCE_TEMPLATES.replace(true);
+/// Load declarations with templated sources, and targets that read `vars`,
+/// treated as errors, for `mise oci build` without `--include-global`: these can
+/// read the build host, and would choose what goes into a shareable image.
+pub fn refusing_host_templates<T>(load: impl FnOnce() -> T) -> T {
+    let before = REFUSE_HOST_TEMPLATES.replace(true);
     let loaded = load();
-    REFUSE_SOURCE_TEMPLATES.set(before);
+    REFUSE_HOST_TEMPLATES.set(before);
     loaded
 }
 
@@ -649,7 +669,7 @@ pub(crate) fn render_source(
     if KEEP_SOURCE_TEMPLATES.get() {
         return Ok(unrendered_source(source));
     }
-    if REFUSE_SOURCE_TEMPLATES.get() {
+    if REFUSE_HOST_TEMPLATES.get() {
         bail!(
             "source {source:?} is a template, which `mise oci build` renders only with --include-global"
         );
@@ -720,6 +740,12 @@ fn render_target(
     vars: &PathVars,
 ) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
+        // rendering without them could silently pick a `default()` fallback
+        if REFUSE_HOST_TEMPLATES.get() && template_reads_vars(target) {
+            bail!(
+                "{what} {target:?} reads vars, which `mise oci build` allows only with --include-global"
+            );
+        }
         let rendered = render_path_template(what, target, origin, vars)?;
         if rendered.chars().any(char::is_control) {
             bail!("{what} {target:?} is not a usable path (rendered {rendered:?})");
@@ -1744,6 +1770,8 @@ fn files_from_config_files_with_tracking_roots(
                     let overrides_target = matches!(&entry,
                         FileTomlEntry::Table(table)
                             if table.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.target.is_some())));
+                    let disables = matches!(&entry,
+                        FileTomlEntry::Table(table) if table.enabled == Some(false));
                     let errors = template_error_count();
                     let destination = resolve_target_arg(&key);
                     let replaced = declared_targets.contains(&destination);
@@ -1752,17 +1780,21 @@ fn files_from_config_files_with_tracking_roots(
                     REPLACED_DECLARATION.set(false);
                     let unknown = UNKNOWN_DESTINATION.replace(false);
                     if !replaced
-                        && (unknown || !requests.is_empty() || template_error_count() > errors)
+                        && (unknown
+                            || disables
+                            || !requests.is_empty()
+                            || template_error_count() > errors)
                     {
                         declared_targets.insert(destination);
                     }
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
-                    if unknown || !requests.is_empty() {
+                    // `enabled = false` also overrides when its source matches nothing
+                    if unknown || disables || !requests.is_empty() {
                         let (_, has_override) = destination_declarations
                             .entry(resolve_target_arg(&key))
                             .or_insert((path, false));
-                        *has_override |= overrides_target;
+                        *has_override |= overrides_target || disables;
                     }
                 }
                 resolved_declarations.insert((path, key), requests);
@@ -12606,6 +12638,9 @@ source = "oldrc""#,
             ("~/{{ get_env(name='vars') }}", false),
             ("~/{{ '}}' ~ vars.theme }}", true),
             ("~/it's/{{ vars.theme }}/o'k", true),
+            (r#"~/{{ "a\"b" ~ vars.theme }}"#, true),
+            (r#"~/{{ "a\"vars" }}"#, false),
+            ("~/{{ '{{ vars }}' }}", false),
         ] {
             assert_eq!(template_reads_vars(template), reads, "{template}");
         }

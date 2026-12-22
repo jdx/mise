@@ -716,6 +716,9 @@ The template has `vars` and the context every config file gets (`env`,
 `xdg_config_home`, `config_root`, ...), but not `exec()`. It must render to an
 absolute or `~/` path. The entry key is not rendered.
 
+Changing a var that a `target` reads does not remove what was deployed at the old
+path. To remove it, run `mise dot unapply <old path>` before you change the var.
+
 When every variant supplies a `target`, you can omit `source`, and mise reads
 the source from the entry key as a path under `dotfiles.root`:
 

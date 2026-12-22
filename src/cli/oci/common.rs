@@ -100,11 +100,11 @@ pub(super) async fn perform_build(opts: BuildOptions, include_global: bool) -> R
     let oci = merged_oci_config_from(project_files.values());
     reject_unsupported_system_defaults(&project_files)?;
     // what a path template selects ends up in a shareable image, and both sources and
-    // vars can read the build host: render no `source` and give targets no `vars`
+    // vars can read the build host: refuse templated sources and targets that read `vars`
     let mut ctx = config.tera_ctx.clone();
     ctx.insert("vars", &std::collections::BTreeMap::<String, String>::new());
     let dotfile_views = system::bootstrap_host::view_map_with_ctx(&project_files, ctx);
-    let files = system::files::refusing_source_templates(|| {
+    let files = system::files::refusing_host_templates(|| {
         system::files::files_from_config_files_strict(&dotfile_views)
     })?;
     let packages =

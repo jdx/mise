@@ -187,3 +187,18 @@ printf 'tracked\n' >"$HOME/.tracked"
 assert_succeed "mise bootstrap dotfiles track ~/.tracked"
 assert_succeed "mise bootstrap dotfiles origin set file://$HOME/origin.git --sync manual --yes"
 assert_succeed "mise bootstrap dotfiles sync"
+
+# `enabled = false` overrides even when its source pattern matches nothing
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = "$repo/extra/dark"
+EOF
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[vars]
+theme = "none"
+
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing-{{ vars.theme }}/*", enabled = false }
+EOF
+assert_succeed "mise dot apply --yes"
+assert_fail "test -e ~/.rc-disabled"

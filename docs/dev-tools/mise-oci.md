@@ -248,7 +248,7 @@ for the build with the
 setting, for example `MISE_SYSTEM_PACKAGES_MANAGERS=apt mise oci build`.
 
 Without `--include-global`, a [templated `source`](/dotfiles/managed.html) is an
-error, and a templated `target` cannot read `vars`: templates can read the build
+error, and so is a `target` that reads `vars`: templates can read the build
 host, and would choose what goes into the image.
 
 Dotfiles are written as files in the image:

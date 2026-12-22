@@ -21,4 +21,14 @@ name = "project"
 [dotfiles]
 "~/.themed" = { source = "files/project", mode = "copy", variants = [{ default = true, target = "~/{{ vars.name }}" }] }
 EOF2
-assert_fail_contains "mise oci build --from scratch --no-mise -o out3" "vars"
+assert_fail_contains "mise oci build --from scratch --no-mise -o out3" "reads vars"
+
+# a default() fallback must not silently stand in for the var
+cat >mise.toml <<'EOF2'
+[vars]
+name = "project"
+
+[dotfiles]
+"~/.themed" = { source = "files/project", mode = "copy", variants = [{ default = true, target = "~/{{ vars.name | default(value='fallback') }}" }] }
+EOF2
+assert_fail_contains "mise oci build --from scratch --no-mise -o out4" "reads vars"
