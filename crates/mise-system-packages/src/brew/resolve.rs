@@ -281,15 +281,15 @@ pub(super) fn dependency<'a>(
 /// whose current keg is installed.
 ///
 /// Only declared dependencies between core formulae are dropped: a tap formula
-/// can name a dependency in ways a receipt does not. A dependency `present`
-/// reports as installed stays too. Receipts mise wrote do not list
+/// can name a dependency in ways a receipt does not. A dependency `linked`
+/// reports as having a linked keg stays too. Receipts mise wrote do not list
 /// `uses_from_macos` dependencies, so on Linux an old keg can link one that its
 /// formula has since moved to `dependencies`.
 fn without_unrecorded_dependencies(
     formulae: Vec<ResolvedFormula>,
     host_tag: &str,
     recorded: impl Fn(&Formula) -> Option<HashSet<String>>,
-    present: impl Fn(&Formula) -> bool,
+    linked: impl Fn(&Formula) -> bool,
 ) -> (Vec<ResolvedFormula>, HashSet<String>) {
     let by_identity: HashMap<String, &ResolvedFormula> = formulae
         .iter()
@@ -319,7 +319,7 @@ fn without_unrecorded_dependencies(
                         && by_identity.get(dependency).is_some_and(|dep| {
                             is_core(&dep.formula)
                                 && !dep.formula.names().any(|n| names.contains(n))
-                                && !present(&dep.formula)
+                                && !linked(&dep.formula)
                         })
                 });
                 if unrecorded {
@@ -878,8 +878,9 @@ async fn resolve_closure(
         let keg = super::pour::keg_path(&formula.name, &pkg_version);
         super::maintenance::receipt_dependency_names(&mise_util::file::desymlink_path(&keg))
     };
-    let present = |formula: &Formula| !super::pour::installed_versions(&formula.name).is_empty();
-    let (formulae, trimmed) = without_unrecorded_dependencies(sorted, &host_tag, recorded, present);
+    // `opt` is what a keg that uses it loads; a leftover unlinked keg is not
+    let linked = |formula: &Formula| super::pour::linked_version(&formula.name).is_some();
+    let (formulae, trimmed) = without_unrecorded_dependencies(sorted, &host_tag, recorded, linked);
     Ok(Closure {
         formulae,
         unplanned,
@@ -1408,7 +1409,7 @@ mod tests {
             )),
             ["libidn2", "libpsl", "zstd", "curl"]
         );
-        // an installed dependency stays, whatever an old receipt left out
+        // a linked dependency stays, whatever an old receipt left out
         assert_eq!(
             names(without_unrecorded_dependencies(
                 closure(),
