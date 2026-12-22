@@ -79,3 +79,43 @@ for app in api web; do
     assert "curl --noproxy '*' -fsS --max-time 30 --resolve '$hostport:127.0.0.1' '$url/proof'" "$app"
   )
 done
+
+# Upgrading: a registration made at an app's own directory, as older mise made
+# it, has to move to the declaring directory. A pitchfork that cannot move a
+# namespace must leave the app startable.
+mkdir -p ../upgrade/app
+cd ../upgrade
+git init -q
+cat >app/mise.toml <<'TOML'
+[settings]
+experimental = true
+
+[tools]
+pitchfork = "system"
+
+[daemons_settings]
+namespace = "moved"
+
+[daemons.app]
+run = "exec sleep 600"
+TOML
+mise trust -a -q
+(cd app && mise daemons start app && mise daemons stop app)
+
+sed -i '/^\[daemons_settings\]/,/^namespace/d' app/mise.toml
+cat >mise.toml <<'TOML'
+[settings]
+experimental = true
+
+[daemons_settings]
+namespace = "moved"
+TOML
+mise trust -a -q
+(
+  cd app
+  # Twice: the second start must not depend on the first having just failed.
+  assert_succeed "mise daemons start app"
+  assert_succeed "mise daemons stop app"
+  assert_succeed "mise daemons start app"
+  assert_succeed "mise daemons stop app"
+)

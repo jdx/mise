@@ -79,7 +79,13 @@ hierarchy and its references.
 When a parent config declares the namespace, mise registers that parent
 directory with pitchfork, so every project inheriting the namespace runs under
 it and shares one proxy project name, as in `http://api.shop.localhost`. Each
-daemon still runs from its own project directory.
+daemon still runs from its own project directory. A parent config above the git
+repository is not registered; each project then registers its own directory.
+
+pitchfork 2.39.0 and older cannot move a namespace that is already registered to
+another directory. A project that older mise registered keeps working where it
+is, and mise warns that you need a newer pitchfork before the other projects in
+the namespace can start.
 
 Global and system config cannot set `[daemons_settings]`; mise ignores the
 table there with a warning.

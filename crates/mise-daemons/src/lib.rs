@@ -1353,8 +1353,9 @@ fn settings_for(settings: &IndexMap<PathBuf, DaemonSettings>, root: &Path) -> Da
 /// The ancestor of `root` that declares the namespace `root` inherits, if it
 /// does inherit one.
 ///
-/// None for a root that declares its own, and for a namespace suffixed per
-/// worktree: the suffix is derived from the root, so no other root shares it.
+/// None for a root that declares its own, for a declaration above the git
+/// checkout, and for a namespace suffixed per worktree: the suffix is derived
+/// from the root, so no other root shares it.
 fn namespace_dir(
     settings: &IndexMap<PathBuf, DaemonSettings>,
     root: &Path,
@@ -1364,7 +1365,11 @@ fn namespace_dir(
         let declared = settings.get(dir)?.namespace.as_deref()?;
         Some((dir, declared))
     })?;
-    (dir != root && declared == namespace).then(|| dir.to_path_buf())
+    // A directory above the git checkout is not part of the project the proxy
+    // names, so such a registration stays with the root.
+    let checkout = root.ancestors().find(|dir| dir.join(".git").exists());
+    let inside = checkout.is_none_or(|checkout| dir.starts_with(checkout));
+    (dir != root && inside && declared == namespace).then(|| dir.to_path_buf())
 }
 
 /// Refuse to start a daemon whose `depends` named an import that could not be
@@ -4919,5 +4924,29 @@ three = ["two", "c"]
         // whose name mise would otherwise have generated.
         assert!(set.daemons["postgres"].exports.contains_key("DATABASE_URL"));
         assert!(set.daemons["redis"].exports["REDIS_URL"].starts_with("redis://"));
+    }
+
+    #[test]
+    fn inherited_namespace_registers_only_within_the_git_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().to_path_buf();
+        let repo = outside.join("repo");
+        let app = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let declared_at = |dir: &Path| {
+            let settings = DaemonSettings {
+                namespace: Some("shop".into()),
+                ..Default::default()
+            };
+            namespace_dir(
+                &IndexMap::from([(dir.to_path_buf(), settings)]),
+                &app,
+                "shop",
+            )
+        };
+        assert_eq!(declared_at(&repo), Some(repo.clone()));
+        assert_eq!(declared_at(&outside), None);
+        assert_eq!(declared_at(&app), None);
     }
 }

@@ -198,6 +198,10 @@ pub struct State {
     /// stopped; until then the unchanged fast path must not be taken.
     #[serde(default)]
     pub label_detach_pending: bool,
+    /// The pitchfork that refused to move this registration to another
+    /// directory, which mise does not ask again.
+    #[serde(default)]
+    pub move_refused_by: String,
     /// Identity of the pitchfork executable `named_depends` was probed with, so
     /// a shell hook does not run `pitchfork schema` on every prompt.
     #[serde(default)]
@@ -707,6 +711,7 @@ impl Runtime {
             label_registered: false,
             label_unsupported_by: String::new(),
             label_detach_pending: false,
+            move_refused_by: String::new(),
             named_depends_for: previous.named_depends_for.clone(),
             named_depends: previous.named_depends,
             resources: previous.resources.clone(),
@@ -787,6 +792,12 @@ impl Runtime {
         // The label lives in pitchfork's registry rather than the rendered file,
         // so the file comparing equal says nothing about it.
         let bin_stamp = executable_stamp(&self.bin);
+        // Stay where the last attempt left the registration until pitchfork
+        // is replaced.
+        if !previous.move_refused_by.is_empty() && previous.move_refused_by == bin_stamp {
+            state.dir = previous.dir.clone();
+            state.move_refused_by = bin_stamp.clone();
+        }
         let label_current = label_is_current(&previous, &state, &bin_stamp);
         if !force_registration
             && !changed
@@ -833,7 +844,7 @@ impl Runtime {
         state.label_registered = label.is_some() || plan.pending;
         state.label_detach_pending = plan.pending;
         if !state.label.is_empty() && !external.label {
-            state.label_unsupported_by = bin_stamp;
+            state.label_unsupported_by = bin_stamp.clone();
         }
         if removing || plan.detach {
             self.output(
@@ -848,24 +859,42 @@ impl Runtime {
         }
         write_if_changed(&file, content.as_bytes())?;
         if !set.daemons.is_empty() {
-            let mut args = vec![
-                "config".into(),
-                "add".into(),
-                file.to_string_lossy().into_owned(),
-                "--dir".into(),
-                if state.dir.as_os_str().is_empty() {
-                    root.to_string_lossy().into_owned()
+            let add = |dir: &Path| {
+                let dir = if dir.as_os_str().is_empty() {
+                    root
                 } else {
-                    state.dir.to_string_lossy().into_owned()
-                },
-                "--namespace".into(),
-                state.namespace.clone(),
-            ];
-            if let Some(label) = label {
-                args.push("--label".into());
-                args.push(label);
+                    dir
+                };
+                let mut args = vec![
+                    "config".into(),
+                    "add".into(),
+                    file.to_string_lossy().into_owned(),
+                    "--dir".into(),
+                    dir.to_string_lossy().into_owned(),
+                    "--namespace".into(),
+                    state.namespace.clone(),
+                ];
+                if let Some(label) = &label {
+                    args.push("--label".into());
+                    args.push(label.clone());
+                }
+                args
+            };
+            if let Err(err) = self.output(root, &add(&state.dir)).await {
+                // pitchfork 2.39.0 keeps a detached namespace bound to its old
+                // directory. The file was detached above, so put it back.
+                if !moved || self.output(root, &add(&previous.dir)).await.is_err() {
+                    return Err(err);
+                }
+                warn!(
+                    "pitchfork cannot move namespace {:?} to {}, so {} stays registered where it was and other projects sharing the namespace cannot start: update pitchfork",
+                    state.namespace,
+                    state.dir.display(),
+                    root.display(),
+                );
+                state.dir = previous.dir.clone();
+                state.move_refused_by = bin_stamp;
             }
-            self.output(root, &args).await?;
         }
         write_if_changed(
             &state_dir(root).join("state.json"),
@@ -1244,6 +1273,8 @@ fn anchor_paths(table: &mut toml::Table, root: &Path) {
         .chars()
         .map(|c| match c {
             '*' | '?' | '[' | ']' | '{' | '}' => format!("[{c}]"),
+            // An escape to pitchfork's globs, except on Windows.
+            '\\' if !cfg!(windows) => "\\\\".to_string(),
             c => c.to_string(),
         })
         .collect();
