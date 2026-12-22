@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2002,7 +2002,18 @@ impl Upgrade {
                         Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
                     }
                 }
-                result?
+                let mut needed = result?;
+                let removing = to_remove
+                    .iter()
+                    .filter(|(o, _)| {
+                        successful_versions
+                            .iter()
+                            .any(|v| v.ba() == o.tool_version.ba())
+                    })
+                    .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
+                    .collect::<Vec<_>>();
+                crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
+                needed
             };
 
             // Only uninstall old versions of tools that were successfully upgraded
@@ -2075,9 +2086,19 @@ impl Upgrade {
                 );
             }
 
+            // Environments go before Pythons, so that one which stays after all
+            // keeps its interpreter.
+            immediate.sort_by_key(|tv| *tv.ba() == BackendArg::from("python"));
+            let mut runs_on = BTreeMap::new();
+            for tv in &immediate {
+                let pythons = crate::toolset::pythons_run_by(tv, &immediate)?;
+                runs_on.insert(tv.install_path(), pythons);
+            }
+            let mut held = HashSet::new();
             immediate.retain(|tv| {
                 if let Err(err) = tv.backend().and_then(|backend| backend.check_install_resources(tv)) {
                     warn!("Failed to uninstall old version of {tv}: {err:#}");
+                    held.extend(runs_on.get(&tv.install_path()).into_iter().flatten().cloned());
                     return false;
                 }
                 true
@@ -2096,6 +2117,13 @@ impl Upgrade {
                 hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
                 let mut uninstalled = Vec::with_capacity(uninstalling.len());
                 for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
+                    if held.contains(&old_tv.install_path()) {
+                        warn!(
+                            "keeping {}: an environment still runs on it",
+                            old_tv.style()
+                        );
+                        continue;
+                    }
                     let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
                     let tool = progress
                         .as_ref()
@@ -2109,6 +2137,15 @@ impl Upgrade {
                         .await;
                     if let Some(tool) = &tool {
                         tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                    }
+                    if !info.is_removed() {
+                        held.extend(
+                            runs_on
+                                .get(&old_tv.install_path())
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        );
                     }
                     if result.is_ok() || info.is_removed() {
                         uninstalled.push(info);
