@@ -119,8 +119,13 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<Strin
         };
         for name in requested {
             let Some(key) = key_for(set, &name) else {
+                let hint = if set.skipped.iter().any(|(_, skipped)| *skipped == name) {
+                    "; the main checkout declares it, and this worktree inherits it only with main_checkout = true"
+                } else {
+                    ""
+                };
                 bail!(
-                    "task {} requires daemon {name:?}, which is not defined in [daemons]",
+                    "task {} requires daemon {name:?}, which is not defined in [daemons]{hint}",
                     task.display_name
                 );
             };

@@ -23,7 +23,7 @@ pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Co
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
     ensure_foreign_root_trusted(config, root, &paths)?;
     let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
-    Ok(config.with_config_files(files))
+    Ok(config.with_daemons_dir(files, root))
 }
 
 /// A root can be one a `project =` reference named, inside this project's
@@ -578,6 +578,11 @@ pub fn view_map(files: &crate::config::ConfigMap) -> super::host::ConfigMap {
 /// [`super::load`] over mise's config files.
 pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
+}
+
+/// [`super::load_for_dir`] over mise's config files.
+pub fn load_for_dir(files: &crate::config::ConfigMap, dir: &std::path::Path) -> Result<DaemonSet> {
+    super::load_for_dir(&view_map(files), dir)
 }
 
 /// [`super::load_among`] over mise's config files.

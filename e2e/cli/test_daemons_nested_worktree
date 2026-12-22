@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# A linked worktree inside its main checkout inherits that checkout's config, but
+# not its daemons, which hold its data, unless they set `main_checkout = true`.
+
+export MISE_OFFLINE=1
+export DAEMON_LOG="$PWD/pitchfork.log"
+: >"$DAEMON_LOG"
+cat >~/bin/pitchfork <<'SH'
+#!/usr/bin/env bash
+printf 'cwd=%s args=%s\n' "$PWD" "$*" >>"$DAEMON_LOG"
+case "$1" in
+  usage) echo 'cmd config help="External files" {' ;;
+  schema) echo '{"$defs":{"PitchforkTomlDaemon":{"properties":{"run":{"$ref":"#/$defs/RunCommand"}}},"RunCommand":{"anyOf":[{"type":"string"},{"type":"array"}]}}}' ;;
+  status) printf '{"status":"stopped"}\n' ;;
+  supervisor) printf '{"status":"down"}\n' ;;
+  project) echo '[]' ;;
+esac
+SH
+chmod u+x ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+mkdir -p "$HOME/shop"
+cd "$HOME/shop" || exit 1
+git init -q -b main
+git commit -qm empty --allow-empty
+# A branch from before the project declared any daemon.
+git branch old
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[env]
+INHERITED = "yes"
+[daemons_settings]
+namespace = "shop"
+[daemons.db]
+run = "sleep 30"
+port = { auto = true, base = 25000 }
+[daemons.cache]
+run = "sleep 30"
+port = { auto = true, base = 4000 }
+main_checkout = true
+[daemon_groups]
+data = ["db"]
+default = ["data", "cache"]
+[tasks.migrate]
+daemons = ["db"]
+run = "true"
+TOML
+main_root=$(pwd -P)
+git worktree add -q .claude/worktrees/old old
+
+assert_contains "mise env -s bash" "DB_PORT=25000"
+mise daemons start
+main_conf="$(jq -r --arg root "$main_root" 'select(.root == $root) | input_filename' "$MISE_STATE_DIR"/daemons/*/state.json)"
+main_conf="${main_conf%/state.json}/pitchfork.toml"
+assert_contains "cat '$main_conf'" "daemons.db"
+
+cd .claude/worktrees/old || exit 1
+# Everything but the daemon is inherited.
+assert_contains "mise env -s bash" "INHERITED=yes"
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_not_contains "mise env -s bash" "DB_PORT"
+assert "mise daemons ls --json | jq -r '.[].name'" "cache"
+
+# A start reaches the shared daemon only, and leaves the main checkout's
+# registration whole.
+: >"$DAEMON_LOG"
+mise daemons start
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+assert_not_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/db"
+assert_contains "cat '$main_conf'" "daemons.db"
+assert_fail "mise daemons start db" "db"
+
+# A task of the worktree's own cannot reach the skipped daemon.
+cat >mise.local.toml <<'TOML'
+[tasks.test]
+daemons = ["db"]
+run = "true"
+TOML
+mise trust -q mise.local.toml
+assert_fail "mise run test" "inherits it only with main_checkout = true"
+# An inherited task runs in the main checkout, against its daemons.
+mise run migrate
+rm mise.local.toml
+
+# A config above the main checkout is not the main checkout's.
+printf '[daemons.mail]\nrun = "sleep 30"\n' >"$HOME/mise.toml"
+mise trust -q "$HOME/mise.toml"
+assert_contains "mise daemons ls --json | jq -r '.[].name'" "mail"
+
+# It gets that daemon's variables too, with or without a config in the worktree.
+rm "$HOME/mise.toml"
+cat >>"$main_root/mise.toml" <<'TOML'
+[tasks.port]
+daemons = ["db"]
+run = "echo port=$DB_PORT"
+TOML
+assert_contains "mise run port" "port=25000"
+printf '[env]\nOWN = "1"\n' >mise.toml
+mise trust -q mise.toml
+assert_contains "mise run port" "port=25000"

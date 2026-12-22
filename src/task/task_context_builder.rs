@@ -304,9 +304,10 @@ impl TaskContextBuilder {
     /// `Config::load_env` orders them for the current project.
     fn hierarchy_env_entries(
         files: &crate::config::ConfigMap,
+        dir: &Path,
     ) -> Result<Vec<(EnvDirective, PathBuf)>> {
         use crate::daemons::glue::DaemonSetExt;
-        let mut entries = crate::daemons::glue::load(files)?.env_entries();
+        let mut entries = crate::daemons::glue::load_for_dir(files, dir)?.env_entries();
         entries.extend(
             files
                 .iter()
@@ -336,7 +337,21 @@ impl TaskContextBuilder {
             .await?
             .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
             .unwrap_or(false);
-        if !is_monorepo_task || task_runs_in_cwd {
+        // In a linked worktree nested inside its main checkout, the current config leaves out
+        // that checkout's daemons. A task that runs in the main checkout still uses them, so
+        // its env comes from its own hierarchy.
+        let runs_on_left_out_daemons = match (task_cf.project_root(), task.dir(config).await?) {
+            (Some(root), Some(dir)) => {
+                !mise_util::git::in_linked_worktree(&dir)
+                    && config
+                        .daemons()?
+                        .skipped
+                        .iter()
+                        .any(|(skipped, _)| *skipped == root)
+            }
+            _ => false,
+        };
+        if !runs_on_left_out_daemons && (!is_monorepo_task || task_runs_in_cwd) {
             return Ok(None);
         }
         let task_dir = Self::hierarchy_dir(task, task_cf);
@@ -382,12 +397,13 @@ impl TaskContextBuilder {
                     | EnvDirective::PythonVenv { .. }
             )
         };
-        let entries: Vec<(EnvDirective, PathBuf)> = Self::hierarchy_env_entries(&files)?
-            .into_iter()
-            // A static preflight must not run `_.source` scripts or modules: the keys they
-            // could set are then simply unknown, and the spawn-time check decides.
-            .filter(|(d, _)| !skip_scripts || !is_script(d))
-            .collect();
+        let entries: Vec<(EnvDirective, PathBuf)> =
+            Self::hierarchy_env_entries(&files, Self::hierarchy_dir(task, task_cf))?
+                .into_iter()
+                // A static preflight must not run `_.source` scripts or modules: the keys they
+                // could set are then simply unknown, and the spawn-time check decides.
+                .filter(|(d, _)| !skip_scripts || !is_script(d))
+                .collect();
         let skipped_scripts = skip_scripts
             && files.values().any(|cf| {
                 cf.env_entries()
@@ -443,28 +459,14 @@ impl TaskContextBuilder {
         BTreeSet<String>,
         TaskEnvKeys,
     )> {
-        // Determine if this is a monorepo task (task config differs from current project root)
-        let is_monorepo_task = task_cf.project_root() != config.project_root;
-
-        // Check if task runs in the current working directory
-        let task_runs_in_cwd = task
-            .dir(config)
-            .await?
-            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
-            .unwrap_or(false);
-
         // Load task config files for monorepo tasks (reused for both vars and env resolution)
-        let task_config_files = if is_monorepo_task && !task_runs_in_cwd {
-            self.task_config_files(config, task, task_cf).await?
-        } else {
-            None
-        };
+        let task_config_files = self.task_config_files(config, task, task_cf).await?;
 
         // Get env entries - load the FULL config hierarchy for monorepo tasks
         let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
             if let Some(ref task_config_files) = task_config_files {
                 // Extract env entries from all config files in the task's hierarchy
-                Self::hierarchy_env_entries(task_config_files)?
+                Self::hierarchy_env_entries(task_config_files, Self::hierarchy_dir(task, task_cf))?
             } else {
                 // For regular tasks OR monorepo tasks that run in cwd:
                 // Use ALL config files from the current project (including MISE_ENV-specific ones)
@@ -485,7 +487,9 @@ impl TaskContextBuilder {
         // Early return if no special context needed
         // Check using task_cf entries for compatibility with existing logic
         let task_cf_env_entries = task_cf.env_entries()?;
-        if self.should_use_standard_env_resolution(task, task_cf, config, &task_cf_env_entries) {
+        if task_config_files.is_none()
+            && self.should_use_standard_env_resolution(task, task_cf, config, &task_cf_env_entries)
+        {
             let (env, task_env, env_remove, keys) = task.render_env(config, ts).await?;
             return Ok((env, task_env, None, env_remove, keys));
         }

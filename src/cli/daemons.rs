@@ -335,7 +335,10 @@ impl Daemons {
         // The loop below shadows `root` with each project root it prepares.
         let project_root = root.to_path_buf();
         let mut roots = loaded.roots();
-        if !roots.iter().any(|r| r == root) {
+        // A main checkout whose daemons this worktree left out is not its to
+        // register: that would rewrite the checkout's generated configuration.
+        let left_out = loaded.skipped.iter().any(|(skipped, _)| skipped == root);
+        if !left_out && !roots.iter().any(|r| r == root) {
             roots.push(root.to_path_buf());
         }
         let (requested_names, groups, mut flags) = split_args(action, &args)?;

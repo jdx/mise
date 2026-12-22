@@ -264,6 +264,9 @@ pub struct Config {
     workspace_project_graph_cache:
         Mutex<Option<Arc<crate::task::workspace::WorkspaceProjectGraph>>>,
     daemons: once_cell::sync::OnceCell<crate::daemons::DaemonSet>,
+    /// The directory `config_files` is the hierarchy of, when it is not the
+    /// current one.
+    daemons_dir: Option<PathBuf>,
     tool_request_set: OnceCell<ToolRequestSet>,
     toolset: OnceCell<Toolset>,
     vars_results: OnceCell<EnvResults>,
@@ -431,6 +434,7 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: self.daemons_dir.clone(),
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: self.all_aliases.clone(),
@@ -495,6 +499,7 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: None,
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: Default::default(),
@@ -522,6 +527,7 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: None,
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: config.all_aliases.clone(),
@@ -638,8 +644,22 @@ impl Config {
         config
     }
     pub fn daemons(&self) -> Result<&crate::daemons::DaemonSet> {
-        self.daemons
-            .get_or_try_init(|| crate::daemons::glue::load(&self.config_files))
+        self.daemons.get_or_try_init(|| {
+            match self.daemons_dir.as_deref().or(dirs::CWD.as_deref()) {
+                Some(dir) => crate::daemons::glue::load_for_dir(&self.config_files, dir),
+                None => crate::daemons::glue::load(&self.config_files),
+            }
+        })
+    }
+
+    /// [`Self::with_config_files`] for the hierarchy of `dir`, which decides what
+    /// [`Self::daemons`] inherits.
+    pub(crate) fn with_daemons_dir(&self, config_files: ConfigMap, dir: &Path) -> Arc<Self> {
+        let mut config = self.with_config_files(config_files);
+        Arc::get_mut(&mut config)
+            .expect("a new config is not shared")
+            .daemons_dir = Some(dir.to_path_buf());
+        config
     }
 
     /// Config files of the projects this config references with `project =`.
