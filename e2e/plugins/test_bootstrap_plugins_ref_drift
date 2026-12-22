@@ -33,6 +33,14 @@ git -C "$plugin_repo" -c user.email=t@t -c user.name=t tag -a -m v2 v2
 git -C "$plugin_repo" rm -rq hooks mise.plugin.toml sub/hooks sub/mise.plugin.toml
 commit v3
 git -C "$plugin_repo" tag hookless
+# And one that turned into a settings plugin.
+for dir in . sub; do
+  mkdir -p "$plugin_repo/$dir/hooks"
+  echo 'function PLUGIN:SettingsRead() return {} end' >"$plugin_repo/$dir/hooks/settings_read.lua"
+  echo 'function PLUGIN:SettingsWrite() return {} end' >"$plugin_repo/$dir/hooks/settings_write.lua"
+done
+commit v4
+git -C "$plugin_repo" tag settings
 
 # git:: subdirectory sources only accept https/ssh URLs, so point one at the
 # local fixture.
@@ -78,10 +86,12 @@ for source in "git::$remote//sub?ref=" "file://$plugin_repo#"; do
   assert_succeed "test -f '$plugin/metadata.lua'"
 
   # So does a source that stopped being a package plugin.
-  pin "${source}hookless"
-  assert_fail_contains "mise bootstrap plugins apply 2>&1" "has no package or settings hooks"
-  assert "$head_sha" "$v2_sha"
-  assert_succeed "test -f '$plugin/hooks/package_install.lua'"
+  for ref in hookless settings; do
+    pin "${source}$ref"
+    assert_fail_contains "mise bootstrap plugins apply 2>&1" "is not a package manager plugin"
+    assert "$head_sha" "$v2_sha"
+    assert_succeed "test -f '$plugin/hooks/package_install.lua'"
+  done
 
   pin "${source}v1"
   mise bootstrap plugins apply

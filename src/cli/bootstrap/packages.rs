@@ -185,8 +185,7 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
 }
 
 /// Replaces an installed plugin with its `[bootstrap.plugins]` entry, keeping
-/// the old one unless the new source installs as a package manager plugin
-/// where the old one was one.
+/// the old one unless the new source installs as the same kind of plugin.
 async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: String) -> Result<()> {
     // The lock the installer takes, held from the drift check until the old
     // plugin is discarded or restored.
@@ -204,17 +203,21 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
         return install().await;
     };
     info!("reinstalling plugin {name}, which {}", drift.reason);
-    let provides_hooks = || {
-        matches!(
-            PluginType::from_plugin_path(&plugin_path),
-            Some(PluginType::Package | PluginType::BootstrapSettings)
-        )
+    // The package and settings loaders each take only their own type, so a
+    // replacement of another type would leave the old one's entries unserved.
+    let kind = match PluginType::from_plugin_path(&plugin_path) {
+        Some(PluginType::Package) => Some((PluginType::Package, "package manager")),
+        Some(PluginType::BootstrapSettings) => {
+            Some((PluginType::BootstrapSettings, "bootstrap settings"))
+        }
+        _ => None,
     };
-    let had_hooks = provides_hooks();
     let old = SetAsidePlugin::new(name)?;
     let installed = install().await.and_then(|()| {
-        if had_hooks && !provides_hooks() {
-            bail!("the new source of plugin {name} has no package or settings hooks");
+        if let Some((kind, label)) = kind
+            && PluginType::from_plugin_path(&plugin_path) != Some(kind)
+        {
+            bail!("the new source of plugin {name} is not a {label} plugin");
         }
         Ok(())
     });
