@@ -28,6 +28,9 @@ import urllib.parse
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
+# Pull request comments. Their writes are logged apart from the rest.
+COMMENTS = []
+BOT = {"login": "mise-bot", "type": "Bot"}
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
 
@@ -47,7 +50,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def record(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length)) if length else None
-        with open(LOG, "a") as f:
+        box = self.path.startswith(ISSUES + "comments/") or (
+            self.path.startswith(ISSUES) and body and "mise rebase" in body.get("body", "")
+        )
+        with open(LOG + ".box" if box else LOG, "a") as f:
             entry = {
                 "method": self.command,
                 "path": self.path,
@@ -99,6 +105,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         self.record()
+        if self.path.startswith(ISSUES):
+            path, _, query = self.path.partition("?")
+            number = path[len(ISSUES):].split("/")
+            if number[0] == "comments":
+                return self.send(200, COMMENTS[int(number[1]) - 1])
+            # LOG.fail holds how many more listings succeed before one fails.
+            if os.path.exists(LOG + ".fail"):
+                with open(LOG + ".fail") as f:
+                    left = int(f.read())
+                if left:
+                    with open(LOG + ".fail", "w") as f:
+                        f.write(str(left - 1))
+                else:
+                    os.remove(LOG + ".fail")
+                    return self.send(403, {"message": "listing refused"})
+            first = urllib.parse.parse_qs(query).get("page", ["1"])[0] == "1"
+            return self.send(200, [c for c in COMMENTS if first and c["number"] == int(number[0])])
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
@@ -132,12 +155,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         body = self.record()
+        if self.path == "/api/graphql" and "viewer" in body["query"]:
+            return self.send(200, {"data": {"viewer": {"login": BOT["login"]}}})
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
-            return self.send(201, {"body": body["body"]})
+            comment = {
+                "id": len(COMMENTS) + 1,
+                "number": int(self.path[len(ISSUES):].split("/")[0]),
+                "body": body["body"],
+                "user": BOT,
+            }
+            COMMENTS.append(comment)
+            return self.send(201, comment)
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open")
+        pull = dict(body, number=number, state="open", user=BOT)
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -145,6 +177,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self):
         body = self.record()
         number = int(self.path.rsplit("/", 1)[1])
+        if self.path.startswith(ISSUES + "comments/"):
+            COMMENTS[number - 1].update(body)
+            return self.send(200, COMMENTS[number - 1])
         PULLS[number - 1].update(body)
         self.send(200, PULLS[number - 1])
 PY
@@ -270,23 +305,38 @@ assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
 
-# The description has a rebase box, and --pr-rebase runs only once someone
-# ticks it, before anything is upgraded.
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
+# mise comments one rebase box, which the second run kept, and --pr-rebase runs
+# only once someone ticks it, before anything is upgraded.
+assert "grep -c '\"POST\"' $API_LOG.box" "1"
+# The rebase box mise commented on a pull request, and ticking it.
+cat >../box.py <<BOX
+import json, sys, urllib.request
+api = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues"
+number, action = sys.argv[1], sys.argv[2]
+comments = json.load(urllib.request.urlopen(api + "/" + number + "/comments"))
+(comment,) = [c for c in comments if "<!-- mise rebase -->" in c["body"]]
+body = comment["body"]
+if action == "show":
+    print(body)
+    sys.exit()
+if action == "tick":
+    body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
+else:
+    body += "edited during the run"
+change = {"body": body}
+if action == "touch":
+    # Only the edit time moves, as after unticking and ticking again.
+    change = {"updated_at": "2030-01-01T00:00:00Z"}
+req = urllib.request.Request(api + "/comments/" + str(comment["id"]), json.dumps(change).encode(), method="PATCH")
+urllib.request.urlopen(req)
+BOX
+tick() { python3 ../box.py "$1" tick; }
+assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
+assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '<!-- mise rebase -->'
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
 assert_fail "mise upgrade --bump --pr --pr-rebase 1 --pr-base main"
 assert_fail "mise upgrade --bump --pr --pr-rebase 1 --dry-run"
 assert_fail_contains "mise --dry-run upgrade --bump --pr --pr-rebase 1" "cannot be combined with a dry run"
-tick() {
-  python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
-import json, sys, urllib.request
-url = sys.argv[1]
-body = json.load(urllib.request.urlopen(url))["body"]
-body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
-req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
-urllib.request.urlopen(req)
-TICK
-}
 # The redone pull request starts from the checkout, which must be at the
 # latest commit of its base, neither behind it nor ahead. Each refusal after
 # the check unticks the box.
@@ -294,14 +344,14 @@ ahead=$(git commit-tree "$(git write-tree)" -p HEAD -m "ahead of the checkout")
 git push -q "$REMOTE" "$ahead:refs/heads/main"
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "is not at the latest main"
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
 git push -q -f "$REMOTE" HEAD:main
 git commit -q --allow-empty -m "not on the remote"
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "is not at the latest main"
 git reset -q --hard HEAD~1
 # Only the branch this run updates can be rebased.
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1 --pr-branch mise/other" "pull request #1 is on mise/upgrade, not mise/other"
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase -->'
 # Someone pushes to the branch: a run leaves it alone...
 git fetch -q origin mise/upgrade
 git switch -q -c someone FETCH_HEAD
@@ -319,7 +369,9 @@ cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
 [tasks.close]
 run = "python3 \"$PWD/../close.py\""
 [tasks.edit]
-run = "python3 \"$PWD/../edit.py\""
+run = "python3 \"$PWD/../box.py\" 1 edit && exit 1"
+[tasks.touch]
+run = "python3 \"$PWD/../box.py\" 1 touch && exit 1"
 EOF
 cat >../close.py <<EOF
 import json, sys, urllib.request
@@ -328,18 +380,10 @@ state = sys.argv[1] if len(sys.argv) > 1 else "closed"
 req = urllib.request.Request(url, json.dumps({"state": state}).encode(), method="PATCH")
 urllib.request.urlopen(req)
 EOF
-cat >../edit.py <<EOF
-import json, sys, urllib.request
-url = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1"
-body = json.load(urllib.request.urlopen(url))["body"] + "\\nedited during the run"
-req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
-urllib.request.urlopen(req)
-sys.exit(1)
-EOF
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" "pull request #1 is no longer the open pull request of mise/upgrade"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase -->'
 python3 ../close.py open
 # One that closes as the push lands, after that check, gets no pull request in
 # its place either.
@@ -354,14 +398,14 @@ rm "$REMOTE/hooks/post-receive"
 git -C "$REMOTE" update-ref refs/heads/mise/upgrade "$someone"
 python3 ../close.py open
 # ...and a ticked box replaces those commits with mise's, from the latest main.
-# The new description has the box unticked.
+# The run unticks the box.
 tick 1
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-rebase 1 2>&1" "replacing the commits mise did not make on mise/upgrade"
 assert_fail "git -C $REMOTE cat-file -e mise/upgrade:someone.txt"
 assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"title": '
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase -->'
 # With mise's commit on the branch, a pull request that closes during the run
 # is not rebased either, and none is opened in its place.
 posts_before=$(grep -c '"POST"' "$API_LOG")
@@ -369,19 +413,65 @@ tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" "pull request #1 is no longer the open pull request of mise/upgrade"
 assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
 python3 ../close.py open
-# A failed run leaves the box alone when the description changed meanwhile:
+# A failed run leaves the box alone when the comment changed meanwhile:
 # the box there may answer a later request.
 tick 1
 assert_fail "mise upgrade --bump --pr --pr-verify edit --pr-rebase 1"
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" 'edited during the run'
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" 'edited during the run'
+assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
+# Nor when only its edit time changed.
+tick 1
+assert_fail "mise upgrade --bump --pr --pr-verify touch --pr-rebase 1"
+assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
 rm "$MISE_CONFIG_DIR/config.toml"
 # A rebase that fails unticks the box too, so ticking it again retries.
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
-assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"title": '
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
-assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase -->'
+assert_not_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
+# A rebase that cannot read the boxes it would answer pushes nothing and unticks
+# its box. The first listing is the check of the request.
+tick 1
+pushed=$(git -C "$REMOTE" rev-parse mise/upgrade)
+echo 1 >"$API_LOG.fail"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "403"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
+assert_not_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
+# A box an older mise put in the description still counts.
+python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1" <<'BODY'
+import json, sys, urllib.request
+url = sys.argv[1]
+body = json.load(urllib.request.urlopen(url))["body"] + "\n- [x] <!-- mise rebase --> Tick\n"
+req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+BODY
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --> Tick'
+# A box someone else commented does not: only the pull request's author and
+# those with write access can tick theirs.
+python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/comments/1" <<'OTHER'
+import json, sys, urllib.request
+user = {"user": {"login": "someone", "type": "User"}, "author_association": "MEMBER"}
+req = urllib.request.Request(sys.argv[1], json.dumps(user).encode(), method="PATCH")
+urllib.request.urlopen(req)
+OTHER
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
+# Nor does it keep mise from commenting one that does.
+assert "mise upgrade --bump --pr"
+assert "grep -c '\"POST\"' $API_LOG.box" "2"
+# Of the boxes by the author, as overlapping runs leave, any ticked one counts,
+# and a run that ends unticks them all.
+python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments" <<'SECOND'
+import json, sys, urllib.request
+body = {"body": "- [x] <!-- mise rebase --> Tick"}
+for _ in range(2):
+    urllib.request.urlopen(urllib.request.Request(sys.argv[1], json.dumps(body).encode(), method="POST"))
+SECOND
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
+# The box someone else commented is not mise's to untick.
+ticked='[.[] | select(.user.login == "mise-bot" and (.body | contains("[x]")))] | length'
+assert "curl -sf http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments | jq '$ticked'" "0"
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main
 
