@@ -1136,6 +1136,7 @@ end
                 .env("MISE_BREW_PKG_VERSION", "1.0.0")
                 .env("MISE_BREW_BUILDPATH", &buildpath)
                 .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .env("PATH", "/usr/bin:/bin")
                 .env_remove("MISE_BREW_NODE");
             if let Some(node) = node {
                 command.env("MISE_BREW_NODE", node);
@@ -1160,10 +1161,7 @@ end
             "{entries:?}"
         );
         let entries = build_path(None)?;
-        assert!(
-            !entries.iter().any(|e| e.ends_with("libexec/bin")),
-            "{entries:?}"
-        );
+        assert_eq!(entries, [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         Ok(())
     }
 
