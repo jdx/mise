@@ -138,11 +138,20 @@ eval "$(mise hook-env -s zsh --force)"
 typeset -A compstate
 compstate[nmatches]=0
 () { local PATH=/nonexistent; _probe; }
+# Status 3 says mise has no script for this version, so the saved completion
+# stays registered and the loader is not put back.
+mkdir "$FIXTURE_ROOT/no-script"
+printf '#!/bin/sh\nexit 3\n' >"$FIXTURE_ROOT/no-script/mise"
+chmod +x "$FIXTURE_ROOT/no-script/mise"
+() { local PATH="$FIXTURE_ROOT/no-script"; _probe; }
+print -r -- "${_comps[probe]}"
 cd ../empty
 eval "$(mise hook-env -s zsh --force)"
 print -r -- "${_comps[probe]}"
 ZSH
 assert 'cat zsh-dash.out' 'z4h-ran
+z4h-ran
+-z4h-complete-probe
 -z4h-complete-probe'
 assert_not_contains 'cat zsh-dash.err' 'compdef'
 
