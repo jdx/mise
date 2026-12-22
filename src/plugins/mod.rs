@@ -285,7 +285,7 @@ impl PluginType {
         }
     }
 
-    pub(crate) fn from_plugin_path(path: &Path) -> Option<Self> {
+    pub fn from_plugin_path(path: &Path) -> Option<Self> {
         if path.join("metadata.lua").exists() {
             let hooks = path.join("hooks");
             if hooks.join("backend_install.lua").exists() {
@@ -729,7 +729,9 @@ pub fn warn_plugin_drift(config: &Config) {
 }
 
 /// An installed git plugin moved out of the way while its replacement is
-/// installed, so a ref that can't be fetched doesn't cost the working plugin.
+/// installed. Dropping it puts the old plugin back, so neither a ref that can't
+/// be fetched nor an interrupted install costs the working one. Call
+/// [`Self::discard`] once the replacement is in place.
 pub struct SetAsidePlugin {
     moved: Vec<(tempfile::TempDir, PathBuf)>,
 }
@@ -740,10 +742,7 @@ impl SetAsidePlugin {
         let repo_path = managed_git_plugin_repo_path(plugin_name, &plugin_path)?;
         let mut set_aside = Self { moved: vec![] };
         for path in std::iter::once(plugin_path).chain(repo_path) {
-            if let Err(err) = set_aside.take(&path) {
-                set_aside.restore()?;
-                return Err(err);
-            }
+            set_aside.take(&path)?;
         }
         Ok(set_aside)
     }
@@ -762,26 +761,49 @@ impl SetAsidePlugin {
         Ok(())
     }
 
+    /// Deletes the old plugin, now that its replacement is in place.
+    pub fn discard(mut self) {
+        self.moved.clear();
+    }
+
     /// Puts the old plugin back over whatever the failed install left.
-    pub fn restore(self) -> Result<()> {
-        for (holder, path) in self.moved {
-            let restored = if path.is_symlink() {
-                file::remove_file(&path)
+    pub fn restore(mut self) -> Result<()> {
+        self.put_back()
+    }
+
+    /// Restores every moved path, even after one fails. A copy that can't be
+    /// restored is kept where it is, and the error says where.
+    fn put_back(&mut self) -> Result<()> {
+        let mut failures = vec![];
+        for (holder, path) in std::mem::take(&mut self.moved) {
+            let removed = if path.is_symlink() {
+                file::remove_symlink_or_junction(&path)
             } else {
                 file::remove_all(&path)
-            }
-            .and_then(|_| file::rename(holder.path().join("plugin"), &path));
+            };
+            let restored = removed.and_then(|_| file::rename(holder.path().join("plugin"), &path));
             if let Err(err) = restored {
                 // Don't let the temporary directory delete the only copy.
                 let kept = holder.keep().join("plugin");
-                bail!(
+                failures.push(format!(
                     "failed to restore {}, the old copy is at {}: {err:#}",
                     display_path(&path),
                     display_path(&kept)
-                );
+                ));
             }
         }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("\n"));
+        }
         Ok(())
+    }
+}
+
+impl Drop for SetAsidePlugin {
+    fn drop(&mut self) {
+        if let Err(err) = self.put_back() {
+            warn!("{err}");
+        }
     }
 }
 
@@ -896,6 +918,8 @@ fn display_git_url(url: &str) -> String {
         let _ = parsed.set_username("");
     }
     let _ = parsed.set_password(None);
+    // Some hosts take a token as a query parameter.
+    parsed.set_query(None);
     parsed.to_string()
 }
 
@@ -978,7 +1002,7 @@ mod tests {
     #[test]
     fn test_display_git_url_strips_credentials() {
         assert_eq!(
-            display_git_url("https://user:token@example.com/org/repo.git"),
+            display_git_url("https://user:token@example.com/org/repo.git?private_token=secret"),
             "https://example.com/org/repo.git"
         );
         assert_eq!(

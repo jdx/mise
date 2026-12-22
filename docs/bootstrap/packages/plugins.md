@@ -72,7 +72,7 @@ When an installed plugin's URL, subdirectory, or ref no longer matches its
 entry, `mise bootstrap plugins status` shows `differs`, and `mise doctor` and
 `mise install` warn. `mise bootstrap plugins apply` reinstalls the plugin from
 the entry, discarding local changes to its checkout. If the new source can't be
-installed, the old plugin stays.
+installed, or no longer provides package manager hooks, the old plugin stays.
 
 The comparison uses only the local checkout, so new commits on a pinned branch,
 or on the default branch of an unpinned entry, don't count. Use

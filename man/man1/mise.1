@@ -342,7 +342,7 @@ Manage package manager plugins declared in `[bootstrap.plugins]`
 Install package manager plugins declared in `[bootstrap.plugins]`
 .TP
 \fBbootstrap plugins status\fR
-Show whether declared package manager plugins are installed and match the config
+Show whether declared package manager plugins are installed and whether their git checkouts match the config
 .TP
 \fBbootstrap pull\fR
 Keep this host converged with a configuration repository, as root
@@ -3187,7 +3187,7 @@ Show which plugins would be installed or reinstalled without changing anything
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP PLUGINS STATUS"
-Show whether declared package manager plugins are installed and match the config
+Show whether declared package manager plugins are installed and whether their git checkouts match the config
 .PP
 \fBUsage:\fR mise bootstrap plugins status [OPTIONS]
 .PP
@@ -3195,7 +3195,7 @@ Show whether declared package manager plugins are installed and match the config
 .PP
 .TP
 \fB\-\-missing\fR
-Exit with status 1 if a declared plugin is not installed or differs from the config
+Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config
 .TP
 \fB\-h, \-\-help\fR
 Print help
