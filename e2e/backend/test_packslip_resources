@@ -229,12 +229,12 @@ if command -v fish >/dev/null; then
   mise completion fish --tool probe --install
   stub="$HOME/.config/fish/completions/probe.fish"
   assert_contains "cat $stub" "complete -c 'probe'"
-  rm -f ../2.0.0/calls-fish
+  rm -f ../../2.0.0/calls-fish
   # One shell, one sourced stub, two directories: the stub is loaded once
   # and each completion follows the version that is active where it happens.
   fish --no-config -c "
     source $stub
-    test ! -e ../2.0.0/calls-fish; or exit 1
+    test ! -e ../../2.0.0/calls-fish; or exit 1
     complete -C 'probe '
     cd ../project-2.0.0
     complete -C 'probe '
@@ -297,3 +297,25 @@ assert_contains "mise skills sync --dir ../skills 2>&1" "declares a skill probe 
 assert_contains "env MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off"
 mv ../1.0.0/skill/SKILL.md.gone ../1.0.0/skill/SKILL.md
 assert_contains "mise skills ls" "probe"
+
+# --install runs nothing, but says so where the command that is to print a script is
+# not there to run.
+rm -f ../2.0.0/calls-fish
+assert_not_contains "mise -C ../project-2.0.0 completion fish --tool probe --install --force 2>&1" "will not complete yet"
+assert_fail "test -e ../2.0.0/calls-fish"
+
+mkdir -p ../4.0.0/bin ../project-4.0.0
+cp ../3.0.0/bin/probe ../4.0.0/bin/probe
+# the release lists a second executable that the install does not have
+sed 's/3\.0\.0/4.0.0/g; s|"bin/probe"\]|"bin/probe", "bin/absent"]|; s/"shell": "bash"/"shells": ["bash"]/; s/"archive": "_probe.bash"/"exec": ["absent", "{shell}"]/' ../3.0.0/.mise-packslip.json >../4.0.0/.mise-packslip.json
+mise link "packslip:test/probe@4.0.0" "$PWD/../4.0.0"
+printf '[tools]\n"packslip:test/probe" = "4.0.0"\n' >../project-4.0.0/mise.toml
+assert_contains "mise -C ../project-4.0.0 completion bash --tool probe --install --force 2>&1" "has no executable called absent"
+
+# a spec in a format mise derives nothing from is no script either
+mkdir -p ../5.0.0/bin ../project-5.0.0
+cp ../3.0.0/bin/probe ../5.0.0/bin/probe
+sed 's/3\.0\.0/5.0.0/g; s/"kind": "completion"/"kind": "cli-spec", "format": "clap"/; s/"shell": "bash", //; s/"archive": "_probe.bash"/"exec": ["probe", "{shell}"]/' ../3.0.0/.mise-packslip.json >../5.0.0/.mise-packslip.json
+mise link "packslip:test/probe@5.0.0" "$PWD/../5.0.0"
+printf '[tools]\n"packslip:test/probe" = "5.0.0"\n' >../project-5.0.0/mise.toml
+assert_contains "mise -C ../project-5.0.0 completion bash --tool probe --install --force 2>&1" "will not complete yet"

@@ -1897,7 +1897,31 @@ async fn find_completion(
             CompletionSource::Exec(..) | CompletionSource::SpecExec { .. }
         );
         if ran_tool && lookup == Lookup::Check {
-            return Ok(String::new());
+            // Nothing is run, so what can be told is whether there is a cached script
+            // or an executable to print one. A source with neither is passed over, as it
+            // would be once tried.
+            if file::read_to_string(&cache).is_ok_and(|cached| !cached.trim().is_empty()) {
+                return Ok(String::new());
+            }
+            let program = match &source {
+                CompletionSource::Exec(argv, _) => argv.first(),
+                // mise derives a script from no format but usage
+                CompletionSource::SpecExec { format, argv, .. } if format == "usage" => {
+                    argv.first()
+                }
+                _ => None,
+            };
+            if let Some(program) = program
+                && backend.which(config, &tv, program).await?.is_some()
+            {
+                return Ok(String::new());
+            }
+            skipped.push(match program {
+                Some(program) => format!("{} has no executable called {program}", tv.style()),
+                None => "no command of the tool's prints a script".to_string(),
+            });
+            may_pass = true;
+            continue;
         }
         if ran_tool && generating.is_none() {
             generating = Some(lock_generation(&cache).await);
