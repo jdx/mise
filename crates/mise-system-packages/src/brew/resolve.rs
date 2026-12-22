@@ -269,6 +269,67 @@ pub(super) fn dependency<'a>(
         .copied()
 }
 
+/// Homebrew can change a formula's dependencies without changing its version,
+/// so a keg that is already installed may have been poured without one the
+/// formula lists today, and does not link it. Like Homebrew, take what an
+/// installed keg needs from its receipt, and drop the formulae that only such
+/// a dependency led to. `recorded` returns the receipt's names for a formula
+/// whose current keg is installed.
+///
+/// Only declared dependencies between core formulae are dropped. Receipts mise
+/// wrote do not list `uses_from_macos` dependencies, and a tap formula can name
+/// a dependency in ways a receipt does not.
+fn without_unrecorded_dependencies(
+    formulae: Vec<ResolvedFormula>,
+    host_tag: &str,
+    recorded: impl Fn(&Formula) -> Option<HashSet<String>>,
+) -> Vec<ResolvedFormula> {
+    let by_identity: HashMap<String, &ResolvedFormula> = formulae
+        .iter()
+        .map(|rf| (formula_identity(&rf.formula), rf))
+        .collect();
+    let is_core = |formula: &Formula| formula_identity(formula).starts_with("homebrew/core/");
+    let reachable = |recorded: &dyn Fn(&Formula) -> Option<HashSet<String>>| {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = formulae
+            .iter()
+            .filter(|rf| rf.on_request)
+            .map(|rf| formula_identity(&rf.formula))
+            .collect();
+        while let Some(identity) = queue.pop() {
+            let Some(rf) = by_identity.get(&identity) else {
+                continue;
+            };
+            if !seen.insert(identity) {
+                continue;
+            }
+            let names = recorded(&rf.formula).filter(|_| is_core(&rf.formula));
+            let declared = rf.formula.dependencies_for(&dep_tag(&rf.formula, host_tag));
+            for (name, dependency) in &rf.dependencies {
+                let unrecorded = names.as_ref().is_some_and(|names| {
+                    declared.contains(name)
+                        && by_identity.get(dependency).is_some_and(|dep| {
+                            is_core(&dep.formula) && !dep.formula.names().any(|n| names.contains(n))
+                        })
+                });
+                if !unrecorded {
+                    queue.push(dependency.clone());
+                }
+            }
+        }
+        seen
+    };
+    // only what the receipts cut off, not anything no edge leads to anyway
+    let all = reachable(&|_| None);
+    let needed = reachable(&recorded);
+    let dropped: HashSet<String> = all.difference(&needed).cloned().collect();
+    drop(by_identity);
+    formulae
+        .into_iter()
+        .filter(|rf| !dropped.contains(&formula_identity(&rf.formula)))
+        .collect()
+}
+
 /// A formula's name with its tap, as [`formulae_by_name`] indexes it.
 pub(super) fn formula_identity(formula: &Formula) -> String {
     let tap = formula.tap.as_deref().unwrap_or("homebrew/core");
@@ -794,8 +855,18 @@ async fn resolve_closure(
         .map(FormulaKey::display_name)
         .collect();
     unplanned.retain(|(name, _)| reported.contains(name));
+    let formulae = without_unrecorded_dependencies(sorted, &host_tag, |formula| {
+        let pkg_version = formula.pkg_version().ok()?;
+        if !super::pour::keg_installed(&formula.name, &pkg_version)
+            || !super::pour::built_with(&formula.name, &formula.selected_options)
+        {
+            return None;
+        }
+        let keg = super::pour::keg_path(&formula.name, &pkg_version);
+        super::maintenance::receipt_dependency_names(&mise_util::file::desymlink_path(&keg))
+    });
     Ok(Closure {
-        formulae: sorted,
+        formulae,
         unplanned,
     })
 }
@@ -1263,6 +1334,66 @@ mod tests {
         // an upgrade to a new version or revision still has to be installed
         assert!(!current_keg_installed(&formula("1.1.9", 0), keg_installed));
         assert!(!current_keg_installed(&formula("1.1.8", 1), keg_installed));
+    }
+
+    #[test]
+    fn installed_keg_does_not_need_dependencies_added_after_it_was_poured() {
+        let formula = |name: &str, on_request: bool, deps: &[&str]| {
+            let mut rf = resolved(serde_json::json!({
+                "name": name,
+                "versions": {"stable": "1.0"},
+                "dependencies": deps,
+            }));
+            rf.on_request = on_request;
+            rf.dependencies = deps
+                .iter()
+                .map(|d| (d.to_string(), format!("homebrew/core/{d}")))
+                .collect();
+            rf
+        };
+        // curl's keg predates libpsl, which brought in libidn2
+        let closure = || {
+            vec![
+                formula("libidn2", false, &[]),
+                formula("libpsl", false, &["libidn2"]),
+                formula("zstd", false, &[]),
+                formula("curl", true, &["libpsl", "zstd"]),
+            ]
+        };
+        let names = |formulae: Vec<ResolvedFormula>| {
+            formulae
+                .into_iter()
+                .map(|rf| rf.formula.name)
+                .collect::<Vec<_>>()
+        };
+        let tag = tag::host_tag();
+        let poured_without_libpsl =
+            |f: &Formula| (f.name == "curl").then(|| HashSet::from(["zstd".to_string()]));
+
+        assert_eq!(
+            names(without_unrecorded_dependencies(
+                closure(),
+                &tag,
+                poured_without_libpsl
+            )),
+            ["zstd", "curl"]
+        );
+        // a keg with no receipt, or none installed yet, needs what the formula lists
+        assert_eq!(
+            names(without_unrecorded_dependencies(closure(), &tag, |_| None)),
+            ["libidn2", "libpsl", "zstd", "curl"]
+        );
+        // a dependency requested by itself stays
+        let mut requested = closure();
+        requested[1].on_request = true;
+        assert_eq!(
+            names(without_unrecorded_dependencies(
+                requested,
+                &tag,
+                poured_without_libpsl
+            )),
+            ["libidn2", "libpsl", "zstd", "curl"]
+        );
     }
 
     #[test]
