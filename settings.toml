@@ -262,19 +262,20 @@ type = "Bool"
 
 [auto_env]
 default_docs = "`false` (`true` from mise 2027.6.0)"
-description = "Automatically enable platform config environments (unix, {os}, {os}-{arch})."
+description = "Automatically enable platform config environments (unix, {os}, Linux distro family, wsl, {os}-{arch})."
 docs = """
 When enabled, mise treats these as active config environments, in addition to
 any explicit `MISE_ENV`: `unix` on Unix-family platforms, the OS name (`linux`,
 `macos` or `windows`), and `{os}-{arch}`, such as `macos-arm64` or
 `windows-x64`. Architecture names follow mise's spelling: `x86_64` becomes `x64`
-and `aarch64` becomes `arm64`.
+and `aarch64` becomes `arm64`. On Linux it also activates the distro family
+(`alpine`, `arch`, `debian`, `fedora` or `suse`) and, inside WSL, `wsl`.
 
 Config files such as `mise.windows.toml`, `mise/config.macos-arm64.toml` or
 `mise.unix.toml` then load automatically, and matching `mise.<env>.lock`
 lockfiles are selected. Platform environments rank below explicit `MISE_ENV`
-entries: `unix` < `{os}` < `{os}-{arch}` < explicit `MISE_ENV` entries. They do
-not change the `{{ mise_env }}` template variable or the `MISE_ENV` variable
+entries: `unix` < `{os}` < distro family < `wsl` < `{os}-{arch}` < explicit
+`MISE_ENV` entries. They do not change the `{{ mise_env }}` template variable or the `MISE_ENV` variable
 passed to subprocesses.
 
 Set it to `false` to keep today's behavior after the default changes. See
@@ -4578,6 +4579,27 @@ enum = [
 env = "MISE_SYSTEM_PACKAGES_OSTREE"
 rust_type = "SystemPackagesOstree"
 type = "String"
+
+[system_packages.pacman_full_upgrade]
+default = false
+description = "Upgrade the whole system with `pacman -Syu` wherever `[bootstrap.packages]` would refresh the pacman databases."
+docs = """
+Arch does not support
+[partial upgrades](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported):
+a package installed after `pacman -Sy` can need newer libraries than the ones
+on the system. With this setting, `pacman:` and `aur:` packages run
+`pacman -Syu --noconfirm` instead, on `apply --update`, on `upgrade`, and when
+the databases are missing:
+
+```toml
+[settings]
+system_packages.pacman_full_upgrade = true
+```
+
+See [Full system upgrades](/bootstrap/packages/pacman.html#full-upgrade).
+"""
+env = "MISE_SYSTEM_PACKAGES_PACMAN_FULL_UPGRADE"
+type = "Bool"
 
 [system_packages.pacman_keep_files]
 default = []

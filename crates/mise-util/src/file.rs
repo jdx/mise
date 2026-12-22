@@ -626,7 +626,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
 /// every read with `Attribute not found` (and that `ditto` silently drops). Copy the data first,
 /// then the metadata, so the flag is only set for data that is actually compressed.
 #[cfg(target_os = "macos")]
-fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+pub fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
     use std::ffi::CString;
 
     let c_from = CString::new(from.as_os_str().as_bytes())?;
@@ -672,7 +672,7 @@ fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+pub fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
     copy(from, to)
 }
 

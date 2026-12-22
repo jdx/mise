@@ -47,14 +47,14 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 - [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (46 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
 - [`oci`](https://mise.jdx.dev/configuration/reference/oci.md): configuration for `mise oci build` (16 keys). Guide: [OCI images](https://mise.jdx.dev/dev-tools/mise-oci.html)
-- [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (38 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
+- [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (39 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
 - [`daemon_groups`](https://mise.jdx.dev/configuration/reference/daemon_groups.md): Named groups of project daemons. Members are daemon names or other group names declared in the same project. (2 keys). Guide: [Daemon groups](https://mise.jdx.dev/daemons.html#groups)
 - [`daemons_settings`](https://mise.jdx.dev/configuration/reference/daemons_settings.md): Project-wide daemon options. (2 keys). Guide: [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.html#namespaces)
 - [`daemon_providers`](https://mise.jdx.dev/configuration/reference/daemon_providers.md): Shared servers owned by the user. Only allowed in global configuration. (16 keys). Guide: [Share daemons across projects](https://mise.jdx.dev/daemons/sharing.html)
 
 ## Machine setup
 
-- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (620 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
+- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (631 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
 - [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md): dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target path or a logical name when every variant overrides the target; an omitted source for the latter resolves the relative key under dotfiles.root (31 keys). Guide: [Dotfiles](https://mise.jdx.dev/dotfiles.html)
 - [`dotfile_groups`](https://mise.jdx.dev/configuration/reference/dotfile_groups.md): named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise bootstrap` while [bootstrap] dotfile_groups selects them (or is unset) (36 keys). Guide: [Dotfile groups](https://mise.jdx.dev/dotfiles/groups.html)
 - [`history`](https://mise.jdx.dev/configuration/reference/history.md): dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html) (11 keys). Guide: [Dotfiles history](https://mise.jdx.dev/dotfiles/history.html)
@@ -62,6 +62,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 ## Other
 
 - [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (5 keys)
+- [`daemon_templates`](https://mise.jdx.dev/configuration/reference/daemon_templates.md): Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs. (1 key)
 - [`packages`](https://mise.jdx.dev/configuration/reference/packages.md): native packages for this project, keyed by name or `provider:name` with provider-specific version requirements (1 key)
 - [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
 

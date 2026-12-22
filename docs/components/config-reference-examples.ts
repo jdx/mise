@@ -1213,6 +1213,23 @@ postgres = "18"
 run = "exec npm run dev"
 port = 3000
 `,
+  daemon_templates: toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+ready_delay = 1
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
+  "daemons.<name>.extends": toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
   "daemons.<name>.run": toml`
 [daemons.api]
 run = "exec npm run dev"
@@ -1550,6 +1567,15 @@ mode = "0750"
 owner = "deploy"
 mode = "0700"
 phase = "post-packages"
+`,
+  "bootstrap.files.<key>.on_change": toml`
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+`,
+  "bootstrap.directories.<key>.on_change": toml`
+[bootstrap.directories."/etc/udev/rules.d"]
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
 `,
   "bootstrap.services": toml`
 [bootstrap.services.sshd]

@@ -49,6 +49,56 @@ whole-file entries and `edits: all edits are applied` for
 [edits](/dotfiles/edits.html); `track` entries are skipped, because
 [`mise dot history diff`](/cli/dotfiles/history/diff.html) covers them.
 
+### Templates in source paths {#source-templates}
+
+A `source` can be a template, so one entry can deploy a different file
+depending on [`[vars]`](/configuration/vars.html):
+
+<div v-pre>
+
+```toml
+[vars]
+theme = "dark"
+
+[dotfiles]
+"~/.config/kitty/kitty.conf" = "themes/{{ vars.theme }}/kitty.conf"
+```
+
+</div>
+
+To switch themes on one machine, override the var in a more local config file,
+such as `~/.config/mise/config.local.toml`, and apply again:
+
+```toml
+[vars]
+theme = "light"
+```
+
+The same applies to the `source` of an [edit](/dotfiles/edits.html) and of a
+[group entry](/dotfiles/groups.html#group-entries). A source path template has
+`vars` and the context every config file gets (`env`, `xdg_config_home`,
+`config_root`, ...), but not `exec()`. A relative result starts from the
+directory of the config file, as a literal path does, or from the group root
+for a group entry. A `source` without
+template syntax is used as written.
+
+If a source template does not render, for example because it names a var that
+is not set, `apply`, `status`, `diff`, and `unapply` fail and name the entry;
+the history commands warn and leave it out. mise does not fall back to the same
+entry from a broader config file. It does not fail for an entry that is not
+deployed here: one with `enabled = false`, one in a group this machine does not
+select, or one that a more local config file replaces.
+
+mise renders the path each time it reads your config and does not remember the
+previous result. After a var changes, `mise dot apply` points the target at the
+new source; `copy` and `template` targets that differ are replaced under the
+usual [conflict rules](#conflicts). `mise dot add --source` takes a path, not
+a template, so write a template into `[dotfiles]` yourself.
+
+[`unapply`](#unapplying) also reads the current value. If a var changed since the
+last apply, run `mise dot apply` first; otherwise `unapply` sees a target that
+does not match its source and asks for `--force`.
+
 ## Modes {#modes}
 
 `mode` decides how mise creates the target from its source. Without it, mise
@@ -171,11 +221,19 @@ does, after asking (`--yes` skips the question).
 
 A `symlink` or `symlink-each` entry never replaces a real file or directory
 where a link should go, or a directory where a file should go. Apply stops
-and lists the conflicting paths; `mise dot apply --force` replaces them. A
-real file needs `--force` even when its contents and permissions match the
-source. To keep the file's content instead, [adopt it](#capturing-changes)
-with `mise dot add`. An existing symlink that points elsewhere is repointed
-without `--force`.
+and lists the conflicting paths; `mise dot apply --force` replaces them,
+after [keeping the old ones](#backups). A real file needs `--force` even when
+its contents and permissions match the source. To keep the file's content
+instead, [adopt it](#capturing-changes) with `mise dot add`.
+
+An existing symlink that points elsewhere is repointed without `--force`. The
+`--dry-run` output and the confirmation list show where it points now, which
+may be a directory outside `dotfiles.root` that another tool manages:
+
+```text
+ln -sf ~/.dotfiles/zshrc ~/.zshrc
+  ~/.zshrc currently links to ~/other-dotfiles/zshrc
+```
 
 A `copy`, `template`, or inline `content` entry overwrites the target's
 content without `--force`, and replaces a symlink at the target with a file.
@@ -199,6 +257,50 @@ pass `--yes` to replace the content. Copies that already match the source, and
 tracked files, apply without asking.
 
 [Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
+
+### Backups {#backups}
+
+Before `--force` (or `--force-dotfiles`) replaces a real file or directory
+with a link, a directory with a file, or a file with a directory, it moves the
+old one into mise's state directory. It does the same before it removes a file
+of yours because a `remove_empty` template renders empty. Each backup keeps the
+full path it came from:
+
+```text
+~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc
+~/.local/state/mise/dotfiles-backups/<time>/<full path>
+```
+
+On Windows the drive letter is the first directory, as in
+`<time>\C\Users\me\.zshrc`. `<time>` is local, and gets `-2`, `-3`, and so
+on when needed, so no backup is ever overwritten. Apply prints where each one
+went, and `--dry-run` and the confirmation list what would move, with `<time>`
+not yet filled in. `MISE_STATE_DIR` moves the state directory.
+
+The `dotfiles-backups` directory is readable only by you. On the same
+filesystem a backup is the original itself, renamed, so it keeps its
+permissions. From another filesystem it is copied with its modes, owner, times,
+links and extended attributes, and the original is removed only after the copy
+is complete. A Windows copy from another drive takes the backup directory's
+ACL, and macOS does not copy the ACL of a directory. If a backup cannot be
+made, apply stops and keeps the original. That includes replacing a directory
+that holds the state directory. An apply killed during a copy between filesystems can leave the
+original as `<target>.mise-moving-<number>`; rename it back.
+
+To put one back, first remove the entry from `[dotfiles]` so a later apply does
+not replace it again, then:
+
+```sh
+rm ~/.zshrc # the link mise made
+mv ~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc ~/.zshrc
+```
+
+mise never deletes backups, so remove the ones you no longer need.
+[History](/dotfiles/history.html) does not save the state directory.
+
+A file that a `copy`, `template`, or inline `content` entry overwrites is not
+backed up, and neither is anything `mise dot unapply --force` or
+`--prune --force` removes.
 
 ## Create a file only if it is missing {#create-if-missing}
 
@@ -662,9 +764,12 @@ mode = "symlink"
 variants = [{ default = true, target = "{{ mise_config_dir }}/conf.d/git-tools" }]
 ```
 
-The template has the context every config file gets (`env`, `xdg_config_home`,
-`config_root`, ...), but not `exec()` or `vars`. It must render to an absolute
-or `~/` path. The entry key is not rendered.
+The template has `vars` and the context every config file gets (`env`,
+`xdg_config_home`, `config_root`, ...), but not `exec()`. It must render to an
+absolute or `~/` path. The entry key is not rendered.
+
+Changing a var that a `target` reads does not remove what was deployed at the old
+path. To remove it, run `mise dot unapply <old path>` before you change the var.
 
 When every variant supplies a `target`, you can omit `source`, and mise reads
 the source from the entry key as a path under `dotfiles.root`:
@@ -679,7 +784,8 @@ variants = [
 ```
 
 This reads `~/.dotfiles/vscode/settings.json` on both machines. Such a key
-cannot contain `..`. An explicit `source` is the same on every machine and,
+cannot contain `..`. An explicit `source` applies to every variant (it can be a
+[template](#source-templates)) and,
 when relative, resolves from the directory of the config file. If any variant
 omits `target`, the entry needs an explicit `source`, and that variant uses
 the table key as its target:
@@ -875,9 +981,9 @@ and a copy does not follow its source. Once the source changes, the copy is a
 regular file where a link belongs, and `mise dot apply` refuses to overwrite
 it without `--force`, as it does any file in the way of a link: you or an
 application may have edited the copy. Refresh the copies of one entry with
-`mise dot apply --force <target>`, use `mode = "copy"` for files that apply
-should always overwrite, or turn on `dotfiles.windows_symlinks` (below) so the
-targets follow the source. `mise dot status` accepts either form on disk.
+`mise dot apply --force <target>` (the old copies are [kept](#backups)), use
+`mode = "copy"` for files that apply should always overwrite, or turn on
+`dotfiles.windows_symlinks` (below) so the targets follow the source. `mise dot status` accepts either form on disk.
 `relative` and `permissions` are ignored on Windows.
 
 Set [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)

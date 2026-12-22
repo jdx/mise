@@ -20,6 +20,7 @@
 //! (global -> local, local overrides by target key) and are only ever
 //! applied by an explicit command, never implicitly.
 
+use crate::host::ConfigFileView;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -332,6 +333,22 @@ impl<'de> Deserialize<'de> for FileVariant {
     }
 }
 
+/// Whether an entry declares variants and none of them is for this machine.
+pub(crate) fn variants_exclude_machine(value: &toml::Value) -> bool {
+    use crate::history::select::{self, Selection};
+    let Some(variants) = value
+        .get("variants")
+        .and_then(|v| v.clone().try_into::<Vec<FileVariant>>().ok())
+    else {
+        return false;
+    };
+    let selectors: Vec<_> = variants.into_iter().map(|v| v.selector).collect();
+    matches!(
+        select::select(&selectors, &select::active_environments()),
+        Selection::NoMatch
+    )
+}
+
 /// Validate selector combinations and destination syntax before selecting a variant.
 /// Returns a `dotfiles.root`-relative implied source for a logical entry key.
 /// A permissions-only entry has no source, so none is implied for it.
@@ -434,35 +451,271 @@ fn template_literal(target: &str) -> String {
     BLOCKS.replace_all(target, "").into_owned()
 }
 
+/// The `vars` a config file's `source` and `target` templates render with.
+pub(crate) type PathVars = Option<tera::Value>;
+
+/// The effective `vars` for the config file at `path`: those of the hierarchy
+/// that declares it, so a more local config file overrides them.
+pub(crate) fn path_vars(cf: &dyn ConfigFileView, path: &Path) -> PathVars {
+    match cf.template_context() {
+        Some(ctx) => ctx.get("vars").cloned(),
+        None => crate::host::loaded_config()
+            .and_then(|config| config.bootstrap_tera_ctx(path).get("vars").cloned()),
+    }
+}
+
+/// A path template that did not render, and the dotfile group that owns it.
+struct TemplateError {
+    group: Option<String>,
+    message: String,
+}
+
+thread_local! {
+    static TEMPLATE_ERRORS: std::cell::RefCell<Vec<TemplateError>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn reset_template_errors() {
+    TEMPLATE_ERRORS.with_borrow_mut(Vec::clear);
+}
+
+fn template_error_count() -> usize {
+    TEMPLATE_ERRORS.with_borrow(Vec::len)
+}
+
+/// Whether what a path `target` renders to is unknown, because it reads the
+/// `vars` of a configuration that is not in effect yet.
+pub(crate) fn unknown_until_in_effect(target: &str) -> bool {
+    INCOMING.get() && mise_util::tera::template_may_read_vars(target)
+}
+
+/// Note that a path template of a `[dotfiles]` declaration, or of a group entry,
+/// did not render, so the commands that deploy it fail.
+fn record_entry_template_error(group: Option<&str>, target: &str, config: &Path, err: &str) {
+    let section = match group {
+        Some(group) => format!("[dotfile_groups.{group}.entries]"),
+        None => "[dotfiles]".to_string(),
+    };
+    record_template_error(
+        group,
+        format!("{section}.\"{target}\" in {}: {err}", config.display_user()),
+    );
+}
+
+thread_local! {
+    /// Set while loading a declaration that a more local one replaces: what it
+    /// cannot render neither fails a command nor makes the configuration invalid.
+    static REPLACED_DECLARATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a declaration that is left out because its destination is not
+    /// known yet. It still replaces the broader declarations of its key.
+    static UNKNOWN_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A valid `enabled = false` entry that applies here matched no source file,
+    /// so it yields no request yet still overrides an inherited one.
+    static DISABLED_WITHOUT_MATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while loading a configuration that is not in effect yet.
+    static INCOMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEEP_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEEP_FAILED_SOURCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_HOST_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Load declarations without leaving out one whose `source` does not render,
+/// for a caller that only needs to know which targets are claimed. Sources
+/// that do render are used as usual.
+pub(crate) fn keeping_failed_sources<T>(load: impl FnOnce() -> T) -> T {
+    let before = KEEP_FAILED_SOURCES.replace(true);
+    let loaded = load();
+    KEEP_FAILED_SOURCES.set(before);
+    loaded
+}
+
+/// Load declarations with templated sources, and targets that read `vars`,
+/// treated as errors, for `mise oci build` without `--include-global`: these can
+/// read the build host, and would choose what goes into a shareable image.
+pub fn refusing_host_templates<T>(load: impl FnOnce() -> T) -> T {
+    let before = REFUSE_HOST_TEMPLATES.replace(true);
+    let loaded = load();
+    REFUSE_HOST_TEMPLATES.set(before);
+    loaded
+}
+
+/// What stands for a `source` template that is not rendered. It names no file,
+/// and must not be expanded as a glob, which would drop the declaration.
+fn unrendered_source(source: &str) -> String {
+    if is_glob_pattern(Path::new(source)) {
+        "{{ unrendered }}".to_string()
+    } else {
+        source.to_string()
+    }
+}
+
+/// The requests of a configuration that is not in effect yet. Its `vars` are
+/// unknown until it is, so a templated `source` stays as written (see
+/// [`has_unrendered_source`]), still claiming its target, and an entry whose
+/// `target` reads them is left out.
+pub(crate) fn files_from_incoming_config_files(config_files: &ConfigMap) -> Vec<FileRequest> {
+    INCOMING.set(true);
+    KEEP_SOURCE_TEMPLATES.set(true);
+    let requests = files_from_config_files(config_files);
+    KEEP_SOURCE_TEMPLATES.set(false);
+    INCOMING.set(false);
+    requests
+}
+
+/// Whether the `source` of a request is still a template, naming no file.
+pub(crate) fn has_unrendered_source(request: &FileRequest) -> bool {
+    mise_util::tera::contains_template_syntax(&request.source.to_string_lossy())
+}
+
+/// [`files_from_config_files`] for a caller that must not leave out an entry
+/// whose path template does not render.
+pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<FileRequest>> {
+    reset_template_errors();
+    let requests = files_from_config_files(config_files);
+    let errors = TEMPLATE_ERRORS.take();
+    if !errors.is_empty() {
+        bail!(
+            "{}",
+            errors.into_iter().map(|error| error.message).join("\n")
+        );
+    }
+    Ok(requests)
+}
+
+/// Note a `source` or `target` template that did not render. The entry is
+/// skipped, which would let an inherited one deploy in its place, so
+/// [`check_template_errors`] fails the commands that act on dotfiles.
+pub(crate) fn record_template_error(group: Option<&str>, message: String) {
+    TEMPLATE_ERRORS.with_borrow_mut(|errors| {
+        if !errors
+            .iter()
+            .any(|error| error.message == message && error.group.as_deref() == group)
+        {
+            errors.push(TemplateError {
+                group: group.map(str::to_string),
+                message,
+            });
+        }
+    });
+}
+
+/// Fail on the path templates that did not render since
+/// [`reset_template_errors`], except those of groups this machine leaves out.
+pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
+    let errors = TEMPLATE_ERRORS.take();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let selection = crate::dotfile_groups::selection(&config.config_files());
+    let messages = errors
+        .into_iter()
+        .filter(|error| {
+            crate::dotfile_groups::group_selected(error.group.as_deref(), selection.as_deref())
+        })
+        .map(|error| error.message)
+        .collect_vec();
+    if !messages.is_empty() {
+        bail!("{}", messages.join("\n"));
+    }
+    Ok(())
+}
+
+/// Render a declared `source` with the config's `vars` and the built-ins a
+/// variant `target` gets, without `exec()`. A source without template syntax
+/// is returned as written.
+pub(crate) fn render_source(
+    source: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    if !mise_util::tera::contains_template_syntax(source) {
+        return Ok(source.to_string());
+    }
+    if KEEP_SOURCE_TEMPLATES.get() {
+        return Ok(unrendered_source(source));
+    }
+    if REFUSE_HOST_TEMPLATES.get() {
+        bail!(
+            "source {source:?} is a template, which `mise oci build` renders only with --include-global"
+        );
+    }
+    let rendered = render_path_template("source", source, origin, vars).and_then(|rendered| {
+        if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
+            bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+        }
+        Ok(rendered)
+    });
+    match rendered {
+        Err(_) if KEEP_FAILED_SOURCES.get() => Ok(unrendered_source(source)),
+        rendered => rendered,
+    }
+}
+
+/// Render a path template named `what` in messages.
+fn render_path_template(
+    what: &str,
+    template: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
+    ctx.insert("config_root", &origin.config_root.to_string_lossy());
+    let config_source =
+        std::path::absolute(&origin.config).unwrap_or_else(|_| origin.config.clone());
+    ctx.insert("config_source", &config_source.to_string_lossy());
+    if let Some(vars) = vars {
+        ctx.insert_value("vars", vars.clone());
+    }
+    let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
+    crate::host::render_config_str(&mut tera, template, &ctx, &origin.config).map_err(|err| {
+        eyre::eyre!(
+            "{what} {template:?}: {}",
+            mise_util::tera::error_chain(&err)
+        )
+    })
+}
+
 /// Render a selected variant `target` with the template context every config
-/// file gets (`env`, `xdg_config_home`, `config_root`, ...), without `exec()`
-/// so a preview cannot run commands, then check the result is a destination.
-fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
-    render_target("variant target", target, origin)
+/// file gets (`env`, `xdg_config_home`, `config_root`, ...) and its `vars`,
+/// without `exec()` so a preview cannot run commands, then check the result is
+/// a destination.
+fn render_variant_target(target: &str, origin: &ResourceOrigin, vars: &PathVars) -> Result<String> {
+    render_target("variant target", target, origin, vars)
 }
 
 /// Render a `[dotfile_groups]` table's `target` the way a variant's target
 /// is rendered. A target without template syntax is returned as written.
-pub(crate) fn render_group_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+pub(crate) fn render_group_target(
+    target: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
     if !mise_util::tera::contains_template_syntax(target) {
         return Ok(target.to_string());
     }
-    render_target("target", target, origin)
+    render_target("target", target, origin, vars)
 }
 
 /// Render a destination template named `what` in messages, and check the
 /// result is absolute or starts with `~/`.
-fn render_target(what: &str, target: &str, origin: &ResourceOrigin) -> Result<String> {
+fn render_target(
+    what: &str,
+    target: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
-        let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
-        ctx.insert("config_root", &origin.config_root.to_string_lossy());
-        let config_source =
-            std::path::absolute(&origin.config).unwrap_or_else(|_| origin.config.clone());
-        ctx.insert("config_source", &config_source.to_string_lossy());
-        let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
-        crate::host::render_config_str(&mut tera, target, &ctx, &origin.config).map_err(|err| {
-            eyre::eyre!("{what} {target:?}: {}", mise_util::tera::error_chain(&err))
-        })?
+        // rendering without them could silently pick a `default()` fallback
+        if REFUSE_HOST_TEMPLATES.get() && mise_util::tera::template_may_read_vars(target) {
+            bail!(
+                "{what} {target:?} reads vars, which `mise oci build` allows only with --include-global"
+            );
+        }
+        let rendered = render_path_template(what, target, origin, vars)?;
+        if rendered.chars().any(char::is_control) {
+            bail!("{what} {target:?} is not a usable path (rendered {rendered:?})");
+        }
+        rendered
     } else {
         target.to_string()
     };
@@ -759,7 +1012,10 @@ pub enum FileState {
 /// Keys union global -> local; a more local config overrides an entry for the
 /// same target. Malformed entries and unknown modes warn and are skipped.
 pub fn files_from_config(config: &Config) -> Result<Vec<FileRequest>> {
-    Ok(composed_files_from_config(config)?
+    reset_template_errors();
+    let requests = composed_files_from_config(config)?;
+    check_template_errors(config)?;
+    Ok(requests
         .into_iter()
         .filter(|request| request.enabled)
         .collect())
@@ -1037,7 +1293,8 @@ fn source_unavailable(req: &FileRequest) -> bool {
 /// directory shape, rather than reserving its target as a single leaf.
 fn unresolved_directory(req: &FileRequest) -> bool {
     source_unavailable(req)
-        && (req.mode == FileMode::SymlinkEach || req.mode == FileMode::Copy && group_tree(req))
+        && (req.mode == FileMode::SymlinkEach
+            || req.mode == FileMode::Copy && (group_tree(req) || has_unrendered_source(req)))
 }
 
 /// A missing source reserves its target as one leaf, which collides with
@@ -1456,6 +1713,8 @@ fn files_from_config_files_with_tracking_roots(
     // otherwise a local override that changes the target would deploy both paths.
     let mut destination_declarations = IndexMap::new();
     let mut resolved_declarations = HashMap::new();
+    // local first, so the first layer to declare a target overrides the rest
+    let mut declared_targets = HashSet::new();
     for (path, cf) in config_files {
         let base = path.parent().unwrap_or(Path::new("."));
         let origin = ResourceOrigin {
@@ -1465,6 +1724,7 @@ fn files_from_config_files_with_tracking_roots(
             source: None,
         };
         if let Some(dotfiles) = cf.dotfiles_config() {
+            let vars = path_vars(cf.as_ref(), path);
             for (key, value) in dotfiles.0 {
                 warn_unknown_entry_keys("[dotfiles]", &key, &value);
                 if is_track_value(&value) {
@@ -1475,14 +1735,31 @@ fn files_from_config_files_with_tracking_roots(
                     let overrides_target = matches!(&entry,
                         FileTomlEntry::Table(table)
                             if table.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.target.is_some())));
-                    merge_file_entry(key.clone(), entry, base, &origin, &mut requests);
+                    let errors = template_error_count();
+                    let destination = resolve_target_arg(&key);
+                    let replaced = declared_targets.contains(&destination);
+                    REPLACED_DECLARATION.set(replaced);
+                    DISABLED_WITHOUT_MATCH.set(false);
+                    merge_file_entry(key.clone(), entry, base, &origin, &vars, &mut requests);
+                    REPLACED_DECLARATION.set(false);
+                    let disables = DISABLED_WITHOUT_MATCH.replace(false);
+                    let unknown = UNKNOWN_DESTINATION.replace(false);
+                    if !replaced
+                        && (unknown
+                            || disables
+                            || !requests.is_empty()
+                            || template_error_count() > errors)
+                    {
+                        declared_targets.insert(destination);
+                    }
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
-                    if !requests.is_empty() {
+                    // A disable that applies here does, even with no matches.
+                    if unknown || disables || !requests.is_empty() {
                         let (_, has_override) = destination_declarations
                             .entry(resolve_target_arg(&key))
                             .or_insert((path, false));
-                        *has_override |= overrides_target;
+                        *has_override |= overrides_target || disables;
                     }
                 }
                 resolved_declarations.insert((path, key), requests);
@@ -1501,6 +1778,7 @@ fn files_from_config_files_with_tracking_roots(
         let Some(dotfiles) = cf.dotfiles_config() else {
             continue;
         };
+        let vars = path_vars(cf.as_ref(), path);
         for (target_raw, value) in dotfiles.0 {
             if !is_track_value(&value)
                 && destination_declarations
@@ -1524,7 +1802,7 @@ fn files_from_config_files_with_tracking_roots(
             if let Some(requests) = resolved_declarations.remove(&(path, target_raw.clone())) {
                 merged.extend(requests);
             } else if let Some(entry) = parse_dotfiles_entry(&target_raw, value, path) {
-                merge_file_entry(target_raw, entry, &base, &origin, &mut merged);
+                merge_file_entry(target_raw, entry, &base, &origin, &vars, &mut merged);
             }
         }
     }
@@ -1731,7 +2009,9 @@ pub(crate) fn merge_group_entry(
     origin: &ResourceOrigin,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) {
-    merge_file_entry(target_raw, entry, base, origin, merged);
+    // a group's tree declares no templates of its own here: its target is
+    // rendered already, and its source is the root's path
+    merge_file_entry(target_raw, entry, base, origin, &None, merged);
 }
 
 /// Resolve one `[dotfile_groups.<name>.entries]` declaration, completed
@@ -1743,6 +2023,7 @@ pub(crate) fn merge_group_toml_entry(
     group_target: &Path,
     base: &Path,
     origin: &ResourceOrigin,
+    vars: &PathVars,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) -> Result<()> {
     let Some(entry) = parse_file_entry(&target_raw, value, &origin.config) else {
@@ -1758,7 +2039,7 @@ pub(crate) fn merge_group_toml_entry(
             .flatten()
             .filter_map(|variant| variant.target.as_deref())
         {
-            if let Ok(rendered) = render_variant_target(variant_target, origin)
+            if let Ok(rendered) = render_variant_target(variant_target, origin, vars)
                 && group_target.starts_with(resolve_target_arg(&rendered))
             {
                 bail!(
@@ -1767,7 +2048,7 @@ pub(crate) fn merge_group_toml_entry(
             }
         }
     }
-    merge_file_entry(target_raw, entry, base, origin, merged);
+    merge_file_entry(target_raw, entry, base, origin, vars, merged);
     Ok(())
 }
 
@@ -1815,6 +2096,7 @@ fn merge_file_entry(
     entry: FileTomlEntry,
     base: &Path,
     origin: &ResourceOrigin,
+    vars: &PathVars,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) {
     let (
@@ -2135,16 +2417,39 @@ fn merge_file_entry(
     let target_raw = match select::select(&selectors, &select::active_environments()) {
         Selection::Single => target_raw,
         Selection::Variant(selected) => {
-            match variants
+            let target = variants
                 .iter()
                 .find(|v| v.selector == selected)
-                .and_then(|v| v.target.as_deref())
-                .map(|target| render_variant_target(target, origin))
+                .and_then(|v| v.target.as_deref());
+            // where this deploys depends on vars that are not in effect yet
+            if target.is_some_and(unknown_until_in_effect) {
+                UNKNOWN_DESTINATION.set(true);
+                return;
+            }
+            match target
+                .map(|target| {
+                    render_variant_target(target, origin, vars).map_err(|err| (target, err))
+                })
                 .transpose()
             {
                 Ok(Some(rendered)) => rendered,
                 Ok(None) => target_raw,
-                Err(err) => {
+                // a disabled entry still has to override an inherited one
+                Err(_) if !enabled => target_raw,
+                Err((_, err)) if REPLACED_DECLARATION.get() => {
+                    warn!("[dotfiles].\"{target_raw}\": {err}, ignoring entry");
+                    return;
+                }
+                Err((template, err)) => {
+                    // a target that reads vars fails like a source does
+                    if mise_util::tera::template_may_read_vars(template) {
+                        record_entry_template_error(
+                            group.as_deref(),
+                            &target_raw,
+                            &origin.config,
+                            &err.to_string(),
+                        );
+                    }
                     record_invalid(&target_raw, &origin.config, err.to_string(), local);
                     return;
                 }
@@ -2475,6 +2780,31 @@ fn merge_file_entry(
     }
     let source = match source {
         Some(source) => {
+            // a group renders the sources it declares itself; those it derives
+            // from its tree are file names, not templates
+            let source = if group.is_some() {
+                source
+            } else {
+                match render_source(&source, origin, vars) {
+                    Ok(source) => source,
+                    // a disabled entry still has to override an inherited one
+                    Err(_) if !enabled => source,
+                    Err(err) if REPLACED_DECLARATION.get() => {
+                        warn!("[dotfiles].\"{target_raw}\": {err}, ignoring entry");
+                        return;
+                    }
+                    Err(err) => {
+                        record_entry_template_error(
+                            None,
+                            &target_raw,
+                            &origin.config,
+                            &err.to_string(),
+                        );
+                        record_invalid(&target_raw, &origin.config, err.to_string(), local);
+                        return;
+                    }
+                }
+            };
             let source = file::replace_path(&source);
             if source.is_relative() {
                 base.join(source)
@@ -2786,6 +3116,9 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
     };
     if matches.is_empty() {
         warn!("[dotfiles].\"{target_raw}\": source pattern matched no files, ignoring entry");
+        if !enabled {
+            DISABLED_WITHOUT_MATCH.set(true);
+        }
         return vec![];
     }
 
@@ -5665,7 +5998,9 @@ impl ApplyPlan<'_> {
 /// expanded to the files that would be created or overwritten.
 fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<String>> {
     if removes_target(req, rendered) {
-        return Ok(vec![format!("rm {}", req.target.display_user())]);
+        let mut lines = vec![format!("rm {}", req.target.display_user())];
+        lines.extend(backup_lines(req, rendered));
+        return Ok(lines);
     }
     if req.mode != FileMode::Copy || !req.source.is_dir() {
         let edited = if edited_copy_targets(req).is_empty() {
@@ -5673,7 +6008,10 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         } else {
             " (edited since mise last wrote it)"
         };
-        return Ok(vec![format!("{}{edited}", describe(req)?)]);
+        let mut lines = vec![format!("{}{edited}", describe(req)?)];
+        lines.extend(repointed_lines(&repointed_links(req)?));
+        lines.extend(backup_lines(req, rendered));
+        return Ok(lines);
     }
     let edited = edited_copy_targets(req)
         .into_iter()
@@ -5745,6 +6083,7 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         };
         lines.push(format!("{verb} {}{note}", tgt.display_user()));
     }
+    lines.extend(backup_lines(req, rendered));
     Ok(lines)
 }
 
@@ -5963,6 +6302,14 @@ fn execute_layer(
                 n => format!(" ({n} edited since mise last wrote them)"),
             };
             miseprintln!("{}{suffix}{edited}", describe(req)?);
+            for line in backup_lines(req, rendered.as_deref()) {
+                miseprintln!("{line}");
+            }
+            if !removes_target(req, rendered.as_deref()) {
+                for line in repointed_lines(&repointed_links(req)?) {
+                    miseprintln!("{line}");
+                }
+            }
             // a source an earlier round writes is not there to compare yet
             let deferred = req.mode.has_source() && !req.source.exists() && !keeps_existing(req);
             if opts.verbose && !conditional && !deferred {
@@ -6417,6 +6764,95 @@ fn plan_apply_after<'a>(
         reconciliation: plan_symlink_each_reconciliation(active_requests, requests)?,
         requests,
     })
+}
+
+/// What [`apply_one`] would move to a backup for a forced `req`, going by what
+/// is on disk. What it merely overwrites, merges into or chmods is not here.
+fn moved_aside(req: &FileRequest, rendered: Option<&str>) -> Vec<PathBuf> {
+    // a link holds only its destination, so it is never moved aside
+    let real = |path: &Path| {
+        path.symlink_metadata()
+            .ok()
+            .filter(|_| !file::is_symlink_or_junction(path))
+    };
+    let target = &req.target;
+    let moves_target = if removes_target(req, rendered) {
+        // a file mise wrote is deleted; anyone else's is kept
+        !matches!(
+            empty_render_target(req),
+            Ok(EmptyRenderTarget::Absent | EmptyRenderTarget::Owned)
+        ) && real(target).is_some()
+    } else {
+        match req.mode {
+            FileMode::Symlink => real(target).is_some(),
+            FileMode::SymlinkEach => {
+                // files where links go, and whatever blocks a directory
+                let mut moved = vec![];
+                let folded = folded_source_links(req).unwrap_or_default();
+                for (source, leaf) in walk_source_files(req).unwrap_or_default() {
+                    // what is seen through a link apply replaces stays put.
+                    // One at the target itself is written through, unless it
+                    // leads into the source
+                    let through_link = folded.iter().any(|(link, _)| leaf.starts_with(link))
+                        || leaf
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|dir| *dir != target && dir.starts_with(target))
+                            .any(file::is_symlink_or_junction);
+                    if through_link {
+                        continue;
+                    }
+                    if real(&leaf).is_some()
+                        && !matches!(
+                            check_symlink(&source, &leaf, req.relative),
+                            Ok(FileState::Applied)
+                        )
+                    {
+                        moved.push(leaf.clone());
+                    }
+                    moved.extend(
+                        leaf.ancestors()
+                            .skip(1)
+                            .take_while(|dir| dir.starts_with(target))
+                            .filter(|dir| real(dir).is_some_and(|meta| !meta.is_dir()))
+                            .map(Path::to_path_buf),
+                    );
+                }
+                // the target too, when the source holds no file
+                if real(target).is_some_and(|meta| !meta.is_dir()) {
+                    moved.push(target.clone());
+                }
+                return moved;
+            }
+            // a copied directory is merged into, a file at its root is not
+            FileMode::Copy if req.source.is_dir() => {
+                real(target).is_some_and(|meta| !meta.is_dir())
+            }
+            // writing a file overwrites a file, and moves only a directory
+            FileMode::Copy | FileMode::Template | FileMode::Content | FileMode::Fnox => {
+                real(target).is_some_and(|meta| meta.is_dir())
+            }
+            FileMode::Permissions | FileMode::Absent | FileMode::Track => false,
+        }
+    };
+    moves_target.then(|| target.clone()).into_iter().collect()
+}
+
+/// Where a plan says what applying `req` would replace is kept.
+fn backup_lines(req: &FileRequest, rendered: Option<&str>) -> Vec<String> {
+    let mut moved = moved_aside(req, rendered);
+    moved.sort();
+    moved.dedup();
+    moved
+        .iter()
+        .map(|path| {
+            format!(
+                "  {} would be moved to {}",
+                printable(&path.display_user()),
+                printable(&crate::apply_backup::planned(path).display_user())
+            )
+        })
+        .collect()
 }
 
 /// The plan classified a removal's target before the confirmation prompt; an
@@ -7201,6 +7637,73 @@ fn describe(req: &FileRequest) -> Result<String> {
         FileMode::Fnox => format!("write the file fnox stores for {tgt}"),
         FileMode::Permissions => format!("chmod {:04o} {tgt}", req.permissions.unwrap_or_default()),
     })
+}
+
+/// The links applying `req` would point somewhere else, each with where it
+/// points now, so a plan shows what it lets go of. Re-pointing needs no
+/// `--force`, and the old destination is recorded nowhere else.
+fn repointed_links(req: &FileRequest) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let old_destination = |source: &Path, target: &Path| {
+        if !file::is_symlink_or_junction(target) || link_points_to(source, target) {
+            return None;
+        }
+        let dest = std::fs::read_link(target).ok()?;
+        Some((target.to_path_buf(), dest))
+    };
+    Ok(match req.mode {
+        FileMode::Symlink => old_destination(&req.source, &req.target)
+            .into_iter()
+            .collect(),
+        FileMode::SymlinkEach if req.source.is_dir() => {
+            // a link into the source that apply unfolds into a directory is
+            // not re-pointed, and neither is what is seen through it
+            let folded = folded_source_links(req)?;
+            let unfolds = |path: &Path| folded.iter().any(|(link, _)| path.starts_with(link));
+            // a directory link the user made where a directory belongs
+            let dirs = needed_dirs(req)?
+                .into_iter()
+                .filter(|dir| !unfolds(dir) && blocking_dir_link(req, dir))
+                .filter_map(|dir| {
+                    let dest = std::fs::read_link(&dir).ok()?;
+                    Some((dir, dest))
+                })
+                .collect::<Vec<_>>();
+            let beneath_dirs = |path: &Path| dirs.iter().any(|(dir, _)| path.starts_with(dir));
+            let links = walk_source_files(req)?
+                .into_iter()
+                .filter(|(_, target)| !unfolds(target) && !beneath_dirs(target))
+                .filter_map(|(source, target)| old_destination(&source, &target))
+                .collect::<Vec<_>>();
+            dirs.into_iter().chain(links).collect()
+        }
+        _ => vec![],
+    })
+}
+
+/// [`repointed_links`] as the lines a plan lists under an entry.
+fn repointed_lines(links: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    links
+        .iter()
+        .map(|(link, dest)| {
+            format!(
+                "  {} currently links to {}",
+                printable(&link.display_user()),
+                printable(&dest.display_user())
+            )
+        })
+        .collect()
+}
+
+/// `text` with control characters escaped. What a link points at is chosen
+/// by whoever made it, and must not redraw the plan shown for approval.
+fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped = c.is_control().then(|| c.escape_default());
+            let plain = escaped.is_none().then_some(c);
+            escaped.into_iter().flatten().chain(plain)
+        })
+        .collect()
 }
 
 fn describe_applied(req: &FileRequest) -> Result<String> {
@@ -8001,7 +8504,11 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             "files: rm {} (template rendered empty)",
             req.target.display_user()
         );
-        if remove_existing(&req.target)? {
+        // what mise cannot show it wrote is only removed under `--force`, and is kept
+        let users = matches!(empty_render_target(req)?, EmptyRenderTarget::Conflict(_));
+        if (users && crate::apply_backup::move_aside(&req.target)?.is_some())
+            || remove_existing(&req.target)?
+        {
             written.push(req.target.clone());
         }
         // The record keeps what mise last wrote, so a file brought back by
@@ -8047,6 +8554,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
     }
     match req.mode {
         FileMode::Symlink => {
+            move_aside_recorded(&req.target, written)?;
             replace_recorded(&req.target, written, || {
                 link_path(
                     &req.source,
@@ -8091,7 +8599,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             dirs.sort_by_key(|dir| dir.components().count());
             for dir in dirs {
                 if (dir.exists() && !dir.is_dir() || blocking_dir_link(req, &dir))
-                    && remove_existing(&dir)?
+                    && (crate::apply_backup::move_aside(&dir)?.is_some() || remove_existing(&dir)?)
                 {
                     written.push(dir);
                 }
@@ -8106,6 +8614,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 if let Some(parent) = target.parent() {
                     file::create_dir_all(parent)?;
                 }
+                move_aside_recorded(&target, written)?;
                 replace_recorded(&target, written, || {
                     link_path(
                         &source,
@@ -8126,8 +8635,11 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 // additive: overwrite matching files, leave files mise
                 // doesn't manage in place — only a type mismatch (vetted
                 // as a conflict) removes the target
-                if req.target.exists() && !req.target.is_dir() && remove_existing(&req.target)? {
-                    written.push(req.target.clone());
+                if req.target.exists() && !req.target.is_dir() {
+                    move_aside_recorded(&req.target, written)?;
+                    if remove_existing(&req.target)? {
+                        written.push(req.target.clone());
+                    }
                 }
                 // even an empty source dir must produce the target dir,
                 // or the entry would never converge
@@ -8180,6 +8692,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                     }
                 }
             } else {
+                move_aside_directory(&req.target, written)?;
                 replace_recorded(&req.target, written, || write_target(req, rendered))?;
                 save_copy_state(req);
                 // the copy took the source's permissions; an explicit
@@ -8191,6 +8704,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             }
         }
         FileMode::Template => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             let rendered = rendered.expect("rendered template content");
             #[cfg(unix)]
@@ -8205,11 +8719,13 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
         FileMode::Track => unreachable!("tracked files are never written"),
         FileMode::Absent => unreachable!("absent targets are removed above"),
         FileMode::Content => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             set_mode(&req.target, req.permissions.unwrap_or(0o600))?;
         }
         FileMode::Fnox => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             if let Some(permissions) = req.permissions {
@@ -8232,6 +8748,24 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
         }
     }
     record_created_dirs(req, &created_dirs);
+    Ok(())
+}
+
+/// Move the real file or directory at `target`, which a link is about to
+/// replace, to a backup (see [`crate::apply_backup`]).
+fn move_aside_recorded(target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+    if crate::apply_backup::move_aside(target)?.is_some() {
+        written.push(target.to_path_buf());
+    }
+    Ok(())
+}
+
+/// [`move_aside_recorded`] for an entry that writes a file: overwriting a file
+/// is what it is for, so only a directory in the way is kept.
+fn move_aside_directory(target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+    if target.is_dir() && !file::is_symlink_or_junction(target) {
+        move_aside_recorded(target, written)?;
+    }
     Ok(())
 }
 
@@ -9471,6 +10005,7 @@ variants = [
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         let [request] = merged.values().collect::<Vec<_>>()[..] else {
@@ -9507,6 +10042,7 @@ variants = [{ os = "windows", target = "~/.old[0-9]" }, { default = true }]
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         assert!(merged.is_empty());
@@ -9521,6 +10057,7 @@ source = "oldrc""#,
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         assert!(merged.is_empty());
@@ -10101,6 +10638,69 @@ source = "oldrc""#,
 
     fn symlink_req(source: &Path, target: &Path) -> FileRequest {
         link_req(source, target, FileMode::Symlink)
+    }
+
+    #[test]
+    fn apply_one_keeps_what_it_replaces_and_names_repointed_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("conf"), "managed")?;
+
+        // a directory in the way of a file is kept whole
+        let target = dir.path().join("settings");
+        file::create_dir_all(&target)?;
+        file::write(target.join("mine"), "mine")?;
+        let req = link_req(&source.join("conf"), &target, FileMode::Copy);
+        assert_eq!(backup_lines(&req, None).len(), 1);
+        apply_one(&req, None, &mut vec![])?;
+        assert_eq!(file::read_to_string(&target)?, "managed");
+        let backups = crate::apply_backup::backups_of(&target);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(file::read_to_string(backups[0].join("mine"))?, "mine");
+
+        // overwriting a file is what copy mode is for
+        file::write(&target, "edited")?;
+        assert!(backup_lines(&req, None).is_empty());
+        apply_one(&req, None, &mut vec![])?;
+        assert_eq!(crate::apply_backup::backups_of(&target).len(), 1);
+
+        // a link says where it pointed only when apply would move it
+        let link = dir.path().join("linked");
+        let req = symlink_req(&source, &link);
+        assert_eq!(repointed_links(&req)?, vec![]);
+        let elsewhere = dir.path().join("elsewhere");
+        file::create_dir_all(&elsewhere)?;
+        link_path(&elsewhere, &link, false, WindowsLink::TryLink)?;
+        assert_eq!(repointed_links(&req)?.len(), 1);
+        apply_one(&req, None, &mut vec![])?;
+        assert_eq!(repointed_links(&req)?, vec![]);
+        assert!(crate::apply_backup::backups_of(&link).is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_behind_a_directory_link_is_not_moved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(source.join("sub"))?;
+        file::write(source.join("sub/conf"), "managed")?;
+        let elsewhere = dir.path().join("elsewhere");
+        file::create_dir_all(&elsewhere)?;
+        file::write(elsewhere.join("conf"), "theirs")?;
+        let target = dir.path().join("target");
+        file::create_dir_all(&target)?;
+        std::os::unix::fs::symlink(&elsewhere, target.join("sub"))?;
+
+        let req = link_req(&source, &target, FileMode::SymlinkEach);
+        assert!(moved_aside(&req, None).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_escapes_control_characters() {
+        assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
     }
 
     #[test]
@@ -11768,6 +12368,10 @@ source = "oldrc""#,
         file::write(&blocked, "file")?;
         let root = confirmation_lines(&link_req(&src, &blocked, FileMode::Copy), None)?;
         assert!(root[0].starts_with("replace ") && root[0].ends_with("with a directory"));
+        assert!(
+            root.last().unwrap().contains(" would be moved to "),
+            "{root:?}"
+        );
         #[cfg(unix)]
         assert!(lines[2].starts_with("replace symlink ") && lines[2].ends_with("link"));
         #[cfg(unix)]
@@ -11902,6 +12506,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -11952,6 +12557,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -11992,6 +12598,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -12089,6 +12696,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -12222,6 +12830,45 @@ source = "oldrc""#,
         assert_eq!(legacy_stale_links(&req)?, vec![entry]);
         req.group = Some("demo".into());
         assert!(legacy_stale_links(&req)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_templates_read_vars_without_exec() -> Result<()> {
+        let origin = ResourceOrigin {
+            config: PathBuf::from("/mise.toml"),
+            config_root: PathBuf::from("/"),
+            environment: vec![],
+            source: None,
+        };
+        let mut ctx = tera::Context::new();
+        ctx.insert("vars", &IndexMap::from([("theme", "dark"), ("empty", "")]));
+        let vars = ctx.get("vars").cloned();
+        let render = |source: &str| render_source(source, &origin, &vars);
+
+        // without template syntax the path is not touched, even a blank one
+        assert_eq!(render("themes/kitty.conf")?, "themes/kitty.conf");
+        assert_eq!(render("")?, "");
+        assert_eq!(
+            render("themes/{{ vars.theme }}/kitty.conf")?,
+            "themes/dark/kitty.conf"
+        );
+        for (source, message) in [
+            ("themes/{{ vars.nope }}", "nope"),
+            ("{{ vars.empty }}", "not a usable path"),
+            ("{{ exec(command='echo x') }}", "exec() is not available"),
+        ] {
+            let err = render(source).unwrap_err().to_string();
+            assert!(err.contains(message), "{source}: {err}");
+        }
+        let target = render_group_target("~/{{ vars.theme }}", &origin, &vars)?;
+        assert_eq!(target, "~/dark");
+        let control = "~/{{ vars.theme }}{{ '\\n' }}";
+        let err = render_group_target(control, &origin, &vars).unwrap_err();
+        assert!(err.to_string().contains("not a usable path"), "{err}");
+        let other = toml::from_str("variants = [{ os = 'no-such-os' }]")?;
+        assert!(variants_exclude_machine(&toml::Value::Table(other)));
+        assert!(!variants_exclude_machine(&toml::Value::String("a".into())));
         Ok(())
     }
 

@@ -208,6 +208,11 @@ Here `kubectl`, `uv`, and `uvx` complete, because `registry/kubectl.toml` and
 `registry/uv.toml` each have a `completions` table. The
 [registry guide](/contributing/registry.html#completions) describes the key.
 
+Without `experimental`, `mise completion SHELL --tool COMMAND` says that the
+registry's completion needs it. `--install` still installs the file, and warns
+when it can tell that there is no script to load for the active version. It does
+not run the tool to find out.
+
 The registry gives the command line that the tool's latest release takes. An
 older version may not have that command, or not for your shell. mise then has
 no script for it, and when you press Tab the completion the command had in
@@ -807,6 +812,22 @@ As with patches, `mise install` changes a copy of the fetched skill, and
 `mise.lock` pins the files fetched. The command fails if `SKILL.md` has no
 frontmatter, or has frontmatter that is not valid YAML, such as an unquoted value
 containing `:`. Patch such a skill instead.
+
+A key you set or remove stays that way when upstream rewrites it, so your value
+can fall out of date with the skill it describes. When `mise skills upgrade`,
+`mise upgrade` or `mise lock` moves such a skill, mise compares upstream's
+`SKILL.md` at the old and new commits and warns about each of those keys that
+changed:
+
+```text
+mise WARN  skill pdf: upstream changed `description`, which `frontmatter` in ~/project/mise.toml overrides (1a2b3c4d5e6f -> 6f5e4d3c2b1a)
+  was: "Fill PDF forms."
+  now: "Fill, merge and sign PDF forms."
+```
+
+In a table that merges, only the keys you set are compared. The warning does not
+stop the upgrade and is not repeated by a later run, and `--dry-run` and
+`mise outdated` fetch nothing, so they do not show it.
 
 #### Local skills {#local-skills}
 

@@ -58,6 +58,26 @@ You can also install a plugin without declaring it:
 mise plugins install package:vscode https://github.com/example/mise-vscode-extensions
 ```
 
+## Change a plugin's source or version
+
+Pin a plugin with `#<ref>` (a branch, a tag, or a full commit SHA) or, for a
+plugin in a subdirectory, `git::<url>//<dir>?ref=<ref>`:
+
+```toml
+[bootstrap.plugins]
+vscode = "https://github.com/example/mise-vscode-extensions#v1.2.0"
+```
+
+When an installed plugin's URL, subdirectory, or ref no longer matches its
+entry, `mise bootstrap plugins status` shows `differs`, and `mise doctor` and
+`mise install` warn. `mise bootstrap plugins apply` reinstalls the plugin from
+the entry, discarding local changes to its checkout. If the new source can't be
+installed, or is a different kind of plugin (package manager or bootstrap settings), the old plugin stays.
+
+The comparison uses only the local checkout, so new commits on a pinned branch,
+or on the default branch of an unpinned entry, don't count. Use
+[`mise plugins update`](/cli/plugins/update.html) to pull those.
+
 ## What plugins change
 
 A plugin installs into the host program's own state, such as VS Code's

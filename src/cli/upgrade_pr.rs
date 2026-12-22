@@ -33,6 +33,8 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
 
+mod lock_changes;
+
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
     /// current_dir and git spell the checkout root differently.
@@ -1382,7 +1384,15 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
+    let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    let body = pr_body(
+        &tools,
+        &changes,
+        &lock_changes,
+        &advisories,
+        &files,
+        opts.command(),
+    );
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
         let updates = group_updates(opts);
@@ -2144,6 +2154,7 @@ fn cell(text: &str) -> String {
 pub(super) fn pr_body(
     tools: &[ToolChange],
     changes: &[deps_upgrade::PlannedChange],
+    lock_changes: &[lock_changes::LockChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
@@ -2187,6 +2198,8 @@ pub(super) fn pr_body(
             );
         }
     }
+    // The lockfile section goes here, sized to what the rest leaves over.
+    let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
         for a in advisories {
@@ -2211,6 +2224,11 @@ pub(super) fn pr_body(
         "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
     let _ = writeln!(body, "{BODY_MARKER}");
+    let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
+    if !locked.is_empty() {
+        let gap = if lock_at == 0 { "" } else { "\n" };
+        body.insert_str(lock_at, &format!("{gap}{locked}"));
+    }
     body
 }
 
@@ -2231,6 +2249,49 @@ fn has_rebase_box(body: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with(REBASE_MARKER))
         })
     })
+}
+
+/// GitHub refuses a longer pull request description.
+const BODY_LIMIT: usize = 65_536;
+
+/// The packages each changed project lockfile moved since `base`. It only
+/// describes the pull request, so a lockfile that cannot be read is left out.
+fn lockfile_changes(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<lock_changes::LockChange> {
+    files
+        .iter()
+        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .flat_map(|file| {
+            let read = || -> Result<_> {
+                // A path in a tree is written with `/` on every platform.
+                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+                let blob = git
+                    .cmd()
+                    .args(["cat-file", "blob", &format!("{base}:{path}")])
+                    .output()?;
+                // A lockfile the update created has nothing to compare with.
+                if !blob.status.success() {
+                    return Ok(vec![]);
+                }
+                lock_changes::changes(
+                    file,
+                    std::str::from_utf8(&blob.stdout)?,
+                    &std::fs::read_to_string(git.root.join(file))?,
+                )
+            };
+            read().unwrap_or_else(|err| {
+                warn!(
+                    "could not list the versions changed in {}: {err:#}",
+                    file.display()
+                );
+                vec![]
+            })
+        })
+        .collect()
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -3956,6 +4017,7 @@ mod tests {
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
             &[],
+            &[],
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -4152,6 +4214,7 @@ mod tests {
         let body = pr_body(
             &[],
             &changes,
+            &[],
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",

@@ -27,6 +27,17 @@ copy at a new path instead, and the labeled one is never used. Requires a
 trusted flake on Linux or macOS. No hooks run, and no result link is made
 in the checkout unless --out-link names one.
 
+After a build, at most once a day, mise removes build outputs that no
+--out-link points into and no build has used for seven days, up to eight
+at a time. Use --out-link to keep one; a printed path or a link you made
+or moved yourself does not. Outputs built by earlier mise versions are
+never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
+MISE_NIX_ROOT is never cleaned.
+
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with --out-link using this
+version, or set MISE_NIX_AUTO_GC=0.
+
 ## Arguments
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 

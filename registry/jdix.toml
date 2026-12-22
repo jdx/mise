@@ -7,7 +7,7 @@ backends = [
   "cargo:jdix",
 ]
 bins = ["jdix"]
-description = "Clean-room MIT reimplementation of Nix in Rust — evaluator, store, and builder"
+description = "MIT-licensed reimplementation of Nix in Rust — evaluator, store, and builder"
 os = ["linux", "macos"]
 test = { cmd = "jdix --version", expected = "jdix {{version}}" }
 version_order = "semver"

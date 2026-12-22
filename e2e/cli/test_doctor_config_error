@@ -6,3 +6,32 @@ unset MISE_YES
 printf '[env]\nFOO = "bar"\n' >mise.toml
 assert_contains "mise doctor 2>&1 || true" "failed to load config: error parsing config file"
 assert_contains "mise doctor 2>&1 || true" "are not trusted"
+
+# The JSON report says the same instead of printing nothing.
+# https://github.com/jdx/mise/issues/17250
+doctor_json=$(mise doctor --json 2>/dev/null || true)
+assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "are not trusted"
+assert_fail "mise doctor --json"
+
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+for config in '[tools]\njq = \n' '[env]\nFOO = { bar = "baz" }\n' '[env]\nFOO = "{{ nope }}"\n'; do
+  # shellcheck disable=SC2059
+  printf "$config" >mise.toml
+  doctor_json=$(mise doctor --json 2>/dev/null || true)
+  assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "failed to load config"
+  assert_fail "mise doctor --json"
+done
+
+# A config that loads with a toolset that does not: keep what the config gives.
+printf '[tools]\n' >mise.toml
+doctor_json=$(MISE_DUMMY_VERSION=-x mise doctor --json 2>/dev/null || true)
+assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "failed to load toolset"
+report_keys=$(jq -c '[has("config_files"), has("toolset"), has("paths")]' <<<"$doctor_json")
+assert_contains_text "$report_keys" "[true,false,false]"
+assert_fail "MISE_DUMMY_VERSION=-x mise doctor --json"
+
+# A secret that matches part of a report key must not rename the key. The missing
+# dirs.config shows that redaction is on.
+printf '[env]\nSECRET_TOKEN = { value = "config", redact = true }\n' >mise.toml
+report_keys=$( (mise doctor --json 2>/dev/null || true) | jq -c '[has("config_files"), has("ignored_config_files"), (.dirs | has("config"))]')
+assert_contains_text "$report_keys" "[true,true,false]"

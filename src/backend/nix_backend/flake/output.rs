@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(super) mod builds;
 pub(super) mod retained;
 
 // App launches share the signed inputs. Only builds may reuse a relocation.
@@ -73,6 +74,10 @@ impl Prefix {
         gc::sync_dir(&self.path)?;
         gc::sync_dir(self.path.parent().unwrap())?;
         self.retained = true;
+        // Untracked, the output is merely never cleaned up.
+        if let Err(err) = builds::enroll(&self.path, logical) {
+            debug!("not tracking flake build for cleanup: {err:#}");
+        }
         Ok(())
     }
 }

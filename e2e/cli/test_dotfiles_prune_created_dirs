@@ -92,6 +92,8 @@ cat <<'EOF' >mise.toml
 "~/.config/lockedapp/sub/work.toml" = { source = "dotfiles/work.toml.tera", mode = "template", remove_empty = true }
 EOF
 assert_succeed "WORK=1 mise dot apply --yes"
+# edited too, so it is a conflict even for root, who can still read it
+echo "mine = 1" >>"$HOME/.config/lockedapp/sub/work.toml"
 chmod 000 "$HOME/.config/lockedapp/sub/work.toml"
 assert_succeed "mise dot apply --yes --force"
 assert_fail "test -e $HOME/.config/lockedapp"

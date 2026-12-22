@@ -462,6 +462,19 @@ impl Git {
         }
     }
 
+    /// The remote's URL as the repository stores it, before any
+    /// `url.<base>.insteadOf` rewrite.
+    pub fn stored_remote_url(&self) -> Option<String> {
+        let key = format!("remote.{}.url", self.remote_name());
+        git_cmd_read!(&self.dir, "config", "--get", &key).ok()
+    }
+
+    /// `url` as git would contact it, after `url.<base>.insteadOf` rewrites.
+    /// Uses no network.
+    pub fn rewritten_url(&self, url: &str) -> Result<String> {
+        git_cmd_read!(&self.dir, "ls-remote", "--get-url", "--", url)
+    }
+
     pub fn split_url_and_ref(url: &str) -> (String, Option<String>) {
         match url.split_once('#') {
             Some((url, _ref)) => (url.to_string(), Some(_ref.to_string())),

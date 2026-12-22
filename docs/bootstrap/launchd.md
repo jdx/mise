@@ -256,6 +256,9 @@ config replaces the whole declaration for that name; mise does not merge keys
 across files. An agent that fails validation or whose template fails to render
 is reported with a warning and skipped, and the other agents still apply.
 
+To leave an inherited agent or daemon alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 mise manages only plists in `~/Library/LaunchAgents` whose label starts with
 `dev.mise.`. It does not touch other agents. Daemons in
 `/Library/LaunchDaemons` are declared [separately](#launchdaemons).

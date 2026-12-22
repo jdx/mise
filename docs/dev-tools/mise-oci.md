@@ -247,6 +247,10 @@ for the build with the
 [`system_packages.managers`](/configuration/settings.html#system_packages.managers)
 setting, for example `MISE_SYSTEM_PACKAGES_MANAGERS=apt mise oci build`.
 
+Without `--include-global`, a [templated `source`](/dotfiles/managed.html) is an
+error, and so is a `target` that reads `vars`: templates can read the build
+host, and would choose what goes into the image.
+
 Dotfiles are written as files in the image:
 
 - `symlink` and `symlink-each` entries are copied as file contents, because a

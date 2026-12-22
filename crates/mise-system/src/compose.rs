@@ -101,6 +101,17 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ComposeReques
         .collect()
 }
 
+/// Whether the declaration that wins for `name` sets `skip = true`.
+pub(crate) fn is_skipped(config: &Config, name: &str) -> bool {
+    config.bootstrap_config_maps().iter().any(|config_files| {
+        config_files
+            .values()
+            .filter_map(|cf| cf.bootstrap_config())
+            .find_map(|bootstrap| bootstrap.compose.get(name).map(|project| project.skip))
+            .unwrap_or(false)
+    })
+}
+
 fn compose_from_config_files(
     config: &Config,
     config_files: &ConfigMap,
@@ -131,6 +142,7 @@ fn compose_from_config_files(
     }
     merged
         .into_iter()
+        .filter(|(_, (project, _))| !project.skip)
         .map(|(name, (project, origin))| {
             Ok((name, (project.render(config, &origin.config)?, origin)))
         })
@@ -1211,6 +1223,7 @@ mod tests {
         ComposeRequest::from_toml(
             "cache".to_string(),
             ComposeTomlConfig {
+                skip: false,
                 project_dir: std::env::temp_dir().join("mise-cache"),
                 files: vec![PathBuf::from("compose.yaml")],
                 env_files: vec![],

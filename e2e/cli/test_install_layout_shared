@@ -18,7 +18,7 @@ echo "=== the explicit backend finds the installation the shorthand made ==="
 assert_contains "mise install vfox:tiny@3.1.0 2>&1" "already installed"
 assert "mise where vfox:tiny@3.1.0" "$dir"
 assert "test \"\$(ls -d '$installs'/tiny-* | wc -l)\" -eq 1"
-assert_contains "cat '$dir/.mise-install.toml'" 'backend = "vfox:tiny"'
+assert_contains "cat '$(receipt_of "$dir")'" 'backend = "vfox:tiny"'
 
 echo "=== each spelling keeps its own version links ==="
 assert "readlink '$installs/tiny/3.1.0'" "../$name"

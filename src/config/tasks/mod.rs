@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 use super::config_roots::discover_monorepo_subdirs;
 use super::discovery::{
-    all_dirs, config_path_is_ignored, config_paths_in_dir, is_conf_d_folder_file,
+    all_dirs, all_dirs_from, config_path_is_ignored, config_paths_in_dir, is_conf_d_folder_file,
 };
 use super::global_config::{
     global_config_files, is_global_config, is_override_config, override_config_files,
@@ -135,14 +135,7 @@ impl Config {
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<Arc<BTreeMap<String, Task>>> {
-        let path_aliases = self.monorepo_path_aliases()?;
-        let expanded_ctx = ctx.map(|ctx| {
-            let mut ctx = ctx.clone();
-            for hint in &mut ctx.path_hints {
-                *hint = expand_monorepo_path_alias(hint, &path_aliases);
-            }
-            ctx
-        });
+        let expanded_ctx = self.expand_path_hints(ctx)?;
         // Use the entire context as cache key
         // Default context (None) becomes TaskLoadContext::default()
         let cache_key = expanded_ctx.clone().unwrap_or_default();
@@ -160,6 +153,39 @@ impl Config {
         let visible = tasks.visible.clone();
         self.tasks_cache.insert(cache_key, Arc::new(tasks));
         Ok(visible)
+    }
+
+    /// The tasks `mise run` finds in the directory this config is seen from (see
+    /// [`Config::seen_from`]). [`Config::tasks_with_context`] instead loads what the current
+    /// command sees, whichever config it is called on.
+    pub(crate) async fn tasks_seen_from_here(
+        self: &Arc<Self>,
+        ctx: Option<&crate::task::TaskLoadContext>,
+    ) -> Result<Arc<BTreeMap<String, Task>>> {
+        let ctx = self.expand_path_hints(ctx)?;
+        let cache_key = ctx.clone().unwrap_or_default();
+        if let Some(cached) = self.tasks_cache.get(&cache_key) {
+            return Ok(cached.visible.clone());
+        }
+        let loading = self.load_all_tasks_with_context(self.clone(), ctx.as_ref(), false);
+        let tasks = Box::pin(loading).await?;
+        let visible = tasks.visible.clone();
+        self.tasks_cache.insert(cache_key, Arc::new(tasks));
+        Ok(visible)
+    }
+
+    fn expand_path_hints(
+        &self,
+        ctx: Option<&crate::task::TaskLoadContext>,
+    ) -> Result<Option<crate::task::TaskLoadContext>> {
+        let path_aliases = self.monorepo_path_aliases()?;
+        Ok(ctx.map(|ctx| {
+            let mut ctx = ctx.clone();
+            for hint in &mut ctx.path_hints {
+                *hint = expand_monorepo_path_alias(hint, &path_aliases);
+            }
+            ctx
+        }))
     }
 
     /// Snapshot the completed task maps without holding a cache guard across trust checks.
@@ -701,7 +727,15 @@ async fn load_local_tasks_with_context(
         .as_deref()
         .map(|root| enclosing_monorepo_roots(&config.config_files, root))
         .unwrap_or_default();
-    for d in all_dirs()? {
+    let start_dirs = match config
+        .dir_view
+        .as_ref()
+        .and_then(|view| view.cwd.as_deref())
+    {
+        Some(cwd) => all_dirs_from(cwd)?,
+        None => all_dirs()?,
+    };
+    for d in start_dirs {
         if mise_util::testing::in_tests() && !d.starts_with(*dirs::HOME) {
             continue;
         }

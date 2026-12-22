@@ -39,7 +39,7 @@ const PREFIX_LEN: usize = ID_LEN + "/r".len();
 // An existing private directory is not by itself evidence that mise owns it.
 // Bind the default root to the data directory so a second mise installation
 // cannot delete the first one's store on implode.
-fn owned_by_mise(root: &Path, data: &Path) -> bool {
+pub(in crate::backend::nix_backend) fn owned_by_mise(root: &Path, data: &Path) -> bool {
     // A previous implode may have removed the data directory first.
     let data = match data.canonicalize() {
         Ok(path) => path,
@@ -55,7 +55,10 @@ fn owned_by_mise(root: &Path, data: &Path) -> bool {
 }
 
 // Another process can retire and recreate the path between open and lock.
-fn check_locked_directory(directory: &File, path: &Path) -> Result<()> {
+pub(in crate::backend::nix_backend) fn check_locked_directory(
+    directory: &File,
+    path: &Path,
+) -> Result<()> {
     let held = directory.metadata()?;
     let current = path.symlink_metadata()?;
     ensure!(

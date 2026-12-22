@@ -25,11 +25,18 @@ use crate::schema::refs;
         }
     ]
 }))]
+#[schemars(extend("anyOf" = [
+    {"required": ["program"]},
+    {"required": ["skip"], "properties": {"skip": {"const": true}}}
+]))]
 pub struct LaunchdTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// program path for ProgramArguments[0]
-    // Optional in the type, required by the schema. An `Option` field is optional to serde
-    // without `#[serde(default)]`, which would also stop schemars from marking it required.
-    #[schemars(required, length(min = 1), regex(pattern = r".*\S.*"))]
+    // Required by the schema unless the entry sets `skip`.
+    #[serde(default)]
+    #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
     pub program: Option<String>,
     /// additional ProgramArguments entries
     #[serde(default)]
