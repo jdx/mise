@@ -107,3 +107,14 @@ preset = "postgres"
 version = "18"
 port = 5433
 ```
+
+### `daemons.<name>.extends`
+
+```toml
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+```

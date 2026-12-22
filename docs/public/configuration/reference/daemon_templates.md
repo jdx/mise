@@ -8,3 +8,17 @@ Type: `table`, experimental
 Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.
 
 - `daemon_templates.<key>` (`table`)
+
+## Examples
+
+### `daemon_templates`
+
+```toml
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+ready_delay = 1
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+```
