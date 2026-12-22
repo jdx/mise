@@ -486,8 +486,13 @@ fn template_error_count() -> usize {
 /// Whether a template reads the `vars` of a config, rather than merely naming
 /// them in its text, as `~/.config/vars/{{ env.HOST }}` does.
 pub(crate) fn template_reads_vars(template: &str) -> bool {
-    static TAG: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").unwrap());
+    static TAG: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        // a quoted string may hold the closing delimiter
+        Regex::new(
+                r#"(?s)\{\{(?:"[^"]*"|'[^']*'|`[^`]*`|[^"'`])*?\}\}|\{%(?:"[^"]*"|'[^']*'|`[^`]*`|[^"'`])*?%\}"#,
+            )
+            .unwrap()
+    });
     static STRING: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r#""[^"]*"|'[^']*'|`[^`]*`"#).unwrap());
     static VARS: std::sync::LazyLock<Regex> =
@@ -519,18 +524,44 @@ thread_local! {
     /// Set while loading a declaration that a more local one replaces: what it
     /// cannot render neither fails a command nor makes the configuration invalid.
     static REPLACED_DECLARATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a declaration that is left out because its destination is not
+    /// known yet. It still replaces the broader declarations of its key.
+    static UNKNOWN_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set while loading a configuration that is not in effect yet.
     static INCOMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static KEEP_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEEP_FAILED_SOURCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Load declarations with every `source` as written, for a caller that only
-/// needs to know which targets they claim, whether or not the sources render.
-pub(crate) fn keeping_source_templates<T>(load: impl FnOnce() -> T) -> T {
-    let before = KEEP_SOURCE_TEMPLATES.replace(true);
+/// Load declarations without leaving out one whose `source` does not render,
+/// for a caller that only needs to know which targets are claimed. Sources
+/// that do render are used as usual.
+pub(crate) fn keeping_failed_sources<T>(load: impl FnOnce() -> T) -> T {
+    let before = KEEP_FAILED_SOURCES.replace(true);
     let loaded = load();
-    KEEP_SOURCE_TEMPLATES.set(before);
+    KEEP_FAILED_SOURCES.set(before);
     loaded
+}
+
+/// Load declarations with templated sources treated as errors, for
+/// `mise oci build` without `--include-global`: a template can read the build
+/// host, and would choose what goes into a shareable image.
+pub fn refusing_source_templates<T>(load: impl FnOnce() -> T) -> T {
+    let before = REFUSE_SOURCE_TEMPLATES.replace(true);
+    let loaded = load();
+    REFUSE_SOURCE_TEMPLATES.set(before);
+    loaded
+}
+
+/// What stands for a `source` template that is not rendered. It names no file,
+/// and must not be expanded as a glob, which would drop the declaration.
+fn unrendered_source(source: &str) -> String {
+    if is_glob_pattern(Path::new(source)) {
+        "{{ unrendered }}".to_string()
+    } else {
+        source.to_string()
+    }
 }
 
 /// The requests of a configuration that is not in effect yet. Its `vars` are
@@ -539,7 +570,9 @@ pub(crate) fn keeping_source_templates<T>(load: impl FnOnce() -> T) -> T {
 /// `target` reads them is left out.
 pub(crate) fn files_from_incoming_config_files(config_files: &ConfigMap) -> Vec<FileRequest> {
     INCOMING.set(true);
-    let requests = keeping_source_templates(|| files_from_config_files(config_files));
+    KEEP_SOURCE_TEMPLATES.set(true);
+    let requests = files_from_config_files(config_files);
+    KEEP_SOURCE_TEMPLATES.set(false);
     INCOMING.set(false);
     requests
 }
@@ -610,14 +643,27 @@ pub(crate) fn render_source(
     origin: &ResourceOrigin,
     vars: &PathVars,
 ) -> Result<String> {
-    if !mise_util::tera::contains_template_syntax(source) || KEEP_SOURCE_TEMPLATES.get() {
+    if !mise_util::tera::contains_template_syntax(source) {
         return Ok(source.to_string());
     }
-    let rendered = render_path_template("source", source, origin, vars)?;
-    if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
-        bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+    if KEEP_SOURCE_TEMPLATES.get() {
+        return Ok(unrendered_source(source));
     }
-    Ok(rendered)
+    if REFUSE_SOURCE_TEMPLATES.get() {
+        bail!(
+            "source {source:?} is a template, which `mise oci build` renders only with --include-global"
+        );
+    }
+    let rendered = render_path_template("source", source, origin, vars).and_then(|rendered| {
+        if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
+            bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+        }
+        Ok(rendered)
+    });
+    match rendered {
+        Err(_) if KEEP_FAILED_SOURCES.get() => Ok(unrendered_source(source)),
+        rendered => rendered,
+    }
 }
 
 /// Render a path template named `what` in messages.
@@ -1256,7 +1302,8 @@ fn source_unavailable(req: &FileRequest) -> bool {
 /// directory shape, rather than reserving its target as a single leaf.
 fn unresolved_directory(req: &FileRequest) -> bool {
     source_unavailable(req)
-        && (req.mode == FileMode::SymlinkEach || req.mode == FileMode::Copy && group_tree(req))
+        && (req.mode == FileMode::SymlinkEach
+            || req.mode == FileMode::Copy && (group_tree(req) || has_unrendered_source(req)))
 }
 
 /// A missing source reserves its target as one leaf, which collides with
@@ -1703,12 +1750,15 @@ fn files_from_config_files_with_tracking_roots(
                     REPLACED_DECLARATION.set(replaced);
                     merge_file_entry(key.clone(), entry, base, &origin, &vars, &mut requests);
                     REPLACED_DECLARATION.set(false);
-                    if !replaced && (!requests.is_empty() || template_error_count() > errors) {
+                    let unknown = UNKNOWN_DESTINATION.replace(false);
+                    if !replaced
+                        && (unknown || !requests.is_empty() || template_error_count() > errors)
+                    {
                         declared_targets.insert(destination);
                     }
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
-                    if !requests.is_empty() {
+                    if unknown || !requests.is_empty() {
                         let (_, has_override) = destination_declarations
                             .entry(resolve_target_arg(&key))
                             .or_insert((path, false));
@@ -2376,6 +2426,7 @@ fn merge_file_entry(
                 .and_then(|v| v.target.as_deref());
             // where this deploys depends on vars that are not in effect yet
             if target.is_some_and(unknown_until_in_effect) {
+                UNKNOWN_DESTINATION.set(true);
                 return;
             }
             match target
@@ -12553,6 +12604,8 @@ source = "oldrc""#,
             ("~/.config/vars/{{ env.MISSING }}", false),
             ("~/{{ env.vars }}", false),
             ("~/{{ get_env(name='vars') }}", false),
+            ("~/{{ '}}' ~ vars.theme }}", true),
+            ("~/it's/{{ vars.theme }}/o'k", true),
         ] {
             assert_eq!(template_reads_vars(template), reads, "{template}");
         }

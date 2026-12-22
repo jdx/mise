@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# A project-only image chooses its dotfiles with the project's own vars.
+# Path templates of a project-only image cannot choose what goes into it.
 export MISE_EXPERIMENTAL=1
 
 mkdir -p "$MISE_CONFIG_DIR" files
 echo project >files/project
-cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF2'
+cat >mise.toml <<'EOF2'
 [vars]
 name = "project"
-EOF2
-cat >mise.toml <<'EOF2'
+
 [dotfiles]
 "~/.themed" = { source = "files/{{ vars.name }}", mode = "copy" }
 EOF2
-assert_fail_contains "mise oci build --from scratch --no-mise -o out" "vars.name"
+assert_fail_contains "mise oci build --from scratch --no-mise -o out" "only with --include-global"
+assert_succeed "mise oci build --include-global --from scratch --no-mise -o out2"
 
-cat >>mise.toml <<'EOF2'
-
+cat >mise.toml <<'EOF2'
 [vars]
 name = "project"
+
+[dotfiles]
+"~/.themed" = { source = "files/project", mode = "copy", variants = [{ default = true, target = "~/{{ vars.name }}" }] }
 EOF2
-assert_succeed "mise oci build --from scratch --no-mise -o out2"
+assert_fail_contains "mise oci build --from scratch --no-mise -o out3" "vars"

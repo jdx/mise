@@ -130,6 +130,22 @@ assert_succeed "mise bootstrap mise-shell-activate apply --yes"
 assert_fail "test -e ~/.zshrc"
 assert_fail "test -e ~/.bashrc"
 
+# a source pattern claims its startup file whether or not it renders
+mkdir -p "$repo/rc/dark"
+printf 'rc\n' >"$repo/rc/dark/zshrc"
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[bootstrap.mise_shell_activate]
+zshrc = true
+bashrc = true
+
+[dotfiles]
+"~/.zshrc" = { source = "$repo/rc/{{ vars.theme }}/*", mode = "copy" }
+"~/.bashrc" = { source = "$repo/rc/{{ vars.nope }}/*", mode = "copy" }
+EOF
+assert_succeed "mise bootstrap mise-shell-activate apply --yes"
+assert_fail "test -e ~/.zshrc"
+assert_fail "test -e ~/.bashrc"
+
 # a target that only names "vars" in its path warns and is skipped, as before
 cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
 [dotfiles]
