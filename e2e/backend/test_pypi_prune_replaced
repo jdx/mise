@@ -54,6 +54,8 @@ printf '{"schema_version":1,"entries":{"python":{"install_path":"%s","display":"
   "$python313" >"$MISE_STATE_DIR/tool-purgatory.json"
 assert_succeed "mise ls"
 assert_directory_exists "$python313"
+# The cleanup ran and put it off, rather than not running at all.
+assert_not_contains "cat '$MISE_STATE_DIR/tool-purgatory.json'" '"remove_after": 0'
 rm -f "$MISE_STATE_DIR/tool-purgatory.json"
 # Declining the old environment at the prompt keeps its Python too, even when the
 # Python's removal is confirmed. The prompts come in tool order: cowsay, Python.
