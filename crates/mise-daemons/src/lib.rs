@@ -14,6 +14,7 @@ pub mod providers;
 pub mod providers_nats;
 pub mod prune;
 pub mod runtime;
+mod templates;
 pub mod urls;
 
 use eyre::{Result, bail};
@@ -330,6 +331,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // A nearer config replaces a same-name daemon outright, so the winning
     // declaration's root is not the only project that declared that name.
     let mut declared_in: IndexMap<String, Vec<PathBuf>> = IndexMap::new();
+    let templates = templates::Templates::collect(files, available);
     for cf in files.values().rev() {
         let entries = cf.daemon_declarations();
         let file_settings = cf.daemon_settings();
@@ -369,6 +371,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             }
         }
         for (name, declaration) in entries {
+            let (declaration, _) = templates.apply(&name, &root, declaration)?;
             let roots = declared_in.entry(name.clone()).or_default();
             if !roots.contains(&root) {
                 roots.push(root.clone());
@@ -418,6 +421,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 &spec,
                 &source,
                 &root,
+                &templates.global(),
                 &mut set.namespaces,
                 &mut state,
             ) {
@@ -1493,6 +1497,7 @@ fn import(
     spec: &Import,
     source: &Path,
     root: &Path,
+    global_templates: &templates::Templates,
     namespaces: &mut IndexMap<PathBuf, String>,
     state: &mut LoadState,
 ) -> Result<(String, Daemon, Vec<PathBuf>)> {
@@ -1542,6 +1547,8 @@ fn import(
     // the same way here as it will when this root is prepared.
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut available: Vec<String> = Vec::new();
+    // The referenced project's templates, over those of global config.
+    let mut templates = global_templates.clone();
     for path in &paths {
         // Require trust that already exists rather than letting the parse
         // establish it. `mise x`, `mise run`, `mise install`, `mise watch` and
@@ -1569,6 +1576,7 @@ fn import(
             continue;
         }
         let cf = host::parse_config_file(path)?;
+        templates.add(cf.as_ref());
         // Ask the same question `load` asks. `project_root` is the config root
         // narrowed to project scope, and the walk above reaches the home
         // directory, so a global config can appear in a referenced project's
@@ -1607,6 +1615,13 @@ fn import(
             }
         );
     };
+    let (declaration, template_source) = templates.apply(remote_name, &remote_root, declaration)?;
+    let mut paths = paths;
+    if let Some(source) = template_source
+        && !paths.contains(&source)
+    {
+        paths.push(source);
+    }
     if let Declaration::Definition(table) = &declaration
         && table.contains_key("project")
     {
@@ -3086,6 +3101,78 @@ mod tests {
             set.namespace_for(&root),
             Some(runtime::namespace(&root).unwrap().as_str())
         );
+    }
+
+    #[test]
+    fn a_template_gives_each_project_its_own_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = host::global_config_path();
+        let template = "[daemon_templates.redis]\nimage = 'redis:7'\nport = { auto = true, base = 26379 }\ncontainer_port = 6379\nproxy = false\nurl = 'redis://127.0.0.1:{{ port }}'\nenv = { A = 'template', B = 'template' }\n";
+        let config = files(&[
+            (global.to_str().unwrap(), template),
+            (
+                tmp.path().join("one").join("mise.toml").to_str().unwrap(),
+                "[daemons.redis]\nextends = 'redis'\n",
+            ),
+            (
+                tmp.path().join("two").join("mise.toml").to_str().unwrap(),
+                "[daemons.cache]\nextends = 'redis'\nport = 7000\nenv = { B = 'own' }\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        let (redis, cache) = (&set.daemons["redis"], &set.daemons["cache"]);
+        assert_eq!(redis.root, tmp.path().join("one"));
+        assert_eq!(cache.root, tmp.path().join("two"));
+        assert_eq!(cache.port.unwrap().port, 7000);
+        assert_eq!(cache.exports["CACHE_URL"], "redis://127.0.0.1:7000");
+        assert_eq!(cache.table["env"]["A"].as_str(), Some("template"));
+        assert_eq!(cache.table["env"]["B"].as_str(), Some("own"));
+        assert_eq!(redis.table["env"]["B"].as_str(), Some("template"));
+        assert!(!cache.table.contains_key("extends"));
+    }
+
+    #[test]
+    fn a_nearer_template_wins_and_a_child_template_stays_in_the_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("mise.toml");
+        let child = tmp.path().join("app").join("mise.toml");
+        // Highest precedence first, as a config map is.
+        let config = files(&[
+            (
+                child.to_str().unwrap(),
+                "[daemon_templates.svc]\nrun = 'child'\n[daemons.web]\nextends = 'svc'\n",
+            ),
+            (
+                parent.to_str().unwrap(),
+                "[daemon_templates.svc]\nrun = 'parent'\n[daemons.api]\nextends = 'svc'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["web"].table["run"].as_str(), Some("child"));
+        assert_eq!(set.daemons["api"].table["run"].as_str(), Some("parent"));
+    }
+
+    #[test]
+    fn a_template_that_cannot_be_applied_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        for (body, expected) in [
+            (
+                "[daemons.a]\nextends = 'nope'\n",
+                "is not a daemon template",
+            ),
+            (
+                "[daemon_templates.a]\nextends = 'b'\n[daemons.a]\nextends = 'a'\n",
+                "cannot extend another template",
+            ),
+            (
+                "[daemons.a]\nextends = 1\n",
+                "must be the name of a daemon template",
+            ),
+        ] {
+            let err = load(&files(&[(path.to_str().unwrap(), body)])).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 
     #[test]

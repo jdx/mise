@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# `[daemon_templates]`: a daemon declared once in the global config, of which
+# every project that `extends` it gets an instance of its own.
+
+export MISE_OFFLINE=1
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_templates.cache]
+preset = "redis"
+version = "8"
+port = 7000
+TOML
+
+mkdir -p "$HOME/shop" "$HOME/blog"
+cat >"$HOME/shop/mise.toml" <<'TOML'
+[daemons.cache]
+extends = "cache"
+TOML
+cat >"$HOME/blog/mise.toml" <<'TOML'
+[daemons.cache]
+extends = "cache"
+port = 7100
+TOML
+
+cd "$HOME/shop" || exit 1
+assert_contains "mise env -s bash" 'redis://127.0.0.1:7000'
+assert_contains "mise daemons ls --json" '"preset": "redis"'
+assert_contains "mise daemons ls --json" 'shop'
+
+cd "$HOME/blog" || exit 1
+assert_contains "mise env -s bash" 'redis://127.0.0.1:7100'
+assert_contains "mise daemons ls --json" 'blog'
+assert_not_contains "mise daemons ls --json" 'shop'
+
+cat >mise.toml <<'TOML'
+[daemons.cache]
+extends = "missing"
+TOML
+assert_fail_contains "mise daemons ls 2>&1" 'which is not a daemon template'

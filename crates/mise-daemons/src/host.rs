@@ -21,6 +21,7 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn daemon_settings(&self) -> Option<DaemonSettings>;
     fn daemon_group_declarations(&self) -> IndexMap<String, GroupDeclaration>;
     fn daemon_providers(&self) -> IndexMap<String, toml::Table>;
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table>;
 }
 
 /// The config files of one configuration root, highest precedence first.

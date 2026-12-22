@@ -332,6 +332,7 @@ export const values: Record<string, string> = {
     '{ "org.opencontainers.image.source" = "https://github.com/my-org/my-app" }',
   "oci.labels.<key>": '"https://github.com/my-org/my-app"',
   "daemon_groups.<name>.daemons": '["postgres", "redis"]',
+  "daemons.<name>.extends": '"redis"',
   "daemons_settings.namespace": '"my-app"',
   "daemons_settings.namespace_per_worktree": "false",
   "daemons.<name>.init": '"createdb app || true"',
@@ -753,6 +754,8 @@ export function candidates(path: string): string[] {
     add(p.replace(/\.platforms?\.<key>\./, "."));
     add(wild.replace(/\.platforms?\.<key>\./, "."));
     add(p.replace(/^daemon_providers\.<name>\./, "daemons.<name>."));
+    // a daemon template holds the keys of a daemon
+    add(p.replace(/^daemon_templates\.<name>\./, "daemons.<name>."));
     // every bootstrap phase has the same hooks, and every shell the same options
     add(p.replace(/^(bootstrap\.hooks\.)[a-z_-]+/, "$1<phase>"));
     add(p.replace(/^(bootstrap\.mise_shell_activate\.)[a-z_]+/, "$1<shell>"));

@@ -113,6 +113,8 @@ struct Tables {
     daemon_groups: IndexMap<String, GroupDeclaration>,
     #[serde(default)]
     daemon_providers: IndexMap<String, toml::Table>,
+    #[serde(default)]
+    daemon_templates: IndexMap<String, toml::Table>,
 }
 
 #[derive(Debug)]
@@ -151,5 +153,8 @@ impl ConfigFileView for DeclaredFile {
     }
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
         self.tables.daemon_providers.clone()
+    }
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.tables.daemon_templates.clone()
     }
 }

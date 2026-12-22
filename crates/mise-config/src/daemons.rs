@@ -194,7 +194,22 @@ pub enum DaemonDecl {
     Container(Box<DaemonContainerDecl>),
     Project(DaemonProjectDecl),
     Provider(DaemonProviderRefDecl),
+    Extends(DaemonExtendsDecl),
 }
+
+// The other keys are whatever the template leaves to the daemon, or overrides.
+/// A daemon that takes its declaration from `[daemon_templates]`. Its other keys replace the template's; `env`, `options` and `ports` are merged by key.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = true))]
+pub struct DaemonExtendsDecl {
+    /// Name of the daemon template.
+    pub extends: String,
+}
+
+/// Any keys of a daemon declaration, to be completed or overridden by the daemons that extend it. A template cannot extend another one.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = true, "not" = {"required": ["extends"]}))]
+pub struct DaemonTemplateDecl {}
 
 // Extra keys are forwarded to pitchfork, so the table is open.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -207,7 +222,8 @@ pub enum DaemonDecl {
         {"required": ["args"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]}
+        {"required": ["resource"]},
+        {"required": ["extends"]}
     ]}
 ))]
 pub struct DaemonCommandDecl {
@@ -249,7 +265,8 @@ pub struct DaemonCommandDecl {
         {"required": ["project"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]}
+        {"required": ["resource"]},
+        {"required": ["extends"]}
     ]}
 ))]
 pub struct DaemonTaskDecl {
@@ -293,7 +310,8 @@ pub struct DaemonTaskDecl {
         {"required": ["args"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]}
+        {"required": ["resource"]},
+        {"required": ["extends"]}
     ]}
 ))]
 pub struct DaemonPresetDecl {
@@ -395,7 +413,8 @@ pub struct DaemonContainerPortTable {
         {"required": ["task"]},
         {"required": ["args"]},
         {"required": ["provider"]},
-        {"required": ["resource"]}
+        {"required": ["resource"]},
+        {"required": ["extends"]}
     ]}
 ))]
 pub struct DaemonContainerDecl {

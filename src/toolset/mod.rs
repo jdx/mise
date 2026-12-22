@@ -1339,9 +1339,27 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
+        // A daemon can extend a template from a config above it or a global one.
+        let mut available: Vec<_> = project
+            .iter()
+            .chain(
+                config
+                    .config_files
+                    .iter()
+                    .filter(|(path, _)| !project.contains_key(*path)),
+            )
+            .map(|(path, cf)| (path.clone(), cf.clone()))
+            .collect();
+        available.sort_by_cached_key(|(path, _)| {
+            let global = crate::config::is_global_config(path);
+            let root = crate::config::config_file::config_root::config_root(path);
+            let depth = root.components().count();
+            (global, std::cmp::Reverse(depth))
+        });
+        let available = available.into_iter().collect();
         // As with a tool version that no longer parses, daemons that no longer load,
         // such as ones selecting a removed provider, are that project's problem.
-        if let Err(err) = crate::daemons::glue::load_among(&files, &config.config_files)
+        if let Err(err) = crate::daemons::glue::load_among(&files, &available)
             .and_then(|daemons| daemons.add_tool_requests(&mut requests))
         {
             crate::config::report_tracked_config_error(&path, &err);

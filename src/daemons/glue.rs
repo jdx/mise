@@ -560,6 +560,9 @@ impl super::host::ConfigFileView for FileView {
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
         self.0.daemon_providers()
     }
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.0.daemon_templates()
+    }
 }
 
 /// Convert mise's config files to the view the daemon modules take.

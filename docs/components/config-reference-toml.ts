@@ -33,6 +33,7 @@ const examples: Record<string, string> = {
   completions: "kubectl",
   daemons: "postgres",
   daemon_groups: "backend",
+  daemon_templates: "redis",
   daemon_providers: "postgres",
   dotfiles: "~/.gitconfig",
   dotfile_groups: "nvim",

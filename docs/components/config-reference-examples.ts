@@ -1235,6 +1235,23 @@ port = 5433
 run = "exec npm run dev"
 port = { auto = true, base = 3000 }   # a different port in each worktree
 `,
+  daemon_templates: toml`
+[daemon_templates.redis]
+image = "redis:7"
+port = { auto = true, base = 6379 }
+container_port = 6379
+
+[daemons.redis]
+extends = "redis"
+`,
+  "daemons.<name>.extends": toml`
+[daemon_templates.web]
+run = "exec npm run dev"
+
+[daemons.api]
+extends = "web"
+port = 3000
+`,
   daemon_groups: toml`
 [daemons]
 postgres = "18"

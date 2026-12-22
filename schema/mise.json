@@ -13427,6 +13427,9 @@
                 },
                 {
                   "required": ["resource"]
+                },
+                {
+                  "required": ["extends"]
                 }
               ]
             }
@@ -13558,6 +13561,9 @@
                 },
                 {
                   "required": ["resource"]
+                },
+                {
+                  "required": ["extends"]
                 }
               ]
             }
@@ -13670,6 +13676,9 @@
                 },
                 {
                   "required": ["resource"]
+                },
+                {
+                  "required": ["extends"]
                 }
               ]
             }
@@ -13832,6 +13841,9 @@
                 },
                 {
                   "required": ["resource"]
+                },
+                {
+                  "required": ["extends"]
                 }
               ]
             }
@@ -13867,6 +13879,18 @@
               }
             },
             "required": ["provider"]
+          },
+          {
+            "type": "object",
+            "description": "A daemon that takes its declaration from `[daemon_templates]`. Its other keys replace the template's; `env`, `options` and `ports` are merged by key.",
+            "properties": {
+              "extends": {
+                "type": "string",
+                "description": "Name of the daemon template."
+              }
+            },
+            "required": ["extends"],
+            "additionalProperties": true
           }
         ]
       }
@@ -13986,6 +14010,21 @@
       },
       "propertyNames": {
         "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+      }
+    },
+    "daemon_templates": {
+      "type": "object",
+      "description": "[experimental] Daemon declarations that a daemon takes with `extends`, such as a container shared by several projects. The daemon that extends one belongs to the project that declares the daemon.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "Any keys of a daemon declaration, to be completed or overridden by the daemons that extend it. A template cannot extend another one.",
+        "additionalProperties": true,
+        "not": {
+          "required": ["extends"]
+        }
+      },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_.-]+$"
       }
     },
     "daemons_settings": {
