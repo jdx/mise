@@ -774,53 +774,53 @@ url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.4/lua
 url_api = "https://api.github.com/repos/LuaLS/lua-language-server/releases/assets/873951861"
 
 [[tools.mr-boxington]]
-version = "2.4.0"
+version = "2.5.1"
 backend = "packslip:github.com/jdx/mr-boxington"
 specifiers = ["latest"]
 
 [tools.mr-boxington."platforms.linux-arm64"]
-checksum = "sha256:401330424f59896e3cd7befb63e10c01dda131eac70c9aea172be446da05a5a3"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:3c8bf0ceebbc380778d527afbb5cb2b98d99edad244767577ab191df7e960473"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-arm64-musl"]
-checksum = "sha256:4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:19e6b442fc5764d9c18f5df81c12320b4e9043feef95f23dfc375dfb16819472"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64"]
-checksum = "sha256:82b84e9aff361d21a7285358d9bc311b8967705e335102de8b003b6d68fdef72"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:c5251eafab3ca19d00d87649a7948b38365a346b7531930b1b47ed9abf416f4b"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-baseline"]
-checksum = "sha256:82b84e9aff361d21a7285358d9bc311b8967705e335102de8b003b6d68fdef72"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:c5251eafab3ca19d00d87649a7948b38365a346b7531930b1b47ed9abf416f4b"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-musl"]
-checksum = "sha256:882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:a150274516d2e5acc7ae4b5238c728ba669bc2cabe59bc55278cf2c06134ec22"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:a150274516d2e5acc7ae4b5238c728ba669bc2cabe59bc55278cf2c06134ec22"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.macos-arm64"]
-checksum = "sha256:0e666dbad163e381c0be7e39170ed3bd8f132f284dfb064bcb0a68ecb6b975c8"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-apple-darwin.tar.gz"
+checksum = "sha256:26b5f4472faa71fa61f31fe9757d246e66361fac634b9caeec91025d76e1a612"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-aarch64-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.windows-x64"]
-checksum = "sha256:0a2b7dab07dc790fd3eaa6bdd3cc8d854616775265b0b473dacf65b7f13a5f4b"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:a8ff53d3d4245ebfac9100ca0dc8baa97a85f75c0fd56d975ea853f3613f905c"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.windows-x64-baseline"]
-checksum = "sha256:0a2b7dab07dc790fd3eaa6bdd3cc8d854616775265b0b473dacf65b7f13a5f4b"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:a8ff53d3d4245ebfac9100ca0dc8baa97a85f75c0fd56d975ea853f3613f905c"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [[tools.node]]
@@ -1287,53 +1287,53 @@ url_api = "https://api.github.com/repos/tombi-toml/tombi/releases/assets/8560609
 provenance = "github-attestations"
 
 [[tools.usage]]
-version = "7.6.1"
+version = "7.7.0"
 backend = "packslip:github.com/jdx/usage"
 specifiers = ["latest"]
 
 [tools.usage."platforms.linux-arm64"]
-checksum = "sha256:e06bc65fb2df18fe2cca37e3d5d572eb4fc233e3f32dbcb9f58e1cdcc9193f03"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:93f0e6ada569430a11e9a5a9be812968dc3ee78f00c41a2d0e8a6ae39a2b82b7"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-arm64-musl"]
-checksum = "sha256:e55955fb820ea2a0b4b41b0364251b1e61ef1363388da82485e77cede9c8d5b9"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:626087d6068df6d86e0d2eb5b29b733cc68d5121c307827ef1bc5dbfd02f6443"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64"]
-checksum = "sha256:a2d104b85ae5cfd95b544b301ed37f6e6222fa33327447c333c23af7e3a52f5d"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:0f07db353ff24d79c76826f12ab6e9e46cb87fc38788de7d3f005dd68acfe2af"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-baseline"]
-checksum = "sha256:a2d104b85ae5cfd95b544b301ed37f6e6222fa33327447c333c23af7e3a52f5d"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:0f07db353ff24d79c76826f12ab6e9e46cb87fc38788de7d3f005dd68acfe2af"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-musl"]
-checksum = "sha256:815761db2bfb98551f3ab9615d91524efa3f2d7b3404717a1f2d82e5f1c0c8f5"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:22c86a27800d94914d018d8262bf31ef5a03bfd8bc23a5f8307d155a1c912de1"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:815761db2bfb98551f3ab9615d91524efa3f2d7b3404717a1f2d82e5f1c0c8f5"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:22c86a27800d94914d018d8262bf31ef5a03bfd8bc23a5f8307d155a1c912de1"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.macos-arm64"]
-checksum = "sha256:40e56f0eaccb34d369d45dd576e0c3eccfd1a1f9aae0272403610c530df879a2"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-universal-apple-darwin.tar.gz"
+checksum = "sha256:b18e2716adeae3a2ce0422fef00b5acc304ef1d963f0239548c83bce55e25147"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-universal-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.windows-x64"]
-checksum = "sha256:385c960cb8bdad7d4db4716ffbefb99129e70d376fa54f3ca998794c1d455937"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:025d931cae3f68a4b21327c5c444cf607c355d74fac6d66ce66f9085dd59ceeb"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.windows-x64-baseline"]
-checksum = "sha256:385c960cb8bdad7d4db4716ffbefb99129e70d376fa54f3ca998794c1d455937"
-url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:025d931cae3f68a4b21327c5c444cf607c355d74fac6d66ce66f9085dd59ceeb"
+url = "https://github.com/jdx/usage/releases/download/v7.7.0/usage-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [[tools.wait-for-gh-rate-limit]]

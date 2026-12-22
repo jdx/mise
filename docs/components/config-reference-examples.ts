@@ -1213,6 +1213,23 @@ postgres = "18"
 run = "exec npm run dev"
 port = 3000
 `,
+  daemon_templates: toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+ready_delay = 1
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
+  "daemons.<name>.extends": toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
   "daemons.<name>.run": toml`
 [daemons.api]
 run = "exec npm run dev"

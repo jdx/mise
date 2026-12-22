@@ -14,6 +14,7 @@ pub mod providers;
 pub mod providers_nats;
 pub mod prune;
 pub mod runtime;
+mod templates;
 pub mod urls;
 
 use eyre::{Result, bail};
@@ -315,6 +316,54 @@ fn provider_files(files: &ConfigMap, available: &ConfigMap) -> ConfigMap {
         .collect()
 }
 
+/// The templates the daemons of `files` can see. [`templates::Templates::expand`]
+/// narrows them to each daemon's own project and parents, so all of `available`
+/// goes in. A file outside `available`, such as a tracked config of another
+/// project, brings the trusted config files of its own directory and parents.
+fn templates_among(files: &ConfigMap, available: &ConfigMap) -> templates::Templates {
+    let mut templates = templates::Templates::default();
+    for cf in available.values().rev() {
+        templates.add(cf.as_ref());
+    }
+    let mut seen: std::collections::HashSet<PathBuf> = available.keys().cloned().collect();
+    for (path, cf) in files.iter().rev() {
+        if seen.contains(path) {
+            continue;
+        }
+        let extends = cf
+            .daemon_declarations()
+            .values()
+            .any(|d| matches!(d, Declaration::Definition(table) if table.contains_key("extends")));
+        if extends && !host::safe_mode() {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let hierarchy = hierarchy_config_paths(&root).unwrap_or_else(|err| {
+                debug!("daemon templates above {}: {err:#}", root.display());
+                vec![]
+            });
+            // Lowest precedence first, so `files` keep their place among their neighbors.
+            for other in hierarchy {
+                if !seen.insert(other.clone()) {
+                    continue;
+                }
+                if let Some(cf) = files.get(&other) {
+                    templates.add(cf.as_ref());
+                } else if other.extension().is_some_and(|ext| ext == "toml")
+                    && host::is_path_trusted(&other)
+                {
+                    match host::parse_config_file(&other) {
+                        Ok(cf) => templates.add(cf.as_ref()),
+                        Err(err) => debug!("daemon templates in {}: {err:#}", other.display()),
+                    }
+                }
+            }
+        }
+        if seen.insert(path.clone()) {
+            templates.add(cf.as_ref());
+        }
+    }
+    templates
+}
+
 pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
     load_among(files, files)
 }
@@ -324,6 +373,8 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// is declared in global config, so the global files in `available` define the
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
+    let provider_files = provider_files(files, available);
+    let templates = templates_among(files, available);
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -393,8 +444,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             Declaration::Preset(_) => None,
         })
         .collect();
-    let providers =
-        providers::load_selected(&provider_files(files, available), Some(&provider_names))?;
+    let providers = providers::load_selected(&provider_files, Some(&provider_names))?;
     let mut set = DaemonSet::default();
     // IDs of the `main_checkout` daemons the main checkout runs for this one.
     let mut shared = std::collections::BTreeSet::new();
@@ -405,6 +455,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     let mut state = LoadState::default();
     for (name, (declaration, source, root)) in declarations {
         validate_name("daemon", &name)?;
+        let declaration = templates.expand(&name, declaration, &root)?;
         let spec = match &declaration {
             Declaration::Definition(table) if table.contains_key("project") => {
                 Some(parse_import(&name, table.clone())?)
@@ -420,6 +471,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 &root,
                 &mut set.namespaces,
                 &mut state,
+                &templates,
             ) {
                 Ok(imported) => imported,
                 Err(err) => {
@@ -963,7 +1015,7 @@ fn build(
     // never sees them.
     wants_main_checkout(name, &table)?;
     table.remove("main_checkout");
-    let init = take_init(&mut table, name)?;
+    let mut init = take_init(&mut table, name)?;
     let task = take_string(&mut table, "task")?;
     let args = take_args(&mut table, name)?;
     // `image` makes this a container daemon: mise writes its `run` below.
@@ -1132,7 +1184,8 @@ fn build(
             runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
-        container::render_probes(name, &mut table, &built.probe_vars)?;
+        container::render_init(name, &mut init, &built.template_vars)?;
+        container::render_probes(name, &mut table, &built.template_vars)?;
         table.insert("run".into(), toml::Value::String(built.run));
         // pitchfork stops after 5s by default, in the middle of `<runtime> stop`.
         table
@@ -1526,6 +1579,7 @@ fn import(
     root: &Path,
     namespaces: &mut IndexMap<PathBuf, String>,
     state: &mut LoadState,
+    templates: &templates::Templates,
 ) -> Result<(String, Daemon, Vec<PathBuf>)> {
     let Import {
         project,
@@ -1573,6 +1627,7 @@ fn import(
     // the same way here as it will when this root is prepared.
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut available: Vec<String> = Vec::new();
+    let mut templates = templates.global();
     for path in &paths {
         // Require trust that already exists rather than letting the parse
         // establish it. `mise x`, `mise run`, `mise install`, `mise watch` and
@@ -1600,6 +1655,7 @@ fn import(
             continue;
         }
         let cf = host::parse_config_file(path)?;
+        templates.add(cf.as_ref());
         // Ask the same question `load` asks. `project_root` is the config root
         // narrowed to project scope, and the walk above reaches the home
         // directory, so a global config can appear in a referenced project's
@@ -1638,6 +1694,7 @@ fn import(
             }
         );
     };
+    let declaration = templates.expand(remote_name, declaration, &remote_root)?;
     if let Declaration::Definition(table) = &declaration
         && table.contains_key("project")
     {
@@ -2474,6 +2531,51 @@ mod tests {
                 (path, cf)
             })
             .collect()
+    }
+
+    #[test]
+    fn scoped_loads_see_the_templates_of_their_own_project_and_parents() {
+        // A sibling config of the current project that is not itself being read.
+        let available = files(&[
+            (
+                "/project/mise.local.toml",
+                "[daemon_templates.base]\nrun = 'local'\n",
+            ),
+            ("/project/mise.toml", "[daemons.web]\nextends = 'base'\n"),
+        ]);
+        let scoped: ConfigMap = available
+            .iter()
+            .filter(|(path, _)| path.ends_with("mise.toml"))
+            .map(|(path, cf)| (path.clone(), cf.clone()))
+            .collect();
+        let set = load_among(&scoped, &available).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("local")
+        );
+
+        // Another project's tracked config, read with nothing of its own loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[daemon_templates.base]\nrun = 'parent'\n",
+        )
+        .unwrap();
+        let path = app.join("mise.toml");
+        let tracked = files(&[(path.to_str().unwrap(), "[daemons.web]\nextends = 'base'\n")]);
+        assert!(load_among(&tracked, &ConfigMap::new()).is_err());
+        crate::test_host::trust(dir.path());
+        let set = load_among(&tracked, &ConfigMap::new()).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("parent")
+        );
     }
 
     #[test]
