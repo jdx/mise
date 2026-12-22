@@ -118,7 +118,7 @@ impl Trust {
             self.config_filenames = config::trust_config_filenames().await;
         }
         if self.show {
-            return self.show();
+            return self.show().await;
         }
         if self.worktrees {
             self.worktrees()
@@ -1282,7 +1282,7 @@ impl Trust {
             .collect()
     }
 
-    fn show(&self) -> Result<()> {
+    async fn show(&self) -> Result<()> {
         let paths: Vec<PathBuf> = config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
@@ -1313,7 +1313,13 @@ impl Trust {
             if trusted {
                 miseprintln!("{dp}: trusted");
             } else {
-                miseprintln!("{dp}: untrusted");
+                // `mise trust` would change nothing about how such a config loads.
+                let note = if config_file::root_loads_without_trust(&root, &paths).await {
+                    " (trust not needed)"
+                } else {
+                    ""
+                };
+                miseprintln!("{dp}: untrusted{note}");
                 // A file in an untrusted root can be trusted by itself, as one mise wrote is.
                 for file in paths.iter().filter(|p| {
                     **p != root && config_trust_root(p) == root && config_file::is_path_trusted(p)

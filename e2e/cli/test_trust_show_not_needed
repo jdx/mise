@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# `mise trust --show` says when an untrusted config loads without trust.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p plain env tools templated/mise-tasks static/mise-tasks ignored
+printf '[tools]\njq = "1"\n[tasks.hello]\nrun = "echo hello"\n' >plain/mise.toml
+printf '[env]\nFOO = "bar"\n' >env/mise.toml
+echo 'jq 1' >tools/.tool-versions
+cp plain/mise.toml templated/mise.toml
+printf '#!/usr/bin/env bash\n#MISE description="{{ 1 + 1 }}"\n' >templated/mise-tasks/t
+cp plain/mise.toml static/mise.toml
+printf '#!/usr/bin/env bash\necho hi\n' >static/mise-tasks/t
+chmod +x templated/mise-tasks/t static/mise-tasks/t
+cp plain/mise.toml ignored/mise.toml
+
+assert_contains "mise -C plain trust --show" "plain: untrusted (trust not needed)"
+assert_contains "mise -C tools trust --show" "tools: untrusted (trust not needed)"
+assert_contains "mise -C static trust --show" "static: untrusted (trust not needed)"
+assert_not_contains "mise -C env trust --show" "not needed"
+assert_not_contains "mise -C templated trust --show" "not needed"
+assert_contains "MISE_PARANOID=1 mise -C plain trust --show" "plain/mise.toml: untrusted"
+assert_not_contains "MISE_PARANOID=1 mise -C plain trust --show" "not needed"
+
+assert_succeed "mise trust --ignore ignored"
+assert_not_contains "mise -C ignored trust --show" "not needed"

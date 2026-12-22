@@ -814,6 +814,32 @@ pub(super) async fn detection_requires_trust(path: &Path, detection: &ConfigFile
     }
 }
 
+/// Whether nothing in the untrusted trust root `root` waits for trust: each of its config files
+/// in `paths`, and each file in its default task directories, loads without it.
+///
+/// Never true for what the user ignored: that stays unloaded until it is trusted.
+pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
+    if is_ignored(root) {
+        return false;
+    }
+    let settings = IdiomaticVersionFileSettings::current();
+    for path in paths.iter().filter(|p| config_trust_root(p) == root) {
+        if is_ignored(path) || project_is_ignored(path) {
+            return false;
+        }
+        if is_path_trusted(path) {
+            continue;
+        }
+        let detection = detect_config_file_with_settings(path, &settings).await;
+        if matches!(detection, ConfigFileDetection::DiscoveryFailed(_))
+            || detection_requires_trust(path, &detection).await
+        {
+            return false;
+        }
+    }
+    Settings::safe_mode() || !config::default_task_dirs_need_trust(root)
+}
+
 /// The trust root `mise trust` and `mise untrust` act on for a path the user named.
 ///
 /// With `env_files` on and `config` off, an env file is its own root so that approving it is

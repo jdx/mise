@@ -195,7 +195,9 @@ When a command needs a config that is not trusted:
   ones.
 
 `mise trust --show` lists the trust status of the config directories from the
-current directory up. A config that needs no trust still shows as `untrusted`.
+current directory up. A config that needs no trust shows as
+`untrusted (trust not needed)`: mise loads it as it is. Commands it defines, such
+as tasks, still count as untrusted where mise asks for trust before running them.
 
 ### Implicit trust
 
