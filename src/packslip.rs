@@ -26,6 +26,7 @@ use crate::file;
 use crate::github;
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
 use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
+use crate::tool_completions::Lookup;
 use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
@@ -1780,6 +1781,22 @@ fn completion_cache_path(
 }
 
 pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
+    find_completion(config, tool, shell, Lookup::Script).await
+}
+
+/// Fails where [`completion_script`] is sure to, as far as that can be told without
+/// running the tool.
+pub async fn check_completion(config: &Arc<Config>, tool: &str, shell: &str) -> Result<()> {
+    find_completion(config, tool, shell, Lookup::Check).await?;
+    Ok(())
+}
+
+async fn find_completion(
+    config: &Arc<Config>,
+    tool: &str,
+    shell: &str,
+    lookup: Lookup,
+) -> Result<String> {
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
     // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
@@ -1793,14 +1810,15 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     let command = resolved.as_deref().unwrap_or(named);
     // What `[completions]` declares for the command replaces what the release ships.
     if let Some(script) =
-        crate::tool_completions::script(config, &backend, &tv, command, shell).await?
+        crate::tool_completions::script(config, &backend, &tv, command, shell, lookup).await?
     {
         return Ok(script);
     }
     let install_path = tv.install_path();
     let Some(statement) = statement(&install_path)? else {
         if let Some(script) =
-            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
         {
             return Ok(script);
         }
@@ -1827,7 +1845,8 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         // What the registry says about the command is the default for what the release
         // does not describe.
         if let Some(script) =
-            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
         {
             return Ok(script);
         }
@@ -1877,6 +1896,9 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
             source,
             CompletionSource::Exec(..) | CompletionSource::SpecExec { .. }
         );
+        if ran_tool && lookup == Lookup::Check {
+            return Ok(String::new());
+        }
         if ran_tool && generating.is_none() {
             generating = Some(lock_generation(&cache).await);
             // An empty entry is what an interrupted generation leaves behind,

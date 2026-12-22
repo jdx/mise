@@ -411,3 +411,8 @@ PWSH
   assert_contains 'cat pwsh-fallback.out' 'first:original'
   assert_contains 'cat pwsh-fallback.out' 'second:original'
 fi
+
+# --install only writes a file: the tool that prints the script is not run.
+rm -f calls
+assert_not_contains "mise -C probe-broken completion bash --tool probe --install --force 2>&1" "will not complete yet"
+assert_fail "test -e calls"

@@ -195,6 +195,16 @@ fn provides(dirs: &[PathBuf], command: &str) -> bool {
     })
 }
 
+/// Whether a lookup may run the tool that a completion script comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// Return the script, running the tool where that is what prints it.
+    Script,
+    /// Only find out whether there is a script to ask for. Nothing is run, and the
+    /// script is empty where the tool would have to print it.
+    Check,
+}
+
 /// The `shell` completion script `[completions]` declares for `command`, printed by the
 /// version of the tool that is active, or `None` where it declares nothing for that shell.
 pub(crate) async fn script(
@@ -203,6 +213,7 @@ pub(crate) async fn script(
     tv: &ToolVersion,
     command: &str,
     shell: &str,
+    lookup: Lookup,
 ) -> Result<Option<String>> {
     let Some(declared) = declared(config).swap_remove(command) else {
         return Ok(None);
@@ -221,7 +232,7 @@ pub(crate) async fn script(
         source: &source,
         registry: false,
     };
-    generate(config, backend, tv, command, shell, &line)
+    generate(config, backend, tv, command, shell, &line, lookup)
         .await
         .map(Some)
 }
@@ -248,6 +259,7 @@ pub(crate) async fn registry_script(
     tv: &ToolVersion,
     command: &str,
     shell: &str,
+    lookup: Lookup,
 ) -> Result<Option<String>> {
     let Some(completion) = registry_default(tv, command, shell) else {
         return Ok(None);
@@ -258,7 +270,7 @@ pub(crate) async fn registry_script(
         source: "mise's registry",
         registry: true,
     };
-    generate(config, backend, tv, command, shell, &line)
+    generate(config, backend, tv, command, shell, &line, lookup)
         .await
         .map(Some)
 }
@@ -307,6 +319,7 @@ async fn generate(
     command: &str,
     shell: &str,
     line: &CommandLine<'_>,
+    lookup: Lookup,
 ) -> Result<String> {
     let CommandLine {
         run,
@@ -318,6 +331,9 @@ async fn generate(
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
     let declared_env = declared_env(env, shell);
     let path = executable(config, backend, tv, command, &argv, source).await?;
+    if lookup == Lookup::Check {
+        return Ok(String::new());
+    }
     let cache = cache_path(tv, command, shell, &argv, &declared_env, &path);
     let _generating = crate::packslip::lock_generation(&cache).await;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
