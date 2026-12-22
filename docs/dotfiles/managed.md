@@ -227,9 +227,22 @@ rm ~/.zshrc # the link mise made
 mv ~/.zshrc.mise-bak ~/.zshrc
 ```
 
+An apply killed partway can leave an empty backup name behind, with the
+original still at the target and a later backup under the next number. Check
+what a backup holds before putting it back. No other entry may target a
+backup's path: `--force` refuses to replace a target if one does.
+
 mise never deletes backups, so remove the ones you no longer need.
-[History](/dotfiles/history.html) does not save them, even inside a tracked
-directory.
+[History](/dotfiles/history.html) does not save them, and a rollback does not
+remove them. This goes by name: inside a tracked directory, anything called
+`*.mise-bak` or `*.mise-bak.<number>` is skipped, whoever made it. To save one,
+track it by its own path.
+
+A mise that does not make these backups does not skip them either. It saves one
+in a tracked directory unless its other rules leave it out, and a rule matching
+the original name, such as a key file's suffix, may not match the backup's.
+Before running an older mise on the same files, move or delete the backups in
+tracked directories.
 
 A file that a `copy`, `template`, or inline `content` entry overwrites is not
 backed up, and neither is anything `mise dot unapply --force` or

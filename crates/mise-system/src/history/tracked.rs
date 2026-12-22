@@ -312,8 +312,7 @@ pub struct Walk {
     pub skipped: BTreeSet<usize>,
     /// Repositories found inside a tracked directory, skipped whole.
     pub nested: Vec<PathReason>,
-    /// Tagged cache directories and apply backups found inside a tracked
-    /// directory, skipped
+    /// Tagged cache directories found inside a tracked directory, skipped
     /// whole. Not reported as omissions on every save, but recorded with
     /// the checkpoint so a rollback never treats their files as deleted.
     pub caches: Vec<PathReason>,
@@ -837,7 +836,7 @@ impl TrackedSet {
         if inside_cache_directory(owner, path) {
             return Some(DropReason::CacheDirectory);
         }
-        if is_apply_backup(owner, path) {
+        if is_apply_backup(&owner.path, path) {
             return Some(DropReason::ApplyBackup);
         }
         let judged = path != owner.path || kind == Kind::File;
@@ -1033,7 +1032,7 @@ impl TrackedSet {
             .collect();
         let mut omitted = walk.omitted.clone();
         omitted.extend(self.invalid.iter().cloned());
-        // **A skipped cache or backup is not an absence.** Recorded so a rollback
+        // **A skipped cache is not an absence.** Recorded so a rollback
         // to this checkpoint reads its files as omitted rather than
         // deleted, even after the tag is gone and the directory is
         // ordinary content.
@@ -1045,9 +1044,7 @@ impl TrackedSet {
                 .iter()
                 .filter(|cache| {
                     let path = file::replace_path(&cache.path);
-                    !self.local.iter().any(|local| {
-                        path.starts_with(local) || crate::apply_backup::is_backup_of(&path, local)
-                    })
+                    !self.local.iter().any(|local| path.starts_with(local))
                 })
                 .cloned(),
         );
@@ -1196,13 +1193,9 @@ fn walk_entry(
         let file_type = candidate.file_type();
         // What `apply --force` set aside is not selected by any list. Its
         // name is no longer the one a credential or `exclude` rule knows.
-        if is_apply_backup(entry, path) {
-            // recorded like a cache, so a rollback to this checkpoint does
-            // not take what it never held for deleted
-            walk.caches.push(PathReason {
-                path: display_path(path),
-                reason: DropReason::ApplyBackup.as_str().into(),
-            });
+        // It is not recorded either, which would publish that name:
+        // `replay::classify_coverage` knows a backup by its path.
+        if is_apply_backup(&entry.path, path) {
             if file_type.is_dir() {
                 walker.skip_current_dir();
             }
@@ -2387,7 +2380,7 @@ impl DropReason {
         match self {
             Self::NestedRepository => "inside a nested repository",
             Self::CacheDirectory => CACHE_DIRECTORY_REASON,
-            Self::ApplyBackup => "a backup made by `mise dot apply --force`",
+            Self::ApplyBackup => APPLY_BACKUP_REASON,
             Self::GlobalExclude => "excluded by [history] exclude",
             Self::EntryExclude => "excluded by the entry's exclude list",
             Self::NotIncluded => "not selected by the entry's include list",
@@ -2395,11 +2388,14 @@ impl DropReason {
     }
 }
 
-/// Whether `path` is, or lies in, a backup below `owner`'s root that
-/// `mise dot apply --force` made. A backup tracked by its own name is the
-/// user's choice and is not one.
-fn is_apply_backup(owner: &TrackedEntry, path: &Path) -> bool {
-    path.strip_prefix(&owner.path).is_ok_and(|rel| {
+/// Why a backup is neither captured nor removed by a rollback.
+pub(crate) const APPLY_BACKUP_REASON: &str = "a backup made by `mise dot apply --force`";
+
+/// Whether `path` is, or lies in, a backup below the entry root `root`
+/// that `mise dot apply --force` made. A backup tracked by its own name is
+/// the user's choice and is not one.
+pub(crate) fn is_apply_backup(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
         rel.components().any(|component| {
             component
                 .as_os_str()
@@ -4039,8 +4035,10 @@ mod tests {
             vec![&root.join("server.conf")]
         );
         assert!(!set.would_retain(&root.join("server.key.mise-bak")).unwrap());
-        // the checkpoint says it left them out, so a rollback keeps them
+        // no backup name is published with the checkpoint, and a rollback
+        // still keeps one the checkpoint does not hold
         let coverage = set.coverage(&set.walk().unwrap());
+        assert!(!format!("{coverage:?}").contains("mise-bak"));
         assert!(matches!(
             crate::history::replay::classify_coverage(
                 &coverage,

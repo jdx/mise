@@ -31,15 +31,15 @@ pub(crate) fn is_backup_of(path: &Path, original: &Path) -> bool {
     path.strip_prefix(dir)
         .ok()
         .and_then(|rest| rest.components().next())
+        // compared as bytes, so two non-UTF-8 names are never taken for one
         .and_then(|first| {
             first
                 .as_os_str()
-                .to_string_lossy()
-                .strip_prefix(&*name.to_string_lossy())
-                .and_then(|rest| rest.strip_prefix(SUFFIX))
-                .map(|rest| rest.is_empty() || is_numbered(rest))
+                .as_encoded_bytes()
+                .strip_prefix(name.as_encoded_bytes())
         })
-        .unwrap_or(false)
+        .and_then(|rest| rest.strip_prefix(SUFFIX.as_bytes()))
+        .is_some_and(|rest| rest.is_empty() || std::str::from_utf8(rest).is_ok_and(is_numbered))
 }
 
 fn is_numbered(rest: &str) -> bool {
@@ -107,27 +107,36 @@ fn rename_into_free(from: &Path, to: &Path, is_dir: bool) -> Result<bool> {
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    // a rename replaces a file, so claim the name first: creating it fails
-    // if another run got there since the check above
-    if !is_dir {
-        match std::fs::File::create_new(to) {
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
-            Err(err) => return Err(err.into()),
-        }
-        if let Err(err) = std::fs::rename(from, to) {
-            let _ = std::fs::remove_file(to);
-            return Err(err.into());
-        }
+    // a rename replaces a file, and an empty directory too, so claim the
+    // name first: creating it fails if something got there since the check
+    let claim = if is_dir {
+        std::fs::create_dir(to)
+    } else {
+        std::fs::File::create_new(to).map(drop)
+    };
+    match claim {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let Err(err) = std::fs::rename(from, to) else {
+        return Ok(true);
+    };
+    let removed = if is_dir {
+        std::fs::remove_dir(to)
+    } else {
+        std::fs::remove_file(to)
+    };
+    if let Err(cleanup) = removed {
+        return Err(err)
+            .wrap_err_with(|| format!("an empty {} was left behind: {cleanup}", display_path(to)));
+    }
+    // not every Windows filesystem renames a directory over an empty one
+    if cfg!(windows) && is_dir {
+        std::fs::rename(from, to)?;
         return Ok(true);
     }
-    // a directory is never renamed over a file, or over a directory that
-    // holds anything, so there is no name to claim
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(true),
-        Err(_) if std::fs::symlink_metadata(to).is_ok() => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+    Err(err.into())
 }
 
 #[cfg(test)]
@@ -218,6 +227,24 @@ mod tests {
         assert!(move_aside(&target).is_err());
         assert_eq!(std::fs::read_to_string(&target)?, "mine");
         Ok(())
+    }
+
+    #[test]
+    fn a_backup_belongs_to_the_exact_name() {
+        let original = Path::new("dir/conf");
+        assert!(is_backup_of(Path::new("dir/conf.mise-bak"), original));
+        assert!(is_backup_of(Path::new("dir/conf.mise-bak.2/x"), original));
+        assert!(!is_backup_of(Path::new("dir/conf2.mise-bak"), original));
+        assert!(!is_backup_of(Path::new("other/conf.mise-bak"), original));
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            assert!(!is_backup_of(
+                Path::new(OsStr::from_bytes(b"dir/a\xfe.mise-bak")),
+                Path::new(OsStr::from_bytes(b"dir/a\xff")),
+            ));
+        }
     }
 
     #[test]

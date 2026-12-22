@@ -1521,6 +1521,11 @@ pub(crate) fn classify_coverage(coverage: &super::store::Coverage, display: &str
     };
     let local = file::replace_path(Path::new(display));
     let root = file::replace_path(Path::new(&owner.path));
+    // Backups are never captured and never recorded, so not holding one
+    // says nothing about whether it was there.
+    if super::tracked::is_apply_backup(&root, &local) {
+        return PathState::Omitted(super::tracked::APPLY_BACKUP_REASON.into());
+    }
     // Recompile saved exclusions against the current filesystem. If a
     // symlink now expands a rule into an unusable glob, coverage is unknown.
     // A checkpoint written by another matcher read its lists

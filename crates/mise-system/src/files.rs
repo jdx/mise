@@ -6365,6 +6365,12 @@ fn plan_apply_after<'a>(
         }
         todo.push((req, rendered));
     }
+    if opts.force {
+        broken.extend(
+            todo.iter()
+                .filter_map(|(req, _)| backup_claimed(req, active_requests)),
+        );
+    }
     let mut problems = vec![];
     if !missing_sources.is_empty() {
         problems.push(format!(
@@ -6424,6 +6430,20 @@ fn plan_apply_after<'a>(
         reconciliation: plan_symlink_each_reconciliation(active_requests, requests)?,
         requests,
     })
+}
+
+/// Why a forced apply of `req` is refused: another entry's target is where
+/// `req`'s backup goes, so that entry would overwrite or chmod what was kept.
+fn backup_claimed(req: &FileRequest, active: &[FileRequest]) -> Option<String> {
+    let claimant = active.iter().find(|other| {
+        other.mode != FileMode::Track
+            && (crate::apply_backup::is_backup_of(&other.target, &req.target)
+                || crate::history::tracked::is_apply_backup(&req.target, &other.target))
+    })?;
+    Some(format!(
+        "  [dotfiles].\"{}\": \"{}\" writes where --force keeps backups; rename that target",
+        req.target_raw, claimant.target_raw
+    ))
 }
 
 /// The plan classified a removal's target before the confirmation prompt; an
@@ -7258,9 +7278,21 @@ fn repointed_lines(links: &[(PathBuf, PathBuf)]) -> Vec<String> {
         .map(|(link, dest)| {
             format!(
                 "  {} currently links to {}",
-                link.display_user(),
-                dest.display_user()
+                printable(&link.display_user()),
+                printable(&dest.display_user())
             )
+        })
+        .collect()
+}
+
+/// `text` with control characters escaped. What a link points at is chosen
+/// by whoever made it, and must not redraw the plan shown for approval.
+fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped = c.is_control().then(|| c.escape_default());
+            let plain = escaped.is_none().then_some(c);
+            escaped.into_iter().flatten().chain(plain)
         })
         .collect()
 }
@@ -10229,6 +10261,21 @@ source = "oldrc""#,
         apply_one(&req, None, &mut vec![])?;
         assert_eq!(repointed_links(&req)?, vec![]);
         assert!(!dir.path().join("linked.mise-bak").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_may_not_write_where_a_backup_goes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let req = link_req(&source, &dir.path().join("conf"), FileMode::Symlink);
+        for claimed in ["conf.mise-bak", "conf.mise-bak.3/inner", "conf/a.mise-bak"] {
+            let other = link_req(&source, &dir.path().join(claimed), FileMode::Copy);
+            assert!(backup_claimed(&req, &[other]).is_some(), "{claimed}");
+        }
+        let other = link_req(&source, &dir.path().join("conf.d"), FileMode::Copy);
+        assert_eq!(backup_claimed(&req, &[req.clone(), other]), None);
+        assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
         Ok(())
     }
 
