@@ -6124,6 +6124,13 @@ verified (macOS provenance, an SELinux label), the build makes a fresh
 copy at a new path instead, and the labeled one is never used. Requires a
 trusted flake on Linux or macOS. No hooks run, and no result link is made
 in the checkout unless --out-link names one.
+
+After a build, at most once a day, mise removes build outputs that no
+--out-link points into and no build has used for seven days, up to eight
+at a time. Use --out-link to keep one; a printed path or a link you made
+or moved yourself does not. Outputs built by earlier mise versions are
+never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
+MISE_NIX_ROOT is never cleaned.
 """#
         flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
@@ -6350,7 +6357,8 @@ removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. Set
+it created, removing up to eight objects per store per day. After
+`mise nix build`, it likewise removes unused build outputs. Set
 MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 """#
             flag "-n --dry-run" help="Count unowned objects without removing anything or advancing the timer"

@@ -220,7 +220,7 @@ impl Runtime {
     }
 }
 
-fn receipt_file(cache: &Path, key: &str) -> PathBuf {
+pub(super) fn receipt_file(cache: &Path, key: &str) -> PathBuf {
     let digest = hex::encode(Sha256::digest(key));
     cache.join(format!("{digest}.json"))
 }

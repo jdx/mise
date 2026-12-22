@@ -108,14 +108,14 @@ pub async fn build(
     output: Option<String>,
     options: BuildOptions,
 ) -> Result<PathBuf> {
-    with_selection(
+    let (path, root) = with_selection(
         config,
         request,
         Target::Package,
         options,
         move |resolved, root, local| {
             let name = select(resolved, output.as_deref())?;
-            realize(
+            let path = realize(
                 resolved,
                 name,
                 root.path(),
@@ -124,10 +124,26 @@ pub async fn build(
                 local,
                 runtime::transport(),
             )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))
+            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+            if let Err(err) = keep_build(&path, None) {
+                debug!("not recording use of {}: {err:#}", path.display());
+            }
+            Ok((path, root.path().to_owned()))
         },
     )
-    .await
+    .await?;
+    // The root guard is gone, so cleanup can lock the root exclusively.
+    output::builds::auto_collect(&root);
+    Ok(path)
+}
+
+/// Record that the build output at `path`, `<root>/<id>/r/<name>`, was used,
+/// and that `link` will point at it, so automatic cleanup keeps it.
+pub fn keep_build(path: &Path, link: Option<&Path>) -> Result<()> {
+    match path.ancestors().nth(2) {
+        Some(prefix) => output::builds::keep(prefix, link),
+        None => Ok(()),
+    }
 }
 
 pub(super) async fn with_selection<T: Send + 'static>(

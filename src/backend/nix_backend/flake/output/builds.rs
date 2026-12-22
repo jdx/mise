@@ -1,0 +1,377 @@
+//! Automatic cleanup of `mise nix build` outputs nothing has used lately.
+//!
+//! Only a prefix recorded here when it was created is ever a candidate, so
+//! outputs built before this record existed, whose links mise never saw, stay.
+use super::retained::MARKER;
+use crate::backend::nix_backend::{gc, roots};
+use eyre::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Outputs removed per pass, so that a build never pauses for long.
+const BATCH: usize = 8;
+const STAMP: &str = ".last-gc";
+const REMOVING: &str = ".removing-";
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    logical: String,
+    /// The prefix directory, as ids are short and get reused.
+    dev: u64,
+    ino: u64,
+    /// `--out-link` paths. The output stays while any still points into it.
+    links: Vec<PathBuf>,
+}
+
+/// The record directory, locked against other writers of records.
+struct Records {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Records {
+    fn open(root: &Path) -> Result<Self> {
+        let runtime = root.join("runtime");
+        super::private_dir(&runtime)?;
+        let dir = runtime.join("builds");
+        super::private_dir(&dir)?;
+        let lock = open_dir(&dir)?;
+        lock.lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn read(&self, id: &str) -> Result<Option<Record>> {
+        match fs::read(self.dir.join(id)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // Replacing the file also marks the output as used now.
+    fn write(&self, id: &str, record: &Record) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(&temp, record)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.dir.join(id))?;
+        gc::sync_dir(&self.dir)
+    }
+}
+
+fn open_dir(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn prefix_id(prefix: &Path) -> Option<&str> {
+    prefix
+        .file_name()?
+        .to_str()
+        .filter(|id| id.len() == roots::ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Start tracking a newly built prefix.
+pub(super) fn enroll(prefix: &Path, logical: &str) -> Result<()> {
+    let (Some(root), Some(id)) = (prefix.parent(), prefix_id(prefix)) else {
+        return Ok(());
+    };
+    let meta = prefix.symlink_metadata()?;
+    Records::open(root)?.write(
+        id,
+        &Record {
+            logical: logical.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            links: Vec::new(),
+        },
+    )
+}
+
+/// Note that a build reused `prefix`, and that `link` is about to point into
+/// it. A prefix without a record is left without one.
+pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
+    let (Some(root), Some(id)) = (prefix.parent(), prefix_id(prefix)) else {
+        return Ok(());
+    };
+    let records = Records::open(root)?;
+    let Some(mut record) = records.read(id)? else {
+        return Ok(());
+    };
+    if let Some(link) = link {
+        let link = std::path::absolute(link)?;
+        if !record.links.contains(&link) {
+            record.links.push(link);
+        }
+    }
+    records.write(id, &record)
+}
+
+/// Remove unused outputs. Never turns a finished build into a failure.
+pub(in super::super) fn auto_collect(root: &Path) {
+    use roots::automatic;
+    if !automatic::enabled() || !automatic::manages(root) {
+        return;
+    }
+    let data = &crate::dirs::DATA;
+    if let Err(err) = collect(root, data, SystemTime::now()) {
+        debug!(
+            "Skipping cleanup of Nix build outputs at {}: {err:#}",
+            root.display()
+        );
+    }
+}
+
+fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
+    Ok(now
+        .duration_since(path.symlink_metadata()?.modified()?)
+        .is_ok_and(|elapsed| elapsed >= age))
+}
+
+fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
+    // Every build holds the root shared until it is done, so nothing is
+    // being written or reused while this runs.
+    let guard = open_dir(root)?;
+    if guard.try_lock().is_err() {
+        return Ok(0);
+    }
+    let records = Records::open(root)?;
+    let stamp = records.dir.join(STAMP);
+    match older(&stamp, now, INTERVAL) {
+        Ok(false) => return Ok(0),
+        Ok(true) => {}
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+        Err(err) => return Err(err),
+    }
+    File::create(&stamp)?.set_modified(now)?;
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&records.dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Left behind by an interrupted removal.
+        if name.starts_with(REMOVING) {
+            crate::file::remove_all(&path)?;
+            continue;
+        }
+        let Some(id) = prefix_id(&path) else {
+            continue;
+        };
+        if removed == BATCH || !older(&path, now, GRACE)? {
+            continue;
+        }
+        let Some(record) = records.read(id)? else {
+            continue;
+        };
+        let prefix = root.join(id);
+        if !same_build(&prefix, &record)? {
+            fs::remove_file(&path)?;
+            continue;
+        }
+        if record.links.iter().any(|link| points_into(link, &prefix)) {
+            continue;
+        }
+        forget(root, data, id, &record.logical)?;
+        let removing = records.dir.join(format!("{REMOVING}{id}"));
+        fs::rename(&prefix, &removing)?;
+        fs::remove_file(&path)?;
+        crate::file::remove_all(&removing)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
+    let meta = match prefix.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_dir() || (meta.dev(), meta.ino()) != (record.dev, record.ino) {
+        return Ok(false);
+    }
+    Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
+}
+
+// A link that cannot be read may still be in use, so it counts.
+fn points_into(link: &Path, prefix: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => target.starts_with(prefix),
+        Err(err) => !matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+        ),
+    }
+}
+
+/// Drop what would reuse `id`, before the prefix goes: a later build of the
+/// same output must start afresh, and the id may by then hold another.
+fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
+    let runtime = root.join("runtime");
+    let key = format!("output:{logical}");
+    for key in [format!("system-store:{key}"), key] {
+        let path = super::runtime::receipt_file(&runtime, &key);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let mut receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let Some(fields) = receipt.as_object_mut() else {
+            continue;
+        };
+        if fields.get("build_id").and_then(|v| v.as_str()) != Some(id) {
+            continue;
+        }
+        fields.remove("build_id");
+        let temp = tempfile::NamedTempFile::new_in(&runtime)?;
+        serde_json::to_writer(&temp, &receipt)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        gc::sync_dir(&runtime)?;
+    }
+    // Local builds name their prefix in a `.build` pin: the id, then a digest.
+    let pins = data.join("nix-local-pins");
+    let entries = match fs::read_dir(&pins) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "build") {
+            continue;
+        }
+        let meta = path.symlink_metadata()?;
+        ensure!(meta.is_file(), "invalid local Nix build prefix pin");
+        if fs::read(&path)?.starts_with(id.as_bytes()) {
+            fs::remove_file(&path)?;
+            gc::sync_dir(&pins)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Prefix;
+    use super::super::runtime::{Runtime, receipt_file};
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const LOGICAL: &str = "/nix/store/11111111111111111111111111111111-pkg";
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        data: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let (root, data) = (base.join("root"), base.join("data"));
+            for dir in [&root, &data] {
+                fs::create_dir(dir)?;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(Self {
+                _temp: temp,
+                root,
+                data,
+            })
+        }
+
+        fn build(&self) -> Result<PathBuf> {
+            let cache = Runtime::open(&self.root, "output:test")?;
+            let mut prefix = Prefix::new(&self.root, &cache.lease)?;
+            prefix.retain(LOGICAL)?;
+            Ok(prefix.path.clone())
+        }
+
+        fn collect_after(&self, age: Duration) -> Result<usize> {
+            collect(&self.root, &self.data, SystemTime::now() + age)
+        }
+    }
+
+    const LATER: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+
+    #[test]
+    fn removes_only_outputs_unused_past_the_grace_period() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        assert_eq!(fixture.collect_after(Duration::ZERO)?, 0);
+        assert!(prefix.exists());
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_out_link_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let link = fixture.data.join("result");
+        keep(&prefix, Some(&link))?;
+        symlink(prefix.join("r/pkg"), &link)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        assert!(prefix.exists());
+        fs::remove_file(&link)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 1);
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_unrecorded_outputs_and_busy_roots_alone() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let old = fixture.build()?;
+        fs::remove_file(
+            fixture
+                .root
+                .join("runtime/builds")
+                .join(prefix_id(&old).unwrap()),
+        )?;
+        keep(&old, None)?;
+        let new = fixture.build()?;
+        let busy = open_dir(&fixture.root)?;
+        busy.lock_shared()?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        drop(busy);
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        assert!(old.exists());
+        assert!(!new.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn forgets_what_would_reuse_a_removed_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let id = prefix_id(&prefix).unwrap();
+        let receipt = receipt_file(&fixture.root.join("runtime"), &format!("output:{LOGICAL}"));
+        fs::write(&receipt, format!(r#"{{"build_id":"{id}","other":1}}"#))?;
+        let pins = fixture.data.join("nix-local-pins");
+        fs::create_dir(&pins)?;
+        fs::write(pins.join("key"), "kept")?;
+        fs::write(pins.join("key.build"), format!("{id}digest"))?;
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        assert_eq!(fs::read_to_string(&receipt)?, r#"{"other":1}"#);
+        assert!(!pins.join("key.build").exists());
+        assert!(pins.join("key").exists());
+        Ok(())
+    }
+}
