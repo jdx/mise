@@ -26,6 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 use crate::redactions::Redactor;
@@ -391,6 +393,9 @@ pub struct CmdLineRunner<'a> {
     on_stdout: Option<Box<dyn Fn(String) + Send + 'a>>,
     on_stderr: Option<Box<dyn Fn(String) + Send + 'a>>,
     stderr_as_stdout: bool,
+    /// See [`Self::share_output_pipe`].
+    #[cfg(unix)]
+    share_output_pipe: bool,
     observe_stdout: Option<OutputObserver<'a>>,
     /// Called once, after the process started and before its output is read.
     on_spawn: Option<Box<dyn FnOnce() + Send + 'a>>,
@@ -1715,6 +1720,8 @@ impl<'a> CmdLineRunner<'a> {
             on_stdout: None,
             on_stderr: None,
             stderr_as_stdout: false,
+            #[cfg(unix)]
+            share_output_pipe: false,
             observe_stdout: None,
             on_spawn: None,
             stop_check: None,
@@ -2000,6 +2007,19 @@ impl<'a> CmdLineRunner<'a> {
 
     pub fn with_on_stderr<F: Fn(String) + Send + 'a>(mut self, on_stderr: F) -> Self {
         self.on_stderr = Some(Box::new(on_stderr));
+        self
+    }
+
+    /// Give the child one pipe for stdout and stderr when mise's own two
+    /// streams go to the same place, so its lines come out in the order it
+    /// wrote them: two pipes are read independently and nothing orders them.
+    ///
+    /// Every line then arrives as stdout, so this is only for callers that
+    /// pipe both streams and treat their lines alike. It changes nothing when
+    /// mise's streams are redirected apart.
+    #[cfg(unix)]
+    pub fn share_output_pipe(mut self) -> Self {
+        self.share_output_pipe = true;
         self
     }
 
@@ -2496,11 +2516,21 @@ impl<'a> CmdLineRunner<'a> {
         #[cfg(unix)]
         prepare_execute_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
+        #[cfg(unix)]
+        let shared_output = self.open_shared_output()?;
         let mut cp = self
             .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
+        #[cfg(unix)]
+        if let Some(reader) = shared_output {
+            // The command still holds the write ends; the read sees no end
+            // until they are closed.
+            self.cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            let reader = std::process::ChildStdout::from(OwnedFd::from(reader));
+            cp.stdout = Some(tokio::process::ChildStdout::from_std(reader)?);
+        }
         let id = cp.id;
         let command = register_running_pid(id, self.spared);
         self.stop_if_asked(Some(id));
@@ -2719,6 +2749,19 @@ impl<'a> CmdLineRunner<'a> {
         }
 
         Ok(())
+    }
+
+    /// The read end of the one pipe [`Self::share_output_pipe`] asks for, with
+    /// its write end set as both of the child's output streams.
+    #[cfg(unix)]
+    fn open_shared_output(&mut self) -> std::io::Result<Option<std::io::PipeReader>> {
+        if !self.share_output_pipe || !same_file(std::io::stdout(), std::io::stderr()) {
+            return Ok(None);
+        }
+        let (reader, writer) = std::io::pipe()?;
+        self.stdio.stdout = Some(writer.try_clone()?.into());
+        self.stdio.stderr = Some(writer.into());
+        Ok(Some(reader))
     }
 
     /// Run a command while incrementally hashing its raw stdout and stderr.
@@ -3767,6 +3810,15 @@ impl Debug for CmdLineRunner<'_> {
 enum OutputSource {
     Stdout,
     Stderr,
+}
+
+/// Whether two descriptors lead to the same terminal, pipe or file.
+#[cfg(unix)]
+fn same_file(a: impl AsFd, b: impl AsFd) -> bool {
+    match (nix::sys::stat::fstat(a), nix::sys::stat::fstat(b)) {
+        (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
+        _ => false,
+    }
 }
 
 /// The last thing the child said on stderr, for the error that ends the run.

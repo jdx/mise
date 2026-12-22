@@ -858,6 +858,24 @@ impl TaskExecutor {
                 }
             }
         }
+        // Keep the task's lines in the order it wrote them. Only for the styles that
+        // print both streams alike, and not where stdout and stderr are kept apart
+        // (the artifact cache and exported logs).
+        #[cfg(unix)]
+        let prints_alike = match output {
+            TaskOutput::Prefix | TaskOutput::KeepOrder | TaskOutput::Summary => true,
+            TaskOutput::Quiet | TaskOutput::Interleave => needs_redaction,
+            TaskOutput::Replacing | TaskOutput::Timed | TaskOutput::Silent => false,
+        };
+        #[cfg(unix)]
+        if prints_alike
+            && !task.silent.suppresses_stdout()
+            && !task.silent.suppresses_stderr()
+            && output_capture.is_none()
+            && !forwards_output
+        {
+            cmd = cmd.share_output_pipe();
+        }
         if logs_output {
             let stdout = run_log.clone();
             let stderr = run_log.clone();

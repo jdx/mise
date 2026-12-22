@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+
+# mise reads two pipes independently, so a task whose stdout and stderr end up in
+# the same place gets one pipe, which keeps the order it wrote its lines in.
+
+cat <<'TOML' >mise.toml
+[tasks.a]
+run = "for i in $(seq 1 100); do echo progress $i; done; echo ERROR >&2; for i in $(seq 101 120); do echo progress $i; done"
+
+[tasks.b]
+run = "true"
+TOML
+
+expected=$({
+  seq -f '[a] progress %.0f' 1 100
+  echo '[a] ERROR'
+  seq -f '[a] progress %.0f' 101 120
+})
+
+for style in prefix keep-order; do
+  for _ in $(seq 1 5); do
+    mise run --output "$style" a ::: b >out 2>&1
+    assert "grep -E '^\[a\] (progress|ERROR)' out" "$expected"
+  done
+done
+
+# Redirected apart, the streams stay apart.
+mise run --output prefix a ::: b >out 2>err
+assert_contains "cat err" "[a] ERROR"
+assert_not_contains "cat out" "[a] ERROR"
