@@ -752,7 +752,15 @@ impl Runtime {
                 state.ids.push(id);
             }
         }
-        let content = render(set, &state, named_depends)?;
+        let bin_stamp = executable_stamp(&self.bin);
+        // Stay where the last attempt left this namespace until pitchfork is
+        // replaced. Chosen before rendering, which depends on the directory.
+        if !changed && !previous.move_refused_by.is_empty() && previous.move_refused_by == bin_stamp
+        {
+            state.dir = previous.dir.clone();
+            state.move_refused_by = bin_stamp.clone();
+        }
+        let mut content = render(set, &state, named_depends)?;
         let file = state_dir(root).join("pitchfork.toml");
         // The pitchfork is part of it: a different or replaced one, such as one a
         // project was downgraded to, may not read this configuration, so it has to
@@ -791,13 +799,6 @@ impl Runtime {
         };
         // The label lives in pitchfork's registry rather than the rendered file,
         // so the file comparing equal says nothing about it.
-        let bin_stamp = executable_stamp(&self.bin);
-        // Stay where the last attempt left the registration until pitchfork
-        // is replaced.
-        if !previous.move_refused_by.is_empty() && previous.move_refused_by == bin_stamp {
-            state.dir = previous.dir.clone();
-            state.move_refused_by = bin_stamp.clone();
-        }
         let label_current = label_is_current(&previous, &state, &bin_stamp);
         if !force_registration
             && !changed
@@ -859,6 +860,7 @@ impl Runtime {
         }
         write_if_changed(&file, content.as_bytes())?;
         if !set.daemons.is_empty() {
+            let namespace = state.namespace.clone();
             let add = |dir: &Path| {
                 let dir = if dir.as_os_str().is_empty() {
                     root
@@ -872,7 +874,7 @@ impl Runtime {
                     "--dir".into(),
                     dir.to_string_lossy().into_owned(),
                     "--namespace".into(),
-                    state.namespace.clone(),
+                    namespace.clone(),
                 ];
                 if let Some(label) = &label {
                     args.push("--label".into());
@@ -883,16 +885,24 @@ impl Runtime {
             if let Err(err) = self.output(root, &add(&state.dir)).await {
                 // pitchfork 2.39.0 keeps a detached namespace bound to its old
                 // directory. The file was detached above, so put it back.
-                if !moved || self.output(root, &add(&previous.dir)).await.is_err() {
+                // Any other failure is left for the next run to retry.
+                if !moved || !is_move_refusal(&err.to_string()) {
+                    return Err(err);
+                }
+                let desired = std::mem::replace(&mut state.dir, previous.dir.clone());
+                content = render(set, &state, named_depends)?;
+                state.config_hash =
+                    mise_util::hash::hash_to_str(&(&content, pitchfork_identity(&self.bin)));
+                write_if_changed(&file, content.as_bytes())?;
+                if self.output(root, &add(&state.dir)).await.is_err() {
                     return Err(err);
                 }
                 warn!(
                     "pitchfork cannot move namespace {:?} to {}, so {} stays registered where it was and other projects sharing the namespace cannot start: update pitchfork",
                     state.namespace,
-                    state.dir.display(),
+                    desired.display(),
                     root.display(),
                 );
-                state.dir = previous.dir.clone();
                 state.move_refused_by = bin_stamp;
             }
         }
@@ -1136,6 +1146,17 @@ pub fn namespace(root: &Path) -> Result<String> {
         .join("-");
     let base = if base.is_empty() { "mise" } else { &base };
     Ok(format!("{base}-{}", mise_util::hash::hash_to_str(&root)))
+}
+
+/// Whether `config add` failed because the namespace is bound to another
+/// directory. The message can arrive wrapped, with a gutter on each line.
+fn is_move_refusal(error: &str) -> bool {
+    error
+        .split_whitespace()
+        .filter(|word| *word != "│")
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("conflicts with namespace")
 }
 
 /// `named_depends` says whether the pitchfork that reads the file accepts

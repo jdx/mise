@@ -102,7 +102,7 @@ TOML
 mise trust -a -q
 (cd app && mise daemons start app && mise daemons stop app)
 
-sed -i '/^\[daemons_settings\]/,/^namespace/d' app/mise.toml
+sed -i.bak '/^\[daemons_settings\]/,/^namespace/d' app/mise.toml
 cat >mise.toml <<'TOML'
 [settings]
 experimental = true
