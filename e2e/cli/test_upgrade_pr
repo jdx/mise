@@ -145,6 +145,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         body = self.record()
+        if self.path == "/api/graphql" and "viewer" in body["query"]:
+            return self.send(200, {"data": {"viewer": {"login": BOT["login"]}}})
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             comment = {
                 "id": len(COMMENTS) + 1,
@@ -421,11 +423,22 @@ assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --
 # those with write access can tick theirs.
 python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/comments/1" <<'OTHER'
 import json, sys, urllib.request
-req = urllib.request.Request(sys.argv[1], json.dumps({"user": {"login": "someone", "type": "User"}}).encode(), method="PATCH")
+user = {"user": {"login": "someone", "type": "User"}, "author_association": "MEMBER"}
+req = urllib.request.Request(sys.argv[1], json.dumps(user).encode(), method="PATCH")
 urllib.request.urlopen(req)
 OTHER
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
+# Nor does it keep mise from commenting one that does.
+assert "mise upgrade --bump --pr"
+assert "grep -c '\"POST\"' $API_LOG.box" "2"
+# Of two boxes by the author, as overlapping runs leave, the ticked one counts.
+python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments" <<'SECOND'
+import json, sys, urllib.request
+body = {"body": "- [x] <!-- mise rebase --> Tick"}
+urllib.request.urlopen(urllib.request.Request(sys.argv[1], json.dumps(body).encode(), method="POST"))
+SECOND
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main
 

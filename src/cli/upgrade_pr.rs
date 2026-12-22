@@ -783,10 +783,12 @@ impl RebaseRequest {
             return;
         }
         let untick = async {
-            if let Some(comment) = &self.comment {
-                self.repo.untick_comment(comment).await?;
-            }
-            self.repo.untick_rebase(self.number, &self.body).await
+            let comment = match &self.comment {
+                Some(comment) => self.repo.untick_comment(comment).await,
+                None => Ok(()),
+            };
+            let description = self.repo.untick_rebase(self.number, &self.body).await;
+            comment.and(description)
         };
         if let Err(err) = untick.await {
             warn!(
@@ -2855,7 +2857,8 @@ impl GithubRepo {
 
     /// The comments of pull request `number` that hold a rebase box. Only one
     /// by `author`, who opened the pull request, counts: anyone can comment,
-    /// and only they and those with write access can tick theirs.
+    /// and only they and those with write access can tick theirs. Of several
+    /// of theirs, a ticked one is returned before the first.
     async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<RebaseComments> {
         let mut found = RebaseComments::default();
         for page in 1.. {
@@ -2870,10 +2873,15 @@ impl GithubRepo {
                     continue;
                 }
                 if author.is_some() && comment.user.as_ref() == author {
-                    found.own = Some(comment);
-                    return Ok(found);
+                    // Runs that overlapped may each have commented a box.
+                    if comment.body.as_deref().is_some_and(rebase_ticked) {
+                        found.own = Some(comment);
+                        return Ok(found);
+                    }
+                    found.own.get_or_insert(comment);
+                } else {
+                    found.other |= comment.is_trusted();
                 }
-                found.other |= comment.is_trusted();
             }
             if last {
                 break;
@@ -2897,11 +2905,12 @@ impl GithubRepo {
                     self.edit_comment(comment.id, &wanted).await
                 }
                 Some(_) => Ok(()),
-                // Someone else's token commented it. Another comment from this
-                // run would not be the author's either.
-                None if found.other => {
+                // Someone else's box does not count. When this run's token is
+                // not the author's either, another comment from each run would
+                // not count.
+                None if found.other && !self.comments_as(pull.user.as_ref()).await? => {
                     debug!(
-                        "pull request #{} has a rebase box its author did not comment, so no other was added",
+                        "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
                         pull.number
                     );
                     Ok(())
@@ -2915,6 +2924,19 @@ impl GithubRepo {
                 pull.number
             );
         }
+    }
+
+    /// Whether this run's token comments as `user`. A token of GitHub Actions
+    /// or of an App cannot ask REST who it is, but GraphQL answers any.
+    async fn comments_as(&self, user: Option<&User>) -> Result<bool> {
+        let data = self
+            .graphql("query { viewer { login } }", json!({}))
+            .await?;
+        let login = data["viewer"]["login"]
+            .as_str()
+            .ok_or_else(|| eyre!("GitHub did not say whose token this is"))?;
+        let name = |login: &str| login.trim_end_matches("[bot]").to_ascii_lowercase();
+        Ok(user.is_some_and(|user| name(&user.login) == name(login)))
     }
 
     /// Unticks the box in `seen`, unless the comment changed since.

@@ -36,6 +36,8 @@ assert_contains "mise generate github-action --upgrade-pr" "types: [edited]"
 assert_contains "mise generate github-action --upgrade-pr" "github.event.comment.user.id == github.event.issue.user.id"
 assert_contains "mise generate github-action --upgrade-pr" "contains(github.event.comment.body, '- [x] <!-- mise rebase -->')"
 assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
+assert_contains "mise generate github-action --upgrade-pr" '.head.ref == env.BRANCH'
+assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'mise/upgrade'"
 assert_contains "mise generate github-action --upgrade-pr" 'REBASE: ${{ github.event.issue.number }}'
 assert_contains "mise generate github-action --upgrade-pr" 'ref: ${{ steps.rebase.outputs.base }}'
 assert_contains "mise generate github-action --upgrade-pr" 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
@@ -64,6 +66,7 @@ mise trust -q
 export MISE_EXPERIMENTAL=1
 assert_contains "mise generate github-action --upgrade-pr" 'exec mise upgrade --pr "$@"'
 assert_not_contains "mise generate github-action --upgrade-pr" "--bump"
+assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'deps/'"
 assert_contains "mise generate github-action --upgrade-pr" "persist-credentials: false"
 assert_not_contains "mise generate github-action --upgrade-pr" "SCHEDULE"
 assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'cron: "0 6 * * 0,2-6"'

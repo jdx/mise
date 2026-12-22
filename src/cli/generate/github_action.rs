@@ -6,7 +6,7 @@ use crate::file::display_path;
 use crate::git::Git;
 
 use super::super::upgrade_groups;
-use super::super::upgrade_pr::REBASE_MARKER;
+use super::super::upgrade_pr::{DEFAULT_BRANCH, REBASE_MARKER};
 
 /// The weekly schedule of an upgrade workflow, which runs every group.
 const WEEKLY: &str = "0 6 * * 1";
@@ -189,6 +189,13 @@ jobs:
                 "--token-secret {secret:?}: a secret name has only letters, digits and _, and does not start with a digit"
             );
         }
+        // The pull request's branch decides whether mise opened it: the one
+        // branch of a run without groups, or a group's.
+        let (branch_check, branch) = match prefix {
+            Some(prefix) => ("(.head.ref | startswith(env.BRANCH))", prefix),
+            None => (".head.ref == env.BRANCH", DEFAULT_BRANCH),
+        };
+        let branch = branch.replace('\'', "''");
         let ticked = format!("- [x] {REBASE_MARKER}");
         let (daily_cron, daily_env, daily_args) = if self.daily_group.is_empty() {
             (String::new(), String::new(), String::new())
@@ -231,11 +238,13 @@ on:
 permissions: {{}}
 
 concurrency:
-  # An edit to anyone else's comment gets a group of its own, so it cannot
-  # replace a rebase that is waiting.
+  # A comment edit that asks for no rebase gets a group of its own, so it
+  # cannot replace a rebase that is waiting.
   group: >-
     ${{{{ github.workflow }}}}-${{{{ github.event_name != 'issue_comment' && 'schedule' ||
-    github.event.comment.user.id == github.event.issue.user.id && github.event.issue.number ||
+    github.event.comment.user.id == github.event.issue.user.id &&
+    contains(github.event.comment.body, '{ticked}') &&
+    !contains(github.event.changes.body.from, '{ticked}') && github.event.issue.number ||
     github.run_id }}}}
   cancel-in-progress: false
 
@@ -257,18 +266,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # A rebase starts from the base branch of a pull request from this
-      # repository, which the comment event does not name.
+      # A rebase starts from the base branch of an upgrade pull request from
+      # this repository, which the comment event does not name.
       - id: rebase
         if: github.event_name == 'issue_comment'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .base.ref')
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and {branch_check}) | .base.ref')
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{{{ github.token }}}}
           NUMBER: ${{{{ github.event.issue.number }}}}
+          BRANCH: '{branch}'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{{{ steps.rebase.outputs.base }}}}{checkout}
