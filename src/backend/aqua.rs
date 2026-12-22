@@ -4692,6 +4692,7 @@ impl AquaBackend {
             let Some(interpreter) = mise_util::elf::interpreter(src) else {
                 continue;
             };
+            let interpreter = interpreter.to_string_lossy();
             if !is_android_interpreter(&interpreter) {
                 bail!(
                     "{} needs the dynamic loader {interpreter}, which Android does not provide; the release has no static build for this platform",

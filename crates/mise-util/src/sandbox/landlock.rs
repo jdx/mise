@@ -363,7 +363,7 @@ pub(super) fn apply_landlock(
     {
         ruleset = add_path_rule(ruleset, program, execute_access)?;
         if let Some(loader) = crate::elf::interpreter(program) {
-            ruleset = add_path_rule(ruleset, loader.as_ref(), execute_access)?;
+            ruleset = add_path_rule(ruleset, &loader, execute_access)?;
         }
     }
 

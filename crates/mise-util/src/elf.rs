@@ -1,12 +1,16 @@
 //! Reading what mise needs to know from an ELF file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The `PT_INTERP` path of an ELF file, or `None` when the file is not ELF or has
 /// no interpreter, which is what a fully static binary looks like.
-pub fn interpreter(path: &Path) -> Option<String> {
+pub fn interpreter(path: &Path) -> Option<PathBuf> {
     use std::io::{Read, Seek, SeekFrom};
 
+    // Opening a FIFO blocks until something writes to it.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 64];
     let read = file.read(&mut header).ok()?;
@@ -66,9 +70,22 @@ pub fn interpreter(path: &Path) -> Option<String> {
         file.seek(SeekFrom::Start(offset)).ok()?;
         file.read_exact(&mut buf).ok()?;
         let end = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
-        return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
+        buf.truncate(end);
+        return Some(path_from_bytes(buf));
     }
     None
+}
+
+/// The loader's path exactly as the kernel will look it up.
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    String::from_utf8_lossy(&bytes).into_owned().into()
 }
 
 fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -100,8 +117,8 @@ mod tests {
         let glibc = dir.path().join("glibc");
         std::fs::write(&glibc, elf64(Some("/lib/ld-linux-aarch64.so.1"))).unwrap();
         assert_eq!(
-            interpreter(&glibc).as_deref(),
-            Some("/lib/ld-linux-aarch64.so.1")
+            interpreter(&glibc),
+            Some(PathBuf::from("/lib/ld-linux-aarch64.so.1"))
         );
 
         let static_bin = dir.path().join("static");
@@ -111,6 +128,7 @@ mod tests {
         let script = dir.path().join("script");
         std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
         assert_eq!(interpreter(&script), None);
+        assert_eq!(interpreter(dir.path()), None);
     }
 
     #[test]

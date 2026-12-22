@@ -169,6 +169,25 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         for syscall in native_and_x32(syscall_number(libc::SYS_clone)) {
             rules.insert(syscall, makes_a_process.clone());
         }
+        // A service on a Unix socket, such as a container daemon, can do for
+        // the command what the sandbox refuses it. Landlock can only say
+        // which socket from Linux 7.1, so refuse to make one at all. Rules
+        // for one syscall are alternatives, so this adds to the network ones.
+        let is_unix = SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            libc::AF_UNIX as u64,
+        )?])?;
+        for syscall in [
+            syscall_number(libc::SYS_socket),
+            syscall_number(libc::SYS_socketpair),
+        ]
+        .into_iter()
+        .flat_map(native_and_x32)
+        {
+            rules.entry(syscall).or_default().push(is_unix.clone());
+        }
         // ptrace is not shared with x32, which has its own number for it.
         #[cfg(target_arch = "x86_64")]
         rules.insert(521 | X32_SYSCALL_BIT, deny.clone());
@@ -424,5 +443,21 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn test_deny_process_refuses_unix_sockets() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        for network in [NetworkPolicy::Unrestricted, NetworkPolicy::Blocked] {
+            std::thread::spawn(move || {
+                apply_seccomp_filter(network, true).unwrap();
+                // socket() and socketpair() respectively
+                assert!(UnixDatagram::unbound().is_err());
+                assert!(UnixStream::pair().is_err());
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

@@ -1000,8 +1000,15 @@ async fn test_deny_process_sandbox_runs_a_dynamic_program() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_deny_process_sandbox_refuses_a_second_program() {
+    // A copy, so it cannot be the same file as the shell: on a busybox system
+    // /bin/sh and /bin/cat are one executable.
+    let dir = tempfile::tempdir().unwrap();
+    let second = dir.path().join("cat");
+    std::fs::copy("/bin/cat", &second).unwrap();
+
     let mut runner = super::CmdLineRunner::new("/bin/sh")
-        .args(["-c", "exec /bin/cat /dev/null"])
+        .args(["-c", r#"exec "$0" /dev/null"#])
+        .arg(&second)
         .with_sandbox(crate::sandbox::SandboxConfig {
             deny_process: true,
             ..Default::default()
