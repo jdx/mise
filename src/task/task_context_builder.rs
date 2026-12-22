@@ -302,7 +302,7 @@ impl TaskContextBuilder {
     /// The env directives of a monorepo task's own config hierarchy, lowest precedence first:
     /// the variables its daemons export (`<NAME>_PORT`, ...), then each file's `[env]`, as
     /// `Config::load_env` orders them for the current project.
-    fn hierarchy_env_entries(
+    pub(super) fn hierarchy_env_entries(
         files: &crate::config::ConfigMap,
     ) -> Result<Vec<(EnvDirective, PathBuf)>> {
         use crate::daemons::glue::DaemonSetExt;

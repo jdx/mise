@@ -7,6 +7,10 @@ monorepo_root = true
 
 [monorepo]
 config_roots = ["subproject"]
+
+[daemons.shared]
+run = "unused"
+port = 6000
 EOF
 
 mkdir -p subproject
@@ -28,7 +32,19 @@ WEB_PORT = "explicit"
 
 [tasks.print-port]
 run = 'echo "API_PORT=<\$API_PORT> FIXED_PORT=<\$FIXED_PORT> WEB_PORT=<\$WEB_PORT>"'
+
+# the task's other templates see the same ports as its env
+[tasks.templates]
+description = "serves on {{ env.API_PORT | default(value='unset') }}"
+shell = "env SHELL_PORT={{ env.API_PORT | default(value='unset') }} sh -c"
+lock = "probe-{{ env.API_PORT | default(value='unset') }}-{{ env.SHARED_PORT | default(value='unset') }}-{{ env.WEB_PORT }}"
+run = 'echo "lock=<\$MISE_TASK_LOCKS> shell=<\$SHELL_PORT>"'
 EOF
 
 assert "mise -C subproject exec -- printenv API_PORT" "3000"
 assert_contains "mise run //subproject:print-port" "API_PORT=<3000> FIXED_PORT=<5000> WEB_PORT=<explicit>"
+
+expected="lock=<probe-3000-6000-explicit> shell=<3000>"
+assert_contains "mise run //subproject:templates" "$expected"
+assert_contains "mise -C subproject run templates" "$expected"
+assert_contains "mise tasks info //subproject:templates" "serves on 3000"
