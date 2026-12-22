@@ -8,9 +8,10 @@
 # --daily-group aube,cargo-jdx`, then changed for this repository:
 # it runs only in jdx/mise, at the times the earlier update workflow used,
 # publishes with the GitHub App token (so the pull requests start CI and may
-# change workflows), reads ghcr.io package dates, and has more time for the
-# groups. Each group is its own `--group`: the released mise takes one glob per
-# value, so the comma-separated value the generator writes matches no group.
+# change workflows), reads ghcr.io package dates, signs the gh CLI in for
+# gh-actions-lock, and has more time for the groups. Each group is its own
+# `--group`: the released mise takes one glob per value, so the comma-separated
+# value the generator writes matches no group.
 name: dependency-updates
 
 on:
@@ -77,6 +78,11 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
+      # `mise upgrade --pr` withholds the publishing token below from the tools it
+      # runs. gh-actions-lock needs some token, so it finds this read-only one.
+      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
+        env:
+          READ_TOKEN: ${{ github.token }}
       - run: |
           # One --group per name, so a name that matches no group fails the run.
           GROUP=${GROUP//[[:space:]]/}
