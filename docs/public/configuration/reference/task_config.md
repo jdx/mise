@@ -9,6 +9,7 @@ configuration for task execution and management.
 
 - `task_config.cascade` (`boolean`): cascade task configuration to descendant config roots. Default: `false`.
 - `task_config.dir` (`string`): default directory to run tasks in defined in this file.
+- `task_config.project_tools_only` (`boolean`): give tasks only the tools that project config and the task declare, leaving out those declared only in global or system config. Default: `false`.
 - `task_config.shell` (`string`): default shell to run tasks with in this config scope, or "mise" for the built-in shell.
 - `task_config.cache` (`table`, experimental): default local artifact cache configuration for eligible tasks with sources and explicit outputs.
 - `task_config.cache.enabled` (`boolean`): store and restore eligible task outputs from the local mise cache. Default: `false`.

@@ -5,7 +5,7 @@ use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, 
 use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
-use crate::toolset::{Toolset, ToolsetBuilder};
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +44,9 @@ pub(crate) struct SourceConfigEnv {
     pub(crate) skipped_scripts: bool,
 }
 
+/// A task's config file, the directory its hierarchy is loaded from, and which tools it takes.
+type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly);
+
 /// Builds toolset and environment context for task execution
 ///
 /// Handles:
@@ -53,7 +56,7 @@ pub(crate) struct SourceConfigEnv {
 pub struct TaskContextBuilder {
     /// Keyed by the task's config file and the directory its hierarchy is loaded from
     /// ([`Self::hierarchy_dir`]): packages that share a parent config differ in the latter.
-    toolset_cache: RwLock<IndexMap<(PathBuf, PathBuf), Arc<Toolset>>>,
+    toolset_cache: RwLock<IndexMap<ToolsetCacheKey, Arc<Toolset>>>,
     tool_request_set_cache: RwLock<IndexMap<PathBuf, Arc<crate::toolset::ToolRequestSet>>>,
     /// Keyed like `toolset_cache`, plus whether the env came from the task's own config
     /// hierarchy: a task of the same config that runs in the project root (`dir = "{{cwd}}"`)
@@ -144,11 +147,16 @@ impl TaskContextBuilder {
         task: &Task,
         task_cf: Option<&Arc<dyn ConfigFile>>,
         tools: &[ToolArg],
+        project_tools_only: ProjectToolsOnly,
     ) -> Result<Toolset> {
         let task_cf = task_cf.filter(|_| task.cf.is_some());
         if let Some((config_path, task_dir)) = Self::toolset_hierarchy(config, task, task_cf) {
             let config_path = canonicalize_path(config_path);
-            let cache_key = (config_path.clone(), canonicalize_path(task_dir));
+            let cache_key = (
+                config_path.clone(),
+                canonicalize_path(task_dir),
+                project_tools_only,
+            );
 
             trace!(
                 "task {} using monorepo config file context from {}",
@@ -193,6 +201,7 @@ impl TaskContextBuilder {
 
             let mut builder = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
+                .with_project_tools_only(project_tools_only)
                 .with_args(tools)
                 .with_task_tool_args();
             if let Some(task_cf) = task_cf {
@@ -222,6 +231,7 @@ impl TaskContextBuilder {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
             ToolsetBuilder::new()
+                .with_project_tools_only(project_tools_only)
                 .with_args(tools)
                 .with_task_tool_args()
                 .build(config)

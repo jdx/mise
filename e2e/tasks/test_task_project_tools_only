@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# task_config.project_tools_only keeps tools declared only in global config out of tasks
+# (discussion #17294)
+
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<TOML >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+tiny = "1.0.0"
+
+[tasks.global-tiny]
+run = "rtx-tiny"
+TOML
+cat <<TOML >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[tasks.declared]
+run = "dummy"
+
+[tasks.undeclared]
+run = "rtx-tiny"
+
+[tasks.own]
+tools = { tiny = "2.0.0" }
+run = "rtx-tiny"
+
+[tasks.exec]
+run = "mise x -- rtx-tiny"
+
+[tasks.nested]
+run = "mise run global-tiny"
+TOML
+assert "mise install"
+assert "mise install tiny@2.0.0"
+
+assert_contains "mise run undeclared" "rtx-tiny: v1.0.0"
+
+cat <<TOML >>mise.toml
+
+[task_config]
+project_tools_only = true
+TOML
+
+assert "mise run declared" "This is Dummy 1.0.0!"
+assert_fail "mise run undeclared" "rtx-tiny"
+assert_contains "mise run own" "rtx-tiny: v2.0.0"
+# the variable picks a version of a declared tool; it declares none
+assert_fail "MISE_TINY_VERSION=1.0.0 mise run undeclared" "rtx-tiny"
+# `mise x` inside a task follows the task
+assert_fail "mise run exec" "rtx-tiny"
+# global tasks keep global tools, even when a project task starts them
+assert_contains "mise run global-tiny" "rtx-tiny: v1.0.0"
+assert_contains "mise run nested" "rtx-tiny: v1.0.0"
+# the shell is unaffected
+assert_contains "mise x -- rtx-tiny" "rtx-tiny: v1.0.0"
+
+# shims inside a task follow it too
+mise reshim
+assert_fail "PATH=\"$MISE_DATA_DIR/shims:\$PATH\" mise run undeclared" "tiny"
+
+# applies in directories below, and a closer config turns it off
+mkdir sub
+cd sub || exit 1
+cat <<TOML >mise.toml
+[tasks.below]
+run = "rtx-tiny"
+TOML
+assert_fail "mise run below" "rtx-tiny"
+cat <<TOML >>mise.toml
+
+[task_config]
+project_tools_only = false
+TOML
+assert_contains "mise run below" "rtx-tiny: v1.0.0"

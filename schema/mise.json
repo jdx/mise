@@ -4151,6 +4151,11 @@
           "type": "string",
           "description": "default directory to run tasks in defined in this file"
         },
+        "project_tools_only": {
+          "type": "boolean",
+          "description": "give tasks only the tools that project config and the task declare, leaving out those declared only in global or system config",
+          "default": false
+        },
         "shell": {
           "type": "string",
           "description": "default shell to run tasks with in this config scope, or \"mise\" for the built-in shell"

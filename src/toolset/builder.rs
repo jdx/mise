@@ -29,10 +29,26 @@ pub enum ConfigScope {
     SystemOnly,
 }
 
+/// Set in the environment of a task under `task_config.project_tools_only`, so shims and
+/// `mise x` or `mise env` inside it leave out global and system tools too.
+pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
+
+/// Whether to leave out tools that only global or system config declares.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectToolsOnly {
+    /// As the task this process runs inside does, if any.
+    #[default]
+    Inherit,
+    /// As `task_config.project_tools_only` says in the closest project config that sets it.
+    FromConfig,
+    Off,
+}
+
 #[derive(Debug, Default)]
 pub struct ToolsetBuilder {
     args: Vec<ToolArg>,
     scope: ConfigScope,
+    project_tools_only: ProjectToolsOnly,
     default_to_latest: bool,
     resolve_options: ResolveOptions,
     resolution_progress: bool,
@@ -60,6 +76,11 @@ impl ToolsetBuilder {
 
     pub fn with_scope(mut self, scope: ConfigScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_project_tools_only(mut self, project_tools_only: ProjectToolsOnly) -> Self {
+        self.project_tools_only = project_tools_only;
         self
     }
 
@@ -137,6 +158,7 @@ impl ToolsetBuilder {
         let mut toolset = Toolset {
             ..Default::default()
         };
+        toolset.project_tools_only = self.only_project_tools(config);
         self.load_config_files(config, &mut toolset)?;
         self.load_runtime_overrides(&mut toolset, env::vars_safe().collect())?;
         Ok(toolset)
@@ -147,6 +169,7 @@ impl ToolsetBuilder {
             ..Default::default()
         };
         let runtime_env: EnvMap = env::vars_safe().collect();
+        toolset.project_tools_only = self.only_project_tools(config);
         measure!("toolset_builder::build::load_config_files", {
             self.load_config_files(config, &mut toolset)?;
         });
@@ -170,6 +193,25 @@ impl ToolsetBuilder {
         Ok(toolset)
     }
 
+    fn only_project_tools(&self, config: &Config) -> bool {
+        if self.scope != ConfigScope::All {
+            return false;
+        }
+        match self.project_tools_only {
+            ProjectToolsOnly::Off => false,
+            ProjectToolsOnly::Inherit => env::var_os(PROJECT_TOOLS_ONLY_ENV).is_some(),
+            // highest precedence first
+            ProjectToolsOnly::FromConfig => self
+                .config_files
+                .as_ref()
+                .unwrap_or(&config.config_files)
+                .values()
+                .filter(|cf| !config::is_global_config(cf.get_path()))
+                .find_map(|cf| cf.task_config().project_tools_only)
+                .unwrap_or(false),
+        }
+    }
+
     fn load_config_files(&self, config: &Arc<Config>, ts: &mut Toolset) -> eyre::Result<()> {
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
 
@@ -178,6 +220,9 @@ impl ToolsetBuilder {
         let mut per_file = Vec::with_capacity(config_files.len());
         for cf in config_files.values() {
             let is_global = config::is_global_config(cf.get_path());
+            if ts.project_tools_only && is_global {
+                continue;
+            }
             match self.scope {
                 ConfigScope::GlobalOnly if !is_global => continue,
                 ConfigScope::LocalOnly if is_global => continue,
@@ -198,7 +243,9 @@ impl ToolsetBuilder {
         let scoped_files = config_files
             .iter()
             .filter(|(_, cf)| match self.scope {
-                ConfigScope::All => true,
+                ConfigScope::All => {
+                    !ts.project_tools_only || !config::is_global_config(cf.get_path())
+                }
                 ConfigScope::LocalOnly => !config::is_global_config(cf.get_path()),
                 ConfigScope::GlobalOnly => config::is_global_config(cf.get_path()),
                 ConfigScope::SystemOnly => config::is_system_config(cf.get_path()),
@@ -206,7 +253,10 @@ impl ToolsetBuilder {
             .map(|(path, cf)| (path.clone(), cf.clone()))
             .collect();
         let scoped_daemons;
-        let daemons = if self.config_files.is_none() && matches!(self.scope, ConfigScope::All) {
+        let daemons = if self.config_files.is_none()
+            && self.scope == ConfigScope::All
+            && !ts.project_tools_only
+        {
             config.daemons()?
         } else {
             scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
@@ -254,6 +304,13 @@ impl ToolsetBuilder {
         for (k, v) in env {
             if let Some(tool_name) = tool_from_env_var_name(&k) {
                 let ba: Arc<BackendArg> = Arc::new(tool_name.as_str().into());
+                // The variable picks a version of a declared tool; it declares none.
+                if ts.project_tools_only
+                    && !ts.versions.contains_key(&ba)
+                    && !self.args.iter().any(|arg| arg.ba == ba)
+                {
+                    continue;
+                }
                 let source = ToolSource::Environment(k, v.clone());
                 let mut env_ts = Toolset::new(source.clone());
                 for v in v.split_whitespace() {

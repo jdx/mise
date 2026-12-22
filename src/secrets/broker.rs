@@ -632,7 +632,14 @@ impl SecretBroker {
                 let ts: &Toolset = if monorepo {
                     let task_cf = task.cf.as_ref().expect("monorepo task has a config file");
                     owned = ctx
-                        .build_toolset_for_task(config, task, Some(task_cf), &[])
+                        .build_toolset_for_task(
+                            config,
+                            task,
+                            Some(task_cf),
+                            &[],
+                            // finds what reads the secrets, not the task's tools
+                            crate::toolset::ProjectToolsOnly::Off,
+                        )
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     config_env = ctx

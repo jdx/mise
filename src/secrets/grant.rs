@@ -1064,7 +1064,14 @@ impl EnvView {
         };
         let overlay = async {
             let ts = ctx
-                .build_toolset_for_task(config, task, Some(task_cf), &[])
+                .build_toolset_for_task(
+                            config,
+                            task,
+                            Some(task_cf),
+                            &[],
+                            // finds what reads the secrets, not the task's tools
+                            crate::toolset::ProjectToolsOnly::Off,
+                        )
                 .await?;
             ctx.config_env_for_source(config, task, &ts, skip_scripts)
                 .await

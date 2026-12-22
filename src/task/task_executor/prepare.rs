@@ -5,6 +5,7 @@ use crate::task::TaskTemplateExtras;
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_tool_scope;
 use crate::toolset::env_cache::CachedEnv;
+use crate::toolset::{PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly};
 use eyre::{Result, eyre};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
@@ -61,9 +62,14 @@ impl TaskExecutor {
         } else {
             task.cf(config)
         };
+        let project_tools_only = if task.global {
+            ProjectToolsOnly::Off
+        } else {
+            ProjectToolsOnly::FromConfig
+        };
         let mut toolset = self
             .context_builder
-            .build_toolset_for_task(config, task, task_cf, &tools)
+            .build_toolset_for_task(config, task, task_cf, &tools, project_tools_only)
             .await?;
         if task.enable_tools.is_some() {
             let task_aliases = Box::pin(
@@ -146,6 +152,18 @@ impl TaskExecutor {
                     value,
                 );
             }
+        }
+        if toolset.project_tools_only {
+            Self::insert_env_excluded_from_nested_mise_diff(
+                &mut env,
+                &mut nested_mise_diff_exclude_keys,
+                PROJECT_TOOLS_ONLY_ENV,
+                "1".to_string(),
+            );
+        } else {
+            // a task without the option may be started by one with it
+            env.remove(PROJECT_TOOLS_ONLY_ENV);
+            env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
         }
         // The directory mise started in, before `--cd`/`MISE_CD` moved it.
         if let Some(cwd) = crate::env::original_cwd() {

@@ -1462,6 +1462,39 @@ installation, or tasks from another config root.
 [built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
 macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
 
+### `task_config.project_tools_only` {#task_config.project_tools_only}
+
+Give tasks only the tools that project config files and the task's own `tools` declare, leaving out
+those declared only in global or system config. A script that calls a tool you have globally, but the
+project doesn't declare, then fails for you as it would for someone without it:
+
+```toml [mise.toml]
+[tools]
+node = "22"
+
+[task_config]
+project_tools_only = true
+
+[tasks.build]
+run = "./build.sh" # can't use a `cargo` that only your global config declares
+```
+
+Shims, `mise x` and `mise env` inside such a task leave out the same tools. Your shell is unaffected,
+and so are tasks defined in global or system config.
+
+The closest project config that sets the option wins, so a config in a subdirectory can set it back to
+`false`. Setting it in global config has no effect.
+
+Only tools are limited:
+
+- Programs installed outside mise, such as `/usr/bin/git`, are still found.
+- `[env]` and settings from global config still apply.
+- A tool that needs another to run, such as an `npm:` tool needing `node`, needs the project to declare
+  that one too.
+
+To limit a single task to a list of tools, see
+[`enable_tools`](#enable-tools).
+
 ### `task_config.includes` {#task_config.includes}
 
 - **Type**: `string[]`

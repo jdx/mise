@@ -11,7 +11,7 @@ use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::registry::REGISTRY;
 use crate::runtime_symlinks::is_runtime_symlink;
 use crate::{backend, parallel};
-pub use builder::{ConfigScope, ToolsetBuilder};
+pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
 pub use flake_layer::FlakeEnv;
@@ -102,6 +102,8 @@ pub struct Toolset {
     tera_ctx: OnceCell<tera::Context>,
     /// An explicitly selected flake development shell, the top layer.
     pub flake: Option<Arc<FlakeEnv>>,
+    /// Tools that only global or system config declares were left out.
+    pub project_tools_only: bool,
 }
 
 impl Debug for Toolset {
