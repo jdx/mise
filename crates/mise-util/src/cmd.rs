@@ -145,6 +145,8 @@ struct CappedLines<R> {
     reach: usize,
     /// Bytes read past the previous cut or newline: the start of the next piece.
     carry: Vec<u8>,
+    /// Replace bytes that are not UTF-8 instead of failing the line.
+    lossy: bool,
 }
 
 impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
@@ -160,6 +162,7 @@ impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
             redactor,
             reach,
             carry: Vec::new(),
+            lossy: false,
         }
     }
 
@@ -201,6 +204,9 @@ impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
             }
         }
         // Otherwise the output ended without a newline, and `buf` is its last line.
+        if self.lossy {
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
         String::from_utf8(buf)
             .map(Some)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
@@ -2519,6 +2525,11 @@ impl<'a> CmdLineRunner<'a> {
         self.interrupt_on_timeout();
         #[cfg(unix)]
         let shared_output = self.open_shared_output()?;
+        // Both streams arrive on stdout then, and one bad byte must not end it.
+        #[cfg(unix)]
+        let lossy_stdout = shared_output.is_some();
+        #[cfg(not(unix))]
+        let lossy_stdout = false;
         let mut cp = self
             .spawn_waitable()
             .await
@@ -2529,8 +2540,7 @@ impl<'a> CmdLineRunner<'a> {
             // The command still holds the write ends; the read sees no end
             // until they are closed.
             self.cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            let reader = std::process::ChildStdout::from(OwnedFd::from(reader));
-            cp.stdout = Some(tokio::process::ChildStdout::from_std(reader)?);
+            cp.stdout = Some(reader);
         }
         let id = cp.id;
         let command = register_running_pid(id, self.spared);
@@ -2550,6 +2560,7 @@ impl<'a> CmdLineRunner<'a> {
             let line_redactor = line_redactor.clone();
             tokio::spawn(async move {
                 let mut lines = CappedLines::new(TokioBufReader::new(stdout), line_redactor);
+                lines.lossy = lossy_stdout;
                 loop {
                     match lines.next_line().await {
                         Ok(Some(line)) => {
@@ -2753,16 +2764,18 @@ impl<'a> CmdLineRunner<'a> {
     }
 
     /// The read end of the one pipe [`Self::share_output_pipe`] asks for, with
-    /// its write end set as both of the child's output streams.
+    /// its write end set as both of the child's output streams. Set up before the
+    /// spawn, so that a failure here leaves no child behind.
     #[cfg(unix)]
-    fn open_shared_output(&mut self) -> std::io::Result<Option<std::io::PipeReader>> {
+    fn open_shared_output(&mut self) -> std::io::Result<Option<tokio::process::ChildStdout>> {
         if !self.share_output_pipe || !same_file(std::io::stdout(), std::io::stderr()) {
             return Ok(None);
         }
         let (reader, writer) = std::io::pipe()?;
         self.stdio.stdout = Some(writer.try_clone()?.into());
         self.stdio.stderr = Some(writer.into());
-        Ok(Some(reader))
+        let reader = std::process::ChildStdout::from(OwnedFd::from(reader));
+        tokio::process::ChildStdout::from_std(reader).map(Some)
     }
 
     /// Run a command while incrementally hashing its raw stdout and stderr.

@@ -860,15 +860,14 @@ impl TaskExecutor {
         }
         // Keep the task's lines in the order it wrote them. Only for the styles that
         // print both streams alike, and not where stdout and stderr are kept apart
-        // (the artifact cache and exported logs).
+        // (the artifact cache and exported logs). Nor under redaction: a secret
+        // written in two pieces has to stay on one line to be found, which a write
+        // to the other stream in between would break.
         #[cfg(unix)]
-        let prints_alike = match output {
-            TaskOutput::Prefix | TaskOutput::KeepOrder | TaskOutput::Summary => true,
-            TaskOutput::Quiet | TaskOutput::Interleave => needs_redaction,
-            TaskOutput::Replacing | TaskOutput::Timed | TaskOutput::Silent => false,
-        };
-        #[cfg(unix)]
-        if prints_alike
+        if matches!(
+            output,
+            TaskOutput::Prefix | TaskOutput::KeepOrder | TaskOutput::Summary
+        ) && !needs_redaction
             && !task.silent.suppresses_stdout()
             && !task.silent.suppresses_stderr()
             && output_capture.is_none()

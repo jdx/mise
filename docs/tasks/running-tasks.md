@@ -385,7 +385,7 @@ wrote them when mise's stdout and stderr go to the same place, such as a
 terminal or `2>&1`. mise then gives the task one pipe for both. When they are
 redirected apart, and on Windows, mise reads two pipes, so lines written close
 together to different streams can swap. They also can for a task whose output is
-cached or [exported as logs](/tasks/opentelemetry.html).
+redacted, cached or [exported as logs](/tasks/opentelemetry.html).
 
 Verbosity is separate from style. `--quiet` hides mise's own messages, such as
 `[build] $ cargo build`, and `--silent` also hides the tasks' output. For

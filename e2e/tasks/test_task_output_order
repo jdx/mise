@@ -28,3 +28,34 @@ done
 mise run --output prefix a ::: b >out 2>err
 assert_contains "cat err" "[a] ERROR"
 assert_not_contains "cat out" "[a] ERROR"
+
+# A secret written in two pieces is still redacted when the other stream is
+# written to in between.
+cat <<'TOML' >mise.toml
+redactions = ["SECRET"]
+
+[env]
+SECRET = "hunter2"
+
+[tasks.split]
+run = 'printf hun; echo between >&2; sleep 0.2; printf "ter2\\n"'
+
+[tasks.b]
+run = "true"
+TOML
+
+mise run --output prefix split ::: b >out 2>&1
+assert_contains "cat out" "[split] [redacted]"
+assert_not_contains "cat out" "[split] ter2"
+
+# Bytes that are not UTF-8 do not end the shared pipe.
+cat <<'TOML' >mise.toml
+[tasks.binary]
+run = 'printf "\\377\\n" >&2; sleep 0.2; echo after'
+
+[tasks.b]
+run = "true"
+TOML
+
+mise run --output prefix binary ::: b >out 2>&1
+assert_contains "cat out" "[binary] after"
