@@ -123,6 +123,29 @@ assert_contains 'cat zsh.out' 'version1.0.0'
 assert_contains 'cat zsh.out' 'version2.0.0'
 assert 'grep -c _original_probe zsh.out' '2'
 
+# zsh4humans registers completions under names that start with a dash, which
+# compdef reads as options unless they follow `--`.
+zsh -f <<'ZSH' >zsh-dash.out 2>zsh-dash.err
+set -eu
+cd "$FIXTURE_ROOT/project-1.0.0"
+autoload -Uz compinit
+compinit -i
+-z4h-complete-probe() { print -r -- z4h-ran; }
+compdef -- -z4h-complete-probe probe
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+# A loader that gets no script from mise hands over to the saved completion.
+typeset -A compstate
+compstate[nmatches]=0
+() { local PATH=/nonexistent; _probe; }
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "${_comps[probe]}"
+ZSH
+assert 'cat zsh-dash.out' 'z4h-ran
+-z4h-complete-probe'
+assert_not_contains 'cat zsh-dash.err' 'compdef'
+
 if command -v fish >/dev/null; then
   fish --no-config <<'FISH' >fish.out
 cd "$FIXTURE_ROOT/project-1.0.0"

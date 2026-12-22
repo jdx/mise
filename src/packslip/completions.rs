@@ -223,7 +223,7 @@ if ($__mise_completion_table_ready) {
                     "typeset -g {saved}=\"${{_comps[{command}]-}}\"\ntypeset -g {saved}_function=\"${{functions[_{command}]-}}\"\n_{command}() {{\n{stub}\n}}\ncompdef _{command} '{command}'\n"
                 ));
                 cleanup.push_str(&format!(
-                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n{forget}\nunset {helpers}\n",
+                    "if [[ -n ${{{saved}:-}} ]]; then compdef -- \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n{forget}\nunset {helpers}\n",
                     forget = zsh_forget_helpers(command),
                     helpers = zsh_helpers_name(command),
                 ));
@@ -322,6 +322,31 @@ mod tests {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{stderr}");
         assert!(stderr.is_empty(), "{stderr}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn zsh_cleanup_restores_a_completion_that_starts_with_a_dash() {
+        use std::process::Command;
+        if which::which("zsh").is_err() {
+            return;
+        }
+        let commands = BTreeSet::from(["wt".to_string()]);
+        let output = registration("zsh", Shell::Zsh, &commands, true);
+        // zsh4humans registers its lazy completions as `-z4h-complete-<command>`.
+        let script = format!(
+            "autoload -Uz compinit; compinit -u -D\ncompdef -- -z4h-complete-wt wt\n{output}\n__mise_clear_completions\nprint -r -- \"$_comps[wt]\"\n"
+        );
+        let result = Command::new("zsh")
+            .args(["-f", "-c", &script])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "-z4h-complete-wt\n"
+        );
     }
 
     #[test]

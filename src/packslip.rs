@@ -2106,7 +2106,7 @@ elif [[ $__mise_status != 0 && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident
   else
     unfunction _{tool}
   fi
-  compdef "${{{saved}}}" '{tool}'
+  compdef -- "${{{saved}}}" '{tool}'
   if (( ${{+functions[${{{saved}}}]}} )); then
     "${{{saved}}}" "$@"
     __mise_ret=$?
