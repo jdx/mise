@@ -1493,7 +1493,7 @@ Only tools are limited:
   that one too.
 
 To limit a single task to a list of tools, see
-[`enable_tools`](#enable-tools).
+[`enable_tools`](/tasks/task-configuration.html#enable-tools).
 
 ### `task_config.includes` {#task_config.includes}
 
