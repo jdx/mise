@@ -826,8 +826,17 @@ fn prune_declarations_from_config_files(
         // a file's own tap URL wins over another project's for the same tap
         let mut file_taps = brew_taps.clone();
         file_taps.extend(brew_taps_from_config_files(&file));
-        let (mut by_mgr, file_options) =
-            package_requests_collecting(&file, &file_taps, false, Skipped::Keep, &mut vec![]);
+        // a skip is read alone like the rest of its file, but names what the
+        // entry below it in the current hierarchy does
+        let below = current.get_index_of(path).map_or(0, |index| index + 1);
+        let below = merge_package_configs(current.values().skip(below));
+        let (mut by_mgr, file_options) = package_requests_collecting(
+            &file,
+            &file_taps,
+            false,
+            Skipped::Keep(&below),
+            &mut vec![],
+        );
         // Projects can select different options for one formula, which turn
         // its dependencies on and off, so a config's packages are resolved with
         // that config's options only.
@@ -943,11 +952,12 @@ fn package_requests_from_config_files(
 
 /// What [`package_requests_collecting`] does with `skip = true` entries.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Skipped {
+enum Skipped<'a> {
     /// Leave them out: a run does nothing with a skipped package.
     Leave,
-    /// Request them as present: prune must not remove a skipped package.
-    Keep,
+    /// Request them as present: prune must not remove a skipped package. Holds
+    /// the entries below the file being read, which name what a skip covers.
+    Keep(&'a IndexMap<String, PackageTomlConfig>),
 }
 
 /// Resolve the declared packages, also pushing each unprefixed key that no
@@ -956,7 +966,7 @@ fn package_requests_collecting(
     config_files: &ConfigMap,
     brew_taps: &IndexMap<String, String>,
     filter_env: bool,
-    skipped: Skipped,
+    skipped: Skipped<'_>,
     unresolved: &mut Vec<UnresolvedPackage>,
 ) -> (
     IndexMap<String, Vec<PackageRequest>>,
@@ -965,11 +975,20 @@ fn package_requests_collecting(
     let mut merged = match skipped {
         Skipped::Leave => package_configs_from_config_files(config_files),
         // prune keeps what a skip names even where its `env` does not select it
-        Skipped::Keep => config_files
+        Skipped::Keep(below) => config_files
             .values()
             .rev()
             .filter_map(|cf| cf.bootstrap_config())
-            .flat_map(|sys| sys.packages)
+            .flat_map(|mut sys| {
+                for (spec, package) in &mut sys.packages {
+                    if !sys.bound_skips.contains(spec)
+                        && let Some(lower) = below.get(spec)
+                    {
+                        inherit_skip_names(package, lower);
+                    }
+                }
+                sys.packages
+            })
             .collect(),
     };
     // `manager:package` keys that are skipped, which an unprefixed key that
@@ -980,7 +999,7 @@ fn package_requests_collecting(
             merged.retain(|_, package| !package.is_skip());
             specs
         }
-        Skipped::Keep => {
+        Skipped::Keep(_) => {
             for package in merged.values_mut().filter(|package| package.is_skip()) {
                 if let PackageTomlConfig::Options(options) = package {
                     options.state = mise_config::packages::PackageDesiredStateTomlConfig::Present;
@@ -1417,7 +1436,9 @@ fn merge_package_configs<'a>(
                 if version.is_skip() && !skip_applies(&version) {
                     continue;
                 }
-                if let Some(lower) = merged.get(&spec) {
+                if let Some(lower) = merged.get(&spec)
+                    && !sys.bound_skips.contains(&spec)
+                {
                     inherit_skip_names(&mut version, lower);
                 }
                 merged.insert(spec, version);
@@ -3691,7 +3712,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
                 &files,
                 &IndexMap::new(),
                 false,
-                Skipped::Keep,
+                Skipped::Keep(&IndexMap::new()),
                 &mut vec![],
             );
             let managers = by_mgr.keys().map(String::as_str).collect::<Vec<_>>();
@@ -3742,6 +3763,30 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let packages = package_configs_from_config_files(&files);
         assert!(packages["ssl"].is_skip());
         assert_eq!(packages["ssl"].name_for("apt"), Some("libssl-dev"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_the_names_a_minimal_skip_inherits() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[
+            (
+                "local.toml",
+                "[bootstrap.packages]\nssl = { skip = true }\n\"apt:jq\" = \"latest\"\n",
+            ),
+            (
+                "base.toml",
+                "[bootstrap.packages]\nssl = { state = \"absent\", names = { apt = \"libssl-dev\" } }\n",
+            ),
+        ])?;
+        let tracked = ConfigMap::default();
+        let mut declared = prune_declarations_from_config_files(&files, &tracked, &["apt"])?;
+        assert!(
+            declared
+                .take("apt")
+                .iter()
+                .any(|request| request.name == "libssl-dev")
+        );
         Ok(())
     }
 
