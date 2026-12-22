@@ -225,12 +225,12 @@ impl ConfigFile for MiseToml {
         self.daemons.clone()
     }
 
-    fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
-        self.daemon_providers.clone()
-    }
-
     fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
         self.daemon_templates.clone()
+    }
+
+    fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
+        self.daemon_providers.clone()
     }
 
     fn daemon_settings(&self) -> Option<crate::daemons::DaemonSettings> {

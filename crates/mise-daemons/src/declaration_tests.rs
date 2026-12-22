@@ -9,9 +9,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use mise_config::daemons::{
     DaemonCommandDecl, DaemonCommandNamedPortAuto, DaemonContainerDecl, DaemonContainerPortTable,
-    DaemonContainerRuntime, DaemonNamedPortAuto, DaemonPortAuto, DaemonPresetDecl,
-    DaemonProjectDecl, DaemonProviderDecl, DaemonProviderNamedPortAuto, DaemonProviderPortAuto,
-    DaemonProviderRefDecl, DaemonProxyTls, DaemonTaskDecl,
+    DaemonContainerRuntime, DaemonExtendsDecl, DaemonNamedPortAuto, DaemonPortAuto,
+    DaemonPresetDecl, DaemonProjectDecl, DaemonProviderDecl, DaemonProviderNamedPortAuto,
+    DaemonProviderPortAuto, DaemonProviderRefDecl, DaemonProxyTls, DaemonTaskDecl,
 };
 use mise_config::de::struct_fields;
 use mise_config::schema::{property_enum, type_enum};
@@ -21,7 +21,8 @@ use crate::host::{ConfigFileView, ConfigMap};
 use crate::{Daemon, container, presets, providers, urls};
 
 /// The non-test source of every module that reads a daemon declaration.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
+    include_str!("templates.rs"),
     include_str!("lib.rs"),
     include_str!("container.rs"),
     include_str!("ports.rs"),
@@ -56,6 +57,7 @@ fn declared_keys() -> BTreeSet<&'static str> {
     keys.extend(fields::<DaemonProjectDecl>());
     keys.extend(fields::<DaemonProviderRefDecl>());
     keys.extend(fields::<DaemonProviderDecl>());
+    keys.extend(fields::<DaemonExtendsDecl>());
     keys
 }
 
@@ -80,11 +82,9 @@ fn keys_read_by_name() -> BTreeSet<String> {
     ];
     let mut keys = BTreeSet::new();
     for source in SOURCES {
-        // a Windows checkout can have CRLF line endings
-        let source = source.replace("\r\n", "\n");
         let source = source
             .split_once("#[cfg(test)]\nmod tests")
-            .map_or(source.as_str(), |(code, _)| code);
+            .map_or(source, |(code, _)| code);
         for pattern in &patterns {
             let pattern = regex::Regex::new(pattern).unwrap();
             keys.extend(
@@ -107,6 +107,7 @@ fn sample(form: &str, key: &str) -> toml::Value {
         (_, "container_port") => "v = 6379",
         (_, "data_dir") => "v = 'data'",
         (_, "data_mount") => "v = '/data'",
+        (_, "extends") => "v = 'base'",
         (_, "image") => "v = 'redis:8'",
         (_, "init") => "v = ['mise run migrate']",
         (_, "main_checkout") => "v = true",

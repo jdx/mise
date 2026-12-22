@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+
+# `skip = true` in a higher config leaves an inherited bootstrap entry out,
+# without doing anything to what it names
+
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+
+kept="$PWD/kept"
+skipped="$PWD/skipped"
+removed="$PWD/removed"
+skipped_dir="$PWD/skipped-dir"
+echo "mine" >"$removed"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[bootstrap.files."$kept"]
+content = "kept"
+[bootstrap.files."$skipped"]
+content = "inherited"
+notify = ["mise-not-configured"]
+[bootstrap.files."$removed"]
+state = "absent"
+[bootstrap.directories."$skipped_dir"]
+[bootstrap.services.mise-skipped]
+state = "running"
+[bootstrap.packages]
+"apt:mise-skipped-package" = "latest"
+[bootstrap.repos]
+"~/src/mise-skipped-repo" = { url = "https://example.invalid/skipped.git" }
+[bootstrap.linux.systemd.units.mise-skipped-unit]
+exec_start = "true"
+[bootstrap.macos.launchd.agents.mise-skipped-agent]
+program = "true"
+EOF
+
+# without the local layer the entries are declared
+assert_contains "mise bootstrap files status 2>&1" "$skipped"
+assert_contains "mise bootstrap repos status 2>&1" "mise-skipped-repo"
+
+cat >mise.toml <<EOF
+[bootstrap.files."$kept"]
+content = "kept"
+notify = ["mise-skipped"]
+[bootstrap.files."$skipped"]
+skip = true
+[bootstrap.files."$removed"]
+skip = true
+[bootstrap.directories."$skipped_dir"]
+skip = true
+[bootstrap.services.mise-skipped]
+skip = true
+[bootstrap.packages]
+"apt:mise-skipped-package" = { skip = true }
+[bootstrap.repos]
+"~/src/mise-skipped-repo" = { skip = true }
+[bootstrap.linux.systemd.units.mise-skipped-unit]
+skip = true
+[bootstrap.macos.launchd.agents.mise-skipped-agent]
+skip = true
+EOF
+
+assert_not_contains "mise bootstrap plan 2>&1" "mise-skipped"
+assert_not_contains "mise bootstrap plan 2>&1" "$skipped"
+assert_not_contains "mise bootstrap plan 2>&1" "$removed"
+assert_not_contains "mise bootstrap status 2>&1" "mise-skipped"
+assert_not_contains "mise bootstrap repos status 2>&1" "mise-skipped-repo"
+
+# a notification for a skipped service does not fail the apply
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat $kept" "kept"
+assert "cat $removed" "mine"
+assert_fail "test -e $skipped"
+assert_fail "test -e $skipped_dir"
+assert_succeed "mise bootstrap files status --missing"
+
+# a skip needs only the path: a url that does not render does not bring the
+# inherited repo back. A skipped unit keeps its name.
+cat >mise.toml <<'EOF'
+[bootstrap.repos."~/src/mise-skipped-repo"]
+skip = true
+url = "{{ nope"
+[bootstrap.linux.systemd.units.mise-skipped-unit]
+skip = true
+[bootstrap.services.mise-skipped-unit]
+scope = "user"
+command = "true"
+EOF
+
+assert_not_contains "mise bootstrap repos status 2>&1" "mise-skipped-repo"
+# so a user service cannot write over what an earlier run installed
+assert_fail "mise bootstrap services apply --dry-run" "declare it once"

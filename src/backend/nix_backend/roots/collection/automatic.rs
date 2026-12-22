@@ -30,7 +30,7 @@ impl NixRoot {
     }
 }
 
-pub(super) fn enabled() -> bool {
+pub(in crate::backend::nix_backend) fn enabled() -> bool {
     eligible() && std::env::var_os("MISE_NIX_AUTO_GC").is_none_or(|s| s == "1" || s == "true")
 }
 

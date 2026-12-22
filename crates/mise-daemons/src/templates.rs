@@ -1,166 +1,208 @@
-//! `[daemon_templates]`: daemon declarations a daemon takes with `extends`.
-//!
-//! A template is merged into the declaration before anything else reads it, so
-//! the daemon belongs to the project that declares it, exactly as if it were
-//! written out there.
+//! `[daemon_templates]`: keys a daemon inherits with `extends`.
 
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
 
 use super::Declaration;
-use super::host::{self, ConfigFileView, ConfigMap};
+use super::host::{self, ConfigFileView};
 
-/// Tables merged key by key; every other key of a daemon replaces the template's.
-const MERGED_TABLES: [&str; 3] = ["env", "options", "ports"];
+/// Tables merged key by key; any other key of the daemon replaces the template's.
+const MERGED: &[&str] = &["env", "ports", "options"];
+/// Keys that say which daemon this is rather than how it runs.
+const NOT_IN_TEMPLATES: &[&str] = &["extends", "project", "provider", "resource"];
 
 #[derive(Debug, Clone)]
 struct Template {
     name: String,
+    /// The project that declares it; `None` for global config.
+    root: Option<PathBuf>,
+    /// From a global override file, which beats every project's.
+    overrides: bool,
     table: toml::Table,
-    source: PathBuf,
-    root: PathBuf,
-    global: bool,
 }
 
-impl Template {
-    /// Whether a daemon of the project at `root` can take this template.
-    fn visible_from(&self, root: &Path) -> bool {
-        self.global || root.starts_with(&self.root)
-    }
-}
-
-/// The templates of some config files, lowest precedence first.
+/// The templates of the loaded config files. Those of one directory, and the global
+/// ones, are lowest precedence first.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Templates(Vec<Template>);
+pub(crate) struct Templates(Vec<Template>);
 
 impl Templates {
-    /// The templates of `files` and `available`, each highest precedence first.
-    /// `available` sets the precedence; a file only in `files` comes before it.
-    pub(super) fn collect(files: &ConfigMap, available: &ConfigMap) -> Self {
-        let mut templates = Self::default();
-        for cf in available.values().rev() {
-            templates.add(cf.as_ref());
-        }
-        for (path, cf) in files.iter().rev() {
-            if !available.contains_key(path) {
-                templates.add(cf.as_ref());
-            }
-        }
-        templates
-    }
-
-    /// One set for each template `declaration` could take from `root`, holding
-    /// just that one. These templates unchanged when there is no such choice.
-    pub(super) fn choices(&self, root: &Path, declaration: &Declaration) -> Vec<Self> {
-        let name = match declaration {
-            Declaration::Definition(table) => table.get("extends").and_then(toml::Value::as_str),
-            Declaration::Preset(_) => None,
-        };
-        let choices: Vec<Self> = self
-            .0
-            .iter()
-            .filter(|t| Some(t.name.as_str()) == name && t.visible_from(root))
-            .map(|t| Self(vec![t.clone()]))
-            .collect();
-        if choices.is_empty() {
-            vec![self.clone()]
-        } else {
-            choices
-        }
-    }
-
-    /// The templates every project can use: those of the override files, which
-    /// outrank project config, and those of the rest of global config, which do
-    /// not.
-    pub(super) fn global_tiers(&self) -> (Self, Self) {
-        let (overrides, rest) = self
-            .0
-            .iter()
-            .filter(|t| t.global)
-            .cloned()
-            .partition(|t| host::is_override_config(&t.source));
-        (Self(overrides), Self(rest))
-    }
-
-    /// Put `other` above these in precedence.
-    pub(super) fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
-    }
-
-    /// Add a file that takes precedence over those added before it.
-    pub(super) fn add(&mut self, cf: &dyn ConfigFileView) {
-        // A project's link to global config is that file, which is here already
-        // at its own precedence.
-        if host::is_project_link_to_global_config(cf.get_path()) {
+    /// Add one file's templates. Files are added lowest precedence first.
+    pub(crate) fn add(&mut self, cf: &dyn ConfigFileView) {
+        let templates = cf.daemon_templates();
+        if templates.is_empty() {
             return;
         }
         let global = host::is_global_config(cf.get_path());
         if host::safe_mode() && !global {
             return;
         }
-        let root = cf.project_root().unwrap_or_else(|| cf.config_root());
-        for (name, table) in cf.daemon_templates() {
-            self.0.push(Template {
+        let overrides = host::is_override_config(cf.get_path());
+        let root = (!global).then(|| cf.project_root().unwrap_or_else(|| cf.config_root()));
+        self.0
+            .extend(templates.into_iter().map(|(name, table)| Template {
                 name,
-                table,
-                source: cf.get_path().to_path_buf(),
                 root: root.clone(),
-                global,
-            });
-        }
+                overrides,
+                table,
+            }));
     }
 
-    /// Merge the template `declaration` extends into it, and return the file the
-    /// template came from.
-    ///
-    /// A daemon sees global templates and those declared at or above its own
-    /// root, so it means the same from every directory that loads it.
-    pub(super) fn apply(
+    /// The templates global config declares.
+    pub(crate) fn global(&self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|t| t.root.is_none())
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Fill in the template a declaration `extends`. A daemon sees the templates of
+    /// global config, its own project and the directories above it, never those of
+    /// a directory below, so a daemon runs the same wherever it is loaded from.
+    pub(crate) fn expand(
         &self,
         daemon: &str,
-        root: &Path,
         declaration: Declaration,
-    ) -> Result<(Declaration, Option<PathBuf>)> {
-        let mut table = match declaration {
-            Declaration::Definition(table) if table.contains_key("extends") => table,
-            other => return Ok((other, None)),
+        root: &Path,
+    ) -> Result<Declaration> {
+        let Declaration::Definition(mut table) = declaration else {
+            return Ok(declaration);
         };
-        let Some(toml::Value::String(name)) = table.remove("extends") else {
+        let Some(extends) = table.remove("extends") else {
+            return Ok(Declaration::Definition(table));
+        };
+        let Some(extends) = extends.as_str() else {
             bail!("[daemons.{daemon}].extends must be the name of a daemon template");
         };
-        let Some(template) = self
-            .0
+        if let Some(key) = ["project", "provider", "resource"]
             .iter()
-            .rev()
-            .find(|t| t.name == name && t.visible_from(root))
+            .find(|key| table.contains_key(**key))
+        {
+            bail!("[daemons.{daemon}] sets {key}, so it cannot also set extends");
+        }
+        // As config loading ranks them: global overrides, then the nearest directory,
+        // then global config. `max_by_key` keeps the last of equals.
+        let visible = self.0.iter().filter(|t| {
+            t.name == extends
+                && t.root
+                    .as_deref()
+                    .is_none_or(|template_root| root.starts_with(template_root))
+        });
+        let Some(template) =
+            visible.max_by_key(|t| (t.overrides, t.root.as_ref().map(|r| r.components().count())))
         else {
             bail!(
-                "[daemons.{daemon}] extends {name:?}, which is not a daemon template; define [daemon_templates.{name}] in this project's config or your global config"
+                "[daemons.{daemon}].extends names {extends:?}, but no [daemon_templates] entry of that name is declared in this project, a parent directory or global config"
             );
         };
-        if template.table.contains_key("extends") {
-            bail!("[daemon_templates.{name}] cannot extend another template");
+        if let Some(key) = NOT_IN_TEMPLATES
+            .iter()
+            .find(|key| template.table.contains_key(**key))
+        {
+            bail!("[daemon_templates.{extends}] cannot set {key}; set it on the daemon");
         }
-        Ok((
-            Declaration::Definition(merge(template.table.clone(), table)),
-            Some(template.source.clone()),
-        ))
+        let mut merged = template.table.clone();
+        for (key, value) in table {
+            match (merged.get_mut(&key), value) {
+                (Some(toml::Value::Table(inherited)), toml::Value::Table(own))
+                    if MERGED.contains(&key.as_str()) =>
+                {
+                    inherited.extend(own);
+                }
+                (_, value) => {
+                    merged.insert(key, value);
+                }
+            }
+        }
+        Ok(Declaration::Definition(merged))
     }
 }
 
-fn merge(mut base: toml::Table, over: toml::Table) -> toml::Table {
-    for (key, value) in over {
-        match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(base)), toml::Value::Table(over))
-                if MERGED_TABLES.contains(&key.as_str()) =>
-            {
-                base.extend(over);
-            }
-            (_, value) => {
-                base.insert(key, value);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn templates(entries: &[(Option<&str>, &str)]) -> Templates {
+        Templates(
+            entries
+                .iter()
+                .map(|(root, source)| Template {
+                    name: "base".into(),
+                    root: root.map(PathBuf::from),
+                    overrides: false,
+                    table: toml::from_str(source).unwrap(),
+                })
+                .collect(),
+        )
     }
-    base
+
+    fn expand(templates: &Templates, source: &str, root: &str) -> Result<toml::Table> {
+        let table = toml::from_str(source).unwrap();
+        let declaration =
+            templates.expand("db", Declaration::Definition(table), Path::new(root))?;
+        let Declaration::Definition(table) = declaration else {
+            panic!("expected a table");
+        };
+        Ok(table)
+    }
+
+    #[test]
+    fn daemon_keys_replace_and_named_tables_merge() {
+        let templates = templates(&[(
+            None,
+            "init = ['a', 'b']\nport = 1\nenv = { A = '1', B = '2' }",
+        )]);
+        let table = expand(
+            &templates,
+            "extends = 'base'\ninit = 'c'\nenv = { B = '3' }",
+            "/work/app",
+        )
+        .unwrap();
+        let expected: toml::Table =
+            toml::from_str("init = 'c'\nport = 1\nenv = { A = '1', B = '3' }").unwrap();
+        assert_eq!(table, expected);
+    }
+
+    #[test]
+    fn a_template_below_the_daemon_is_not_seen() {
+        let templates = templates(&[
+            (None, "port = 1"),
+            (Some("/work"), "port = 2"),
+            (Some("/work/app/child"), "port = 3"),
+        ]);
+        let port = |root| expand(&templates, "extends = 'base'", root).unwrap()["port"].clone();
+        assert_eq!(port("/work/app"), toml::Value::Integer(2));
+        assert_eq!(port("/work/app/child"), toml::Value::Integer(3));
+        assert_eq!(port("/elsewhere"), toml::Value::Integer(1));
+    }
+
+    #[test]
+    fn precedence_does_not_follow_the_order_files_were_added_in() {
+        let mut templates = templates(&[
+            (Some("/work/app"), "port = 1"),
+            (Some("/work"), "port = 2"),
+            (None, "port = 3"),
+        ]);
+        let port = |templates: &Templates| {
+            expand(templates, "extends = 'base'", "/work/app").unwrap()["port"].clone()
+        };
+        assert_eq!(port(&templates), toml::Value::Integer(1));
+        templates.0[2].overrides = true;
+        assert_eq!(port(&templates), toml::Value::Integer(3));
+    }
+
+    #[test]
+    fn unknown_and_nested_templates_are_errors() {
+        let err = expand(&Templates::default(), "extends = 'base'", "/work").unwrap_err();
+        assert!(err.to_string().contains("no [daemon_templates]"), "{err}");
+        let nested = templates(&[(None, "extends = 'other'")]);
+        let err = expand(&nested, "extends = 'base'", "/work").unwrap_err();
+        assert!(err.to_string().contains("cannot set extends"), "{err}");
+        let err = expand(&nested, "extends = 'base'\nproject = '../x'", "/work").unwrap_err();
+        assert!(err.to_string().contains("sets project"), "{err}");
+    }
 }

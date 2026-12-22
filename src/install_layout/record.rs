@@ -4,9 +4,10 @@
 //!   full identity digest to the directory assigned to it, so the path stays
 //!   stable even after the payload is pruned, and keeps the provenance needed
 //!   to recover the install.
-//! * A [`Receipt`] lives inside the installation directory and describes that
-//!   one installation. Discovery reads receipts; a lost catalog is rebuilt
-//!   from them.
+//! * A [`Receipt`] describes one installation and is what marks it complete.
+//!   It is kept in the store's `.mise-receipts/<dir>`, not in the
+//!   installation, which may be on `PATH`. Discovery reads receipts; a lost
+//!   catalog is rebuilt from them.
 //! * A [`Selection`] remembers which installation satisfies an unlocked
 //!   request, so routine use is sticky and only an explicit refresh moves it.
 //!
@@ -19,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::identity::{Digest, IDENTITY_ALGORITHM, IDENTITY_FORMAT, InstallIdentity};
 
-/// File name of the receipt inside an installation directory.
+/// File name of the receipt an older mise wrote inside the installation
+/// directory. Still read.
 pub(crate) const RECEIPT_FILE: &str = ".mise-install.toml";
 
 /// What was acquired for an installation. Provenance describes the inputs the

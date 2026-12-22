@@ -17,7 +17,7 @@ name_2="$(basename "$dir_2")"
 
 echo "=== installations go in the store ==="
 assert_matches "mise where dummy@1.1.0" "^$store/dummy-[a-z2-7]{8}\$"
-assert "test -f '$dir_1/.mise-install.toml'"
+assert "test -f '$(receipt_of "$dir_1")'"
 assert "test ! -e '$installs/$name_1'"
 
 echo "=== links, aliases and the catalog stay in the installs directory ==="

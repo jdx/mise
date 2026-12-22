@@ -20,8 +20,8 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn daemon_declarations(&self) -> IndexMap<String, Declaration>;
     fn daemon_settings(&self) -> Option<DaemonSettings>;
     fn daemon_group_declarations(&self) -> IndexMap<String, GroupDeclaration>;
-    fn daemon_providers(&self) -> IndexMap<String, toml::Table>;
     fn daemon_templates(&self) -> IndexMap<String, toml::Table>;
+    fn daemon_providers(&self) -> IndexMap<String, toml::Table>;
 }
 
 /// The config files of one configuration root, highest precedence first.
@@ -33,10 +33,8 @@ pub type ProviderFuture<'a, T> = LocalBoxFuture<'a, Result<T>>;
 pub struct Host {
     /// Whether the file is part of the global configuration.
     pub is_global_config: fn(&Path) -> bool,
+    /// Whether the file is a global override, which beats project config.
     pub is_override_config: fn(&Path) -> bool,
-    /// Whether the file is a project's link to global config, which counts as
-    /// global config but is not loaded from there.
-    pub is_project_link_to_global_config: fn(&Path) -> bool,
     /// Whether ordinary config loading skips the directory / file.
     pub config_dir_is_ignored: fn(&Path, bool) -> bool,
     pub config_path_is_ignored: fn(&Path, bool) -> bool,
@@ -95,14 +93,8 @@ pub fn is_global_config(path: &Path) -> bool {
     (host_or_panic().is_global_config)(path)
 }
 
-/// Whether `path` is a global override file, which outranks project config.
 pub fn is_override_config(path: &Path) -> bool {
     (host_or_panic().is_override_config)(path)
-}
-
-/// Whether `path` is a project's link to global config.
-pub fn is_project_link_to_global_config(path: &Path) -> bool {
-    (host_or_panic().is_project_link_to_global_config)(path)
 }
 
 pub fn config_dir_is_ignored(dir: &Path, include_ignored: bool) -> bool {

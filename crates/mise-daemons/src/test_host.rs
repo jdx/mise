@@ -32,14 +32,8 @@ fn init() {
     mise_util::env::set_mise_env(|| &[]);
     mise_util::shells::set_implicit_inline_shell(|| true);
     host::register(Host {
-        is_global_config: |path| {
-            // As in mise, a link to the global config is global config too.
-            path == global_config_path()
-                || path.ends_with("config.override.toml")
-                || is_project_link_to_global_config(path)
-        },
-        is_project_link_to_global_config,
-        is_override_config: |path| path.ends_with("config.override.toml"),
+        is_global_config: |path| path == global_config_path(),
+        is_override_config: |_| false,
         config_dir_is_ignored: |_, _| false,
         config_path_is_ignored: |_, _| false,
         config_paths_in_dir: |dir| {
@@ -99,13 +93,6 @@ fn is_path_trusted(path: &Path) -> bool {
         .any(|trusted| mise_util::file::desymlink_path(path).starts_with(trusted))
 }
 
-fn is_project_link_to_global_config(path: &Path) -> bool {
-    path != global_config_path()
-        && path.is_symlink()
-        && mise_util::file::desymlink_path(path)
-            == mise_util::file::desymlink_path(&global_config_path())
-}
-
 /// The global config file: its root is the home directory, so it has no project.
 fn global_config_path() -> PathBuf {
     mise_util::dirs::HOME
@@ -126,9 +113,9 @@ struct Tables {
     #[serde(default)]
     daemon_groups: IndexMap<String, GroupDeclaration>,
     #[serde(default)]
-    daemon_providers: IndexMap<String, toml::Table>,
-    #[serde(default)]
     daemon_templates: IndexMap<String, toml::Table>,
+    #[serde(default)]
+    daemon_providers: IndexMap<String, toml::Table>,
 }
 
 #[derive(Debug)]
@@ -165,10 +152,10 @@ impl ConfigFileView for DeclaredFile {
     fn daemon_group_declarations(&self) -> IndexMap<String, GroupDeclaration> {
         self.tables.daemon_groups.clone()
     }
-    fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
-        self.tables.daemon_providers.clone()
-    }
     fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
         self.tables.daemon_templates.clone()
+    }
+    fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
+        self.tables.daemon_providers.clone()
     }
 }

@@ -3,7 +3,18 @@ source: src/shell/nushell.rs
 expression: nushell.activate(opts)
 ---
 def "parse vars" [] {
-  $in | from csv --noheaders --no-infer | rename 'op' 'name' 'value'
+  $in
+  | parse --regex '(?m)^(?<op>set|hide),(?<name>"(?:[^"]|"")*"|[^,\n]*),(?<value>"(?:[^"]|"")*"|[^\n]*)$'
+  | update name {|row| unquote csv $row.name }
+  | update value {|row| unquote csv $row.value }
+}
+
+def "unquote csv" [field: string] {
+  if ($field | str starts-with '"') {
+    $field | str substring 1..-2 | str replace --all '""' '"'
+  } else {
+    $field
+  }
 }
 
 def --env "update-env" [] {
@@ -51,8 +62,8 @@ def --env add-hook [field: cell-path new_hook: any] {
 
 # `main` is a Nushell command, so the external completer that `mise completion nu`
 # installs never sees `mise <Tab>`. Ask mise for the candidates instead.
-def "nu-complete mise" [context: string] {
-  let out = (try { ^"/some/dir/mise" __complete_word__ --shell nu --line $context | complete } catch { null })
+def "nu-complete mise" [buffer: string] {
+  let out = (try { ^"/some/dir/mise" __complete_word__ --shell nu --line $buffer | complete } catch { null })
   if $out == null or $out.exit_code != 0 { return null }
   let marker = "\u{1}"
   let lines = ($out.stdout | lines | where {|l| $l != "" })

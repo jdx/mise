@@ -476,3 +476,9 @@ skip_unless_system_plugin_path_is_trusted() {
     dir="$(dirname "$dir")"
   done
 }
+
+# The receipt of the identity-layout installation at $1, kept in the install
+# store that holds it.
+receipt_of() {
+  printf '%s/.mise-receipts/%s\n' "$(dirname "$1")" "$(basename "$1")"
+}

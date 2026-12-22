@@ -477,6 +477,9 @@ Services merge by name across the
 config replaces the whole declaration for that name; mise does not merge keys
 across files.
 
+To leave an inherited service alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 ## Preview and apply
 
 `mise bootstrap services` covers both scopes:

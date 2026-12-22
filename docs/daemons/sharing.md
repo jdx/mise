@@ -60,16 +60,11 @@ overlap, counting the slots their worktrees use: each slot adds `stride` (1 by
 default) to `port.base`. Two linked worktrees can also land on the same slot and
 ask for the same port; give one of them another port in its `mise.local.toml`.
 
-A key on the daemon replaces the template's, except `env`, `options` and
-`ports`, which are merged by name with the daemon's entries winning. A template
-can hold any keys of a daemon, including `preset`, but cannot extend another
-template.
-
-A daemon can use templates from your global config and from configs in its own
-directory or above it. When two have the same name, the nearest one is used,
-except that one in your global `config.override.toml` beats the project's.
-Anyone else who runs the project needs the template too, so commit it to the
-repository if it is not yours alone.
+A key on the daemon replaces the template's, and `env`, `options` and `ports`
+are merged by name. A template in global config serves every project, but anyone
+else who runs the project needs it too, so commit it to the repository if it is
+not yours alone. [Daemon templates](/daemons.html#daemon-templates) covers what a
+template can set and which one applies when several have the same name.
 
 ## Use a daemon from another project
 

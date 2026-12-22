@@ -11,10 +11,10 @@ description: "Install package manager plugins declared in `[bootstrap.plugins]`"
 
 Install package manager plugins declared in `[bootstrap.plugins]`
 
-It does not ask for confirmation.
+An installed git plugin whose URL, subdirectory, or ref no longer matches its entry is reinstalled from it. It does not ask for confirmation.
 
 ## Flags
-- **`-n --dry-run`** — Show which plugins would be installed without installing them
+- **`-n --dry-run`** — Show which plugins would be installed or reinstalled without changing anything
 - **`-h --help`** — Print help
 
 <!-- generated reference navigation -->

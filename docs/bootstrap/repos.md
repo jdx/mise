@@ -282,6 +282,9 @@ Entries merge by expanded path across the
 `"~/src/project"` and `"/home/you/src/project"` are the same entry. A more
 local config replaces the whole entry for that path.
 
+To leave an inherited repository alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 ## Remove a repository
 
 mise never deletes a checkout. Deleting a declaration only stops mise from

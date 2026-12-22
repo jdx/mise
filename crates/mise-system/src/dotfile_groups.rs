@@ -173,7 +173,7 @@ pub(crate) fn group_edits(config_files: &ConfigMap) -> Vec<EditRequest> {
 }
 
 fn expand_groups(config_files: &ConfigMap) -> (Vec<FileRequest>, Vec<EditRequest>) {
-    let mut groups: IndexMap<String, (PathBuf, ResourceOrigin, toml::Value)> = IndexMap::new();
+    let mut groups = IndexMap::new();
     for (path, cf) in config_files.iter().rev() {
         let Some(declared) = cf.dotfile_groups_config() else {
             continue;
@@ -185,14 +185,15 @@ fn expand_groups(config_files: &ConfigMap) -> (Vec<FileRequest>, Vec<EditRequest
             source: None,
         };
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let vars = files::path_vars(cf.as_ref(), path);
         for (name, value) in declared.0 {
             groups.shift_remove(&name);
-            groups.insert(name, (base.clone(), origin.clone(), value));
+            groups.insert(name, (base.clone(), origin.clone(), vars.clone(), value));
         }
     }
     let mut out = vec![];
     let mut edits = vec![];
-    for (name, (base, origin, value)) in groups {
+    for (name, (base, origin, vars, value)) in groups {
         if !valid_group_name(&name) {
             warn_once!(
                 "[dotfile_groups].{name:?}: group names may contain only letters, digits, '-', '_', and '.', ignoring group"
@@ -207,7 +208,7 @@ fn expand_groups(config_files: &ConfigMap) -> (Vec<FileRequest>, Vec<EditRequest
                 continue;
             }
         };
-        match expand_group(&name, group, &base, &origin) {
+        match expand_group(&name, group, &base, &origin, &vars) {
             Ok((requests, group_edits)) => {
                 out.extend(requests);
                 edits.extend(group_edits);
@@ -263,7 +264,7 @@ pub(crate) fn implicit_group_requests(
         {
             continue;
         }
-        match expand_group(name, GroupToml::default(), &base, &origin) {
+        match expand_group(name, GroupToml::default(), &base, &origin, &None) {
             Ok((requests, _)) => out.extend(requests),
             Err(err) => {
                 unexpanded().insert(name.clone());
@@ -282,6 +283,7 @@ fn expand_group(
     group: GroupToml,
     base: &Path,
     origin: &ResourceOrigin,
+    vars: &files::PathVars,
 ) -> Result<(Vec<FileRequest>, Vec<EditRequest>)> {
     let mode = group.mode.as_deref().unwrap_or("symlink-each");
     if !GROUP_MODES.contains(&mode) {
@@ -296,8 +298,26 @@ fn expand_group(
     let root = group_root(group.root.as_deref().unwrap_or(name));
     // a template target is rendered as a variant's is, so the tree, its
     // entries, and what the group records all use the rendered directory
+    // where this group deploys depends on vars that are not in effect yet
+    if group
+        .target
+        .as_deref()
+        .is_some_and(files::unknown_until_in_effect)
+    {
+        return Ok((vec![], vec![]));
+    }
     let target_raw = match group.target {
-        Some(target) => files::render_group_target(&target, origin)?,
+        Some(target) => files::render_group_target(&target, origin, vars).inspect_err(|err| {
+            if mise_util::tera::template_may_read_vars(&target) {
+                files::record_template_error(
+                    Some(name),
+                    format!(
+                        "[dotfile_groups.{name}] in {}: {err}",
+                        origin.config.display_user()
+                    ),
+                );
+            }
+        })?,
         None => "~".to_string(),
     };
     let target = files::resolve_target_arg(&target_raw);
@@ -325,6 +345,16 @@ fn expand_group(
     let mut edits = vec![];
     for (key, value) in group.entries {
         files::warn_unknown_entry_keys(&format!("[dotfile_groups.{name}.entries]"), &key, &value);
+        let value = render_declared_source(value, origin, vars).map_err(|err| {
+            files::record_template_error(
+                Some(name),
+                format!(
+                    "[dotfile_groups.{name}.entries].\"{key}\" in {}: {err}",
+                    origin.config.display_user()
+                ),
+            );
+            eyre::eyre!("entries.{key:?}: {err}")
+        })?;
         if is_edit_entry(&value) {
             edits.push(group_edit_entry(&defaults, &key, value, &origin.config)?);
         } else {
@@ -409,6 +439,7 @@ fn expand_group(
             &target,
             base,
             origin,
+            vars,
             &mut entry_requests,
         )?;
         // the destinations as they deploy: a wildcard is expanded by now and
@@ -566,6 +597,34 @@ struct GroupEdit {
     target: PathBuf,
     /// the file the edit reads, empty when it reads none
     source: PathBuf,
+}
+
+/// Render the `source` an entry declares, before anything reads it as a path.
+/// An entry that is not deployed here, because of `enabled = false` or its
+/// variants, keeps what it wrote when it does not render.
+fn render_declared_source(
+    mut value: toml::Value,
+    origin: &ResourceOrigin,
+    vars: &files::PathVars,
+) -> Result<toml::Value> {
+    let deploys = value.get("enabled").and_then(toml::Value::as_bool) != Some(false)
+        && !files::variants_exclude_machine(&value);
+    let source = match &mut value {
+        toml::Value::String(source) => Some(source),
+        toml::Value::Table(table) => match table.get_mut("source") {
+            Some(toml::Value::String(source)) => Some(source),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(source) = source {
+        match files::render_source(source, origin, vars) {
+            Ok(rendered) => *source = rendered,
+            Err(err) if deploys => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(value)
 }
 
 /// Keys that make an entry an edit of part of a file instead of a whole file.
@@ -1476,7 +1535,7 @@ mod tests {
             environment: vec![],
             source: None,
         };
-        expand_group("common", group, dir, &origin)
+        expand_group("common", group, dir, &origin, &None)
     }
 
     #[test]
@@ -1492,7 +1551,7 @@ mod tests {
             environment: vec![],
             source: None,
         };
-        let (files, _) = expand_group("pkg", group, dir.path(), &origin)?;
+        let (files, _) = expand_group("pkg", group, dir.path(), &origin, &None)?;
         let [tree] = files.as_slice() else {
             panic!("expected the tree only, got {files:?}");
         };
@@ -1734,7 +1793,7 @@ mod tests {
             environment: vec![],
             source: None,
         };
-        let (files, _) = expand_group("common", group, dir.path(), &origin)?;
+        let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
         assert!(
             files[0]
                 .exclude

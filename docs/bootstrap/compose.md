@@ -201,6 +201,9 @@ Projects merge by name across the
 config replaces the whole declaration for that name; mise does not merge keys
 across files.
 
+To leave an inherited project alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 ## Remove a project
 
 Deleting a declaration leaves the project as it is. To stop and remove it, set

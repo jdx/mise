@@ -80,9 +80,24 @@ impl Shell for Nushell {
 
         let mut out = String::new();
 
+        // `from csv` would turn a value such as `001` into a number unless it is given
+        // `--no-infer`, which Nushell 0.118 deprecates. It warns when it parses the flag, so no
+        // version check in the module can avoid the warning. A regex reads the rows the same way
+        // on every version.
         out.push_str(&formatdoc! {r#"
           def "parse vars" [] {{
-            $in | from csv --noheaders --no-infer | rename 'op' 'name' 'value'
+            $in
+            | parse --regex '(?m)^(?<op>set|hide),(?<name>"(?:[^"]|"")*"|[^,\n]*),(?<value>"(?:[^"]|"")*"|[^\n]*)$'
+            | update name {{|row| unquote csv $row.name }}
+            | update value {{|row| unquote csv $row.value }}
+          }}
+
+          def "unquote csv" [field: string] {{
+            if ($field | str starts-with '"') {{
+              $field | str substring 1..-2 | str replace --all '""' '"'
+            }} else {{
+              $field
+            }}
           }}
 
           def --env "update-env" [] {{
@@ -151,8 +166,8 @@ impl Shell for Nushell {
 
           # `main` is a Nushell command, so the external completer that `mise completion nu`
           # installs never sees `mise <Tab>`. Ask mise for the candidates instead.
-          def "nu-complete mise" [context: string] {{
-            let out = (try {{ ^{exe} __complete_word__ --shell nu --line $context | complete }} catch {{ null }})
+          def "nu-complete mise" [buffer: string] {{
+            let out = (try {{ ^{exe} __complete_word__ --shell nu --line $buffer | complete }} catch {{ null }})
             if $out == null or $out.exit_code != 0 {{ return null }}
             let marker = "\u{{1}}"
             let lines = ($out.stdout | lines | where {{|l| $l != "" }})

@@ -201,7 +201,7 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
         transform = crate::experimental::DAEMONS.labels()
     )]
     pub daemon_providers: IndexMap<String, toml::Table>,
-    /// Daemon declarations that a daemon takes with `extends`, such as a container shared by several projects. The daemon that extends one belongs to the project that declares the daemon.
+    /// Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.
     #[serde(default)]
     #[schemars(
         schema_with = "daemon_templates",
@@ -315,14 +315,19 @@ fn daemons(generator: &mut SchemaGenerator) -> Schema {
     generator.subschema_for::<IndexMap<String, crate::daemons::DaemonDecl>>()
 }
 
-fn daemon_templates(generator: &mut SchemaGenerator) -> Schema {
-    let mut schema =
-        generator.subschema_for::<IndexMap<String, crate::daemons::DaemonTemplateDecl>>();
-    schema.insert(
-        "propertyNames".into(),
-        serde_json::json!({"pattern": "^[A-Za-z0-9_.-]+$"}),
-    );
-    schema
+fn daemon_templates(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "not": {"anyOf": [
+                {"required": ["extends"]},
+                {"required": ["project"]},
+                {"required": ["provider"]},
+                {"required": ["resource"]}
+            ]}
+        }
+    })
 }
 
 fn daemon_providers(generator: &mut SchemaGenerator) -> Schema {

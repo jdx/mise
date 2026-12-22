@@ -36,7 +36,7 @@ cat >mise.toml <<'TOML'
 [daemons.cache]
 extends = "missing"
 TOML
-assert_fail_contains "mise daemons ls 2>&1" 'which is not a daemon template'
+assert_fail_contains "mise daemons ls 2>&1" 'no [daemon_templates] entry of that name'
 
 # Prune keeps the tool of whichever template a tracked project takes, here one in
 # mise.local.toml that outranks the global one.
@@ -66,8 +66,7 @@ cd "$HOME/elsewhere" || exit 1
 assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
 assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
 
-# Two daemons that each take version 2 from a different config keep it, and a
-# parent whose other daemon no longer loads keeps the rest.
+# Two daemons that each take version 2 from a different config keep it.
 # The project above wants version 2 as well, so it has to go first.
 rm "$HOME/api/mise.toml" "$HOME/api/mise.local.toml"
 assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
@@ -109,28 +108,6 @@ cd app || exit 1
 assert_succeed "mise daemons ls"
 cd "$HOME/elsewhere" || exit 1
 assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
-
-# A declaration a nearer config replaces does not cost its parent the other daemons.
-assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
-mkdir -p "$HOME/broken/app"
-cd "$HOME/broken" || exit 1
-cat >mise.toml <<'TOML'
-[daemons.c]
-preset = "postgres"
-tool = "dummy"
-version = "3"
-port = 7403
-[daemons.d]
-extends = "missing"
-TOML
-cat >app/mise.toml <<'TOML'
-[daemons.d]
-run = "exec d"
-TOML
-cd app || exit 1
-assert_succeed "mise daemons ls"
-cd "$HOME/elsewhere" || exit 1
-assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
 
 # An import does not read the referenced project's link to global config as one of
 # that project's own files. Outside the home directory, so the walk up from the

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+# The activation module reads what `hook-env` prints. Every value has to stay the string it was,
+# and Nushell must not warn about anything the module or its completer uses.
+
+mise use -g nu@0.118.0
+nu_bin="$(mise which nu)"
+
+cat >mise.toml <<'TOML'
+[env]
+MISE_E2E_ZEROS = "001"
+MISE_E2E_COMMA = "red,blue"
+MISE_E2E_QUOTE = 'say "hi"'
+MISE_E2E_LINES = "one\nset,MISE_E2E_INJECTED,two"
+MISE_E2E_EMPTY = ""
+TOML
+
+# the file name is the name of the command the module defines
+mise activate nu >mise.nu
+cat >check.nu <<'NU'
+use mise.nu
+# run the prompt hook the module registered
+do --env ($env.config.hooks.pre_prompt | last | get code)
+[$env.MISE_E2E_ZEROS $env.MISE_E2E_COMMA $env.MISE_E2E_QUOTE $env.MISE_E2E_LINES $env.MISE_E2E_EMPTY ("MISE_E2E_INJECTED" in $env)]
+| to json --raw
+NU
+
+assert "$nu_bin --no-config-file check.nu 2>stderr.log" '["001","red,blue","say \"hi\"","one\nset,MISE_E2E_INJECTED,two","",false]'
+assert_not_contains "cat stderr.log" "deprecated"
+
+# The completer only warns when completion runs.
+cat >complete.nu <<'NU'
+use mise.nu
+"mise doct" | commandline complete | to json --raw
+NU
+
+assert "$nu_bin --no-config-file complete.nu 2>stderr.log" '["doctor"]'
+assert_not_contains "cat stderr.log" "deprecated"

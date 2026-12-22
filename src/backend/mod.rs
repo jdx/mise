@@ -3736,7 +3736,16 @@ pub trait Backend: Debug + Send + Sync {
             if !dryrun && !keep_marker {
                 self.cleanup_install_resources(tv)?;
             }
+            // Before the directory: the receipt is outside it, and one left by
+            // an interrupted removal would vouch for whatever comes next.
+            if !dryrun {
+                crate::install_layout::catalog::forget_receipt(&install_path)?;
+            }
             rmdir(&install_path)?;
+            // A removal marker kept above has nothing left to overrule.
+            if !dryrun {
+                crate::install_layout::catalog::forget_receipt(&install_path)?;
+            }
         }
         if !dryrun {
             // Version links into the removed installation, from every tool that
@@ -3874,6 +3883,9 @@ pub trait Backend: Debug + Send + Sync {
         install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
         // An incompatible install may be replaced without a prior uninstall.
         self.cleanup_install_resources(tv)?;
+        // An identity-layout receipt lives outside the directory about to be
+        // replaced, and would mark a half-made install complete.
+        crate::install_layout::catalog::forget_receipt(&tv.install_path())?;
         let made = make_install_dirs(tv);
         // The marker is shared by every install of this tool version, so a setup that failed
         // without leaving a directory (an explicit destination that cannot be created) must not

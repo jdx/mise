@@ -612,41 +612,40 @@ _.source = "scripts/env.sh"
 
 ## Top-level keys {#top-level-keys}
 
-| Key                                 | Purpose                                                                 | Documentation                                                                    |
-| ----------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `[tools]`                           | Tool versions and per-tool options                                      | [Dev tools](/dev-tools/), [tool options](/dev-tools/tool-options.html)           |
-| `[tool_config]`                     | Policy for the tools this config root declares                          | [`[tool_config]`](#tool-config)                                                  |
-| `[tool_alias]`                      | Custom version names for a tool                                         | [Tool aliases](/dev-tools/aliases.html)                                          |
-| `[plugins]`                         | Plugin repository URLs and local plugin paths                           | [`[plugins]`](#plugins)                                                          |
-| `[env]`                             | Environment variables for commands and tasks                            | [Environment variables](/environments/)                                          |
-| `[vars]`                            | Values for templates, not exported                                      | [Config variables](/configuration/vars.html)                                     |
-| `redactions`                        | `env` or `vars` keys to hide in output                                  | [Redaction](/environments/secrets/#redaction)                                    |
-| `[secrets.*]` (experimental)        | Sources for mise secrets; project config only                           | [fnox](/environments/secrets/fnox.html)                                          |
-| `[tasks]`                           | Tasks                                                                   | [Tasks](/tasks/)                                                                 |
-| `[task_config]`                     | Task includes, excludes, and defaults                                   | [Task configuration reference](/tasks/task-configuration.html)                   |
-| `[task_templates]`                  | Shared task definitions for `extends`                                   | [Task templates](/tasks/templates.html)                                          |
-| `[settings]`                        | mise's own behavior                                                     | [Settings](/configuration/settings.html)                                         |
-| `[hooks]`                           | Commands run on `cd`, enter, leave, and install                         | [Hooks](/hooks.html)                                                             |
-| `[[watch_files]]`                   | Commands run when files change                                          | [Hooks](/hooks.html)                                                             |
-| `[shell_alias]`                     | Shell aliases defined while you are in the directory; needs activation  | [Shell aliases](/shell-aliases.html)                                             |
-| `[wrappers]`                        | Commands that intercept a binary name                                   | [Command wrappers](/dev-tools/shims.html#command-wrappers)                       |
-| `[completions]` (experimental)      | Shell completions for the commands of active tools; needs activation    | [Completions](/dev-tools/packslip-resources.html#declared-completions)           |
-| `include`                           | Config files merged into this one                                       | [`include`](#include)                                                            |
-| `min_version`                       | Oldest mise release that can use this file                              | [`min_version`](#minimum-mise-version)                                           |
-| `monorepo_root`, `[monorepo]`       | `//path:task` addressing; trusting the root trusts the configs below it | [Monorepo tasks](/tasks/monorepo.html)                                           |
-| `[doctor]`                          | Project checks for `mise doctor project`                                | [Project diagnostics](/configuration/project-diagnostics.html)                   |
-| `[deps]` (experimental)             | Project dependency providers                                            | [Project dependencies](/dev-tools/deps.html)                                     |
-| `[oci]` (experimental)              | Settings for `mise oci build`                                           | [OCI images](/dev-tools/mise-oci.html)                                           |
-| `[daemons]` (experimental)          | Background processes and service presets                                | [Daemons](/daemons.html)                                                         |
-| `[daemon_templates]` (experimental) | Daemon declarations that daemons take with `extends`                    | [Reuse a declaration](/daemons/sharing.html#reuse-a-declaration-across-projects) |
-| `[daemon_groups]` (experimental)    | Named sets of daemons                                                   | [Groups](/daemons.html#groups)                                                   |
-| `[daemons_settings]` (experimental) | Namespace for daemon IDs and hostnames                                  | [Ports, URLs, and worktrees](/daemons/worktrees.html#namespaces)                 |
-| `[daemon_providers]` (experimental) | Shared servers; global config only                                      | [Share daemons across projects](/daemons/sharing.html)                           |
-| `[bootstrap]`                       | Machine setup: packages, repositories, services, and more               | [Bootstrap](/bootstrap.html)                                                     |
-| `[dotfiles]`                        | Files mise manages in your home directory                               | [Dotfiles](/dotfiles.html)                                                       |
-| `[dotfile_groups]`                  | Named directory trees of dotfiles                                       | [Groups](/dotfiles/groups.html)                                                  |
-| `[history]`                         | What dotfiles history captures                                          | [History](/dotfiles/history.html)                                                |
-| `[_]`                               | Free-form data that mise ignores                                        | [`[_]`](#free-form-data)                                                         |
+| Key                                 | Purpose                                                                 | Documentation                                                          |
+| ----------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `[tools]`                           | Tool versions and per-tool options                                      | [Dev tools](/dev-tools/), [tool options](/dev-tools/tool-options.html) |
+| `[tool_config]`                     | Policy for the tools this config root declares                          | [`[tool_config]`](#tool-config)                                        |
+| `[tool_alias]`                      | Custom version names for a tool                                         | [Tool aliases](/dev-tools/aliases.html)                                |
+| `[plugins]`                         | Plugin repository URLs and local plugin paths                           | [`[plugins]`](#plugins)                                                |
+| `[env]`                             | Environment variables for commands and tasks                            | [Environment variables](/environments/)                                |
+| `[vars]`                            | Values for templates, not exported                                      | [Config variables](/configuration/vars.html)                           |
+| `redactions`                        | `env` or `vars` keys to hide in output                                  | [Redaction](/environments/secrets/#redaction)                          |
+| `[secrets.*]` (experimental)        | Sources for mise secrets; project config only                           | [fnox](/environments/secrets/fnox.html)                                |
+| `[tasks]`                           | Tasks                                                                   | [Tasks](/tasks/)                                                       |
+| `[task_config]`                     | Task includes, excludes, and defaults                                   | [Task configuration reference](/tasks/task-configuration.html)         |
+| `[task_templates]`                  | Shared task definitions for `extends`                                   | [Task templates](/tasks/templates.html)                                |
+| `[settings]`                        | mise's own behavior                                                     | [Settings](/configuration/settings.html)                               |
+| `[hooks]`                           | Commands run on `cd`, enter, leave, and install                         | [Hooks](/hooks.html)                                                   |
+| `[[watch_files]]`                   | Commands run when files change                                          | [Hooks](/hooks.html)                                                   |
+| `[shell_alias]`                     | Shell aliases defined while you are in the directory; needs activation  | [Shell aliases](/shell-aliases.html)                                   |
+| `[wrappers]`                        | Commands that intercept a binary name                                   | [Command wrappers](/dev-tools/shims.html#command-wrappers)             |
+| `[completions]` (experimental)      | Shell completions for the commands of active tools; needs activation    | [Completions](/dev-tools/packslip-resources.html#declared-completions) |
+| `include`                           | Config files merged into this one                                       | [`include`](#include)                                                  |
+| `min_version`                       | Oldest mise release that can use this file                              | [`min_version`](#minimum-mise-version)                                 |
+| `monorepo_root`, `[monorepo]`       | `//path:task` addressing; trusting the root trusts the configs below it | [Monorepo tasks](/tasks/monorepo.html)                                 |
+| `[doctor]`                          | Project checks for `mise doctor project`                                | [Project diagnostics](/configuration/project-diagnostics.html)         |
+| `[deps]` (experimental)             | Project dependency providers                                            | [Project dependencies](/dev-tools/deps.html)                           |
+| `[oci]` (experimental)              | Settings for `mise oci build`                                           | [OCI images](/dev-tools/mise-oci.html)                                 |
+| `[daemons]` (experimental)          | Background processes and service presets                                | [Daemons](/daemons.html)                                               |
+| `[daemon_groups]` (experimental)    | Named sets of daemons                                                   | [Groups](/daemons.html#groups)                                         |
+| `[daemons_settings]` (experimental) | Namespace for daemon IDs and hostnames                                  | [Ports, URLs, and worktrees](/daemons/worktrees.html#namespaces)       |
+| `[daemon_providers]` (experimental) | Shared servers; global config only                                      | [Share daemons across projects](/daemons/sharing.html)                 |
+| `[bootstrap]`                       | Machine setup: packages, repositories, services, and more               | [Bootstrap](/bootstrap.html)                                           |
+| `[dotfiles]`                        | Files mise manages in your home directory                               | [Dotfiles](/dotfiles.html)                                             |
+| `[dotfile_groups]`                  | Named directory trees of dotfiles                                       | [Groups](/dotfiles/groups.html)                                        |
+| `[history]`                         | What dotfiles history captures                                          | [History](/dotfiles/history.html)                                      |
+| `[_]`                               | Free-form data that mise ignores                                        | [`[_]`](#free-form-data)                                               |
 
 Every key, with its type and description, is listed in the
 [mise.toml reference](/configuration/reference.html).

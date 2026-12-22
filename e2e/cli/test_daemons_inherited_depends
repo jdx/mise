@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# A subproject's daemon can name a daemon of the monorepo root in `depends`
+export MISE_EXPERIMENTAL=1
+
+# Set MISE_TEST_PITCHFORK to test a local build instead of the released version.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  # Exercise this exact release even during the default release-age delay.
+  mise install pitchfork@2.25.0 --minimum-release-age 0s
+  MISE_TEST_PITCHFORK="$(mise which pitchfork --tool pitchfork@2.25.0)"
+fi
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+export PITCHFORK_PROXY_ENABLE=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR"
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+mkdir -p mono/sub
+cd mono
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = [".", "sub"]
+
+[tools]
+pitchfork = "system"
+
+[daemons.a]
+run = "exec sleep 600"
+ready_delay = 0
+EOF
+cat <<EOF >sub/mise.toml
+[daemons.b]
+run = "exec sleep 600"
+ready_delay = 0
+depends = ["a"]
+EOF
+
+cd sub
+mise daemons start b
+assert "mise daemons ls --json | jq '[.[] | select(.status == \"running\")] | length'" "2"
+mise daemons stop a b

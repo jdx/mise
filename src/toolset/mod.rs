@@ -1339,12 +1339,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
-        // A daemon can extend a template from a config above it or a global one.
-        let mut available = config.config_files.clone();
-        for (path, cf) in &project {
-            available.entry(path.clone()).or_insert_with(|| cf.clone());
+        // As with a tool version that no longer parses, daemons that no longer load,
+        // such as ones selecting a removed provider, are that project's problem.
+        if let Err(err) = crate::daemons::glue::load_among(&files, &config.config_files)
+            .and_then(|daemons| daemons.add_tool_requests(&mut requests))
+        {
+            crate::config::report_tracked_config_error(&path, &err);
         }
-        keep_daemon_tools(&path, &files, &available, &mut requests);
         // Tools scoped to a task are still referenced by the config.
         let (task_requests, task_templated) =
             crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
@@ -1360,42 +1361,6 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     }
     keep_daemon_provider_tools(config, offline, &mut needed).await?;
     Ok(needed)
-}
-
-/// Add the tools the daemons of one tracked config run, for every template each
-/// could take.
-fn keep_daemon_tools(
-    path: &Path,
-    files: &crate::config::ConfigMap,
-    available: &crate::config::ConfigMap,
-    requests: &mut ToolRequestSet,
-) {
-    // Each daemon is resolved against this config's own tools only, as when its
-    // project loads: a version another project declares neither conflicts with
-    // a daemon here nor stands in for it.
-    let own = files
-        .values()
-        .find_map(|cf| cf.to_tool_request_set().ok())
-        .unwrap_or_default();
-    let mut reported = false;
-    for loaded in crate::daemons::glue::load_candidates(files, available) {
-        let mut found = own.clone();
-        // As with a tool version that no longer parses, daemons that no longer load,
-        // such as ones selecting a removed provider, are that project's problem.
-        if let Err(err) = loaded.and_then(|daemons| daemons.add_tool_requests(&mut found)) {
-            if !reported {
-                crate::config::report_tracked_config_error(path, &err);
-                reported = true;
-            }
-            continue;
-        }
-        for request in found.tools.into_values().flatten() {
-            let source = request.source().clone();
-            if source.is_mise_toml_daemon() {
-                requests.add_version(request, &source);
-            }
-        }
-    }
 }
 
 /// A shared server in global `[daemon_providers]` runs a tool that is in no
@@ -1748,6 +1713,7 @@ pub async fn prunable_tools_with_sources(
     });
 
     keep_nodes_of_kept(&installed, &mut to_delete, &mut needed)?;
+    keep_released_env_pythons(&mut to_delete, &mut needed)?;
 
     Ok(PrunableTools {
         to_delete: to_delete.into_values().collect(),
@@ -1789,6 +1755,212 @@ fn keep_nodes_of_kept(
         needed.entry(key).or_default().extend(sources);
     }
     Ok(())
+}
+
+/// Marks a `needed` entry that names, in place of a version, the directory of a
+/// replaced environment whose Python was not kept. No tool has this name.
+const RELEASED_ENV: &str = "released-env:";
+
+/// A replaced environment can still survive prune: a lockfile or another config
+/// keeps it, `prune.exclude` or a running process spares it, or only other tools
+/// or the other installs directory were pruned. Keep the Python it runs on then.
+fn keep_released_env_pythons(
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    // The identity layout also lists an environment through a link to it.
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| canonical(path))
+        .collect::<HashSet<_>>();
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
+    to_delete.retain(|(key, _), (_, tv)| {
+        let Some(env) = pythons.env_running_on(key, tv) else {
+            return true;
+        };
+        needed
+            .entry(needed_key(tv))
+            .or_default()
+            .insert(env.to_path_buf());
+        false
+    });
+    Ok(())
+}
+
+/// For a caller that removes only `removing`: mark as needed the Pythons among
+/// them that a replaced environment outside that list still runs on.
+pub fn need_released_env_pythons(
+    removing: &[ToolVersion],
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let deleting = removing
+        .iter()
+        .map(|tv| canonical(&tv.install_path()))
+        .collect::<HashSet<_>>();
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
+    for tv in removing {
+        if let Some(env) = pythons.env_running_on(&needed_key(tv), tv) {
+            needed
+                .entry(needed_key(tv))
+                .or_default()
+                .insert(env.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// The replaced environments in `needed` that are not among `deleting`.
+fn surviving_released_envs(needed: &NeededVersions, deleting: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    needed
+        .keys()
+        .filter(|(short, _)| short == RELEASED_ENV)
+        .map(|(_, dir)| PathBuf::from(dir))
+        .filter(|dir| !deleting.contains(&dir.canonicalize().unwrap_or_else(|_| dir.clone())))
+        .collect()
+}
+
+/// Drop from `to_delete` the Pythons that environments staying after all run on:
+/// ones the user declined to remove, or that the caller left out of the list.
+pub fn keep_pythons_of_kept(
+    kept: &[ToolVersion],
+    to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>,
+) -> Result<()> {
+    let pythons = EnvPythons::of(kept.iter().map(|tv| tv.install_path()))?;
+    to_delete.retain(|(_, tv)| {
+        let Some(env) = pythons.env_running_on(&needed_key(tv), tv) else {
+            return true;
+        };
+        info!("keeping {}: {} runs on it", tv.style(), display_path(env));
+        false
+    });
+    Ok(())
+}
+
+/// The install paths among `candidates` that the environment `env` runs on.
+pub fn pythons_run_by<'a>(
+    env: &ToolVersion,
+    candidates: impl IntoIterator<Item = &'a ToolVersion>,
+) -> Result<Vec<PathBuf>> {
+    let pythons = EnvPythons::of([env.install_path()])?;
+    Ok(candidates
+        .into_iter()
+        .filter(|tv| pythons.env_running_on(&needed_key(tv), tv).is_some())
+        .map(|tv| tv.install_path())
+        .collect())
+}
+
+/// The mise Pythons that a set of `pipx:`/`pypi:` environments run on.
+struct EnvPythons {
+    /// The ones their receipts name.
+    receipts: Vec<EnvPython>,
+    /// Each environment with a virtualenv's interpreter, fully resolved. A
+    /// later patch release can move it away from the receipt's Python.
+    venvs: Vec<(PathBuf, PathBuf)>,
+    /// One whose interpreter cannot be told, so it may run on any Python.
+    unknown: Option<PathBuf>,
+}
+
+struct EnvPython {
+    env: PathBuf,
+    key: (String, String),
+    /// The interpreter as the receipt names it, and fully resolved: a
+    /// virtualenv's `python` is a link into a mise installation.
+    interpreters: Vec<PathBuf>,
+}
+
+impl EnvPythons {
+    fn of(envs: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let python_ba = BackendArg::from("python");
+        let system_installs = Settings::get().system_installs_dir().to_path_buf();
+        let python_roots = [
+            python_ba.installs_path().to_path_buf(),
+            system_installs.join(python_ba.tool_dir_name()),
+        ];
+        let mut receipts = vec![];
+        let mut venvs = vec![];
+        let mut unknown = None;
+        for env in envs {
+            // A broken receipt must not stop removals that are not of a Python.
+            let mut read = || -> Result<()> {
+                for python in crate::backend::pipx::venv_interpreters(&env)? {
+                    if let Ok(python) = python.canonicalize() {
+                        venvs.push((env.clone(), python));
+                    }
+                }
+                let (ReceiptRuntime::Python(key)
+                | ReceiptRuntime::Other {
+                    installed: Some(key),
+                    ..
+                }) = receipt_python_key(&env, &python_ba, &python_roots)?
+                else {
+                    return Ok(());
+                };
+                let receipt = env.join(".mise-uv/python.json");
+                let contents = crate::file::read_to_string(&receipt)?;
+                let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
+                receipts.push(EnvPython {
+                    env: env.clone(),
+                    key,
+                    interpreters: [
+                        Some(resolve_receipt_python(&interpreter)),
+                        interpreter.canonicalize().ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                });
+                Ok(())
+            };
+            if let Err(err) = read() {
+                debug!("{err:#}; keeping every Python for {}", display_path(&env));
+                unknown = Some(env);
+            }
+        }
+        Ok(Self {
+            receipts,
+            venvs,
+            unknown,
+        })
+    }
+
+    /// The environment that runs on the installation `tv`, listed under `key`.
+    fn env_running_on(&self, key: &(String, String), tv: &ToolVersion) -> Option<&Path> {
+        let own_key = needed_key(tv);
+        let path = tv.install_path();
+        let store = path.parent()?;
+        let canonical_store = store.canonicalize().ok();
+        let linked = path.canonicalize().ok().and_then(|path| {
+            self.venvs
+                .iter()
+                .find(|(_, python)| python.starts_with(&path))
+        });
+        if let Some((env, _)) = linked {
+            return Some(env);
+        }
+        self.receipts
+            .iter()
+            .find(|python| {
+                // A tool/version key names both the user's and the system's
+                // copy, so the interpreter has to be in this one's directory.
+                // An identity key is a directory name of its own.
+                (python.key == *key || python.key == own_key)
+                    && (python.key.0.is_empty()
+                        || python.interpreters.iter().any(|interpreter| {
+                            interpreter.starts_with(store)
+                                || canonical_store
+                                    .as_ref()
+                                    .is_some_and(|store| interpreter.starts_with(store))
+                        }))
+            })
+            .map(|python| python.env.as_path())
+            .or_else(|| {
+                self.unknown
+                    .as_deref()
+                    .filter(|_| *tv.ba() == BackendArg::from("python"))
+            })
+    }
 }
 
 async fn is_version_satisfied(
@@ -1920,7 +2092,8 @@ fn is_named_in(names: &std::collections::BTreeSet<String>, ba: &BackendArg) -> b
 /// the Python it was built with, and that Python comes from the directory the
 /// toolset is resolved in. A global tool therefore resolves to a different
 /// directory per project, so keep the installs of the same version built with
-/// any other Python as well.
+/// any other Python as well, unless the one this config resolves to replaces
+/// them (see [`UvReplacement`]).
 fn keep_uv_python_variants(
     tv: &ToolVersion,
     source: &Path,
@@ -1937,18 +2110,36 @@ fn keep_uv_python_variants(
     let Ok(backend) = tv.backend() else {
         return Ok(());
     };
-    for v in backend.list_installed_versions() {
-        if v.starts_with(&prefix) {
-            needed
-                .entry((tv.ba().short.to_string(), v))
-                .or_default()
-                .insert(source.to_path_buf());
-        }
-    }
     // Graph locks also write receipts for system and non-core interpreters.
     // Only an explicit selector owns a mise Python runtime that must be
     // retained through the receipt closure below.
     let selected_python = crate::backend::pipx::has_selected_python(tv)?;
+    let replacement = UvReplacement::of(tv, selected_python);
+    let replaced = |dir: &Path| replacement.as_ref().is_some_and(|r| r.replaces(dir));
+    // The listing names one copy of a version installed both for the user and
+    // for the system, so look in each directory.
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let roots = [
+        tv.ba().installs_path().to_path_buf(),
+        system_installs.join(tv.ba().tool_dir_name()),
+    ];
+    for v in backend.list_installed_versions() {
+        if !v.starts_with(&prefix) {
+            continue;
+        }
+        let mut dirs = roots
+            .iter()
+            .map(|root| root.join(&v))
+            .filter(|dir| dir.is_dir())
+            .peekable();
+        if dirs.peek().is_some() && dirs.all(|dir| replaced(&dir)) {
+            continue;
+        }
+        needed
+            .entry((tv.ba().short.to_string(), v))
+            .or_default()
+            .insert(source.to_path_buf());
+    }
     // A retained variant may have been built before its selector's lock entry
     // advanced. Its receipt is authoritative for the runtime closure of that
     // existing environment, so retain that exact Python as well. Do not merely
@@ -1957,7 +2148,6 @@ fn keep_uv_python_variants(
     // key. A receipt that cannot be mapped safely aborts pruning rather than
     // leaving a retained environment with a deleted interpreter.
     let python_ba = BackendArg::from("python");
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // A system environment's receipt names a system interpreter, which has the
     // same tool/version key as the user's copy.
     let python_roots = [
@@ -1972,12 +2162,6 @@ fn keep_uv_python_variants(
         // The default layout stores environments under `<tool>/<version>`, which
         // `installs_of` intentionally does not enumerate. Include those retained
         // variants so an older receipt can keep its exact interpreter alive too.
-        // The listing names one copy of a version installed both for the user
-        // and for the system, so read the receipt in each directory.
-        let roots = [
-            tv.ba().installs_path().to_path_buf(),
-            system_installs.join(tv.ba().tool_dir_name()),
-        ];
         variant_dirs.extend(
             backend
                 .list_installed_versions()
@@ -1988,6 +2172,14 @@ fn keep_uv_python_variants(
         variant_dirs.sort();
         variant_dirs.dedup();
         for dir in variant_dirs {
+            if replaced(&dir) {
+                // Its Python is kept only if prune keeps it after all.
+                needed
+                    .entry((RELEASED_ENV.to_string(), dir.to_string_lossy().into_owned()))
+                    .or_default()
+                    .insert(source.to_path_buf());
+                continue;
+            }
             match receipt_python_key(&dir, &python_ba, &python_roots)? {
                 ReceiptRuntime::Python(key) => {
                     needed.entry(key).or_default().insert(source.to_path_buf());
@@ -2014,6 +2206,7 @@ fn keep_uv_python_variants(
     }
     for (name, dir) in crate::install_layout::resolver::installs_of(tv.ba()) {
         if name.starts_with(&prefix)
+            && !replaced(&dir)
             && let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir)
         {
             needed
@@ -2023,6 +2216,52 @@ fn keep_uv_python_variants(
         }
     }
     Ok(())
+}
+
+/// The installed environment a config resolves a `pipx:`/`pypi:` tool to, which
+/// makes other environments of the same version unused.
+///
+/// With a `python` option the request alone decides the interpreter, so every
+/// other environment was built for something the config no longer asks for.
+/// Without one the interpreter comes from the directory mise runs in, so only
+/// environments built with the same Python, with other options or another
+/// dependency graph, are replaced.
+struct UvReplacement {
+    dir: PathBuf,
+    /// The interpreter identity an environment must have been built with to be
+    /// replaced; `None` when the `python` option makes it irrelevant.
+    python: Option<String>,
+}
+
+impl UvReplacement {
+    /// `None` when nothing may be replaced: the environment the config resolves
+    /// to is unknown or not installed, so another one may be all that works, or
+    /// the tool is excluded from pruning and its environments need their Pythons.
+    fn of(tv: &ToolVersion, selected_python: bool) -> Option<Self> {
+        tv.uv_install_identity()?;
+        let (_, python) = tv.uv_python.as_ref()?;
+        let dir = tv.install_path();
+        if !dir.is_dir() || tv.is_incomplete_at(&dir) || is_excluded_from_pruning(tv.ba()) {
+            return None;
+        }
+        Some(Self {
+            dir,
+            python: (!selected_python).then(|| python.clone()),
+        })
+    }
+
+    fn replaces(&self, dir: &Path) -> bool {
+        // The system copy of the same environment has the same directory name.
+        if dir.file_name() == self.dir.file_name() {
+            return false;
+        }
+        self.python.as_ref().is_none_or(|python| {
+            crate::file::read_to_string(dir.join(".mise-uv/python.json"))
+                .ok()
+                .and_then(|contents| serde_json::from_str::<(PathBuf, String)>(&contents).ok())
+                .is_some_and(|(_, built_with)| built_with == *python)
+        })
+    }
 }
 
 /// What the Python receipt of a `pipx:`/`pypi:` environment names.

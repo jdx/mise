@@ -69,9 +69,10 @@ installs/
     1 -> ./1.2.1                runtime alias
     latest -> ./1.2.1           runtime alias
   age-hlencrst/                 the installation itself
-    .mise-install.toml          receipt
     age/age                     the tool's files
   .mise/                        catalog
+  .mise-receipts/
+    age-hlencrst                receipt
 ```
 
 ### Installation directories
@@ -94,8 +95,11 @@ installation to make room.
 
 ### Receipts
 
-Each installation directory holds a `.mise-install.toml` receipt that records
-what the installation answers to. This one is trimmed:
+Each installation has a receipt, `.mise-receipts/<label>-<hash>` in the install store,
+that records what it answers to. It is kept outside the installation because shells
+can list every file in a directory on `PATH` as a command. Installations made by
+an older mise have it inside, as `.mise-install.toml`, and keep working. This one
+is trimmed:
 
 <!-- schema: skip -->
 
@@ -116,7 +120,7 @@ acquired when the backend reports one, the spelling the tool was requested with,
 and the mise version that wrote it. mise writes the receipt last, so a directory
 without one is an incomplete installation. A receipt describes how the
 installation was requested. It does not prove the files are still the original
-bytes, and a receipt copied next to a cached tool does not make that tool
+bytes, and a receipt restored next to a cached tool does not make that tool
 trustworthy.
 
 The `mode` says how much the identity pins down. `fallback` identifies the
@@ -130,9 +134,10 @@ same bytes.
 
 `installs/.mise/` records which directory each identity was assigned and which
 installation each unlocked request selected. It is durable metadata, not a
-cache. When you copy or cache the installs directory, keep the catalog with it,
-together with the install store when that is a separate directory (on Windows,
-`i` beside `installs`).
+cache. When you copy or cache the installs directory, keep the catalog and
+`.mise-receipts` with it, together with the install store when that is a separate
+directory (on Windows, `i` beside `installs`). mise treats an installation
+without its receipt as incomplete and installs it again.
 
 ### Version links and aliases
 
@@ -510,12 +515,19 @@ directories where they are. While it is off:
 - `mise uninstall` removes only that link and leaves the hashed directory.
 - Turning the layout back on finds the installation again through the catalog.
 
-Older mise versions do not read receipts or the catalog. Like a current mise with
-the layout off, they see an installation only through its version link and
-runtime aliases. A link can point at only one variant, so when a version has
-several variants an older mise cannot guarantee that it picks the one your
-configuration means. If you need to go back to an older mise, expect to reinstall
-tools that have more than one variant of a version.
+An older mise that already has the identity layout looks for the receipt inside
+the installation, so it treats every installation made by this version as
+incomplete and installs it again, including versions with a single variant.
+
+A mise from before the identity layout does not read the catalog. Like a current
+mise with the layout off, it sees an installation only through its version link
+and runtime aliases. A link can point at only one variant, so when a version has
+several variants it cannot guarantee that it picks the one your configuration
+means. If you go back to such a version, expect to reinstall tools that have more
+than one variant of a version.
+
+If `mise installs migrate` was interrupted, run it again with this version
+before you downgrade.
 
 ## Known limits
 

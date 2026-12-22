@@ -26,7 +26,8 @@ mise bootstrap packages apply --manager pacman
 The manager is available on Linux when `pacman` is on `PATH`. On other machines,
 its entries show as [`skipped`](/bootstrap/packages/#choose-platforms). If
 `/var/lib/pacman/sync` has no package databases (fresh containers), mise runs
-`pacman -Sy` before installing.
+`pacman -Sy` before installing, or `pacman -Syu` with
+[full system upgrades](#full-upgrade).
 
 ## Package names
 
@@ -50,13 +51,63 @@ version is installed, and `apply` skips it with a warning.
 | Upgrade                         | `pacman -Sy`, then `pacman -S --noconfirm --needed -- <packages>` |
 | Remove                          | `pacman -R --noconfirm -- <packages>`                             |
 
+### `apply --update` is a partial upgrade
+
+`mise bootstrap packages apply --update` runs `pacman -Sy` and then installs the
+missing packages. That is a
+[partial upgrade](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
+which Arch does not support: a new package can need newer libraries than the
+ones on the system. Turn on [full system upgrades](#full-upgrade) to avoid it.
+
+## Full system upgrades {#full-upgrade}
+
+```toml
+[settings]
+system_packages.pacman_full_upgrade = true
+```
+
+With
+[`system_packages.pacman_full_upgrade`](/configuration/settings.html#system_packages.pacman_full_upgrade),
+mise runs `pacman -Syu --noconfirm` everywhere it would otherwise run
+`pacman -Sy`:
+
+| Operation                     | Command                                                      |
+| ----------------------------- | ------------------------------------------------------------ |
+| `apply --update`              | `pacman -Syu --noconfirm`, then install the missing packages |
+| `upgrade`                     | `pacman -Syu --noconfirm`                                    |
+| `apply` with no databases yet | `pacman -Syu --noconfirm`, then install the missing packages |
+
+It upgrades every repository package on the system, not only the configured
+ones, and it runs at most once per mise run. Keep these in mind:
+
+- In an attended run without `--yes`, mise asks before the system upgrade.
+  Declining skips it, and the packages install without refreshing the databases
+  (on a container with no databases yet, that install fails).
+- `apply --update` runs it only when a package is missing. When everything is
+  installed, mise runs nothing; use `upgrade` to upgrade the system.
+- `upgrade` also upgrades the system only when at least one configured `pacman:`
+  or `aur:` package is installed.
+- `--noconfirm` takes pacman's default answer to every question. pacman stops
+  when the upgrade needs a decision whose default is no, such as removing a
+  conflicting package. Run `sudo pacman -Syu` yourself then.
+- Packages in `IgnorePkg` are not upgraded.
+- The upgrade is its own `sudo pacman` command. Where sudo allows only certain
+  commands, a user permitted to run the AUR helper but not this one cannot
+  upgrade; run the system upgrade yourself and leave the setting off.
+- Bootstrapping from a repository can start a second mise process, which may run
+  the upgrade again.
+- [`aur:` packages](/bootstrap/packages/aur.html) get the same repository
+  upgrade, but mise does not upgrade AUR packages you have not configured.
+
 ## Upgrade
 
+Without [full system upgrades](#full-upgrade),
 `mise bootstrap packages upgrade` refreshes the package databases and upgrades
 only the configured packages. That is a
 [partial upgrade](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
-which Arch does not support. On an Arch system, run `sudo pacman -Syu` yourself
-to keep everything current, and use `upgrade` only where you accept that risk.
+which Arch does not support. Turn on the setting, or run `sudo pacman -Syu`
+yourself to keep everything current, and use `upgrade` without it only where you
+accept that risk.
 Entries satisfied by a package that provides the name are skipped, so the
 provider is not replaced.
 

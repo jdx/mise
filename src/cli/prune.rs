@@ -10,8 +10,8 @@ use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
 use crate::tool_uninstall_hooks;
 use crate::toolset::{
-    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, needed_key,
-    prunable_tools_with_sources,
+    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, keep_pythons_of_kept,
+    needed_key, prunable_tools_with_sources,
 };
 use crate::ui::install_progress::removal_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -199,7 +199,15 @@ pub(super) async fn prune_scoped(
         running,
     } = scan_prunable(config, scanned, PruneScope::User).await?;
     let selected = versions.iter().map(needed_key).collect::<BTreeSet<_>>();
-    to_delete.retain(|(_, tv)| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv)));
+    let mut left_out = vec![];
+    to_delete.retain(|(_, tv)| {
+        let asked = tools.contains(&tv.ba()) || selected.contains(&needed_key(tv));
+        if !asked {
+            left_out.push(tv.clone());
+        }
+        asked
+    });
+    keep_pythons_of_kept(&left_out, &mut to_delete)?;
     keep_unremovable(&mut to_delete);
     // A running process only matters for what this call could have removed.
     let running = running
@@ -298,6 +306,7 @@ async fn delete(
     // Ask about everything first, then remove. A prompt in the middle of a
     // live region has to pause it, and the answers are the same either way.
     let mut confirmed = Vec::with_capacity(to_delete.len());
+    let mut declined = vec![];
     for (p, tv) in to_delete {
         if let Some(needed) = explain {
             explain_removal(&tv, needed);
@@ -308,13 +317,21 @@ async fn delete(
         }
         match prompt::confirm_with_all(format!("remove {} ?", tv))? {
             Confirmation::Yes => confirmed.push((p, tv)),
-            Confirmation::No | Confirmation::Unanswered => {}
-            Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {}
+            Confirmation::No | Confirmation::Unanswered => declined.push(tv),
+            Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
+                declined.push(tv)
+            }
             Confirmation::Unavailable => eyre::bail!(
                 "mise prune requires confirmation but there was nobody to ask; pass --yes to prune non-interactively"
             ),
         }
     }
+
+    keep_pythons_of_kept(&declined, &mut confirmed)?;
+    // Environments go before the Pythons they run on, so a removal that fails
+    // part way does not leave one without its interpreter.
+    let python = BackendArg::from("python");
+    confirmed.sort_by_key(|(_, tv)| *tv.ba() == python);
 
     for (backend, tv) in &confirmed {
         backend.check_install_resources(tv)?;

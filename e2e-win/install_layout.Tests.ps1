@@ -88,8 +88,9 @@ Describe 'install layout' {
         (mise where jq@1.7 | Select-Object -Last 1).Trim() | Should -Be $script:Dir171
     }
 
-    It 'writes a receipt into the installation' {
-        $receipt = Join-Path $script:Dir171 '.mise-install.toml'
+    It 'writes a receipt into the catalog, not into the installation' {
+        Test-Path -LiteralPath (Join-Path $script:Dir171 '.mise-install.toml') | Should -BeFalse
+        $receipt = Join-Path $script:Store ".mise-receipts\$($script:Name171)"
         Test-Path -LiteralPath $receipt -PathType Leaf | Should -BeTrue
         $text = Get-Content -LiteralPath $receipt -Raw
         $text | Should -Match 'version = "1\.7\.1"'
@@ -113,7 +114,7 @@ Describe 'install layout' {
         Test-Path -LiteralPath (Join-Path $link 'jq.exe') -PathType Leaf | Should -BeTrue
         $names = Get-ChildItem -LiteralPath $link -Force | ForEach-Object { $_.Name }
         $names | Should -Contain 'jq.exe'
-        $names | Should -Contain '.mise-install.toml'
+        $names | Should -Not -Contain '.mise-install.toml'
         $out = & (Join-Path $link 'jq.exe') --version 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0
         $out | Should -Match 'jq-1\.7\.1'
@@ -150,7 +151,7 @@ Describe 'install layout' {
         script:EntryPresent (Join-Path $script:ToolDir '1.7.1') | Should -BeFalse
         script:EntryPresent (Join-Path $script:ToolDir '1.7') | Should -BeFalse
         # the other installation and what names it are untouched
-        Test-Path -LiteralPath (Join-Path $script:Dir182 '.mise-install.toml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:Store ".mise-receipts\$($script:Name182)") | Should -BeTrue
         script:IsDirectoryLink (Join-Path $script:ToolDir '1.8.2') | Should -BeTrue
         script:IsDirectoryLink (Join-Path $script:ToolDir 'latest') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $script:ToolDir 'latest\jq.exe') | Should -BeTrue
@@ -168,7 +169,7 @@ Describe 'install layout' {
         mise install jq@1.7.1 | Out-Null
         $LASTEXITCODE | Should -Be 0
         (mise where jq@1.7.1 | Select-Object -Last 1).Trim() | Should -Be $script:Dir171
-        Test-Path -LiteralPath (Join-Path $script:Dir171 '.mise-install.toml') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:Store ".mise-receipts\$($script:Name171)") | Should -BeTrue
         script:IsDirectoryLink (Join-Path $script:ToolDir '1.7.1') | Should -BeTrue
         script:IsDirectoryLink (Join-Path $script:ToolDir '1.7') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $script:ToolDir '1.7.1\jq.exe') | Should -BeTrue

@@ -47,7 +47,6 @@ export const groups: Group[] = [
       "deps",
       "oci",
       "daemons",
-      "daemon_templates",
       "daemon_groups",
       "daemons_settings",
       "daemon_providers",
@@ -68,10 +67,6 @@ export const guides: Record<string, Guide> = {
   daemon_providers: {
     text: "Share daemons across projects",
     link: "/daemons/sharing.html",
-  },
-  daemon_templates: {
-    text: "Reuse a declaration across projects",
-    link: "/daemons/sharing.html#reuse-a-declaration-across-projects",
   },
   daemons: { text: "Daemons", link: "/daemons.html" },
   daemons_settings: {

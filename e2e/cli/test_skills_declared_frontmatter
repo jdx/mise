@@ -283,3 +283,103 @@ cp mise.lock mise.lock.before
 skill pdf '# no frontmatter\n'
 assert_fail "cd packages/a && mise skills upgrade --global pdf" "could not change the frontmatter of skill pdf"
 assert "cmp mise.lock mise.lock.before"
+
+# An upgrade says which overridden keys upstream changed, as the linked copy
+# does not show it.
+skill pdf '---\nname: pdf\ndescription: Forms.\nlicense: MIT\n---\n'
+mkdir -p ../drift
+cd ../drift || exit 1
+unset MISE_GLOBAL_CONFIG_FILE
+entry() {
+  printf '[settings]\nlockfile = true\n[skills.%s]\nsource = "git::file://%s"\n%s\nfrontmatter = { description = "Mine." }\nfrontmatter_remove = ["license"]\n' "$1" "$repo" "$2" >mise.toml
+}
+entry pdf 'ref = "main"'
+assert_succeed "mise install"
+
+skill pdf '---\nname: pdf\ndescription: Forms.\nlicense: MIT\n---\nbody\n'
+assert_not_contains "mise skills upgrade 2>&1" "upstream changed"
+
+skill pdf '---\nname: pdf\ndescription: Everything.\nlicense: MIT\n---\n'
+# the old commit is fetched again when the store has lost it
+chmod -R u+w "$MISE_DATA_DIR/skills" && rm -rf "$MISE_DATA_DIR/skills"
+mise skills upgrade >upgrade.log 2>&1
+assert_contains "cat upgrade.log" 'upstream changed `description`, which `frontmatter`'
+assert_contains "cat upgrade.log" 'was: "Forms."'
+assert_contains "cat upgrade.log" 'now: "Everything."'
+assert_not_contains "cat upgrade.log" 'upstream changed `license`'
+
+# `mise lock --bump` says so too
+skill pdf '---\nname: pdf\ndescription: Everything.\n---\n'
+assert_contains "mise lock --bump 2>&1" 'upstream changed `license`, which `frontmatter_remove`'
+
+# as does a rewritten `ref`, which the old entry no longer answers
+git -C "$repo" checkout -q -b next
+skill pdf '---\nname: pdf\ndescription: Edited.\n---\n'
+git -C "$repo" checkout -q main
+assert_succeed "mise install"
+entry pdf 'ref = "next"'
+assert_contains "mise lock 2>&1" 'now: "Edited."'
+
+# each skill of a directory entry is compared
+entry all $'path = "skills/*"\nref = "main"'
+assert_succeed "mise install"
+skill pdf '---\nname: pdf\ndescription: Grouped.\n---\n'
+assert_contains "mise skills upgrade 2>&1" 'skill pdf: upstream changed `description`'
+
+# A shared lockfile can hold a skill at several refs without saying whose each
+# is, so a rewritten `ref` is compared with none of them rather than another's.
+skill pdf '---\nname: pdf\ndescription: Shared.\n---\n'
+git -C "$repo" branch third
+git -C "$repo" checkout -q -b aaa
+skill pdf '---\nname: pdf\ndescription: Theirs.\n---\n'
+git -C "$repo" checkout -q main
+mkdir -p ../refs/packages/a ../refs/packages/b
+cp ../monorepo/mise.toml ../refs/
+cd ../refs || exit 1
+declare_pdf() {
+  printf '[skills.pdf]\nsource = "git::file://%s"\nref = "%s"\nfrontmatter = { description = "Mine." }\n' "$repo" "$2" >"packages/$1/mise.toml"
+}
+declare_pdf a main
+declare_pdf b aaa
+assert_succeed "mise lock"
+declare_pdf a third
+mise lock >lock.log 2>&1
+assert_not_contains "cat lock.log" "upstream changed"
+
+# A skill the directory only now holds can already be another project's own, so
+# that project is told what the upgrade changes.
+mkdir -p ../joins/packages/a ../joins/packages/b
+cp ../monorepo/mise.toml ../joins/
+cd ../joins || exit 1
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+skill late '---\nname: late\ndescription: First.\n---\n'
+printf '[skills.late]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { description = "Mine." }\n' "$repo" >packages/b/mise.toml
+assert_succeed "mise lock"
+skill late '---\nname: late\ndescription: Second.\n---\n'
+assert_contains "cd packages/a && mise skills upgrade 2>&1" 'skill late: upstream changed `description`'
+
+# The first `lock --bump` of a directory entry compares with what it was
+# installed at, which no lockfile records yet.
+mkdir ../firstlock
+cd ../firstlock || exit 1
+git init -q .
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { description = "Mine." }\n' "$repo" >mise.toml
+assert_succeed "mise install"
+skill pdf '---\nname: pdf\ndescription: Locked first.\n---\n'
+assert_contains "mise lock --bump 2>&1" 'skill pdf: upstream changed `description`'
+
+# A stored copy someone changed is left as it is, and not compared.
+mkdir ../edited
+cd ../edited || exit 1
+git init -q .
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+assert_succeed "mise skills sync --dir .agents/skills"
+copy="$(cd .agents/skills/pdf && pwd -P)"
+chmod u+w "$copy" "$copy/SKILL.md"
+echo "Edited by hand." >>"$copy/SKILL.md"
+echo 'frontmatter = { description = "Mine." }' >>mise.toml
+skill pdf '---\nname: pdf\ndescription: After the edit.\n---\n'
+assert_contains "mise skills upgrade 2>&1" "was changed"
+assert_contains "cat '$copy/SKILL.md'" "Edited by hand."

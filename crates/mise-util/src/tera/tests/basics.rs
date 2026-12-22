@@ -129,3 +129,23 @@ fn test_undefined_env_field_does_not_list_env_names() {
         "y"
     );
 }
+
+#[test]
+fn test_template_may_read_vars() {
+    for (template, reads) in [
+        ("~/{{ vars.theme }}", true),
+        ("~/{% if vars %}a{% endif %}", true),
+        ("~/{{ {...vars} | json_encode }}", true),
+        ("~/{{ '}}' ~ vars.theme }}", true),
+        (r#"~/{{ "a\"b" ~ vars.theme }}"#, true),
+        ("~/it's/{{ vars.theme }}/o'k", true),
+        (r#"~/{# {{ " #}{{ vars.theme }}{# " }} #}"#, true),
+        ("~/.config/vars/{{ env.MISSING }}", false),
+        ("~/{{ env.vars }}", false),
+        ("~/{{ myvars }}", false),
+        ("~/{# vars #}{{ env.HOST }}", false),
+        ("~/{% raw %}{{ vars.theme }}{% endraw %}", false),
+    ] {
+        assert_eq!(template_may_read_vars(template), reads, "{template}");
+    }
+}

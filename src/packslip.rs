@@ -26,6 +26,7 @@ use crate::file;
 use crate::github;
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
 use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
+use crate::tool_completions::Lookup;
 use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
@@ -1780,6 +1781,22 @@ fn completion_cache_path(
 }
 
 pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
+    find_completion(config, tool, shell, Lookup::Script).await
+}
+
+/// Fails where [`completion_script`] is sure to, as far as that can be told without
+/// running the tool.
+pub async fn check_completion(config: &Arc<Config>, tool: &str, shell: &str) -> Result<()> {
+    find_completion(config, tool, shell, Lookup::Check).await?;
+    Ok(())
+}
+
+async fn find_completion(
+    config: &Arc<Config>,
+    tool: &str,
+    shell: &str,
+    lookup: Lookup,
+) -> Result<String> {
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
     // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
@@ -1793,17 +1810,20 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     let command = resolved.as_deref().unwrap_or(named);
     // What `[completions]` declares for the command replaces what the release ships.
     if let Some(script) =
-        crate::tool_completions::script(config, &backend, &tv, command, shell).await?
+        crate::tool_completions::script(config, &backend, &tv, command, shell, lookup).await?
     {
         return Ok(script);
     }
     let install_path = tv.install_path();
     let Some(statement) = statement(&install_path)? else {
         if let Some(script) =
-            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
         {
             return Ok(script);
         }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         bail!(
             "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
@@ -1825,10 +1845,13 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         // What the registry says about the command is the default for what the release
         // does not describe.
         if let Some(script) =
-            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
         {
             return Ok(script);
         }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",
@@ -1873,6 +1896,42 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
             source,
             CompletionSource::Exec(..) | CompletionSource::SpecExec { .. }
         );
+        if ran_tool && lookup == Lookup::Check {
+            // Nothing is run, so what can be told is whether there is a cached script
+            // or an executable to print one. A source with neither is passed over, as it
+            // would be once tried.
+            if file::read_to_string(&cache).is_ok_and(|cached| !cached.trim().is_empty()) {
+                return Ok(String::new());
+            }
+            let program = match &source {
+                CompletionSource::Exec(argv, _) => argv.first(),
+                CompletionSource::SpecExec { format, argv, .. } => {
+                    // The command may well be there, but usage is the one format mise
+                    // derives a script from.
+                    if format != "usage" {
+                        skipped.push(format!("mise derives no completion from a {format} spec"));
+                        may_pass = true;
+                        continue;
+                    }
+                    argv.first()
+                }
+                _ => None,
+            };
+            let reason = match program {
+                // as run_tool says of it
+                None => "an exec entry with no command".to_string(),
+                Some(program) => match backend.which(config, &tv, program).await? {
+                    // the file a run would pick, which on Windows may be one the OS
+                    // cannot start
+                    Some(path) if file::can_execute_directly(&path) => return Ok(String::new()),
+                    Some(path) => format!("{} cannot be started", file::display_path(&path)),
+                    None => format!("{} has no executable called {program}", tv.style()),
+                },
+            };
+            skipped.push(reason);
+            may_pass = true;
+            continue;
+        }
         if ran_tool && generating.is_none() {
             generating = Some(lock_generation(&cache).await);
             // An empty entry is what an interrupted generation leaves behind,
@@ -2106,7 +2165,7 @@ elif [[ $__mise_status != 0 && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident
   else
     unfunction _{tool}
   fi
-  compdef "${{{saved}}}" '{tool}'
+  compdef -- "${{{saved}}}" '{tool}'
   if (( ${{+functions[${{{saved}}}]}} )); then
     "${{{saved}}}" "$@"
     __mise_ret=$?

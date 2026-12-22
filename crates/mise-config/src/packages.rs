@@ -25,6 +25,9 @@ pub enum PackageTomlConfig {
     "not": {"anyOf": [{"required": ["url"]}, {"required": ["sha256"]}, {"required": ["artifact"]}]}
 }}))]
 pub struct PackageOptionsTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// version pin in the manager's native format, or "latest"
     #[serde(default = "latest_package_version")]
     pub version: String,
@@ -112,6 +115,28 @@ pub enum PackageDesiredStateTomlConfig {
 }
 
 impl PackageTomlConfig {
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Options(options) if options.skip)
+    }
+
+    /// Whether the entry says anything about how to install the package, beyond
+    /// where it applies and what it is named.
+    pub fn declares_options(&self) -> bool {
+        match self {
+            Self::Version(_) => true,
+            Self::Options(options) => {
+                options.version != latest_package_version()
+                    || options.adopt.is_some()
+                    || options.appdir.is_some()
+                    || options.cask.is_some()
+                    || options.channel.is_some()
+                    || options.classic.is_some()
+                    || !options.options.is_empty()
+                    || self.has_app_download_fields()
+            }
+        }
+    }
+
     pub fn version(&self) -> &str {
         match self {
             Self::Version(version) => version,

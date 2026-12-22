@@ -268,6 +268,12 @@ impl Declaration {
         member
             .locked
             .take_if(|l| !l.commit.eq_ignore_ascii_case(&pin.commit));
+        member.was = match &self.was {
+            Some((pin, Some(names))) if names.iter().any(|n| n == name) => {
+                Some((pin.clone(), None))
+            }
+            _ => None,
+        };
         member.member = Some(Member {
             group: self.name.clone(),
             pin: pin.clone(),

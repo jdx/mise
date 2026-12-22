@@ -5,20 +5,20 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`, experimental
 
-Daemon declarations that a daemon takes with `extends`, such as a container shared by several projects. The daemon that extends one belongs to the project that declares the daemon.
+Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.
 
-- `daemon_templates.<key>` (`table`): Any keys of a daemon declaration, to be completed or overridden by the daemons that extend it. A template cannot extend another one.
+- `daemon_templates.<key>` (`table`)
 
 ## Examples
 
 ### `daemon_templates`
 
 ```toml
-[daemon_templates.redis]
-image = "redis:7"
-port = { auto = true, base = 6379 }
-container_port = 6379
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+ready_delay = 1
 
-[daemons.redis]
-extends = "redis"
+[daemons.web]
+extends = "dev-server"
+port = 3000
 ```

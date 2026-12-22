@@ -34,6 +34,11 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig>;
     fn dotfile_groups_config(&self) -> Option<DotfileGroupsTomlConfig>;
     fn history_config(&self) -> Option<HistoryTomlConfig>;
+    /// The template context of the config this file was read from, when that is not the loaded
+    /// config, such as one a bootstrap dry run simulates.
+    fn template_context(&self) -> Option<&tera::Context> {
+        None
+    }
 }
 
 /// The config files of one configuration root, highest precedence first.

@@ -284,7 +284,8 @@ impl MiseToml {
     pub fn update_bootstrap_package(&mut self, spec: &str, version: &str) -> eyre::Result<()> {
         let packages = &mut self.bootstrap.get_or_insert_with(Default::default).packages;
         let (preserve_options, reset_absent) = match packages.get_mut(spec) {
-            Some(PackageTomlConfig::Options(options)) => {
+            // writing a package replaces a `skip = true` entry
+            Some(PackageTomlConfig::Options(options)) if !options.skip => {
                 options.version = version.to_string();
                 let reset_absent =
                     options.state == mise_config::packages::PackageDesiredStateTomlConfig::Absent;
@@ -352,6 +353,7 @@ impl MiseToml {
             .is_none_or(|bootstrap| !bootstrap.packages.contains_key(spec));
         if is_missing
             && let Some(PackageTomlConfig::Options(options)) = fallback
+            && !options.skip
             && (!options.os.is_empty()
                 || !options.env.is_empty()
                 || options.adopt.is_some()

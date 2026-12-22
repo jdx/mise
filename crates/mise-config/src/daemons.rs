@@ -194,36 +194,110 @@ pub enum DaemonDecl {
     Container(Box<DaemonContainerDecl>),
     Project(DaemonProjectDecl),
     Provider(DaemonProviderRefDecl),
-    Extends(DaemonExtendsDecl),
+    Extends(Box<DaemonExtendsDecl>),
 }
 
-// The other keys are whatever the template leaves to the daemon, or overrides.
-/// A daemon that takes its declaration from `[daemon_templates]`. Its other keys replace the template's; `env`, `options` and `ports` are merged by key.
+/// A daemon that inherits the keys of a `[daemon_templates]` entry.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(extend("additionalProperties" = true))]
+#[schemars(extend(
+    "additionalProperties" = true,
+    "not" = {"anyOf": [
+        {"required": ["project"]},
+        {"required": ["provider"]},
+        {"required": ["resource"]}
+    ]}
+))]
 pub struct DaemonExtendsDecl {
-    /// Name of the daemon template.
+    /// Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key.
     pub extends: String,
+    // Keys that replace the template's. Which kind of daemon results is only
+    // known after merging, so each takes its widest shape and none is required.
+    /// Shell command for the daemon's long-running process.
+    pub run: Option<String>,
+    /// mise task run as this daemon's long-running process
+    pub task: Option<String>,
+    /// arguments passed to the task after `--`
+    pub args: Option<Vec<String>>,
+    /// Service preset that supplies the daemon's command, port and data directory.
+    #[serde(default)]
+    #[schemars(schema_with = "preset_names")]
+    pub preset: Option<String>,
+    /// Version request for the preset's tool.
+    pub version: Option<String>,
+    /// Tool to install the server from, in place of the preset's default.
+    pub tool: Option<String>,
+    /// Preset options, such as `database`.
+    #[serde(default)]
+    #[schemars(schema_with = "any_table")]
+    pub options: Option<toml::Table>,
+    /// Named ports, merged with the template's by name.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime"]}
+    }))]
+    pub ports: Option<std::collections::BTreeMap<String, DaemonExtendsNamedPort>>,
+    /// Container image the daemon runs with Docker, Podman or wslc.
+    #[schemars(length(min = 1))]
+    pub image: Option<String>,
+    /// Docker, Podman or wslc (Windows only), or `auto`.
+    pub runtime: Option<DaemonContainerRuntime>,
+    pub command: Option<DaemonContainerCommand>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_init")]
+    pub init: Option<DaemonInit>,
+    /// false runs the daemon's setup steps and probes without the project's tool environment.
+    pub mise: Option<bool>,
+    pub port: Option<DaemonCommandPort>,
+    /// Port the container listens on for `port`.
+    #[schemars(range(min = 1, max = 65535))]
+    pub container_port: Option<u16>,
+    /// Volumes as `source:target[:options]`.
+    pub volumes: Option<Vec<String>>,
+    /// Path inside the container where a host data directory is mounted.
+    #[schemars(regex(pattern = r"^/"))]
+    pub data_mount: Option<String>,
+    /// Data directory, relative to the declaring project root or absolute.
+    #[schemars(length(min = 1))]
+    pub data_dir: Option<String>,
+    /// Extra arguments for `<runtime> run`.
+    pub runtime_args: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy")]
+    pub proxy: Option<DaemonProxy>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_tls")]
+    pub proxy_tls: Option<DaemonProxyTls>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
+    pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`.
+    pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon declared in the repository's main checkout.
+    pub main_checkout: Option<bool>,
 }
 
-/// Any keys of a daemon declaration, to be completed or overridden by the daemons that extend it. A template cannot extend another one.
+// A named port of whichever kind of daemon the template makes.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(extend("additionalProperties" = true, "not" = {"required": ["extends"]}))]
-pub struct DaemonTemplateDecl {}
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonExtendsNamedPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    Table(#[schemars(schema_with = "any_table")] toml::Table),
+}
 
 // Extra keys are forwarded to pitchfork, so the table is open.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["preset"]},
         {"required": ["project"]},
         {"required": ["task"]},
         {"required": ["args"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]},
-        {"required": ["extends"]}
+        {"required": ["resource"]}
     ]}
 ))]
 pub struct DaemonCommandDecl {
@@ -260,13 +334,13 @@ pub struct DaemonCommandDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]},
-        {"required": ["extends"]}
+        {"required": ["resource"]}
     ]}
 ))]
 pub struct DaemonTaskDecl {
@@ -305,13 +379,13 @@ pub struct DaemonTaskDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["project"]},
         {"required": ["task"]},
         {"required": ["args"]},
         {"required": ["image"]},
         {"required": ["provider"]},
-        {"required": ["resource"]},
-        {"required": ["extends"]}
+        {"required": ["resource"]}
     ]}
 ))]
 pub struct DaemonPresetDecl {
@@ -407,14 +481,14 @@ pub struct DaemonContainerPortTable {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},
         {"required": ["task"]},
         {"required": ["args"]},
         {"required": ["provider"]},
-        {"required": ["resource"]},
-        {"required": ["extends"]}
+        {"required": ["resource"]}
     ]}
 ))]
 pub struct DaemonContainerDecl {
@@ -431,6 +505,10 @@ pub struct DaemonContainerDecl {
     #[schemars(range(min = 1, max = 65535))]
     pub container_port: Option<u16>,
     /// More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime", "image"]}
+    }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonContainerPort>>,
     /// Volumes as `source:target[:options]`. A source starting with `.`, `/` or `~` is a path, relative to the project root, and is created when missing; anything else is a named volume.
     pub volumes: Option<Vec<String>>,

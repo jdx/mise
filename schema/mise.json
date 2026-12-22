@@ -1876,7 +1876,7 @@
           "deprecated": true
         },
         "auto_env": {
-          "description": "Automatically enable platform config environments (unix, {os}, {os}-{arch}).",
+          "description": "Automatically enable platform config environments (unix, {os}, Linux distro family, wsl, {os}-{arch}).",
           "type": "boolean"
         },
         "auto_install": {
@@ -3610,6 +3610,11 @@
               "description": "What mise does with `dnf:` packages on an image-based Fedora host such as Silverblue or Bazzite.",
               "type": "string",
               "enum": ["error", "layer"]
+            },
+            "pacman_full_upgrade": {
+              "default": false,
+              "description": "Upgrade the whole system with `pacman -Syu` wherever `[bootstrap.packages]` would refresh the pacman databases.",
+              "type": "boolean"
             },
             "pacman_keep_files": {
               "default": [],
@@ -9348,6 +9353,11 @@
             "type": "object",
             "description": "file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "phase": {
                 "$ref": "#/$defs/bootstrap_file_phase",
                 "default": "post-packages"
@@ -9406,6 +9416,20 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "on_change": {
+                "description": "command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
               },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
@@ -9494,6 +9518,14 @@
                       },
                       {
                         "required": ["block"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
                       }
                     ]
                   }
@@ -9539,6 +9571,11 @@
             "type": "object",
             "description": "directory whose owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "phase": {
                 "$ref": "#/$defs/bootstrap_file_phase",
                 "default": "post-packages"
@@ -9576,6 +9613,20 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "on_change": {
+                "description": "command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
               },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
@@ -10033,6 +10084,11 @@
             "type": "object",
             "description": "Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "state": {
                 "type": "string",
                 "description": "running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)",
@@ -10139,6 +10195,11 @@
             "type": "object",
             "description": "Docker Compose project that mise brings up, stops, or removes",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "project_dir": {
                 "type": "string",
                 "description": "absolute directory containing the Compose project",
@@ -10269,7 +10330,19 @@
                 }
               }
             },
-            "required": ["project_dir"],
+            "anyOf": [
+              {
+                "required": ["project_dir"]
+              },
+              {
+                "required": ["skip"],
+                "properties": {
+                  "skip": {
+                    "const": true
+                  }
+                }
+              }
+            ],
             "additionalProperties": false
           }
         },
@@ -10294,6 +10367,11 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "skip": {
+                    "type": "boolean",
+                    "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                    "default": false
+                  },
                   "version": {
                     "type": "string",
                     "description": "version pin in the manager's native format, or \"latest\"",
@@ -10572,6 +10650,11 @@
             "type": "object",
             "description": "git repository to clone to this path, then keep on ref when one is set",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "url": {
                 "type": "string",
                 "description": "git repository URL",
@@ -10624,7 +10707,19 @@
                 "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
-            "required": ["url"],
+            "anyOf": [
+              {
+                "required": ["url"]
+              },
+              {
+                "required": ["skip"],
+                "properties": {
+                  "skip": {
+                    "const": true
+                  }
+                }
+              }
+            ],
             "if": {
               "properties": {
                 "bare": {
@@ -10812,6 +10907,11 @@
                     "type": "object",
                     "description": "macOS LaunchAgent written to ~/Library/LaunchAgents/dev.mise.<name>.plist and loaded for the current user",
                     "properties": {
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
+                      },
                       "program": {
                         "type": "string",
                         "description": "program path for ProgramArguments[0]",
@@ -10992,7 +11092,6 @@
                         "required": ["run"]
                       }
                     },
-                    "required": ["program"],
                     "not": {
                       "anyOf": [
                         {
@@ -11020,6 +11119,19 @@
                         }
                       ]
                     },
+                    "anyOf": [
+                      {
+                        "required": ["program"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
+                      }
+                    ],
                     "additionalProperties": false
                   },
                   "propertyNames": {
@@ -11051,6 +11163,11 @@
                           "minLength": 1,
                           "pattern": "^(?:/|\\{[{%])"
                         }
+                      },
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
                       },
                       "program": {
                         "type": "string",
@@ -11232,7 +11349,6 @@
                         "required": ["run"]
                       }
                     },
-                    "required": ["program"],
                     "not": {
                       "anyOf": [
                         {
@@ -11260,6 +11376,19 @@
                         }
                       ]
                     },
+                    "anyOf": [
+                      {
+                        "required": ["program"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
+                      }
+                    ],
                     "additionalProperties": false
                   },
                   "propertyNames": {
@@ -11417,6 +11546,11 @@
                     "type": "object",
                     "description": "systemd user unit written to ~/.config/systemd/user/dev.mise.<name>.service, or .timer when it sets a timer key",
                     "properties": {
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
+                      },
                       "description": {
                         "type": "string",
                         "description": "write Description in the [Unit] section"
@@ -11701,6 +11835,9 @@
                         "properties": {
                           "state": {
                             "const": "present"
+                          },
+                          "skip": {
+                            "const": false
                           }
                         }
                       },
@@ -11820,6 +11957,9 @@
                         "properties": {
                           "state": {
                             "const": "present"
+                          },
+                          "skip": {
+                            "const": false
                           }
                         }
                       },
@@ -11829,6 +11969,18 @@
                         "properties": {
                           "state": {
                             "const": "absent"
+                          },
+                          "skip": {
+                            "const": false
+                          }
+                        }
+                      },
+                      {
+                        "title": "skipped systemd unit",
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
                           }
                         }
                       }
@@ -13408,6 +13560,9 @@
             "not": {
               "anyOf": [
                 {
+                  "required": ["extends"]
+                },
+                {
                   "required": ["preset"]
                 },
                 {
@@ -13427,9 +13582,6 @@
                 },
                 {
                   "required": ["resource"]
-                },
-                {
-                  "required": ["extends"]
                 }
               ]
             }
@@ -13545,6 +13697,9 @@
             "not": {
               "anyOf": [
                 {
+                  "required": ["extends"]
+                },
+                {
                   "required": ["run"]
                 },
                 {
@@ -13561,9 +13716,6 @@
                 },
                 {
                   "required": ["resource"]
-                },
-                {
-                  "required": ["extends"]
                 }
               ]
             }
@@ -13660,6 +13812,9 @@
             "not": {
               "anyOf": [
                 {
+                  "required": ["extends"]
+                },
+                {
                   "required": ["project"]
                 },
                 {
@@ -13676,9 +13831,6 @@
                 },
                 {
                   "required": ["resource"]
-                },
-                {
-                  "required": ["extends"]
                 }
               ]
             }
@@ -13766,6 +13918,12 @@
                       "required": ["container"]
                     }
                   ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime", "image"]
+                  }
                 }
               },
               "volumes": {
@@ -13822,6 +13980,9 @@
             "not": {
               "anyOf": [
                 {
+                  "required": ["extends"]
+                },
+                {
                   "required": ["run"]
                 },
                 {
@@ -13841,9 +14002,6 @@
                 },
                 {
                   "required": ["resource"]
-                },
-                {
-                  "required": ["extends"]
                 }
               ]
             }
@@ -13882,15 +14040,183 @@
           },
           {
             "type": "object",
-            "description": "A daemon that takes its declaration from `[daemon_templates]`. Its other keys replace the template's; `env`, `options` and `ports` are merged by key.",
+            "description": "A daemon that inherits the keys of a `[daemon_templates]` entry.",
             "properties": {
               "extends": {
                 "type": "string",
-                "description": "Name of the daemon template."
+                "description": "Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key."
+              },
+              "run": {
+                "type": "string",
+                "description": "Shell command for the daemon's long-running process."
+              },
+              "task": {
+                "type": "string",
+                "description": "mise task run as this daemon's long-running process"
+              },
+              "args": {
+                "type": "array",
+                "description": "arguments passed to the task after `--`",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "preset": {
+                "type": "string",
+                "description": "Service preset that supplies the daemon's command, port and data directory.",
+                "enum": ["cockroachdb", "nats", "postgres", "redis", "spicedb"]
+              },
+              "version": {
+                "type": "string",
+                "description": "Version request for the preset's tool."
+              },
+              "tool": {
+                "type": "string",
+                "description": "Tool to install the server from, in place of the preset's default."
+              },
+              "options": {
+                "type": "object",
+                "description": "Preset options, such as `database`."
+              },
+              "ports": {
+                "type": "object",
+                "description": "Named ports, merged with the template's by name.",
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 1
+                    },
+                    {
+                      "type": "object"
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime"]
+                  }
+                }
+              },
+              "image": {
+                "type": "string",
+                "description": "Container image the daemon runs with Docker, Podman or wslc.",
+                "minLength": 1
+              },
+              "runtime": {
+                "type": "string",
+                "description": "Docker, Podman or wslc (Windows only), or `auto`.",
+                "enum": ["auto", "docker", "podman", "wslc"]
+              },
+              "command": {
+                "description": "The command and arguments the container runs in place of the image's default: shell text, or an argument array.",
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "init": {
+                "$ref": "#/$defs/daemon_init"
+              },
+              "mise": {
+                "type": "boolean",
+                "description": "false runs the daemon's setup steps and probes without the project's tool environment."
+              },
+              "port": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/daemon_port"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Pitchfork's structured port configuration, forwarded verbatim.",
+                    "not": {
+                      "required": ["auto"]
+                    }
+                  },
+                  {
+                    "type": "array",
+                    "description": "Ports the daemon is expected to listen on, forwarded to pitchfork verbatim.",
+                    "items": {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 0
+                    }
+                  }
+                ]
+              },
+              "container_port": {
+                "type": "integer",
+                "description": "Port the container listens on for `port`.",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "volumes": {
+                "type": "array",
+                "description": "Volumes as `source:target[:options]`.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "data_mount": {
+                "type": "string",
+                "description": "Path inside the container where a host data directory is mounted.",
+                "pattern": "^/"
+              },
+              "data_dir": {
+                "type": "string",
+                "description": "Data directory, relative to the declaring project root or absolute.",
+                "minLength": 1
+              },
+              "runtime_args": {
+                "type": "array",
+                "description": "Extra arguments for `<runtime> run`.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "proxy": {
+                "$ref": "#/$defs/daemon_proxy"
+              },
+              "proxy_tls": {
+                "$ref": "#/$defs/daemon_proxy_tls"
+              },
+              "proxy_idle_timeout": {
+                "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "url": {
+                "type": "string",
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon declared in the repository's main checkout."
               }
             },
             "required": ["extends"],
-            "additionalProperties": true
+            "additionalProperties": true,
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["project"]
+                },
+                {
+                  "required": ["provider"]
+                },
+                {
+                  "required": ["resource"]
+                }
+              ]
+            }
           }
         ]
       }
@@ -14014,17 +14340,25 @@
     },
     "daemon_templates": {
       "type": "object",
-      "description": "[experimental] Daemon declarations that a daemon takes with `extends`, such as a container shared by several projects. The daemon that extends one belongs to the project that declares the daemon.",
+      "description": "[experimental] Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.",
       "additionalProperties": {
         "type": "object",
-        "description": "Any keys of a daemon declaration, to be completed or overridden by the daemons that extend it. A template cannot extend another one.",
-        "additionalProperties": true,
         "not": {
-          "required": ["extends"]
+          "anyOf": [
+            {
+              "required": ["extends"]
+            },
+            {
+              "required": ["project"]
+            },
+            {
+              "required": ["provider"]
+            },
+            {
+              "required": ["resource"]
+            }
+          ]
         }
-      },
-      "propertyNames": {
-        "pattern": "^[A-Za-z0-9_.-]+$"
       }
     },
     "daemons_settings": {

@@ -708,9 +708,6 @@ pub async fn load_config_hierarchy_from_dir(
     let paths = config_files
         .into_iter()
         .filter(|p| !config_path_is_ignored(p, false))
-        // As in `load_config_paths_from_dirs`: a project's link to global or
-        // system config is that config, listed above under its own path.
-        .filter(|p| !is_project_link_to_global_config(p))
         .unique_by(|p| config_path_identity(p, &idiomatic_filenames))
         .collect();
 

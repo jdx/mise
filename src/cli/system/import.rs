@@ -154,6 +154,31 @@ impl SystemImport {
         let configured_packages = system::package_configs_for_target(&config, &path);
         let target_taps = target_brew_taps(&path)?;
         let target_packages = target_bootstrap_packages(&path)?;
+        // A skipped formula is left as it is, not recorded: skipped by the file
+        // written to or one below it, under its own key or one that resolves to
+        // it.
+        let skipped = system::skipped_packages_for_import(
+            &config,
+            &path,
+            &target_packages.clone().into_iter().collect(),
+            // an override config ranks above the files import writes
+            |path| {
+                crate::config::is_global_config(path) && !crate::config::is_override_config(path)
+            },
+        );
+        let formulae = formulae
+            .into_iter()
+            .filter(|formula| {
+                let key = formula.config_key();
+                let target_skips = target_packages
+                    .get(&key)
+                    .is_some_and(PackageTomlConfig::is_skip);
+                !target_skips
+                    && key.split_once(':').is_none_or(|(manager, name)| {
+                        !skipped.contains(&(manager.to_string(), name.to_string()))
+                    })
+            })
+            .collect::<Vec<_>>();
         let mut taps = BTreeMap::new();
         for formula in &formulae {
             let Some((tap, url)) = formula.tap_entry_with_urls(&configured_taps)? else {
@@ -352,6 +377,7 @@ mod tests {
     #[test]
     fn dry_run_preserves_inherited_package_options() {
         let inherited = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec!["macos".to_string()],
@@ -373,6 +399,7 @@ mod tests {
         );
 
         let adopted = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec![],
@@ -394,6 +421,7 @@ mod tests {
         );
 
         let appdir = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec![],

@@ -469,23 +469,166 @@ fn write_file(path: &Path, body: impl AsRef<[u8]>) -> Result<()> {
     file::write_atomic(path, body)
 }
 
-/// Read the receipt inside an installation directory. A receipt whose digest
-/// does not match its own inputs, or whose assigned directory is not the one
-/// it sits in, is not trusted.
+/// Directory of an install store that holds the receipts of its installations.
+/// Not inside `.mise`, so that a lost catalog can still be rebuilt from them.
+const RECEIPTS_DIR: &str = ".mise-receipts";
+
+/// Where the receipt of the installation `install_dir` is kept: outside the
+/// installation, which may be on `PATH`.
+fn receipt_path(install_dir: &Path) -> Option<PathBuf> {
+    let name = install_dir.file_name()?;
+    let store = install_dir.parent()?;
+    Some(store.join(RECEIPTS_DIR).join(name))
+}
+
+/// Whether there is a receipt for the installation `install_dir`, readable or
+/// not. One left in the catalog by a removed directory does not count.
+pub(crate) fn has_receipt(install_dir: &Path) -> bool {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    install_dir.join(RECEIPT_FILE).exists()
+        || (install_dir.is_dir() && receipt_path(install_dir).is_some_and(|p| p.exists()))
+}
+
+/// Whether this user may not tell if `install_dir` has a receipt.
+pub(crate) fn receipt_hidden(install_dir: &Path) -> bool {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    install_dir.join(RECEIPT_FILE).try_exists().is_err()
+        || receipt_path(install_dir).is_some_and(|p| p.try_exists().is_err())
+}
+
+/// Read the receipt of an installation. A receipt whose digest does not match
+/// its own inputs, or whose assigned directory is not the one asked about, is
+/// not trusted.
+///
+/// A receipt inside the directory comes first: an earlier mise wrote it there,
+/// and [`write_receipt`] removes it, so it is the newer of the two.
 pub(crate) fn read_receipt(install_dir: &Path) -> Option<Receipt> {
-    let body = std::fs::read_to_string(install_dir.join(RECEIPT_FILE)).ok()?;
-    let receipt: Receipt = toml::from_str(&body).ok()?;
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    if removal_marker(install_dir).is_some() {
+        return None;
+    }
     let name = install_dir.file_name()?.to_str()?;
-    (receipt.record.is_consistent() && is_plain_dir_name(name) && receipt.record.dir == name)
-        .then_some(receipt)
+    let read = |path: PathBuf| {
+        let body = std::fs::read_to_string(path).ok()?;
+        let receipt: Receipt = toml::from_str(&body).ok()?;
+        (receipt.record.is_consistent() && is_plain_dir_name(name) && receipt.record.dir == name)
+            .then_some(receipt)
+    };
+    read(install_dir.join(RECEIPT_FILE)).or_else(|| {
+        if !install_dir.is_dir() {
+            return None;
+        }
+        read(receipt_path(install_dir)?)
+    })
 }
 
 /// Write the receipt for a finished (or in-progress) installation.
 pub(crate) fn write_receipt(install_dir: &Path, receipt: &Receipt) -> Result<()> {
-    write_file(
-        &install_dir.join(RECEIPT_FILE),
-        toml::to_string_pretty(receipt)?,
-    )
+    let path = receipt_path(install_dir)
+        .ok_or_else(|| eyre::eyre!("{} is not an installation", install_dir.display()))?;
+    write_file(&path, toml::to_string_pretty(receipt)?)?;
+    // An earlier mise's receipt of this installation would put itself on `PATH`
+    // and take precedence. One naming another directory is not this one's to
+    // remove: an install directory can be a link into a shared extraction.
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    let inside = install_dir.join(RECEIPT_FILE);
+    if is_receipt_of(&inside, &receipt.record.dir) {
+        file::remove_file(&inside)?;
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` is a mise receipt for the directory named `dir`.
+fn is_receipt_of(path: &Path, dir: &str) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|body| toml::from_str::<Receipt>(&body).ok())
+        .is_some_and(|receipt| receipt.record.dir == dir)
+}
+
+/// Remove the catalog's receipt of `install_dir`. It outlives the directory, so
+/// this has to run before anything is installed there again. A receipt inside
+/// the directory is left to go with it.
+///
+/// Only a file that is a receipt for this directory is removed: the
+/// destination of `mise install-into` is anywhere, and what is beside it is
+/// not necessarily mise's. A removal marker stays while a receipt inside the
+/// directory would count without it.
+pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    let name = install_dir.file_name().and_then(|name| name.to_str());
+    let inside = install_dir.join(RECEIPT_FILE);
+    // Any file there may be that receipt, readable or not.
+    if removal_marker(install_dir).is_some() && (inside.is_file() || inside.try_exists().is_err()) {
+        return Ok(());
+    }
+    match (receipt_path(install_dir), name) {
+        (Some(path), Some(name))
+            if is_receipt_of(&path, name) || removal_marker(install_dir).is_some() =>
+        {
+            file::remove_file(path)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The key of the marker [`void_receipt`] writes in place of a receipt.
+const REMOVING: &str = "removing";
+
+/// The marker of an installation whose removal has begun.
+fn removal_marker(install_dir: &Path) -> Option<toml::Table> {
+    let body = std::fs::read_to_string(receipt_path(install_dir)?).ok()?;
+    let table: toml::Table = toml::from_str(&body).ok()?;
+    (table.get(REMOVING).and_then(|v| v.as_bool()) == Some(true)).then_some(table)
+}
+
+/// The spelling an installation was requested with, including one whose removal
+/// has begun.
+pub(crate) fn requested_as(install_dir: &Path) -> Option<String> {
+    match removal_marker(install_dir) {
+        Some(marker) => Some(marker.get("requested_as")?.as_str()?.to_string()),
+        None => read_receipt(install_dir)?.requested_as,
+    }
+}
+
+/// Replace the receipt of an installation about to be deleted with a marker.
+/// One that cannot be deleted in full then reads as incomplete, whatever is left
+/// inside it, and is still listed, so deleting it can be tried again. The marker
+/// keeps `requested_as`, which tells whose installation it is.
+/// [`drop_receipt`] takes it away.
+pub(crate) fn void_receipt(install_dir: &Path) -> Result<()> {
+    let Some(path) = receipt_path(install_dir) else {
+        return Ok(());
+    };
+    let mut marker = toml::Table::new();
+    if let Some(short) = requested_as(install_dir) {
+        marker.insert("requested_as".into(), short.into());
+    }
+    marker.insert(REMOVING.into(), true.into());
+    write_file(&path, toml::to_string(&marker)?)
+}
+
+/// Remove the catalog's receipt of a deleted installation, whatever is in it.
+pub(crate) fn drop_receipt(install_dir: &Path) -> Result<()> {
+    match receipt_path(install_dir) {
+        Some(path) if path.symlink_metadata().is_ok() => file::remove_file(path),
+        _ => Ok(()),
+    }
+}
+
+/// Remove every receipt of `install_dir`, so the installation reads as
+/// incomplete.
+pub(crate) fn remove_receipt(install_dir: &Path) -> Result<()> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    // Inside first: a removal marker stays for as long as that receipt does.
+    // The catalog's goes even when that one cannot.
+    let inside = install_dir.join(RECEIPT_FILE);
+    let removed = match inside.symlink_metadata() {
+        Ok(_) => file::remove_file(inside),
+        Err(_) => Ok(()),
+    };
+    forget_receipt(install_dir)?;
+    removed
 }
 
 #[cfg(test)]
@@ -606,6 +749,83 @@ mod tests {
         assert_eq!(catalog.lookup(&id).unwrap().dir, record.dir);
         // Allocation finds the surviving installation instead of extending.
         assert_eq!(catalog.allocate(&id).unwrap().dir, record.dir);
+    }
+
+    #[test]
+    fn the_receipt_is_kept_outside_the_installation() {
+        let (_tmp, catalog) = catalog();
+        let record = catalog
+            .allocate(&identity("aqua:FiloSottile/age", "1.2.1"))
+            .unwrap();
+        let dir = catalog.install_dir(&record);
+        std::fs::create_dir_all(&dir).unwrap();
+        let receipt = Receipt {
+            record,
+            requested_as: None,
+            mise_version: None,
+        };
+        let inside = dir.join(RECEIPT_FILE);
+
+        // one an older mise wrote inside is read, and moves out when rewritten
+        std::fs::write(&inside, toml::to_string(&receipt).unwrap()).unwrap();
+        assert!(has_receipt(&dir));
+        let found = read_receipt(&dir).unwrap();
+        write_receipt(&dir, &found).unwrap();
+        assert!(!inside.exists());
+        assert!(has_receipt(&dir) && !receipt_hidden(&dir));
+
+        // a blanked one still lists the installation but not as complete
+        let aliased = Receipt {
+            requested_as: Some("my-age".into()),
+            ..found.clone()
+        };
+        write_receipt(&dir, &aliased).unwrap();
+        // twice: a retried removal marks an installation already marked
+        void_receipt(&dir).unwrap();
+        void_receipt(&dir).unwrap();
+        assert!(has_receipt(&dir) && read_receipt(&dir).is_none());
+        assert_eq!(requested_as(&dir).as_deref(), Some("my-age"));
+        // a receipt left inside, as when it could not be deleted, does not count
+        std::fs::write(&inside, toml::to_string(&aliased).unwrap()).unwrap();
+        assert!(read_receipt(&dir).is_none());
+        forget_receipt(&dir).unwrap();
+        assert!(read_receipt(&dir).is_none(), "the marker has to stay");
+        std::fs::write(&inside, "unparsable").unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(has_receipt(&dir), "the marker has to stay");
+        remove_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        void_receipt(&dir).unwrap();
+        std::fs::write(&inside, toml::to_string(&aliased).unwrap()).unwrap();
+        std::fs::remove_file(&inside).unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        remove_receipt(&dir).unwrap();
+        write_receipt(&dir, &aliased).unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        assert!(remove_receipt(&dir).is_err());
+        assert!(
+            read_receipt(&dir).is_none(),
+            "the catalog's goes regardless"
+        );
+        std::fs::remove_dir(&inside).unwrap();
+        drop_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        write_receipt(&dir, &found).unwrap();
+
+        // the catalog's receipt does not stand for a directory that is gone,
+        // and is forgotten before anything is installed there again
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        forget_receipt(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(read_receipt(&dir).is_none());
+
+        // a file there that is not this directory's receipt is left alone
+        let foreign = receipt_path(&dir).unwrap();
+        std::fs::write(&foreign, "not a receipt").unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(foreign.exists());
     }
 
     #[test]
