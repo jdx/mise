@@ -325,3 +325,36 @@ entry all $'path = "skills/*"\nref = "main"'
 assert_succeed "mise install"
 skill pdf '---\nname: pdf\ndescription: Grouped.\n---\n'
 assert_contains "mise skills upgrade 2>&1" 'skill pdf: upstream changed `description`'
+
+# A shared lockfile can hold a skill at several refs without saying whose each
+# is, so a rewritten `ref` is compared with none of them rather than another's.
+skill pdf '---\nname: pdf\ndescription: Shared.\n---\n'
+git -C "$repo" branch third
+git -C "$repo" checkout -q -b aaa
+skill pdf '---\nname: pdf\ndescription: Theirs.\n---\n'
+git -C "$repo" checkout -q main
+mkdir -p ../refs/packages/a ../refs/packages/b
+cp ../monorepo/mise.toml ../refs/
+cd ../refs || exit 1
+declare_pdf() {
+  printf '[skills.pdf]\nsource = "git::file://%s"\nref = "%s"\nfrontmatter = { description = "Mine." }\n' "$repo" "$2" >"packages/$1/mise.toml"
+}
+declare_pdf a main
+declare_pdf b aaa
+assert_succeed "mise lock"
+declare_pdf a third
+mise lock >lock.log 2>&1
+assert_not_contains "cat lock.log" "upstream changed"
+
+# A skill the directory only now holds can already be another project's own, so
+# that project is told what the upgrade changes.
+mkdir -p ../joins/packages/a ../joins/packages/b
+cp ../monorepo/mise.toml ../joins/
+cd ../joins || exit 1
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+skill late '---\nname: late\ndescription: First.\n---\n'
+printf '[skills.late]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { description = "Mine." }\n' "$repo" >packages/b/mise.toml
+assert_succeed "mise lock"
+skill late '---\nname: late\ndescription: Second.\n---\n'
+assert_contains "cd packages/a && mise skills upgrade 2>&1" 'skill late: upstream changed `description`'

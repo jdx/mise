@@ -427,7 +427,7 @@ impl Declaration {
 
     /// Where the skill stood before a run that moves it. A `version` or `ref`
     /// that was just rewritten, as by `--bump`, has no entry or record of its
-    /// own, so the name's other entry for the same directory is read.
+    /// own, so the name's entry for the same directory is read.
     fn previous(&self) -> Option<Pin> {
         let pin = |locked: &LockedSkill| Pin {
             commit: locked.commit.clone(),
@@ -437,6 +437,8 @@ impl Declaration {
             return Some(pin(locked));
         }
         let path = self.path();
+        // A shared lockfile may hold the skill at several refs or versions, and
+        // does not say whose each is. Only entries that agree are believed.
         let entry = self
             .lockfile
             .as_deref()
@@ -444,10 +446,13 @@ impl Declaration {
             .and_then(|lockfile| {
                 lockfile
                     .locked_skills()
-                    .find(|(name, entry)| {
+                    .filter(|(name, entry)| {
                         *name == self.name && entry.source == self.decl.source && entry.path == path
                     })
                     .map(|(_, entry)| pin(entry))
+                    .unique_by(|pin| pin.commit.clone())
+                    .exactly_one()
+                    .ok()
             });
         // a member's own pin is where its group is going
         entry.or_else(|| self.resolved().filter(|_| self.member.is_none()))
@@ -2551,10 +2556,6 @@ async fn upgrade_group(
     // compared once everything has moved
     let mut altered = vec![];
     for member in needed.chain(&hidden) {
-        let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
-        let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
-            .await
-            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
         // Those declared on their own or taken from the directory share the
         // entry, in whichever project. Each needs its own copy at the new
         // commit, and its changes must apply before anything moves. One that
@@ -2568,19 +2569,32 @@ async fn upgrade_group(
                         .zip(d.lockfile.as_deref())
                         .is_some_and(|(a, b)| lockfile::same_file_path(a, b)))
         });
-        for own in alike.unique_by(|d| &d.config) {
+        let alike = alike.unique_by(|d| &d.config).collect_vec();
+        let previous = alike
+            .iter()
+            .map(|own| {
+                let known = before.as_ref().is_some_and(|b| b.contains(&own.name));
+                // A skill new to the group has no commit of its own to compare.
+                // One declared on its own, or already locked, does.
+                let previous = own
+                    .previous()
+                    .filter(|_| own.member.is_none() || own.locked.is_some() || known)
+                    .or_else(|| current.clone().filter(|_| known));
+                ((*own).clone(), previous)
+            })
+            .collect_vec();
+        altered.extend(previous);
+        let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
+        let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
+            .await
+            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        for own in &alike {
             let built = own
                 .stored(&fetched.pin)
                 .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
                 .and_then(|files| own.alter(files, pr.as_ref()));
             built
                 .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-            // a skill new to the group has no commit of its own to compare
-            let previous = own
-                .previous()
-                .or_else(|| current.clone())
-                .filter(|_| before.as_ref().is_some_and(|b| b.contains(&own.name)));
-            altered.push((own.clone(), previous));
         }
         let entry = (member.name.as_str(), member.lock_entry(&fetched));
         match member.maintained_lockfile(config) {
