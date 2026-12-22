@@ -234,6 +234,10 @@ impl SystemPackageManager for AurManager {
         runner.raw(true).execute()
     }
 
+    fn upgrade_declined(&self) -> bool {
+        super::pacman::upgrade_declined()
+    }
+
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         let pkgs = resolve_foreign_packages(pkgs)
             .await?

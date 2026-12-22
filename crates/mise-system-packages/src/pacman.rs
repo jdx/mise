@@ -53,8 +53,19 @@ fn full_upgrade_args() -> Vec<String> {
     vec!["-Syu".to_string(), "--noconfirm".to_string()]
 }
 
-/// Set once the run has upgraded the system (`true`) or been told not to.
-static UPGRADE: OnceLock<bool> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SystemUpgrade {
+    Done,
+    Declined,
+    Failed,
+}
+
+/// How this run's one system upgrade went, once it has been tried.
+static UPGRADE: OnceLock<SystemUpgrade> = OnceLock::new();
+
+pub(super) fn upgrade_declined() -> bool {
+    UPGRADE.get() == Some(&SystemUpgrade::Declined)
+}
 
 /// `pacman -Syu`, at most once per run: `pacman` and `aur`, and the install
 /// and upgrade passes of `mise bootstrap --upgrade`, all share one upgrade.
@@ -62,23 +73,28 @@ static UPGRADE: OnceLock<bool> = OnceLock::new();
 /// An attended run asks first, whichever manager gets here: the package prompt
 /// names only that manager's packages. A declined upgrade stays declined for
 /// the run, and the packages install against the databases already on disk.
+/// A failed upgrade is not retried, and fails every later caller.
 pub(super) fn full_upgrade(opts: &InstallOpts) -> Result<()> {
-    if UPGRADE.get().is_some() {
-        return Ok(());
+    match UPGRADE.get() {
+        Some(SystemUpgrade::Failed) => bail!("pacman -Syu already failed in this run"),
+        Some(_) => return Ok(()),
+        None => {}
     }
-    let mut upgraded = true;
+    let mut outcome = SystemUpgrade::Done;
     let args = full_upgrade_args();
     if opts.dry_run {
         miseprintln!("{}", sudo::argv("pacman", &args).join(" "));
     } else if !opts.ask
         || mise_ui::prompt::confirm("pacman: upgrade the whole system (pacman -Syu)?")?.is_yes()
     {
-        sudo::run("pacman", &args, &[])?;
+        sudo::run("pacman", &args, &[]).inspect_err(|_| {
+            let _ = UPGRADE.set(SystemUpgrade::Failed);
+        })?;
     } else {
         info!("pacman: system upgrade skipped");
-        upgraded = false;
+        outcome = SystemUpgrade::Declined;
     }
-    let _ = UPGRADE.set(upgraded);
+    let _ = UPGRADE.set(outcome);
     Ok(())
 }
 
@@ -589,7 +605,7 @@ impl SystemPackageManager for PacmanManager {
     }
 
     fn upgrade_declined(&self) -> bool {
-        UPGRADE.get() == Some(&false)
+        upgrade_declined()
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {

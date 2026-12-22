@@ -69,3 +69,16 @@ assert "grep -c -- '-Syu --noconfirm' out" "1"
 assert_not_contains "cat out" "--needed"
 assert_not_contains "cat out" "--refresh"
 assert_contains "cat out" "yay -S --aur --noconfirm"
+
+# a failed upgrade is not retried for the next manager, which installs nothing
+sed -i 's/^case "\$1" in$/case "$1" in\n-Syu)\n\techo run >>syu.log\n\texit 1\n\t;;/' fakebin/pacman
+printf '#!/bin/sh\ntouch yay.log\n' >fakebin/yay
+cat <<'SH' >fakebin/sudo
+#!/bin/sh
+while [ "${1#-}" != "$1" ]; do shift; done
+[ $# -eq 0 ] || exec "$@"
+SH
+chmod +x fakebin/sudo
+assert_fail "mise bootstrap packages upgrade --yes"
+assert "grep -c run syu.log" "1"
+assert_fail "test -e yay.log"
