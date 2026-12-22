@@ -221,6 +221,10 @@ pub struct State {
     /// dropped a name had it last.
     #[serde(default)]
     pub declared_at: BTreeMap<String, u64>,
+    /// The daemon names of the last registration that succeeded. The generated
+    /// file cannot say: a failed registration writes it too.
+    #[serde(default)]
+    pub declared: BTreeSet<String>,
     /// Databases on shared server providers that mise named after this root.
     /// Kept, like `ids`, after the configuration stops using them, so
     /// `mise daemons prune` can drop them once the root is deleted.
@@ -294,17 +298,22 @@ fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
         })
 }
 
-/// The [`State::declared_at`] of a registration declaring `declared`, after one
-/// that declared `before`.
+/// The [`State::declared_at`] of a registration declaring `declared`, after
+/// `previous`. `moved` says the namespace changed, so the old dates say nothing
+/// about the new IDs.
 fn date_declarations(
-    previous: &BTreeMap<String, u64>,
-    before: &BTreeSet<String>,
+    previous: &State,
+    moved: bool,
     declared: &BTreeSet<String>,
     now: u64,
 ) -> BTreeMap<String, u64> {
-    let mut dated = previous.clone();
+    let mut dated = if moved {
+        BTreeMap::new()
+    } else {
+        previous.declared_at.clone()
+    };
     for name in declared {
-        if !before.contains(name) || !dated.contains_key(name) {
+        if !previous.declared.contains(name) || !dated.contains_key(name) {
             dated.insert(name.clone(), now);
         }
     }
@@ -890,6 +899,7 @@ impl Runtime {
         // entries cost nothing because a conflict is only reported once the
         // daemon holding the port answers as running.
         let ports = carry_port_claims(&previous.ports, set);
+        let declared: BTreeSet<String> = set.daemons.values().map(|d| d.name.clone()).collect();
         let mut state = State {
             // Canonical, like the directory this state lives in: recording an
             // alias against a directory named for its target leaves a record
@@ -934,13 +944,14 @@ impl Runtime {
             named_depends_for: previous.named_depends_for.clone(),
             named_depends: previous.named_depends,
             declared_at: date_declarations(
-                &previous.declared_at,
-                &declared_names(&state_dir(root)).unwrap_or_default(),
-                &set.daemons.values().map(|d| d.name.clone()).collect(),
+                &previous,
+                changed,
+                &declared,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |since| since.as_nanos() as u64),
             ),
+            declared,
             resources: previous.resources.clone(),
         };
         for owned in super::providers::owned_resources(root, set) {
@@ -1743,14 +1754,20 @@ mod tests {
 
     #[test]
     fn a_name_is_dated_from_when_it_was_last_declared() {
-        let previous = [("db".to_string(), 1), ("web".to_string(), 1)].into();
         let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-        let dated = date_declarations(&previous, &names(&["db"]), &names(&["db", "web"]), 2);
+        let previous = State {
+            declared_at: [("db".to_string(), 1), ("web".to_string(), 1)].into(),
+            declared: names(&["db"]),
+            ..State::default()
+        };
+        let dated = date_declarations(&previous, false, &names(&["db", "web"]), 2);
         assert_eq!(dated["db"], 1, "declared all along");
+        // Also after a failed registration, which saved no state.
         assert_eq!(dated["web"], 2, "declared again");
-        // A dropped name keeps its date.
-        let dated = date_declarations(&dated, &names(&["db", "web"]), &names(&[]), 3);
-        assert_eq!(dated["web"], 2);
+        let dated = date_declarations(&previous, false, &names(&[]), 3);
+        assert_eq!(dated["web"], 1, "a dropped name keeps its date");
+        let dated = date_declarations(&previous, true, &names(&["db"]), 4);
+        assert_eq!(dated, [("db".to_string(), 4)].into());
     }
 
     #[test]
