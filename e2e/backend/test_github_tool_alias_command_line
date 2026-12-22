@@ -7,14 +7,21 @@ export MISE_GPG_VERIFY=false
 # writes before installing. The test harness runs with `merge`.
 export MISE_LOCKFILE_MODE=generate
 
-cat <<EOF >mise.toml
+# `mise use` adds a `[tools]` entry, which would supply the options to the
+# commands after it, so each starts from the alias alone.
+alias_only() {
+  cat <<EOF >mise.toml
 [tool_alias]
 kz = "github:jdx/tiny[rename_exe=my-tiny]"
 EOF
+}
 
-# `mise use` goes first, while no `[tools]` lists the tool.
+alias_only
 assert_succeed "mise use kz@1.0.0"
 assert "ls '$MISE_DATA_DIR/installs/kz/1.0.0/bin'" "my-tiny"
 
+alias_only
 assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-tiny"
+
+alias_only
 assert_contains "mise x kz@1.1.0 -- my-tiny" "tiny v1.1.0"
