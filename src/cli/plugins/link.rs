@@ -4,8 +4,9 @@ use color_eyre::eyre::{Result, eyre};
 use console::style;
 use path_absolutize::Absolutize;
 
-use crate::backend::unalias_backend;
+use crate::backend::{tool_directory_name, unalias_backend};
 use crate::file::{make_symlink, remove_all};
+use crate::plugins::lock_plugin;
 use crate::{dirs, file};
 
 /// Link a local plugin directory into mise for development
@@ -60,6 +61,9 @@ impl PluginsLink {
         let name = name.as_ref();
         let path = path.absolutize()?;
         let symlink = dirs::PLUGINS.join(name);
+        // Waits for a reinstall, which briefly leaves the name free and would
+        // remove a link made in the meantime if it failed.
+        let _lock = lock_plugin(&dirs::PLUGINS.join(tool_directory_name(name))).await?;
         if symlink.exists() {
             if self.force {
                 remove_all(&symlink)?;

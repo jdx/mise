@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 use heck::ToKebabCase;
 
 use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
-use crate::config::Config;
+use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
 use crate::plugins::{
-    PluginDrift, PluginTable, PluginType, SetAsidePlugin, lock_plugin, plugin_drift,
-    with_plugin_lock,
+    PluginDrift, PluginTable, PluginType, SetAsidePlugin, check_manifest, lock_plugin,
+    plugin_drift, with_plugin_lock,
 };
 use crate::system;
 use crate::system::history::OperationScope;
@@ -220,12 +220,16 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
         }
         _ => None,
     };
+    // The installer refuses in safe mode; don't move the plugin just for that.
+    Settings::ensure_not_safe("installing plugins")?;
     let old = SetAsidePlugin::new(name)?;
     let installed = install().await.and_then(|()| {
-        if let Some((kind, label)) = kind
-            && PluginType::from_plugin_path(&plugin_path) != Some(kind)
-        {
-            bail!("the new source of plugin {name} is not a {label} plugin");
+        if let Some((kind, label)) = kind {
+            if PluginType::from_plugin_path(&plugin_path) != Some(kind) {
+                bail!("the new source of plugin {name} is not a {label} plugin");
+            }
+            check_manifest(&plugin_path)
+                .wrap_err_with(|| format!("the new source of plugin {name} can't be loaded"))?;
         }
         Ok(())
     });

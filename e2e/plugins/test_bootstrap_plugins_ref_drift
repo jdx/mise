@@ -41,6 +41,14 @@ for dir in . sub; do
 done
 commit v4
 git -C "$plugin_repo" tag settings
+# And a package plugin whose manifest doesn't parse.
+git -C "$plugin_repo" checkout -q v2 -- .
+for dir in . sub; do
+  rm "$plugin_repo/$dir/hooks/settings_read.lua" "$plugin_repo/$dir/hooks/settings_write.lua"
+  echo 'not toml' >"$plugin_repo/$dir/mise.plugin.toml"
+done
+commit v5
+git -C "$plugin_repo" tag broken
 
 # git:: subdirectory sources only accept https/ssh URLs, so point one at the
 # local fixture.
@@ -93,7 +101,18 @@ for source in "git::$remote//sub?ref=" "file://$plugin_repo#"; do
     assert_succeed "test -f '$plugin/hooks/package_install.lua'"
   done
 
+  pin "${source}broken"
+  assert_fail_contains "mise bootstrap plugins apply 2>&1" "can't be loaded"
+  assert "$head_sha" "$v2_sha"
+
   pin "${source}v1"
+  # Safe mode refuses to install, and leaves the plugin where it is. It only
+  # reads global config.
+  mkdir -p "$MISE_CONFIG_DIR"
+  cp mise.toml "$MISE_CONFIG_DIR/config.toml"
+  assert_fail_contains "MISE_SAFE=1 mise bootstrap plugins apply 2>&1" "safe mode"
+  assert "$head_sha" "$v2_sha"
+  rm "$MISE_CONFIG_DIR/config.toml"
   mise bootstrap plugins apply
   assert "$head_sha" "$v1_sha"
   assert_not_contains "mise doctor 2>&1 || true" "plugin pinned"

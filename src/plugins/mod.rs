@@ -754,6 +754,12 @@ pub async fn with_plugin_lock<F: std::future::Future>(
     LOCKED_PLUGIN.scope(plugin_path, install).await
 }
 
+/// Fails if the package and settings loaders couldn't parse the plugin's
+/// `mise.plugin.toml`.
+pub fn check_manifest(plugin_path: &Path) -> Result<()> {
+    mise_plugin_toml::MisePluginToml::from_file(&plugin_path.join("mise.plugin.toml")).map(drop)
+}
+
 /// An installed git plugin moved out of the way while its replacement is
 /// installed. Dropping it puts the old plugin back, so neither a ref that can't
 /// be fetched nor an interrupted install costs the working one. Call
