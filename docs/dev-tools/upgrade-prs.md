@@ -246,33 +246,33 @@ every `mise upgrade --pr` and `mise deps upgrade --pr` branch.
 
 ## Rebase a pull request
 
-Each pull request mise opens has a box in its description. Ticking it has the
-workflow redo that pull request from the latest base branch, replacing any
-commits pushed to its branch. See
+mise comments a box on each pull request it opens. Ticking it has the workflow
+redo that pull request from the latest base branch, replacing any commits
+pushed to its branch, also while it has merge conflicts. See
 [Rebasing a pull request](/dev-tools/mise-lock.html#rebasing-upgrade-pull-requests).
 
 ## Coming from Renovate
 
-| Renovate                                 | mise                                                                                                               |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                               |
-| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                   |
-| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                        |
-| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools` |
-| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions and images               |
-| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                      |
-| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                               |
-| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                 |
-| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                               |
-| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                           |
-| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                        |
-| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
-| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as `"chore(deps): {{ summary }}"` (the default)                                             |
-| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
-| `automerge`                              | `automerge = true`, for all groups or per group; a split-off breaking update is never merged automatically         |
-| The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
-| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)       |
-| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
+| Renovate                                 | mise                                                                                                                                   |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                   |
+| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                       |
+| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                            |
+| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools`                     |
+| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions and images                                   |
+| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                          |
+| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                   |
+| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                     |
+| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                                                   |
+| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                               |
+| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                                            |
+| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                              |
+| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as `"chore(deps): {{ summary }}"` (the default)                                                                 |
+| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                           |
+| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; a split-off breaking update is never merged automatically |
+| The rebase checkbox                      | The rebase box mise comments on each pull request                                                                                      |
+| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)                           |
+| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                    |
 
 ## Coming from Dependabot
 
@@ -305,10 +305,3 @@ commits pushed to its branch. See
   that one for review.
 - There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
   what each group would open.
-- GitHub starts no workflow for a pull request with merge conflicts, so its
-  rebase box does nothing until the next scheduled run, which rebuilds it from
-  the latest base. A scheduled run leaves alone a branch with commits mise did
-  not make, so if you pushed to a conflicted pull request, delete its branch,
-  or push a commit that resolves the conflict and then tick the box, to let
-  mise rebuild it. Either way mise replaces your commits, the resolution
-  included, so keep anything you need from them elsewhere first.

@@ -29,6 +29,9 @@ import urllib.parse
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
+# Pull request comments. Their writes are logged apart from the rest.
+COMMENTS = []
+BOT = {"login": "mise-bot", "type": "Bot"}
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
 GRAPHQL = "/api/graphql"
@@ -50,7 +53,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def record(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length)) if length else None
-        with open(LOG, "a") as f:
+        box = self.path.startswith(ISSUES + "comments/") or (
+            self.path.startswith(ISSUES) and body and "mise rebase" in body.get("body", "")
+        )
+        with open(LOG + ".box" if box else LOG, "a") as f:
             f.write(json.dumps({"method": self.command, "path": self.path, "body": body}) + "\n")
         return body
 
@@ -96,6 +102,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         self.record()
+        if self.path.startswith(ISSUES):
+            path, _, query = self.path.partition("?")
+            number = path[len(ISSUES):].split("/")
+            if number[0] == "comments":
+                return self.send(200, COMMENTS[int(number[1]) - 1])
+            first = urllib.parse.parse_qs(query).get("page", ["1"])[0] == "1"
+            return self.send(200, [c for c in COMMENTS if first and c["number"] == int(number[0])])
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
@@ -147,7 +160,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.git()
         body = self.record()
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
-            return self.send(201, {"body": body["body"]})
+            comment = {
+                "id": len(COMMENTS) + 1,
+                "number": int(self.path[len(ISSUES):].split("/")[0]),
+                "body": body["body"],
+                "user": BOT,
+            }
+            COMMENTS.append(comment)
+            return self.send(201, comment)
         if self.path == GRAPHQL:
             # An Enterprise Server's GraphQL endpoint needs the token too.
             if self.headers.get("Authorization") != "Bearer test-token":
@@ -183,7 +203,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open", base={"ref": body["base"]}, node_id=f"PR_{number}")
+        pull = dict(body, number=number, state="open", user=BOT, base={"ref": body["base"]}, node_id=f"PR_{number}")
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -191,6 +211,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self):
         body = self.record()
         number = int(self.path.rsplit("/", 1)[1])
+        if self.path.startswith(ISSUES + "comments/"):
+            COMMENTS[number - 1].update(body)
+            return self.send(200, COMMENTS[number - 1])
         PULLS[number - 1].update(body)
         self.send(200, PULLS[number - 1])
 PY
@@ -306,25 +329,34 @@ assert "grep -c '\"POST\"' \"$API_LOG\"" "3"
 
 # A ticked rebase box runs only the group its branch belongs to, here or in
 # its dir, and unticks the box.
-tick() {
-  python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
+# The rebase box mise commented on a pull request, and ticking it.
+cat >../box.py <<BOX
 import json, sys, urllib.request
-url = sys.argv[1]
-body = json.load(urllib.request.urlopen(url))["body"]
-body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
-req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
+api = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues"
+number, action = sys.argv[1], sys.argv[2]
+comments = json.load(urllib.request.urlopen(api + "/" + number + "/comments"))
+(comment,) = [c for c in comments if "<!-- mise rebase -->" in c["body"]]
+body = comment["body"]
+if action == "show":
+    print(body)
+    sys.exit()
+if action == "tick":
+    body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
+else:
+    body += "edited during the run"
+req = urllib.request.Request(api + "/comments/" + str(comment["id"]), json.dumps({"body": body}).encode(), method="PATCH")
 urllib.request.urlopen(req)
-TICK
-}
+BOX
+tick() { python3 ../box.py "$1" tick; }
 assert_fail "mise upgrade --pr --pr-rebase 2 --group hex"
 assert_fail_contains "mise upgrade --pr --pr-rebase 2" "does not have its rebase box ticked"
 tick 2
 assert "mise upgrade --pr --pr-rebase 2" "https://github.example/acme/app/pull/2"
-assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '- [ ] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 2 show" '- [ ] <!-- mise rebase -->'
 tick 3
 assert_contains "mise upgrade --pr --pr-rebase 3" "https://github.example/acme/app/pull/3"
 assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '"/api/v3/repos/acme/app/pulls/3"'
-assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '- [ ] <!-- mise rebase -->'
+assert_contains "python3 ../box.py 3 show" '- [ ] <!-- mise rebase -->'
 assert "grep -c '\"POST\"' \"$API_LOG\"" "3"
 assert_empty "git status --porcelain"
 
