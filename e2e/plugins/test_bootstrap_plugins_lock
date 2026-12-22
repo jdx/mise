@@ -49,10 +49,13 @@ assert_contains "cat mise.lock" "lockfile_version = 8"
 pin v1
 printf '[tools]\ntiny = "1"\n' >>mise.toml
 mise install
-mise lock
-mise lock --bump
-assert_contains "cat mise.lock" "[[tools.tiny]]"
-assert_contains "cat mise.lock" "commit = \"$v1_sha\""
+# The harness runs in merge mode; `generate`, the default, rebuilds the file.
+for mode in merge generate; do
+  MISE_LOCKFILE_MODE=$mode mise lock
+  MISE_LOCKFILE_MODE=$mode mise lock --bump
+  assert_contains "cat mise.lock" "[[tools.tiny]]"
+  assert_contains "cat mise.lock" "commit = \"$v1_sha\""
+done
 pin v1
 
 # A tag moved upstream doesn't move the plugin, installed or not.
