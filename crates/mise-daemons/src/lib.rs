@@ -818,7 +818,16 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 }
             }
             for (root, name, namespace) in &declared {
-                if root.as_path() == ancestor && set.namespaces.get(&daemon.root) != Some(namespace)
+                // A nearer project's group claims the word, as in `resolve_bare`.
+                if root.as_path() == ancestor
+                    && set.namespaces.get(&daemon.root) != Some(namespace)
+                    && !daemon
+                        .root
+                        .ancestors()
+                        .take_while(|nearer| *nearer != ancestor)
+                        .any(|nearer| {
+                            group_declarations.contains_key(&(nearer.to_path_buf(), name.clone()))
+                        })
                 {
                     reach
                         .entry(name.clone())
@@ -3181,6 +3190,19 @@ mod tests {
         assert_eq!(set.daemons["web"].table["depends"][0].as_str(), Some("db"));
         let starting = set.with_dependencies(&["api".to_string()]);
         assert!(starting.daemons.contains_key("db"));
+    }
+
+    #[test]
+    fn depends_does_not_reach_past_a_nearer_group_of_the_same_name() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n[daemons.cache]\nrun = 'exec cache'\n[daemon_groups]\ndb = ['cache']\n",
+            ),
+            ("/mono/mise.toml", "[daemons.db]\nrun = 'exec db'\n"),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
     }
 
     #[test]
