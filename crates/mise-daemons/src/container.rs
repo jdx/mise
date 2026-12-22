@@ -974,11 +974,13 @@ fn check_shell_image(
     text: &str,
     vars: &IndexMap<String, String>,
 ) -> Result<()> {
+    // The characters of a reference, whose registry may be a bracketed IPv6 address.
+    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
+    });
     if IMAGE_VARIABLE.is_match(text)
         && let Some(image) = vars.get("image")
-        && !image
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/:@".contains(c))
+        && !REFERENCE.is_match(image)
     {
         bail!(
             "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, which has characters a shell would read as syntax"
@@ -1047,6 +1049,15 @@ fn substitute(value: &mut toml::Value, vars: &IndexMap<String, String>) {
 fn substitute_str(text: &mut String, vars: &IndexMap<String, String>) {
     static VARIABLE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap());
+    static QUOTED_RUNTIME: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#""\{\{\s*runtime\s*\}\}""#).unwrap());
+    // On Windows a runtime with a space comes quoted, and quoting it again, as
+    // Unix needs, would end the quotes. The written pair is the one to keep.
+    if let Some(runtime) = vars.get("runtime").filter(|r| r.starts_with('"')) {
+        *text = QUOTED_RUNTIME
+            .replace_all(text, regex::NoExpand(runtime))
+            .into_owned();
+    }
     *text = VARIABLE
         .replace_all(text, |caps: &regex::Captures<'_>| {
             vars.get(&caps[1])
@@ -1580,5 +1591,19 @@ mod tests {
         vars.insert("image".into(), "ghcr.io/a/b_c:1.2@sha256:ab".into());
         render_init("db", &mut steps, &vars).unwrap();
         assert_eq!(steps[0], "docker pull ghcr.io/a/b_c:1.2@sha256:ab");
+
+        vars.insert("image".into(), "[::1]:5000/team/db:3".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], "docker pull [::1]:5000/team/db:3");
+
+        // A runtime that comes quoted, as on Windows, is not quoted twice.
+        vars.insert("runtime".into(), "\"C:\\a b\\docker.exe\"".into());
+        let mut steps = vec!["\"{{ runtime }}\" ps && {{ runtime }} ls".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(
+            steps[0],
+            "\"C:\\a b\\docker.exe\" ps && \"C:\\a b\\docker.exe\" ls"
+        );
     }
 }
