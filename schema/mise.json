@@ -13878,6 +13878,127 @@
               "extends": {
                 "type": "string",
                 "description": "Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key."
+              },
+              "run": {
+                "type": "string",
+                "description": "Shell command for the daemon's long-running process."
+              },
+              "task": {
+                "type": "string",
+                "description": "mise task run as this daemon's long-running process"
+              },
+              "args": {
+                "type": "array",
+                "description": "arguments passed to the task after `--`",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "preset": {
+                "type": "string",
+                "description": "Service preset that supplies the daemon's command, port and data directory.",
+                "enum": ["cockroachdb", "nats", "postgres", "redis", "spicedb"]
+              },
+              "image": {
+                "type": "string",
+                "description": "Container image the daemon runs with Docker, Podman or wslc.",
+                "minLength": 1
+              },
+              "runtime": {
+                "type": "string",
+                "description": "Docker, Podman or wslc (Windows only), or `auto`.",
+                "enum": ["auto", "docker", "podman", "wslc"]
+              },
+              "command": {
+                "description": "The command and arguments the container runs in place of the image's default: shell text, or an argument array.",
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "init": {
+                "$ref": "#/$defs/daemon_init"
+              },
+              "mise": {
+                "type": "boolean",
+                "description": "false runs the daemon's setup steps and probes without the project's tool environment."
+              },
+              "port": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/daemon_port"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Pitchfork's structured port configuration, forwarded verbatim.",
+                    "not": {
+                      "required": ["auto"]
+                    }
+                  },
+                  {
+                    "type": "array",
+                    "description": "Ports the daemon is expected to listen on, forwarded to pitchfork verbatim.",
+                    "items": {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 0
+                    }
+                  }
+                ]
+              },
+              "container_port": {
+                "type": "integer",
+                "description": "Port the container listens on for `port`.",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "volumes": {
+                "type": "array",
+                "description": "Volumes as `source:target[:options]`.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "data_mount": {
+                "type": "string",
+                "description": "Path inside the container where a host data directory is mounted.",
+                "pattern": "^/"
+              },
+              "data_dir": {
+                "type": "string",
+                "description": "Data directory, relative to the declaring project root or absolute.",
+                "minLength": 1
+              },
+              "runtime_args": {
+                "type": "array",
+                "description": "Extra arguments for `<runtime> run`.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "proxy": {
+                "$ref": "#/$defs/daemon_proxy"
+              },
+              "proxy_tls": {
+                "$ref": "#/$defs/daemon_proxy_tls"
+              },
+              "proxy_idle_timeout": {
+                "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "url": {
+                "type": "string",
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon declared in the repository's main checkout."
               }
             },
             "required": ["extends"],

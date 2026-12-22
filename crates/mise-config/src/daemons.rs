@@ -194,7 +194,7 @@ pub enum DaemonDecl {
     Container(Box<DaemonContainerDecl>),
     Project(DaemonProjectDecl),
     Provider(DaemonProviderRefDecl),
-    Extends(DaemonExtendsDecl),
+    Extends(Box<DaemonExtendsDecl>),
 }
 
 /// A daemon that inherits the keys of a `[daemon_templates]` entry.
@@ -210,6 +210,56 @@ pub enum DaemonDecl {
 pub struct DaemonExtendsDecl {
     /// Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key.
     pub extends: String,
+    // Keys that replace the template's. Which kind of daemon results is only
+    // known after merging, so each takes its widest shape and none is required.
+    /// Shell command for the daemon's long-running process.
+    pub run: Option<String>,
+    /// mise task run as this daemon's long-running process
+    pub task: Option<String>,
+    /// arguments passed to the task after `--`
+    pub args: Option<Vec<String>>,
+    /// Service preset that supplies the daemon's command, port and data directory.
+    #[serde(default)]
+    #[schemars(schema_with = "preset_names")]
+    pub preset: Option<String>,
+    /// Container image the daemon runs with Docker, Podman or wslc.
+    #[schemars(length(min = 1))]
+    pub image: Option<String>,
+    /// Docker, Podman or wslc (Windows only), or `auto`.
+    pub runtime: Option<DaemonContainerRuntime>,
+    pub command: Option<DaemonContainerCommand>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_init")]
+    pub init: Option<DaemonInit>,
+    /// false runs the daemon's setup steps and probes without the project's tool environment.
+    pub mise: Option<bool>,
+    pub port: Option<DaemonCommandPort>,
+    /// Port the container listens on for `port`.
+    #[schemars(range(min = 1, max = 65535))]
+    pub container_port: Option<u16>,
+    /// Volumes as `source:target[:options]`.
+    pub volumes: Option<Vec<String>>,
+    /// Path inside the container where a host data directory is mounted.
+    #[schemars(regex(pattern = r"^/"))]
+    pub data_mount: Option<String>,
+    /// Data directory, relative to the declaring project root or absolute.
+    #[schemars(length(min = 1))]
+    pub data_dir: Option<String>,
+    /// Extra arguments for `<runtime> run`.
+    pub runtime_args: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy")]
+    pub proxy: Option<DaemonProxy>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_tls")]
+    pub proxy_tls: Option<DaemonProxyTls>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
+    pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`.
+    pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon declared in the repository's main checkout.
+    pub main_checkout: Option<bool>,
 }
 
 // Extra keys are forwarded to pitchfork, so the table is open.

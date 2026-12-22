@@ -949,8 +949,49 @@ static RUNTIME_VARIABLE: std::sync::LazyLock<regex::Regex> =
 /// commands run before the container starts.
 pub fn render_init(steps: &mut [String], vars: &IndexMap<String, String>) {
     for step in steps {
+        // On Unix `runtime` is a shell expansion, which needs quotes where the
+        // step has none, or a path with a space splits. On Windows it comes quoted.
+        if let Some(runtime) = vars.get("runtime").filter(|r| r.starts_with("${")) {
+            quote_unquoted_runtime(step, runtime);
+        }
         substitute_str(step, vars);
     }
+}
+
+/// Replace each `{{ runtime }}` outside quotes with `"<runtime>"`. One inside
+/// quotes is left for [`substitute_str`], since more quotes would end them.
+fn quote_unquoted_runtime(step: &mut String, runtime: &str) {
+    let mut out = String::with_capacity(step.len());
+    let mut quote = None;
+    let mut word_start = true;
+    let mut rest = step.as_str();
+    while let Some(ch) = rest.chars().next() {
+        if quote.is_none()
+            && let Some(found) = RUNTIME_VARIABLE.find(rest).filter(|m| m.start() == 0)
+        {
+            out.push('"');
+            out.push_str(runtime);
+            out.push('"');
+            rest = &rest[found.end()..];
+            word_start = false;
+            continue;
+        }
+        let mut len = ch.len_utf8();
+        match (quote, ch) {
+            (None | Some('"'), '\\') => {
+                len += rest[len..].chars().next().map_or(0, char::len_utf8);
+            }
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some(open), _) if ch == open => quote = None,
+            // A comment, whose apostrophes open nothing.
+            (None, '#') if word_start => len = rest.find('\n').unwrap_or(rest.len()),
+            _ => {}
+        }
+        word_start = quote.is_none() && (ch.is_whitespace() || ";&|(".contains(ch));
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    *step = out;
 }
 
 /// Fill in `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the
@@ -1520,6 +1561,29 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains(" exec mise-proj-abc-db-")
+        );
+    }
+    #[test]
+    fn runtime_in_init_is_quoted_only_outside_quotes() {
+        let runtime = "${MISE_CONTAINER_RUNTIME:-docker}";
+        let vars = IndexMap::from([("runtime".to_string(), runtime.to_string())]);
+        let render = |step: &str| {
+            let mut steps = vec![step.to_string()];
+            render_init(&mut steps, &vars);
+            steps.remove(0)
+        };
+        assert_eq!(
+            render("{{ runtime }} ps && {{runtime}} ls"),
+            format!("\"{runtime}\" ps && \"{runtime}\" ls")
+        );
+        assert_eq!(render("\"{{ runtime }}\" ps"), format!("\"{runtime}\" ps"));
+        assert_eq!(
+            render("sh -c \"{{ runtime }} ps\""),
+            format!("sh -c \"{runtime} ps\"")
+        );
+        assert_eq!(
+            render("echo \\\" # don't\n{{ runtime }} ps"),
+            format!("echo \\\" # don't\n\"{runtime}\" ps")
         );
     }
 }

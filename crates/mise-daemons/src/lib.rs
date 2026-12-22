@@ -316,6 +316,54 @@ fn provider_files(files: &ConfigMap, available: &ConfigMap) -> ConfigMap {
         .collect()
 }
 
+/// The templates the daemons of `files` can see. [`templates::Templates::expand`]
+/// narrows them to each daemon's own project and parents, so all of `available`
+/// goes in. A file outside `available`, such as a tracked config of another
+/// project, brings the trusted config files of its own directory and parents.
+fn templates_among(files: &ConfigMap, available: &ConfigMap) -> templates::Templates {
+    let mut templates = templates::Templates::default();
+    for cf in available.values().rev() {
+        templates.add(cf.as_ref());
+    }
+    let mut seen: std::collections::HashSet<PathBuf> = available.keys().cloned().collect();
+    for (path, cf) in files.iter().rev() {
+        if seen.contains(path) {
+            continue;
+        }
+        let extends = cf
+            .daemon_declarations()
+            .values()
+            .any(|d| matches!(d, Declaration::Definition(table) if table.contains_key("extends")));
+        if extends && !host::safe_mode() {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let hierarchy = hierarchy_config_paths(&root).unwrap_or_else(|err| {
+                debug!("daemon templates above {}: {err:#}", root.display());
+                vec![]
+            });
+            // Lowest precedence first, so `files` keep their place among their neighbors.
+            for other in hierarchy {
+                if !seen.insert(other.clone()) {
+                    continue;
+                }
+                if let Some(cf) = files.get(&other) {
+                    templates.add(cf.as_ref());
+                } else if other.extension().is_some_and(|ext| ext == "toml")
+                    && host::is_path_trusted(&other)
+                {
+                    match host::parse_config_file(&other) {
+                        Ok(cf) => templates.add(cf.as_ref()),
+                        Err(err) => debug!("daemon templates in {}: {err:#}", other.display()),
+                    }
+                }
+            }
+        }
+        if seen.insert(path.clone()) {
+            templates.add(cf.as_ref());
+        }
+    }
+    templates
+}
+
 pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
     load_among(files, files)
 }
@@ -326,10 +374,7 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
     let provider_files = provider_files(files, available);
-    let mut templates = templates::Templates::default();
-    for cf in provider_files.values().rev() {
-        templates.add(cf.as_ref());
-    }
+    let templates = templates_among(files, available);
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -2455,6 +2500,51 @@ mod tests {
                 (path, cf)
             })
             .collect()
+    }
+
+    #[test]
+    fn scoped_loads_see_the_templates_of_their_own_project_and_parents() {
+        // A sibling config of the current project that is not itself being read.
+        let available = files(&[
+            (
+                "/project/mise.local.toml",
+                "[daemon_templates.base]\nrun = 'local'\n",
+            ),
+            ("/project/mise.toml", "[daemons.web]\nextends = 'base'\n"),
+        ]);
+        let scoped: ConfigMap = available
+            .iter()
+            .filter(|(path, _)| path.ends_with("mise.toml"))
+            .map(|(path, cf)| (path.clone(), cf.clone()))
+            .collect();
+        let set = load_among(&scoped, &available).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("local")
+        );
+
+        // Another project's tracked config, read with nothing of its own loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[daemon_templates.base]\nrun = 'parent'\n",
+        )
+        .unwrap();
+        let path = app.join("mise.toml");
+        let tracked = files(&[(path.to_str().unwrap(), "[daemons.web]\nextends = 'base'\n")]);
+        assert!(load_among(&tracked, &ConfigMap::new()).is_err());
+        crate::test_host::trust(dir.path());
+        let set = load_among(&tracked, &ConfigMap::new()).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("parent")
+        );
     }
 
     #[test]
