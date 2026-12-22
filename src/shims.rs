@@ -438,7 +438,7 @@ fn has_stale_windows_shim_variants(shims_dir: &Path, desired: &BTreeSet<String>)
     // sees a dangling symlink that `exists` does not.
     stale_windows_shim_variants(desired).any(|variant| {
         let path = shims_dir.join(variant);
-        path.symlink_metadata().is_ok() || old_shim_path(&path).symlink_metadata().is_ok()
+        path.symlink_metadata().is_ok() || old_shim_path(&path, 0).symlink_metadata().is_ok()
     })
 }
 
@@ -794,9 +794,9 @@ fn publish_staged_shim_farm(
             )
         })?
         .collect::<std::io::Result<Vec<_>>>()?;
-    // Publish metadata last. If publication is interrupted, an old marker makes
-    // the next reshim retry instead of treating a partially published farm as
-    // current.
+    // Publish metadata last. If publication is interrupted or a shim is skipped,
+    // an old marker makes the next reshim retry instead of treating a partially
+    // published farm as current.
     entries.sort_by_key(|entry| is_hidden_shim_name(&entry.file_name()));
     desired.extend(
         entries
@@ -804,7 +804,9 @@ fn publish_staged_shim_farm(
             .filter_map(|entry| entry.file_name().into_string().ok())
             .map(shim_filename_key),
     );
-    for entry in entries {
+    let metadata_start = entries.partition_point(|entry| !is_hidden_shim_name(&entry.file_name()));
+    let metadata = entries.split_off(metadata_start);
+    let publish = |entry: &std::fs::DirEntry| -> Result<()> {
         let source = entry.path();
         let destination = shims_dir.join(entry.file_name());
         let destination_exists = destination.exists() || destination.is_symlink();
@@ -824,7 +826,7 @@ fn publish_staged_shim_farm(
                 "not replacing unmanaged file in shims directory: {}",
                 display_path(&destination)
             );
-            continue;
+            return Ok(());
         }
         if cfg!(windows) && destination_exists {
             remove_shim_with_rename_fallback(&destination)?;
@@ -838,7 +840,21 @@ fn publish_staged_shim_farm(
                 display_path(&source),
                 display_path(&destination)
             )
-        })?;
+        })
+    };
+    // Windows can refuse to replace or delete a shim another process holds.
+    // That must not keep the other shims from being published.
+    let mut skipped = false;
+    let mut skip_locked = |result: Result<()>| match result {
+        Err(err) if cfg!(windows) => {
+            warn!("{err:#}. Close any process using it, then run `mise reshim --force`.");
+            skipped = true;
+            Ok(())
+        }
+        result => result,
+    };
+    for entry in &entries {
+        skip_locked(publish(entry))?;
     }
 
     // A shared executable directory can contain arbitrary user and package
@@ -848,10 +864,15 @@ fn publish_staged_shim_farm(
         let path = shims_dir.join(shim);
         if prune_unmanaged || prune_entries.contains(shim) {
             if cfg!(windows) {
-                remove_shim_with_rename_fallback(&path)?;
+                skip_locked(remove_shim_with_rename_fallback(&path))?;
             } else {
                 file::remove_all(&path)?;
             }
+        }
+    }
+    if !skipped {
+        for entry in &metadata {
+            publish(entry)?;
         }
     }
 
@@ -1527,13 +1548,19 @@ fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
 
 /// Remove a single shim file. On Windows, if deletion fails (e.g. because the
 /// `.exe` is locked by another process), rename it to `<name>.old` so the path
-/// is freed for a new shim. The `.old` file will be cleaned up on the next
-/// reshim or when the lock is released.
+/// is freed for a new shim. Old copies are cleaned up the next time the shim is
+/// replaced, once nothing holds them.
 fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
-    // First, try to clean up any leftover .old files from a previous run.
+    // First, try to clean up any leftover .old files from previous runs.
     // Unguarded, so a dangling `.old` link goes too.
-    let old_path = old_shim_path(path);
-    let _ = fs::remove_file(&old_path); // best-effort
+    let mut free_old_path = None;
+    for generation in 0..OLD_SHIM_GENERATIONS {
+        let old_path = old_shim_path(path, generation);
+        let _ = fs::remove_file(&old_path); // best-effort
+        if free_old_path.is_none() && old_path.symlink_metadata().is_err() {
+            free_old_path = Some(old_path);
+        }
+    }
 
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1544,6 +1571,9 @@ fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
                 "cannot delete locked shim {}, renaming to .old",
                 display_path(path)
             );
+            // An earlier copy that is still running keeps its name, so
+            // each update takes the first name nothing holds.
+            let old_path = free_old_path.unwrap_or_else(|| old_shim_path(path, 0));
             fs::rename(path, &old_path).wrap_err_with(|| {
                 format!(
                     "failed to rename locked shim {} to {}",
@@ -1558,8 +1588,15 @@ fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
     }
 }
 
-fn old_shim_path(path: &Path) -> PathBuf {
+/// How many copies of one shim can be held open by processes at once.
+const OLD_SHIM_GENERATIONS: u32 = 10;
+
+/// `<name>.old`, then `<name>.1.old`, `<name>.2.old`, ...
+fn old_shim_path(path: &Path, generation: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
+    if generation > 0 {
+        name.push(format!(".{generation}"));
+    }
     name.push(".old");
     path.with_file_name(name)
 }
@@ -3112,11 +3149,84 @@ mod tests {
 
     #[test]
     fn locked_windows_shims_get_distinct_old_paths() {
-        assert_eq!(old_shim_path(Path::new("foo")), PathBuf::from("foo.old"));
+        assert_eq!(old_shim_path(Path::new("foo"), 0), PathBuf::from("foo.old"));
         assert_eq!(
-            old_shim_path(Path::new("foo.cmd")),
+            old_shim_path(Path::new("foo.cmd"), 0),
             PathBuf::from("foo.cmd.old")
         );
+        assert_eq!(
+            old_shim_path(Path::new("foo.exe"), 2),
+            PathBuf::from("foo.exe.2.old")
+        );
+    }
+
+    /// Open `path` the way a running executable is held: readable, but neither
+    /// deletable nor renamable.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_shim_does_not_block_the_other_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shims = dir.path();
+        let staging = tempfile::tempdir_in(shims).unwrap();
+        for (name, contents) in [("a.exe", "new"), ("b.exe", "new"), (".version", "2")] {
+            std::fs::write(staging.path().join(name), contents).unwrap();
+        }
+        std::fs::write(shims.join("a.exe"), "old").unwrap();
+        std::fs::write(shims.join(".version"), "1").unwrap();
+        let _held = hold(&shims.join("a.exe"));
+
+        publish_staged_shim_farm(
+            shims,
+            Path::new("mise.exe"),
+            staging,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            true,
+        )
+        .unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(shims.join(name)).unwrap();
+        assert_eq!(read("a.exe"), "old");
+        assert_eq!(read("b.exe"), "new");
+        // the next reshim still sees an outdated farm and retries
+        assert_eq!(read(".version"), "1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_old_copy_does_not_block_removing_a_locked_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("a.exe");
+        let ping = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe");
+        std::fs::copy(ping, &shim).unwrap();
+        std::fs::write(old_shim_path(&shim, 0), "").unwrap();
+        let _held = hold(&old_shim_path(&shim, 0));
+        // a running executable can be renamed but not deleted
+        let mut child = std::process::Command::new(&shim)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let result = remove_shim_with_rename_fallback(&shim);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        result.unwrap();
+        assert!(!shim.exists());
+        assert!(old_shim_path(&shim, 1).exists());
     }
 
     #[cfg(windows)]
