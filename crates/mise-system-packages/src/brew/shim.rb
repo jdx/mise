@@ -961,12 +961,15 @@ module Language
     # Homebrew puts its own npm ahead of one the user installed globally, and
     # always takes `node`'s. mise names the keg of the formula's own Node
     # dependency instead, so an unrelated `node` in the prefix cannot take over
-    # from a `node@N`.
+    # from a `node@N`. A formula with no Node dependency of its own keeps the
+    # PATH its dependencies gave it.
     def self.setup_npm_environment
       return if @env_set
 
       @env_set = true
-      node = ENV.fetch("MISE_BREW_NODE", "node")
+      node = ENV["MISE_BREW_NODE"]
+      return unless node
+
       ENV.prepend_path "PATH", DependencyFormula.new(node).opt_libexec + "bin"
     end
 
