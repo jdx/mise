@@ -133,7 +133,9 @@ init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }}
 If `MISE_CONTAINER_RUNTIME` may be a path with spaces, quote the placeholder, as
 in <code v-pre>"{{ runtime }}" pull {{ image }}</code>. On Unix the quotes keep
 the path together. On Windows mise adds its own when the path needs them, and
-does not double the ones you wrote.
+does not double the ones you wrote. Quote <code v-pre>"{{ image }}"</code> too
+when the image names an IPv6 registry, such as `[::1]:5000/db`, so that a Unix
+shell does not read the brackets as a file pattern.
 
 To share such a block between daemons, use a
 [daemon template](/daemons.html#daemon-templates).

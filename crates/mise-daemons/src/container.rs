@@ -1047,22 +1047,21 @@ fn substitute(value: &mut toml::Value, vars: &IndexMap<String, String>) {
 }
 
 fn substitute_str(text: &mut String, vars: &IndexMap<String, String>) {
-    static VARIABLE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap());
-    static QUOTED_RUNTIME: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#""\{\{\s*runtime\s*\}\}""#).unwrap());
+    // One pass, so that text filled in is never read as a placeholder.
+    static VARIABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""\{\{\s*runtime\s*\}\}"|\{\{\s*(\w+)\s*\}\}"#).unwrap()
+    });
     // On Windows a runtime with a space comes quoted, and quoting it again, as
     // Unix needs, would end the quotes. The written pair is the one to keep.
-    if let Some(runtime) = vars.get("runtime").filter(|r| r.starts_with('"')) {
-        *text = QUOTED_RUNTIME
-            .replace_all(text, regex::NoExpand(runtime))
-            .into_owned();
-    }
     *text = VARIABLE
         .replace_all(text, |caps: &regex::Captures<'_>| {
-            vars.get(&caps[1])
-                .cloned()
-                .unwrap_or_else(|| caps[0].to_string())
+            let found = match (caps.get(1), vars.get("runtime")) {
+                (Some(name), _) => vars.get(name.as_str()).cloned(),
+                (None, Some(runtime)) if runtime.starts_with('"') => Some(runtime.clone()),
+                (None, Some(runtime)) => Some(format!("\"{runtime}\"")),
+                (None, None) => None,
+            };
+            found.unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned();
 }
