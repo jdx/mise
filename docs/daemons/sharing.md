@@ -57,7 +57,8 @@ data directory, and relative paths resolve against that project. `auto` offsets
 the port of a [linked worktree](./worktrees.md), not of separate
 repositories. Give projects that run at the same time port ranges that do not
 overlap, counting the slots their worktrees use: each slot adds `stride` (1 by
-default) to `port.base`.
+default) to `port.base`. Two linked worktrees can also land on the same slot and
+ask for the same port; give one of them another port in its `mise.local.toml`.
 
 A key on the daemon replaces the template's, except `env`, `options` and
 `ports`, which are merged by name with the daemon's entries winning. A template

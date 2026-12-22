@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
-use mise_util::file;
 
 use super::Declaration;
 use super::host::{self, ConfigFileView, ConfigMap};
@@ -91,22 +90,14 @@ impl Templates {
 
     /// Add a file that takes precedence over those added before it.
     pub(super) fn add(&mut self, cf: &dyn ConfigFileView) {
+        // A project's link to global config is that file, which is here already
+        // at its own precedence.
+        if host::is_project_link_to_global_config(cf.get_path()) {
+            return;
+        }
         let global = host::is_global_config(cf.get_path());
         if host::safe_mode() && !global {
             return;
-        }
-        // A project path linked to a global file is that file, which is here
-        // already at its own precedence.
-        let path = cf.get_path();
-        if !global && path.is_symlink() {
-            let target = file::desymlink_path(path);
-            if self
-                .0
-                .iter()
-                .any(|t| t.global && file::desymlink_path(&t.source) == target)
-            {
-                return;
-            }
         }
         let root = cf.project_root().unwrap_or_else(|| cf.config_root());
         for (name, table) in cf.daemon_templates() {

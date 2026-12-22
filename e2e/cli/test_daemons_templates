@@ -131,3 +131,31 @@ cd app || exit 1
 assert_succeed "mise daemons ls"
 cd "$HOME/elsewhere" || exit 1
 assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
+
+# An import does not read the referenced project's link to global config as one of
+# that project's own files. Outside the home directory, so the walk up from the
+# project does not reach the global config first.
+linked="$(dirname "$HOME")/linked"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_templates.svc]
+preset = "redis"
+version = "8"
+port = 7501
+TOML
+mkdir -p "$linked/other" "$linked/app"
+cat >"$linked/other/mise.toml" <<'TOML'
+[daemon_templates.svc]
+preset = "redis"
+version = "8"
+port = 7502
+[daemons.build]
+extends = "svc"
+TOML
+ln -s "$MISE_CONFIG_DIR/config.toml" "$linked/other/mise.local.toml"
+cat >"$linked/app/mise.toml" <<'TOML'
+[daemons.build]
+project = "../other"
+TOML
+cd "$linked/app" || exit 1
+assert_succeed "mise trust $linked/other/mise.toml"
+assert_contains "mise env -s bash" 'BUILD_PORT=7502'

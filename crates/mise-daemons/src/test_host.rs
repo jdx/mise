@@ -33,8 +33,12 @@ fn init() {
     mise_util::shells::set_implicit_inline_shell(|| true);
     host::register(Host {
         is_global_config: |path| {
-            path == global_config_path() || path.ends_with("config.override.toml")
+            // As in mise, a link to the global config is global config too.
+            path == global_config_path()
+                || path.ends_with("config.override.toml")
+                || is_project_link_to_global_config(path)
         },
+        is_project_link_to_global_config,
         is_override_config: |path| path.ends_with("config.override.toml"),
         config_dir_is_ignored: |_, _| false,
         config_path_is_ignored: |_, _| false,
@@ -93,6 +97,13 @@ fn is_path_trusted(path: &Path) -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .any(|trusted| mise_util::file::desymlink_path(path).starts_with(trusted))
+}
+
+fn is_project_link_to_global_config(path: &Path) -> bool {
+    path != global_config_path()
+        && path.is_symlink()
+        && mise_util::file::desymlink_path(path)
+            == mise_util::file::desymlink_path(&global_config_path())
 }
 
 /// The global config file: its root is the home directory, so it has no project.

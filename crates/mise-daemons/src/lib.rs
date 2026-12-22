@@ -326,7 +326,7 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
     let templates = templates::Templates::collect(files, available);
-    load_with(files, available, &templates, None)
+    load_with(files, available, &templates, &templates, None)
 }
 
 /// Every daemon `files` declare, loaded on its own, and once for each template of
@@ -340,19 +340,26 @@ pub fn load_candidates(files: &ConfigMap, available: &ConfigMap) -> Vec<Result<D
         let root = cf.project_root().unwrap_or_else(|| cf.config_root());
         for (name, declaration) in cf.daemon_declarations() {
             for choice in templates.choices(&root, &declaration) {
-                loaded.push(load_with(files, available, &choice, Some(&name)));
+                loaded.push(load_with(
+                    files,
+                    available,
+                    &templates,
+                    &choice,
+                    Some(&name),
+                ));
             }
         }
     }
     loaded
 }
 
-/// [`load_among`] with the templates daemons can take, and `only` one daemon of
-/// `files` when given.
+/// [`load_among`] with the templates imports resolve against, those the daemons
+/// of `files` take, and `only` one of those daemons when given.
 fn load_with(
     files: &ConfigMap,
     available: &ConfigMap,
     templates: &templates::Templates,
+    local_templates: &templates::Templates,
     only: Option<&str>,
 ) -> Result<DaemonSet> {
     let mut declarations = IndexMap::new();
@@ -423,7 +430,7 @@ fn load_with(
     // config replaced may name a template that is not there.
     for (name, (declaration, _, root)) in declarations.iter_mut() {
         let taken = std::mem::replace(declaration, Declaration::Definition(Default::default()));
-        *declaration = templates.apply(name, root, taken)?.0;
+        *declaration = local_templates.apply(name, root, taken)?.0;
     }
     let provider_names = declarations
         .values()
@@ -1441,7 +1448,9 @@ fn hierarchy_config_paths(dir: &Path) -> Result<Vec<PathBuf>> {
             host::config_paths_in_dir(&ancestor)
                 .into_iter()
                 .rev()
-                .filter(|path| !host::config_path_is_ignored(path, false)),
+                .filter(|path| !host::config_path_is_ignored(path, false))
+                // A project's link to global config is not one of its files.
+                .filter(|path| !host::is_project_link_to_global_config(path)),
         );
     }
     // Two paths can reach one file through a symlinked prefix; reading it twice
@@ -3267,6 +3276,34 @@ mod tests {
         let daemon = set.daemons.values().find(|d| d.imported).unwrap();
         std::fs::remove_file(&global).unwrap();
         assert_eq!(daemon.table["run"].as_str(), Some("exec project"));
+    }
+
+    #[test]
+    fn a_prune_candidate_keeps_the_templates_its_import_needs() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        referenced_project(
+            &tmp.path().join("other"),
+            "[daemons.build]\nextends = 'svc'\n",
+        );
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        // The local daemon takes `ref`, and the one it imports takes `svc`.
+        let global = host::global_config_path();
+        let config = files(&[
+            (
+                app.join("mise.toml").to_str().unwrap(),
+                "[daemons.build]\nextends = 'ref'\n",
+            ),
+            (
+                global.to_str().unwrap(),
+                "[daemon_templates.ref]\nproject = '../other'\n[daemon_templates.svc]\nrun = 'exec svc'\n",
+            ),
+        ]);
+        let loaded = load_candidates(&config, &config);
+        let set = loaded[0].as_ref().unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|d| d.imported));
     }
 
     #[test]

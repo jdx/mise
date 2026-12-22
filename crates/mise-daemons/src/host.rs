@@ -34,6 +34,9 @@ pub struct Host {
     /// Whether the file is part of the global configuration.
     pub is_global_config: fn(&Path) -> bool,
     pub is_override_config: fn(&Path) -> bool,
+    /// Whether the file is a project's link to global config, which counts as
+    /// global config but is not loaded from there.
+    pub is_project_link_to_global_config: fn(&Path) -> bool,
     /// Whether ordinary config loading skips the directory / file.
     pub config_dir_is_ignored: fn(&Path, bool) -> bool,
     pub config_path_is_ignored: fn(&Path, bool) -> bool,
@@ -95,6 +98,11 @@ pub fn is_global_config(path: &Path) -> bool {
 /// Whether `path` is a global override file, which outranks project config.
 pub fn is_override_config(path: &Path) -> bool {
     (host_or_panic().is_override_config)(path)
+}
+
+/// Whether `path` is a project's link to global config.
+pub fn is_project_link_to_global_config(path: &Path) -> bool {
+    (host_or_panic().is_project_link_to_global_config)(path)
 }
 
 pub fn config_dir_is_ignored(dir: &Path, include_ignored: bool) -> bool {

@@ -604,6 +604,7 @@ pub fn register() {
     super::host::register(super::host::Host {
         is_global_config: config::is_global_config,
         is_override_config: config::is_override_config,
+        is_project_link_to_global_config: config::is_project_link_to_global_config,
         config_dir_is_ignored: config::config_dir_is_ignored,
         config_path_is_ignored: config::config_path_is_ignored,
         config_paths_in_dir: config::config_paths_in_dir,
