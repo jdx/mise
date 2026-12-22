@@ -5,20 +5,14 @@ on:
     branches: [claude/project-thread-nnw4jw]
 permissions: {}
 jobs:
-  mise:
+  jdix:
     runs-on: namespace-profile-endev-macos-arm64
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - shell: bash
         run: |
           sw_vers
           rustup update stable --no-self-update && rustup default stable
-          git clone --depth 1 https://github.com/jdx/mise
           git clone --depth 1 --branch claude/project-thread-nnw4jw https://github.com/jdx/jdix
-          printf '\n[patch.crates-io]\n' > patch.toml
-          for c in brew conda core env index nix-build nix-eval nix-runtime relocate store; do
-            printf 'jdix-%s = { path = "%s/jdix/crates/jdix-%s" }\n' "$c" "$PWD" "$c" >> patch.toml
-          done
-          printf 'jdix-lib = { path = "%s/jdix" }\n' "$PWD" >> patch.toml
-          cat patch.toml; cd mise
-          cargo test --config ../patch.toml --all-features --ignore-rust-version --lib packages::nix::tests
+          cd jdix && git log -1 --oneline
+          cargo test --workspace --locked --no-fail-fast
