@@ -1905,21 +1905,29 @@ async fn find_completion(
             }
             let program = match &source {
                 CompletionSource::Exec(argv, _) => argv.first(),
-                // mise derives a script from no format but usage
-                CompletionSource::SpecExec { format, argv, .. } if format == "usage" => {
+                CompletionSource::SpecExec { format, argv, .. } => {
+                    // The command may well be there, but usage is the one format mise
+                    // derives a script from.
+                    if format != "usage" {
+                        skipped.push(format!("mise derives no completion from a {format} spec"));
+                        may_pass = true;
+                        continue;
+                    }
                     argv.first()
                 }
                 _ => None,
             };
-            if let Some(program) = program
-                && backend.which(config, &tv, program).await?.is_some()
-            {
-                return Ok(String::new());
+            if let Some(program) = program {
+                // the file a run would pick, which on Windows may be one the OS cannot start
+                if backend
+                    .which(config, &tv, program)
+                    .await?
+                    .is_some_and(|path| file::can_execute_directly(&path))
+                {
+                    return Ok(String::new());
+                }
+                skipped.push(format!("{} has no executable called {program}", tv.style()));
             }
-            skipped.push(match program {
-                Some(program) => format!("{} has no executable called {program}", tv.style()),
-                None => "no command of the tool's prints a script".to_string(),
-            });
             may_pass = true;
             continue;
         }
