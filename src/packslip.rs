@@ -1917,17 +1917,18 @@ async fn find_completion(
                 }
                 _ => None,
             };
-            if let Some(program) = program {
-                // the file a run would pick, which on Windows may be one the OS cannot start
-                if backend
-                    .which(config, &tv, program)
-                    .await?
-                    .is_some_and(|path| file::can_execute_directly(&path))
-                {
-                    return Ok(String::new());
-                }
-                skipped.push(format!("{} has no executable called {program}", tv.style()));
-            }
+            let reason = match program {
+                // as run_tool says of it
+                None => "an exec entry with no command".to_string(),
+                Some(program) => match backend.which(config, &tv, program).await? {
+                    // the file a run would pick, which on Windows may be one the OS
+                    // cannot start
+                    Some(path) if file::can_execute_directly(&path) => return Ok(String::new()),
+                    Some(path) => format!("{} cannot be started", file::display_path(&path)),
+                    None => format!("{} has no executable called {program}", tv.style()),
+                },
+            };
+            skipped.push(reason);
             may_pass = true;
             continue;
         }
