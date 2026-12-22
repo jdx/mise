@@ -110,6 +110,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             number = path[len(ISSUES):].split("/")
             if number[0] == "comments":
                 return self.send(200, COMMENTS[int(number[1]) - 1])
+            # LOG.fail holds how many more listings succeed before one fails.
+            if os.path.exists(LOG + ".fail"):
+                with open(LOG + ".fail") as f:
+                    left = int(f.read())
+                if left:
+                    with open(LOG + ".fail", "w") as f:
+                        f.write(str(left - 1))
+                else:
+                    os.remove(LOG + ".fail")
+                    return self.send(403, {"message": "listing refused"})
             first = urllib.parse.parse_qs(query).get("page", ["1"])[0] == "1"
             return self.send(200, [c for c in COMMENTS if first and c["number"] == int(number[0])])
         if self.path.startswith(API + "?"):
@@ -313,7 +323,11 @@ if action == "tick":
     body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
 else:
     body += "edited during the run"
-req = urllib.request.Request(api + "/comments/" + str(comment["id"]), json.dumps({"body": body}).encode(), method="PATCH")
+change = {"body": body}
+if action == "touch":
+    # Only the edit time moves, as after unticking and ticking again.
+    change = {"updated_at": "2030-01-01T00:00:00Z"}
+req = urllib.request.Request(api + "/comments/" + str(comment["id"]), json.dumps(change).encode(), method="PATCH")
 urllib.request.urlopen(req)
 BOX
 tick() { python3 ../box.py "$1" tick; }
@@ -356,6 +370,8 @@ cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
 run = "python3 \"$PWD/../close.py\""
 [tasks.edit]
 run = "python3 \"$PWD/../box.py\" 1 edit && exit 1"
+[tasks.touch]
+run = "python3 \"$PWD/../box.py\" 1 touch && exit 1"
 EOF
 cat >../close.py <<EOF
 import json, sys, urllib.request
@@ -403,11 +419,23 @@ tick 1
 assert_fail "mise upgrade --bump --pr --pr-verify edit --pr-rebase 1"
 assert_contains "python3 ../box.py 1 show" 'edited during the run'
 assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
+# Nor when only its edit time changed.
+tick 1
+assert_fail "mise upgrade --bump --pr --pr-verify touch --pr-rebase 1"
+assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
 rm "$MISE_CONFIG_DIR/config.toml"
 # A rebase that fails unticks the box too, so ticking it again retries.
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
 assert_contains "python3 ../box.py 1 show" '- [ ] <!-- mise rebase -->'
+assert_not_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
+# A rebase that cannot read the boxes it would answer pushes nothing and unticks
+# its box. The first listing is the check of the request.
+tick 1
+pushed=$(git -C "$REMOTE" rev-parse mise/upgrade)
+echo 1 >"$API_LOG.fail"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "403"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
 assert_not_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
 # A box an older mise put in the description still counts.
 python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1" <<'BODY'

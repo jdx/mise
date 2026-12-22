@@ -996,7 +996,19 @@ where
     // The rebase boxes as they are before the update is made, which are the
     // ones its push answers: a box ticked from here on stays ticked.
     let boxes = match opts.rebasable() {
-        true => repo.rebase_boxes(&target.branch, &target.base).await,
+        true => match repo.rebase_boxes(&target.branch, &target.base).await {
+            Ok(boxes) => boxes,
+            // A requested rebase that published without them would leave its
+            // box ticked, so it stops here and unticks it for a retry.
+            Err(err) if opts.rebase.is_some() => return Err(err),
+            Err(err) => {
+                warn!(
+                    "could not read the rebase box of {}: {err:#}",
+                    target.branch
+                );
+                Vec::new()
+            }
+        },
         false => Vec::new(),
     };
     // Someone else's commits on the branch are theirs: leave them, and the
@@ -2892,21 +2904,15 @@ impl GithubRepo {
     }
 
     /// The boxes the author commented on the open pull request mise made for
-    /// `branch`. Only warns when it cannot read them.
-    async fn rebase_boxes(&self, branch: &str, base: &str) -> Vec<Comment> {
-        let boxes = async {
-            match self.open_pull(branch, base).await? {
-                Some(pull) if pull.is_mise() => {
-                    let found = self.rebase_comment(pull.number, pull.user.as_ref());
-                    Ok(found.await?.own)
-                }
-                _ => Ok::<_, eyre::Report>(Vec::new()),
+    /// `branch`.
+    async fn rebase_boxes(&self, branch: &str, base: &str) -> Result<Vec<Comment>> {
+        match self.open_pull(branch, base).await? {
+            Some(pull) if pull.is_mise() => {
+                let found = self.rebase_comment(pull.number, pull.user.as_ref());
+                Ok(found.await?.own)
             }
-        };
-        boxes.await.unwrap_or_else(|err| {
-            warn!("could not read the rebase box of {branch}: {err:#}");
-            Vec::new()
-        })
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// Comments the rebase box on mise's pull request `pull` if it has none.

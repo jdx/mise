@@ -440,18 +440,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # A rebase starts from the base branch of a pull request from this
-      # repository, which the comment event does not name.
+      # A rebase starts from the base branch of an upgrade pull request from
+      # this repository, which the comment event does not name.
       - id: rebase
         if: github.event_name == 'issue_comment'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .base.ref')
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | .base.ref')
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number }}
+          BRANCH: 'mise/upgrade'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.rebase.outputs.base }}
