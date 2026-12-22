@@ -94,8 +94,6 @@ nix = { version = "0.32", features = [
   "term",
   "user",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 xattr = "1"
 
 [target.'cfg(windows)'.dependencies]

@@ -86,7 +86,7 @@ assert_succeed "mise dot unapply --yes"
 assert_fail "test -e $leftapp"
 
 # a target mise cannot read is removed with --force, and its created
-# directories stay only to hold the backup
+# directories go with it
 cat <<'EOF' >mise.toml
 [dotfiles]
 "~/.config/lockedapp/sub/work.toml" = { source = "dotfiles/work.toml.tera", mode = "template", remove_empty = true }
@@ -96,8 +96,7 @@ assert_succeed "WORK=1 mise dot apply --yes"
 echo "mine = 1" >>"$HOME/.config/lockedapp/sub/work.toml"
 chmod 000 "$HOME/.config/lockedapp/sub/work.toml"
 assert_succeed "mise dot apply --yes --force"
-assert_fail "test -e $HOME/.config/lockedapp/sub/work.toml"
-assert_succeed "test -f $HOME/.config/lockedapp/sub/work.toml.mise-bak"
+assert_fail "test -e $HOME/.config/lockedapp"
 
 # a record written before mise recorded directories removes none
 cat <<'EOF' >mise.toml

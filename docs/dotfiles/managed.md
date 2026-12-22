@@ -212,39 +212,41 @@ tracked files, apply without asking.
 
 Before `--force` (or `--force-dotfiles`) replaces a real file or directory
 with a link, a directory with a file, or a file with a directory, it moves the
-old one to `<target>.mise-bak` beside it. It does the same before it removes a
-file of yours because a `remove_empty` template renders empty. An earlier backup
-is never overwritten: the next one is `<target>.mise-bak.1`, then
-`.mise-bak.2`. The backup is the original itself, renamed, so it keeps its
-permissions. If it cannot be moved, apply stops and leaves it where it is. A
-directory mise created stays while a backup is in it.
+old one into mise's state directory. It does the same before it removes a file
+of yours because a `remove_empty` template renders empty. Each backup keeps the
+full path it came from:
+
+```text
+~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc
+~/.local/state/mise/dotfiles-backups/<time>/<full path>
+```
+
+On Windows the drive letter is the first directory, as in
+`<time>\C\Users\me\.zshrc`. `<time>` is local, and gets `-2`, `-3`, and so
+on when needed, so no backup is ever overwritten. Apply prints where each one
+went, and `--dry-run` and the confirmation list what would move, with `<time>`
+not yet filled in. `MISE_STATE_DIR` moves the state directory.
+
+The `dotfiles-backups` directory is readable only by you. On the same
+filesystem a backup is the original itself, renamed, so it keeps its
+permissions. From another filesystem it is copied with its modes, owner, times,
+links and extended attributes, and the original is removed only after the copy
+is complete. A Windows copy from another drive takes the backup directory's
+ACL, and macOS does not copy the ACL of a directory. If a backup cannot be
+made, apply stops and keeps the original. That includes replacing a directory
+that holds the state directory. An apply killed during a copy between filesystems can leave the
+original as `<target>.mise-moving-<number>`; rename it back.
 
 To put one back, first remove the entry from `[dotfiles]` so a later apply does
 not replace it again, then:
 
 ```sh
 rm ~/.zshrc # the link mise made
-mv ~/.zshrc.mise-bak ~/.zshrc
+mv ~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc ~/.zshrc
 ```
 
-An apply killed partway can leave an empty backup name behind, with the
-original still at the target and a later backup under the next number. Check
-what a backup holds before putting it back. No entry may write to a
-backup's path, including through a file in its source directory: `--force`
-refuses to replace a target if one would. A rollback or sync likewise refuses
-to remove a directory that holds a backup.
-
 mise never deletes backups, so remove the ones you no longer need.
-[History](/dotfiles/history.html) does not save them, and a rollback does not
-remove them. This goes by name: inside a tracked directory, anything called
-`*.mise-bak` or `*.mise-bak.<number>` is skipped, whoever made it. To save one,
-track it by its own path.
-
-A mise that does not make these backups does not skip them either. It saves one
-in a tracked directory unless its other rules leave it out, and a rule matching
-the original name, such as a key file's suffix, may not match the backup's.
-Before running an older mise on the same files, move or delete the backups in
-tracked directories.
+[History](/dotfiles/history.html) does not save the state directory.
 
 A file that a `copy`, `template`, or inline `content` entry overwrites is not
 backed up, and neither is anything `mise dot unapply --force` or

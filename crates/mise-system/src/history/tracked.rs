@@ -836,9 +836,6 @@ impl TrackedSet {
         if inside_cache_directory(owner, path) {
             return Some(DropReason::CacheDirectory);
         }
-        if is_apply_backup(&owner.path, path) {
-            return Some(DropReason::ApplyBackup);
-        }
         let judged = path != owner.path || kind == Kind::File;
         if judged && exclude.is_match(path, &owner.path) {
             return Some(DropReason::GlobalExclude);
@@ -1191,16 +1188,6 @@ fn walk_entry(
             continue;
         }
         let file_type = candidate.file_type();
-        // What `apply --force` set aside is not selected by any list. Its
-        // name is no longer the one a credential or `exclude` rule knows.
-        // It is not recorded either, which would publish that name:
-        // `replay::classify_coverage` knows a backup by its path.
-        if is_apply_backup(&entry.path, path) {
-            if file_type.is_dir() {
-                walker.skip_current_dir();
-            }
-            continue;
-        }
         // **A repository inside a tracked directory is structure, not
         // selection.** Asked of every directory before any exclude,
         // include or re-include rule, because no rule in a selection
@@ -2369,7 +2356,6 @@ impl ExclusionReasons<'_> {
 enum DropReason {
     NestedRepository,
     CacheDirectory,
-    ApplyBackup,
     GlobalExclude,
     EntryExclude,
     NotIncluded,
@@ -2380,25 +2366,11 @@ impl DropReason {
         match self {
             Self::NestedRepository => "inside a nested repository",
             Self::CacheDirectory => CACHE_DIRECTORY_REASON,
-            Self::ApplyBackup => APPLY_BACKUP_REASON,
             Self::GlobalExclude => "excluded by [history] exclude",
             Self::EntryExclude => "excluded by the entry's exclude list",
             Self::NotIncluded => "not selected by the entry's include list",
         }
     }
-}
-
-/// Why a backup is neither captured nor removed by a rollback.
-pub(crate) const APPLY_BACKUP_REASON: &str = "a backup made by `mise dot apply --force`";
-
-/// Whether `path` is, or lies in, a backup below the entry root `root`
-/// that `mise dot apply --force` made. A backup tracked by its own name is
-/// the user's choice and is not one.
-pub(crate) fn is_apply_backup(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|rel| {
-        rel.components()
-            .any(|component| crate::apply_backup::is_backup_name(component.as_os_str()))
-    })
 }
 
 fn kind_of(path: &Path) -> Kind {
@@ -4005,47 +3977,6 @@ mod tests {
         let selected = root.join("nested/keep");
         assert!(!set.excluded_by_lists(&exclude, &selected, Asked::Exactly));
         assert!(!set.excluded_by_lists(&exclude, &selected, Asked::Possibly));
-    }
-
-    /// A backup's name is not the one `exclude` or the credential guard
-    /// knows, so it is left out whatever the lists say.
-    #[test]
-    fn a_backup_apply_made_is_not_captured() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("app");
-        std::fs::create_dir_all(root.join("conf.mise-bak.1")).unwrap();
-        for file in [
-            "server.key.mise-bak",
-            "conf.mise-bak.1/value",
-            "server.conf",
-        ] {
-            std::fs::write(root.join(file), "content").unwrap();
-        }
-        let mut set = TrackedSet::default();
-        set.push(entry(&root));
-
-        let files = set.walk().unwrap().files;
-
-        assert_eq!(
-            files.keys().collect::<Vec<_>>(),
-            vec![&root.join("server.conf")]
-        );
-        assert!(!set.would_retain(&root.join("server.key.mise-bak")).unwrap());
-        // no backup name is published with the checkpoint, and a rollback
-        // still keeps one the checkpoint does not hold
-        let coverage = set.coverage(&set.walk().unwrap());
-        assert!(!format!("{coverage:?}").contains("mise-bak"));
-        assert!(matches!(
-            crate::history::replay::classify_coverage(
-                &coverage,
-                &display_path(root.join("conf.mise-bak.1/value"))
-            ),
-            crate::history::replay::PathState::Omitted(_)
-        ));
-        // tracked by its own name, it is the user's choice
-        let mut set = TrackedSet::default();
-        set.push(entry(&root.join("conf.mise-bak.1")));
-        assert_eq!(set.walk().unwrap().files.len(), 1);
     }
 
     fn entry(path: &Path) -> TrackedEntry {

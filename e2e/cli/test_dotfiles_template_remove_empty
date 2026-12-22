@@ -50,8 +50,7 @@ assert_contains "cat $target" "mine = 1"
 # --force removes it, keeping the edited file
 assert_succeed "mise dot apply --yes --force"
 assert_fail "test -e $target"
-assert_contains "cat $target.mise-bak" "mine = 1"
-rm "$target.mise-bak"
+assert_contains "cat $MISE_STATE_DIR/dotfiles-backups/*$target" "mine = 1"
 
 # a whitespace-only render counts as empty, and a whitespace-only target is
 # removed without a record

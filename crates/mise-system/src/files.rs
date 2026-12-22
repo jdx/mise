@@ -5665,7 +5665,9 @@ impl ApplyPlan<'_> {
 /// expanded to the files that would be created or overwritten.
 fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<String>> {
     if removes_target(req, rendered) {
-        return Ok(vec![format!("rm {}", req.target.display_user())]);
+        let mut lines = vec![format!("rm {}", req.target.display_user())];
+        lines.extend(backup_lines(req, rendered));
+        return Ok(lines);
     }
     if req.mode != FileMode::Copy || !req.source.is_dir() {
         let edited = if edited_copy_targets(req).is_empty() {
@@ -5675,6 +5677,7 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         };
         let mut lines = vec![format!("{}{edited}", describe(req)?)];
         lines.extend(repointed_lines(&repointed_links(req)?));
+        lines.extend(backup_lines(req, rendered));
         return Ok(lines);
     }
     let edited = edited_copy_targets(req)
@@ -5965,6 +5968,9 @@ fn execute_layer(
                 n => format!(" ({n} edited since mise last wrote them)"),
             };
             miseprintln!("{}{suffix}{edited}", describe(req)?);
+            for line in backup_lines(req, rendered.as_deref()) {
+                miseprintln!("{line}");
+            }
             if !removes_target(req, rendered.as_deref()) {
                 for line in repointed_lines(&repointed_links(req)?) {
                     miseprintln!("{line}");
@@ -6365,13 +6371,6 @@ fn plan_apply_after<'a>(
         }
         todo.push((req, rendered));
     }
-    if opts.force {
-        let claims = backup_claims(active_requests);
-        broken.extend(
-            todo.iter()
-                .filter_map(|(req, rendered)| backup_claimed(req, rendered.as_deref(), &claims)),
-        );
-    }
     let mut problems = vec![];
     if !missing_sources.is_empty() {
         problems.push(format!(
@@ -6433,41 +6432,6 @@ fn plan_apply_after<'a>(
     })
 }
 
-/// The paths whose backups some entry writes into, each with the entry that
-/// does. That includes a file a source directory places there. Built once per
-/// apply, so no source is walked again for every entry it is checked against.
-fn backup_claims(active: &[FileRequest]) -> HashMap<Vec<u8>, &str> {
-    let mut claims = HashMap::new();
-    for req in active.iter().filter(|req| req.mode != FileMode::Track) {
-        for path in placed_paths(req) {
-            for ancestor in any_case(&path).ancestors() {
-                if let Some(original) = crate::apply_backup::backed_up_path(ancestor) {
-                    claims
-                        .entry(original.to_vec())
-                        .or_insert(req.target_raw.as_str());
-                }
-            }
-        }
-    }
-    claims
-}
-
-/// Why a forced apply of `req` is refused: an entry writes where one of
-/// `req`'s backups goes, so it would overwrite or chmod what was kept.
-fn backup_claimed(
-    req: &FileRequest,
-    rendered: Option<&str>,
-    claims: &HashMap<Vec<u8>, &str>,
-) -> Option<String> {
-    let claimant = moved_aside(req, rendered)
-        .iter()
-        .find_map(|path| claims.get(any_case(path).as_os_str().as_encoded_bytes()))?;
-    Some(format!(
-        "  [dotfiles].\"{}\": \"{claimant}\" writes where --force keeps backups; rename that file or target",
-        req.target_raw
-    ))
-}
-
 /// What [`apply_one`] would move to a backup for a forced `req`, going by what
 /// is on disk. What it merely overwrites, merges into or chmods is not here.
 fn moved_aside(req: &FileRequest, rendered: Option<&str>) -> Vec<PathBuf> {
@@ -6490,7 +6454,20 @@ fn moved_aside(req: &FileRequest, rendered: Option<&str>) -> Vec<PathBuf> {
             FileMode::SymlinkEach => {
                 // files where links go, and whatever blocks a directory
                 let mut moved = vec![];
+                let folded = folded_source_links(req).unwrap_or_default();
                 for (source, leaf) in walk_source_files(req).unwrap_or_default() {
+                    // what is seen through a link apply replaces stays put.
+                    // One at the target itself is written through, unless it
+                    // leads into the source
+                    let through_link = folded.iter().any(|(link, _)| leaf.starts_with(link))
+                        || leaf
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|dir| *dir != target && dir.starts_with(target))
+                            .any(file::is_symlink_or_junction);
+                    if through_link {
+                        continue;
+                    }
                     if real(&leaf).is_some()
                         && !matches!(
                             check_symlink(&source, &leaf, req.relative),
@@ -6527,25 +6504,21 @@ fn moved_aside(req: &FileRequest, rendered: Option<&str>) -> Vec<PathBuf> {
     moves_target.then(|| target.clone()).into_iter().collect()
 }
 
-/// `path` spelled one way, and in one case where the platform's filesystems
-/// usually ignore it: `Conf.mise-bak` there is the backup of `conf`.
-fn any_case(path: &Path) -> PathBuf {
-    let path = path.components().collect::<PathBuf>();
-    match path.to_str() {
-        Some(path) if cfg!(any(windows, target_os = "macos")) => path.to_lowercase().into(),
-        _ => path,
-    }
-}
-
-/// `req`'s target, and each file its source directory places under it.
-fn placed_paths(req: &FileRequest) -> Vec<PathBuf> {
-    let mut paths = vec![req.target.clone()];
-    if walks_source_dir(req) {
-        // a source that cannot be walked is reported by the plan itself
-        let files = walk_source_files(req).unwrap_or_default();
-        paths.extend(files.into_iter().map(|(_, target)| target));
-    }
-    paths
+/// Where a plan says what applying `req` would replace is kept.
+fn backup_lines(req: &FileRequest, rendered: Option<&str>) -> Vec<String> {
+    let mut moved = moved_aside(req, rendered);
+    moved.sort();
+    moved.dedup();
+    moved
+        .iter()
+        .map(|path| {
+            format!(
+                "  {} would be moved to {}",
+                printable(&path.display_user()),
+                printable(&crate::apply_backup::planned(path).display_user())
+            )
+        })
+        .collect()
 }
 
 /// The plan classified a removal's target before the confirmation prompt; an
@@ -8445,7 +8418,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
 }
 
 /// Move the real file or directory at `target`, which a link is about to
-/// replace, to a backup beside it (see [`crate::apply_backup`]).
+/// replace, to a backup (see [`crate::apply_backup`]).
 fn move_aside_recorded(target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
     if crate::apply_backup::move_aside(target)?.is_some() {
         written.push(target.to_path_buf());
@@ -10342,15 +10315,18 @@ source = "oldrc""#,
         file::create_dir_all(&target)?;
         file::write(target.join("mine"), "mine")?;
         let req = link_req(&source.join("conf"), &target, FileMode::Copy);
+        assert_eq!(backup_lines(&req, None).len(), 1);
         apply_one(&req, None, &mut vec![])?;
         assert_eq!(file::read_to_string(&target)?, "managed");
-        let backup = dir.path().join("settings.mise-bak");
-        assert_eq!(file::read_to_string(backup.join("mine"))?, "mine");
+        let backups = crate::apply_backup::backups_of(&target);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(file::read_to_string(backups[0].join("mine"))?, "mine");
 
         // overwriting a file is what copy mode is for
         file::write(&target, "edited")?;
+        assert!(backup_lines(&req, None).is_empty());
         apply_one(&req, None, &mut vec![])?;
-        assert!(!dir.path().join("settings.mise-bak.1").exists());
+        assert_eq!(crate::apply_backup::backups_of(&target).len(), 1);
 
         // a link says where it pointed only when apply would move it
         let link = dir.path().join("linked");
@@ -10362,65 +10338,32 @@ source = "oldrc""#,
         assert_eq!(repointed_links(&req)?.len(), 1);
         apply_one(&req, None, &mut vec![])?;
         assert_eq!(repointed_links(&req)?, vec![]);
-        assert!(!dir.path().join("linked.mise-bak").exists());
+        assert!(crate::apply_backup::backups_of(&link).is_empty());
         Ok(())
     }
 
-    fn refusal(req: &FileRequest, active: &[FileRequest]) -> Option<String> {
-        backup_claimed(req, None, &backup_claims(active))
+    #[cfg(unix)]
+    #[test]
+    fn what_is_behind_a_directory_link_is_not_moved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(source.join("sub"))?;
+        file::write(source.join("sub/conf"), "managed")?;
+        let elsewhere = dir.path().join("elsewhere");
+        file::create_dir_all(&elsewhere)?;
+        file::write(elsewhere.join("conf"), "theirs")?;
+        let target = dir.path().join("target");
+        file::create_dir_all(&target)?;
+        std::os::unix::fs::symlink(&elsewhere, target.join("sub"))?;
+
+        let req = link_req(&source, &target, FileMode::SymlinkEach);
+        assert!(moved_aside(&req, None).is_empty());
+        Ok(())
     }
 
     #[test]
-    fn an_entry_may_not_write_where_a_backup_goes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = dir.path().join("source");
-        let req = link_req(&source, &dir.path().join("conf"), FileMode::Symlink);
-        // nothing is there to move aside yet, so no name is spoken for
-        let early = link_req(&source, &dir.path().join("conf.mise-bak"), FileMode::Copy);
-        assert_eq!(refusal(&req, std::slice::from_ref(&early)), None);
-        file::write(dir.path().join("conf"), "mine")?;
-        if cfg!(any(windows, target_os = "macos")) {
-            let other = link_req(&source, &dir.path().join("CONF.mise-bak"), FileMode::Copy);
-            assert!(refusal(&req, &[other]).is_some());
-        }
-        for claimed in ["conf.mise-bak", "conf.mise-bak.3/inner"] {
-            let other = link_req(&source, &dir.path().join(claimed), FileMode::Copy);
-            assert!(refusal(&req, &[other]).is_some(), "{claimed}");
-        }
-        let other = link_req(&source, &dir.path().join("conf.d"), FileMode::Copy);
-        assert_eq!(refusal(&req, &[req.clone(), other]), None);
-        // a sibling's backup name in a source directory claims it too
-        file::create_dir_all(&source)?;
-        file::write(source.join("conf.mise-bak"), "managed")?;
-        for mode in [FileMode::Copy, FileMode::SymlinkEach] {
-            let other = link_req(&source, dir.path(), mode);
-            assert!(refusal(&req, &[other]).is_some());
-        }
-        // and within one entry, only beside the file it would be a backup of
-        let own = link_req(&source, &dir.path().join("each"), FileMode::SymlinkEach);
-        assert_eq!(refusal(&own, std::slice::from_ref(&own)), None);
-        file::write(source.join("conf"), "managed")?;
-        file::create_dir_all(dir.path().join("each"))?;
-        file::write(dir.path().join("each/conf"), "mine")?;
-        assert!(refusal(&own, std::slice::from_ref(&own)).is_some());
+    fn a_plan_escapes_control_characters() {
         assert_eq!(printable("a\x1b[2Kb\n"), "a\\u{1b}[2Kb\\n");
-        // what is only overwritten, merged into or chmodded claims nothing
-        let beside = link_req(&source, &dir.path().join("conf.mise-bak"), FileMode::Copy);
-        for mode in [FileMode::Copy, FileMode::Content, FileMode::Permissions] {
-            let file = link_req(&source.join("conf"), &dir.path().join("conf"), mode);
-            assert_eq!(refusal(&file, std::slice::from_ref(&beside)), None);
-        }
-        let merged = link_req(&source, &dir.path().join("each"), FileMode::Copy);
-        assert_eq!(refusal(&merged, std::slice::from_ref(&merged)), None);
-        // a directory in the way of a file is moved aside
-        let over_dir = link_req(
-            &source.join("conf"),
-            &dir.path().join("each"),
-            FileMode::Copy,
-        );
-        let beside = link_req(&source, &dir.path().join("each.mise-bak"), FileMode::Copy);
-        assert!(refusal(&over_dir, &[beside]).is_some());
-        Ok(())
     }
 
     #[test]

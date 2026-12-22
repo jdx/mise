@@ -8,6 +8,8 @@ Describe 'dotfiles-conflicts' {
         # an inherited value would leave the next suite without it.
         $script:OriginalTrusted = [Environment]::GetEnvironmentVariable('MISE_TRUSTED_CONFIG_PATHS', 'Process')
         $env:MISE_TRUSTED_CONFIG_PATHS = $script:TestRoot
+        $script:OriginalState = [Environment]::GetEnvironmentVariable('MISE_STATE_DIR', 'Process')
+        $env:MISE_STATE_DIR = Join-Path $script:TestRoot 'state'
 
         New-Item -ItemType Directory -Path (Join-Path $script:TestRoot "dotfiles") | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $script:TestRoot "applied") | Out-Null
@@ -30,6 +32,7 @@ Describe 'dotfiles-conflicts' {
         } else {
             [Environment]::SetEnvironmentVariable('MISE_TRUSTED_CONFIG_PATHS', $script:OriginalTrusted, 'Process')
         }
+        [Environment]::SetEnvironmentVariable('MISE_STATE_DIR', $script:OriginalState, 'Process')
     }
 
     BeforeEach {
@@ -53,8 +56,9 @@ Describe 'dotfiles-conflicts' {
         mise bootstrap dotfiles apply --force 2>&1 | Out-String | Out-Null
         $LASTEXITCODE | Should -Be 0
         (Get-Content $script:Target -Raw) | Should -Be "managed source"
-        # what was replaced is beside it, not gone
-        (Get-Content "$script:Target.mise-bak" -Raw) | Should -Be "USER FILE"
+        # what was replaced is in the state directory, not gone
+        $backups = @(Get-ChildItem -Recurse -File (Join-Path $env:MISE_STATE_DIR 'dotfiles-backups'))
+        @($backups | ForEach-Object { Get-Content $_.FullName -Raw }) | Should -Contain "USER FILE"
     }
 }
 
@@ -116,6 +120,7 @@ Describe 'dotfiles-conflicts-symlink-each-copies' {
         mise dot apply --force $script:Target 2>&1 | Out-String | Out-Null
         $LASTEXITCODE | Should -Be 0
         (Get-Content $copy -Raw) | Should -Be 'source-B'
-        (Get-Content "$copy.mise-bak" -Raw) | Should -Be 'source-A'
+        $backups = @(Get-ChildItem -Recurse -File (Join-Path $env:MISE_STATE_DIR 'dotfiles-backups'))
+        @($backups | ForEach-Object { Get-Content $_.FullName -Raw }) | Should -Contain 'source-A'
     }
 }

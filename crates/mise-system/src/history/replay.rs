@@ -839,7 +839,6 @@ fn approve_directory_removals(
             && !step.path.is_symlink()
             && !matches!(&step.action, Action::Write { mode, .. } if mode == "040000");
         if replaces_dir {
-            keep_backups(&step.path)?;
             uncovered.extend(directory_contents(&step.path, steps, tracked)?.uncovered);
         }
     }
@@ -860,22 +859,6 @@ fn approve_directory_removals(
         bail!("declined; nothing was changed");
     }
     Ok(uncovered)
-}
-
-/// No checkpoint holds what `dotfiles apply` moved aside, so a directory
-/// with such a backup in it is never removed whole.
-fn keep_backups(dir: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(dir).min_depth(1).follow_links(false) {
-        let entry = entry?;
-        if crate::apply_backup::is_backup_name(entry.file_name()) {
-            bail!(
-                "{} holds {}, a backup that `dotfiles apply` made; move it elsewhere first",
-                display_path(dir),
-                display_path(entry.path())
-            );
-        }
-    }
-    Ok(())
 }
 
 fn directory_contents(
@@ -1538,11 +1521,6 @@ pub(crate) fn classify_coverage(coverage: &super::store::Coverage, display: &str
     };
     let local = file::replace_path(Path::new(display));
     let root = file::replace_path(Path::new(&owner.path));
-    // Backups are never captured and never recorded, so not holding one
-    // says nothing about whether it was there.
-    if super::tracked::is_apply_backup(&root, &local) {
-        return PathState::Omitted(super::tracked::APPLY_BACKUP_REASON.into());
-    }
     // Recompile saved exclusions against the current filesystem. If a
     // symlink now expands a rule into an unusable glob, coverage is unknown.
     // A checkpoint written by another matcher read its lists
@@ -1964,7 +1942,6 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     }
     let bytes = repo.cat_object(oid)?;
     if path.is_dir() && !path.is_symlink() {
-        keep_backups(path)?;
         std::fs::remove_dir_all(path)?;
     } else if path.is_symlink() || (mode == "120000" && path.exists()) {
         std::fs::remove_file(path)?;
@@ -2080,7 +2057,6 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
     if path.is_symlink() || path.is_file() {
         std::fs::remove_file(path)?;
     } else if path.is_dir() {
-        keep_backups(path)?;
         std::fs::remove_dir_all(path)?;
     }
     Ok(())
@@ -2089,19 +2065,6 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 #[cfg(all(test, unix))]
 mod permission_tests {
     use super::*;
-
-    #[test]
-    fn a_directory_holding_a_backup_is_not_removed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let target = dir.path().join("conf.d");
-        std::fs::create_dir_all(target.join("sub"))?;
-        std::fs::write(target.join("sub/a"), "a")?;
-        keep_backups(&target)?;
-        std::fs::write(target.join("sub/a.mise-bak"), "mine")?;
-        assert!(remove(&target).is_err());
-        assert!(target.join("sub/a.mise-bak").exists());
-        Ok(())
-    }
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]

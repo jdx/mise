@@ -1797,7 +1797,7 @@ Skip confirmation prompts
 Skip configured repositories with local changes instead of failing
 .TP
 \fB\-\-force\-dotfiles\fR
-Replace files that conflict with whole\-file dotfile entries, keeping each as `<target>.mise\-bak[.N]`
+Replace files that conflict with whole\-file dotfile entries, keeping backups in the state directory
 .TP
 \fB\-\-force\-restart\fR
 Skip `restart_when` checks: restart services that need it without waiting
@@ -5513,7 +5513,7 @@ With `\-\-prune`, also removes files that dotfile groups deployed but no active 
 .PP
 .TP
 \fB\-f, \-\-force\fR
-Replace files that conflict with whole\-file dotfile entries, keeping each as `<target>.mise\-bak[.N]`
+Replace files that conflict with whole\-file dotfile entries, keeping backups in the state directory
 .TP
 \fB\-n, \-\-dry\-run\fR
 Print the actions that would run without writing anything

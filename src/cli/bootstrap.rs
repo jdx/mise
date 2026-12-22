@@ -250,7 +250,7 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     skip_dirty: bool,
 
-    /// Replace files that conflict with whole-file dotfile entries, keeping each as `<target>.mise-bak[.N]`
+    /// Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
     #[usage(long)]
     force_dotfiles: bool,
 

@@ -1,62 +1,76 @@
 //! What a forced dotfiles apply replaces is moved aside, not deleted.
 //!
-//! The old file or directory stays next to the target as `<target>.mise-bak`
-//! (then `.mise-bak.1`, `.mise-bak.2`, ... so an earlier backup is never
-//! overwritten). Moving it keeps its content, mode, owner, ACL and extended
-//! attributes, and it stays in the same directory, so the backup is readable
-//! by nobody who could not read the original.
+//! The old file or directory goes to
+//! `<state>/dotfiles-backups/<YYYYmmdd-HHMMSS>[-N]/<its full path>`, so it
+//! says where it came from and no two share a place. The `dotfiles-backups`
+//! directory is readable by its owner only.
+//!
+//! On the same filesystem it is renamed there, which keeps its content, mode,
+//! owner, ACL and extended attributes. Across filesystems it is copied, and
+//! the original is removed only once the whole copy is there.
 
-use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Mutex;
 
 use eyre::{Result, WrapErr, bail};
+use walkdir::WalkDir;
 
 use mise_util::file::{self, display_path};
 
-const SUFFIX: &str = ".mise-bak";
-/// How many backups of one target can pile up before apply refuses to go on.
-const MAX_BACKUPS: usize = 1000;
-
-/// Whether `name` is the name [`move_aside`] gives a backup.
-/// Compared as bytes: a name that is not UTF-8 is a backup name all the same.
-pub(crate) fn is_backup_name(name: &OsStr) -> bool {
-    let name = name.as_encoded_bytes();
-    // the last suffix, after a stem that is not empty
-    (1..name.len())
-        .rev()
-        .find_map(|at| name[at..].strip_prefix(SUFFIX.as_bytes()))
-        .is_some_and(is_backup_tail)
-}
-
-/// Whether what follows the suffix is nothing, or `.<number>`.
-fn is_backup_tail(rest: &[u8]) -> bool {
-    rest.is_empty()
-        || rest
-            .strip_prefix(b".")
-            .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
-}
-
-/// The path `path` is a backup of, if its name is a backup's, as encoded
-/// bytes so two names that are not UTF-8 are never taken for one.
-pub(crate) fn backed_up_path(path: &Path) -> Option<&[u8]> {
-    if !is_backup_name(path.file_name()?) {
-        return None;
+/// Where every backup is kept.
+fn root() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("mise-test-backups-{}", std::process::id()))
     }
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let suffix = SUFFIX.as_bytes();
-    let at = bytes
-        .windows(suffix.len())
-        .rposition(|window| window == suffix)?;
-    Some(&bytes[..at])
+    #[cfg(not(test))]
+    {
+        mise_util::dirs::STATE.join("dotfiles-backups")
+    }
 }
 
-/// Move the real file or directory at `path` to a backup name beside it and
-/// return that name. A symlink or junction holds nothing but its destination,
-/// and a missing path nothing at all: both are left alone and return `None`.
+/// `path` as a relative path under a backup directory: `/home/me/.zshrc` is
+/// `home/me/.zshrc`, and `C:\Users\me` is `C\Users\me`.
+fn mirrored(path: &Path) -> Result<PathBuf> {
+    let mut mirrored = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    mirrored.push(char::from(drive).to_string());
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    mirrored.push("UNC");
+                    mirrored.push(server);
+                    mirrored.push(share);
+                }
+                Prefix::Verbatim(name) | Prefix::DeviceNS(name) => mirrored.push(name),
+            },
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => bail!("{} holds `..`", display_path(path)),
+            Component::Normal(name) => mirrored.push(name),
+        }
+    }
+    if mirrored.as_os_str().is_empty() {
+        bail!("{} is a whole filesystem", display_path(path));
+    }
+    Ok(mirrored)
+}
+
+/// Where a plan says the backup of `path` will go. `<time>` is chosen when it
+/// is made.
+pub(crate) fn planned(path: &Path) -> PathBuf {
+    let mirrored = mirrored(path).unwrap_or_default();
+    root().join("<time>").join(mirrored)
+}
+
+/// Move the real file or directory at `path` to a backup and return where it
+/// went. A symlink or junction holds nothing but its destination, and a
+/// missing path nothing at all: both are left alone and return `None`.
 ///
-/// On an error the original is still where it was, and the caller must not
-/// go on to replace it.
+/// On an error the original is kept, and the caller must not go on to replace
+/// it.
 pub(crate) fn move_aside(path: &Path) -> Result<Option<PathBuf>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -70,7 +84,7 @@ pub(crate) fn move_aside(path: &Path) -> Result<Option<PathBuf>> {
     if file::is_symlink_or_junction(path) {
         return Ok(None);
     }
-    let backup = move_to_free_name(path, metadata.is_dir())
+    let backup = move_into(&root(), path, metadata.is_dir())
         .wrap_err_with(|| format!("cannot back up {}, so it is kept", display_path(path)))?;
     info!(
         "files: moved {} to {}",
@@ -80,75 +94,275 @@ pub(crate) fn move_aside(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
-/// Move `path` to the first free backup name, without ever replacing what
-/// another run, or an earlier apply, left under one.
-fn move_to_free_name(path: &Path, is_dir: bool) -> Result<PathBuf> {
-    let Some(name) = path.file_name() else {
-        bail!("{} has no file name", display_path(path));
-    };
-    for n in 0..MAX_BACKUPS {
-        let mut backup_name = name.to_os_string();
-        backup_name.push(SUFFIX);
-        if n > 0 {
-            backup_name.push(format!(".{n}"));
-        }
-        let backup = path.with_file_name(backup_name);
-        if rename_into_free(path, &backup, is_dir)? {
-            return Ok(backup);
-        }
+/// The backup directory this process is filling, and what it holds.
+static RUN: Mutex<Option<(PathBuf, Vec<PathBuf>)>> = Mutex::new(None);
+
+/// Move `path` under `root`, never over or into an earlier backup.
+fn move_into(root: &Path, path: &Path, is_dir: bool) -> Result<PathBuf> {
+    if is_dir && resolved(root).starts_with(resolved(path)) {
+        bail!("the backup directory {} is inside it", display_path(root));
     }
-    bail!(
-        "{} backups of {} already exist; remove the ones you no longer need",
-        MAX_BACKUPS,
-        display_path(path)
-    )
+    let relative = mirrored(path)?;
+    crate::history::store::create_private_dir(root)?;
+
+    let mut run = RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let usable = run.as_ref().is_some_and(|(dir, kept)| {
+        let backup = dir.join(&relative);
+        dir.parent() == Some(root)
+            && !kept.iter().any(|earlier| backup.starts_with(earlier))
+            && backup.symlink_metadata().is_err()
+    });
+    if !usable {
+        *run = Some((new_run(root)?, vec![]));
+    }
+    let Some((dir, kept)) = run.as_mut() else {
+        bail!("no backup directory");
+    };
+    let backup = dir.join(&relative);
+    if let Some(parent) = backup.parent() {
+        file::create_dir_all(parent)?;
+    }
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::CrossesDevices => copy_across(path, &backup)?,
+        Err(err) => return Err(err.into()),
+    }
+    kept.push(backup.clone());
+    Ok(backup)
 }
 
-/// Rename `from` to `to` if nothing is there, and say whether it did.
-fn rename_into_free(from: &Path, to: &Path, is_dir: bool) -> Result<bool> {
-    match std::fs::symlink_metadata(to) {
-        Ok(_) => return Ok(false),
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    // a rename replaces a file, and an empty directory too, so claim the
-    // name first: creating it fails if something got there since the check
-    let claim = if is_dir {
-        std::fs::create_dir(to)
-    } else {
-        std::fs::File::create_new(to).map(drop)
-    };
-    match claim {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
-        Err(err) => return Err(err.into()),
-    }
-    let Err(err) = std::fs::rename(from, to) else {
-        return Ok(true);
-    };
-    let removed = if is_dir {
-        std::fs::remove_dir(to)
-    } else {
-        std::fs::remove_file(to)
-    };
-    if let Err(cleanup) = removed {
-        return Err(err)
-            .wrap_err_with(|| format!("an empty {} was left behind: {cleanup}", display_path(to)));
-    }
-    // not every Windows filesystem renames a directory over an empty one
-    if cfg!(windows) && is_dir {
-        // there a directory also renames over a file, so look again
-        let taken = || std::fs::symlink_metadata(to).is_ok();
-        if taken() {
-            return Ok(false);
-        }
-        return match std::fs::rename(from, to) {
-            Ok(()) => Ok(true),
-            Err(_) if taken() => Ok(false),
-            Err(err) => Err(err.into()),
+/// `path` with the links in its existing part followed.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|dir| {
+            let rest = path.strip_prefix(dir).ok()?;
+            Some(dunce::canonicalize(dir).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// A directory under `root` that nothing else has used.
+fn new_run(root: &Path) -> Result<PathBuf> {
+    let time = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string();
+    let mut n = 1;
+    loop {
+        let name = match n {
+            1 => time.clone(),
+            n => format!("{time}-{n}"),
         };
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(err) => {
+                return Err(err).wrap_err_with(|| format!("creating {}", display_path(&dir)));
+            }
+        }
     }
-    Err(err.into())
+}
+
+/// Move `from` to `to` on another filesystem.
+///
+/// `from` is first renamed beside itself, which proves it can be taken away at
+/// all, so a copy is never made of something that would then be half removed.
+/// If the copy fails it is put back and the partial copy discarded.
+fn copy_across(from: &Path, to: &Path) -> Result<()> {
+    let Some(name) = from.file_name() else {
+        bail!("{} has no file name", display_path(from));
+    };
+    let mut aside = name.to_os_string();
+    aside.push(format!(".mise-moving-{}", std::process::id()));
+    let aside = from.with_file_name(aside);
+    if aside.symlink_metadata().is_ok() {
+        bail!("{} is in the way", display_path(&aside));
+    }
+    std::fs::rename(from, &aside)?;
+    if let Err(err) = copy_tree(&aside, to) {
+        discard(to);
+        std::fs::rename(&aside, from).wrap_err_with(|| {
+            format!("{} is now at {}", display_path(from), display_path(&aside))
+        })?;
+        return Err(err);
+    }
+    // the backup is complete, so what cannot be removed here loses nothing
+    if let Err(err) = remove_tree(&aside) {
+        warn!(
+            "files: backed up {}, but could not remove {}: {err}",
+            display_path(from),
+            display_path(&aside)
+        );
+    }
+    Ok(())
+}
+
+/// Copy the file or directory at `from` to the new path `to`, with the links
+/// in it, its modes, owners, times and extended attributes.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    let mut directories = vec![];
+    for entry in WalkDir::new(from).follow_links(false) {
+        let entry = entry?;
+        let source = entry.path();
+        let dest = match source.strip_prefix(from)? {
+            rest if rest.as_os_str().is_empty() => to.to_path_buf(),
+            rest => to.join(rest),
+        };
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            std::fs::create_dir(&dest)?;
+            directories.push((source.to_path_buf(), dest));
+            continue;
+        }
+        if kind.is_symlink() {
+            copy_link(source, &dest)?;
+        } else if kind.is_file() {
+            file::copy_tree_file(source, &dest)?;
+        } else {
+            bail!(
+                "{} is neither a file, a directory nor a link",
+                display_path(source)
+            );
+        }
+        copy_metadata(source, &dest)
+            .wrap_err_with(|| format!("copying the metadata of {}", display_path(source)))?;
+    }
+    // children first, so a read-only directory is filled before it is one
+    for (source, dest) in directories.into_iter().rev() {
+        copy_metadata(&source, &dest)
+            .wrap_err_with(|| format!("copying the metadata of {}", display_path(&source)))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+
+    let dest = std::fs::read_link(from)?;
+    if !std::fs::symlink_metadata(from)?
+        .file_type()
+        .is_symlink_dir()
+    {
+        symlink_file(dest, to)?;
+    } else if let Err(err) = symlink_dir(&dest, to) {
+        // without the symlink privilege, a junction holds an absolute one
+        if !dest.is_absolute() {
+            return Err(err.into());
+        }
+        file::make_symlink(&dest, to)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_metadata(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+
+    use nix::fcntl::AT_FDCWD;
+    use nix::sys::stat::{UtimensatFlags, utimensat};
+    use nix::sys::time::TimeSpec;
+
+    let source = std::fs::symlink_metadata(from)?;
+    let link = source.file_type().is_symlink();
+    // attributes can only be set on what its owner can write
+    if !link {
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let dest = std::fs::symlink_metadata(to)?;
+    if (source.uid(), source.gid()) != (dest.uid(), dest.gid()) {
+        lchown(to, Some(source.uid()), Some(source.gid()))?;
+    }
+    match xattr::list(from) {
+        Ok(names) => {
+            for name in names {
+                // the destination is labelled by its own policy
+                if name == "security.selinux" {
+                    continue;
+                }
+                let value = xattr::get(from, &name)?;
+                if let Some(value) = value
+                    && xattr::get(to, &name)?.as_ref() != Some(&value)
+                {
+                    xattr::set(to, &name, &value)?;
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::Unsupported => {}
+        Err(err) => return Err(err.into()),
+    }
+    // after the owner, whose change clears setuid and setgid
+    if !link {
+        std::fs::set_permissions(to, source.permissions())?;
+    }
+    utimensat(
+        AT_FDCWD,
+        to,
+        &TimeSpec::new(source.atime() as _, source.atime_nsec() as _),
+        &TimeSpec::new(source.mtime() as _, source.mtime_nsec() as _),
+        UtimensatFlags::NoFollowSymlink,
+    )?;
+    Ok(())
+}
+
+/// A file copy on Windows keeps its attributes and times. What it does not
+/// keep is an explicit ACL: the copy takes the backup directory's.
+#[cfg(windows)]
+fn copy_metadata(_from: &Path, _to: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Remove a tree that has been copied, including its read-only directories.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    #[cfg(unix)]
+    for entry in WalkDir::new(path).follow_links(false) {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            let mut permissions = std::fs::symlink_metadata(entry.path())?.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            std::fs::set_permissions(entry.path(), permissions)?;
+        }
+    }
+    std::fs::remove_dir_all(path)
+}
+
+/// Throw away the partial copy of a move that failed.
+fn discard(path: &Path) {
+    if path.symlink_metadata().is_ok()
+        && let Err(err) = remove_tree(path)
+    {
+        warn!(
+            "files: could not remove the partial backup {}: {err}",
+            display_path(path)
+        );
+    }
+}
+
+/// The backups made of `path` by this test process, oldest first.
+#[cfg(test)]
+pub(crate) fn backups_of(path: &Path) -> Vec<PathBuf> {
+    let Ok(relative) = mirrored(path) else {
+        return vec![];
+    };
+    let mut found = std::fs::read_dir(root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|run| run.path().join(&relative))
+        .filter(|backup| backup.symlink_metadata().is_ok())
+        .collect::<Vec<_>>();
+    found.sort();
+    found
 }
 
 #[cfg(test)]
@@ -156,125 +370,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn earlier_backups_are_never_overwritten() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let target = dir.path().join("zshrc");
-        for content in ["first", "second", "third"] {
-            std::fs::write(&target, content)?;
-            move_aside(&target)?;
-            assert!(!target.exists());
-        }
-        for (name, content) in [
-            ("zshrc.mise-bak", "first"),
-            ("zshrc.mise-bak.1", "second"),
-            ("zshrc.mise-bak.2", "third"),
-        ] {
-            assert_eq!(std::fs::read_to_string(dir.path().join(name))?, content);
+    fn a_backup_path_says_where_it_came_from() -> Result<()> {
+        if cfg!(windows) {
+            assert_eq!(mirrored(Path::new(r"C:\a\b"))?, Path::new(r"C\a\b"));
+            assert_eq!(
+                mirrored(Path::new(r"\\host\share\a"))?,
+                Path::new(r"UNC\host\share\a")
+            );
+        } else {
+            assert_eq!(mirrored(Path::new("/a/b"))?, Path::new("a/b"));
+            assert!(mirrored(Path::new("/")).is_err());
+            assert!(mirrored(Path::new("/a/../b")).is_err());
         }
         Ok(())
     }
 
     #[test]
-    fn a_read_only_file_moves() -> Result<()> {
+    fn what_is_moved_aside_is_never_overwritten() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let target = dir.path().join("conf");
-        std::fs::write(&target, "mine")?;
-        let mut permissions = std::fs::metadata(&target)?.permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&target, permissions)?;
+        let root = dir.path().join("backups");
+        let target = dir.path().join("settings");
 
-        let backup = move_aside(&target)?.expect("moved");
+        file::create_dir_all(&target)?;
+        file::write(target.join("inner"), "first")?;
+        let first = move_into(&root, &target, true)?;
+        file::write(&target, "second")?;
+        let second = move_into(&root, &target, false)?;
+        assert_ne!(first, second);
+        assert_eq!(file::read_to_string(first.join("inner"))?, "first");
+        assert_eq!(file::read_to_string(&second)?, "second");
 
-        assert!(!target.exists());
-        assert!(std::fs::metadata(&backup)?.permissions().readonly());
-        Ok(())
-    }
+        // something under an earlier backup does not go into it
+        file::create_dir_all(&target)?;
+        file::write(target.join("other"), "third")?;
+        let third = move_into(&root, &target.join("other"), false)?;
+        assert!(!third.starts_with(&second) && !third.starts_with(&first));
 
-    #[test]
-    fn a_directory_moves_whole_and_a_missing_path_is_nothing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let target = dir.path().join("nvim");
-        std::fs::create_dir(&target)?;
-        std::fs::write(target.join("init.lua"), "mine")?;
-        // an empty directory already holds the first name
-        std::fs::create_dir(dir.path().join("nvim.mise-bak"))?;
-
-        let backup = move_aside(&target)?.expect("moved");
-
-        assert_eq!(backup, dir.path().join("nvim.mise-bak.1"));
-        assert_eq!(std::fs::read_to_string(backup.join("init.lua"))?, "mine");
-        assert_eq!(move_aside(&target)?, None);
+        // a directory cannot be moved into itself
+        assert!(move_into(&target.join("backups"), &target, true).is_err());
+        assert!(target.is_dir());
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_backup_keeps_the_mode_and_a_link_is_left_alone() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_move_across_filesystems_keeps_the_tree() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
         let dir = tempfile::tempdir()?;
-        let target = dir.path().join("netrc");
-        std::fs::write(&target, "password")?;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        let from = dir.path().join("from");
+        file::create_dir_all(from.join("sub"))?;
+        file::write(from.join("sub/secret"), "secret")?;
+        symlink("nowhere", from.join("link"))?;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        mode(&from.join("sub/secret"), 0o400)?;
+        mode(&from.join("sub"), 0o500)?;
+        let written = from.join("sub/secret").metadata()?.mtime();
 
-        let backup = move_aside(&target)?.expect("moved");
+        let to = dir.path().join("to");
+        copy_across(&from, &to)?;
+        assert!(from.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(file::read_to_string(to.join("sub/secret"))?, "secret");
+        assert_eq!(std::fs::read_link(to.join("link"))?, Path::new("nowhere"));
+        assert_eq!(to.join("sub/secret").metadata()?.mode() & 0o777, 0o400);
+        assert_eq!(to.join("sub").metadata()?.mode() & 0o777, 0o500);
+        assert_eq!(to.join("sub/secret").metadata()?.mtime(), written);
+        mode(&to.join("sub"), 0o700)?;
 
-        assert_eq!(
-            std::fs::metadata(&backup)?.permissions().mode() & 0o7777,
-            0o600
-        );
-        std::os::unix::fs::symlink(&backup, &target)?;
-        assert_eq!(move_aside(&target)?, None);
-        assert!(target.is_symlink());
+        // a copy that cannot be finished puts the original back
+        let socket = dir.path().join("broken");
+        file::create_dir_all(&socket)?;
+        file::write(socket.join("a"), "a")?;
+        let _listener = std::os::unix::net::UnixListener::bind(socket.join("s"))?;
+        let dest = dir.path().join("dest");
+        assert!(copy_across(&socket, &dest).is_err());
+        assert_eq!(file::read_to_string(socket.join("a"))?, "a");
+        assert!(dest.symlink_metadata().is_err());
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_backup_leaves_the_original() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        // too long once the suffix is added, whoever runs the test
-        let target = dir.path().join("a".repeat(250));
-        std::fs::write(&target, "mine")?;
-
-        assert!(move_aside(&target).is_err());
-        assert_eq!(std::fs::read_to_string(&target)?, "mine");
-        Ok(())
-    }
-
-    #[test]
-    fn a_backup_belongs_to_the_exact_name() {
-        let of = |path: &'static str| backed_up_path(Path::new(path));
-        assert_eq!(of("/h/conf.mise-bak"), Some(&b"/h/conf"[..]));
-        assert_eq!(of("/h/conf.mise-bak.3"), Some(&b"/h/conf"[..]));
-        assert_eq!(of("/h/a.mise-bak.mise-bak"), Some(&b"/h/a.mise-bak"[..]));
-        assert_eq!(of("/h/conf.mise-bak/inner"), None);
-        assert_eq!(of("/h/conf"), None);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let path = Path::new(OsStr::from_bytes(b"/h/conf\xff.mise-bak"));
-            assert_eq!(backed_up_path(path), Some(&b"/h/conf\xff"[..]));
-        }
-    }
-
-    #[test]
-    fn backup_names() {
-        assert!(is_backup_name(".zshrc.mise-bak".as_ref()));
-        assert!(is_backup_name("server.key.mise-bak.12".as_ref()));
-        assert!(!is_backup_name(".mise-bak".as_ref()));
-        assert!(!is_backup_name("zshrc.mise-bak.old".as_ref()));
-        assert!(!is_backup_name("zshrc.mise-bak.".as_ref()));
-        assert!(!is_backup_name("zshrc.bak".as_ref()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let name = OsStr::from_bytes(b"conf\xff.mise-bak.1");
-            assert!(is_backup_name(name));
-            assert!(crate::history::tracked::is_apply_backup(
-                Path::new("/h"),
-                &Path::new("/h/dir").join(name)
-            ));
-            assert!(!is_backup_name(OsStr::from_bytes(b"conf.mise-bak.\xff")));
-        }
     }
 }

@@ -24,27 +24,32 @@ echo "my init" >"$HOME/.config/nvim/init.lua"
 echo "my alpha" >"$HOME/.config/each/a.conf"
 echo "other" >"$HOME/elsewhere/b.conf"
 ln -s "$HOME/elsewhere/b.conf" "$HOME/.config/each/b.conf"
-# an earlier backup stays as it is
-echo "older" >"$HOME/.zshrc.mise-bak"
+BACKUPS="$MISE_STATE_DIR/dotfiles-backups"
+# the one backup of $1
+backup() { echo "$BACKUPS"/*"$1"; }
 
 assert_fail "mise dot apply --yes" "refusing to overwrite"
 assert "cat ~/.zshrc" "mine"
 
 # the plan shows where a link points before it is re-pointed
 assert_contains "mise dot apply --force --dry-run" "~/.config/each/b.conf currently links to ~/elsewhere/b.conf"
+assert_contains "mise dot apply --force --dry-run" "~/.zshrc would be moved to"
+assert_fail "ls $BACKUPS"
 assert "cat ~/.zshrc" "mine"
 
 assert_succeed "mise dot apply --force --yes"
 assert "cat ~/.zshrc" "managed"
-assert "cat ~/.zshrc.mise-bak" "older"
-assert "cat ~/.zshrc.mise-bak.1" "mine"
-assert "ls -l ~/.zshrc.mise-bak.1 | cut -c1-10" "-rw-------"
-assert "cat ~/.config/nvim.mise-bak/init.lua" "my init"
+assert "cat $(backup "$HOME/.zshrc")" "mine"
+assert "ls -l $(backup "$HOME/.zshrc") | cut -c1-10" "-rw-------"
+assert "ls -ld $BACKUPS | cut -c1-10" "drwx------"
+assert "cat $(backup "$HOME/.config/nvim")/init.lua" "my init"
 assert "cat ~/.config/nvim/init.lua" "init"
-assert "cat ~/.config/each/a.conf.mise-bak" "my alpha"
+assert "cat $(backup "$HOME/.config/each/a.conf")" "my alpha"
 assert "cat ~/.config/each/a.conf" "alpha"
+# nothing is left beside a target
+assert_fail "ls ~/.zshrc.mise-bak"
 # a link holds no content, so there is nothing to keep
-assert_fail "ls ~/.config/each/b.conf.mise-bak"
+assert_fail "ls $BACKUPS/*$HOME/.config/each/b.conf"
 assert "cat ~/elsewhere/b.conf" "other"
 
 # a link elsewhere is re-pointed without --force, and says from where
@@ -52,6 +57,26 @@ ln -sfn "$HOME/elsewhere/b.conf" "$HOME/.zshrc"
 assert_contains "mise dot apply --dry-run" "~/.zshrc currently links to ~/elsewhere/b.conf"
 assert_succeed "mise dot apply --yes"
 assert "cat ~/.zshrc" "managed"
+
+# another backup of the same target gets its own place
+rm "$HOME/.zshrc"
+echo "mine again" >"$HOME/.zshrc"
+assert_succeed "mise dot apply --force --yes"
+assert "cat $BACKUPS/*$HOME/.zshrc | sort" "mine
+mine again"
+
+# from another filesystem the backup is copied, keeping its mode
+if [ -d /dev/shm ] && [ "$(stat -c %d /dev/shm)" != "$(stat -c %d "$HOME")" ]; then
+  OTHER="$(mktemp -d /dev/shm/mise-e2e.XXXXXX)"
+  rm "$HOME/.zshrc"
+  echo "carried" >"$HOME/.zshrc"
+  chmod 640 "$HOME/.zshrc"
+  MISE_STATE_DIR="$OTHER" mise dot apply --force --yes
+  assert "cat $OTHER/dotfiles-backups/*$HOME/.zshrc" "carried"
+  assert "ls -l $OTHER/dotfiles-backups/*$HOME/.zshrc | cut -c1-10" "-rw-r-----"
+  assert "cat ~/.zshrc" "managed"
+  rm -rf "$OTHER"
+fi
 
 # a backup that cannot be made keeps the original
 if [ "$(id -u)" != 0 ]; then
