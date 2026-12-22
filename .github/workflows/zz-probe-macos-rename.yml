@@ -1,36 +1,41 @@
-# Temporary diagnostic, never merged: why packages::nix tests get EACCES on one macOS runner class.
+# Temporary diagnostic, never merged: does the jdix-store fix work on macOS 15?
 name: probe-macos-rename
 on:
   push:
     branches: [claude/project-thread-nnw4jw]
 permissions: {}
 jobs:
-  probe:
+  store:
     strategy:
       fail-fast: false
       matrix:
-        runner: [namespace-profile-endev-macos-arm64, macos-latest]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
+        ref: [main, claude/project-thread-nnw4jw]
+    runs-on: namespace-profile-endev-macos-arm64
+    timeout-minutes: 30
+    steps:
+      - shell: bash
+        env:
+          REF: ${{ matrix.ref }}
+        run: |
+          sw_vers
+          rustup update stable --no-self-update && rustup default stable
+          git clone --depth 1 --branch "$REF" https://github.com/jdx/jdix
+          cd jdix && git log -1 --oneline
+          cargo test -p jdix-store --locked --no-fail-fast
+  mise:
+    runs-on: namespace-profile-endev-macos-arm64
+    timeout-minutes: 60
     steps:
       - shell: bash
         run: |
-          sw_vers; uname -a; id; umask; ls -lde /tmp/ /private/tmp; mount | head -20; csrutil status || true
-          cat > "$RUNNER_TEMP/p.c" <<'C'
-          #include <stdio.h>
-          #include <errno.h>
-          #include <string.h>
-          #include <sys/stat.h>
-          #include <sys/stdio.h>
-          #include <fcntl.h>
-          static void t(const char*a,const char*b,int excl){int r=excl?renameatx_np(AT_FDCWD,a,AT_FDCWD,b,RENAME_EXCL):rename(a,b);
-            printf("%s %s -> %s: %s\n",excl?"excl ":"plain",a,b,r?strerror(errno):"ok");}
-          int main(){int modes[]={0755,0555};char a[64],b[64];
-            mkdir("p1",0755);mkdir("p2",0755);
-            for(int m=0;m<2;m++)for(int x=0;x<2;x++)for(int k=0;k<2;k++){
-              sprintf(a,"p1/d%o_%d_%d",modes[m],x,k);sprintf(b,"%s/n%o_%d_%d",k?"p2":"p1",modes[m],x,k);
-              mkdir(a,0755);chmod(a,modes[m]);t(a,b,x);}
-            return 0;}
-          C
-          cc -o "$RUNNER_TEMP/p" "$RUNNER_TEMP/p.c"
-          for base in /tmp "$HOME"; do d=$(mktemp -d "$base/probe.XXXXXX"); echo "== $d"; (cd "$d" && "$RUNNER_TEMP/p"); done
+          sw_vers
+          rustup update stable --no-self-update && rustup default stable
+          git clone --depth 1 https://github.com/jdx/mise
+          git clone --depth 1 --branch claude/project-thread-nnw4jw https://github.com/jdx/jdix
+          printf '\n[patch.crates-io]\n' > patch.toml
+          for c in brew conda core env index nix-build nix-eval nix-runtime relocate store; do
+            printf 'jdix-%s = { path = "%s/jdix/crates/jdix-%s" }\n' "$c" "$PWD" "$c" >> patch.toml
+          done
+          printf 'jdix-lib = { path = "%s/jdix/crates/jdix" }\n' "$PWD" >> patch.toml
+          cat patch.toml; cd mise
+          cargo test --config ../patch.toml --all-features --ignore-rust-version --lib packages::nix::tests
