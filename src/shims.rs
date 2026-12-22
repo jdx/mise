@@ -1369,7 +1369,9 @@ async fn sync_command_wrapper_shims(
             let publish = || fs::rename(&source, &destination);
             let mut published = publish();
             if published.is_err() && cfg!(windows) && destination.exists() {
-                remove_shim_with_rename_fallback(&destination)?;
+                if !remove_wrapper_unless_locked(&destination)? {
+                    continue;
+                }
                 published = publish();
             }
             published.wrap_err_with(|| {
@@ -1400,7 +1402,7 @@ async fn sync_command_wrapper_shims(
     for shim in actual.difference(&desired) {
         let path = wrappers_dir.join(shim);
         if cfg!(windows) {
-            remove_shim_with_rename_fallback(&path)?;
+            remove_wrapper_unless_locked(&path)?;
         } else {
             file::remove_all(&path)?;
         }
@@ -1562,6 +1564,19 @@ fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
         .ok()?;
     let snap_mount = snap.parent()?;
     Some(snap_mount.join("current").join(relative))
+}
+
+/// Removes a Windows command wrapper. One that another process holds is left in place with a
+/// warning, returning `false`, so that the other wrappers are still handled.
+fn remove_wrapper_unless_locked(path: &Path) -> Result<bool> {
+    match remove_shim_with_rename_fallback(path) {
+        Ok(()) => Ok(true),
+        Err(err) if cfg!(windows) && is_windows_lock_error(&err) => {
+            warn!("{err:#}. Close any process using it, then run `mise reshim --force`.");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Remove a single shim file. On Windows, if deletion fails (e.g. because the
@@ -3176,6 +3191,20 @@ mod tests {
         assert!(!shim_name_excluded(&excluded, "python3.12"));
         assert!(!shim_name_excluded(&excluded, "python3.12-config"));
         assert!(!shim_name_excluded(&excluded, "pythonx"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_wrapper_is_left_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("foo.exe");
+        std::fs::write(&wrapper, "old").unwrap();
+        let held = hold(&wrapper);
+        assert!(!remove_wrapper_unless_locked(&wrapper).unwrap());
+        assert!(wrapper.exists());
+        drop(held);
+        assert!(remove_wrapper_unless_locked(&wrapper).unwrap());
+        assert!(!wrapper.exists());
     }
 
     #[test]
