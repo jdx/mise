@@ -7246,6 +7246,8 @@ dependencies = [
  "async-backtrace",
  "async-trait",
  "aube",
+ "aube-lockfile",
+ "aube-manifest",
  "aube-registry",
  "aube-store",
  "aws-config",
