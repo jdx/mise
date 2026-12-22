@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# `mise prune` removes the `<version>~uv~<digest>` environments that a change to a
+# tool's Python or options left behind, and keeps the ones another directory's
+# Python still resolves to.
+
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+
+installs="$MISE_DATA_DIR/installs/pypi-cowsay"
+envs() {
+  find "$installs" -maxdepth 1 -name '6.1~uv~*' | wc -l | tr -d ' '
+}
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+uv = "0.8.5"
+python = "3.13"
+"pypi:cowsay" = { version = "6.1", python = "3.13" }
+EOF
+mise install
+assert "echo $(envs)" "1"
+
+# A new `python` option replaces the environment, and the old Python with it.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+uv = "0.8.5"
+"pypi:cowsay" = { version = "6.1", python = "3.12" }
+EOF
+# Nothing is replaced while the new environment is missing.
+assert_not_contains "mise prune --dry-run 2>&1" "cowsay@6.1~uv~"
+mise install
+assert "echo $(envs)" "2"
+assert_contains "mise prune --dry-run 2>&1" "cowsay@6.1~uv~"
+assert_contains "mise prune --dry-run 2>&1" "python@3.13"
+mise prune --yes
+assert "echo $(envs)" "1"
+assert_contains "mise x -- cowsay -t moo" "moo"
+
+# Without a `python` option the Python comes from the directory mise runs in, so
+# only environments built with the same Python are replaced. A locked graph puts
+# them in `~uv~` directories, and needs a newer uv.
+export MISE_LOCKFILE=1
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+uv = "0.12.10"
+python = "3.13"
+"pypi:cowsay" = "6.1"
+EOF
+mise install uv
+mise lock --global
+mise install
+# The environment built with 3.12 stays: another directory may use that Python.
+mise prune --yes
+assert "echo $(envs)" "2"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+uv = "0.12.10"
+python = "3.13"
+"pypi:cowsay" = { version = "6.1", with = ["six"] }
+EOF
+mise lock --global
+mise install
+assert "echo $(envs)" "3"
+mise prune --yes
+assert "echo $(envs)" "2"
+assert_contains "mise x -- cowsay -t moo" "moo"

@@ -1885,7 +1885,8 @@ fn is_named_in(names: &std::collections::BTreeSet<String>, ba: &BackendArg) -> b
 /// the Python it was built with, and that Python comes from the directory the
 /// toolset is resolved in. A global tool therefore resolves to a different
 /// directory per project, so keep the installs of the same version built with
-/// any other Python as well.
+/// any other Python as well, unless the one this config resolves to replaces
+/// them (see [`UvReplacement`]).
 fn keep_uv_python_variants(
     tv: &ToolVersion,
     source: &Path,
@@ -1902,18 +1903,36 @@ fn keep_uv_python_variants(
     let Ok(backend) = tv.backend() else {
         return Ok(());
     };
-    for v in backend.list_installed_versions() {
-        if v.starts_with(&prefix) {
-            needed
-                .entry((tv.ba().short.to_string(), v))
-                .or_default()
-                .insert(source.to_path_buf());
-        }
-    }
     // Graph locks also write receipts for system and non-core interpreters.
     // Only an explicit selector owns a mise Python runtime that must be
     // retained through the receipt closure below.
     let selected_python = crate::backend::pipx::has_selected_python(tv)?;
+    let replacement = UvReplacement::of(tv, selected_python);
+    let replaced = |dir: &Path| replacement.as_ref().is_some_and(|r| r.replaces(dir));
+    // The listing names one copy of a version installed both for the user and
+    // for the system, so look in each directory.
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let roots = [
+        tv.ba().installs_path().to_path_buf(),
+        system_installs.join(tv.ba().tool_dir_name()),
+    ];
+    for v in backend.list_installed_versions() {
+        if !v.starts_with(&prefix) {
+            continue;
+        }
+        let mut dirs = roots
+            .iter()
+            .map(|root| root.join(&v))
+            .filter(|dir| dir.is_dir())
+            .peekable();
+        if dirs.peek().is_some() && dirs.all(|dir| replaced(&dir)) {
+            continue;
+        }
+        needed
+            .entry((tv.ba().short.to_string(), v))
+            .or_default()
+            .insert(source.to_path_buf());
+    }
     // A retained variant may have been built before its selector's lock entry
     // advanced. Its receipt is authoritative for the runtime closure of that
     // existing environment, so retain that exact Python as well. Do not merely
@@ -1922,7 +1941,6 @@ fn keep_uv_python_variants(
     // key. A receipt that cannot be mapped safely aborts pruning rather than
     // leaving a retained environment with a deleted interpreter.
     let python_ba = BackendArg::from("python");
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // A system environment's receipt names a system interpreter, which has the
     // same tool/version key as the user's copy.
     let python_roots = [
@@ -1937,12 +1955,6 @@ fn keep_uv_python_variants(
         // The default layout stores environments under `<tool>/<version>`, which
         // `installs_of` intentionally does not enumerate. Include those retained
         // variants so an older receipt can keep its exact interpreter alive too.
-        // The listing names one copy of a version installed both for the user
-        // and for the system, so read the receipt in each directory.
-        let roots = [
-            tv.ba().installs_path().to_path_buf(),
-            system_installs.join(tv.ba().tool_dir_name()),
-        ];
         variant_dirs.extend(
             backend
                 .list_installed_versions()
@@ -1952,6 +1964,7 @@ fn keep_uv_python_variants(
         );
         variant_dirs.sort();
         variant_dirs.dedup();
+        variant_dirs.retain(|dir| !replaced(dir));
         for dir in variant_dirs {
             match receipt_python_key(&dir, &python_ba, &python_roots)? {
                 ReceiptRuntime::Python(key) => {
@@ -1979,6 +1992,7 @@ fn keep_uv_python_variants(
     }
     for (name, dir) in crate::install_layout::resolver::installs_of(tv.ba()) {
         if name.starts_with(&prefix)
+            && !replaced(&dir)
             && let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir)
         {
             needed
@@ -1988,6 +2002,52 @@ fn keep_uv_python_variants(
         }
     }
     Ok(())
+}
+
+/// The installed environment a config resolves a `pipx:`/`pypi:` tool to, which
+/// makes other environments of the same version unused.
+///
+/// With a `python` option the request alone decides the interpreter, so every
+/// other environment was built for something the config no longer asks for.
+/// Without one the interpreter comes from the directory mise runs in, so only
+/// environments built with the same Python, with other options or another
+/// dependency graph, are replaced.
+struct UvReplacement {
+    dir: PathBuf,
+    /// The interpreter identity an environment must have been built with to be
+    /// replaced; `None` when the `python` option makes it irrelevant.
+    python: Option<String>,
+}
+
+impl UvReplacement {
+    /// `None` when nothing may be replaced: the environment the config resolves
+    /// to is unknown or not installed, so another one may be all that works, or
+    /// the tool is excluded from pruning and its environments need their Pythons.
+    fn of(tv: &ToolVersion, selected_python: bool) -> Option<Self> {
+        tv.uv_install_identity()?;
+        let (_, python) = tv.uv_python.as_ref()?;
+        let dir = tv.install_path();
+        if !dir.is_dir() || tv.is_incomplete_at(&dir) || is_excluded_from_pruning(tv.ba()) {
+            return None;
+        }
+        Some(Self {
+            dir,
+            python: (!selected_python).then(|| python.clone()),
+        })
+    }
+
+    fn replaces(&self, dir: &Path) -> bool {
+        // The system copy of the same environment has the same directory name.
+        if dir.file_name() == self.dir.file_name() {
+            return false;
+        }
+        self.python.as_ref().is_none_or(|python| {
+            crate::file::read_to_string(dir.join(".mise-uv/python.json"))
+                .ok()
+                .and_then(|contents| serde_json::from_str::<(PathBuf, String)>(&contents).ok())
+                .is_some_and(|(_, built_with)| built_with == *python)
+        })
+    }
 }
 
 /// What the Python receipt of a `pipx:`/`pypi:` environment names.
