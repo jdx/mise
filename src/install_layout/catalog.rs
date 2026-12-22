@@ -552,9 +552,17 @@ fn is_receipt_of(path: &Path, dir: &str) -> bool {
 ///
 /// Only a file that is a receipt for this directory is removed: the
 /// destination of `mise install-into` is anywhere, and what is beside it is
-/// not necessarily mise's.
+/// not necessarily mise's. A removal marker stays while a receipt inside the
+/// directory would count without it.
 pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
     let name = install_dir.file_name().and_then(|name| name.to_str());
+    let inside = install_dir.join(RECEIPT_FILE);
+    if removal_marker(install_dir).is_some()
+        && name.is_some_and(|name| is_receipt_of(&inside, name))
+    {
+        return Ok(());
+    }
     match (receipt_path(install_dir), name) {
         (Some(path), Some(name))
             if is_receipt_of(&path, name) || removal_marker(install_dir).is_some() =>
@@ -778,7 +786,11 @@ mod tests {
         // a receipt left inside, as when it could not be deleted, does not count
         std::fs::write(&inside, toml::to_string(&aliased).unwrap()).unwrap();
         assert!(read_receipt(&dir).is_none());
+        forget_receipt(&dir).unwrap();
+        assert!(read_receipt(&dir).is_none(), "the marker has to stay");
         std::fs::remove_file(&inside).unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
         drop_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
         write_receipt(&dir, &found).unwrap();

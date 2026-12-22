@@ -3742,6 +3742,10 @@ pub trait Backend: Debug + Send + Sync {
                 crate::install_layout::catalog::forget_receipt(&install_path)?;
             }
             rmdir(&install_path)?;
+            // A removal marker kept above has nothing left to overrule.
+            if !dryrun {
+                crate::install_layout::catalog::forget_receipt(&install_path)?;
+            }
         }
         if !dryrun {
             // Version links into the removed installation, from every tool that
