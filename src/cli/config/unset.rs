@@ -3,7 +3,7 @@ use crate::file::display_path;
 use eyre::{bail, eyre};
 use std::ops::Range;
 use std::path::PathBuf;
-use toml_edit::{Document, Item, TableLike, Value};
+use toml_edit::{Document, DocumentMut, Item, TableLike, Value};
 
 /// Remove a key from one mise TOML file
 ///
@@ -104,7 +104,7 @@ impl ConfigUnset {
         };
         MiseToml::from_str(&raw, &file)?;
         let destination = crate::config::config_file::checked_write_destination(&file)?;
-        std::fs::write(&destination, raw)?;
+        crate::file::write_atomic(&destination, raw)?;
         Ok(())
     }
 }
@@ -148,7 +148,14 @@ fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
             let value = tables[i - 1].get(&path[i - 1]).and_then(Item::as_value);
             let value = value.ok_or_else(|| eyre!("`{}` is not a value", path[..i].join(".")))?;
             let span = value.span().ok_or_else(|| eyre!("value has no position"))?;
-            let mut value = value.clone();
+            // only a mutable document keeps how the other members are written
+            let owned = raw.parse::<DocumentMut>()?;
+            let mut value = path[..i]
+                .iter()
+                .try_fold(owned.as_item(), |item, key| item.get(key))
+                .and_then(Item::as_value)
+                .ok_or_else(|| eyre!("`{}` is not a value", path[..i].join(".")))?
+                .clone();
             remove_inline(&mut value, &path[i..=depth]);
             value.decor_mut().clear();
             format!("{}{value}{}", &raw[..span.start], &raw[span.end..])
@@ -158,6 +165,7 @@ fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
             entry_lines(raw, tables[depth], &path[depth], &mut lines);
             let mut values = vec![];
             value_spans(doc.as_table(), &mut values);
+            values.sort_by_key(|v| v.start);
             cut(raw, lines, &values)
         }
     };
@@ -288,7 +296,10 @@ fn cut(raw: &str, mut lines: Vec<Range<usize>>, values: &[Range<usize>]) -> Stri
             // `#:schema` is about the file, and a `#` inside a string is not a comment
             if !line.starts_with('#')
                 || line.starts_with("#:")
-                || values.iter().any(|v| v.start < start && start < v.end)
+                // values do not overlap: only the last to start before can hold it
+                || values[..values.partition_point(|v| v.start < start)]
+                    .last()
+                    .is_some_and(|v| start < v.end)
             {
                 break;
             }
@@ -394,6 +405,15 @@ mod tests {
         assert_eq!(unset(raw, "t.a").unwrap(), "t = { b = 2 } # c\n");
         assert_eq!(unset(raw, "t.b").unwrap(), "t = { a = 1 } # c\n");
         assert_eq!(unset("t = { a = 1 }\nu = 2\n", "t.a").unwrap(), "u = 2\n");
+    }
+
+    #[test]
+    fn keeps_how_an_inline_table_is_written() {
+        let raw = "t = { a = '2', b   = '1', c = [\n  0x1f, # one\n] }\n";
+        assert_eq!(
+            unset(raw, "t.a").unwrap(),
+            "t = { b   = '1', c = [\n  0x1f, # one\n] }\n"
+        );
     }
 
     #[test]
