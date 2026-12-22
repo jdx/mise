@@ -58,7 +58,8 @@ stops.
 
 `init`, `depends`, `ready_port`, `ready_cmd`, `proxy`, and the other
 [daemon keys](/daemons.html#daemon-keys) work as they do on a custom daemon.
-`init` runs on the host before the container starts. Like any custom daemon with
+`init` runs on the host before the container starts, and can use the
+[container's variables](#variables). Like any custom daemon with
 a port, a container is given a [proxy hostname](/daemons/worktrees.html#stable-urls-per-worktree);
 set `proxy = false` for a database or broker that does not speak HTTP.
 
@@ -94,13 +95,20 @@ A published port opens on the host as soon as the container starts, before the
 server inside it can answer, so a `ready_port` check can pass early. Prefer a
 `ready_cmd` that asks the server. `ready_cmd` and `health_cmd` can
 use these variables, which mise fills in; other templates, such as
-pitchfork's <code v-pre>{{ name }}</code>, are left for pitchfork. `runtime` is a shell
-expression, so use it in the string form of a command or as the script of
+pitchfork's <code v-pre>{{ name }}</code>, are left for pitchfork. See
+[Variables](#variables).
+
+## Variables {#variables}
+
+`init`, `ready_cmd`, and `health_cmd` can use these variables. Write each one by
+itself, without template filters. `runtime` is a shell expression, so in a probe
+use it in the string form of a command or as the script of
 `["sh", "-c", "..."]`, not as another argument of an argument array. On
 Windows it is the runtime's name, such as `wslc`, instead:
 
 | Variable                           | Value                                                |
 | ---------------------------------- | ---------------------------------------------------- |
+| <code v-pre>{{ image }}</code>     | The daemon's `image`                                 |
 | <code v-pre>{{ container }}</code> | The container's name                                 |
 | <code v-pre>{{ runtime }}</code>   | The runtime to call, as the daemon resolved it       |
 | <code v-pre>{{ port }}</code>      | The host port of `port`                              |
@@ -109,6 +117,28 @@ Windows it is the runtime's name, such as `wslc`, instead:
 For example, <code v-pre>{{ runtime }} exec {{ container }} pg_isready</code> asks
 the server in the container, and <code v-pre>pg_isready -h 127.0.0.1 -p {{ port }}</code>
 asks through the published port.
+
+`init` runs before the container starts, so it can prepare the image but cannot
+`exec` in the container. This pulls only when the image is missing, and says what
+to do when the pull fails:
+
+```toml
+[daemons.db]
+image = "registry.example.com/team/db:3"
+port = 5432
+proxy = false
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }} || { echo 'run docker login first'; exit 1; }"
+```
+
+If `MISE_CONTAINER_RUNTIME` may be a path with spaces, quote the placeholder, as
+in <code v-pre>"{{ runtime }}" pull {{ image }}</code>. On Unix the quotes keep
+the path together. On Windows mise adds its own when the path needs them, and
+does not double the ones you wrote. Quote <code v-pre>"{{ image }}"</code> too
+when the image names an IPv6 registry, such as `[::1]:5000/db`, so that a Unix
+shell does not read the brackets as a file pattern.
+
+To share such a block between daemons, use a
+[daemon template](/daemons.html#daemon-templates).
 
 ## Keep data
 

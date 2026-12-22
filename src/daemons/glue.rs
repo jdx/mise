@@ -584,6 +584,9 @@ impl super::host::ConfigFileView for FileView {
     fn daemon_group_declarations(&self) -> IndexMap<String, super::GroupDeclaration> {
         self.0.daemon_group_declarations()
     }
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.0.daemon_templates()
+    }
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
         self.0.daemon_providers()
     }
@@ -619,6 +622,7 @@ pub fn register() {
     use crate::config::{self, Settings, SettingsExt};
     super::host::register(super::host::Host {
         is_global_config: config::is_global_config,
+        is_override_config: config::is_override_config,
         config_dir_is_ignored: config::config_dir_is_ignored,
         config_path_is_ignored: config::config_path_is_ignored,
         config_paths_in_dir: config::config_paths_in_dir,
