@@ -1110,13 +1110,19 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// a ruby that can run the brew shims (>= 3), for tests that execute them
+/// a ruby that can run the brew shims (>= 3), for tests that execute them.
+/// Those tests skip when there is none, unless `MISE_TEST_REQUIRE_RUBY` is set,
+/// as CI does so that they cannot pass without running.
 #[cfg(test)]
 pub(super) async fn test_ruby() -> Result<Option<PathBuf>> {
-    if let Some(ruby) = usable_system_ruby().await {
-        return Ok(Some(ruby));
+    let ruby = match usable_system_ruby().await {
+        Some(ruby) => Some(ruby),
+        None => crate::host::installed_ruby().await?,
+    };
+    if ruby.is_none() && std::env::var_os("MISE_TEST_REQUIRE_RUBY").is_some() {
+        bail!("MISE_TEST_REQUIRE_RUBY is set, but there is no Ruby 3 or newer");
     }
-    crate::host::installed_ruby().await
+    Ok(ruby)
 }
 
 #[cfg(test)]

@@ -50,15 +50,20 @@ fn trusted_tempdir() -> Result<tempfile::TempDir> {
 /// one that fails in this environment, and a test given it would fail
 /// instead of skipping.
 fn working_ruby() -> Option<PathBuf> {
-    let ruby = file::which("ruby")?;
-    std::process::Command::new(&ruby)
-        .args(["-e", "exit 0"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        .then_some(ruby)
+    let ruby = file::which("ruby").filter(|ruby| {
+        std::process::Command::new(ruby)
+            .args(["-e", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    assert!(
+        ruby.is_some() || std::env::var_os("MISE_TEST_REQUIRE_RUBY").is_none(),
+        "MISE_TEST_REQUIRE_RUBY is set, but there is no working Ruby"
+    );
+    ruby
 }
 
 fn run_cask_shim(
