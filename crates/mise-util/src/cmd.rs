@@ -2016,7 +2016,8 @@ impl<'a> CmdLineRunner<'a> {
     ///
     /// Every line then arrives as stdout, so this is only for callers that
     /// pipe both streams and treat their lines alike. It changes nothing when
-    /// mise's streams are redirected apart.
+    /// mise's streams are redirected apart. A failure's error then has no
+    /// "last stderr" to quote: any line it picked might have been stdout.
     #[cfg(unix)]
     pub fn share_output_pipe(mut self) -> Self {
         self.share_output_pipe = true;
