@@ -68,6 +68,7 @@ fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) 
 /// install path entirely. That path reaches code which is not `Send`, and a
 /// caller inside a spawned task would not compile if this future contained it.
 pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
+    config.prepare_tool_templates().await;
     let pitchfork: ToolArg = "pitchfork".parse()?;
     let configured = config
         .get_tool_request_set()

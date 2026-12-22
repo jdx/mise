@@ -210,6 +210,14 @@ assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
 assert_directory_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"
 assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
 assert_directory_not_exists "$MISE_DATA_DIR/installs/tiny/2.0.0"
+# Reading the declarations of another directory runs none of its env scripts.
+printf 'echo run >>"%s/script.log"\n' "$HOME" >"$main_root/count.sh"
+printf '[env]\n_.source = "count.sh"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+rm -f "$HOME/script.log"
+mise run dbfile
+# It was 9 when each view ran them as it was made.
+assert_succeed "test \$(wc -l <'$HOME/script.log') -le 5"
 rm mise.local.toml "$main_root/mise.local.toml"
 cd "$main_root/apps/wt" || exit 1
 

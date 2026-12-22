@@ -203,6 +203,7 @@ config_roots = ["apps/api", "apps/web"]
         workspace_project_graph_cache: Mutex::new(None),
         daemons: Default::default(),
         daemons_dir: None,
+        unseen_dir: None,
         tool_request_set: OnceCell::new(),
         toolset: OnceCell::new(),
         dir_view: None,
