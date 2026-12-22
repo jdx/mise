@@ -28,6 +28,8 @@ arch="$(uname -m)"
 case "$arch" in
   x86_64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
+  armv*) arch=arm ;;
+  i?86) arch=x86 ;;
 esac
 
 echo 'env.AAA = "base"' >mise.toml

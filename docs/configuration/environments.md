@@ -253,7 +253,8 @@ lowest to highest: `unix`, `{os}`, `{distro}`, `wsl`, `{os}-{arch}`, then your
 `config.wsl.toml` therefore takes the WSL value, and `config.linux-x64.toml`
 overrides both. As with several selected environments, this order applies among files
 of the same kind, so `mise.linux.local.toml` still overrides `mise.ci.toml`.
-They affect only config file discovery and lockfile selection, so
+They affect config file discovery, lockfile selection, and
+[`env` conditions on bootstrap packages](/bootstrap/packages/#by-config-environment).
 <code v-pre>{{ mise_env }}</code> and the `MISE_ENV` variable passed to tasks
 list only the environments you selected.
 
@@ -272,6 +273,8 @@ new default would load.
 If you select an environment called `alpine`, `arch`, `debian`, `fedora`,
 `suse` or `wsl` yourself, for example as a machine role, its files load on every
 matching machine once `auto_env` is on, whether or not `MISE_ENV` names it. The
+same goes for a [bootstrap package](/bootstrap/packages/#by-config-environment)
+limited with `env = "debian"`, which then applies on those machines. The
 distro and `wsl` names are newer than `unix`, `{os}` and `{os}-{arch}`: if you
 had already set `auto_env = true`, they take effect when you upgrade, without a
 warning. Rename files that are meant for a role rather than the platform.
