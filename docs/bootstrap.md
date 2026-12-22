@@ -247,7 +247,8 @@ mise then does nothing with what the entry names: it does not install, create,
 change, start, stop, or delete it, and status and plan output leave it out. This
 differs from `state = "absent"`, which removes it. Anything mise set up earlier
 stays as it is, and `mise bootstrap packages prune` still keeps a skipped
-package.
+package. Naming a skipped package, as in
+`mise bootstrap packages apply apt:docker.io`, still installs it.
 
 `skip` works in these tables, and needs none of the entry's other keys:
 

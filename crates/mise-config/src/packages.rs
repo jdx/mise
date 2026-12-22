@@ -119,6 +119,24 @@ impl PackageTomlConfig {
         matches!(self, Self::Options(options) if options.skip)
     }
 
+    /// Whether the entry says anything about how to install the package, beyond
+    /// where it applies and what it is named.
+    pub fn declares_options(&self) -> bool {
+        match self {
+            Self::Version(_) => true,
+            Self::Options(options) => {
+                options.version != latest_package_version()
+                    || options.adopt.is_some()
+                    || options.appdir.is_some()
+                    || options.cask.is_some()
+                    || options.channel.is_some()
+                    || options.classic.is_some()
+                    || !options.options.is_empty()
+                    || self.has_app_download_fields()
+            }
+        }
+    }
+
     pub fn version(&self) -> &str {
         match self {
             Self::Version(version) => version,
