@@ -431,8 +431,14 @@ fn load_from(
             // wherever it is inherited.
             let leave_out = inherited
                 && match &declaration {
+                    // An invalid `main_checkout` is kept, to be rejected below
+                    // only if no nearer declaration replaces it.
                     Declaration::Definition(table) => {
-                        !table.contains_key("project") && !wants_main_checkout(&name, table)?
+                        !table.contains_key("project")
+                            && matches!(
+                                table.get("main_checkout"),
+                                None | Some(toml::Value::Boolean(false))
+                            )
                     }
                     Declaration::Preset(_) => true,
                 };
@@ -4487,6 +4493,17 @@ three = ["two", "c"]
         assert_eq!(set.daemons.len(), 2);
         assert!(set.skipped.is_empty());
         assert_eq!(set.groups.len(), 1);
+
+        // Only the declaration that wins has its `main_checkout` checked.
+        let superseded = |nearer: &str| {
+            let base = "[daemons.db]\nrun = 'db'\nmain_checkout = 'yes'\n";
+            files(&[
+                (nested.join("mise.toml").to_str().unwrap(), nearer),
+                (main.to_str().unwrap(), base),
+            ])
+        };
+        assert!(load_for_dir(&superseded(""), &nested).is_err());
+        load_for_dir(&superseded("[daemons.db]\nrun = 'mine'\n"), &nested).unwrap();
 
         // The nearer declaration decides, in both directions.
         let local = primary.join("mise.local.toml");
