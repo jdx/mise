@@ -59,5 +59,21 @@ cp templated/mise-tasks/t skipped/mise-tasks/off/t
 assert_not_contains "mise -C skipped trust --show" "not needed"
 assert_contains "MISE_TASK_DISABLE_PATHS=$PWD/skipped/mise-tasks/off mise -C skipped trust --show" "not needed"
 
+# in a task file `tasks` is a task name, and in a config `file` elsewhere is not a task's
+mkdir -p flat/mise-tasks
+cp plain/mise.toml flat/mise.toml
+printf '[tasks]\nrun = "echo"\n[hello]\nfile = "../scripts/hello"\n' >flat/mise-tasks/t.toml
+assert_not_contains "mise -C flat trust --show" "not needed"
+mkdir -p toolfile
+printf '[tools]\nfile = "1"\n' >toolfile/mise.toml
+assert_contains "mise -C toolfile trust --show" "not needed"
+
+# paranoid env_files holds back a dotenv file until it is approved
+mkdir -p dotenv
+cp plain/mise.toml dotenv/mise.toml
+echo 'A=1' >dotenv/.env
+assert_contains "MISE_ENV_FILE=.env mise -C dotenv trust --show" "not needed"
+assert_not_contains "MISE_ENV_FILE=.env MISE_PARANOID=env_files mise -C dotenv trust --show" "not needed"
+
 assert_succeed "mise trust --ignore ignored"
 assert_not_contains "mise -C ignored trust --show" "not needed"

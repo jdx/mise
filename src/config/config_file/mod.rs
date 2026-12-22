@@ -832,22 +832,38 @@ pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
         }
         // A nested root such as `.config/mise` shares its project's task directories.
         projects.extend(config_root::nested_root_project(path));
-        if is_path_trusted(path) {
-            continue;
-        }
         let detection = detect_config_file_with_settings(path, &settings).await;
-        if matches!(detection, ConfigFileDetection::DiscoveryFailed(_))
-            || detection_requires_trust(path, &detection).await
-        {
-            return false;
-        }
+        // Trusting the config alone does not cover a script its tasks name.
         if matches!(
             detection,
             ConfigFileDetection::Recognized(ConfigFileType::MiseToml)
-        ) && config::names_task_file(path)
+        ) && config::names_task_file(path, true)
         {
             return false;
         }
+        if is_path_trusted(path) {
+            continue;
+        }
+        // the loader rejects the first three, trusted or not
+        if matches!(
+            detection,
+            ConfigFileDetection::DisabledIdiomatic
+                | ConfigFileDetection::Unknown
+                | ConfigFileDetection::DiscoveryFailed(_)
+        ) || detection_requires_trust(path, &detection).await
+        {
+            return false;
+        }
+    }
+    // Paranoid `env_files` holds back a dotenv file that `env_file` finds here until approved.
+    let current = Settings::get();
+    if current.paranoid.env_files()
+        && projects
+            .iter()
+            .flat_map(|dir| current.env_files_from(dir))
+            .any(|file| !is_env_file_trusted(&file))
+    {
+        return false;
     }
     !projects
         .iter()

@@ -89,27 +89,32 @@ pub(crate) fn default_task_dirs_need_trust(dir: &Path) -> bool {
                 .map(|file| (&file.path, true))
                 .chain(files.scripts.iter().map(|file| (&file.path, false)))
                 .any(|(file, is_toml)| {
-                    !is_path_trusted(file)
-                        && (task_include_requires_trust(file) || is_toml && names_task_file(file))
+                    // trusting a task file alone does not cover a script it names
+                    (!is_path_trusted(file) && task_include_requires_trust(file))
+                        || is_toml && names_task_file(file, false)
                 })
         })
 }
 
 /// Whether a task in the config or TOML task file at `path` names a script by `file`, which has
 /// its own need for trust wherever it is. True for a file that cannot be read or parsed.
-pub(crate) fn names_task_file(path: &Path) -> bool {
+pub(crate) fn names_task_file(path: &Path, is_config: bool) -> bool {
     let Some(table) = file::read_config_to_string(path)
         .ok()
         .and_then(|body| toml::from_str::<toml::Table>(&body).ok())
     else {
         return true;
     };
-    // a config has its tasks under `tasks`, a task file at the top level
-    table
-        .get("tasks")
-        .and_then(toml::Value::as_table)
-        .unwrap_or(&table)
-        .values()
+    // A config has its tasks under `tasks`, a task file at the top level, where `tasks` is
+    // one more task name.
+    let tasks = if is_config {
+        table.get("tasks").and_then(toml::Value::as_table)
+    } else {
+        Some(&table)
+    };
+    tasks
+        .into_iter()
+        .flat_map(|tasks| tasks.values())
         .any(|task| task.get("file").is_some())
 }
 
