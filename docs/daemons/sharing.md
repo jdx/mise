@@ -55,8 +55,9 @@ The daemon belongs to the project that declares it, as if the whole block were
 written there. Each project, and each checkout, gets its own process, ports and
 data directory, and relative paths resolve against that project. `auto` offsets
 the port of a [linked worktree](./worktrees.md), not of separate
-repositories: set a different `port.base` in each project that must run at the
-same time as another.
+repositories. Give projects that run at the same time port ranges that do not
+overlap, counting the slots their worktrees use: each slot adds `stride` (1 by
+default) to `port.base`.
 
 A key on the daemon replaces the template's, except `env`, `options` and
 `ports`, which are merged by name with the daemon's entries winning. A template
@@ -64,7 +65,8 @@ can hold any keys of a daemon, including `preset`, but cannot extend another
 template.
 
 A daemon can use templates from your global config and from configs in its own
-directory or above it. When two have the same name, the nearest one is used.
+directory or above it. When two have the same name, the nearest one is used,
+except that one in your global `config.override.toml` beats the project's.
 Anyone else who runs the project needs the template too, so commit it to the
 repository if it is not yours alone.
 

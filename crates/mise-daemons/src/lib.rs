@@ -325,17 +325,51 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// is declared in global config, so the global files in `available` define the
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
+    let templates = templates::Templates::collect(files, available);
+    load_with(files, available, &templates, None)
+}
+
+/// Every daemon `files` declare, loaded on its own, and once for each template of
+/// the name it extends. For `mise prune`: which template wins depends on a full
+/// load of the project, so each candidate counts, and one that does not load
+/// affects only itself.
+pub fn load_candidates(files: &ConfigMap, available: &ConfigMap) -> Vec<Result<DaemonSet>> {
+    let templates = templates::Templates::collect(files, available);
+    let mut loaded = Vec::new();
+    for cf in files.values() {
+        let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+        for (name, declaration) in cf.daemon_declarations() {
+            for choice in templates.choices(&root, &declaration) {
+                loaded.push(load_with(files, available, &choice, Some(&name)));
+            }
+        }
+    }
+    loaded
+}
+
+/// [`load_among`] with the templates daemons can take, and `only` one daemon of
+/// `files` when given.
+fn load_with(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    templates: &templates::Templates,
+    only: Option<&str>,
+) -> Result<DaemonSet> {
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
     // A nearer config replaces a same-name daemon outright, so the winning
     // declaration's root is not the only project that declared that name.
     let mut declared_in: IndexMap<String, Vec<PathBuf>> = IndexMap::new();
-    let templates = templates::Templates::collect(files, available);
     for cf in files.values().rev() {
-        let entries = cf.daemon_declarations();
+        let mut entries = cf.daemon_declarations();
         let file_settings = cf.daemon_settings();
-        let groups = cf.daemon_group_declarations();
+        let mut groups = cf.daemon_group_declarations();
+        if let Some(only) = only {
+            entries.retain(|name, _| name == only);
+            // A group names daemons this load leaves out.
+            groups.clear();
+        }
         // A file can carry only `[daemons_settings]`, which declares nothing.
         if entries.is_empty() && groups.is_empty() && file_settings.is_none() {
             continue;
@@ -426,7 +460,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 &spec,
                 &source,
                 &root,
-                &templates,
+                templates,
                 &mut set.namespaces,
                 &mut state,
             ) {
@@ -3199,6 +3233,40 @@ mod tests {
         let set = load(&config).unwrap();
         let daemon = set.daemons.values().find(|d| d.imported).unwrap();
         assert_eq!(daemon.table["run"].as_str(), Some("exec override"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_skips_a_link_to_global_config() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        referenced_project(
+            &other,
+            "[daemon_templates.svc]\nrun = 'exec project'\n[daemons.build]\nextends = 'svc'\n",
+        );
+        // The linked file outranks `mise.toml` when read as one of the project's own.
+        // It has to be on disk for the link to be read.
+        let global = host::global_config_path();
+        let body = "[daemon_templates.svc]\nrun = 'exec global'\n";
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, body).unwrap();
+        std::os::unix::fs::symlink(&global, other.join("config.toml")).unwrap();
+        // Trust follows the link.
+        crate::test_host::trust(global.parent().unwrap());
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let config = files(&[
+            (
+                app.join("mise.toml").to_str().unwrap(),
+                "[daemons.build]\nproject = '../other'\n",
+            ),
+            (global.to_str().unwrap(), body),
+        ]);
+        let set = load(&config).unwrap();
+        let daemon = set.daemons.values().find(|d| d.imported).unwrap();
+        std::fs::remove_file(&global).unwrap();
+        assert_eq!(daemon.table["run"].as_str(), Some("exec project"));
     }
 
     #[test]

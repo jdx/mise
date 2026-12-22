@@ -65,3 +65,45 @@ assert_succeed "mise daemons ls"
 cd "$HOME/elsewhere" || exit 1
 assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
 assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
+
+# Two daemons that each take version 2 from a different config keep it, and a
+# parent whose other daemon no longer loads keeps the rest.
+: >"$MISE_CONFIG_DIR/config.toml"
+cat >>"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_templates.a]
+preset = "postgres"
+tool = "dummy"
+version = "1"
+port = 7401
+[daemon_templates.b]
+preset = "postgres"
+tool = "dummy"
+version = "1"
+port = 7402
+TOML
+mkdir -p "$HOME/group/app"
+cd "$HOME/group" || exit 1
+cat >mise.toml <<'TOML'
+[daemon_templates.a]
+preset = "postgres"
+tool = "dummy"
+version = "2"
+port = 7401
+TOML
+cat >app/mise.toml <<'TOML'
+[daemons.a]
+extends = "a"
+[daemons.b]
+extends = "b"
+TOML
+cat >app/mise.local.toml <<'TOML'
+[daemon_templates.b]
+preset = "postgres"
+tool = "dummy"
+version = "2"
+port = 7402
+TOML
+cd app || exit 1
+assert_succeed "mise daemons ls"
+cd "$HOME/elsewhere" || exit 1
+assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'

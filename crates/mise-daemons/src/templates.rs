@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
+use mise_util::file;
 
 use super::Declaration;
 use super::host::{self, ConfigFileView, ConfigMap};
@@ -21,6 +22,13 @@ struct Template {
     source: PathBuf,
     root: PathBuf,
     global: bool,
+}
+
+impl Template {
+    /// Whether a daemon of the project at `root` can take this template.
+    fn visible_from(&self, root: &Path) -> bool {
+        self.global || root.starts_with(&self.root)
+    }
 }
 
 /// The templates of some config files, lowest precedence first.
@@ -41,6 +49,26 @@ impl Templates {
             }
         }
         templates
+    }
+
+    /// One set for each template `declaration` could take from `root`, holding
+    /// just that one. These templates unchanged when there is no such choice.
+    pub(super) fn choices(&self, root: &Path, declaration: &Declaration) -> Vec<Self> {
+        let name = match declaration {
+            Declaration::Definition(table) => table.get("extends").and_then(toml::Value::as_str),
+            Declaration::Preset(_) => None,
+        };
+        let choices: Vec<Self> = self
+            .0
+            .iter()
+            .filter(|t| Some(t.name.as_str()) == name && t.visible_from(root))
+            .map(|t| Self(vec![t.clone()]))
+            .collect();
+        if choices.is_empty() {
+            vec![self.clone()]
+        } else {
+            choices
+        }
     }
 
     /// The templates every project can use: those of the override files, which
@@ -66,6 +94,19 @@ impl Templates {
         let global = host::is_global_config(cf.get_path());
         if host::safe_mode() && !global {
             return;
+        }
+        // A project path linked to a global file is that file, which is here
+        // already at its own precedence.
+        let path = cf.get_path();
+        if !global && path.is_symlink() {
+            let target = file::desymlink_path(path);
+            if self
+                .0
+                .iter()
+                .any(|t| t.global && file::desymlink_path(&t.source) == target)
+            {
+                return;
+            }
         }
         let root = cf.project_root().unwrap_or_else(|| cf.config_root());
         for (name, table) in cf.daemon_templates() {
@@ -101,7 +142,7 @@ impl Templates {
             .0
             .iter()
             .rev()
-            .find(|t| t.name == name && (t.global || root.starts_with(&t.root)))
+            .find(|t| t.name == name && t.visible_from(root))
         else {
             bail!(
                 "[daemons.{daemon}] extends {name:?}, which is not a daemon template; define [daemon_templates.{name}] in this project's config or your global config"

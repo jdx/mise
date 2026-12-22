@@ -591,6 +591,14 @@ pub fn load_among(
     super::load_among(&view_map(files), &view_map(available))
 }
 
+/// [`super::load_candidates`] over mise's config files.
+pub fn load_candidates(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+) -> Vec<Result<DaemonSet>> {
+    super::load_candidates(&view_map(files), &view_map(available))
+}
+
 pub fn register() {
     use crate::config::{self, Settings, SettingsExt};
     super::host::register(super::host::Host {

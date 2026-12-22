@@ -1362,39 +1362,31 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     Ok(needed)
 }
 
-/// Add the tools the daemons of one tracked config run.
-///
-/// Which `[daemon_templates]` entry a daemon takes depends on precedence that only
-/// loading its project knows, so each file that defines templates gets a turn at
-/// the highest, and the versions of all candidates are kept.
+/// Add the tools the daemons of one tracked config run, for every template each
+/// could take.
 fn keep_daemon_tools(
     path: &Path,
     files: &crate::config::ConfigMap,
     available: &crate::config::ConfigMap,
     requests: &mut ToolRequestSet,
 ) {
-    let templated = available
-        .iter()
-        .filter(|(_, cf)| !cf.daemon_templates().is_empty());
-    let orders = std::iter::once(available.clone()).chain(templated.map(|(first, cf)| {
-        let mut order = crate::config::ConfigMap::from_iter([(first.clone(), cf.clone())]);
-        order.extend(available.iter().map(|(k, v)| (k.clone(), v.clone())));
-        order
-    }));
-    for order in orders {
-        // Each candidate is resolved against this config's own tools only, as when
-        // its project loads: a version another project declares neither conflicts
-        // with a daemon here nor stands in for it.
-        let mut found = files
-            .values()
-            .find_map(|cf| cf.to_tool_request_set().ok())
-            .unwrap_or_default();
+    // Each daemon is resolved against this config's own tools only, as when its
+    // project loads: a version another project declares neither conflicts with
+    // a daemon here nor stands in for it.
+    let own = files
+        .values()
+        .find_map(|cf| cf.to_tool_request_set().ok())
+        .unwrap_or_default();
+    let mut reported = false;
+    for loaded in crate::daemons::glue::load_candidates(files, available) {
+        let mut found = own.clone();
         // As with a tool version that no longer parses, daemons that no longer load,
         // such as ones selecting a removed provider, are that project's problem.
-        if let Err(err) = crate::daemons::glue::load_among(files, &order)
-            .and_then(|daemons| daemons.add_tool_requests(&mut found))
-        {
-            crate::config::report_tracked_config_error(path, &err);
+        if let Err(err) = loaded.and_then(|daemons| daemons.add_tool_requests(&mut found)) {
+            if !reported {
+                crate::config::report_tracked_config_error(path, &err);
+                reported = true;
+            }
             continue;
         }
         for request in found.tools.into_values().flatten() {
