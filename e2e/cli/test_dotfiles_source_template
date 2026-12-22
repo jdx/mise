@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# `[dotfiles]` `source` and `target` templates read the effective `[vars]`, so
+# a var overridden in config.local.toml switches what deploys (discussion 17249).
+
+repo="$HOME/dots"
+mkdir -p "$MISE_CONFIG_DIR" "$repo/themes/dark" "$repo/themes/light" "$repo/tree/dark" "$repo/extra"
+printf 'background dark\n' >"$repo/themes/dark/kitty.conf"
+printf 'background light\n' >"$repo/themes/light/kitty.conf"
+printf 'dark\n' >"$repo/tree/dark/colors"
+printf 'dark\n' >"$repo/extra/dark"
+printf 'light\n' >"$repo/extra/light"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[vars]
+theme = "dark"
+
+[dotfiles]
+"~/.config/kitty/kitty.conf" = "$repo/themes/{{ vars.theme }}/kitty.conf"
+"~/.kitty-copy.conf" = { source = "$repo/themes/{{ vars.theme }}/kitty.conf", mode = "copy" }
+"~/.kittyrc/theme" = { source = "$repo/themes/{{ vars.theme }}/kitty.conf", template = "tera" }
+"~/.named.conf" = { source = "$repo/themes/dark/kitty.conf", mode = "copy", variants = [{ default = true, target = "~/.{{ vars.theme }}.conf" }] }
+
+[dotfile_groups.themed]
+root = "$repo/tree/dark"
+target = "~/themed-{{ vars.theme }}"
+
+[dotfile_groups.themed.entries]
+"~/themed-extra" = "$repo/extra/{{ vars.theme }}"
+EOF
+
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.config/kitty/kitty.conf" "background dark"
+assert "readlink ~/.config/kitty/kitty.conf" "$repo/themes/dark/kitty.conf"
+assert "cat ~/.kitty-copy.conf" "background dark"
+assert_contains "cat ~/.kittyrc" "background dark"
+assert "cat ~/.dark.conf" "background dark"
+assert "cat ~/themed-dark/colors" "dark"
+assert "cat ~/themed-extra" "dark"
+
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[vars]
+theme = "light"
+EOF
+
+assert_contains "mise dot status" "themes/light/kitty.conf"
+# the links and the unedited copies move to the new sources without --force
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/.config/kitty/kitty.conf" "$repo/themes/light/kitty.conf"
+assert "cat ~/.kitty-copy.conf" "background light"
+assert_contains "cat ~/.kittyrc" "background light"
+assert "cat ~/.light.conf" "background dark"
+assert "cat ~/themed-light/colors" "dark"
+assert "cat ~/themed-extra" "light"
+
+# a source that reads an unset var fails, naming the entry
+cat >>"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "$repo/themes/{{ vars.nope }}/kitty.conf", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes" '"~/.kitty-copy.conf"'
+assert_fail "mise dot status" "nope"
+assert_fail "mise dot diff" "nope"
+# the broader entry for the same target is not deployed in its place
+assert "cat ~/.kitty-copy.conf" "background light"
+
+# exec() cannot run from a path template
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "{{ exec(command='touch $HOME/pwned') }}", mode = "copy" }
+EOF
+assert_fail "mise dot status" "exec() is not available"
+assert_fail "test -e $HOME/pwned"
+
+# --source is a path, not a template
+rm "$MISE_CONFIG_DIR/config.local.toml"
+printf 'x\n' >"$HOME/.other"
+assert_fail "mise dot add ~/.other --source '$repo/{{ vars.theme }}/other'" "not a template"

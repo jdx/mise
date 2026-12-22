@@ -65,10 +65,12 @@ root = "home"
 target = "{{ env.HOME }}"
 ```
 
-The template has the context every config file gets (`env`,
-`xdg_config_home`, `config_root`, ...), but not `exec()` or `vars`. It must
-render to an absolute or `~/` path; otherwise mise warns and ignores the whole
-group. Entry keys are not rendered, so an entry under a templated target is
+The template has `vars` and the context every config file gets (`env`,
+`xdg_config_home`, `config_root`, ...), but not `exec()`. It must render to an
+absolute or `~/` path; otherwise mise warns and ignores the whole group, and
+the dotfiles commands fail if the template that did not work reads `vars`. A
+group entry's `source` can be a
+[template](/dotfiles/managed.html#source-templates) too; `root` cannot. Entry keys are not rendered, so an entry under a templated target is
 keyed by its full path.
 
 ## Group entries {#group-entries}

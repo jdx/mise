@@ -20,6 +20,7 @@
 //! (global -> local, local overrides by target key) and are only ever
 //! applied by an explicit command, never implicitly.
 
+use crate::host::ConfigFileView;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -434,35 +435,142 @@ fn template_literal(target: &str) -> String {
     BLOCKS.replace_all(target, "").into_owned()
 }
 
+/// The `vars` a config file's `source` and `target` templates render with.
+pub(crate) type PathVars = Option<tera::Value>;
+
+/// The effective `vars` for the config file at `path`: those of the hierarchy
+/// that declares it, so a more local config file overrides them.
+pub(crate) fn path_vars(cf: &dyn ConfigFileView, path: &Path) -> PathVars {
+    match cf.template_context() {
+        Some(ctx) => ctx.get("vars").cloned(),
+        None => crate::host::loaded_config()
+            .and_then(|config| config.bootstrap_tera_ctx(path).get("vars").cloned()),
+    }
+}
+
+/// A path template that did not render, and the dotfile group that owns it.
+struct TemplateError {
+    group: Option<String>,
+    message: String,
+}
+
+thread_local! {
+    static TEMPLATE_ERRORS: std::cell::RefCell<Vec<TemplateError>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn reset_template_errors() {
+    TEMPLATE_ERRORS.with_borrow_mut(Vec::clear);
+}
+
+/// Note a `source` or `target` template that did not render. The entry is
+/// skipped, which would let an inherited one deploy in its place, so
+/// [`check_template_errors`] fails the commands that act on dotfiles.
+pub(crate) fn record_template_error(group: Option<&str>, message: String) {
+    TEMPLATE_ERRORS.with_borrow_mut(|errors| {
+        if !errors.iter().any(|error| error.message == message) {
+            errors.push(TemplateError {
+                group: group.map(str::to_string),
+                message,
+            });
+        }
+    });
+}
+
+/// Fail on the path templates that did not render since
+/// [`reset_template_errors`], except those of groups this machine leaves out.
+pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
+    let errors = TEMPLATE_ERRORS.take();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let selection = crate::dotfile_groups::selection(&config.config_files());
+    let messages = errors
+        .into_iter()
+        .filter(|error| {
+            crate::dotfile_groups::group_selected(error.group.as_deref(), selection.as_deref())
+        })
+        .map(|error| error.message)
+        .collect_vec();
+    if !messages.is_empty() {
+        bail!("{}", messages.join("\n"));
+    }
+    Ok(())
+}
+
+/// Render a declared `source` with the config's `vars` and the built-ins a
+/// variant `target` gets, without `exec()`. A source without template syntax
+/// is returned as written.
+pub(crate) fn render_source(
+    source: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    if !mise_util::tera::contains_template_syntax(source) {
+        return Ok(source.to_string());
+    }
+    let rendered = render_path_template("source", source, origin, vars)?;
+    if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
+        bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+    }
+    Ok(rendered)
+}
+
+/// Render a path template named `what` in messages.
+fn render_path_template(
+    what: &str,
+    template: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
+    ctx.insert("config_root", &origin.config_root.to_string_lossy());
+    let config_source =
+        std::path::absolute(&origin.config).unwrap_or_else(|_| origin.config.clone());
+    ctx.insert("config_source", &config_source.to_string_lossy());
+    if let Some(vars) = vars {
+        ctx.insert_value("vars", vars.clone());
+    }
+    let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
+    crate::host::render_config_str(&mut tera, template, &ctx, &origin.config).map_err(|err| {
+        eyre::eyre!(
+            "{what} {template:?}: {}",
+            mise_util::tera::error_chain(&err)
+        )
+    })
+}
+
 /// Render a selected variant `target` with the template context every config
-/// file gets (`env`, `xdg_config_home`, `config_root`, ...), without `exec()`
-/// so a preview cannot run commands, then check the result is a destination.
-fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
-    render_target("variant target", target, origin)
+/// file gets (`env`, `xdg_config_home`, `config_root`, ...) and its `vars`,
+/// without `exec()` so a preview cannot run commands, then check the result is
+/// a destination.
+fn render_variant_target(target: &str, origin: &ResourceOrigin, vars: &PathVars) -> Result<String> {
+    render_target("variant target", target, origin, vars)
 }
 
 /// Render a `[dotfile_groups]` table's `target` the way a variant's target
 /// is rendered. A target without template syntax is returned as written.
-pub(crate) fn render_group_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+pub(crate) fn render_group_target(
+    target: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
     if !mise_util::tera::contains_template_syntax(target) {
         return Ok(target.to_string());
     }
-    render_target("target", target, origin)
+    render_target("target", target, origin, vars)
 }
 
 /// Render a destination template named `what` in messages, and check the
 /// result is absolute or starts with `~/`.
-fn render_target(what: &str, target: &str, origin: &ResourceOrigin) -> Result<String> {
+fn render_target(
+    what: &str,
+    target: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
-        let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
-        ctx.insert("config_root", &origin.config_root.to_string_lossy());
-        let config_source =
-            std::path::absolute(&origin.config).unwrap_or_else(|_| origin.config.clone());
-        ctx.insert("config_source", &config_source.to_string_lossy());
-        let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
-        crate::host::render_config_str(&mut tera, target, &ctx, &origin.config).map_err(|err| {
-            eyre::eyre!("{what} {target:?}: {}", mise_util::tera::error_chain(&err))
-        })?
+        render_path_template(what, target, origin, vars)?
     } else {
         target.to_string()
     };
@@ -759,7 +867,10 @@ pub enum FileState {
 /// Keys union global -> local; a more local config overrides an entry for the
 /// same target. Malformed entries and unknown modes warn and are skipped.
 pub fn files_from_config(config: &Config) -> Result<Vec<FileRequest>> {
-    Ok(composed_files_from_config(config)?
+    reset_template_errors();
+    let requests = composed_files_from_config(config)?;
+    check_template_errors(config)?;
+    Ok(requests
         .into_iter()
         .filter(|request| request.enabled)
         .collect())
@@ -1465,6 +1576,7 @@ fn files_from_config_files_with_tracking_roots(
             source: None,
         };
         if let Some(dotfiles) = cf.dotfiles_config() {
+            let vars = path_vars(cf.as_ref(), path);
             for (key, value) in dotfiles.0 {
                 warn_unknown_entry_keys("[dotfiles]", &key, &value);
                 if is_track_value(&value) {
@@ -1475,7 +1587,7 @@ fn files_from_config_files_with_tracking_roots(
                     let overrides_target = matches!(&entry,
                         FileTomlEntry::Table(table)
                             if table.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.target.is_some())));
-                    merge_file_entry(key.clone(), entry, base, &origin, &mut requests);
+                    merge_file_entry(key.clone(), entry, base, &origin, &vars, &mut requests);
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
                     if !requests.is_empty() {
@@ -1501,6 +1613,7 @@ fn files_from_config_files_with_tracking_roots(
         let Some(dotfiles) = cf.dotfiles_config() else {
             continue;
         };
+        let vars = path_vars(cf.as_ref(), path);
         for (target_raw, value) in dotfiles.0 {
             if !is_track_value(&value)
                 && destination_declarations
@@ -1524,7 +1637,7 @@ fn files_from_config_files_with_tracking_roots(
             if let Some(requests) = resolved_declarations.remove(&(path, target_raw.clone())) {
                 merged.extend(requests);
             } else if let Some(entry) = parse_dotfiles_entry(&target_raw, value, path) {
-                merge_file_entry(target_raw, entry, &base, &origin, &mut merged);
+                merge_file_entry(target_raw, entry, &base, &origin, &vars, &mut merged);
             }
         }
     }
@@ -1731,7 +1844,9 @@ pub(crate) fn merge_group_entry(
     origin: &ResourceOrigin,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) {
-    merge_file_entry(target_raw, entry, base, origin, merged);
+    // a group's tree declares no templates of its own here: its target is
+    // rendered already, and its source is the root's path
+    merge_file_entry(target_raw, entry, base, origin, &None, merged);
 }
 
 /// Resolve one `[dotfile_groups.<name>.entries]` declaration, completed
@@ -1743,6 +1858,7 @@ pub(crate) fn merge_group_toml_entry(
     group_target: &Path,
     base: &Path,
     origin: &ResourceOrigin,
+    vars: &PathVars,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) -> Result<()> {
     let Some(entry) = parse_file_entry(&target_raw, value, &origin.config) else {
@@ -1758,7 +1874,7 @@ pub(crate) fn merge_group_toml_entry(
             .flatten()
             .filter_map(|variant| variant.target.as_deref())
         {
-            if let Ok(rendered) = render_variant_target(variant_target, origin)
+            if let Ok(rendered) = render_variant_target(variant_target, origin, vars)
                 && group_target.starts_with(resolve_target_arg(&rendered))
             {
                 bail!(
@@ -1767,7 +1883,7 @@ pub(crate) fn merge_group_toml_entry(
             }
         }
     }
-    merge_file_entry(target_raw, entry, base, origin, merged);
+    merge_file_entry(target_raw, entry, base, origin, vars, merged);
     Ok(())
 }
 
@@ -1815,6 +1931,7 @@ fn merge_file_entry(
     entry: FileTomlEntry,
     base: &Path,
     origin: &ResourceOrigin,
+    vars: &PathVars,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
 ) {
     let (
@@ -2139,7 +2256,20 @@ fn merge_file_entry(
                 .iter()
                 .find(|v| v.selector == selected)
                 .and_then(|v| v.target.as_deref())
-                .map(|target| render_variant_target(target, origin))
+                .map(|target| {
+                    render_variant_target(target, origin, vars).inspect_err(|err| {
+                        // a target that reads vars fails like a source does
+                        if target.contains("vars") && enabled {
+                            record_template_error(
+                                group.as_deref(),
+                                format!(
+                                    "[dotfiles].\"{target_raw}\" in {}: {err}",
+                                    origin.config.display_user()
+                                ),
+                            );
+                        }
+                    })
+                })
                 .transpose()
             {
                 Ok(Some(rendered)) => rendered,
@@ -2475,6 +2605,28 @@ fn merge_file_entry(
     }
     let source = match source {
         Some(source) => {
+            // a group renders the sources it declares itself; those it derives
+            // from its tree are file names, not templates
+            let source = if group.is_some() {
+                source
+            } else {
+                match render_source(&source, origin, vars) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        if enabled {
+                            record_template_error(
+                                None,
+                                format!(
+                                    "[dotfiles].\"{target_raw}\" in {}: {err}",
+                                    origin.config.display_user()
+                                ),
+                            );
+                        }
+                        record_invalid(&target_raw, &origin.config, err.to_string(), local);
+                        return;
+                    }
+                }
+            };
             let source = file::replace_path(&source);
             if source.is_relative() {
                 base.join(source)
@@ -9471,6 +9623,7 @@ variants = [
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         let [request] = merged.values().collect::<Vec<_>>()[..] else {
@@ -9507,6 +9660,7 @@ variants = [{ os = "windows", target = "~/.old[0-9]" }, { default = true }]
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         assert!(merged.is_empty());
@@ -9521,6 +9675,7 @@ source = "oldrc""#,
             entry,
             Path::new("/"),
             &origin,
+            &None,
             &mut merged,
         );
         assert!(merged.is_empty());
@@ -11902,6 +12057,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -11952,6 +12108,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -11992,6 +12149,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -12089,6 +12247,7 @@ source = "oldrc""#,
                 entry,
                 Path::new("/"),
                 &origin,
+                &None,
                 &mut merged,
             );
             merged.into_values().collect::<Vec<_>>()
@@ -12222,6 +12381,39 @@ source = "oldrc""#,
         assert_eq!(legacy_stale_links(&req)?, vec![entry]);
         req.group = Some("demo".into());
         assert!(legacy_stale_links(&req)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_templates_read_vars_without_exec() -> Result<()> {
+        let origin = ResourceOrigin {
+            config: PathBuf::from("/mise.toml"),
+            config_root: PathBuf::from("/"),
+            environment: vec![],
+            source: None,
+        };
+        let mut ctx = tera::Context::new();
+        ctx.insert("vars", &IndexMap::from([("theme", "dark"), ("empty", "")]));
+        let vars = ctx.get("vars").cloned();
+        let render = |source: &str| render_source(source, &origin, &vars);
+
+        // without template syntax the path is not touched, even a blank one
+        assert_eq!(render("themes/kitty.conf")?, "themes/kitty.conf");
+        assert_eq!(render("")?, "");
+        assert_eq!(
+            render("themes/{{ vars.theme }}/kitty.conf")?,
+            "themes/dark/kitty.conf"
+        );
+        for (source, message) in [
+            ("themes/{{ vars.nope }}", "nope"),
+            ("{{ vars.empty }}", "not a usable path"),
+            ("{{ exec(command='echo x') }}", "exec() is not available"),
+        ] {
+            let err = render(source).unwrap_err().to_string();
+            assert!(err.contains(message), "{source}: {err}");
+        }
+        let target = render_group_target("~/{{ vars.theme }}", &origin, &vars)?;
+        assert_eq!(target, "~/dark");
         Ok(())
     }
 

@@ -23,7 +23,7 @@ use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
 /// `expand_repeat` is off for a body decoded without trusting or evaluating it: expanding
 /// `[bootstrap.repeat]` renders templates. `ctx` is the bootstrap template context of the
 /// config the file was read from when that is not the loaded config, such as one a bootstrap
-/// dry run simulates, so its blocks render with that config's vars.
+/// dry run simulates, so its blocks and dotfile path templates render with that config's vars.
 #[derive(Debug)]
 struct FileView {
     file: Arc<dyn ConfigFile>,
@@ -67,6 +67,9 @@ impl ConfigFileView for FileView {
     }
     fn history_config(&self) -> Option<HistoryTomlConfig> {
         self.file.history_config()
+    }
+    fn template_context(&self) -> Option<&tera::Context> {
+        self.ctx.as_deref()
     }
 }
 
