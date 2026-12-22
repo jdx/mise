@@ -129,7 +129,7 @@ kill $SERVER_PID
 wait $SERVER_PID 2>/dev/null || true
 MISE_EXPERIMENTAL=1 assert_fail_contains "mise lock --check" "jq@1.6 is not in the lockfile"
 # A run would fetch a fresh copy, so the cached one is not what it would use.
-MISE_TASK_REMOTE_NO_CACHE=1 MISE_EXPERIMENTAL=1 assert_contains "mise lock --check 2>&1" "skipping remote task include"
+MISE_TASK_REMOTE_NO_CACHE=1 MISE_EXPERIMENTAL=1 assert_contains "mise lock --check 2>&1" '`task.remote_no_cache` is set'
 cd .. || exit 1
 
 # A revision 2 lockfile must record the dependency graph an npm tool replays.
