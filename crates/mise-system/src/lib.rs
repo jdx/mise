@@ -622,11 +622,6 @@ pub fn packages_and_unresolved_from_config(
 /// Merge raw `[bootstrap.packages]` declarations inherited by `target` without
 /// applying host filters. Configs more local than the target are excluded.
 #[cfg(unix)]
-/// The merged `[bootstrap.packages]` entries of every loaded config.
-pub fn package_configs(config: &Config) -> IndexMap<String, PackageTomlConfig> {
-    package_configs_from_config_files(&config.config_files())
-}
-
 pub fn package_configs_for_target(
     config: &Config,
     target: &Path,

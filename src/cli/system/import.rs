@@ -154,13 +154,26 @@ impl SystemImport {
         let configured_packages = system::package_configs_for_target(&config, &path);
         let target_taps = target_brew_taps(&path)?;
         let target_packages = target_bootstrap_packages(&path)?;
-        // A skipped formula is left as it is, not recorded: skipped by any loaded
-        // config, under its own key or one that resolves to it, or by the file
-        // written to, which may not be loaded.
-        let mut skipped = system::skipped_package_identities(&system::package_configs(&config));
-        skipped.extend(system::skipped_package_identities(
-            &target_packages.clone().into_iter().collect(),
-        ));
+        // A skipped formula is left as it is, not recorded: skipped by the file
+        // written to or one below it, under its own key or one that resolves to
+        // it. A skip in a more local config only applies there.
+        let mut skipped = system::skipped_package_identities(&configured_packages);
+        // the file written to may not be loaded, so its skips have not taken
+        // the `names` of the entries they replace
+        let target_skips = target_packages
+            .iter()
+            .map(|(key, package)| {
+                let mut package = package.clone();
+                if let PackageTomlConfig::Options(skip) = &mut package
+                    && skip.names.is_empty()
+                    && let Some(PackageTomlConfig::Options(lower)) = configured_packages.get(key)
+                {
+                    skip.names = lower.names.clone();
+                }
+                (key.clone(), package)
+            })
+            .collect();
+        skipped.extend(system::skipped_package_identities(&target_skips));
         let formulae = formulae
             .into_iter()
             .filter(|formula| {
