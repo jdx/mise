@@ -958,12 +958,19 @@ module Language
   # From Library/Homebrew/language/node.rb. The `std_npm_*` argument helpers are
   # not provided, so a call to one names it in the error.
   module Node
-    # Homebrew puts its own npm ahead of one the user installed globally.
+    # Homebrew puts its own npm ahead of one the user installed globally, and
+    # always takes `node`'s. A formula that depends only on a `node@N` gets that
+    # one's here, so an unrelated `node` in the prefix cannot take over.
     def self.setup_npm_environment
       return if @env_set
 
       @env_set = true
-      ENV.prepend_path "PATH", DependencyFormula.new("node").opt_libexec + "bin"
+      formula = Formula.instance_variable_get(:@formula_subclass)
+      declared = (formula&.declared_dependency_names || [])
+        .map { |name| name.split("/").last }
+        .grep(/\Anode(@\d+)?\z/)
+      node = declared.include?("node") ? "node" : declared.first || "node"
+      ENV.prepend_path "PATH", DependencyFormula.new(node).opt_libexec + "bin"
     end
 
     def self.method_missing(name, *) = shim_unsupported!("Language::Node.#{name}")

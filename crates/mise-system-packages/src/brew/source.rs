@@ -1092,7 +1092,7 @@ end
     }
 
     /// `require "language/node"` loads, `setup_npm_environment` puts the
-    /// node keg's npm on PATH once, and a helper mise lacks is named.
+    /// declared node keg's npm on PATH once, and a helper mise lacks is named.
     #[tokio::test]
     #[cfg(unix)]
     async fn shim_supports_requiring_language_node() -> Result<()> {
@@ -1111,6 +1111,8 @@ end
             r#"require "language/node"
 
 class Example < Formula
+  depends_on "node@24" => :build
+
   def install
     2.times { Language::Node.setup_npm_environment }
     (share/"path").write(ENV["PATH"])
@@ -1139,7 +1141,7 @@ end
             "{stderr}"
         );
         let path = mise_util::file::read_to_string(cellar.join("example/1.0.0/share/path"))?;
-        let npm_bin = tmp.path().join("opt/node/libexec/bin");
+        let npm_bin = tmp.path().join("opt/node@24/libexec/bin");
         let entries = std::env::split_paths(&path).collect::<Vec<_>>();
         assert_eq!(entries.first(), Some(&npm_bin), "{path}");
         assert_eq!(
