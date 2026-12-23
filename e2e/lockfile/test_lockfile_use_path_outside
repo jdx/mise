@@ -215,6 +215,38 @@ touch ../badrc/mise.lock
 assert_contains "mise use --path ../badrc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
 assert_not_contains "cat ../badrc/mise.lock" "version"
 
+# What loads in neither run does not hold the lockfile back: an inactive
+# environment's config above the project, or a config above a ceiling.
+mkdir -p ../inactive/app ../ignoreinactive ../ceil/projects/app ../ignoreceil
+printf '[tools]\ndummy = "1.0.0"\n' >../inactive/mise.prod.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../inactive/app/mise.toml
+touch ../inactive/app/mise.lock
+printf 'ignored_config_paths = ["../inactive/mise.prod.toml"]\n' >../ignoreinactive/.miserc.toml
+cd ../ignoreinactive || exit 1
+assert_succeed "mise use --path ../inactive/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../inactive/app/mise.lock" 'version = "1.1.0"'
+printf '[tools]\ndummy = "1.0.0"\n' >../ceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../ceil/projects/app/mise.toml
+touch ../ceil/projects/app/mise.lock
+printf 'ignored_config_paths = ["../ceil/mise.toml"]\n' >../ignoreceil/.miserc.toml
+cd ../ignoreceil || exit 1
+assert_succeed "MISE_CEILING_PATHS='$(cd ../ceil/projects && pwd)' mise use --path ../ceil/projects/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../ceil/projects/app/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+
+# A project's own `ceiling_paths` hiding a config that loads here is not guessed at.
+mkdir -p ../ownceil/projects/app
+printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../ownceil/projects/app/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../ownceil/projects && pwd)" >../ownceil/projects/app/.miserc.toml
+touch ../ownceil/projects/app/mise.lock
+assert_contains "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0 2>&1" "is set differently there"
+assert_not_contains "cat ../ownceil/projects/app/mise.lock" "version"
+# Hiding nothing changes nothing.
+rm ../ownceil/mise.toml
+assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.1.0"'
+
 # A short name that means another backend here than there is not guessed at.
 mkdir -p ../backends ../aliased
 printf '[tools]\ndummy = "1.0.0"\ntiny = "1.0.0"\n' >../backends/mise.toml

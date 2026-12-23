@@ -197,11 +197,15 @@ fn loading_ignores(dir: &Path, file: &Path) -> bool {
 }
 
 /// The directories whose configs can load into a lockfile of the project in `root`: it
-/// and, in a monorepo, the packages sharing the lockfile, each with its ancestors.
+/// and, in a monorepo, the packages sharing the lockfile, each with its ancestors as far
+/// as discovery walks them.
 fn lockfile_config_dirs(root: &Path) -> IndexSet<PathBuf> {
     std::iter::once(root.to_path_buf())
         .chain(monorepo_lockfile_sharing_dirs(root))
-        .flat_map(|dir| dir.ancestors().map(Path::to_path_buf).collect_vec())
+        .flat_map(|dir| {
+            let walked = super::discovery::all_dirs_from(&dir).unwrap_or_default();
+            std::iter::once(dir).chain(walked)
+        })
         .collect()
 }
 
@@ -216,6 +220,9 @@ fn lockfile_config_dirs(root: &Path) -> IndexSet<PathBuf> {
 pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     // What that project ignores and loads cannot be told then.
     super::miserc::check_in(&config_root(path))?;
+    if leave_differing_ceiling_lockfile(path) {
+        return Ok(true);
+    }
     if leave_differently_ignored_lockfile(path).await {
         return Ok(true);
     }
@@ -271,6 +278,49 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether `file` is left out of a run in `root` because its environment is not
+/// active. A `conf.d` file also loads without it while `env_conf_d` is off.
+fn needs_inactive_env(file: &Path, root: &Path) -> bool {
+    lockfile::extract_env_from_config_path(file)
+        .is_some_and(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(&env))
+        && (!super::discovery::is_conf_d_file(file) || crate::env::env_conf_d_in(root))
+}
+
+/// Whether `ceiling_paths` hides other configs above the project of `path` there
+/// than here, where the invoking directory's `.miserc.toml` applies and the
+/// project's does not. The lockfile is then left alone, with a warning.
+fn leave_differing_ceiling_lockfile(path: &Path) -> bool {
+    let root = config_root(path);
+    let there = crate::env::ceiling_paths_in(&root);
+    if there == *crate::env::MISE_CEILING_PATHS {
+        return false;
+    }
+    let configured = |ceilings| {
+        file::all_dirs(&root, ceilings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| {
+                super::discovery::config_files_in_dir_for_any_env(dir)
+                    .iter()
+                    .any(|file| !is_global_config(file))
+            })
+            .collect_vec()
+    };
+    if configured(&there) == configured(&crate::env::MISE_CEILING_PATHS) {
+        return false;
+    }
+    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
+    let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
+    if lockfile_path.exists() {
+        warn!(
+            "not updating {}: `ceiling_paths` is set differently there, run `mise lock` in {}",
+            display_path(&lockfile_path),
+            display_path(&root)
+        );
+    }
+    true
+}
+
 /// Whether `ignored_config_paths` treats a config sharing the lockfile of `path`
 /// differently in its project than here, where the invoking directory's
 /// `.miserc.toml` applies and the project's does not. Seen from here, that
@@ -296,7 +346,7 @@ async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
         .filter(|(dir, file)| {
             // A config above the project loads there whatever it locks, and may be
             // what says which lockfile is shared.
-            let above = *dir != root && root.starts_with(dir);
+            let above = *dir != root && root.starts_with(dir) && !needs_inactive_env(file, &root);
             !is_global_config(file)
                 && (above || lockfile::same_file_path(&lockfile_of(file), &lockfile_path))
         })

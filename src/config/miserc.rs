@@ -152,6 +152,11 @@ pub(crate) fn ignored_config_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
     settings_in(dir)?.ignored_config_paths
 }
 
+/// The ceiling_paths a run from `dir` would read from miserc files.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
+    settings_in(dir)?.ceiling_paths
+}
+
 /// Fails as a run from `dir` would when it cannot read one of its miserc files.
 pub(crate) fn check_in(dir: &Path) -> Result<()> {
     load_in(dir).map(drop)

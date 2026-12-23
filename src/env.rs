@@ -6,7 +6,7 @@ use crate::{args::ToolArg, file::display_path};
 use eyre::Context;
 use indexmap::IndexSet;
 pub use mise_util::env::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 use std::sync::RwLock;
@@ -295,7 +295,16 @@ fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
             .collect()
     })
 }
-pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
+pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
+    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths()));
+
+/// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
+    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref())
+}
+
+/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`.
+fn ceiling_paths(from_miserc: Option<&BTreeSet<PathBuf>>) -> HashSet<PathBuf> {
     var_os("MISE_CEILING_PATHS")
         .map(|v| {
             split_paths(&v)
@@ -304,7 +313,7 @@ pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
                 .collect()
         })
         .or_else(|| {
-            miserc::get_ceiling_paths().map(|paths| {
+            from_miserc.map(|paths| {
                 paths
                     .iter()
                     .flat_map(|p| file::ceiling_path_forms(p))
@@ -312,7 +321,7 @@ pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
             })
         })
         .unwrap_or_default()
-});
+}
 
 #[cfg(feature = "self_update")]
 pub(crate) static MISE_SELF_UPDATE_AVAILABLE: Lazy<Option<bool>> =
