@@ -3,7 +3,7 @@
 # A mise command typed on a terminal in an untrusted project trusts it without
 # the "Trust them?" prompt and says so. Anything that does not look like a person
 # typing it there keeps the prompt: stdout captured by a command substitution,
-# paranoid mode, an ignored directory, the shell's command-not-found handler,
+# a script or make that runs mise, paranoid mode, an ignored directory, the shell's command-not-found handler,
 # a tool stub.
 
 require_cmd script
@@ -33,8 +33,10 @@ esac
 
 # Runs $1 on a pty and answers "No" if the trust prompt appears, so a run that
 # would prompt finishes instead of waiting for a key.
+# `exec` puts the command in the place of the shell script(1) starts, so it leads
+# the terminal's foreground process group as a command typed at a prompt does.
 on_pty() {
-  printf 'n' | timeout 10 script -qec "MISE_YES=0 $1" /dev/null 2>&1
+  printf 'n' | timeout 10 script -qec "exec env MISE_YES=0 $1" /dev/null 2>&1
 }
 
 assert_untrusted() {
@@ -53,6 +55,33 @@ assert_not_contains_text "$output" "$notice"
 assert_untrusted
 forget_trust
 ok "[trust] a command whose stdout is captured still asks"
+
+# A script, a Makefile recipe or another program started from the terminal passes
+# it on to the mise it runs on all three descriptors, but nobody typed that mise
+# command. It asks rather than failing, since there is somebody to answer.
+cat <<'EOF' >../run-mise.sh
+#!/usr/bin/env bash
+mise env
+EOF
+chmod +x ../run-mise.sh
+nested=("$PWD/../run-mise.sh" "sh -c 'mise env; true'")
+if command -v make >/dev/null; then
+  printf 'env:\n\t@mise env\n' >../Makefile
+  nested+=("make -f ../Makefile env")
+fi
+for cmd in "${nested[@]}"; do
+  output="$(on_pty "$cmd")" || true
+  assert_contains_text "$output" "Trust them?"
+  assert_not_contains_text "$output" "$notice"
+  assert_untrusted
+  forget_trust
+done
+# Answering yes there trusts the project as anywhere else.
+output="$(printf 'y' | timeout 10 script -qec "exec env MISE_YES=0 $PWD/../run-mise.sh" /dev/null 2>&1)"
+assert_contains_text "$output" "TYPED_TRUST_TEST"
+assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
+forget_trust
+ok "[trust] a mise command a script or make runs still asks"
 
 # Paranoid mode keeps the prompt.
 output="$(on_pty 'MISE_PARANOID=1 mise env')" || true
@@ -236,6 +265,22 @@ assert_not_contains_text "$output" "Trust them?"
 assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
 forget_trust
 ok "[trust] a command typed on a terminal trusts the project"
+
+# The same at the prompt of a real interactive shell, which gives each command a
+# process group of its own: directly, through `env` and `time`, and through the
+# `mise` function that `mise activate` defines.
+# shellcheck disable=SC2016
+activate='eval "$(mise activate bash)"'
+for line in 'mise env' 'env FOO=1 mise env' 'time mise env' "$activate; mise env"; do
+  # `:` takes the place of a prompt's answer if mise asks after all.
+  output="$(printf '%s\n:\nexit\n' "$line" |
+    timeout 20 script -qec "exec env MISE_YES=0 bash --norc --noprofile -i" /dev/null 2>&1)" || true
+  assert_contains_text "$output" "$notice"
+  assert_not_contains_text "$output" "Trust them?"
+  assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
+  forget_trust
+done
+ok "[trust] a command typed at a shell prompt trusts the project"
 
 # One command can trust a parent project too. Each notice names the file whose
 # directory it trusted, so running every hint it printed undoes all of them.

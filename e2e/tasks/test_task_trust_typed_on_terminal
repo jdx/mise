@@ -27,8 +27,10 @@ EOF
 notice="because you ran a mise command there"
 
 # Runs $1 on a pty and answers "No" if the trust prompt appears.
+# `exec` puts the command in the place of the shell script(1) starts, so it leads
+# the terminal's foreground process group as a command typed at a prompt does.
 on_pty() {
-  printf 'n' | timeout 10 script -qec "MISE_YES=0 $1" /dev/null 2>&1
+  printf 'n' | timeout 10 script -qec "exec env MISE_YES=0 $1" /dev/null 2>&1
 }
 
 # Without a terminal the include is not read and nothing is trusted.

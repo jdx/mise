@@ -18,8 +18,10 @@ export MISE_TRUSTED_CONFIG_PATHS=""
 unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
 
 # Runs $1 on a pty and answers "No" if the trust prompt appears.
+# `exec` puts the command in the place of the shell script(1) starts, so it leads
+# the terminal's foreground process group as a command typed at a prompt does.
 on_pty() {
-  printf 'n' | timeout 10 script -qec "MISE_YES=0 $1" /dev/null 2>&1
+  printf 'n' | timeout 10 script -qec "exec env MISE_YES=0 $1" /dev/null 2>&1
 }
 
 mkdir -p proj outside

@@ -285,6 +285,10 @@ when all of these hold:
 - stdin, stdout and stderr are all a terminal. A command whose output is
   captured, such as `$(mise env)` in a prompt or `eval "$(mise env)"` in a
   shell startup file, still asks.
+- On Unix systems such as Linux and macOS, mise is the command your shell
+  started, not one that another program started. A mise command inside a script,
+  a Makefile recipe or a Git hook still asks, also when you start that program
+  from the terminal.
 - Paranoid mode's `config` category is off.
 - mise is not running as a shim, as the `mise x` a shim runs, as a
   [tool stub](/dev-tools/tool-stubs.html), for shell completion, or for the
@@ -302,10 +306,24 @@ when all of these hold:
   or repoint the link after the trust is recorded. Windows does not check
   ownership.
 
-mise cannot tell a command you typed from one a program started on the same
-terminal, so a mise command run from a script or a Makefile target you start
-there, with stdin, stdout and stderr all still the terminal, trusts the project
-too. Paranoid mode's `config` category turns this off.
+To tell who started it, mise checks that its own process leads the terminal's
+foreground process group, as a command you type at a prompt with job control
+does. This includes `env FOO=1 mise ls`, your shell's `time mise ls`, and an alias
+or shell function that runs mise, such as the one `mise activate` defines. A few
+commands you do type get the prompt instead: one behind a wrapper that starts mise as a child,
+such as `/usr/bin/time mise ls`, one in a subshell with other commands, and any
+command in a shell without job control, such as after `set +m`.
+
+The check cannot tell who wrote the command line. These trust the project
+although you typed no mise command:
+
+- a script that ends in `exec mise ...`, or that turns on job control with `set -m`
+- a file you `source`, a shell function, a prompt hook or a shell startup file that
+  runs mise with its output on the terminal
+- on Windows, which has no such process groups, any script or program you start
+  in a terminal that runs mise with stdin, stdout and stderr still the terminal
+
+Paranoid mode's `config` category turns all of this off.
 
 mise trusts the config's directory as `mise trust` would and prints
 ``mise trusted <dir> because you ran a mise command there. Undo with `mise untrust <file>`.``<!-- cli: skip -->
