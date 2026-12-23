@@ -9,7 +9,8 @@ use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 /// Runs each provider whose inputs changed or whose outputs are missing. Pass
 /// PROVIDER to run only that one, --force to run regardless, or
 /// `--explain PROVIDER` to see why it would or would not run. With --explain,
-/// mise runs nothing and exits non-zero unless the provider is fresh.
+/// the only thing mise runs is the provider's `skip_if` check, if it has one, and
+/// it exits non-zero unless the provider is fresh.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,

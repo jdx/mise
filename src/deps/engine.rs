@@ -546,7 +546,7 @@ impl DepsEngine {
         self.providers.iter().map(|p| p.as_ref()).collect()
     }
 
-    /// Dry runs and `--explain` install no tools, but a real run does before it
+    /// Dry runs and `--explain` install no tools, but a real run may before it
     /// asks `skip_if`. Warns when that could change a selected check's answer.
     pub async fn warn_if_skip_if_lacks_tools(
         &self,
@@ -554,15 +554,32 @@ impl DepsEngine {
         ts: &Toolset,
         selected: impl Fn(&dyn DepsProvider) -> bool,
     ) {
-        if self
-            .list_providers()
-            .into_iter()
-            .any(|p| p.skip_if().is_some() && selected(p))
+        // Inactive providers, and those depending on one, are never asked.
+        let providers = self.list_providers();
+        let mut blocked: HashSet<&str> = providers
+            .iter()
+            .filter(|p| p.applicability() != Applicable)
+            .map(|p| p.id())
+            .collect();
+        loop {
+            let previous_len = blocked.len();
+            for p in &providers {
+                if p.depends().iter().any(|id| blocked.contains(id.as_str())) {
+                    blocked.insert(p.id());
+                }
+            }
+            if blocked.len() == previous_len {
+                break;
+            }
+        }
+        if providers
+            .iter()
+            .any(|p| p.skip_if().is_some() && !blocked.contains(p.id()) && selected(*p))
             && !ts.list_missing_versions(config).await.is_empty()
         {
             warn!(
-                "some tools are not installed, so a skip_if check may answer differently in a \
-                 real run, which installs them first"
+                "some tools are not installed, so a skip_if check may answer differently once \
+                 they are"
             );
         }
     }

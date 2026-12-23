@@ -137,6 +137,22 @@ auto = true
 run = "true"
 EOF
 assert_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+# A provider depending on an inactive one is never asked, so nothing to warn about.
+cp mise.toml mise.toml.asked
+cat >>mise.toml <<'EOF'
+
+# No package-lock.json here, so npm is inactive.
+[deps.npm]
+
+[deps.gems-blocked]
+auto = true
+depends = ["npm"]
+skip_if = "true"
+run = "true"
+EOF
+sed -i.bak '/^\[deps.gems\]/,/^auto = true/s/^auto = true/auto = false/' mise.toml
+assert_not_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+mv mise.toml.asked mise.toml
 
 # An excluded provider is not explained, so its check does not run.
 assert_fail_contains "mise deps install gems --explain --skip gems" "excluded by --skip"

@@ -344,8 +344,8 @@ In a real run, a provider with `depends` runs its check after the providers it
 depends on, so the check can rely on what they install. Previews run none of them:
 `--dry-run` leaves the check until then if any of them would run, and `--explain`
 checks against the files as they are now. Previews install no tools either, and
-mise warns if some are missing, since the check may then answer differently in a
-real run.
+mise warns if some are missing, since the check may answer differently once they
+are installed.
 
 An interrupted check (Ctrl-C, or an exit status of 130) stops with an error
 instead of running `run`.
