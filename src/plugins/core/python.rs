@@ -1227,11 +1227,33 @@ impl Backend for PythonPlugin {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let settings = Settings::get();
+        let platform_key = self.get_platform_key();
+        let target = PlatformTarget::from_current();
+        let rejected = |tv: &ToolVersion| {
+            tv.lock_platforms
+                .get(&platform_key)
+                .and_then(|pi| pi.url.as_deref())
+                .is_some_and(|url| !self.locked_url_suits_platform(&target, url))
+        };
+        let had_rejected_url = rejected(&tv);
         if cfg!(windows) || settings.python_compile(CompilePurpose::Install) != Some(true) {
             validate_python_precompiled_settings(&settings)?;
             self.install_precompiled(ctx, &mut tv).await?;
         } else {
             self.install_compiled(ctx, &tv).await?;
+        }
+        // python-build ran instead of replacing the URL. An entry without one would keep the
+        // lockfile's, so say the build came from source, which drops it.
+        let replaced_url = tv
+            .lock_platforms
+            .get(&platform_key)
+            .is_some_and(|pi| pi.url.is_some())
+            && !rejected(&tv);
+        if had_rejected_url && !replaced_url {
+            *tv.lock_platforms.entry(platform_key.clone()).or_default() = PlatformInfo {
+                install: Some("source".to_string()),
+                ..Default::default()
+            };
         }
         self.test_python(&ctx.config, &tv, ctx.pr.as_ref()).await?;
         if let Err(e) = self.get_virtualenv(&ctx.config, &tv).await {

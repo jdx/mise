@@ -61,3 +61,23 @@ assert_contains "cat mise.lock" "pc-windows-msvc"
 mise install python
 assert_contains "mise x -- python --version" "Python 3.13.5"
 assert_not_contains "cat mise.lock" "pc-windows-msvc"
+
+# nor does a build from source, which has no URL of its own to replace it with
+mkdir -p fake-pyenv/plugins/python-build/bin
+cat <<'SH' >fake-pyenv/plugins/python-build/bin/python-build
+#!/bin/sh
+mkdir -p "$2/bin"
+printf '#!/bin/sh\necho "Python %s"\n' "$1" >"$2/bin/python"
+chmod +x "$2/bin/python"
+SH
+chmod +x fake-pyenv/plugins/python-build/bin/python-build
+git -C fake-pyenv init -q
+git -C fake-pyenv add .
+git -C fake-pyenv -c user.name=e2e -c user.email=e2e@example.com commit -qm fake
+# 3.2.6 has no precompiled build, so this install falls back to python-build
+sed -i.bak "s/3\.13\.5/3.2.6/g" mise.toml mise.lock
+sed -i.bak "s/-$host_triple/-pc-windows-msvc/" mise.lock
+assert_contains "cat mise.lock" "pc-windows-msvc"
+MISE_LOCKFILE_MODE=merge MISE_PYENV_REPO="file://$PWD/fake-pyenv" mise install python
+assert_contains "mise x -- python --version" "Python 3.2.6"
+assert_not_contains "cat mise.lock" "pc-windows-msvc"
