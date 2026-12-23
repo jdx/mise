@@ -586,33 +586,121 @@ impl<'de> Deserialize<'de> for TaskRustCacheConfig {
     }
 }
 
+/// When mise stops a daemon a task required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskDaemonStop {
+    /// when the run ends, if this run started it
+    After,
+}
+
+/// A daemon entry with options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDaemonOptions {
+    /// name of a daemon declared in [daemons]
+    pub name: String,
+    /// stop the daemon when the run ends, if this run started it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TaskDaemonStop>,
+}
+
+/// One daemon a task requires: its name, or its name with options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum TaskDaemon {
+    Name(String),
+    Options(TaskDaemonOptions),
+}
+
+// Not `#[serde(untagged)]`, which also reads a struct from a list: `["api"]`
+// would be one `{ name = "api" }` entry, and `["api", "after"]` would stop `api`.
+impl<'de> Deserialize<'de> for TaskDaemon {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DaemonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DaemonVisitor {
+            type Value = TaskDaemon;
+
+            fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                f.write_str("a daemon name or a table with a `name`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<TaskDaemon, E> {
+                Ok(name.into())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<TaskDaemon, A::Error> {
+                TaskDaemonOptions::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(TaskDaemon::Options)
+            }
+        }
+
+        deserializer.deserialize_any(DaemonVisitor)
+    }
+}
+
+impl TaskDaemon {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::Options(options) => &options.name,
+        }
+    }
+
+    fn name_mut(&mut self) -> &mut String {
+        match self {
+            Self::Name(name) => name,
+            Self::Options(options) => &mut options.name,
+        }
+    }
+
+    pub fn stops_after(&self) -> bool {
+        matches!(self, Self::Options(o) if o.stop == Some(TaskDaemonStop::After))
+    }
+}
+
+impl From<&str> for TaskDaemon {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_string())
+    }
+}
+
 /// Project daemons a task requires: `true` for every daemon declared in the
 /// project, or an explicit name or list of names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TaskDaemons {
     All(bool),
-    One(String),
-    Names(Vec<String>),
+    One(TaskDaemon),
+    Names(Vec<TaskDaemon>),
 }
 
 impl TaskDaemons {
-    /// The names written in the declaration. Empty for `true` and `false`,
+    /// The entries written in the declaration. Empty for `true` and `false`,
     /// which name no daemon.
-    pub fn names(&self) -> &[String] {
+    pub fn entries(&self) -> &[TaskDaemon] {
         match self {
             Self::All(_) => &[],
-            Self::One(name) => std::slice::from_ref(name),
-            Self::Names(names) => names.as_slice(),
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Names(entries) => entries.as_slice(),
         }
     }
 
-    pub fn names_mut(&mut self) -> &mut [String] {
-        match self {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries().iter().map(TaskDaemon::name)
+    }
+
+    pub fn names_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let entries: &mut [TaskDaemon] = match self {
             Self::All(_) => &mut [],
-            Self::One(name) => std::slice::from_mut(name),
-            Self::Names(names) => names.as_mut_slice(),
-        }
+            Self::One(entry) => std::slice::from_mut(entry),
+            Self::Names(entries) => entries.as_mut_slice(),
+        };
+        entries.iter_mut().map(TaskDaemon::name_mut)
     }
 }
 
@@ -762,5 +850,37 @@ mod shape_tests {
                 "`{key}` is declared, but a dependency rejects it: {dep:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::{TaskDaemon, TaskDaemons};
+
+    fn parse(value: &str) -> Result<TaskDaemons, toml::de::Error> {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            daemons: TaskDaemons,
+        }
+        toml::from_str::<Wrapper>(&format!("daemons = {value}")).map(|w| w.daemons)
+    }
+
+    #[test]
+    fn a_list_is_names_and_never_a_table_of_options() {
+        for names in [&["api"][..], &["api", "after"]] {
+            let entries: Vec<TaskDaemon> = names.iter().map(|&name| name.into()).collect();
+            assert_eq!(
+                parse(&format!("{names:?}")).unwrap(),
+                TaskDaemons::Names(entries)
+            );
+        }
+        assert!(parse(r#"[["api", "after"]]"#).is_err());
+    }
+
+    #[test]
+    fn a_table_is_one_daemon_with_options() {
+        let daemons = parse(r#"{ name = "api", stop = "after" }"#).unwrap();
+        assert!(daemons.entries()[0].stops_after());
+        assert!(parse(r#"{ name = "api", stopp = "after" }"#).is_err());
     }
 }
