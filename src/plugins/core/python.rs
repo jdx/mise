@@ -1667,15 +1667,20 @@ fn python_precompiled_platform_for_target(settings: &Settings, target: &Platform
     }
 }
 
-/// False for a python-build-standalone `url` built for another OS than `target`'s.
-/// `python.precompiled_os` can ask for such a build on the current platform.
+/// False for a python-build-standalone `url` built for another OS than `target`'s,
+/// unless `python.precompiled_os` asks for that build. The answer does not depend
+/// on the host, which may not be the one that wrote the entry.
 fn python_precompiled_url_suits_target(
     settings: &Settings,
     target: &PlatformTarget,
     url: &str,
 ) -> bool {
     if !url.contains("/python-build-standalone/releases/download/")
-        || (target.is_current() && settings.python.precompiled_os.is_some())
+        || settings
+            .python
+            .precompiled_os
+            .as_ref()
+            .is_some_and(|os| url.contains(os.as_str()))
     {
         return true;
     }
@@ -2724,6 +2729,15 @@ cpython-3.12.13+20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
         assert!(suits(
             "https://example.com/cpython-unknown-linux-gnu.tar.gz"
         ));
+
+        // A build `precompiled_os` asks for is kept, whichever host checks it.
+        let mut settings = Settings::default();
+        settings.python.precompiled_os = Some("unknown-linux-gnu".to_string());
+        for platform in ["macos-arm64", "windows-x64", "linux-x64"] {
+            let target = PlatformTarget::new(Platform::parse(platform).unwrap());
+            let suits = |url: &str| python_precompiled_url_suits_target(&settings, &target, url);
+            assert!(suits(&url("unknown-linux-gnu")), "{platform}");
+        }
     }
 
     #[test]
