@@ -173,6 +173,14 @@ pub(crate) async fn install<B: Backend + ?Sized>(
     archive(&installed.install_path(), &mut input)?;
     input.rewind()?;
     publish(input)?;
+    // The install above cleared the staging path; the deadline to drop is the
+    // one on the copy just replaced.
+    if let Err(err) = crate::tool_purgatory::forget_path(&destination) {
+        warn!(
+            "failed to clear the scheduled prune of {}: {err:#}",
+            installed.style()
+        );
+    }
     installed.install_path = Some(destination.clone());
     install_state::add_tool_version(installed.ba(), &destination, &installed.tv_pathname());
     crate::tool_uninstall_hooks::record_installed(&config, &installed).await;
