@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Package and settings plugin hooks run with the config's [env], and a `mise` they start
+# selects the same environments (#17418)
+
+mkdir -p env-package-plugin/hooks env-settings-plugin/hooks
+
+cat >env-package-plugin/metadata.lua <<'EOF'
+PLUGIN = { name = "envpkg", version = "0.1.0", description = "reports its environment" }
+EOF
+
+# Writes what a hook sees, directly and through a `mise` it starts, to ~/<hook>.env
+cat >env-package-plugin/report.lua <<'EOF'
+local cmd = require("cmd")
+local json = require("json")
+return function(hook)
+  local out = io.open(os.getenv("HOME") .. "/" .. hook .. ".env", "w")
+  out:write("DEVICE_IP=" .. (os.getenv("DEVICE_IP") or "(unset)") .. "\n")
+  out:write("UNSET_ME=" .. (os.getenv("UNSET_ME") or "(unset)") .. "\n")
+  out:write("command DEVICE_IP=" .. cmd.exec('printf "%s" "${DEVICE_IP-(unset)}"') .. "\n")
+  out:write("MISE_ENV=" .. (os.getenv("MISE_ENV") or "(unset)") .. "\n")
+  local nested = json.decode(cmd.exec("mise env --json"))
+  out:write("nested DEVICE_IP=" .. (nested.DEVICE_IP or "(unset)") .. "\n")
+  out:close()
+end
+EOF
+
+cat >env-package-plugin/hooks/package_installed.lua <<'EOF'
+function PLUGIN:PackageInstalled(ctx)
+  require("report")("installed")
+  local packages = {}
+  for _, package in ipairs(ctx.packages) do
+    local f = io.open(os.getenv("HOME") .. "/envpkg-" .. package.name, "r")
+    if f then f:close() end
+    table.insert(packages, { name = package.name, state = f and "installed" or "missing", version = f and "1" })
+  end
+  return { packages = packages }
+end
+EOF
+
+cat >env-package-plugin/hooks/package_install.lua <<'EOF'
+function PLUGIN:PackageInstall(ctx)
+  require("report")("install")
+  for _, package in ipairs(ctx.packages) do
+    io.open(os.getenv("HOME") .. "/envpkg-" .. package.name, "w"):close()
+  end
+  return {}
+end
+EOF
+
+cat >env-settings-plugin/metadata.lua <<'EOF'
+PLUGIN = { name = "envset", version = "0.1.0", description = "reports its environment" }
+EOF
+cp env-package-plugin/report.lua env-settings-plugin/report.lua
+
+cat >env-settings-plugin/hooks/settings_read.lua <<'EOF'
+function PLUGIN:SettingsRead(ctx)
+  require("report")("read")
+  local f = io.open(os.getenv("HOME") .. "/envset-blur", "r")
+  if not f then return { values = {} } end
+  f:close()
+  return { values = { blur = true } }
+end
+EOF
+
+cat >env-settings-plugin/hooks/settings_write.lua <<'EOF'
+function PLUGIN:SettingsWrite(ctx)
+  require("report")("write")
+  io.open(os.getenv("HOME") .. "/envset-blur", "w"):close()
+end
+EOF
+
+assert "mise plugin link -f envpkg $PWD/env-package-plugin" ""
+assert "mise plugin link -f envset $PWD/env-settings-plugin" ""
+
+cat >mise.toml <<'EOF'
+[env]
+DEVICE_IP = "192.0.2.7"
+UNSET_ME = false
+
+[bootstrap.packages]
+"envpkg:app" = "latest"
+
+[bootstrap.settings.envset]
+blur = true
+EOF
+cat >mise.phone.toml <<'EOF'
+[env]
+DEVICE_IP = "192.0.2.8"
+EOF
+
+export MISE_EXPERIMENTAL=1
+export UNSET_ME=inherited
+
+assert_succeed "mise bootstrap packages status"
+assert "cat $HOME/installed.env" "DEVICE_IP=192.0.2.7
+UNSET_ME=(unset)
+command DEVICE_IP=192.0.2.7
+MISE_ENV=(unset)
+nested DEVICE_IP=192.0.2.7"
+
+phone="DEVICE_IP=192.0.2.8
+UNSET_ME=(unset)
+command DEVICE_IP=192.0.2.8
+MISE_ENV=phone
+nested DEVICE_IP=192.0.2.8"
+
+assert_succeed "mise -E phone bootstrap packages apply --yes"
+assert "cat $HOME/installed.env" "$phone"
+assert "cat $HOME/install.env" "$phone"
+
+assert_succeed "mise -E phone bootstrap settings apply"
+assert "cat $HOME/read.env" "$phone"
+assert "cat $HOME/write.env" "$phone"
+
+rm "$HOME/read.env"
+assert_succeed "MISE_ENV=phone mise bootstrap settings status"
+assert "cat $HOME/read.env" "$phone"
