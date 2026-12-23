@@ -540,6 +540,20 @@ mod tests {
             assert!(message.ends_with("\nfatal: bye"), "{message}");
             assert!(!message.contains("hunter"), "{message}");
         }
+        // A token can hold a space or a URL, so a second URL on the line is
+        // dropped with the first one's token rather than taken as its end.
+        let message = failure(
+            "fatal: https://one.invalid/a?private_token=hunter2 https://two.invalid/b?private_token=hunter3\nfatal: bye\n",
+        );
+        assert!(message.contains("one.invalid/a"), "{message}");
+        assert!(message.ends_with("\nfatal: bye"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
+        // without a credential in the first query, both URLs stay
+        let message =
+            failure("fatal: https://one.invalid/a https://two.invalid/b?private_token=hunter3\n");
+        assert!(message.contains("one.invalid/a"), "{message}");
+        assert!(message.contains("two.invalid/b"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
         // a remote's own messages reach stderr
         let message = failure("remote: \u{1b}[2Jgone\r\nfatal: denied\n");
         assert!(!message.contains(['\u{1b}', '\r']), "{message:?}");
