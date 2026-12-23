@@ -111,14 +111,18 @@ fi
 # profile settings, but not RUSTFLAGS, into the crate part of every symbol name.
 # With another lto setting here, none of the recorded names exist in the final
 # build, and LLVM drops the whole profile without failing. Phase 4 checks this.
+# Cargo writes to CARGO_TARGET_DIR if it is set, and scripts/build-tarball.sh
+# takes the binary from there. Remove an older binary before each build, so that
+# training and the check can only use the one just built.
+MISE_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/${target_dir_part}${PGO_PROFILE}/mise"
+rm -f "$MISE_BIN"
 echo ">>> [1/3] Building instrumented binary ($PGO_BUILD_TOOL, profile=$PGO_PROFILE${PGO_TARGET:+, target=$PGO_TARGET}, lto=off)"
 # shellcheck disable=SC2086 # intentional word-splitting on $target_arg
 RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=$PGO_PROFRAW_DIR -Clto=off -Clinker-plugin-lto=off" \
 	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" $target_arg --bin mise "$@"
 
-INSTRUMENTED_BIN="$REPO_ROOT/target/${target_dir_part}${PGO_PROFILE}/mise"
-if [ ! -x "$INSTRUMENTED_BIN" ]; then
-	echo "ERROR: instrumented binary missing at $INSTRUMENTED_BIN" >&2
+if [ ! -x "$MISE_BIN" ]; then
+	echo "ERROR: instrumented binary missing at $MISE_BIN" >&2
 	exit 1
 fi
 
@@ -129,7 +133,7 @@ echo ">>> [2/3] Training against hermetic offline workload"
 # (with cross, the compile-time path is a container path that doesn't
 # resolve on the host). %m disambiguates per module; %p per process.
 export LLVM_PROFILE_FILE="$PGO_PROFRAW_DIR/mise-%m-%p.profraw"
-bash "$SCRIPT_DIR/train-startup.bash" "$INSTRUMENTED_BIN"
+bash "$SCRIPT_DIR/train-startup.bash" "$MISE_BIN"
 unset LLVM_PROFILE_FILE
 
 # Sanity check: confirm training actually wrote profraw. On cross-built
@@ -175,14 +179,15 @@ if [ -n "${MISE_BOLT:-}" ]; then
 	# memory and disk during phase 1.
 	bolt_rustflags="-Clink-arg=-Wl,--emit-relocs"
 fi
+rm -f "$MISE_BIN"
 # shellcheck disable=SC2086 # intentional word-splitting on $target_arg
 RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=$PGO_MERGED -Cllvm-args=-pgo-warn-missing-function=false $bolt_rustflags" \
 	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" $target_arg --bin mise "$@"
 
-# Phase 3b wrote to the same path as phase 1, so the file at
-# $INSTRUMENTED_BIN is now the PGO-optimized build, not the instrumented
-# one. Alias for clarity.
-PGO_FINAL_BIN="$INSTRUMENTED_BIN"
+if [ ! -x "$MISE_BIN" ]; then
+	echo "ERROR: optimized binary missing at $MISE_BIN" >&2
+	exit 1
+fi
 
 # ---------- Phase 4: check ----------
 # LLVM ignores a function whose name the profile does not have, and the warning
@@ -193,14 +198,20 @@ trap 'rm -rf "$check_dir"' EXIT
 # mise's own functions. macOS puts one more underscore before each name.
 names='_R[A-Za-z0-9_]*_4mise[A-Za-z0-9_]*'
 "$LLVM_PROFDATA" show --all-functions "$PGO_MERGED" | grep -oE "$names" | LC_ALL=C sort -u >"$check_dir/profile"
-nm "$PGO_FINAL_BIN" | grep -oE "$names" | LC_ALL=C sort -u >"$check_dir/binary"
+# A stripped binary has no names, and grep fails when it finds none.
+{ nm "$MISE_BIN" | grep -oE "$names" || true; } | LC_ALL=C sort -u >"$check_dir/binary"
 total=$(($(wc -l <"$check_dir/binary")))
+if [ "$total" -eq 0 ]; then
+	echo "ERROR: $MISE_BIN names no mise functions, so its profile can't be checked" >&2
+	echo "  If the build strips symbols, strip the binary after this script instead." >&2
+	exit 1
+fi
 shared=$(($(LC_ALL=C comm -12 "$check_dir/profile" "$check_dir/binary" | wc -l)))
 echo ">>> the profile names $shared of the $total mise functions in the binary"
-if [ "$total" -eq 0 ] || [ $((shared * 2)) -lt "$total" ]; then
+if [ $((shared * 2)) -lt "$total" ]; then
 	echo "ERROR: the final build does not match the recorded profile" >&2
 	exit 1
 fi
 
-echo ">>> PGO build complete: $PGO_FINAL_BIN"
-ls -lh "$PGO_FINAL_BIN"
+echo ">>> PGO build complete: $MISE_BIN"
+ls -lh "$MISE_BIN"
