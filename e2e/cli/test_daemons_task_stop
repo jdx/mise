@@ -29,6 +29,24 @@ ready_delay = 0
 run = "exec sleep 600"
 ready_delay = 0
 
+[daemons.web]
+run = "exec sleep 600"
+ready_delay = 0
+depends = ["worker"]
+
+[daemons.worker]
+run = "exec sleep 600"
+ready_delay = 0
+depends = ["store"]
+
+[daemons.store]
+run = "exec sleep 600"
+ready_delay = 0
+
+[tasks.chain]
+daemons = [{ name = "web", stop = "after" }, { name = "store", stop = "after" }]
+run = "echo chain"
+
 [tasks.test]
 daemons = [{ name = "api", stop = "after" }, "db"]
 run = "mise daemons ls --json > during.json"
@@ -57,7 +75,12 @@ EOF2
 
 running='[.[] | select(.status == "running") | .name] | sort | join(",")'
 up() {
-  assert "mise daemons ls --json | jq -r '$running'" "$1"
+  # `assert` with an empty expectation only checks that the command succeeds.
+  if [[ -z $1 ]]; then
+    assert_empty "mise daemons ls --json | jq -r '$running'"
+  else
+    assert "mise daemons ls --json | jq -r '$running'" "$1"
+  fi
 }
 
 # Started by the run: stopped after it. The other requirement stays up.
@@ -104,5 +127,34 @@ mise run first ::: keep
 up "api"
 mise daemons stop api
 
+# A dependency no task named stays up, and so does what it depends on.
+mise run chain
+up "store,worker"
+mise daemons stop worker store
+
 assert_contains "mise run --dry-run test 2>&1" "would stop daemon api after the run"
 assert_contains "mise tasks info test" "api (stop after), db"
+
+# A start that fails leaves alone what it never got to, here a daemon of a
+# project that is started later.
+mkdir ../zz-later
+cat <<'EOF2' >../zz-later/mise.toml
+[daemons.later]
+run = "exec sleep 600"
+ready_delay = 0
+EOF2
+cat <<'EOF2' >>mise.toml
+
+[daemons.broken]
+run = "exit 1"
+
+[daemons.later]
+project = "../zz-later"
+
+[tasks.unreached]
+daemons = [{ name = "broken", stop = "after" }, { name = "later", stop = "after" }]
+run = "echo unreachable"
+EOF2
+assert_fail "mise run unreached"
+assert_not_contains "mise run unreached 2>&1 || true" "/later"
+up ""

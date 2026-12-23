@@ -159,7 +159,7 @@ run = "npm run dev"
 experimental = true
 
 [daemons.api]
-run = "npm run dev"
+run = "exec npm run dev"
 
 [task_templates.e2e]
 daemons = { name = "api", stop = "after" }
@@ -173,7 +173,7 @@ run = "playwright test"
 experimental = true
 
 [daemons.api]
-run = "npm run dev"
+run = "exec npm run dev"
 
 [task_templates.e2e]
 daemons = { name = "api", stop = "after" }

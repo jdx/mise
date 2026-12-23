@@ -85,6 +85,32 @@ pub(super) async fn expand_wanted(
     Ok(added)
 }
 
+/// Drop from `stopping` whatever a daemon that stays up depends on. Everything
+/// in `wanted` that is not to be stopped stays up, whether a task named it or it
+/// only came along as a dependency.
+async fn spare_dependencies(
+    config: &Arc<Config>,
+    wanted: &IndexMap<PathBuf, IndexSet<String>>,
+    stopping: &mut IndexMap<PathBuf, IndexSet<String>>,
+) -> Result<()> {
+    if stopping.values().all(IndexSet::is_empty) {
+        return Ok(());
+    }
+    let mut staying = wanted.clone();
+    for (root, names) in &mut staying {
+        if let Some(stopped) = stopping.get(root) {
+            names.retain(|name| !stopped.contains(name));
+        }
+    }
+    expand_wanted(config, &mut staying).await?;
+    for (root, names) in stopping {
+        if let Some(staying) = staying.get(root) {
+            names.retain(|name| !staying.contains(name));
+        }
+    }
+    Ok(())
+}
+
 /// Daemons this run started for a `stop = "after"` requirement, to be stopped
 /// when it ends. The run holds this, so that it outlives a run cancelled by
 /// `--timeout`.
@@ -248,11 +274,9 @@ pub async fn start(
     // its daemons.
     let mut foreign: IndexSet<PathBuf> = IndexSet::new();
     let mut owned: IndexSet<PathBuf> = IndexSet::new();
-    // What to stop after the run, and what has to stay up regardless. The
-    // latter takes its dependencies with it, so stopping never pulls a daemon
-    // out from under one that stays.
+    // What every requirement of agrees to have stopped after the run.
     let mut stopping: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
-    let mut keeping: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
+    let mut kept: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
     for (project, tasks) in by_project {
         let scoped = super::glue::config_for_root(config, &project).await?;
         let set = scoped.daemons()?;
@@ -261,22 +285,13 @@ pub async fn start(
         // comes along and not only what the task named.
         let starting = set.with_dependencies(&keys.keys().cloned().collect::<Vec<_>>());
         super::ensure_not_blocked(set, &starting, None)?;
-        let mut kept = vec![];
         for (key, stop) in &keys {
-            if !stop {
-                kept.push(key.clone());
-            } else if let Some(daemon) = set.daemons.get(key) {
-                stopping
-                    .entry(daemon.root.clone())
+            if let Some(daemon) = set.daemons.get(key) {
+                let into = if *stop { &mut stopping } else { &mut kept };
+                into.entry(daemon.root.clone())
                     .or_default()
                     .insert(daemon.name.clone());
             }
-        }
-        for daemon in set.with_dependencies(&kept).daemons.values() {
-            keeping
-                .entry(daemon.root.clone())
-                .or_default()
-                .insert(daemon.name.clone());
         }
         // Take the closure, not only the names the task gave. A dependency can
         // live in a project reached by `project =`, and that project has to be
@@ -298,14 +313,12 @@ pub async fn start(
     // Reaching a root through one project's own daemon settles it, whether or
     // not something else reached the same root through an import.
     foreign.retain(|root| !owned.contains(root));
-    if !stopping.is_empty() {
-        expand_wanted(config, &mut keeping).await?;
-        for (root, names) in &mut stopping {
-            if let Some(kept) = keeping.get(root) {
-                names.retain(|name| !kept.contains(name));
-            }
+    for (root, names) in &kept {
+        if let Some(stopped) = stopping.get_mut(root) {
+            stopped.retain(|name| !names.contains(name));
         }
     }
+    spare_dependencies(config, &wanted, &mut stopping).await?;
     if dry_run {
         for (root, names) in &wanted {
             let scoped = super::glue::config_for_root(config, root).await?;
@@ -342,7 +355,8 @@ pub async fn start(
     // the two cannot deadlock against each other.
     wanted.sort_keys();
     let mut pending = Vec::new();
-    for (root, names) in wanted {
+    for (root, names) in &wanted {
+        let root = root.clone();
         let scoped = super::glue::config_for_root(config, &root).await?;
         // The generated pitchfork configuration describes every daemon in the
         // project, not only the ones this run starts.
@@ -430,8 +444,15 @@ pub async fn start(
         if let Some(names) = stopping.get(&root) {
             for id in &ids {
                 let name = id.rsplit('/').next().unwrap_or(id);
-                if names.contains(name) && rt.is_up(&root, id).await == Some(false) {
-                    ours.push(id.clone());
+                if !names.contains(name) {
+                    continue;
+                }
+                match rt.is_up(&root, id).await {
+                    Some(false) => ours.push(id.clone()),
+                    Some(true) => {}
+                    None => warn!(
+                        "cannot tell whether daemon {id} is already running, so it will not be stopped after the run"
+                    ),
                 }
             }
         }
@@ -445,6 +466,23 @@ pub async fn start(
             _project_lock,
         ));
     }
+    // A daemon found running stays up, so what it depends on has to as well.
+    stopping = pending
+        .iter()
+        .map(|(_, root, .., ours, _)| {
+            let names = ours
+                .iter()
+                .map(|id| id.rsplit('/').next().unwrap_or(id).to_string());
+            (root.clone(), names.collect())
+        })
+        .collect();
+    spare_dependencies(config, &wanted, &mut stopping).await?;
+    for (_, root, .., ours, _) in &mut pending {
+        ours.retain(|id| {
+            let name = id.rsplit('/').next().unwrap_or(id);
+            stopping.get(root).is_some_and(|names| names.contains(name))
+        });
+    }
     // `--quiet` and `--silent` hide mise's own messages; the supervisor's
     // startup log lines belong with them.
     let settings = Settings::get();
@@ -456,24 +494,47 @@ pub async fn start(
             .task
             .output
             .is_some_and(|o| o.is_quiet() || o.is_silent());
-    // Recorded before the first start, so a start that fails or is interrupted
-    // still has its daemons stopped. Pitchfork can start one root's daemon as
-    // another's dependency, so all of them go in at once.
-    for (rt, root, .., ours, _) in &pending {
-        if !ours.is_empty() {
-            stop_after.0.lock().unwrap().push(Started {
-                rt: rt.clone(),
-                root: root.clone(),
-                ids: ours.clone(),
-                quiet: hush,
-            });
-        }
+    // What each root's start can bring up: its daemons and their closure, which
+    // pitchfork starts with them, in whatever root that lives.
+    let mut reach = vec![];
+    let stops_any = pending.iter().any(|(.., ours, _)| !ours.is_empty());
+    for (_, root, ids, ..) in pending.iter().filter(|_| stops_any) {
+        let names = ids
+            .iter()
+            .map(|id| id.rsplit('/').next().unwrap_or(id).to_string());
+        let mut closure = IndexMap::from([(root.clone(), names.collect())]);
+        expand_wanted(config, &mut closure).await?;
+        reach.push(closure);
     }
+    let mut unrecorded: Vec<_> = pending
+        .iter()
+        .map(|(rt, root, .., ours, _)| (rt.clone(), root.clone(), ours.clone()))
+        .collect();
     // Ctrl-C now has to reach the cleanup instead of exiting at once.
-    if !stop_after.is_empty() {
+    if stops_any {
         ctrlc::exit_on_ctrl_c(false);
     }
+    let mut reach = reach.into_iter();
     for (rt, root, ids, checked, ports, _, _project_lock) in pending {
+        let reach = reach.next().unwrap_or_default();
+        // Recorded just before the start that can bring them up, so that one
+        // which fails or is interrupted still has its daemons stopped, and a
+        // daemon it never got to is left to whoever else starts it.
+        for (rt, root, ours) in &mut unrecorded {
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(ours).into_iter().partition(|id| {
+                let name = id.rsplit('/').next().unwrap_or(id);
+                reach.get(root).is_some_and(|names| names.contains(name))
+            });
+            *ours = later;
+            if !now.is_empty() {
+                stop_after.0.lock().unwrap().push(Started {
+                    rt: rt.clone(),
+                    root: root.clone(),
+                    ids: now,
+                    quiet: hush,
+                });
+            }
+        }
         let mut args = vec!["start".to_string()];
         if hush {
             args.push("--quiet".into());
