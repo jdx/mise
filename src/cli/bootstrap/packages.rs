@@ -278,13 +278,13 @@ fn held_by_locked_mode(config: &Config, declared: &DeclaredPlugin) -> bool {
 /// Installs a `[bootstrap.plugins]` entry, or replaces an installed plugin that
 /// differs from it, keeping the old one unless the new source installs as the
 /// same kind of plugin. `upgrade` is the release an upgrade moves a `version`
-/// entry to, whatever is locked. Returns the entry's pin as read for this, and
+/// entry to, whatever is locked, and the commit it found installed. Returns the entry's pin as read for this, and
 /// the release installed for a `version` entry.
 async fn converge_bootstrap_plugin(
     config: &Arc<Config>,
     name: &str,
     declared: &DeclaredPlugin,
-    upgrade: Option<&Release>,
+    upgrade: Option<(&Release, &str)>,
 ) -> Result<(Option<PluginPin>, Option<Release>)> {
     // The lock the installer takes, held from the drift check until the old
     // plugin is discarded or restored.
@@ -293,9 +293,13 @@ async fn converge_bootstrap_plugin(
     // Another process may have locked a commit, or replaced or removed the
     // plugin, while this one waited.
     lockfile::invalidate_caches();
-    if upgrade.is_some() && !plugin_path.exists() {
-        bail!("plugin {name} was uninstalled while the upgrade waited");
+    if let Some((release, found)) = upgrade {
+        let installed = versioned::installed_commit(name)?;
+        if !installed.is_some_and(|c| c == found || c.eq_ignore_ascii_case(&release.commit)) {
+            bail!("plugin {name} was changed or removed while the upgrade waited");
+        }
     }
+    let upgrade = upgrade.map(|(release, _)| release);
     let pin = PluginPin::new(config, name, declared)?;
     let (source, release) = match upgrade {
         Some(release) => (
@@ -372,6 +376,8 @@ pub(in crate::cli) struct PluginUpdate {
     pub(in crate::cli) declared: DeclaredPlugin,
     pub(in crate::cli) requested: String,
     pub(in crate::cli) current: String,
+    /// The commit `current` names.
+    pub(in crate::cli) installed: String,
     pub(in crate::cli) bump: Option<String>,
     pub(in crate::cli) latest: Release,
 }
@@ -456,6 +462,7 @@ pub(in crate::cli) async fn plugin_updates(
             requested: spec.version,
             declared,
             current,
+            installed,
             bump: bumped,
             latest,
         });
@@ -475,7 +482,8 @@ pub(in crate::cli) async fn upgrade_plugin(
     if let Some(version) = &update.bump {
         bumped_config(name, &declared, version)?;
     }
-    converge_bootstrap_plugin(config, name, &declared, Some(&update.latest)).await?;
+    let upgrade = Some((&update.latest, update.installed.as_str()));
+    converge_bootstrap_plugin(config, name, &declared, upgrade).await?;
     if let Some(version) = &update.bump {
         // Read again under the lock: the file may have been edited meanwhile.
         let (_lock, _) = config_file::lock_and_parse_or_init(&declared.config).await?;
