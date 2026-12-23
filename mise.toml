@@ -138,12 +138,8 @@ github-actions = ["*"]
 bump = true
 breaking = "separate"
 age_exclude = ["jdx/workflows"]
-# Held, as the earlier update policy held them. link-discussions is pinned to
-# a commit no release tag names, which arbitre cannot verify.
-exclude_packages = [
-  "taiki-e/install-action",
-  "jdx/workflows/.github/workflows/link-discussions.yml",
-]
+# Held, as the earlier update policy held it.
+exclude_packages = ["taiki-e/install-action"]
 automerge = true
 
 # Fedora stays on its major until the release builders are tested on the next.
