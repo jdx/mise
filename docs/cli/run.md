@@ -81,7 +81,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Values below 1 are treated as 1.
 
   **Environment Variable:** `MISE_JOBS`
-- **`-n --dry-run`** — Print the tasks in the order they would run, without running them
+- **`-n --dry-run`** — Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
 - **`--on <HOST>`** — [experimental] Run the tasks' commands on another machine over SSH
 
   HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an SSH destination such as `user@devbox`. This machine still schedules the run and checks which tasks are up to date. For each task that has to run, mise sends the files its `sources` select and the project's config to a temporary directory on the host, runs the task there with the project's tools, prints its output here, and brings back its declared `outputs`. Every task of the run needs `sources`.

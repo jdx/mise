@@ -7100,7 +7100,7 @@ run before `mise exec` and `mise run` unless you pass --no-deps.
     after_long_help "\u{1b}[1m\u{1b}[4mConfiguration:\u{1b}[22m\u{1b}[24m\n\n```toml\n# Built-in npm provider; needs package.json and package-lock.json\n[deps.npm]\nauto = true              # run before mise exec and mise run\n\n# Custom provider\n[deps.codegen]\nauto = true\nsources = [\"schema/*.graphql\"]\noutputs = [\"src/generated/\"]\nrun = \"npm run codegen\"\n```\n\nSee https://mise.jdx.dev/dev-tools/deps.html."
     flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
     flag "-f --force" help="Run providers even when their outputs are up to date"
-    flag "-n --dry-run" help="Show which providers would run, without running them"
+    flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
     flag --list help="List configured providers with their status, sources, and outputs"
     flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
         long_help #"""
@@ -7148,7 +7148,7 @@ it exits non-zero unless the provider is fresh.
 """#
         flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
         flag "-f --force" help="Run providers even when their outputs are up to date"
-        flag "-n --dry-run" help="Show which providers would run, without running them"
+        flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
         flag --list help="List configured providers with their status, sources, and outputs"
         flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
             long_help #"""
@@ -7526,7 +7526,7 @@ Values below 1 are treated as 1.
 """#
         arg <JOBS>
     }
-    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
     flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
         long_help #"""
 [experimental] Run the tasks' commands on another machine over SSH
@@ -9193,7 +9193,7 @@ Values below 1 are treated as 1.
 """#
             arg <JOBS>
         }
-        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
         flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
             long_help #"""
 [experimental] Run the tasks' commands on another machine over SSH

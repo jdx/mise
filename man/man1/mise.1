@@ -10485,7 +10485,7 @@ Show why a provider is fresh or stale, and exit non\-zero unless it is fresh (re
 Run providers even when their outputs are up to date
 .TP
 \fB\-n, \-\-dry\-run\fR
-Show which providers would run, without running them
+Show which providers would run, without running them; `skip_if` checks still run
 .TP
 \fB\-\-list\fR
 List configured providers with their status, sources, and outputs
@@ -10591,7 +10591,7 @@ Show why a provider is fresh or stale, and exit non\-zero unless it is fresh (re
 Run providers even when their outputs are up to date
 .TP
 \fB\-n, \-\-dry\-run\fR
-Show which providers would run, without running them
+Show which providers would run, without running them; `skip_if` checks still run
 .TP
 \fB\-\-list\fR
 List configured providers with their status, sources, and outputs
@@ -11057,7 +11057,7 @@ Values below 1 are treated as 1.
 .RE
 .TP
 \fB\-n, \-\-dry\-run\fR
-Print the tasks in the order they would run, without running them
+Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
 .TP
 \fB\-\-on\fR \fI<HOST>\fR
 [experimental] Run the tasks' commands on another machine over SSH

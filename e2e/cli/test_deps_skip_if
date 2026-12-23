@@ -155,6 +155,12 @@ assert_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
 # A selected inactive dependency blocks the check, so there is nothing to warn about.
 sed -i.bak 's/^\[deps.npm\]$/[deps.npm]\nauto = true/' mise.toml
 assert_not_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+cp mise.toml.asked mise.toml
+
+# A check that fails in a preview still gets the warning.
+sed -i.bak '/^\[deps.gems\]/,/^run/s/^skip_if = "true"/skip_if = "sleep 10"\ntimeout = "1s"/' mise.toml
+assert_fail_contains "mise deps --dry-run" "some tools are not installed"
+assert_fail_contains "mise run --dry-run noop" "some tools are not installed"
 mv mise.toml.asked mise.toml
 
 # An excluded provider is not explained, so its check does not run.

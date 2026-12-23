@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use eyre::{Result, bail};
 
 use crate::config::Config;
@@ -34,7 +36,7 @@ pub(crate) struct DepsInstall {
     #[usage(long, short)]
     pub force: bool,
 
-    /// Show which providers would run, without running them
+    /// Show which providers would run, without running them; `skip_if` checks still run
     #[usage(long, short = 'n')]
     pub dry_run: bool,
 
@@ -168,12 +170,15 @@ impl DepsInstall {
             ..Default::default()
         };
 
-        let result = engine.run(opts).await?;
-        if self.dry_run && result.asked_skip_if {
+        let asked_skip_if = opts.asked_skip_if.clone();
+        let result = engine.run(opts).await;
+        // Before the `?`: a check that fails still needs the warning.
+        if self.dry_run && asked_skip_if.load(Ordering::Relaxed) {
             engine
                 .warn_if_skip_if_lacks_tools(&install_config, &ts)
                 .await;
         }
+        let result = result?;
 
         // Report results
         for step in &result.steps {

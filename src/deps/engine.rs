@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eyre::{Result, bail};
 use tokio::sync::Semaphore;
@@ -165,6 +166,8 @@ pub struct DepsOptions {
     pub env_remove: BTreeSet<String>,
     /// If true, only run providers with auto=true
     pub auto_only: bool,
+    /// Set once any `skip_if` is run, so a caller can tell even when the run fails
+    pub asked_skip_if: Arc<AtomicBool>,
 }
 
 /// Result of a deps step
@@ -186,8 +189,6 @@ pub enum DepsStepResult {
 #[derive(Debug)]
 pub struct DepsResult {
     pub steps: Vec<DepsStepResult>,
-    /// Whether any provider's `skip_if` was run
-    pub asked_skip_if: bool,
 }
 
 /// A deps job ready to be executed
@@ -886,7 +887,6 @@ impl DepsEngine {
 
         // Ask every `skip_if` that is not waiting on a dependency. A fresh answer
         // can free the providers depending on that one to be asked too.
-        let mut asked_skip_if = false;
         loop {
             let pending_ids: HashSet<&str> =
                 pending.iter().map(|(job, _)| job.id.as_str()).collect();
@@ -901,7 +901,7 @@ impl DepsEngine {
             };
             let job = &mut pending[index].0;
             if let Some(check) = job.check.take() {
-                asked_skip_if = true;
+                opts.asked_skip_if.store(true, Ordering::Relaxed);
                 // Boxed to keep `mise run`, which awaits this, within its stack.
                 let freshness = Box::pin(Self::check_skip_if(
                     &job.id,
@@ -954,8 +954,7 @@ impl DepsEngine {
                 .collect();
 
             let run_results = if has_deps {
-                self.run_with_deps(to_run, &satisfied_ids, &opts.env, &opts.env_remove)
-                    .await?
+                self.run_with_deps(to_run, &satisfied_ids, &opts).await?
             } else {
                 // No dependencies — use simple parallel execution
                 self.run_parallel(to_run, &opts.env, &opts.env_remove)
@@ -1010,10 +1009,7 @@ impl DepsEngine {
             }
         }
 
-        Ok(DepsResult {
-            steps: results,
-            asked_skip_if,
-        })
+        Ok(DepsResult { steps: results })
     }
 
     /// Simple parallel execution (no dependency ordering)
@@ -1062,9 +1058,9 @@ impl DepsEngine {
         &self,
         to_run: Vec<DepsJob>,
         satisfied_ids: &HashSet<String>,
-        toolset_env: &BTreeMap<String, String>,
-        env_remove: &BTreeSet<String>,
+        opts: &DepsOptions,
     ) -> Result<Vec<StepOutput>> {
+        let (toolset_env, env_remove) = (&opts.env, &opts.env_remove);
         let mpr = MultiProgressReport::get();
         let mut results: Vec<StepOutput> = vec![];
         let mut errors: Vec<(String, String)> = vec![];
@@ -1187,6 +1183,9 @@ impl DepsEngine {
                     let mpr = mpr.clone();
                     let toolset_env = toolset_env.clone();
                     let env_remove = env_remove.clone();
+                    if job.check.is_some() {
+                        opts.asked_skip_if.store(true, Ordering::Relaxed);
+                    }
 
                     let handle = join_set.spawn(async move {
                         let id = job.id;
