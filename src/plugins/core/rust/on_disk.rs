@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::rustup_component_suffix_is_host_triple;
-
 /// rustup's `settings.toml` version for the directory layout read here.
 const SETTINGS_VERSION: &str = "12";
 /// The `rust-installer-version` of the `components` list read here.
@@ -92,21 +90,15 @@ fn toolchain_dir(
         toolchains.join(format!("{name}-{configured}"))
     } else {
         // rustup picks its own host, which need not be the one mise was built
-        // for. Its default toolchain is written with that host, so without the
-        // two agreeing the host is unknown.
+        // for. Take the two to agree only if the default toolchain and every
+        // other installed one are for that host.
         if !carries(settings.default_toolchain.as_deref()?, host) {
             return None;
         }
-        // A second toolchain of this name for another host leaves it unclear
-        // which one rustup would pick.
         for entry in fs::read_dir(toolchains).ok()? {
-            let other = entry.ok()?.file_name();
-            let other_host = other
-                .to_str()
-                .and_then(|other| other.strip_prefix(name)?.strip_prefix('-'));
-            if other_host
-                .is_some_and(|other| other != host && rustup_component_suffix_is_host_triple(other))
-            {
+            let entry = entry.ok()?;
+            // Linked toolchains are symlinks, under names that say nothing.
+            if entry.file_type().ok()?.is_dir() && !carries(entry.file_name().to_str()?, host) {
                 return None;
             }
         }
@@ -204,9 +196,15 @@ mod tests {
             assert!(read(unknown_host.path(), "stable", HOST).is_none());
         }
 
-        let two_hosts = rustup_home(SETTINGS, &name, &[]);
-        add_toolchain(two_hosts.path(), "stable-x86_64-unknown-linux-musl", &[]);
-        assert!(read(two_hosts.path(), "stable", HOST).is_none());
+        // Another host's toolchain, of this name or not, leaves it unclear.
+        for other in [
+            "stable-x86_64-unknown-linux-musl",
+            "beta-aarch64-unknown-linux-gnu",
+        ] {
+            let two_hosts = rustup_home(SETTINGS, &name, &[]);
+            add_toolchain(two_hosts.path(), other, &[]);
+            assert!(read(two_hosts.path(), "stable", HOST).is_none());
+        }
 
         let partial = rustup_home(SETTINGS, &name, &[]);
         fs::remove_file(
@@ -222,6 +220,13 @@ mod tests {
         // A custom name is not looked up as a directory of its own.
         let custom = rustup_home(SETTINGS, "mine", &[]);
         assert!(read(custom.path(), "mine", HOST).is_none());
+    }
+
+    #[test]
+    fn ignores_stray_files_among_the_toolchains() {
+        let home = rustup_home(SETTINGS, &format!("stable-{HOST}"), &[]);
+        fs::write(home.path().join("toolchains/.DS_Store"), "").unwrap();
+        assert!(read(home.path(), "stable", HOST).is_some());
     }
 
     #[cfg(unix)]
