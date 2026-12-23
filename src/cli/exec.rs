@@ -237,6 +237,7 @@ impl Exec {
                 .with_default_to_latest(true)
                 .with_resolve_options(resolve_options.clone())
                 .with_deferred_lazy_resolution()
+                .with_enclosing_task_tools()
                 .build(config)
                 .await
         };

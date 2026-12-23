@@ -27,7 +27,10 @@ use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
 use crate::task::{Deps, Task, TaskCacheMode, usage_command_for_args};
-use crate::toolset::{InstallOptions, ResolveOptions, ToolVersion, ToolsetBuilder};
+use crate::toolset::{
+    InstallOptions, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ResolveOptions, ToolVersion,
+    ToolsetBuilder,
+};
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
 use eyre::{Context, Result, bail, eyre};
@@ -1909,6 +1912,9 @@ impl Run {
             .with_args(&self.tool)
             .with_default_to_latest(true)
             .with_config_files(combined_configs)
+            // A run started by a restricted task sets up like any other run; each of its
+            // tasks decides for itself which tools it gets.
+            .with_project_tools_only(ProjectToolsOnly::Off)
             .with_resolve_options(resolve_options)
             .build(&config)
             .await?;
@@ -1972,7 +1978,11 @@ impl Run {
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {
-            let (env, env_remove) = ts.env_with_path_and_removals(&config).await?;
+            let (mut env, mut env_remove) = ts.env_with_path_and_removals(&config).await?;
+            // Setup is not limited by the task that started this run, and neither is a
+            // `mise x` or shim in a deps command.
+            env.remove(PROJECT_TOOLS_ONLY_ENV);
+            env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
             let asked_skip_if = Arc::<AtomicBool>::default();
             let result = otel::TaskRunTelemetry::phase(
                 telemetry.as_ref(),

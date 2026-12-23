@@ -5,7 +5,6 @@ use crate::backend::static_helpers::fetch_checksum_from_shasums;
 use crate::backend::static_helpers::is_not_found;
 use crate::backend::static_helpers::lock_checksum;
 use crate::backend::{Backend, VersionCacheManager, VersionInfo};
-use crate::build_time::built_info;
 use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::{is_ignored, is_project_dir_trusted, project_dir_trust_hint};
@@ -1215,11 +1214,32 @@ impl Backend for PythonPlugin {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let settings = Settings::get();
+        let platform_key = self.get_platform_key();
+        let target = PlatformTarget::from_current();
+        // The install pipeline has dropped such a URL from `lock_platforms` by now, so ask
+        // what mise.lock recorded.
+        let had_rejected_url = tv
+            .lockfile_platforms
+            .get(&platform_key)
+            .and_then(|pi| pi.url.as_deref())
+            .is_some_and(|url| !self.locked_url_suits_platform(&target, url));
         if cfg!(windows) || settings.python_compile(CompilePurpose::Install) != Some(true) {
             validate_python_precompiled_settings(&settings)?;
             self.install_precompiled(ctx, &mut tv).await?;
         } else {
             self.install_compiled(ctx, &tv).await?;
+        }
+        // python-build ran instead of resolving another URL. An entry without one would keep
+        // the lockfile's, so say the build came from source, which drops it.
+        let replaced_url = tv
+            .lock_platforms
+            .get(&platform_key)
+            .is_some_and(|pi| pi.url.is_some());
+        if had_rejected_url && !replaced_url {
+            *tv.lock_platforms.entry(platform_key.clone()).or_default() = PlatformInfo {
+                install: Some("source".to_string()),
+                ..Default::default()
+            };
         }
         self.test_python(&ctx.config, &tv, ctx.pr.as_ref()).await?;
         if let Err(e) = self.get_virtualenv(&ctx.config, &tv).await {
@@ -1287,10 +1307,22 @@ impl Backend for PythonPlugin {
                         (Settings::get().python_compile(CompilePurpose::Inspect) == Some(false))
                             .to_string(),
                     )
+                    .with_cache_key(python_precompiled_platform())
                     .build(),
                 ))
             })
             .clone()
+    }
+
+    fn remote_version_cache_key(&self) -> Option<String> {
+        // The precompiled list holds only the builds for this platform.
+        Some(python_precompiled_platform())
+    }
+
+    /// mise used to record the build for the OS it ran on under the platform the `os`
+    /// setting named, and such an entry would otherwise be reused for good.
+    fn locked_url_suits_platform(&self, target: &PlatformTarget, url: &str) -> bool {
+        python_precompiled_url_suits_target(&Settings::get(), target, url)
     }
 
     fn resolve_lockfile_options(
@@ -1662,6 +1694,34 @@ fn python_precompiled_platform_for_target(settings: &Settings, target: &Platform
     }
 }
 
+/// False for a python-build-standalone `url` built for another OS than `target`'s,
+/// unless `python.precompiled_os` asks for that build. The answer does not depend
+/// on the host, which may not be the one that wrote the entry.
+fn python_precompiled_url_suits_target(
+    settings: &Settings,
+    target: &PlatformTarget,
+    url: &str,
+) -> bool {
+    if !url.contains("/python-build-standalone/releases/download/")
+        || settings
+            .python
+            .precompiled_os
+            .as_ref()
+            .is_some_and(|os| url.contains(os.as_str()))
+    {
+        return true;
+    }
+    let own = match target.os_name() {
+        "macos" => "-apple-darwin",
+        "windows" => "-pc-windows-",
+        "linux" => "-unknown-linux-",
+        _ => return true,
+    };
+    ["-apple-darwin", "-pc-windows-", "-unknown-linux-"]
+        .iter()
+        .all(|os| *os == own || !url.contains(os))
+}
+
 fn select_python_precompiled(
     manifest: &str,
     version: &str,
@@ -1753,21 +1813,21 @@ fn looks_like_python_precompiled_os_value(value: &str) -> bool {
         || value.contains("pc-windows")
 }
 
+/// The python-build-standalone OS for the current platform. It follows the `os` setting, not
+/// the OS mise was built for, because `Platform::current()` does too: `mise lock` with
+/// `os = "macos"` on linux records this build under `macos-*`.
 fn python_os(settings: &Settings) -> String {
     if let Some(os) = &settings.python.precompiled_os {
         return os.clone();
     }
-    if cfg!(windows) {
-        "pc-windows-msvc".into()
-    } else if cfg!(target_os = "macos") {
-        "apple-darwin".into()
-    } else {
-        let current = Platform::current();
-        let libc = current.libc().unwrap_or("gnu");
-        ["unknown", built_info::CFG_OS, libc]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .join("-")
+    match settings.os() {
+        "windows" => "pc-windows-msvc".into(),
+        "macos" => "apple-darwin".into(),
+        os => {
+            let current = Platform::current();
+            let libc = current.libc().unwrap_or("gnu");
+            format!("unknown-{os}-{libc}")
+        }
     }
 }
 
@@ -1776,7 +1836,7 @@ fn python_arch(settings: &Settings) -> &str {
         return arch.as_str();
     }
     let arch = settings.arch();
-    resolve_python_arch(std::env::consts::OS, arch)
+    resolve_python_arch(settings.os(), arch)
 }
 
 fn resolve_python_arch<'a>(os: &str, arch: &'a str) -> &'a str {
@@ -2658,6 +2718,53 @@ cpython-3.12.13+20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
         settings.python.precompiled_arch = Some("x86_64".to_string());
 
         validate_python_precompiled_settings(&settings).unwrap();
+    }
+
+    #[test]
+    fn test_python_platform_follows_os_and_arch_settings() {
+        let mut settings = Settings {
+            os: Some("macos".to_string()),
+            arch: Some("arm64".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(python_os(&settings), "apple-darwin");
+        assert_eq!(python_arch(&settings), "aarch64");
+
+        // no microarchitecture level, which only linux builds have
+        settings.arch = Some("x64".to_string());
+        assert_eq!(python_arch(&settings), "x86_64");
+
+        settings.os = Some("windows".to_string());
+        assert_eq!(python_os(&settings), "pc-windows-msvc");
+        assert_eq!(python_arch(&settings), "x86_64");
+    }
+
+    #[test]
+    fn test_python_precompiled_url_suits_target() {
+        let settings = Settings::default();
+        let url = |triple: &str| {
+            format!(
+                "https://github.com/astral-sh/python-build-standalone/releases/download/\
+                 20260101/cpython-3.14.0+20260101-aarch64-{triple}-install_only_stripped.tar.gz"
+            )
+        };
+        let target = PlatformTarget::new(Platform::parse("macos-arm64").unwrap());
+        let suits = |url: &str| python_precompiled_url_suits_target(&settings, &target, url);
+        assert!(suits(&url("apple-darwin")));
+        assert!(!suits(&url("unknown-linux-gnu")));
+        assert!(!suits(&url("pc-windows-msvc")));
+        assert!(suits(
+            "https://example.com/cpython-unknown-linux-gnu.tar.gz"
+        ));
+
+        // A build `precompiled_os` asks for is kept, whichever host checks it.
+        let mut settings = Settings::default();
+        settings.python.precompiled_os = Some("unknown-linux-gnu".to_string());
+        for platform in ["macos-arm64", "windows-x64", "linux-x64"] {
+            let target = PlatformTarget::new(Platform::parse(platform).unwrap());
+            let suits = |url: &str| python_precompiled_url_suits_target(&settings, &target, url);
+            assert!(suits(&url("unknown-linux-gnu")), "{platform}");
+        }
     }
 
     #[test]

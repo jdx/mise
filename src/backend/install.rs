@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Backend;
+use super::platform_target::PlatformTarget;
 use crate::config::{Settings, SettingsExt};
 use crate::file::{display_path, remove_all_with_warning};
 use crate::install_context::InstallContext;
@@ -277,10 +278,34 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         if let Some(err) = backend
             .locked_entry_error(&tv, &platform_key, locked_platform)
             .or_else(|| {
+                let target = PlatformTarget::from_current();
+                backend.locked_platform_error(&tv, &target, &platform_key, locked_platform)
+            })
+            .or_else(|| {
                 backend.locked_dependencies_error(&ctx.config, &tv, &platform_key, locked_platform)
             })
         {
             return Err(err);
+        }
+    }
+
+    // Without --locked, an entry whose URL is a build for another platform is resolved
+    // again. Drop it before anything reads it: the checksum names the install directory, and
+    // the lockfile is written from what this install returns, even one that does nothing.
+    if !ctx.locked {
+        let platform_key = backend.get_platform_key_for(&tv);
+        let target = PlatformTarget::from_current();
+        if let Some(info) = tv.lock_platforms.get_mut(&platform_key)
+            && info
+                .url
+                .as_deref()
+                .is_some_and(|url| !backend.locked_url_suits_platform(&target, url))
+        {
+            // The recorded provenance stays, and the new build has to meet it.
+            info.url = None;
+            info.url_api = None;
+            info.checksum = None;
+            info.size = None;
         }
     }
 
