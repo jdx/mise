@@ -2,6 +2,7 @@
 //! `mise bootstrap plugins` (package manager plugins).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail};
@@ -171,64 +172,67 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
     info!("bootstrap: package plugins");
     let drift = bootstrap_plugin_drift(config);
     for (name, (url, path)) in plugins {
-        let full = format!("package:{name}");
-        let pin = PluginPin::new(config, &name, &url, &path)?;
-        // A locked entry installs its commit, not wherever its tag is now.
-        let pin_url = url.clone();
-        let source = match &pin {
-            Some(pin) => pin.install_source()?,
-            None => url,
-        };
-        let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
-        match drift.get(&name) {
-            Some(drift) if dry_run => {
-                info!("would reinstall plugin {name}, which {}", drift.reason);
-                continue;
+        if dry_run {
+            let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
+            match drift.get(&name) {
+                Some(drift) => info!("would reinstall plugin {name}, which {}", drift.reason),
+                None if installed => debug!("bootstrap: plugin {name} is already installed"),
+                None => {
+                    let source = match PluginPin::new(config, &name, &url, &path)? {
+                        Some(pin) => pin.install_source()?,
+                        None => url,
+                    };
+                    let full = format!("package:{name}");
+                    install_plugin(config, &full, Some(source), false, true).await?;
+                }
             }
-            None if !installed => {
-                install_plugin(config, &full, Some(source), false, dry_run).await?;
-            }
-            None if dry_run => debug!("bootstrap: plugin {name} is already installed"),
-            // Another apply may have replaced the checkout since `drift` was
-            // read, so this reads it again under the plugin's lock.
-            _ => reinstall_bootstrap_plugin(config, &name, source).await?,
+            continue;
         }
-        if let Some(pin) = pin
-            && !dry_run
+        if let Some(pin) = converge_bootstrap_plugin(config, &name, &url, &path).await?
             && pin.record(config).await?
         {
-            // Another process wrote the pin after this one read the lockfile.
-            lockfile::invalidate_caches();
-            if let Some(pin) = PluginPin::new(config, &name, &pin_url, &path)? {
-                reinstall_bootstrap_plugin(config, &name, pin.install_source()?).await?;
-            }
+            // Another process locked a different commit first.
+            converge_bootstrap_plugin(config, &name, &url, &path).await?;
         }
     }
     Ok(())
 }
 
-/// Replaces an installed plugin with its `[bootstrap.plugins]` entry, keeping
-/// the old one unless the new source installs as the same kind of plugin.
-async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: String) -> Result<()> {
+/// Installs a `[bootstrap.plugins]` entry, or replaces an installed plugin that
+/// differs from it, keeping the old one unless the new source installs as the
+/// same kind of plugin. Returns the entry's pin as read for this.
+async fn converge_bootstrap_plugin(
+    config: &Arc<Config>,
+    name: &str,
+    url: &str,
+    config_path: &Path,
+) -> Result<Option<PluginPin>> {
     // The lock the installer takes, held from the drift check until the old
     // plugin is discarded or restored.
     let plugin_path = dirs::PLUGINS.join(crate::backend::tool_directory_name(name));
     let _lock = lock_plugin(&plugin_path).await?;
+    // Another process may have locked a commit, or replaced or removed the
+    // plugin, while this one waited.
+    lockfile::invalidate_caches();
+    let pin = PluginPin::new(config, name, url, config_path)?;
+    // A locked entry installs its commit, not wherever its tag is now.
+    let source = match &pin {
+        Some(pin) => pin.install_source()?,
+        None => url.to_string(),
+    };
     // `force` reinstalls over whatever is there.
     let full = format!("package:{name}");
     let install = || {
         with_plugin_lock(
             plugin_path.clone(),
-            install_plugin(config, &full, Some(url.clone()), true, false),
+            install_plugin(config, &full, Some(source.clone()), true, false),
         )
     };
-    // Another process may have replaced or removed the plugin while this one
-    // waited.
     let Some(drift) = bootstrap_plugin_drift(config).remove(name) else {
-        if plugin_path.exists() {
-            return Ok(());
+        if !plugin_path.exists() {
+            install().await?;
         }
-        return install().await;
+        return Ok(pin);
     };
     info!("reinstalling plugin {name}, which {}", drift.reason);
     // The package and settings loaders each take only their own type, so a
@@ -256,7 +260,7 @@ async fn reinstall_bootstrap_plugin(config: &Arc<Config>, name: &str, url: Strin
     match installed {
         Ok(()) => {
             old.discard();
-            Ok(())
+            Ok(pin)
         }
         Err(err) => Err(match old.restore() {
             Ok(()) => err,
