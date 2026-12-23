@@ -44,6 +44,7 @@ pub use tool_request_set::{
     tool_env_vars, tool_from_env_var_name,
 };
 pub use tool_source::ToolSource;
+pub(crate) use tool_version::lock_query;
 pub use tool_version::{ResolveOptions, ToolVersion};
 pub use tool_version::{names_a_release, resolve_sub_base};
 pub(crate) use tool_version_list::ToolVersionList;

@@ -159,6 +159,9 @@ pub struct TaskDecl {
     // A shell command checked before the task runs; exiting 0 skips the task.
     #[serde(default)]
     pub skip_if: Option<String>,
+    /// environments whose config files give this task its env, vars and tools, as `mise -E` would
+    #[serde(default)]
+    pub mise_env: Option<String>,
     /// block reads, writes, network, and env vars
     #[serde(default)]
     pub deny_all: bool,
@@ -296,6 +299,8 @@ pub struct TaskTemplate {
     pub lock: Option<TaskLock>,
     #[serde(default)]
     pub skip_if: Option<String>,
+    #[serde(default)]
+    pub mise_env: Option<String>,
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     pub run: Vec<RunEntry>,
     #[serde(default, deserialize_with = "crate::de::deserialize_opt_arr")]

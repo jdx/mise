@@ -14,6 +14,7 @@ use super::warnings::home_tool_versions_path;
 
 pub fn is_global_config(path: &Path) -> bool {
     config_set_contains(&global_config_files(), path)
+        || config_set_contains(&TASK_ENV_GLOBAL_CONFIG_FILES.lock().unwrap(), path)
         || is_override_config(path)
         || is_system_config(path)
 }
@@ -340,6 +341,8 @@ pub(crate) fn discovered_global_config(path: &Path) -> Option<PathBuf> {
     config_set_get(&global_config_files(), path)
         .cloned()
         .or_else(|| config_set_get(&system_config_files(), path).cloned())
+        .or_else(|| config_set_get(&TASK_ENV_GLOBAL_CONFIG_FILES.lock().unwrap(), path).cloned())
+        .or_else(|| config_set_get(&TASK_ENV_SYSTEM_CONFIG_FILES.lock().unwrap(), path).cloned())
         // Override files are recognized by name and directory, so one that
         // `--override` has just created counts before discovery lists it.
         .or_else(|| {
@@ -369,6 +372,7 @@ pub fn safe_mode_ignores_bootstrap(path: &Path) -> bool {
 
 pub fn is_system_config(path: &Path) -> bool {
     config_set_contains(&system_config_files(), path)
+        || config_set_contains(&TASK_ENV_SYSTEM_CONFIG_FILES.lock().unwrap(), path)
 }
 
 /// How global, override or system config discovery names `path`, when it is
@@ -421,6 +425,56 @@ pub(super) static SYSTEM_CONFIG_FILES: Lazy<Mutex<Option<IndexSet<PathBuf>>>> =
 pub(super) static GLOBAL_BOOTSTRAP_ROOT_CONFIG_FILES: Lazy<Mutex<IndexSet<PathBuf>>> =
     Lazy::new(Default::default);
 
+/// Global and system config files loaded for a task's `mise_env`. The invocation's lists
+/// leave out those of environments it did not select, which are global config all the same.
+pub(super) static TASK_ENV_GLOBAL_CONFIG_FILES: Lazy<Mutex<IndexSet<PathBuf>>> =
+    Lazy::new(Default::default);
+pub(super) static TASK_ENV_SYSTEM_CONFIG_FILES: Lazy<Mutex<IndexSet<PathBuf>>> =
+    Lazy::new(Default::default);
+
+/// The override, global and system config files with `environments` active.
+pub(super) fn global_config_files_for_task(
+    environments: &[String],
+) -> (IndexSet<PathBuf>, IndexSet<PathBuf>, IndexSet<PathBuf>) {
+    let overrides = match &*env::MISE_GLOBAL_CONFIG_FILE {
+        Some(_) => IndexSet::new(),
+        None => override_config_files_for_envs(environments),
+    };
+    let global = match &*env::MISE_GLOBAL_CONFIG_FILE {
+        Some(file) => [file.clone()].into_iter().collect(),
+        None => {
+            let mut files = config_files_for_envs(&dirs::CONFIG, &Default::default(), environments);
+            if !*env::MISE_USE_TOML {
+                files.insert(home_tool_versions_path());
+            }
+            files
+        }
+    };
+    let system = match &*env::MISE_SYSTEM_CONFIG_FILE {
+        Some(file) => [file.clone()].into_iter().collect(),
+        None => config_files_for_envs(&dirs::SYSTEM_CONFIG, &Default::default(), environments),
+    };
+    TASK_ENV_GLOBAL_CONFIG_FILES
+        .lock()
+        .unwrap()
+        .extend(global.iter().cloned());
+    TASK_ENV_SYSTEM_CONFIG_FILES
+        .lock()
+        .unwrap()
+        .extend(system.iter().cloned());
+    (overrides, global, system)
+}
+
+fn override_config_files_for_envs(environments: &[String]) -> IndexSet<PathBuf> {
+    let mut files = vec![dirs::CONFIG.join("config.override.toml")];
+    files.extend(
+        environments
+            .iter()
+            .map(|environment| dirs::CONFIG.join(format!("config.{environment}.override.toml"))),
+    );
+    files.into_iter().filter(|p| p.is_file()).collect()
+}
+
 pub(crate) fn global_config_files() -> IndexSet<PathBuf> {
     let mut g = GLOBAL_CONFIG_FILES.lock().unwrap();
     if let Some(g) = &*g {
@@ -455,13 +509,7 @@ pub(crate) fn override_config_files() -> IndexSet<PathBuf> {
     if env::MISE_GLOBAL_CONFIG_FILE.is_some() {
         return IndexSet::new();
     }
-    let mut files = vec![dirs::CONFIG.join("config.override.toml")];
-    files.extend(
-        env::MISE_ENV_WITH_AUTO
-            .iter()
-            .map(|environment| dirs::CONFIG.join(format!("config.{environment}.override.toml"))),
-    );
-    let files: IndexSet<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+    let files = override_config_files_for_envs(&env::MISE_ENV_WITH_AUTO);
     *o = Some(files.clone());
     files
 }

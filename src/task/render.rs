@@ -341,7 +341,8 @@ impl Task {
             && contains_template_syntax(dir)
             && let Ok(rendered) = render_str(&mut tera, dir, &tera_ctx)
         {
-            *dir = rendered;
+            let raw = std::mem::replace(dir, rendered);
+            self.set_raw_dir(Some(raw.into()));
             self.dir_rendered = true;
         }
         if let Some(shell) = &mut self.shell

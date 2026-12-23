@@ -92,6 +92,13 @@ impl MiseToml {
             for key in &env_results.env_remove {
                 env_vars.remove(key);
             }
+            if let Some(envs) = self
+                .template_view
+                .get()
+                .and_then(|view| view.environments.as_ref())
+            {
+                envs.insert_child_vars(&mut env_vars);
+            }
             env_vars.extend(
                 env_results
                     .env
@@ -294,9 +301,12 @@ impl MiseToml {
     }
 
     fn insert_resolved_vars(&self, context: &mut TeraContext) {
-        if let Some((cwd, vars)) = self.template_view.get() {
-            context.insert("cwd", &cwd.to_string_lossy());
-            context.insert("vars", vars);
+        if let Some(view) = self.template_view.get() {
+            context.insert("cwd", &view.cwd.to_string_lossy());
+            context.insert("vars", &view.vars);
+            if let Some(envs) = &view.environments {
+                envs.apply_to(context);
+            }
             return;
         }
         if context.get("vars").is_some() {

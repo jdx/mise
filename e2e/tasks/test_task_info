@@ -56,6 +56,7 @@ assert_json "mise tasks info lint --json" "$(
   },
   "shell": null,
   "skip_if": null,
+  "mise_env": null,
   "lock": null,
   "retry": null,
   "quiet": false,

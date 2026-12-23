@@ -432,6 +432,15 @@ pub static DEFAULT_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
     )
 });
 
+/// [`DEFAULT_CONFIG_FILENAMES`] for `envs` instead of the selected environments.
+pub(super) fn default_config_filenames_for(envs: &[String]) -> Vec<String> {
+    layer_config_filenames(
+        SHARED_CONFIG_FILENAMES.iter().map(String::as_str),
+        LOCAL_OVERRIDE_CONFIG_FILENAMES.iter().copied(),
+        envs,
+    )
+}
+
 /// Config filename patterns for one directory, lowest precedence first:
 /// `mise.toml` < `mise.{env}.toml` < `mise.local.toml` < `mise.{env}.local.toml`.
 /// The global config directory uses the same order (`config_files_with_incoming`),

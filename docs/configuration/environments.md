@@ -151,6 +151,9 @@ for the full rules.
 
 ## Use the environment in tasks and templates
 
+To have one task always use an environment, set its
+[`mise_env`](/tasks/task-configuration.html#mise-env).
+
 mise exports the selected environments to tasks and other commands it runs as
 `MISE_ENV`, separated by commas. Templates read the same list as
 <code v-pre>{{ mise_env }}</code>:

@@ -87,6 +87,11 @@ impl Toolset {
         CachedEnv::is_enabled() && self.flake.is_none()
     }
 
+    /// The cache key does not tell directories apart, so a view's env is never cached.
+    fn env_cache_enabled_for(&self, config: &Config) -> bool {
+        self.env_cache_enabled() && !config.is_dir_view()
+    }
+
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
     /// `mise run`, `mise env`): the pristine PATH with the given mise-managed paths
     /// ahead of it.
@@ -168,7 +173,7 @@ impl Toolset {
         path_env
     }
 
-    fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
+    pub(crate) fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
         self.child_path_env(paths).to_string()
     }
 
@@ -208,7 +213,7 @@ impl Toolset {
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
         let (mise_env, env_remove) = self.env_with_path_and_removals(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
-        let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut env = config.base_env();
         for key in &env_remove {
             env.remove(key);
         }
@@ -422,7 +427,7 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
@@ -449,7 +454,7 @@ impl Toolset {
 
         // Save to cache if enabled and no uncacheable directives
         // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -479,7 +484,7 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment with split paths");
@@ -501,7 +506,17 @@ impl Toolset {
             });
         }
 
-        // Compute fresh
+        Ok(Box::pin(self.env_split_with_tool_assignments(config))
+            .await?
+            .0)
+    }
+
+    /// `env_with_path_and_split` computed fresh, which can also name what the `tools = true`
+    /// directives assigned, whatever the values. The env cache does not keep those names.
+    pub(crate) async fn env_split_with_tool_assignments(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(SplitEnv, BTreeSet<String>)> {
         let (mut env, env_results) = self.final_env(config).await?;
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
@@ -515,7 +530,7 @@ impl Toolset {
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
         // Save to cache if enabled and no uncacheable directives
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -533,14 +548,16 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok(SplitEnv {
+        let assigned = env_results.env.keys().cloned().collect();
+        let split = SplitEnv {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
             watch_files: env_results.watch_files,
-        })
+        };
+        Ok((split, assigned))
     }
 
     /// Try to load environment from cache (returns full CachedEnv)
@@ -843,7 +860,7 @@ impl Toolset {
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
         let (mut env, add_paths) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
-        let mut tera_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut tera_env = config.base_env();
         for key in &non_tool_env.env_remove {
             tera_env.remove(key);
         }
