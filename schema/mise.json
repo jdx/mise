@@ -10419,8 +10419,33 @@
           "type": "object",
           "description": "package manager plugins to install with `mise bootstrap plugins apply`, keyed by manager name",
           "additionalProperties": {
-            "type": "string",
-            "description": "plugin git URL"
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "plugin git URL"
+              },
+              {
+                "type": "object",
+                "description": "[experimental] a plugin installed from the newest git tag `version` selects",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "description": "plugin git URL, without a ref"
+                  },
+                  "version": {
+                    "type": "string",
+                    "description": "`latest`, or a version or version prefix such as `0.3`, matched against the repository's git tags",
+                    "minLength": 1
+                  },
+                  "version_prefix": {
+                    "type": "string",
+                    "description": "what the tags put before the version, such as `ps5-config-v`"
+                  }
+                },
+                "required": ["url", "version"],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "packages": {

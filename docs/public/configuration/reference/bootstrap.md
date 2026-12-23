@@ -144,7 +144,10 @@ is `success` or `failure`.
 - `bootstrap.compose.<key>.engine_command` (`string[]`): container engine command.
 - `bootstrap.compose.<key>.depends_on` (`string[]`): bootstrap resource dependencies.
 - `bootstrap.plugins` (`table`): package manager plugins to install with `mise bootstrap plugins apply`, keyed by manager name.
-- `bootstrap.plugins.<name>` (`string`): plugin git URL.
+- `bootstrap.plugins.<name>` (`string | table`)
+- `bootstrap.plugins.<name>.url` (`string`): plugin git URL, without a ref.
+- `bootstrap.plugins.<name>.version` (`string`): `latest`, or a version or version prefix such as `0.3`, matched against the repository's git tags.
+- `bootstrap.plugins.<name>.version_prefix` (`string`): what the tags put before the version, such as `ps5-config-v`.
 - `bootstrap.packages` (`table`): system packages to install with `mise bootstrap packages apply`, keyed by "manager:package", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel").
 - `bootstrap.packages.<key>` (`string | table`): version pin in the manager's native format, or "latest".
 - `bootstrap.packages.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.

@@ -772,8 +772,10 @@ The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-
 `mise skills upgrade`, move them.
 
 It also records the commit of each
-[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags),
-which `mise bootstrap plugins apply` writes.
+[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags)
+or has a [`version`](/bootstrap/packages/plugins.html#versioned-plugins), which
+`mise bootstrap plugins apply` writes. `mise upgrade` without a tool argument
+moves the ones with a `version`.
 
 ### Switching to a new registry backend {#registry-backend-changes}
 

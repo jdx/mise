@@ -236,8 +236,33 @@ impl Outdated {
         } else {
             Default::default()
         };
-        let all_checked = checked.unchecked.is_empty() && skills.unchecked.is_empty();
-        let skills = skills.outdated.into_iter().map(SkillRow::from).collect();
+        let plugins = if self.tool.is_empty() {
+            let global = match scope {
+                ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
+                ConfigScope::LocalOnly => Some(false),
+                ConfigScope::All => None,
+            };
+            crate::cli::bootstrap::plugin_updates(&config, global, self.bump).await?
+        } else {
+            Default::default()
+        };
+        let all_checked = checked.unchecked.is_empty()
+            && skills.unchecked.is_empty()
+            && plugins.unchecked.is_empty();
+        // Plugins are listed with the skills: neither is a tool.
+        let skills = skills
+            .outdated
+            .into_iter()
+            .map(SkillRow::from)
+            .chain(plugins.updates.into_iter().map(|plugin| SkillRow {
+                name: format!("plugin:{}", plugin.name),
+                requested: plugin.requested,
+                current: Some(plugin.current),
+                bump: plugin.bump,
+                latest: plugin.latest.tag,
+                source: ToolSource::MiseToml(plugin.declared.config),
+            }))
+            .collect();
         match self.json {
             true => self.display_json(outdated, skills)?,
             false => self.display_table(outdated, skills, bump_available, all_checked)?,
@@ -308,7 +333,7 @@ impl Outdated {
     }
 }
 
-/// A declared skill, in the columns of [`OutdatedInfo`].
+/// A declared skill or plugin, in the columns of [`OutdatedInfo`].
 #[derive(Serialize, Tabled)]
 struct SkillRow {
     name: String,

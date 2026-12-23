@@ -469,6 +469,12 @@ impl Git {
         git_cmd_read!(&self.dir, "config", "--get", &key).ok()
     }
 
+    /// The tags that name the checked out commit, from local refs.
+    pub fn tags_at_head(&self) -> Result<Vec<String>> {
+        let tags = git_cmd_read!(&self.dir, "tag", "--points-at", "HEAD")?;
+        Ok(tags.lines().map(str::to_string).collect())
+    }
+
     /// `url` as git would contact it, after `url.<base>.insteadOf` rewrites.
     /// Uses no network.
     pub fn rewritten_url(&self, url: &str) -> Result<String> {

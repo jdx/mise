@@ -97,11 +97,57 @@ locks the new tag. To lock the same tag again, remove its entry from
 As with [`[skills]`](/dev-tools/packslip-resources.html#locking-declared-skills),
 an existing lockfile is updated, `lockfile = true` creates a project's, and
 nothing is written under `--locked`. Branches and unpinned entries are not
-locked.
+locked. An entry with a [`version`](#versioned-plugins) is.
 
 Recording a plugin raises the lockfile to `lockfile_version = 8`, which older
 versions of mise refuse to read. A lockfile with an older format version is left
 alone until [`mise lock --upgrade`](/cli/lock.html) moves it forward.
+
+## Follow tagged releases {#versioned-plugins}
+
+> [!WARNING]
+> `version` is experimental. Set
+> [`experimental = true`](/configuration/settings.html#experimental) to use it.
+
+Give an entry a `version` to install from the repository's git tags and lock
+the commit:
+
+```toml
+[settings]
+experimental = true
+
+[bootstrap.plugins]
+krew = { url = "https://github.com/example/mise-krew", version = "1" }
+
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/example/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+```
+
+`version` is `latest`, a version such as `0.3.1`, or a prefix of one such as
+`0.3`. It matches tags made of `version_prefix`, an optional `v` and
+dot-separated numbers, so `0.3` selects `ps5-config-v0.3.2` over
+`ps5-config-v0.3.0` and ignores `ps5-config-v0.4.0`. Set `version_prefix` when
+one repository tags several plugins. Any other tag, such as a pre-release, is
+selected only by writing its whole version. The `url` cannot also name a ref.
+
+`mise bootstrap plugins apply` installs the newest matching tag and records the
+tag and commit in [`mise.lock`](/dev-tools/mise-lock.html), when the project or
+global config has a lockfile or the project sets `lockfile = true`. Later runs
+install the locked commit, on this machine and others, even if a tag moves or
+a newer one appears. Changing `url`, `version` or `version_prefix` resolves the
+tags again.
+An installed plugin whose tag already matches is kept and locked as it is. In
+locked mode, `apply` refuses a plugin that has no lock entry.
+
+`mise outdated` lists the installed plugins that are behind, as
+`plugin:<name>`, and `mise upgrade` moves them and updates `mise.lock`. With
+`--bump`, `mise upgrade` also raises `version` in the config, at the precision
+it was written: `0.3` becomes `0.4`.
+
+[`minimum_release_age`](/configuration/settings.html#minimum_release_age) does
+not apply to plugin tags. `mise lock` does not add or remove plugin entries.
 
 ## What plugins change
 

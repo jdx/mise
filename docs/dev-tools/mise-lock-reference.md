@@ -65,14 +65,15 @@ binds to `24.21.0`. Platform metadata sits under a quoted key such as
 
 The top level can contain:
 
-| Key                           | Meaning                                                                                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `lockfile_version`            | The [format version](#format-versions); absent in version 0 files                                                                    |
-| `tool-stubs`                  | [Tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) whose entries the lockfile holds, as paths relative to the lockfile        |
-| `[conda-packages.<platform>]` | Conda dependency packages, keyed per channel, each with `url` and `checksum`; platform entries refer to them through `conda_deps`    |
-| `[package-pins]`              | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend |
-| `[[tools.<name>]]`            | One locked version of a tool                                                                                                         |
-| `[[skills.<name>]]`           | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                   |
+| Key                            | Meaning                                                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `lockfile_version`             | The [format version](#format-versions); absent in version 0 files                                                                    |
+| `tool-stubs`                   | [Tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) whose entries the lockfile holds, as paths relative to the lockfile        |
+| `[conda-packages.<platform>]`  | Conda dependency packages, keyed per channel, each with `url` and `checksum`; platform entries refer to them through `conda_deps`    |
+| `[package-pins]`               | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend |
+| `[[tools.<name>]]`             | One locked version of a tool                                                                                                         |
+| `[[skills.<name>]]`            | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                   |
+| `[[bootstrap-plugins.<name>]]` | The commit a [bootstrap plugin](#bootstrap-plugins) is locked to                                                                     |
 
 A `[conda-packages]` key is the package's file name without its extension, then
 `@` and a hash of the channel subdir that serves it, as in
@@ -100,6 +101,7 @@ checksum.
 | 4                  | `provenance`, the [source repository](#npm-package-provenance) of an npm tool        |
 | 5                  | `[package-pins]`, which keeps an npm package's pin once its pinned entries are gone  |
 | 6                  | `[[skills.<name>]]`, the pins of [declared skills](#declared-skills)                 |
+| 8                  | `[[bootstrap-plugins.<name>]]`, the pins of [bootstrap plugins](#bootstrap-plugins)  |
 
 New lockfiles use version 5. Version 6 is only for a lockfile that records a
 [declared skill](#declared-skills): recording one moves a version 5 lockfile
@@ -297,6 +299,23 @@ Each `[[skills.<name>]]` entry pins one
 An entry is read only while the declaration's `source`, `path`, `ref` and
 `version` equal its own. A name has more than one entry when the subprojects of a
 [monorepo](/dev-tools/mise-lock.html#monorepos) declare it differently.
+
+## Bootstrap plugins {#bootstrap-plugins}
+
+Each `[[bootstrap-plugins.<name>]]` entry pins a
+[`[bootstrap.plugins]` entry](/bootstrap/packages/plugins.html#locked-tags) that
+names a tag or has a [`version`](/bootstrap/packages/plugins.html#versioned-plugins):
+
+| Field            | Meaning                                                |
+| ---------------- | ------------------------------------------------------ |
+| `url`            | The config's source, without credentials               |
+| `version`        | The config's `version`, if it has one                  |
+| `version_prefix` | The config's `version_prefix`, if it has one           |
+| `tag`            | The tag `version` selected, only for a `version` entry |
+| `commit`         | The commit mise installs                               |
+
+An entry is read only while the declaration's `url`, `version` and
+`version_prefix` equal its own.
 
 ## Platform keys
 
