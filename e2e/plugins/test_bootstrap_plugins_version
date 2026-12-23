@@ -54,7 +54,7 @@ assert "$tag_type" "tag"
 git -C "$plugin" tag -d tagged-v0.3.0
 # Offline, apply leaves the tag missing instead of fetching it.
 MISE_OFFLINE=1 mise bootstrap plugins apply
-assert "git -C '$plugin' tag -l tagged-v0.3.0" ""
+assert_empty "git -C '$plugin' tag -l tagged-v0.3.0"
 mise bootstrap plugins apply
 assert "$tag_type" "tag"
 
