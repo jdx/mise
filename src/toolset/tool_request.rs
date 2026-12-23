@@ -531,6 +531,20 @@ impl ToolRequest {
         }
     }
 
+    /// Drop the options a `[tool_alias]` supplies, which stay in the alias
+    /// rather than in a `[tools]` entry written for this request.
+    pub fn remove_alias_options(&mut self) {
+        use ToolOptionSource::*;
+        let kept = self.resolved_options().options_from_sources(&[
+            Registry,
+            InstallManifest,
+            Config,
+            Request,
+            InlineBackendArg,
+        ]);
+        *self.options_mut() = kept;
+    }
+
     /// Re-layer the options of a request named on the command line. It is parsed
     /// before config is loaded, so it lacks the options of a `[tool_alias]`.
     pub fn reapply_alias_options(&mut self) -> &mut Self {

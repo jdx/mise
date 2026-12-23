@@ -19,6 +19,8 @@ EOF
 alias_only
 assert_succeed "mise use kz@1.0.0"
 assert "ls '$MISE_DATA_DIR/installs/kz/1.0.0/bin'" "my-tiny"
+# The alias keeps its options: they are not copied into the new entry.
+assert_contains "cat mise.toml" 'kz = "1.0.0"'
 
 alias_only
 assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-tiny"

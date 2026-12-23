@@ -404,6 +404,24 @@ impl Use {
             Some(lock)
         };
 
+        // A tool named with a version that no `[tools]` lists is written as that
+        // version alone. Its alias options were for installing it: copying them
+        // could put one file's settings or credentials into another.
+        // The loaded request set also holds the arguments, so ask the files.
+        let mut listed = std::collections::HashSet::new();
+        for file in config.config_files.values().chain([&cf]) {
+            let tools = file.to_tool_request_set()?.tools;
+            listed.extend(tools.into_keys().map(|ba| ba.short.clone()));
+        }
+        let version_only: std::collections::HashSet<_> = self
+            .tools
+            .iter()
+            .filter(|target| !target.has_options())
+            .filter_map(|target| target.tool.tvr.as_ref())
+            .map(|tvr| &tvr.ba().short)
+            .filter(|short| !listed.contains(*short))
+            .collect();
+
         for (ba, tvl) in &versions.iter().chunk_by(|tv| tv.ba()) {
             let versions: Vec<_> = tvl
                 .into_iter()
@@ -425,6 +443,9 @@ impl Use {
                             options,
                             backend,
                         };
+                    }
+                    if version_only.contains(&ba.short) {
+                        request.remove_alias_options();
                     }
                     request
                 })
