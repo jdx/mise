@@ -2037,11 +2037,10 @@ impl Backend for NPMBackend {
                 self.without_own_shims(cmd)?.execute()?;
             }
             _ => {
+                let self_install = self.is_own_installer(Self::resolved_package_manager());
                 // With no copy to run, bare `npm` could only be mise's shim, which would wait
                 // on the lock this install holds.
-                if installer.outside_mise.is_none()
-                    && self.is_own_installer(Self::resolved_package_manager())
-                {
+                if self_install && installer.outside_mise.is_none() {
                     eyre::bail!(
                         "npm:{} needs an npm outside mise's shims to install it: \
                          install node, or set npm.package_manager to aube",
@@ -2070,12 +2069,17 @@ impl Backend for NPMBackend {
                     Self::effective_npm_ignore_scripts(default_ignore_scripts, &npm_args);
                 let install_env = self.installer_env(ctx).await?;
                 let npm = self.installer_program(ctx, &installer, "npm").await;
+                // Absolute, as a self-install runs in another directory.
+                let mut prefix = tv.install_path();
+                if self_install {
+                    prefix = std::path::absolute(prefix)?;
+                }
                 let mut cmd = Self::npm_command(npm, |cmd| {
                     cmd.arg("install")
                         .arg("-g")
                         .arg(&package)
                         .arg("--prefix")
-                        .arg(tv.install_path())
+                        .arg(prefix)
                         .args(install_before_args)
                         .with_pr(ctx.pr.as_ref())
                         .envs(install_env)
@@ -2089,6 +2093,10 @@ impl Backend for NPMBackend {
                         .await,
                 )?;
                 cmd = self.without_own_shims(cmd)?;
+                if self_install {
+                    // Where the version of this npm, and so the flags below, came from.
+                    cmd = cmd.current_dir(Self::self_install_dir(&tv));
+                }
                 cmd = cmd.args(lifecycle_script_args);
                 if let Some(args) = &npm_args {
                     cmd = cmd.args(args);

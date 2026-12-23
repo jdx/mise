@@ -421,8 +421,9 @@ A tool that is itself the configured installer, such as `npm:pnpm` under
 outside mise's shims if there is one, and otherwise by an npm from outside them.
 npm also installs `npm:pnpm` when that copy is pnpm 11 or newer, which refuses
 to add pnpm.
-pnpm adding itself runs from the filesystem root, so that no project's
-`packageManager` picks its version; give any path in `pnpm_args` as an absolute one.
+pnpm adding itself, and npm doing any of these installs, run from the filesystem
+root, so that no project's `packageManager` picks their version; give any path in
+`pnpm_args` or `npm_args` as an absolute one.
 
 npm skips install scripts by default, and `npm:bun` and pnpm 12 need their
 `postinstall` to run. A checksum-pinned `packageManager` in `package.json`
