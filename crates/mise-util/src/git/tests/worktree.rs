@@ -489,3 +489,23 @@ fn main_checkout_equivalent_skips_a_gitdir_pointer_that_is_a_pipe() {
         .expect("worktree trust blocked on a gitdir pipe");
     assert_eq!(equivalent, None);
 }
+
+#[test]
+fn linked_worktrees_need_their_git_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repository = tmp.path().join("repo");
+    for name in ["kept", "deleted", "replaced"] {
+        let private = repository.join(".git").join("worktrees").join(name);
+        let worktree = tmp.path().join(name);
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let pointer = format!("{}\n", worktree.join(".git").display());
+        std::fs::write(private.join("gitdir"), pointer).unwrap();
+    }
+    std::fs::write(tmp.path().join("kept").join(".git"), "gitdir: elsewhere\n").unwrap();
+    std::fs::create_dir(tmp.path().join("replaced").join(".git")).unwrap();
+    assert_eq!(
+        linked_worktrees(&repository),
+        vec![tmp.path().join("kept").canonicalize().unwrap()]
+    );
+}

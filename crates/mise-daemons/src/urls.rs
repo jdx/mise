@@ -180,10 +180,7 @@ fn read_proxy_settings() -> ProxySettings {
     let mut settings = ProxySettings::default();
     // Accumulated across the layers and settled once at the end; see below.
     let mut lan = Lan::default();
-    for path in [
-        Path::new("/etc/pitchfork/config.toml").to_path_buf(),
-        user_config_dir().join("config.toml"),
-    ] {
+    for path in settings_dirs().map(|dir| dir.join(SETTINGS_FILE)) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -233,6 +230,27 @@ fn read_proxy_settings() -> ProxySettings {
     }
     settings
 }
+
+/// The machine-wide file in each of [`settings_dirs`].
+const SETTINGS_FILE: &str = "config.toml";
+
+/// Where pitchfork reads its settings from, the machine's before the user's.
+fn settings_dirs() -> [PathBuf; 2] {
+    [PathBuf::from("/etc/pitchfork"), user_config_dir()]
+}
+
+/// The environment variables [`proxy_settings`] reads. An exported URL depends
+/// on them, so whatever keeps one has to notice when they change.
+pub const PROXY_ENV: [&str; 8] = [
+    "PITCHFORK_CONFIG_DIR",
+    "PITCHFORK_PROXY_HTTPS",
+    "PITCHFORK_PROXY_PORT",
+    "PITCHFORK_PROXY_TLD",
+    "PITCHFORK_PROXY_LAN",
+    "PITCHFORK_PROXY_LAN_IP",
+    "PITCHFORK_WORKTREE",
+    "PITCHFORK_PROXY_WORKTREE",
+];
 
 /// `general.worktree` in one of pitchfork's configuration files, or the
 /// `proxy.worktree` it was called before.
@@ -494,8 +512,9 @@ fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<S
 }
 
 /// What [`labels`] reads for `root` besides mise's own configuration, so that a
-/// change to it is noticed: pitchfork's configuration files, and for a primary
-/// checkout with a `primary_label`, the linked worktrees that could claim it.
+/// change to it is noticed: pitchfork's settings and project files, and for a
+/// primary checkout with a `primary_label`, the linked worktrees that could
+/// claim it.
 /// Each is a directory and a name in it, listed whether or not it exists, since
 /// creating one changes the labels too.
 pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
@@ -509,7 +528,12 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
     // first file in any of them can change which one is read.
     let mut dirs = vec![dir.to_path_buf()];
     dirs.extend(nested_dirs(dir, &root).map(Path::to_path_buf));
-    let mut inputs = Vec::new();
+    // The settings decide the URL's scheme, port and TLD, and whether linked
+    // worktrees are discovered at all.
+    let mut inputs: Vec<(PathBuf, &'static str)> = settings_dirs()
+        .into_iter()
+        .map(|dir| (dir, SETTINGS_FILE))
+        .collect();
     if linked.is_none()
         && proxy_settings().worktree_discovery
         && declared_label(dir, nested, "primary_label").is_some()
@@ -517,14 +541,19 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
         // Adding or removing a worktree changes this directory, and moving one
         // rewrites only the pointer to it inside its entry.
         inputs.push((dir.join(".git"), "worktrees"));
-        inputs.extend(
-            std::fs::read_dir(dir.join(".git").join("worktrees"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| (entry.path(), "gitdir")),
-        );
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir.join(".git").join("worktrees"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        // Listed in a stable order: the env cache hashes these as a sequence.
+        entries.sort();
+        inputs.extend(entries.into_iter().map(|entry| (entry, "gitdir")));
         for wt in mise_util::git::linked_worktrees(dir) {
+            // A directory deleted by hand stays registered until git prunes it,
+            // but stops being a worktree as soon as its `.git` file is gone.
+            inputs.push((wt.clone(), ".git"));
             dirs.extend(label_dirs(&wt, nested));
         }
     }
@@ -1552,6 +1581,24 @@ mod tests {
         assert!(inputs.contains(&claimed));
         // Not there yet, and creating it would change the label.
         assert!(inputs.contains(&primary.join("pitchfork.local.toml")));
+        // Deleting the worktree by hand is noticed before git prunes it.
+        assert!(inputs.contains(&linked.canonicalize().unwrap().join(".git")));
+        // pitchfork's settings decide the port, the TLD and worktree discovery.
+        for dir in settings_dirs() {
+            assert!(inputs.contains(&dir.join("config.toml")));
+        }
+    }
+
+    #[test]
+    fn every_variable_the_proxy_settings_read_is_listed() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        apply_proxy_env(&mut ProxySettings::default(), Lan::default(), |key| {
+            asked.borrow_mut().push(key.to_string());
+            None
+        });
+        for key in asked.into_inner() {
+            assert!(PROXY_ENV.contains(&key.as_str()), "{key}");
+        }
     }
 
     #[test]

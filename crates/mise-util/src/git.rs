@@ -1312,9 +1312,10 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
 }
 
 /// The directories of the linked worktrees registered in an ordinary checkout,
-/// without running git. An entry whose directory is gone is left out.
+/// without running git, sorted. An entry whose directory or `.git` file is gone
+/// is left out.
 pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(repository.join(".git").join("worktrees"))
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(repository.join(".git").join("worktrees"))
         .into_iter()
         .flatten()
         .flatten()
@@ -1323,9 +1324,15 @@ pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
             // Relative under `worktree.useRelativePaths`, to the entry itself.
             let dotgit = entry.path().join(pointer.trim());
             let dotgit = dotgit.canonicalize().ok()?;
+            // A directory there makes it a checkout of its own.
+            if !dotgit.is_file() {
+                return None;
+            }
             dotgit.parent().map(Path::to_path_buf)
         })
-        .collect()
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 /// Resolves a linked worktree's `.git` file to the root of the main checkout.

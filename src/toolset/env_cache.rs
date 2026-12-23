@@ -561,6 +561,12 @@ pub(crate) fn compute_settings_hash() -> String {
         hasher.update(b"\0");
     }
 
+    // Daemon URLs are exported in the environment, and pitchfork's variables
+    // decide their scheme, host and port.
+    for key in crate::daemons::urls::PROXY_ENV {
+        hasher.update(format!("{key}={:?}\0", env::var_os(key)).as_bytes());
+    }
+
     // The working directory is an input too: `env_file` names are searched from it upwards
     // and templates read `cwd`. Without it, directories that load the same config files
     // (only the global one, say) share an entry, and one directory's dotenv is applied in

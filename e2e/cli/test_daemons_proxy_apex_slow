@@ -94,6 +94,23 @@ done
 )
 rm pitchfork.toml
 
+# So are pitchfork's variables, and its settings file.
+(
+  unset PITCHFORK_PROXY_TLD
+  eval "$(mise hook-env -s bash --force)"
+  assert 'echo $WEB_URL' "http://shop.localhost:$PITCHFORK_PROXY_PORT"
+  export PITCHFORK_PROXY_TLD=test
+  eval "$(mise hook-env -s bash)"
+  assert 'echo $WEB_URL' "http://shop.test:$PITCHFORK_PROXY_PORT"
+  unset PITCHFORK_PROXY_TLD
+  mkdir -p "$PITCHFORK_CONFIG_DIR"
+  sleep 1
+  printf '[settings.proxy]\ntld = "example"\n' >"$PITCHFORK_CONFIG_DIR/config.toml"
+  eval "$(mise hook-env -s bash)"
+  assert 'echo $WEB_URL' "http://shop.example:$PITCHFORK_PROXY_PORT"
+  rm "$PITCHFORK_CONFIG_DIR/config.toml"
+)
+
 # pitchfork's `primary_label` moves the primary checkout's address, and mise
 # follows it.
 # The first pitchfork file changes the namespace, so stop the daemon before it.
