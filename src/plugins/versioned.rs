@@ -190,8 +190,12 @@ pub fn installed_commit(name: &str) -> Result<Option<String>> {
 /// Names the installed checkout of `release` with its tag. A plugin is installed
 /// from the commit alone, and without a lockfile the tag is what says that
 /// `version` accepts it.
+///
+/// Offline, a missing tag is left for a later run to fetch: nothing that gets
+/// here needs it, and a stand-in would outlast the offline run.
 pub fn tag_installed(name: &str, release: &Release) -> Result<()> {
-    if let Some(git) = installed_clone(name)?
+    if !Settings::get().offline()
+        && let Some(git) = installed_clone(name)?
         && git.current_sha()?.eq_ignore_ascii_case(&release.commit)
         && !git.tags_at_head()?.contains(&release.tag)
     {
