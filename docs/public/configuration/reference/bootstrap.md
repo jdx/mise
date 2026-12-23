@@ -886,6 +886,33 @@ pull = "always"
 brew = "https://github.com/my-org/mise-package-plugin"
 ```
 
+### `bootstrap.plugins.<name>.url`
+
+```toml
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+```
+
+### `bootstrap.plugins.<name>.version`
+
+```toml
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+```
+
+### `bootstrap.plugins.<name>.version_prefix`
+
+```toml
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+```
+
 ### `bootstrap.packages`
 
 ```toml

@@ -344,9 +344,10 @@ mod tests {
     #[test]
     fn an_annotated_tag_names_its_commit() {
         let listing = format!(
-            "{a}\trefs/tags/v1\n{b}\trefs/tags/v1^{{}}\n",
+            "{a}\trefs/tags/v1\n{b}\trefs/tags/v1^{peeled}\n",
             a = "a".repeat(40),
-            b = "b".repeat(40)
+            b = "b".repeat(40),
+            peeled = "{}"
         );
         assert_eq!(parse_tags(&listing)[0].commit, "b".repeat(40));
     }
