@@ -338,7 +338,7 @@ pub async fn start(
             }
             for name in stopping.get(root).into_iter().flatten() {
                 info!(
-                    "[dry-run] would stop daemon {name} after the run, unless it is already running"
+                    "[dry-run] would stop daemon {name} after the run, unless it, or a daemon that depends on it, is already running"
                 );
             }
         }
