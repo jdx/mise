@@ -385,6 +385,8 @@ sourced_helper
 fpath=("$FIXTURE_ROOT/eager-vendor" $fpath)
 autoload -Uz added_helper
 added_helper
+print -r -- $'kept_helper\tprinted'
+kept_helper
 compdef _eager eager
 SCRIPT
 EOF
@@ -410,6 +412,7 @@ fpath=("$FIXTURE_ROOT/zsh-functions" $fpath)
 autoload -Uz compinit core_helper
 sourced_helper() { print -r -- stale; }
 added_helper() { print -r -- stale; }
+kept_helper() { print -r -- kept; }
 compinit -i -D
 typeset -A compstate
 compstate[nmatches]=0
@@ -421,10 +424,14 @@ ZSH
 assert "cat zsh-eager.out" "helped
 sourced
 added
+kept_helper	printed
+kept
 completed
 helped
 sourced
 added
+kept_helper	printed
+kept
 completed"
 
 if command -v fish >/dev/null; then

@@ -2111,14 +2111,15 @@ local __mise_status=0
     # The names this script defines are found in a subshell that keeps only
     # the functions zsh has not loaded yet. Functions of those names in this
     # shell are set aside, to be put back when this script is forgotten.
-    # The script's own commands may fail there, where compdef is gone too.
+    # The script's own commands may fail there, where compdef is gone too,
+    # and what it prints is dropped so it is not read as a name.
     # Each is listed with the file it came from, quoted to keep it on one line.
     __mise_names=(${{(f)"$({{
       for __mise_name in ${{(k)functions}}; do
         [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
       done
       {{
-        eval "$__mise_script"
+        eval "$__mise_script" >/dev/null
       }} always {{
         for __mise_name in ${{(k)functions}}; do
           [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name$'\t'${{(q)functions_source[$__mise_name]-}}
