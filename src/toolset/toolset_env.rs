@@ -660,6 +660,7 @@ impl Toolset {
             .iter()
             .flat_map(|(p, cf)| std::iter::once(p.clone()).chain(cf.included_paths()))
             .chain(config.referenced_config_paths())
+            .chain(config.daemon_label_paths())
             .map(|p| {
                 let mtime = get_file_mtime(&p).unwrap_or(0);
                 (p, mtime)

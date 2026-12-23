@@ -4929,6 +4929,31 @@ three = ["two", "c"]
     }
 
     #[test]
+    fn proxy_at_sign_takes_the_checkout_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let body = "[daemons_settings]\nnamespace = 'shop'\n\
+                    [daemons.web]\nrun = 'b'\nport = 3000\nproxy = '@'\n";
+        for (dir, host) in [
+            (&primary, "shop.localhost"),
+            (&linked, "shop-pr-42.shop.localhost"),
+        ] {
+            let set = load(&files(&[(dir.join("mise.toml").to_str().unwrap(), body)])).unwrap();
+            let web = &set.daemons["web"];
+            assert_eq!(web.host.as_deref(), Some(host));
+            assert_eq!(web.table["proxy"].as_str(), Some("@"));
+            assert!(web.exports["WEB_URL"].contains(host), "{:?}", web.exports);
+        }
+        // Only one daemon can take the address.
+        let set = load(&files(&[(
+            primary.join("mise.toml").to_str().unwrap(),
+            &format!("{body}[daemons.api]\nrun = 'a'\nport = 3001\nproxy = '@'\n"),
+        )]))
+        .unwrap();
+        assert!(set.daemons.values().all(|daemon| daemon.host.is_none()));
+    }
+
+    #[test]
     fn two_daemons_cannot_share_one_hostname() {
         let tmp = tempfile::tempdir().unwrap();
         let (primary, _) = checkout_pair(tmp.path());

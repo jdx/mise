@@ -750,6 +750,41 @@ impl Config {
             .collect()
     }
 
+    /// pitchfork's own files that the hostnames of this config's daemons are
+    /// read from. Exported URLs name those hosts, so they are inputs too.
+    /// Only the ones that exist.
+    pub fn daemon_label_paths(&self) -> Vec<PathBuf> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .filter(|path| path.exists())
+            .collect()
+    }
+
+    /// The same inputs as patterns, which `hook-env` matches again at each
+    /// prompt, so it also notices one that is created later.
+    pub fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| WatchFilePattern {
+                root: Some(dir),
+                patterns: vec![name.to_string()],
+            })
+    }
+
+    fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {
+        let Ok(set) = self.daemons() else {
+            return vec![];
+        };
+        set.daemons
+            .values()
+            .map(|daemon| daemon.root.as_path())
+            .unique()
+            .flat_map(crate::daemons::urls::label_inputs)
+            .unique()
+            .collect()
+    }
+
     /// Use `set` as this config's daemons instead of loading them from its files.
     /// A configuration reloaded for one project root still sees a daemon name a
     /// nearer project has taken over, so a caller that already resolved ownership
@@ -1293,6 +1328,7 @@ impl Config {
                     .into_iter()
                     .map(WatchFilePattern::from),
             )
+            .chain(self.daemon_label_watches())
             .collect())
     }
 

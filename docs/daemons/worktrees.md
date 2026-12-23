@@ -515,6 +515,25 @@ client expects.
 `proxy = true` gives a preset a hostname, using the daemon's name as the label.
 The preset still exports no `<NAME>_URL`.
 
+`proxy = "@"` serves a daemon at its checkout's own address, without a daemon
+label. This suits an app's front door, or an app that reads a tenant from the
+first label of the hostname:
+
+```toml
+# https://shop.localhost, and https://shop-pr-42.shop.localhost in a worktree
+[daemons.web]
+run = "exec npm run dev"
+port = 3000
+proxy = "@"
+```
+
+`WEB_URL` is that address. With pitchfork's `proxy.wildcard` (on by default),
+names under it that no other daemon claims reach this daemon too, such as
+`acme.shop.localhost`. The daemon replaces pitchfork's page at that address, so
+`mise daemons urls` leaves the page out when it lists a daemon there. One daemon per checkout can take the
+address; if two ask for it, neither gets a URL. It needs pitchfork 2.39.0 or
+later.
+
 `proxy_tls` sets what the proxy does with TLS. The default, `"terminate"`,
 serves HTTPS at the proxy and forwards plain HTTP to the daemon. Use
 `"passthrough"` when the daemon serves TLS itself and the connection should
@@ -583,14 +602,33 @@ worktree_label = "pr-42"
 ```
 
 mise reads the key from the same place, so the URL it exports and the hostname
-the proxy serves agree. Use `pitchfork.local.toml` and gitignore it: a tracked
-file is shared by every checkout, and each worktree needs a different label.
+the proxy serves agree.
+
+The primary checkout has no label of its own unless a pitchfork config file in
+it sets `primary_label`, which mise reads too (pitchfork 2.39.0 or later). With
+`primary_label = "main"`, its `api` daemon is at
+`https://api.main.shop.localhost` and a `proxy = "@"` daemon is at
+`https://main.shop.localhost`. Both keys can be
+[templates](https://pitchfork.jdx.dev/guides/port-management.html). They get
+pitchfork's template functions, not mise's, so they cannot run commands or read
+files.
+
+mise reads both keys from the checkout root, then from the project's own
+directory when the project is below the root. pitchfork also reads them from
+other projects it has registered in the checkout, which mise cannot see, so in a
+checkout with several projects set them at the root. If a linked worktree already
+has the `primary_label` name, it keeps it and the primary checkout has no label.
+
+Unless `worktree_label` is a template, set it in `pitchfork.local.toml` and
+gitignore it: a tracked file is shared by every checkout, and each worktree
+needs a different label.
 
 If the project sets no `[daemons_settings] namespace` and has no other
 pitchfork file, this file also changes the worktree's namespace from
 `<directory>-<hash>` to its directory name, as step 3 of
 [the namespace order](#namespaces) describes. Stop the worktree's daemons before
-you add it.
+you add it. The same goes for the primary checkout when you add its first
+pitchfork file to set `primary_label`.
 
 Labels are folded to lowercase letters, digits, and `-`. When two daemons,
 worktrees, or projects fold to the same hostname, pitchfork routes none of
@@ -731,6 +769,11 @@ that variable is set), and from `PITCHFORK_PROXY_*` environment variables,
 which take precedence. A project's own `[settings.proxy]` in a pitchfork file
 is ignored. In pitchfork's LAN mode (`proxy.lan = true` or a `proxy.lan_ip`),
 the TLD is `local`.
+
+Set the `PITCHFORK_PROXY_*` variables in your shell or in pitchfork's config
+files rather than in a project's `[env]`. One supervisor serves every project
+and reads them when it starts, so with a value from `[env]` mise can print an
+address the proxy does not serve.
 
 Without any pitchfork config, mise uses pitchfork's defaults: `https://` on
 port 443 under `.localhost`. `mise env` therefore exports a URL even before the
