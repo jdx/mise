@@ -151,7 +151,11 @@ impl Task {
     /// [`overlay_vars`](Task::overlay_vars) alongside the overlay's own config path, so path-based
     /// directives (e.g. `_.file = ".env"`) keep resolving relative to the
     /// TOML file they were written in rather than the file task's script path.
-    pub(crate) fn merge_toml_overlay(&mut self, other: Task) {
+    pub(crate) fn merge_toml_overlay(&mut self, mut other: Task) {
+        let (mise_env, raw_dir) = match other.env_selection.take() {
+            Some(selection) => (selection.mise_env, selection.raw_dir),
+            None => (None, None),
+        };
         for source in other.config_sources() {
             self.add_config_source(source);
         }
@@ -261,9 +265,9 @@ impl Task {
         if other.dir.is_some() {
             self.dir = other.dir;
             self.dir_rendered = other.dir_rendered;
-            self.raw_dir = other.raw_dir;
-        } else if other.mise_env.is_some()
-            && let Some(raw) = self.raw_dir.take()
+            self.set_raw_dir(raw_dir);
+        } else if mise_env.is_some()
+            && let Some(raw) = self.take_raw_dir()
         {
             // rendered before this block chose the environments it reads
             self.dir = Some(raw.into());
@@ -336,8 +340,8 @@ impl Task {
         if other.skip_if.is_some() {
             self.skip_if = other.skip_if;
         }
-        if other.mise_env.is_some() {
-            self.mise_env = other.mise_env;
+        if mise_env.is_some() {
+            self.set_mise_env(mise_env);
         }
         if other.confirm.is_some() {
             self.confirm = other.confirm;
@@ -431,7 +435,12 @@ impl Task {
             vars: decl.vars,
             dir: decl.dir,
             dir_rendered: false,
-            raw_dir: None,
+            env_selection: decl.mise_env.map(|mise_env| {
+                Box::new(super::EnvSelection {
+                    mise_env: Some(mise_env),
+                    raw_dir: None,
+                })
+            }),
             hide: decl.hide.unwrap_or(false),
             // Where the task was loaded from decides this, never the declaration: a
             // project task that says `global = true` would otherwise pass for a global
@@ -459,7 +468,6 @@ impl Task {
             retry: decl.retry,
             lock: decl.lock,
             skip_if: decl.skip_if,
-            mise_env: decl.mise_env,
             run: decl.run,
             run_windows_declared: decl.run_windows.is_some(),
             run_windows: decl.run_windows.unwrap_or_default(),

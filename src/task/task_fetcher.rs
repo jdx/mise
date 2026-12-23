@@ -338,8 +338,8 @@ impl TaskFetcher {
 
                 // Rendering evaluates the environment `mise_env` selects, so the TOML
                 // task's selection has to be in place before it, not only after the merge.
-                if original.mise_env.is_some() {
-                    remote.mise_env.clone_from(&original.mise_env);
+                if let Some(mise_env) = original.mise_env_as_written() {
+                    remote.set_mise_env(Some(mise_env.to_string()));
                 }
 
                 // Before rendering, matching where the local file-task loader resolves it: a

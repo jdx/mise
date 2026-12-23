@@ -72,11 +72,11 @@ impl Task {
                 tera_ctx.insert("tools", &ts.build_tools_tera_map(config));
             }
         }
-        let mut vars = self.resolve_base_vars(config).await?;
+        let mut vars = Box::pin(self.resolve_base_vars(config)).await?;
         // Insert base vars first so that task-level var templates can reference them
         // (e.g. a task var `foo = "{{vars.bar}}"` can read a config-level `bar`).
         tera_ctx.insert("vars", &vars);
-        self.resolve_base_env(config, &mut tera_ctx).await?;
+        Box::pin(self.resolve_base_env(config, &mut tera_ctx)).await?;
         if sanitize_usage_env {
             // A task from another config hierarchy may replace the env map.
             clear_usage_env_from_tera_ctx(&mut tera_ctx);
@@ -129,7 +129,7 @@ impl Task {
             // its aliases are the ones of the selected files
             Some(view) => (view.config_files.clone(), view),
             None => (
-                TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?,
+                Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?,
                 config,
             ),
         };
@@ -162,7 +162,8 @@ impl Task {
         {
             return Ok(view.vars.clone());
         }
-        let task_config_files = TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
+        let task_config_files =
+            Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?;
         let vars_results =
             crate::config::resolve_vars_from_config_files(config, &task_config_files).await?;
         let vars: IndexMap<String, String> = vars_results
@@ -224,7 +225,7 @@ impl Task {
             (Some(view), Some(envs)) => (envs.base_env(), view.env_results().await?.clone()),
             _ => {
                 let task_config_files =
-                    TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
+                    Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?;
                 let entries =
                     TaskContextBuilder::hierarchy_env_entries(&task_config_files, &task_dir, None)?;
                 let env: EnvMap = env::PRISTINE_ENV.clone();
@@ -282,7 +283,7 @@ impl Task {
             .await?
             && let Some(ts) = Box::pin(self.environment_toolset(config)).await?
         {
-            env = ts.full_env(&view).await?;
+            env = Box::pin(ts.full_env(&view)).await?;
         }
         TASK_ENV_CACHE.lock().unwrap().insert(key, env.clone());
         tera_ctx.insert("env", &env);

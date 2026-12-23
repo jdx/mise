@@ -200,7 +200,7 @@ impl TaskContextBuilder {
                 task.mise_env().map(String::from),
             );
             // Such a view depends on where the task runs, which the cache key does not hold.
-            let left_out = Self::left_out_view(config, task).await?;
+            let left_out = Box::pin(Self::left_out_view(config, task)).await?;
             let cacheable = left_out.is_none() && tools.is_empty() && task.tools.is_empty();
 
             trace!(
@@ -232,7 +232,7 @@ impl TaskContextBuilder {
                 task_dir.display()
             );
 
-            let task_config_files = Self::load_hierarchy(config, task, &task_dir).await?;
+            let task_config_files = Box::pin(Self::load_hierarchy(config, task, &task_dir)).await?;
             // the view of a `mise_env` task has the aliases of the selected files
             let view = Box::pin(Self::environment_view(config, task, &task_dir)).await?;
 
@@ -277,7 +277,7 @@ impl TaskContextBuilder {
                 .with_project_tools_only(project_tools_only)
                 .with_args(tools)
                 .with_task_tool_args();
-            if let Some(view) = Self::left_out_view(config, task).await? {
+            if let Some(view) = Box::pin(Self::left_out_view(config, task)).await? {
                 builder = builder.with_daemons_from(view);
             }
             builder.build(config).await
@@ -414,7 +414,8 @@ impl TaskContextBuilder {
     ) -> Result<crate::config::ConfigMap> {
         match Box::pin(Self::environment_view(config, task, dir)).await? {
             Some(view) => Ok(view.config_files.clone()),
-            None => Self::parse_hierarchy(task, dir).await,
+            // boxed: a task run's future is close to what a worker's stack holds
+            None => Box::pin(Self::parse_hierarchy(task, dir)).await,
         }
     }
 
@@ -483,7 +484,7 @@ impl TaskContextBuilder {
         if let Some(aliases) = self.backend_aliases_cache.read().unwrap().get(&key) {
             return Ok(Arc::clone(aliases));
         }
-        let files = Self::load_hierarchy(config, task, &task_dir).await?;
+        let files = Box::pin(Self::load_hierarchy(config, task, &task_dir)).await?;
         // Lowest precedence first, so a closer config's alias wins.
         let mut aliases = IndexMap::new();
         for (_, cf) in files.iter().rev() {
@@ -555,7 +556,7 @@ impl TaskContextBuilder {
     ) -> Result<Option<crate::config::ConfigMap>> {
         if task.mise_env().is_some() {
             return Ok(match Self::environment_dir(config, task) {
-                Some(dir) => Some(Self::load_hierarchy(config, task, &dir).await?),
+                Some(dir) => Some(Box::pin(Self::load_hierarchy(config, task, &dir)).await?),
                 None => None,
             });
         }
@@ -584,7 +585,9 @@ impl TaskContextBuilder {
             task_dir.display()
         );
 
-        Ok(Some(Self::load_hierarchy(config, task, task_dir).await?))
+        Ok(Some(
+            Box::pin(Self::load_hierarchy(config, task, task_dir)).await?,
+        ))
     }
 
     /// The toolsets the secrets source of a monorepo task, or one with `mise_env`, is set up with: every tool in reach, to
@@ -631,7 +634,7 @@ impl TaskContextBuilder {
         let Some(files) = self.task_config_files(config, task, task_cf).await? else {
             return Ok(None);
         };
-        let left_out = Self::left_out_view(config, task).await?;
+        let left_out = Box::pin(Self::left_out_view(config, task)).await?;
         let dir = Self::files_dir(config, task, task_cf);
         let no_env = Settings::no_env() || Settings::get().no_env.unwrap_or(false);
         let entries: Vec<(EnvDirective, PathBuf)> =
@@ -767,7 +770,7 @@ impl TaskContextBuilder {
         let task_config_files = self.task_config_files(config, task, task_cf).await?;
         let view = Self::selected_view(config, task).await?;
 
-        let left_out = Self::left_out_view(config, task).await?;
+        let left_out = Box::pin(Self::left_out_view(config, task)).await?;
         let env_config = match task_config_files {
             Some(_) => config.clone(),
             None => Self::env_config(config, task).await?,

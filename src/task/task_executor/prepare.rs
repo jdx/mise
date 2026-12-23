@@ -68,10 +68,14 @@ impl TaskExecutor {
         } else {
             ProjectToolsOnly::FromConfig
         };
-        let mut toolset = self
-            .context_builder
-            .build_toolset_for_task(config, task, task_cf, &tools, project_tools_only)
-            .await?;
+        let mut toolset = Box::pin(self.context_builder.build_toolset_for_task(
+            config,
+            task,
+            task_cf,
+            &tools,
+            project_tools_only,
+        ))
+        .await?;
         if task.enable_tools.is_some() {
             let task_aliases = Box::pin(
                 self.context_builder
@@ -96,9 +100,11 @@ impl TaskExecutor {
         let (mut env, task_env, extra_vars, mut env_remove, env_keys) = if task_cf.is_some()
             || task.mise_env().is_some()
         {
-            self.context_builder
-                .resolve_task_env_with_config(config, task, task_cf, &toolset)
-                .await?
+            Box::pin(
+                self.context_builder
+                    .resolve_task_env_with_config(config, task, task_cf, &toolset),
+            )
+            .await?
         } else {
             let env_config = TaskContextBuilder::env_config(config, task).await?;
             let (env, task_env, env_remove, keys) = task.render_env(&env_config, &toolset).await?;

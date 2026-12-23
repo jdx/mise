@@ -200,6 +200,14 @@ pub use mise_config::task::{
     TaskToolValue, TaskToolValueMap, TaskWatchOptions,
 };
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EnvSelection {
+    /// Environments whose config files give the task its env, vars and tools.
+    mise_env: Option<String>,
+    /// `dir` as written, when rendering replaced it
+    raw_dir: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Task {
     /// Internal execution occurrence. A task referenced as both a regular and
@@ -265,8 +273,9 @@ pub struct Task {
     /// rendering it again would run an `exec()` that came in as a directory name. Unset while
     /// `dir` is as written, which includes a template that failed to render.
     pub(crate) dir_rendered: bool,
-    /// `dir` as written, when rendering replaced it
-    pub(crate) raw_dir: Option<Box<str>>,
+    /// `mise_env` and what goes with it, which few tasks have. Boxed like `parallel_parent`,
+    /// for the same reason.
+    pub(crate) env_selection: Option<Box<EnvSelection>>,
     pub hide: bool,
     pub global: bool,
     pub raw: bool,
@@ -332,8 +341,6 @@ pub struct Task {
     pub lock: Option<TaskLock>,
     /// A shell command checked before the task runs; exiting 0 skips the task.
     pub skip_if: Option<String>,
-    /// Environments whose config files give this task its env, vars and tools.
-    pub mise_env: Option<String>,
 
     // normal type
     pub run: Vec<RunEntry>,
@@ -705,9 +712,28 @@ impl Task {
     /// `mise_env`, when it names something.
     pub(crate) fn mise_env(&self) -> Option<&str> {
         // `,` names nothing, like an empty value
-        self.mise_env
-            .as_deref()
+        self.mise_env_as_written()
             .filter(|names| names.split(',').any(|name| !name.trim().is_empty()))
+    }
+
+    pub fn mise_env_as_written(&self) -> Option<&str> {
+        self.env_selection.as_ref()?.mise_env.as_deref()
+    }
+
+    pub(crate) fn set_mise_env(&mut self, mise_env: Option<String>) {
+        if mise_env.is_some() || self.env_selection.is_some() {
+            self.env_selection.get_or_insert_default().mise_env = mise_env;
+        }
+    }
+
+    pub(crate) fn set_raw_dir(&mut self, raw_dir: Option<Box<str>>) {
+        if raw_dir.is_some() || self.env_selection.is_some() {
+            self.env_selection.get_or_insert_default().raw_dir = raw_dir;
+        }
+    }
+
+    pub(crate) fn take_raw_dir(&mut self) -> Option<Box<str>> {
+        self.env_selection.as_mut()?.raw_dir.take()
     }
 
     /// The environments this task's `mise_env` selects in place of the invocation's.
@@ -792,7 +818,7 @@ impl Default for Task {
             toml_bool_presence: Default::default(),
             dir: None,
             dir_rendered: false,
-            raw_dir: None,
+            env_selection: None,
             hide: false,
             global: false,
             raw: false,
@@ -839,7 +865,6 @@ impl Default for Task {
             retry: None,
             lock: None,
             skip_if: None,
-            mise_env: None,
             remote_file_source: None,
             deny_all: false,
             deny_read: false,

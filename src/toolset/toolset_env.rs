@@ -506,7 +506,9 @@ impl Toolset {
             });
         }
 
-        Ok(self.env_split_with_tool_assignments(config).await?.0)
+        Ok(Box::pin(self.env_split_with_tool_assignments(config))
+            .await?
+            .0)
     }
 
     /// `env_with_path_and_split` computed fresh, which can also name what the `tools = true`

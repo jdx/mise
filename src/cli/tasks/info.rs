@@ -127,7 +127,7 @@ impl TasksInfo {
         if let Some(skip_if) = &task.skip_if {
             info::inline_section("Skip if", skip_if)?;
         }
-        if let Some(mise_env) = &task.mise_env {
+        if let Some(mise_env) = task.mise_env_as_written() {
             info::inline_section("Environment", mise_env)?;
         }
         if let Some(lock) = crate::task::task_lock::describe(task) {
@@ -212,7 +212,7 @@ impl TasksInfo {
             "cache": task.cache.clone().unwrap_or_default(),
             "shell": task.shell,
             "skip_if": task.skip_if,
-            "mise_env": task.mise_env,
+            "mise_env": task.mise_env_as_written(),
             "lock": task.lock,
             "retry": task.retry,
             "quiet": task.quiet,

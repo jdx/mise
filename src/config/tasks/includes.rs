@@ -715,7 +715,7 @@ pub(super) async fn load_tasks_includes(
                     Ok(rendered) => {
                         task.dir_rendered = true;
                         // kept for a `[tasks.<name>]` block that sets `mise_env`
-                        task.raw_dir = Some(dir.as_str().into());
+                        task.set_raw_dir(Some(dir.as_str().into()));
                         rendered
                     }
                     Err(err) => {

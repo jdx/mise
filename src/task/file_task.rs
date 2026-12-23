@@ -1130,7 +1130,7 @@ echo "test"
             Some(TaskConfirm::Message("Are you sure?".to_string()))
         );
         assert_eq!(task.skip_if, Some("test -f done.txt".to_string()));
-        assert_eq!(task.mise_env, Some("test".to_string()));
+        assert_eq!(task.mise_env_as_written(), Some("test"));
 
         assert_eq!(task.vars.0.len(), 1);
         assert_eq!(task.timeout, Some("5m".to_string()));

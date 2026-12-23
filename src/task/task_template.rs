@@ -247,8 +247,8 @@ impl Task {
         }
 
         // mise_env: use template only if local not set
-        if self.mise_env.is_none() {
-            self.mise_env = template.mise_env.clone();
+        if self.mise_env_as_written().is_none() {
+            self.set_mise_env(template.mise_env.clone());
         }
 
         // file: use template only if local not set
