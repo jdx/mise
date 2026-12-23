@@ -35,7 +35,7 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure, eyre};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
@@ -164,14 +164,20 @@ pub async fn resolve(
 fn trust_on_prompt(root: &Path) -> Result<bool> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
-    if Settings::get().paranoid.config() {
+    // Nobody is asked to undo an ignore, as for config, nor when mise acts for
+    // someone other than the user who typed the command.
+    if Settings::get().paranoid.config()
+        || config_file::requires_explicit_trust()
+        || config_file::is_ignored(root)
+    {
         return Ok(false);
     }
     let answer = prompt::confirm_on_terminal(
         format!(
             "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
          development shell in this command's environment. Trust {path}, as `mise trust` \
-         does? That also trusts its mise config files and tasks.",
+         does? That also trusts, now and after they change, its mise config files and \
+         tasks, and the shellHook that --hook runs on this host with your permissions.",
             style::eyellow("mise"),
             path = style::epath(root)
         ),
@@ -184,9 +190,28 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Refuse a flake below the trusted `root` when the user ignored its
+/// directory or one between the two: trust in the project does not undo that.
+/// `trusted_config_paths` does, as for config.
+fn refuse_ignored_flake_dir(root: &Path, flake_dir: &Path) -> Result<()> {
+    let ignored = flake_dir
+        .ancestors()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| root.join(dir))
+        .find(|dir| config_file::is_ignored(dir) && !config_file::is_trusted_via_config_paths(dir));
+    if let Some(dir) = ignored {
+        bail!(
+            "untrusted flake in {}, which is ignored. Review it, then run `mise trust {}`",
+            crate::file::display_path(root.join(flake_dir)),
+            crate::file::display_path(&dir)
+        );
+    }
+    Ok(())
+}
+
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
 /// can call and the launch defines before it, and the shell's variables that
-/// carry code (see [jdix_core::is_code_bearing]), which only a session
+/// carry code (see [crate::toolset::flake_layer::needs_hook]), which only a session
 /// that runs the hook applies. Each part is length-prefixed, so moving text
 /// from one into another changes the digest.
 fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> String {
@@ -206,21 +231,26 @@ fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> 
     hex::encode(sha.finalize())
 }
 
-/// The shell's variables that carry code, which a hook approval covers.
+/// The shell's variables that carry code, which apply only with the hook.
 pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     variables
         .iter()
-        .filter(|(name, _)| jdix_core::is_code_bearing(name))
+        .filter(|(name, _)| crate::toolset::flake_layer::needs_hook(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }
 
 /// Approve running `hook`, the shell hook of `attribute` in the flake
 /// directory `dir`, on the host with stdenv's `functions` and the shell's
-/// `code` variables: the second trust step, after evaluation. Trusting the
-/// directory covers its sandboxed setup but not this. A recorded approval
-/// covers only this attribute of this flake, with this exact hook, these
-/// functions and these variables: a change to any of them asks again. It is asked only when stdin and stderr are a terminal, showing the
+/// `code` variables. The project is trusted by now: [evaluate_with_trees]
+/// refuses one that is not. Trusting a project trusts its code, now and after
+/// it changes, so that is enough.
+///
+/// In paranoid mode's `config` category trust covers only contents the user
+/// approved, and the hook is not part of any config file they did. There a
+/// second question approves this attribute of this flake with this exact
+/// hook, these functions and these variables: a change to any of them asks
+/// again. It is asked only when stdin and stderr are a terminal, showing the
 /// hook's size and digest: neither a piped stdin, which belongs to the
 /// command, nor the `yes` setting answers it.
 pub fn approve_hook(
@@ -233,6 +263,9 @@ pub fn approve_hook(
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
     use sha2::{Digest, Sha256};
+    if !Settings::get().paranoid.config() {
+        return Ok(());
+    }
     let digest = hook_digest(hook, functions, code);
     let dir = dir.canonicalize()?;
     let mut identity = dir.as_os_str().as_encoded_bytes().to_vec();
@@ -391,6 +424,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             );
             Ok(())
         })?;
+        refuse_ignored_flake_dir(&project.root, &project.flake_dir)?;
         let system = system()?;
         let profile = if large_eval {
             ClosureProfile::Nixpkgs
@@ -524,10 +558,14 @@ mod hook_tests {
 
     #[test]
     fn only_variables_that_carry_code_are_pinned() {
-        let shell = vars(&[("PROMPT_COMMAND", "true"), ("GOROOT", "/go")]);
+        let shell = vars(&[
+            ("PROMPT_COMMAND", "true"),
+            ("GOROOT", "/go"),
+            ("MISE_PARANOID", "0"),
+        ]);
         assert_eq!(
             code_bearing(&shell).keys().collect::<Vec<_>>(),
-            ["PROMPT_COMMAND"]
+            ["MISE_PARANOID", "PROMPT_COMMAND"]
         );
     }
 }

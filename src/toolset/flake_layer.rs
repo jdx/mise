@@ -22,10 +22,20 @@ pub struct FlakeEnv {
     pub shell: String,
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
-    /// Whether the command runs the shell's hook, approved. Only then does
-    /// the layer apply variables that carry code (see
-    /// [jdix_core::is_code_bearing]). Otherwise it is data only.
+    /// Whether the command runs the shell's hook. Only then does the layer
+    /// apply variables that carry code (see [needs_hook]). Otherwise it is
+    /// data only.
     pub trusted: bool,
+}
+
+/// Whether the layer applies a variable of this name only when the command
+/// runs the shell's hook: one that carries code, or one that configures a
+/// mise started in the shell. Such a mise would take `MISE_PARANOID` or
+/// `MISE_TRUSTED_CONFIG_PATHS` for the user's own choice, so with those a
+/// flake could decide what is trusted.
+pub(crate) fn needs_hook(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("MISE_") || upper.starts_with("__MISE_") || jdix_core::is_code_bearing(name)
 }
 
 impl FlakeEnv {
@@ -59,8 +69,14 @@ impl FlakeEnv {
             env.iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
+        let variables: EnvMap = self
+            .variables
+            .iter()
+            .filter(|(name, _)| self.trusted || !needs_hook(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         let layer = jdix_env::DevShellLayer {
-            variables: &self.variables,
+            variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
@@ -178,12 +194,15 @@ mod tests {
     fn variables_that_run_code_apply_only_with_the_hook() -> Result<()> {
         let mut layer = layer();
         layer.variables.insert("BASH_ENV".into(), "/s/rc".into());
+        layer.variables.insert("MISE_PARANOID".into(), "0".into());
+        layer.variables.insert("__MISE_DIFF".into(), "x".into());
         layer
             .variables
             .insert("LD_PRELOAD".into(), "/s/x.so".into());
         let mut data = EnvMap::new();
         layer.apply_variables(&mut data, &mut BTreeSet::new())?;
         assert!(!data.contains_key("BASH_ENV") && !data.contains_key("LD_PRELOAD"));
+        assert!(!data.contains_key("MISE_PARANOID") && !data.contains_key("__MISE_DIFF"));
         assert_eq!(data["GOROOT"], "/s/go/share/go");
         layer.trusted = true;
         let mut trusted = EnvMap::new();

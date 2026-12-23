@@ -249,6 +249,23 @@ project's link to global config are never followed, trusted or not; write
 global config with `-g`. A global config file that links into a dotfiles
 checkout is written through.
 
+### Nix flakes {#flakes}
+
+A local flake needs the same trust as a config: trust in the root of its Git
+worktree, or in the flake's own directory outside Git. That covers every flake
+in the worktree except one in a directory you ignored with
+`mise trust --ignore`. Trust a worktree inherits counts here too, so a linked
+worktree with somebody else's branch is trusted when the main checkout is.
+
+A trusted flake's `shellHook` runs only when you pass `--hook`, as in
+`mise exec --flake --hook -- <command>`. It runs on your machine with your
+permissions, and mise does not ask again when it changes.
+[`mise exec` implies trust](#implicit-trust) in the config it loads, so in a
+repository with a mise config that command trusts the project and runs the hook.
+Without `--hook`, mise leaves out variables that can run code, such as
+`BASH_ENV`, and variables that configure mise, such as `MISE_PARANOID`. In
+paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
+
 ### Typed in a terminal
 
 Outside the commands that imply trust, typing any other mise command, such as `mise ls`

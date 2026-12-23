@@ -58,7 +58,7 @@ pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;
-mod flake_layer;
+pub(crate) mod flake_layer;
 mod helpers;
 mod install_options;
 pub mod install_state;

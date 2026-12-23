@@ -59,8 +59,9 @@ impl FlakeLayer {
 /// Evaluate the selected shell, realize its inputs as `mise nix dev`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
-/// With `hook` and a shell that has one, the command runs the hook after
-/// [super::super::approve_hook] and the layer applies every variable.
+/// With `hook` and a shell that has one, the command runs the hook, which in
+/// paranoid mode needs [super::super::approve_hook], and the layer applies
+/// every variable.
 /// Otherwise the layer is data only, and variables that carry code are left
 /// out and reported.
 pub async fn prepare_layer(
@@ -111,16 +112,21 @@ pub async fn prepare_layer(
             if !env.dropped.is_empty() {
                 debug!("flake shell variables left out: {}", env.dropped.join(", "));
             }
-            let code = env.code_bearing();
-            // Only an approved hook that runs lets code through. Without a
-            // hook, --hook approves nothing.
+            let code: Vec<&str> = env
+                .variables
+                .keys()
+                .map(String::as_str)
+                .filter(|name| crate::toolset::flake_layer::needs_hook(name))
+                .collect();
+            // Only a hook that runs lets code through. Without a hook, --hook
+            // allows nothing.
             let runs_hook = hook && env.hook.is_some();
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
             if !runs_hook && !code.is_empty() {
                 warn!(
-                    "flake shell {} sets variables that run code, applied only with --hook: {}",
+                    "flake shell {} sets variables that run code or configure mise, applied only with --hook: {}",
                     closure.attribute,
                     code.join(", ")
                 );

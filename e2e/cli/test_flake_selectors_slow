@@ -3,8 +3,8 @@
 # `--flake` adds a flake's development shell to one command's environment,
 # as its top layer: above the inherited environment, every tool, [env] and a
 # task's own variables. Setup runs in a sandbox and only its exports reach
-# the command. The hook runs only with --hook, after its exact text is
-# approved on a terminal, and then it is the top layer. Variables that run
+# the command. The hook runs only with --hook, in a trusted project, and then
+# it is the top layer. Paranoid mode asks to approve its exact text first. Variables that run
 # code apply only with --hook. An untrusted flake named on the command line
 # asks on a terminal and fails without one.
 detect_platform
@@ -33,7 +33,7 @@ cd project
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 # The default shell also sets a variable that runs code (PAGER), and its
 # hook calls a stdenv function and exports over the shell's MIXED.
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
 grep -q flake-pager flake.nix
 git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
@@ -98,32 +98,67 @@ assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
 assert_fail "mise x --flake -- printenv PAGER"
 assert_contains "mise x --flake -- true 2>&1" "applied only with --hook:"
 assert_contains "mise x --flake -- true 2>&1" "PAGER"
+# So are variables that would configure a mise started in the shell.
+assert_fail "mise x --flake -- printenv MISE_PARANOID"
+assert_contains "mise x --flake -- true 2>&1" "MISE_PARANOID"
 
-# The hook never runs without --hook. Trusting the project does not approve
-# it, and neither does the yes setting: that is asked on a terminal, and
-# fails without one.
+# The hook never runs without --hook, nor in a project that is not trusted.
 assert_fail "test -e hook-ran"
-assert_fail_contains "mise x --flake --hook -- true </dev/null" "shellHook"
+mise trust --untrust .
+assert_fail_contains "MISE_YES=0 mise x --flake --hook -- true </dev/null" "untrusted flake project"
 assert_fail "test -e hook-ran"
-# Nor does a piped stdin, even with stderr on a terminal.
-assert_fail_contains "$(piped_yes_on_tty "mise x --flake --hook -- true")" "is not approved"
+# An ignored project stays refused.
+mise trust --ignore .
+assert_fail_contains "mise x --flake --hook -- true </dev/null" "untrusted flake project"
+# Nobody is asked to undo the ignore on a terminal.
+assert_fail_contains "$(yes_on_tty "mise x --flake --hook -- true")" "untrusted flake project"
 assert_fail "test -e hook-ran"
-# Nor does a CI step with a terminal. (In CI, mise trusts the project's
-# config without asking, so only the hook is asked about there.)
-assert_fail_contains "$(yes_on_tty "env CI=1 mise x --flake --hook -- true")" "is not approved"
+mise trust .
+# Trust in the project does not cover an ignored flake below it.
+mkdir -p vendored/sub
+cp flake.nix flake.lock vendored/sub
+git add vendored
+mise trust --ignore vendored
+assert_fail_contains "mise x --flake=./vendored/sub --hook -- true </dev/null" "which is ignored"
+assert_fail_contains "mise nix eval ./vendored/sub </dev/null" "which is ignored"
 assert_fail "test -e hook-ran"
+mise trust --untrust vendored
+git rm -rqf vendored
+# Paranoid mode's config category binds trust to contents, and approving
+# mise.toml approves no hook: that is asked on a terminal, and neither the yes
+# setting nor a piped stdin answers.
+cat >mise.toml <<'TOML'
+[env]
+UNRELATED = "1"
+TOML
+paranoid="env MISE_PARANOID=config"
+$paranoid mise trust mise.toml
+assert_fail_contains "$paranoid mise x --flake --hook -- true </dev/null" "is not approved"
+assert_fail_contains "$(piped_yes_on_tty "$paranoid mise x --flake --hook -- true")" "is not approved"
+assert_fail_contains "$(yes_on_tty "env CI=1 MISE_PARANOID=config mise x --flake --hook -- true")" "is not approved"
+assert_fail "test -e hook-ran"
+assert_succeed "$(yes_on_tty "$paranoid mise x --flake --hook -- true")"
+assert_succeed "test -e hook-ran"
+rm hook-ran
+# The approval is recorded for that text only.
+assert "$paranoid mise x --flake --hook -- printenv MIXED </dev/null" "hook"
+rm hook-ran
+sed -i.bak 's/MIXED=hook/MIXED=changed/' flake.nix
+rm flake.nix.bak
+assert_fail_contains "$paranoid mise x --flake --hook -- printenv MIXED </dev/null" "is not approved"
+assert_fail "test -e hook-ran"
+# Outside it, trust in the project is enough, also after the hook changed.
+assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "changed"
+git checkout -q flake.nix
+rm hook-ran mise.toml
 # --hook never gets the command's secrets.
 assert_fail_contains "mise x --flake --hook --secrets=TOKEN -- true" "--hook cannot be combined with --secrets"
-# Approved, it runs on the host after stdenv's functions are defined, and
+# It runs on the host after stdenv's functions are defined, and
 # what it exports and the shell's PAGER reach the command.
-assert_succeed "$(yes_on_tty "mise x --flake --hook -- true")"
-assert_succeed "test -e hook-ran"
 assert "mise x --flake --hook -- printenv MIXED" "hook"
 assert_succeed "test -e hook-ran"
 assert "mise x --flake --hook -- printenv HOOK_SEARCH" "$PWD/from-hook"
 assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
-# The approval is recorded.
-assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
 # A mise run inside the hook refuses task secrets, as in mise's own hooks;
 # the command after it is not marked.
 assert "mise x --flake --hook -- printenv __MISE_SECRETS_DENIED" ""
