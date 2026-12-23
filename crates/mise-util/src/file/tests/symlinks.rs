@@ -1128,6 +1128,23 @@ fn test_retype_symlink_follows_a_target_written_after_the_link() {
     assert_eq!(fs::read_link(&link).unwrap().to_str(), Some("later"));
 }
 
+#[cfg(windows)]
+#[test]
+fn test_retype_symlink_leaves_nothing_beside_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let dir = root.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    let link = dir.join("link");
+    restore_symlink(Path::new("target"), &link).unwrap();
+    fs::create_dir(dir.join("target")).unwrap();
+    retype_symlink(&link).unwrap();
+    assert!(fs::read_dir(&link).is_ok());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
+
 /// History records what `read_link` returns: the junction fallback is only
 /// usable if a junction reads back as the target it was made with.
 #[cfg(windows)]

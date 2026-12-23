@@ -1523,8 +1523,12 @@ fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Resu
     if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
         return Ok(());
     }
-    if !same_object(&current, &step.pending.object)
-        || live_permissions(&step.path)? != step.desired_mode
+    // retyping a link removes it before creating it again
+    let lost_link =
+        current.is_none() && matches!(&step.pending.object, Some((mode, _)) if mode == "120000");
+    if !lost_link
+        && (!same_object(&current, &step.pending.object)
+            || live_permissions(&step.path)? != step.desired_mode)
     {
         bail!(
             "{} changed during recovery; left untouched",

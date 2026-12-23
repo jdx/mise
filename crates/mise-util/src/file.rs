@@ -1678,14 +1678,31 @@ pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
 
 /// Recreates the link at `link` when its kind no longer suits its target: one written before
 /// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
-/// anything else, a missing target included.
+/// anything else, a missing target included. The replacement is made beside the link first, so
+/// a failure to create it leaves the old link in place.
 #[cfg(windows)]
 pub fn retype_symlink(link: &Path) -> Result<()> {
     if symlink_needs_retype(link) {
         let target = fs::read_link(link)
             .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
-        remove_symlink_or_junction(link)?;
-        restore_symlink(&target, link)?;
+        let mut name = std::ffi::OsString::from(".");
+        name.push(link.file_name().unwrap_or_default());
+        name.push(format!(".mise-retype-{}", std::process::id()));
+        let staged = link.with_file_name(name);
+        restore_symlink(&target, &staged)?;
+        let replaced = (|| {
+            // removing opens the path again: keep a link that has changed since
+            if fs::read_link(link).ok().as_ref() != Some(&target) {
+                bail!("link changed while being recreated: {}", display_path(link));
+            }
+            remove_symlink_or_junction(link)?;
+            fs::rename(&staged, link)
+                .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
+        })();
+        if replaced.is_err() {
+            let _ = remove_symlink_or_junction(&staged);
+        }
+        replaced?;
     }
     Ok(())
 }

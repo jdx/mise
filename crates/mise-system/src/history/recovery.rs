@@ -27,6 +27,7 @@ fn recover_entries(
 ) -> Result<()> {
     let mut failures = vec![];
     let mut blocked: Vec<&Path> = vec![];
+    let mut links: Vec<&Path> = vec![];
     for (seq, entry) in journal.iter().enumerate().rev() {
         let JournalEntry::PathChanged { path, prior, .. } = entry else {
             continue;
@@ -49,6 +50,17 @@ fn recover_entries(
         }
         if let Err(error) = recover_path(state_dir, path, prior, after) {
             blocked.push(path);
+            failures.push(format!(
+                "{}: {error:#}",
+                mise_util::file::display_path(path)
+            ));
+        } else if matches!(prior, PathSnapshot::Symlink { .. }) {
+            links.push(path);
+        }
+    }
+    // a link restored before what it points at was given the wrong kind
+    for path in links {
+        if let Err(error) = mise_util::file::retype_symlink(path) {
             failures.push(format!(
                 "{}: {error:#}",
                 mise_util::file::display_path(path)
@@ -83,6 +95,13 @@ fn recover_path(
         return Ok(());
     }
     let Some(after) = after else {
+        // a link that is gone holds nothing to lose, and retyping one removes
+        // it before creating it again: put it back
+        if matches!(prior, PathSnapshot::Symlink { .. })
+            && PathState::observe(path) == PathState::Missing
+        {
+            return restore(state_dir, path, prior);
+        }
         bail!("write completion was not recorded; inspect the live file before retrying recovery");
     };
     if PathState::observe(path) != *after {
@@ -532,6 +551,20 @@ mod tests {
         std::fs::write(&path, b"first result")?;
         assert!(recover(&root, &journal).is_err());
         assert_eq!(std::fs::read(&path)?, b"first result");
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_lost_before_completion_was_recorded_is_put_back() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        // macOS reaches its temporary directory through a link, which recovery refuses
+        let root = std::fs::canonicalize(temp.path())?;
+        let link = root.join("link");
+        let dest = std::path::PathBuf::from("target");
+        let mut journal = change(&link, PathSnapshot::Symlink { dest: dest.clone() });
+        journal.truncate(1);
+        recover(&root, &journal)?;
+        assert_eq!(std::fs::read_link(&link)?, dest);
         Ok(())
     }
 }

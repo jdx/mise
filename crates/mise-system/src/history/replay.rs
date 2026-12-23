@@ -808,14 +808,23 @@ async fn apply_steps(
 /// Gives the links among `paths` the kind of what they now point at. Windows
 /// decides between a file and a directory link when the link is created.
 pub(crate) fn retype_links(paths: &[PathBuf]) -> Result<()> {
-    for path in paths {
-        if file::symlink_needs_retype(path) {
-            // the link is removed and created again: journaled like any
-            // write, so an interrupted run can put it back
-            let pending =
-                journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
-            file::retype_symlink(path)?;
-            journal::commit_changes(pending);
+    // one link may lead through another that only now gets its kind, so go
+    // again while anything changes
+    for _ in paths {
+        let mut changed = false;
+        for path in paths {
+            if file::symlink_needs_retype(path) {
+                // the link is removed and created again: journaled like any
+                // write, so recovery can put it back
+                let pending =
+                    journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
+                file::retype_symlink(path)?;
+                journal::commit_changes(pending);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     Ok(())
