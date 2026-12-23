@@ -57,15 +57,28 @@ pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()
 /// A request's options with different spellings of the same install made equal.
 fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
     let mut options = request.options();
-    if request.ba().full_without_opts() == "core:rust" {
+    if is_core_rust(request) {
         crate::plugins::core::rust::canonicalize_list_options(&mut options);
     }
     options
 }
 
-/// Options whose values an error may print. Any other value can hold a
+fn is_core_rust(request: &ToolRequest) -> bool {
+    request.ba().full_without_opts() == "core:rust"
+}
+
+/// Whether an error may print an option's value. Anything else can hold a
 /// credential that redaction would not recognize, so only its name is shown.
-const PRINTABLE_OPTION_KEYS: &[&str] = &["components", "profile", "targets"];
+/// Plugins give their own meaning to option names, so this covers core Rust only.
+fn is_printable_option(request: &ToolRequest, key: &str, value: &toml::Value) -> bool {
+    is_core_rust(request)
+        && matches!(key, "components" | "profile" | "targets")
+        && match value {
+            toml::Value::String(_) => true,
+            toml::Value::Array(items) => items.iter().all(toml::Value::is_str),
+            _ => false,
+        }
+}
 
 /// Lists each option the two requests disagree on and where each one is from.
 fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String {
@@ -86,7 +99,7 @@ fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String
     for key in keys {
         for (request, table) in [(first, &first_written), (second, &second_written)] {
             let value = match table.get(key) {
-                Some(value) if PRINTABLE_OPTION_KEYS.contains(&key.as_str()) => {
+                Some(value) if is_printable_option(request, key, value) => {
                     format!("{key} = {}", redact_output_in_arg(&value.to_string()))
                 }
                 Some(_) => format!("{key} is set"),
@@ -348,6 +361,38 @@ mod tests {
         );
         assert!(err.contains("npm_args is set (/tmp/second.toml)"), "{err}");
         assert!(!err.contains("123456") && !err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn option_conflict_hides_nested_and_plugin_defined_values() {
+        let plugin_request = |options: &str, source: &str| {
+            ToolRequest::new_with_options(
+                Arc::new(BackendArg::new(
+                    "tiny".to_string(),
+                    Some("asdf:tiny".to_string()),
+                )),
+                "1.0.0",
+                toml::from_str(options).unwrap(),
+                ToolSource::MiseToml(source.into()),
+            )
+            .unwrap()
+        };
+        for requests in [
+            [
+                rust_request(r#"profile = { api_token = "hunter2" }"#, "/tmp/first.toml"),
+                rust_request(r#"profile = "minimal""#, "/tmp/second.toml"),
+            ],
+            [
+                plugin_request(r#"components = "hunter2""#, "/tmp/first.toml"),
+                plugin_request(r#"components = "other""#, "/tmp/second.toml"),
+            ],
+        ] {
+            let err = ensure_compatible_install_requests(&requests)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is set (/tmp/first.toml)"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
     }
 
     #[test]
