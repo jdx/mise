@@ -1,8 +1,9 @@
 use super::config_file::{config_root::config_root, saved_configs};
 use super::monorepo::monorepo_lockfile_root_from_dir;
 use super::settings::{Settings, SettingsExt};
+use crate::args::BackendArg;
 use crate::file::display_path;
-use crate::toolset::{ToolVersion, Toolset};
+use crate::toolset::{ToolSource, ToolVersion, Toolset};
 use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
 use itertools::Itertools;
@@ -122,6 +123,11 @@ pub async fn saved_configs_elsewhere(config: &Arc<Config>) -> Result<Vec<PathBuf
 /// environment of the file, which `-E` may have activated for this run only.
 pub fn lock_command(path: &Path) -> String {
     let env = lockfile::extract_env_from_config_path(path)
+        // Naming the environment of a file that loads without it would activate
+        // that environment for the rest of the project.
+        .filter(|_| {
+            !super::discovery::is_conf_d_file(path) || crate::env::env_conf_d_in(&config_root(path))
+        })
         .map(|env| format!(" -E {env}"))
         .unwrap_or_default();
     format!("mise -C {}{env} lock", display_path(config_root(path)))
@@ -131,32 +137,48 @@ pub fn lock_command(path: &Path) -> String {
 /// would get another backend here than there. A short name resolves against the
 /// config this command loaded, so a lockfile generated here would record the
 /// wrong one. It is left alone, with a warning.
+///
+/// The config's own tools are compared by alias, which needs nothing resolved.
+/// `tools` is everything being locked, such as task tools too, once resolved.
 pub async fn leave_other_backends_lockfile(
     config: &Config,
     view: &Arc<Config>,
     path: &Path,
     lockfile_path: &Path,
+    tools: &[(BackendArg, ToolVersion)],
 ) -> Result<bool> {
-    let lockfile = lockfile::Lockfile::read(lockfile_path)?;
+    let alias = |config: &Config, short: &str| {
+        (
+            config
+                .all_aliases
+                .get(short)
+                .and_then(|alias| alias.backend.clone()),
+            config.repo_urls.get(short).cloned(),
+        )
+    };
+    let aliased_differently = |ba: &BackendArg| alias(config, &ba.short) != alias(view, &ba.short);
     let requests = view.get_tool_request_set().await?;
-    let differs = requests.tools.iter().any(|(ba, requests)| {
-        let alias = |config: &Config| {
-            (
-                config
-                    .all_aliases
-                    .get(&ba.short)
-                    .and_then(|alias| alias.backend.clone()),
-                config.repo_urls.get(&ba.short).cloned(),
-            )
-        };
-        alias(config) != alias(view)
-            // Such as a backend the registry has since moved the tool from.
-            || requests.iter().any(|request| {
-                lockfile
-                    .locked_backend(&ba.short, Some(&request.version()))
-                    .is_some_and(|locked| locked != request.ba().stored_full())
-            })
+    // Only what this lockfile holds counts, not a global tool, say.
+    let locked_here = |source: &ToolSource| {
+        lockfile::lockfile_path_for_tool_source(view, source)
+            .is_some_and(|(path, _)| lockfile::same_file_path(&path, lockfile_path))
+    };
+    let mut differs = requests.tools.iter().any(|(ba, requests)| {
+        aliased_differently(ba) && requests.iter().any(|request| locked_here(request.source()))
     });
+    if !differs && !tools.is_empty() {
+        let lockfile = lockfile::Lockfile::read(lockfile_path)?;
+        differs = tools.iter().any(|(ba, tv)| {
+            aliased_differently(ba)
+                // Such as a backend the registry has since moved the tool from.
+                || lockfile
+                    .locked_backend(&ba.short, Some(&tv.version))
+                    .is_some_and(|locked| {
+                        locked != tv.ba().stored_full()
+                            && tv.ba().locked_backend_serves_registry_version(&locked)
+                    })
+        });
+    }
     if differs {
         warn!(
             "not updating {}: its tools resolve to other backends here, run `{}`",
@@ -172,24 +194,49 @@ pub async fn leave_other_backends_lockfile(
 /// with a warning when there is one to go stale.
 ///
 /// The name alone does not say: a `conf.d` file loads whatever it is called
-/// unless `env_conf_d` is on.
+/// unless `env_conf_d` is on, and the project may set that differently. One that
+/// loads anyway still shares its lockfile with the environment's own config,
+/// whose tools a run without the environment would drop.
 pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let Some(env) = lockfile::extract_env_from_config_path(path)
         .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
     else {
         return Ok(false);
     };
-    if super::loads_from_own_root(path).await? {
-        return Ok(false);
-    }
     let root = config_root(path);
+    let conf_d = super::discovery::is_conf_d_file(path);
+    let on_there = conf_d && crate::env::env_conf_d_in(&root);
+    let loads_here = super::loads_from_own_root(path).await?;
     let monorepo_root = monorepo_lockfile_root_from_dir(&root);
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
+    let env_config = conf_d
+        .then(|| {
+            super::discovery::config_files_in_dir_for_any_env(&root)
+                .into_iter()
+                .find(|file| {
+                    !super::discovery::is_conf_d_file(file)
+                        && lockfile::extract_env_from_config_path(file).as_ref() == Some(&env)
+                        && lockfile::same_file_path(
+                            &lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0,
+                            &lockfile_path,
+                        )
+                })
+        })
+        .flatten();
+    if loads_here && !on_there && env_config.is_none() {
+        return Ok(false);
+    }
     if lockfile_path.exists() {
+        let reason = if conf_d && !on_there && env_config.is_none() {
+            "`env_conf_d` is on here but not there".to_string()
+        } else {
+            format!("the {env} environment is not active")
+        };
         warn!(
-            "not updating {}: the {env} environment is not active, run `{}`",
+            "not updating {}: {reason}, run `{}`",
             display_path(&lockfile_path),
-            lock_command(path)
+            // The environment's own config needs it named, whatever `path` does.
+            lock_command(env_config.as_deref().unwrap_or(path))
         );
     }
     Ok(true)
@@ -209,7 +256,17 @@ async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
             Ok(Some(view)) => view,
             Ok(None) => continue,
             Err(err) => {
-                debug!("failed to see from {}: {err:#}", display_path(&path));
+                let monorepo_root = monorepo_lockfile_root_from_dir(&config_root(&path));
+                let (lockfile_path, _) =
+                    lockfile::lockfile_path_for_config(&path, monorepo_root.as_deref());
+                if lockfile_path.exists() {
+                    warn!(
+                        "not updating {}: lockfiles are disabled here, and its project \
+                         could not be read: {err:#}, run `{}`",
+                        display_path(&lockfile_path),
+                        lock_command(&path)
+                    );
+                }
                 continue;
             }
         };

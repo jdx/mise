@@ -72,6 +72,30 @@ assert_succeed "mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0"
 assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
 assert_contains "MISE_ENV_CONF_D=1 mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1" "the prod environment is not active"
 assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Without `env_conf_d` the fragment needs no environment, so the command names none.
+mkdir ../nolock
+printf '[settings]\nlockfile = false\n' >../nolock/mise.toml
+cd ../nolock || exit 1
+out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "lockfiles are disabled here"
+assert_not_contains "echo '$out'" "-E prod"
+cd ../elsewhere || exit 1
+# The environment's own config shares that lockfile, and its tools would be
+# dropped without the environment.
+mkdir -p ../shared/.mise/conf.d
+printf '[tools]\ntiny = "1.0.0"\n' >../shared/.mise/conf.d/mise.prod.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../shared/.mise/config.prod.toml
+touch ../shared/.mise/mise.prod.lock
+out="$(mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "-E prod lock"
+assert_not_contains "cat ../shared/.mise/mise.prod.lock" 'version = "1.1.0"'
+# The project's own `.miserc.toml` turns it on, which only a run there reads.
+printf 'env_conf_d = true\n' >../frag/.miserc.toml
+out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "-E prod lock"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
 
 # A short name that means another backend here than there is not guessed at.
 mkdir -p ../backends ../aliased
@@ -84,6 +108,23 @@ printf '[tool_alias]\ndummy = "asdf:mise-plugins/mise-tiny"\n' >../aliased/mise.
 cd ../aliased || exit 1
 assert_contains "mise use --path ../backends/mise.toml tiny@1.0.0 2>&1" "resolve to other backends here"
 assert_contains "cat ../backends/mise.lock" 'version = "1.1.0"'
+# An alias for a tool that only the global config declares changes nothing there.
+printf '[tools]\ndummy = "1.0.0"\n' >../global.toml
+mkdir ../onlytiny
+printf '[tools]\ntiny = "1.0.0"\n' >../onlytiny/mise.toml
+touch ../onlytiny/mise.lock
+assert_succeed "MISE_GLOBAL_CONFIG_FILE=$PWD/../global.toml mise use --path ../onlytiny/mise.toml tiny@1.1.0"
+assert_contains "cat ../onlytiny/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+# Nor is one that only a task uses.
+mkdir ../tasktools
+printf '[tools]\ntiny = "1.0.0"\n\n[tasks.t]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >../tasktools/mise.toml
+touch ../tasktools/mise.lock
+assert_succeed "mise use --path ../tasktools/mise.toml tiny@1.1.0"
+assert_contains "cat ../tasktools/mise.lock" "[[tools.dummy]]"
+cd ../aliased || exit 1
+assert_contains "mise use --path ../tasktools/mise.toml tiny@1.0.0 2>&1" "resolve to other backends here"
+assert_contains "cat ../tasktools/mise.lock" 'version = "1.1.0"'
 cd ../elsewhere || exit 1
 
 # A config below the current directory.
@@ -128,6 +169,14 @@ assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
 # The command names the environment of the file, which `-E` set for this run only.
 touch ../plain/mise.prod.lock
 assert_contains "mise -E prod use --path ../plain/mise.prod.toml tiny@2.0.0 2>&1" "plain -E prod lock"
+# A project that cannot be read is named too.
+mkdir ../unreadable
+printf '[tools]\ntiny = "1.0.0"\n' >../unreadable/mise.toml
+printf '[tools\n' >../unreadable/mise.local.toml
+touch ../unreadable/mise.lock
+out="$(mise use --path ../unreadable/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "could not be read"
+assert_contains "echo '$out'" "unreadable lock"
 # Nothing to say about a project that turns them off too.
 assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
 

@@ -121,6 +121,13 @@ pub(crate) fn env_conf_d_default() -> bool {
     *DEFAULT
 }
 
+/// [`env_conf_d`] as a run from `dir` would resolve it.
+pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
+    MISE_ENV_CONF_D
+        .or_else(|| miserc::env_conf_d_in(dir))
+        .unwrap_or_else(env_conf_d_default)
+}
+
 /// [`env_conf_d_setting`] for the global and system config directories, which
 /// ignores project `.miserc.toml` files: those load without trust and must not
 /// change which global fragments load, such as one that turns `paranoid` on.

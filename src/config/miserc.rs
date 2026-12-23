@@ -141,6 +141,17 @@ pub(crate) fn get_env_conf_d() -> Option<bool> {
     get().env_conf_d
 }
 
+/// The env_conf_d value a run from `dir` would read from miserc files, which
+/// may differ from this run's.
+pub(crate) fn env_conf_d_in(dir: &Path) -> Option<bool> {
+    if super::Settings::no_config() {
+        return None;
+    }
+    let settings = load_miserc_files(find_miserc_files(Some(dir))).unwrap_or_default();
+    let _ = take_tera_accessed_files();
+    settings.env_conf_d
+}
+
 /// Get the ceiling_paths value from miserc, if set.
 pub(crate) fn get_ceiling_paths() -> Option<&'static BTreeSet<PathBuf>> {
     get().ceiling_paths.as_ref()
@@ -463,7 +474,7 @@ fn load_miserc_settings() -> Result<MisercSettings> {
     if super::Settings::no_config() {
         return Ok(MisercSettings::default());
     }
-    load_miserc_files(find_miserc_files())
+    load_miserc_files(find_miserc_files(std::env::current_dir().ok().as_deref()))
 }
 
 fn load_miserc_files(files: Vec<PathBuf>) -> Result<MisercSettings> {
@@ -795,14 +806,15 @@ fn merge_settings(target: &mut MisercSettings, source: MisercSettings) {
     }
 }
 
-/// Find all miserc.toml files in order of precedence (highest first).
-fn find_miserc_files() -> Vec<PathBuf> {
+/// Find all miserc.toml files a run from `cwd` reads, in order of precedence
+/// (highest first).
+fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let ceiling_paths = env_ceiling_paths();
 
     // Local overrides precede shared settings at each directory level.
-    // Use raw std::env to avoid depending on our lazy statics
-    if let Ok(cwd) = std::env::current_dir() {
+    // Callers pass a raw std::env directory to avoid depending on our lazy statics
+    if let Some(cwd) = cwd {
         // Walk up the directory tree, but stop at home or root
         let home: &Path = &dirs::HOME;
         for dir in cwd.ancestors() {

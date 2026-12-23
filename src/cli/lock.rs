@@ -1061,7 +1061,7 @@ impl Lock {
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
         }
-        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
+        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, None)
             .await
     }
 
@@ -1121,7 +1121,7 @@ impl Lock {
         mode: LockfileUpdateMode,
     ) -> Result<()> {
         Self::after_install(None)
-            .run_with_installed(Some(installed), mode, config.clone())
+            .run_with_installed(Some(installed), mode, config.clone(), None)
             .await?;
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
@@ -1157,12 +1157,15 @@ impl Lock {
         }
         let (lockfile_path, _) =
             lockfile::lockfile_path_for_config(path, view.monorepo_lockfile_root().as_deref());
-        if crate::config::leave_other_backends_lockfile(config, &view, path, &lockfile_path).await?
+        // Checked before anything resolves, and again for every tool being
+        // locked once they are known.
+        if crate::config::leave_other_backends_lockfile(config, &view, path, &lockfile_path, &[])
+            .await?
         {
             return Ok(());
         }
         Self::after_install(Some(BTreeSet::from([lockfile_path])))
-            .run_with_installed(Some(installed), mode, view)
+            .run_with_installed(Some(installed), mode, view, Some((config, path)))
             .await
     }
 
@@ -1192,6 +1195,9 @@ impl Lock {
         installed: Option<&[crate::toolset::ToolVersion]>,
         mode: LockfileUpdateMode,
         config: Arc<Config>,
+        // The config this command loaded and the file it edited, when `config`
+        // is that file's project seen from elsewhere.
+        elsewhere: Option<(&Arc<Config>, &Path)>,
     ) -> Result<()> {
         lockfile::suppress_outdated_lockfile_warning(&config);
         if self.upgrade && !self.tool.is_empty() {
@@ -1366,6 +1372,21 @@ impl Lock {
         // resolve just like a config-level tool, and a later failure must not leave
         // earlier environment/local/monorepo lockfiles partially updated.
         let prepared_targets = self.prepare_targets(&run).await?;
+        if let Some((invocation, path)) = elsewhere {
+            for target in &prepared_targets {
+                if crate::config::leave_other_backends_lockfile(
+                    invocation,
+                    &config,
+                    path,
+                    &target.lockfile_path,
+                    &target.tools,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+        }
         if generate && installed.is_none() {
             self.reject_unconfigured_tool_args(&run, &prepared_targets)?;
         }
