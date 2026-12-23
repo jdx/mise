@@ -146,25 +146,40 @@ pub(crate) mod templating;
 pub mod unapply;
 pub mod user_services;
 
+/// A `[bootstrap.plugins]` entry and the config file that declares it.
+#[derive(Debug, Clone)]
+pub struct DeclaredPlugin {
+    pub url: String,
+    pub version: Option<PluginVersion>,
+    pub config: PathBuf,
+}
+
+/// The source of each `[bootstrap.plugins]` entry.
 pub fn plugins_from_config(config: &Config) -> IndexMap<String, String> {
     plugin_declarations_from_config(config)
         .into_iter()
-        .map(|(name, (url, _))| (name, url))
+        .map(|(name, declared)| (name, declared.url))
         .collect()
 }
 
-/// `[bootstrap.plugins]`, each with the config file its entry comes from.
-pub fn plugin_declarations_from_config(config: &Config) -> IndexMap<String, (String, PathBuf)> {
+pub fn plugin_declarations_from_config(config: &Config) -> IndexMap<String, DeclaredPlugin> {
     let mut plugins = IndexMap::new();
     for cf in config.config_files().values().rev() {
         if let Some(bootstrap) = cf.bootstrap_config() {
-            for (name, url) in bootstrap.plugins {
-                plugins.insert(name, (url, cf.get_path().to_path_buf()));
+            for (name, plugin) in bootstrap.plugins {
+                let declared = DeclaredPlugin {
+                    url: plugin.url,
+                    version: plugin.version,
+                    config: cf.get_path().to_path_buf(),
+                };
+                plugins.insert(name, declared);
             }
         }
     }
     plugins
 }
+
+pub use mise_config::bootstrap::PluginVersion;
 
 pub use mise_config::dotfiles::DotfilesTomlConfig;
 

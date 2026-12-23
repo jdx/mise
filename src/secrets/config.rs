@@ -216,12 +216,9 @@ pub(crate) async fn select_for_task_ungated(
     ctx_builder: &TaskContextBuilder,
     task: &Task,
 ) -> Result<SourceSelection> {
-    let hierarchy = match task.cf(config) {
-        Some(task_cf) if task.cf.is_some() => {
-            ctx_builder.task_config_files(config, task, task_cf).await?
-        }
-        _ => None,
-    };
+    let hierarchy = ctx_builder
+        .task_config_files(config, task, task.cf.as_ref())
+        .await?;
     if let Some(files) = &hierarchy {
         return select(&config_inputs(files.iter()));
     }

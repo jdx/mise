@@ -260,7 +260,13 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// The `cwd` and `vars` this file's templates render with, instead of those
     /// of the current directory. For a file loaded to see another directory's
     /// config. Only the first call takes effect.
-    fn set_template_view(&self, _cwd: &Path, _vars: &IndexMap<String, String>) {}
+    fn set_template_view(
+        &self,
+        _cwd: &Path,
+        _vars: &IndexMap<String, String>,
+        _envs: Option<&crate::env::TaskEnvironments>,
+    ) {
+    }
     /// The resolved `[env]` that the tool templates of a file given
     /// [`Self::set_template_view`] render with. Only the first call takes effect.
     fn set_template_env(&self, _env: &EnvResults) {}
@@ -755,7 +761,8 @@ pub(super) async fn parse_detected(
     }
 }
 
-/// Whether a tool version string only takes effect once the config is trusted.
+/// Whether a tool version string only takes effect once the config is trusted, whichever tool
+/// it is for. A config is checked with [`tool_version_requires_trust`], which knows the tool.
 ///
 /// A `path:<dir>` version names a directory that is already on disk, so it needs
 /// no install step: its `bin` is put on PATH as soon as the config loads, which
@@ -771,6 +778,15 @@ pub fn version_requires_trust(version: &str) -> bool {
     is_path_version(version) || matches!(version.split_once([':', '-']), Some(("ref" | "rev", _)))
 }
 
+/// Whether `version` of the tool a config calls `tool` only takes effect once the config is
+/// trusted: for any tool (see [`version_requires_trust`]), or because this tool is installed
+/// from a git repository, where a version without a prefix is a git ref as well and can name
+/// the same commits as a `ref:` one.
+pub fn tool_version_requires_trust(tool: &str, version: &str) -> bool {
+    version_requires_trust(version)
+        || crate::backend::git_refs::names_unpublished_commit(tool, version)
+}
+
 /// Whether a tool version is a `path:` version, which safe mode ignores in project config.
 pub(crate) fn is_path_version(version: &str) -> bool {
     version.starts_with("path:")
@@ -783,7 +799,8 @@ pub(crate) fn is_path_version(version: &str) -> bool {
 /// that host's API from the name and send it the user's forge token, as an
 /// `api_url` option would. An `npm:` tarball or `npm:`/`pipx:` git source on a
 /// host other than a public forge gets the user's netrc and git
-/// credential-helper logins for that host when mise or git fetches it.
+/// credential-helper logins for that host when mise or git fetches it. An `npm:` git source
+/// can name a commit nobody published after its `#`, as a version can.
 ///
 /// The key is checked as `BackendArg` reads it, after `unalias_backend` drops
 /// leading `core:` prefixes, so `core:spm:<url>` is the same `spm:` key.
@@ -792,6 +809,7 @@ pub fn tool_key_requires_trust(tool: &str) -> bool {
     tool.contains('[')
         || crate::backend::spm::tool_key_selects_api_host(&tool)
         || crate::backend::url_logins::tool_key_login_url(&tool).is_some()
+        || crate::backend::git_refs::key_names_unpublished_commit(&tool)
 }
 
 /// Whether a detected config requires trust before tracked loading may parse it.
@@ -1723,7 +1741,7 @@ fn trusted_monorepo_ancestor(canonical: &Path) -> bool {
 
 /// Whether `dir`, resolved, is marked as a monorepo root, under the current record name or an
 /// older one.
-fn has_monorepo_marker(dir: &Path) -> bool {
+pub(crate) fn has_monorepo_marker(dir: &Path) -> bool {
     let record = dirs::TRUSTED_CONFIGS.join(record_name(dir));
     with_appended_extension(&record, "monorepo").exists() || has_legacy_monorepo_marker(dir)
 }
@@ -2000,7 +2018,7 @@ pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
 }
 
 /// [`is_persisted_ignored`] for a path that is already canonical.
-fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
+pub(crate) fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         if !dirs::IGNORED_CONFIGS.exists() {

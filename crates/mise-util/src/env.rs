@@ -185,7 +185,27 @@ pub static MISE_TOOL_STUB: Lazy<bool> =
 pub static MISE_NO_CONFIG: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_CONFIG"));
 /// Whether mise is running in CI. Decided once per process: the answer comes
 /// from about fifty variables, and several checks per command ask for it.
-pub static IS_CI: Lazy<bool> = Lazy::new(ci_info::is_ci);
+///
+/// `ci_info` takes any `CI` that is set for a yes. Here an empty one, `0` and
+/// `false` say nothing: the variable of a CI service still counts beside them,
+/// as builds there set `CI=false` for a tool that is stricter in CI.
+pub static IS_CI: Lazy<bool> = Lazy::new(|| {
+    let detected = ci_info::get();
+    if !var_os("CI").is_some_and(|value| is_ci_off(&value)) {
+        return detected.ci;
+    }
+    // Without a service, `CI` or one of these other general names matched.
+    detected.vendor.is_some()
+        || ["CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"]
+            .iter()
+            .any(|name| var_os(name).is_some())
+});
+
+fn is_ci_off(value: &OsStr) -> bool {
+    ["", "0", "false"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+}
 
 pub static MISE_NO_ENV: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_ENV"));
 
@@ -813,6 +833,11 @@ pub static MISE_FORCE_PROGRESS: Lazy<bool> = Lazy::new(|| var_is_true("MISE_FORC
 
 /// Whether an AI coding agent is driving this process.
 pub static AI_AGENT: Lazy<bool> = Lazy::new(mise_agent_env::is_agent);
+
+/// Whether [`AI_AGENT`] depends on the variable `name`.
+pub fn is_agent_signal(name: &str) -> bool {
+    mise_agent_env::is_signal(name)
+}
 
 pub static PYENV_ROOT: Lazy<PathBuf> =
     Lazy::new(|| var_path("PYENV_ROOT").unwrap_or_else(|| HOME.join(".pyenv")));
@@ -1902,6 +1927,16 @@ mod launcher_args_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ci_variable_can_say_no() {
+        for off in ["", "0", "false", "False"] {
+            assert!(super::is_ci_off(off.as_ref()), "{off:?}");
+        }
+        for on in ["1", "true", "woodpecker"] {
+            assert!(!super::is_ci_off(on.as_ref()), "{on:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn args_ending_the_command_line_are_handed_on_as_given() {

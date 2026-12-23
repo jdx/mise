@@ -1,4 +1,5 @@
 use eyre::bail;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Return the absolute `//path` scope for a directory within a monorepo.
@@ -57,7 +58,10 @@ impl GlobalTasks {
 pub struct TaskLoadContext {
     /// Specific paths to load tasks from
     /// e.g., ["foo/bar", "baz/qux"] from patterns "//foo/bar:task" and "//baz/qux:task"
-    pub path_hints: Vec<String>,
+    ///
+    /// A set, because this context is the key of the task cache: the same paths in another
+    /// order must not load the tasks again.
+    pub path_hints: BTreeSet<String>,
 
     /// If true, load all tasks from the entire monorepo (for `mise tasks ls --all`)
     /// If false (default), only load tasks from current directory hierarchy
@@ -75,7 +79,6 @@ impl TaskLoadContext {
     /// Create a new context that loads all tasks
     pub fn all() -> Self {
         Self {
-            path_hints: vec![],
             load_all: true,
             ..Default::default()
         }
@@ -85,29 +88,23 @@ impl TaskLoadContext {
     pub fn from_pattern(pattern: &str) -> Self {
         if let Some(hint) = Self::extract_path_hint(pattern) {
             Self {
-                path_hints: vec![hint],
+                path_hints: BTreeSet::from([hint]),
                 load_all: false,
                 ..Default::default()
             }
         } else {
-            Self {
-                path_hints: vec![],
-                load_all: true,
-                ..Default::default()
-            }
+            Self::all()
         }
     }
 
     /// Create a context from multiple patterns, merging their path hints
     pub fn from_patterns<'a>(patterns: impl Iterator<Item = &'a str>) -> Self {
-        use std::collections::HashSet;
-
-        let mut path_hints_set = HashSet::new();
+        let mut path_hints = BTreeSet::new();
         let mut load_all = false;
 
         for pattern in patterns {
             if let Some(hint) = Self::extract_path_hint(pattern) {
-                path_hints_set.insert(hint);
+                path_hints.insert(hint);
             } else {
                 // If any pattern has no hint, we need to load all
                 load_all = true;
@@ -115,7 +112,7 @@ impl TaskLoadContext {
         }
 
         Self {
-            path_hints: path_hints_set.into_iter().collect(),
+            path_hints,
             load_all,
             ..Default::default()
         }
@@ -446,7 +443,10 @@ mod tests {
     fn test_from_pattern_with_path_does_not_set_load_all() {
         let ctx = TaskLoadContext::from_pattern("//projects/backend:task");
         assert!(!ctx.load_all);
-        assert_eq!(ctx.path_hints, vec!["projects/backend"]);
+        assert_eq!(
+            ctx.path_hints,
+            BTreeSet::from(["projects/backend".to_string()])
+        );
     }
 
     #[test]

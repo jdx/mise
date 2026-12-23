@@ -237,12 +237,13 @@ pub async fn from_git(adopt: Adopt<'_>) -> Result<Option<Outcome>> {
     if let Some(reason) = store.unavailable() {
         bail!("cannot onboard this setup repository: history is unavailable: {reason}");
     }
-    refuse_other_connection(&store, url, &branch)?;
+    let origin = super::origin::absolute_local_path(url)?;
+    refuse_other_connection(&store, &origin, &branch)?;
     let outcome = run(
         &store,
         &Onboarding {
             fetch_from: url.to_string(),
-            origin: url.to_string(),
+            origin,
             branch,
             yes,
             dry_run,
@@ -283,13 +284,37 @@ fn refuse_other_connection(store: &Store, origin: &str, branch: &str) -> Result<
     let status = run::read_status(store.state_dir())?;
     if let Some(url) = &status.origin_url
         && !status.disconnected
-        && (url != origin || status.origin_branch.as_deref() != Some(branch))
+        && (status.origin_branch.as_deref() != Some(branch)
+            || !is_connected_to(store, url, origin, branch)?)
     {
+        // `origin set` refuses to move a path it cannot tell from the saved one
+        let moves = if super::origin::may_be_saved_as(url, origin)? {
+            String::new()
+        } else {
+            format!(", or `mise dot origin set {origin}` moves it")
+        };
         bail!(
-            "this machine is connected to {url}; `mise dot origin --remove` disconnects it, or `mise dot origin set {origin}` moves it"
+            "this machine is connected to {url}; `mise dot origin --remove` disconnects it{moves}"
         );
     }
     Ok(())
+}
+
+/// Whether the saved origin `stored` is the repository at `origin`.
+fn is_connected_to(store: &Store, stored: &str, origin: &str, branch: &str) -> Result<bool> {
+    if stored == origin {
+        return Ok(true);
+    }
+    if !super::origin::may_be_saved_as(stored, origin)? {
+        return Ok(false);
+    }
+    let (_preview_dir, preview) = preview_store(store)?;
+    let repo = preview
+        .repo()
+        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+    let found =
+        crate::history::convert::fetch(&preview, &Remote::new(repo, origin), branch, false)?;
+    Ok(found && super::origin::holds_synced_history(&preview)?)
 }
 
 /// Fetches the branch into the store and says what the repository is. A

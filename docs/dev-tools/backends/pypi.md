@@ -81,6 +81,10 @@ from the default branch only when the repository has no releases. For other Git
 URLs, `latest` resolves the default branch's HEAD to a commit. You can request
 any branch, tag or commit explicitly.
 
+In a project's config, a version that can be a commit ID or a pull request's ref
+needs [trust](/security.html#git-refs), because it can name code that nobody
+published in the repository.
+
 ### Monorepo subdirectories {#git-subdirectory}
 
 For a package in a subdirectory of a Git repository, add the same

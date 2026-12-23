@@ -59,6 +59,7 @@ mod write_target;
 
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
+pub(crate) use discovery::load_config_hierarchy;
 use discovery::{RESET_HOOKS, load_config_glob, warn_on_dotted_conf_d_file};
 pub use discovery::{
     clear_config_glob_cache, config_file_in_dir, config_files_in_dir,
@@ -78,7 +79,8 @@ pub use filenames::{
 };
 use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
-    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, global_folder_fragment,
+    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, TASK_ENV_GLOBAL_CONFIG_FILES,
+    TASK_ENV_SYSTEM_CONFIG_FILES, global_folder_fragment,
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
@@ -383,6 +385,8 @@ impl Config {
                 *GLOBAL_CONFIG_FILES.lock().unwrap() = None;
                 *OVERRIDE_CONFIG_FILES.lock().unwrap() = None;
                 *SYSTEM_CONFIG_FILES.lock().unwrap() = None;
+                TASK_ENV_GLOBAL_CONFIG_FILES.lock().unwrap().clear();
+                TASK_ENV_SYSTEM_CONFIG_FILES.lock().unwrap().clear();
                 // Global-config membership follows symlinks, which may have
                 // been retargeted since the last load.
                 file::clear_desymlink_cache();
@@ -705,6 +709,9 @@ impl Config {
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.tera_ctx.remove("vars");
         own.vars.clear();
+        if let Some(envs) = &view.environments {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         own.dir_view = Some(view);
         own.daemons_dir = Some(dir.to_path_buf());
         load_vars(&config).await
@@ -740,6 +747,41 @@ impl Config {
         set.references
             .values()
             .flat_map(|r| r.inputs.iter().cloned())
+            .collect()
+    }
+
+    /// pitchfork's own files that the hostnames of this config's daemons are
+    /// read from. Exported URLs name those hosts, so they are inputs too.
+    /// Only the ones that exist.
+    pub fn daemon_label_paths(&self) -> Vec<PathBuf> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .filter(|path| path.exists())
+            .collect()
+    }
+
+    /// The same inputs as patterns, which `hook-env` matches again at each
+    /// prompt, so it also notices one that is created later.
+    pub fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| WatchFilePattern {
+                root: Some(dir),
+                patterns: vec![name.to_string()],
+            })
+    }
+
+    fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {
+        let Ok(set) = self.daemons() else {
+            return vec![];
+        };
+        set.daemons
+            .values()
+            .map(|daemon| daemon.root.as_path())
+            .unique()
+            .flat_map(crate::daemons::urls::label_inputs)
+            .unique()
             .collect()
     }
 
@@ -988,8 +1030,54 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, best_effort, None).await
+    }
+
+    /// The process env that templates and commands of this config start from: in a
+    /// view with a task's `mise_env`, the one naming those environments.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.dir_view {
+            Some(view) => view.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
+    /// The environments a task's `mise_env` selected for this view, `None` where
+    /// the invocation's apply.
+    pub(crate) fn environment_names(&self) -> Option<&[String]> {
+        Some(&self.task_environments()?.names)
+    }
+
+    /// The environments of a `mise_env` task's view.
+    pub(crate) fn task_environments(&self) -> Option<&env::TaskEnvironments> {
+        self.dir_view.as_ref()?.environments.as_ref()
+    }
+
+    pub(crate) fn is_dir_view(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
+    /// [`Self::seen_from`] for a task's `mise_env`: `config_files` is the hierarchy of
+    /// `dir` with `envs` selected, and what it renders and runs sees them.
+    pub(crate) async fn seen_with_environments(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        envs: &env::TaskEnvironments,
+    ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, false, Some(envs)).await
+    }
+
+    async fn view_from(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        best_effort: bool,
+        envs: Option<&env::TaskEnvironments>,
+    ) -> Result<Arc<Self>> {
         let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
+        view.environments = envs.cloned();
         let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,
             Err(err) if best_effort => {
@@ -1002,9 +1090,12 @@ impl Config {
         config.set_own_vars(vars);
         // Before the aliases, which render as they load.
         for cf in config.config_files.values() {
-            cf.set_template_view(dir, &config.vars);
+            cf.set_template_view(dir, &config.vars, envs);
         }
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        if let Some(envs) = envs {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
@@ -1237,6 +1328,7 @@ impl Config {
                     .into_iter()
                     .map(WatchFilePattern::from),
             )
+            .chain(self.daemon_label_watches())
             .collect())
     }
 

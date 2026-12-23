@@ -60,6 +60,7 @@ use macos::{
 use packages::{
     BootstrapPackages, BootstrapPackagesCommands, BootstrapPlugins, apply_bootstrap_plugins,
 };
+pub(in crate::cli) use packages::{plugin_updates, upgrade_plugin};
 use parts::{
     BootstrapPart, BootstrapPartArg, bootstrap_part_name, bootstrap_prediction_has_skipped_change,
     warn_legacy_part_aliases,
@@ -1575,7 +1576,10 @@ impl Bootstrap {
                 Install::new_bare(self.dry_run, self.yes).run().await?;
                 if self.upgrade {
                     info!("bootstrap: upgrading tools");
-                    Upgrade::new_bare(self.dry_run, self.yes).run().await?;
+                    Upgrade::new_bare(self.dry_run, self.yes)
+                        .skip_plugins(skip.contains(&BootstrapPart::Plugins))
+                        .run()
+                        .await?;
                 }
             }
             let account_tools = system::account_tools::requests_from_config(&config)?;

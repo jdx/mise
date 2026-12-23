@@ -1596,3 +1596,234 @@ fn a_process_we_may_not_signal_still_counts_as_there() {
     assert!(super::probe_found(Err(nix::errno::Errno::EPERM)));
     assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
 }
+
+/// A script that cannot be run until the returned writer is dropped.
+#[cfg(target_os = "linux")]
+fn busy_script() -> (tempfile::TempDir, std::path::PathBuf, std::fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("busy");
+    std::fs::write(&program, "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&program)
+        .unwrap();
+    (dir, program, writer)
+}
+
+// A child forked by another job can keep a newly written binary open for
+// writing for more than a second. (#17402)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_busy_executable_is_run_once_its_writer_lets_go() {
+    let (_dir, program, writer) = busy_script();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(writer);
+    });
+
+    let output = super::CmdLineRunner::new(&program)
+        .read_isolated(1024)
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert_eq!(output, "ran");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeout_ends_the_wait_for_a_busy_executable() {
+    let (_dir, program, _writer) = busy_script();
+    let started = std::time::Instant::now();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(60))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancellation_ends_the_wait_for_a_busy_executable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, program, _writer) = busy_script();
+    let checks = AtomicUsize::new(0);
+    let mut runner = super::CmdLineRunner::new(&program);
+    // As if Ctrl-C had signalled the running commands since this one was made.
+    runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+    let err = runner
+        // Not before the first attempt, then after the first wait.
+        .execute_async_with_cancel_check(|| checks.fetch_add(1, Ordering::SeqCst) > 0)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_task_interrupted_before_start(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_wait_for_a_busy_executable_says_so() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_once_registered_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+    let err = format!("{err:?}");
+    assert!(err.contains("the run is stopping"), "{err}");
+    assert!(!err.contains("Text file busy"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_waiting_if_ends_only_the_wait() {
+    super::CmdLineRunner::new("true")
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap();
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_capture_still_waiting_at_its_timeout_says_it_timed_out() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(100))
+        .output_isolated(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("timed out after"), "{err:?}");
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+}
+
+/// A busy script, and a stop check that lets go of it and asks to stop only afterwards,
+/// as a failure landing between the last check and the start would.
+#[cfg(target_os = "linux")]
+fn stopped_just_before_starting() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    impl Fn() -> bool + Send + Sync,
+) {
+    use std::sync::Mutex;
+
+    let (dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    let writer = Mutex::new(Some(writer));
+    let stop = move || writer.lock().unwrap().take().is_none();
+    (dir, program, stop)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_stopped_between_its_wait_and_its_start_is_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hashed_command_stopped_just_before_starting_reads_as_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_isolated_capture_stopped_just_before_starting_is_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let output = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .with_timeout(std::time::Duration::from_secs(10))
+        .output_isolated(1024)
+        .await
+        .unwrap();
+    assert!(!output.status.success(), "{:?}", output.status);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {
+    let (_dir, program, _writer) = busy_script();
+    for spared in [false, true] {
+        let mut runner = super::CmdLineRunner::new(&program)
+            .spare_from_failure_kill(spared)
+            .with_timeout(std::time::Duration::from_millis(100));
+        runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+        let err = format!("{:?}", runner.execute_async().await.unwrap_err());
+        // Cleanup keeps waiting, here until its timeout.
+        assert_eq!(err.contains("Text file busy"), spared, "{err}");
+        assert_eq!(err.contains("the run is stopping"), !spared, "{err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_wait_for_a_busy_executable_counts_against_an_isolated_timeout() {
+    let (_dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nsleep 0.4\n").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+
+    // Long enough for the wait or the script, but not for both.
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(600))
+        .read_isolated(1024)
+        .await
+        .unwrap_err();
+    release.join().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
+    let busy = std::io::Error::from_raw_os_error(nix::errno::Errno::ETXTBSY as i32);
+    let mut retry = super::BusyRetry::new(None);
+    let waited: std::time::Duration = std::iter::from_fn(|| retry.delay(&busy)).sum();
+    assert_eq!(waited, std::time::Duration::from_millis(10_250));
+
+    let missing = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOENT as i32);
+    assert_eq!(super::BusyRetry::new(None).delay(&missing), None);
+    let expired = super::BusyRetry::new(Some(std::time::Duration::ZERO)).delay(&busy);
+    assert_eq!(expired, None);
+}

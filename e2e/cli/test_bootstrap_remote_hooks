@@ -137,3 +137,26 @@ assert_fail "test -s $log"
 # MISE_NO_HOOKS skips them, as it skips [bootstrap.hooks].
 assert_contains "MISE_NO_HOOKS=1 mise bootstrap remote mini-1 --yes --only final-hook 2>&1" "skipping [bootstrap.remote.hooks]"
 assert_fail "test -s $log"
+
+# A `mise` started by a controller hook sees the environments of `-E`.
+cat >mise.toml <<EOF
+[env]
+DEVICE_IP = "192.0.2.7"
+
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hooks]
+pre-run = 'echo "pre-run \$MISE_ENV \$(mise env --json | jq -r .DEVICE_IP)" >>"$log"'
+
+[bootstrap.hooks]
+final = "true"
+EOF
+cat >mise.phone.toml <<'EOF'
+[env]
+DEVICE_IP = "192.0.2.8"
+EOF
+: >"$log"
+assert_succeed "mise -E phone bootstrap remote mini-1 --yes --only final-hook"
+assert "cat $log" "pre-run phone 192.0.2.8"

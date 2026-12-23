@@ -1,5 +1,5 @@
 //! `[[bootstrap-plugins.<name>]]`: the commit each `[bootstrap.plugins]` entry
-//! that pins a tag is locked to.
+//! that pins a tag, or has a `version`, is locked to.
 //!
 //! A name can hold more than one entry, since the subprojects of a monorepo
 //! write one lockfile and may declare a name differently.
@@ -19,7 +19,33 @@ use crate::github;
 pub struct LockedPlugin {
     /// The config's entry, ref and subdirectory included, without credentials.
     pub url: String,
+    /// The entry's `version`, for one that follows the repository's tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The entry's `version_prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_prefix: Option<String>,
+    /// The tag `version` selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     pub commit: String,
+}
+
+impl LockedPlugin {
+    /// Whether both entries answer the same declaration.
+    fn declares_the_same(&self, other: &Self) -> bool {
+        self.answers(
+            &other.url,
+            other.version.as_deref(),
+            other.version_prefix.as_deref(),
+        )
+    }
+
+    fn answers(&self, url: &str, version: Option<&str>, version_prefix: Option<&str>) -> bool {
+        self.url == url
+            && self.version.as_deref() == version
+            && self.version_prefix.as_deref() == version_prefix
+    }
 }
 
 pub(super) type LockedPlugins = BTreeMap<String, Vec<LockedPlugin>>;
@@ -43,7 +69,7 @@ pub(super) fn merge(root: &mut LockedPlugins, other: LockedPlugins) {
     for (name, entries) in other {
         let kept = root.entry(name).or_default();
         for entry in entries {
-            if !kept.iter().any(|k| k.url == entry.url) {
+            if !kept.iter().any(|k| k.declares_the_same(&entry)) {
                 kept.push(entry);
             }
         }
@@ -51,22 +77,30 @@ pub(super) fn merge(root: &mut LockedPlugins, other: LockedPlugins) {
 }
 
 impl Lockfile {
-    /// The entry that answers `name` as declared with `url`. A changed
-    /// declaration is locked afresh.
-    pub fn locked_plugin(&self, name: &str, url: &str) -> Option<&LockedPlugin> {
+    /// The entry that answers `name` as declared with `url`, `version` and
+    /// `version_prefix`. A changed declaration is locked afresh.
+    pub fn locked_plugin(
+        &self,
+        name: &str,
+        url: &str,
+        version: Option<&str>,
+        version_prefix: Option<&str>,
+    ) -> Option<&LockedPlugin> {
         self.bootstrap_plugins
             .get(name)?
             .iter()
-            .find(|entry| entry.url == url)
+            .find(|entry| entry.answers(url, version, version_prefix))
     }
 
     /// Record `entry` for `name`, in place of the one that answered the same
     /// declaration.
     pub fn lock_plugin(&mut self, name: &str, entry: LockedPlugin) {
         let entries = self.bootstrap_plugins.entry(name.to_string()).or_default();
-        entries.retain(|e| e.url != entry.url);
+        entries.retain(|e| !e.declares_the_same(&entry));
         entries.push(entry);
-        entries.sort_by(|a, b| a.url.cmp(&b.url));
+        entries.sort_by(|a, b| {
+            (&a.url, &a.version, &a.version_prefix).cmp(&(&b.url, &b.version, &b.version_prefix))
+        });
     }
 
     /// Drop every entry recorded for `name`.
@@ -111,6 +145,9 @@ mod tests {
     fn entry(url: &str) -> LockedPlugin {
         LockedPlugin {
             url: url.into(),
+            version: None,
+            version_prefix: None,
+            tag: None,
             commit: SHA.into(),
         }
     }
@@ -121,14 +158,36 @@ mod tests {
         lockfile.lock_plugin("a", entry("git::https://h/r?ref=v1"));
         assert!(
             lockfile
-                .locked_plugin("a", "git::https://h/r?ref=v1")
+                .locked_plugin("a", "git::https://h/r?ref=v1", None, None)
                 .is_some()
         );
         assert!(
             lockfile
-                .locked_plugin("a", "git::https://h/r?ref=v2")
+                .locked_plugin("a", "git::https://h/r?ref=v2", None, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_changed_version_is_not_answered() {
+        let mut lockfile = Lockfile::default();
+        lockfile.lock_plugin(
+            "a",
+            LockedPlugin {
+                version: Some("1".into()),
+                tag: Some("v1.0".into()),
+                ..entry("https://h/r")
+            },
+        );
+        let answered = |version, prefix| {
+            lockfile
+                .locked_plugin("a", "https://h/r", version, prefix)
+                .is_some()
+        };
+        assert!(answered(Some("1"), None));
+        assert!(!answered(Some("2"), None));
+        assert!(!answered(Some("1"), Some("a-v")));
+        assert!(!answered(None, None));
     }
 
     #[test]

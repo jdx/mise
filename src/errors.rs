@@ -255,6 +255,10 @@ impl Error {
         ProcessError::is_sigint(err)
     }
 
+    pub fn is_stopped_before_start(err: &Report) -> bool {
+        ProcessError::is_stopped_before_start(err)
+    }
+
     pub fn is_task_interrupted_before_start(err: &Report) -> bool {
         ProcessError::is_task_interrupted_before_start(err)
     }

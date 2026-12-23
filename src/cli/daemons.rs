@@ -1027,10 +1027,18 @@ fn print_urls(
         let Some(labels) = labels else {
             continue;
         };
-        if let Some(stack) = proxy.stack_url(labels) {
+        // A `proxy = "@"` daemon is served where pitchfork's page would be.
+        // Without a `primary_label` the project's address is the primary
+        // checkout's own, so its daemon takes the project page.
+        let served = |url: &str| rows.iter().any(|row| row["url"].as_str() == Some(url));
+        if let Some(stack) = proxy.stack_url(labels)
+            && !served(&stack)
+        {
             miseprintln!("  stack:   {stack}");
         }
-        if let Some(project) = proxy.project_url(labels) {
+        if let Some(project) = proxy.project_url(labels)
+            && !served(&project)
+        {
             miseprintln!("  project: {project}");
         }
     }

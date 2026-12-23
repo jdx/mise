@@ -2460,36 +2460,11 @@ impl Run {
                     true,
                 ),
             };
-            if let (Some(history), Some(id)) = (&this.task_history, history_run)
-                && result
-                    .as_ref()
-                    .is_err_and(Error::is_task_interrupted_before_start)
-            {
+            let abandoned = result.as_ref().is_err_and(never_started);
+            if abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 history.discard(id);
-            } else if let (Some(history), Some(id)) = (&this.task_history, history_run) {
-                // Provisional, for a `--timeout` that aborts this job before it records:
-                // the same rule as below, without what other jobs may still report.
-                let stopped = (ctrlc::is_cancelled() && !panicked)
-                    || result
-                        .as_ref()
-                        .is_err_and(|err| !panicked && Error::is_sigint(err));
-                let (status, exit_code) = history_status(&result, panicked, stopped);
-                history.ended(id, status, exit_code);
             }
             let otel_end = std::time::SystemTime::now();
-            // If the task executed or restored outputs and has sources defined,
-            // mark it so dependents' source freshness checks are invalidated.
-            // Tasks without sources always run and should not trigger invalidation.
-            if let Ok(outcome) = &result {
-                let mut deps = deps_for_remove.lock().await;
-                deps.mark_succeeded(&task);
-                if outcome.did_work && !task.sources.is_empty() {
-                    deps.mark_did_work(&task);
-                }
-                if let Some(cache_key) = &outcome.cache_key {
-                    deps.mark_cache_key(&task, cache_key.clone());
-                }
-            }
             let interrupted = result.as_ref().is_err_and(|err| {
                 if panicked {
                     return false;
@@ -2502,11 +2477,9 @@ impl Run {
                 // depending on which process happened to receive the signal
                 // (discussion #9482).
                 //
-                // `TaskInterrupted` still needs it: that variant means mise
-                // abandoned the task before starting it, which only happens
-                // when mise itself was cancelled.
-                Error::is_sigint(err)
-                    || (ctrlc::is_cancelled() && Error::is_task_interrupted_before_start(err))
+                // A task mise abandoned before starting it still needs it:
+                // that is only an interruption when mise itself was cancelled.
+                Error::is_sigint(err) || (ctrlc::is_cancelled() && never_started(err))
             });
             // Whether this task's failure is collateral damage — a ctrl-c, or
             // an earlier task failing and SIGTERMing its siblings — rather
@@ -2531,12 +2504,14 @@ impl Run {
                     let was_stopping =
                         this.add_failed_task(task.clone(), status) || this.is_interrupted();
                     // A task that exited on its own, or panicked, failed even
-                    // if another failure came first; only one mise killed, or a
-                    // parent whose nested tasks mise stopped, is cancelled.
+                    // if another failure came first; only one mise killed or
+                    // kept from starting, or a parent whose nested tasks mise
+                    // stopped, is cancelled.
                     cancelled |= was_stopping
                         && !this.continue_on_error
                         && !panicked
                         && (Error::is_killed_by_signal(err)
+                            || Error::is_stopped_before_start(err)
                             || Error::is_task_sequence_aborted(err));
                     was_stopping
                 };
@@ -2579,6 +2554,25 @@ impl Run {
             // ends with "task sequence aborted". The run report and task history share
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
+            // Provisional, for a `--timeout` that aborts this job before it records.
+            // Nothing awaits between the task ending and this.
+            if !abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
+                let (status, exit_code) = history_status(&result, panicked, stopped);
+                history.ended(id, status, exit_code);
+            }
+            // If the task executed or restored outputs and has sources defined,
+            // mark it so dependents' source freshness checks are invalidated.
+            // Tasks without sources always run and should not trigger invalidation.
+            if let Ok(outcome) = &result {
+                let mut deps = deps_for_remove.lock().await;
+                deps.mark_succeeded(&task);
+                if outcome.did_work && !task.sources.is_empty() {
+                    deps.mark_did_work(&task);
+                }
+                if let Some(cache_key) = &outcome.cache_key {
+                    deps.mark_cache_key(&task, cache_key.clone());
+                }
+            }
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 finish_task_run(history, &task, id, &result, panicked, stopped).await;
             }
@@ -2613,10 +2607,7 @@ impl Run {
                 oh.finish_summary(&task, outcome);
             }
             let mut deps = deps_for_remove.lock().await;
-            if result
-                .as_ref()
-                .is_err_and(Error::is_task_interrupted_before_start)
-            {
+            if abandoned {
                 deps.unmark_executed(&task);
             }
             deps.remove(&task);
@@ -3089,6 +3080,14 @@ fn history_status(
     }
 }
 
+/// Whether the task was abandoned before it started, so the run never reached it. A
+/// Ctrl-C that ends the wait for a busy cache input command says so with a different
+/// error than one that ends the wait for the task's own command.
+fn never_started(err: &eyre::Report) -> bool {
+    Error::is_task_interrupted_before_start(err)
+        || (ctrlc::is_cancelled() && Error::is_stopped_before_start(err))
+}
+
 /// How a finished task job appears in the run report.
 fn report_status(
     result: &Result<crate::task::task_executor::TaskRunOutcome>,
@@ -3100,9 +3099,7 @@ fn report_status(
         Ok(outcome) if !outcome.did_work => (TaskReportStatus::Skipped, None),
         Ok(_) => (TaskReportStatus::Passed, Some(0)),
         // Abandoned before it started: the run never reached it.
-        Err(err) if Error::is_task_interrupted_before_start(err) => {
-            (TaskReportStatus::NotRun, None)
-        }
+        Err(err) if never_started(err) => (TaskReportStatus::NotRun, None),
         Err(err) => {
             let exit_code = if panicked {
                 Some(1)

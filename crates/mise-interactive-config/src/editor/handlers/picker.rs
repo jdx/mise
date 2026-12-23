@@ -105,17 +105,14 @@ impl InteractiveConfig {
 
         // Try to use version selector if we have version info
         if let Some(latest) = self.version_provider.latest_version(tool_name).await {
-            let variants = version_variants(&latest);
+            let variants = self.version_provider.version_choices(tool_name, &latest);
             let mut vs = VersionSelectState::new(
                 tool_name.to_string(),
                 variants.clone(),
                 section_idx,
                 entry_idx,
             );
-            // Use preferred specificity, clamped to valid range
-            vs.selected = self
-                .preferred_specificity
-                .min(variants.len().saturating_sub(2));
+            vs.selected = self.preferred_choice(&variants);
             self.mode = Mode::VersionSelect(vs);
         } else {
             // Fall back to inline edit

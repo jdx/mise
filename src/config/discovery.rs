@@ -12,12 +12,12 @@ use std::sync::LazyLock as Lazy;
 use std::sync::Mutex;
 
 use super::filenames::{
-    DEFAULT_CONFIG_FILENAMES, any_env_config_patterns, idiomatic_filenames_for_root,
-    load_idiomatic_filenames,
+    DEFAULT_CONFIG_FILENAMES, any_env_config_patterns, default_config_filenames_for,
+    idiomatic_filenames_for_root, load_idiomatic_filenames,
 };
 use super::global_config::{
-    config_set_contains, global_config_files, is_global_config, is_project_link_to_global_config,
-    override_config_files, system_config_files,
+    config_set_contains, global_config_files, global_config_files_for_task, is_global_config,
+    is_project_link_to_global_config, override_config_files, system_config_files,
 };
 use super::tasks::include_glob::is_glob_pattern;
 use super::{config_file, settings};
@@ -281,6 +281,11 @@ pub(super) fn warn_on_dotted_conf_d_file(path: &Path) {
 }
 
 pub(super) fn load_config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    load_config_glob_for_envs(dir, pattern, &env::MISE_ENV_WITH_AUTO)
+}
+
+/// [`load_config_glob`] where `environments` are the active ones.
+fn load_config_glob_for_envs(dir: &Path, pattern: &str, environments: &[String]) -> Vec<PathBuf> {
     // The walk from the home directory reaches `~/.config/mise/conf.d`.
     let env_conf_d = env_conf_d_for(&dir.join(pattern)).1;
     if !env_conf_d && (is_environment_conf_d_pattern(pattern) || is_local_conf_d_pattern(pattern)) {
@@ -301,7 +306,7 @@ pub(super) fn load_config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
             } else if is_local_conf_d_pattern(pattern) {
                 is_local_conf_d_file(path)
             } else if let Some((environment, _)) = conf_d_file_environment(path) {
-                env::MISE_ENV_WITH_AUTO.iter().any(|env| env == environment)
+                environments.iter().any(|env| env == environment)
             } else {
                 true
             }
@@ -669,16 +674,33 @@ pub fn load_config_paths(config_filenames: &[String], include_ignored: bool) -> 
 pub async fn load_config_hierarchy_from_dir(
     start_dir: &Path,
 ) -> Result<(Vec<PathBuf>, BTreeMap<String, Vec<String>>)> {
+    load_config_hierarchy(start_dir, None).await
+}
+
+/// [`load_config_hierarchy_from_dir`] with the environments a task selects in place of
+/// the invocation's, when it selects any.
+pub(crate) async fn load_config_hierarchy(
+    start_dir: &Path,
+    task_envs: Option<&env::TaskEnvironments>,
+) -> Result<(Vec<PathBuf>, BTreeMap<String, Vec<String>>)> {
     if Settings::no_config() {
         return Ok((vec![], BTreeMap::new()));
     }
 
     let default_idiomatic_files = load_idiomatic_filenames().await;
     let idiomatic_files = idiomatic_filenames_for_root(start_dir, &default_idiomatic_files).await?;
+    let environments: &[String] = match task_envs {
+        Some(envs) => &envs.with_auto,
+        None => &env::MISE_ENV_WITH_AUTO,
+    };
+    let default_filenames = match task_envs {
+        Some(_) => default_config_filenames_for(environments),
+        None => DEFAULT_CONFIG_FILENAMES.clone(),
+    };
     let config_filenames: Vec<String> = idiomatic_files
         .keys()
         .cloned()
-        .chain(DEFAULT_CONFIG_FILENAMES.iter().cloned())
+        .chain(default_filenames)
         .collect();
 
     // Get all directories from start_dir up to root/ceiling
@@ -693,16 +715,28 @@ pub async fn load_config_hierarchy_from_dir(
                 config_filenames
                     .iter()
                     .rev()
-                    .flat_map(|f| load_config_glob(dir, f).into_iter().rev())
+                    .flat_map(|f| {
+                        load_config_glob_for_envs(dir, f, environments)
+                            .into_iter()
+                            .rev()
+                    })
                     .collect()
             }
         })
         .collect::<Vec<_>>();
 
     // rev: these groups are lowest-first, this list is highest-first
-    config_files.splice(0..0, override_config_files().into_iter().rev());
-    config_files.extend(global_config_files().into_iter().rev());
-    config_files.extend(system_config_files().into_iter().rev());
+    let (overrides, global, system) = match task_envs {
+        Some(_) => global_config_files_for_task(environments),
+        None => (
+            override_config_files(),
+            global_config_files(),
+            system_config_files(),
+        ),
+    };
+    config_files.splice(0..0, overrides.into_iter().rev());
+    config_files.extend(global.into_iter().rev());
+    config_files.extend(system.into_iter().rev());
 
     let idiomatic_filenames = idiomatic_files.keys().map(String::as_str).collect_vec();
     let paths = config_files

@@ -229,6 +229,9 @@ async fn execute(
         .chain(once(run))
         .collect_vec();
     let mut env = ts.full_env(config).await?;
+    for (key, value) in crate::env::mise_env_for_child() {
+        env.insert(key.to_string(), value);
+    }
     env.insert("MISE_WATCH_FILES_MODIFIED".to_string(), modified_files_var);
     env.remove(GIT_REWROTE_VAR);
     if git_rewrote {
@@ -298,6 +301,9 @@ async fn execute_task(
     let mise_bin = crate::shims::running_mise_bin();
 
     let mut env = ts.full_env(config).await?;
+    for (key, value) in crate::env::mise_env_for_child() {
+        env.insert(key.to_string(), value);
+    }
     env.insert("MISE_WATCH_FILES_MODIFIED".to_string(), modified_files_var);
     env.remove(GIT_REWROTE_VAR);
     if git_rewrote {

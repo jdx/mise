@@ -2,7 +2,6 @@
 //! `mise bootstrap plugins` (package manager plugins).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail};
@@ -10,17 +9,22 @@ use heck::ToKebabCase;
 
 use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
-use crate::config::{Config, Settings, SettingsExt};
+use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
+use crate::config::{Config, Settings, SettingsExt, is_global_config};
 use crate::dirs;
+use crate::file::display_path;
 use crate::lockfile;
 use crate::plugins::bootstrap_lock::PluginPin;
+use crate::plugins::versioned::{self, Release};
 use crate::plugins::{
     PluginDrift, PluginTable, PluginType, SetAsidePlugin, check_manifest, lock_plugin,
     plugin_drift, with_plugin_lock,
 };
-use crate::system;
 use crate::system::history::OperationScope;
+use crate::system::{self, DeclaredPlugin, PluginVersion};
+use crate::toolset::ToolSource;
 use crate::ui::table::MiseTable;
+use mise_config::experimental::PLUGIN_VERSIONS;
 
 /// Manage packages from `[bootstrap.packages]`
 ///
@@ -136,7 +140,7 @@ impl BootstrapPluginsStatus {
         let drift = bootstrap_plugin_drift(&config);
         let mut any_missing = false;
         let mut table = MiseTable::new(false, &["Plugin", "URL", "State"]);
-        for (name, url) in system::plugins_from_config(&config) {
+        for (name, declared) in system::plugin_declarations_from_config(&config) {
             let present = matches!(
                 installed.get(&name),
                 Some(
@@ -150,7 +154,11 @@ impl BootstrapPluginsStatus {
                 (true, false) => "installed",
             };
             any_missing |= state != "installed";
-            table.add_row(vec![name, url, state.into()]);
+            let source = match &declared.version {
+                Some(spec) => format!("{} (version {})", declared.url, spec.version),
+                None => declared.url,
+            };
+            table.add_row(vec![name, source, state.into()]);
         }
         table.print()?;
         for drift in drift.values() {
@@ -171,45 +179,113 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
     }
     info!("bootstrap: package plugins");
     let drift = bootstrap_plugin_drift(config);
-    for (name, (url, path)) in plugins {
+    for (name, declared) in plugins {
+        if declared.version.is_some() {
+            Settings::get().ensure_experimental(mise_config::experimental::PLUGIN_VERSIONS.what)?;
+        }
         if dry_run {
             // Read for every plugin: a real apply fails on a lockfile it
             // can't read, so a dry run does too.
-            let pin = PluginPin::new(config, &name, &url, &path)?;
+            let pin = PluginPin::new(config, &name, &declared)?;
             let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
+            if installed && declared.version.is_some() {
+                check_versioned(config, &name, &declared, pin.as_ref())?;
+            }
             match drift.get(&name) {
                 Some(drift) => info!("would reinstall plugin {name}, which {}", drift.reason),
                 None if installed => debug!("bootstrap: plugin {name} is already installed"),
                 None => {
-                    let source = match pin {
-                        Some(pin) => pin.install_source()?,
-                        None => url,
-                    };
-                    let full = format!("package:{name}");
-                    install_plugin(config, &full, Some(source), false, true).await?;
+                    let (source, release) =
+                        install_target(config, &name, &declared, pin.as_ref()).await?;
+                    if let Some(release) = release {
+                        info!("would install plugin {name} at {}", release.tag);
+                    } else {
+                        let full = format!("package:{name}");
+                        install_plugin(config, &full, Some(source), false, true).await?;
+                    }
                 }
             }
             continue;
         }
-        if let Some(pin) = converge_bootstrap_plugin(config, &name, &url, &path).await?
-            && pin.record(config).await?
+        let (pin, release) = converge_bootstrap_plugin(config, &name, &declared, None).await?;
+        if let Some(pin) = pin
+            && pin.record(config, release.as_ref()).await?
         {
             // Another process locked a different commit first.
-            converge_bootstrap_plugin(config, &name, &url, &path).await?;
+            converge_bootstrap_plugin(config, &name, &declared, None).await?;
         }
     }
     Ok(())
 }
 
+/// What to install for an entry, and for one with a `version` the release that
+/// is: the locked one, else the one installed if `version` accepts it, else the
+/// newest it selects.
+async fn install_target(
+    config: &Config,
+    name: &str,
+    declared: &DeclaredPlugin,
+    pin: Option<&PluginPin>,
+) -> Result<(String, Option<Release>)> {
+    let Some(spec) = &declared.version else {
+        // A locked entry installs its commit, not wherever its tag is now.
+        let source = match pin {
+            Some(pin) => pin.install_source()?,
+            None => declared.url.clone(),
+        };
+        return Ok((source, None));
+    };
+    check_versioned(config, name, declared, pin)?;
+    let release = match pin.and_then(|pin| pin.locked.clone()) {
+        Some(release) => Some(release),
+        None => {
+            let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
+            if installed && versioned::drift(name, &declared.url, spec, None)?.is_none() {
+                versioned::installed_release(name, spec)?
+            } else {
+                Some(versioned::resolve(&declared.url, spec).await?)
+            }
+        }
+    };
+    let source = match &release {
+        Some(release) => versioned::pinned_url(&declared.url, &release.commit),
+        None => declared.url.clone(),
+    };
+    Ok((source, release))
+}
+
+/// What has to hold for an entry with a `version`, installed or not.
+fn check_versioned(
+    config: &Config,
+    name: &str,
+    declared: &DeclaredPlugin,
+    pin: Option<&PluginPin>,
+) -> Result<()> {
+    versioned::check_source(&declared.url)?;
+    if pin.is_none_or(|pin| pin.locked.is_none()) && held_by_locked_mode(config, declared) {
+        bail!(
+            "plugin {name} is not locked in mise.lock; run `mise bootstrap plugins apply` without locked mode"
+        );
+    }
+    Ok(())
+}
+
+fn held_by_locked_mode(config: &Config, declared: &DeclaredPlugin) -> bool {
+    let source = ToolSource::MiseToml(declared.config.clone());
+    Settings::get().locked && config.invocation_locked_for(&source, true)
+}
+
 /// Installs a `[bootstrap.plugins]` entry, or replaces an installed plugin that
 /// differs from it, keeping the old one unless the new source installs as the
-/// same kind of plugin. Returns the entry's pin as read for this.
+/// same kind of plugin. `upgrade` is the release an upgrade moves a `version`
+/// entry to, whatever is locked, and the commit it found installed. Returns the entry's pin as read for this, and
+/// the release installed for a `version` entry.
 async fn converge_bootstrap_plugin(
     config: &Arc<Config>,
     name: &str,
-    url: &str,
-    config_path: &Path,
-) -> Result<Option<PluginPin>> {
+    declared: &DeclaredPlugin,
+    upgrade: Option<(&Release, &str)>,
+) -> Result<(Option<PluginPin>, Option<Release>)> {
     // The lock the installer takes, held from the drift check until the old
     // plugin is discarded or restored.
     let plugin_path = dirs::PLUGINS.join(crate::backend::tool_directory_name(name));
@@ -217,11 +293,20 @@ async fn converge_bootstrap_plugin(
     // Another process may have locked a commit, or replaced or removed the
     // plugin, while this one waited.
     lockfile::invalidate_caches();
-    let pin = PluginPin::new(config, name, url, config_path)?;
-    // A locked entry installs its commit, not wherever its tag is now.
-    let source = match &pin {
-        Some(pin) => pin.install_source()?,
-        None => url.to_string(),
+    if let Some((release, found)) = upgrade {
+        let installed = versioned::installed_commit(name)?;
+        if !installed.is_some_and(|c| c == found || c.eq_ignore_ascii_case(&release.commit)) {
+            bail!("plugin {name} was changed or removed while the upgrade waited");
+        }
+    }
+    let upgrade = upgrade.map(|(release, _)| release);
+    let pin = PluginPin::new(config, name, declared)?;
+    let (source, release) = match upgrade {
+        Some(release) => (
+            versioned::pinned_url(&declared.url, &release.commit),
+            Some(release.clone()),
+        ),
+        None => install_target(config, name, declared, pin.as_ref()).await?,
     };
     // `force` reinstalls over whatever is there.
     let full = format!("package:{name}");
@@ -231,13 +316,22 @@ async fn converge_bootstrap_plugin(
             install_plugin(config, &full, Some(source.clone()), true, false),
         )
     };
-    let Some(drift) = bootstrap_plugin_drift(config).remove(name) else {
+    let drift = match (&declared.version, upgrade) {
+        (Some(spec), Some(release)) => versioned::drift(name, &declared.url, spec, Some(release))?,
+        _ => bootstrap_plugin_drift(config)
+            .remove(name)
+            .map(|drift| drift.reason),
+    };
+    let Some(reason) = drift else {
         if !plugin_path.exists() {
             install().await?;
         }
-        return Ok(pin);
+        if let Some(release) = &release {
+            versioned::tag_installed(name, release)?;
+        }
+        return Ok((pin, release));
     };
-    info!("reinstalling plugin {name}, which {}", drift.reason);
+    info!("reinstalling plugin {name}, which {reason}");
     // The package and settings loaders each take only their own type, so a
     // replacement of another type would leave the old one's entries unserved.
     let kind = match PluginType::from_plugin_path(&plugin_path) {
@@ -258,18 +352,170 @@ async fn converge_bootstrap_plugin(
             check_manifest(&plugin_path)
                 .wrap_err_with(|| format!("the new source of plugin {name} can't be loaded"))?;
         }
+        // Here, so that the old plugin is put back if this fails.
+        if let Some(release) = &release {
+            versioned::tag_installed(name, release)?;
+        }
         Ok(())
     });
     match installed {
         Ok(()) => {
             old.discard();
-            Ok(pin)
+            Ok((pin, release))
         }
         Err(err) => Err(match old.restore() {
             Ok(()) => err,
             Err(restore_err) => err.wrap_err(restore_err.to_string()),
         }),
     }
+}
+
+/// An installed versioned plugin that `mise upgrade` would move.
+pub(in crate::cli) struct PluginUpdate {
+    pub(in crate::cli) name: String,
+    pub(in crate::cli) declared: DeclaredPlugin,
+    pub(in crate::cli) requested: String,
+    pub(in crate::cli) current: String,
+    /// The commit `current` names.
+    pub(in crate::cli) installed: String,
+    pub(in crate::cli) bump: Option<String>,
+    pub(in crate::cli) latest: Release,
+}
+
+#[derive(Default)]
+pub(in crate::cli) struct PluginUpdates {
+    pub(in crate::cli) updates: Vec<PluginUpdate>,
+    /// The plugins whose tags could not be listed.
+    pub(in crate::cli) unchecked: Vec<String>,
+}
+
+/// The installed plugins with a `version` that declare `global` config or
+/// not, as asked, and are behind the newest tag they select. With `bump`, the
+/// newest tag of all counts, and moves `version`. Plugins that locked mode
+/// holds are left out.
+pub(in crate::cli) async fn plugin_updates(
+    config: &Arc<Config>,
+    global: Option<bool>,
+    bump: bool,
+) -> Result<PluginUpdates> {
+    let mut result = PluginUpdates::default();
+    if !Settings::get().experimental_enabled(&PLUGIN_VERSIONS) {
+        return Ok(result);
+    }
+    for (name, declared) in system::plugin_declarations_from_config(config) {
+        let Some(spec) = declared.version.clone() else {
+            continue;
+        };
+        if global.is_some_and(|global| global != is_global_config(&declared.config))
+            || held_by_locked_mode(config, &declared)
+        {
+            continue;
+        }
+        let checked = async {
+            let Some(installed) = versioned::installed_commit(&name)? else {
+                return Ok(None);
+            };
+            // Nothing is written under `locked`, so the next apply would put
+            // back the commit the lockfile has.
+            if Settings::get().locked
+                && PluginPin::new(config, &name, &declared)?.is_some_and(|pin| pin.locked.is_some())
+            {
+                return Ok(None);
+            }
+            let tags = versioned::remote_tags(&declared.url).await?;
+            eyre::Ok(Some((installed, tags)))
+        };
+        let (installed, tags) = match checked.await {
+            Ok(Some(checked)) => checked,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!("could not check plugin {name} for updates: {err:#}");
+                result.unchecked.push(format!("plugin:{name}"));
+                continue;
+            }
+        };
+        let newest = versioned::select(
+            &tags,
+            &PluginVersion {
+                version: "latest".into(),
+                version_prefix: spec.version_prefix.clone(),
+            },
+        );
+        let bumped = newest.as_ref().filter(|_| bump).and_then(|newest| {
+            versioned::bumped_version(&spec.version, &newest.tag, spec.version_prefix.as_deref())
+        });
+        let latest = match &bumped {
+            Some(_) => newest,
+            None => versioned::select(&tags, &spec),
+        };
+        let Some(latest) = latest.filter(|latest| latest.commit != installed) else {
+            continue;
+        };
+        let prefix = spec.version_prefix.as_deref().unwrap_or_default();
+        let current = tags
+            .iter()
+            .find(|r| r.commit == installed && r.tag.starts_with(prefix))
+            .map(|r| r.tag.clone())
+            .unwrap_or_else(|| installed.chars().take(7).collect());
+        result.updates.push(PluginUpdate {
+            name,
+            requested: spec.version,
+            declared,
+            current,
+            installed,
+            bump: bumped,
+            latest,
+        });
+    }
+    Ok(result)
+}
+
+/// Moves one plugin to its update, writing a bumped `version` to the config
+/// and the commit to the lockfile once it is installed.
+pub(in crate::cli) async fn upgrade_plugin(
+    config: &Arc<Config>,
+    update: &PluginUpdate,
+) -> Result<()> {
+    let name = &update.name;
+    let mut declared = update.declared.clone();
+    // Checked before installing, so a config that can't be edited changes nothing.
+    if let Some(version) = &update.bump {
+        bumped_config(name, &declared, version)?;
+    }
+    let upgrade = Some((&update.latest, update.installed.as_str()));
+    converge_bootstrap_plugin(config, name, &declared, upgrade).await?;
+    if let Some(version) = &update.bump {
+        // Read again under the lock: the file may have been edited meanwhile.
+        let (_lock, _) = config_file::lock_and_parse_or_init(&declared.config).await?;
+        bumped_config(name, &declared, version)?.save()?;
+        if let Some(spec) = declared.version.as_mut() {
+            spec.version = version.clone();
+        }
+    }
+    if let Some(pin) = PluginPin::new(config, name, &declared)? {
+        pin.replace(config, &update.latest).await?;
+    }
+    Ok(())
+}
+
+/// The config file of `declared` with `version` as the version of plugin
+/// `name`, not yet saved. Fails if the file no longer declares it the same way.
+fn bumped_config(name: &str, declared: &DeclaredPlugin, version: &str) -> Result<MiseToml> {
+    let path = &declared.config;
+    let mut config = MiseToml::from_file(path)?;
+    let old = declared.version.as_ref().map_or("", |spec| &spec.version);
+    let unchanged = config
+        .bootstrap_config()
+        .and_then(|mut bootstrap| bootstrap.plugins.shift_remove(name))
+        .is_some_and(|now| now.url == declared.url && now.version == declared.version);
+    if !unchanged || !config.set_bootstrap_plugin_version(name, old, version)? {
+        bail!(
+            "could not find version {old} of plugin {name} from {} in {}; edit it by hand",
+            declared.url,
+            display_path(path)
+        );
+    }
+    Ok(config)
 }
 
 /// Declared plugins whose installed checkout differs from the config, by name.

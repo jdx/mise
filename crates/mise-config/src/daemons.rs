@@ -125,13 +125,17 @@ pub struct DaemonPortAuto {
     pub stride: Option<u16>,
 }
 
-/// Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.
+/// Hostname label the reverse proxy routes to this daemon, "@" to serve it at its checkout's own address, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout, or `<proxy>.<primary_label>.<project>.<tld>` there when pitchfork's `primary_label` is set. A worktree of a bare repository has no `<worktree>` part. "@" leaves out `<proxy>`, and needs pitchfork 2.39.0 or later.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
 pub enum DaemonProxy {
     Label(
-        #[schemars(length(max = 63), regex(pattern = r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"))] String,
+        #[schemars(
+            length(max = 63),
+            regex(pattern = r"^(@|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$")
+        )]
+        String,
     ),
     /// false opts out of the reverse proxy; true uses the daemon's name, which re-enables routing for a preset that opts out.
     Enabled(bool),

@@ -15,6 +15,13 @@ use std::sync::LazyLock;
 /// Named in errors and docs so an older supervisor's rejection is explicable.
 pub const REQUIRED_PITCHFORK: &str = "2.26.0";
 
+/// The `proxy` value that serves a daemon at its checkout's own address, with
+/// no daemon component.
+pub const APEX_LABEL: &str = "@";
+
+/// Pitchfork release that understands `proxy = "@"` and `primary_label`.
+pub const APEX_PITCHFORK: &str = "2.39.0";
+
 /// Maximum length of one DNS label (RFC 1035).
 const MAX_LABEL_LEN: usize = 63;
 
@@ -28,8 +35,10 @@ const MAX_HOSTNAME_LEN: usize = 253;
 pub struct RootLabels {
     /// Identifies the project itself across all of its checkouts.
     pub project: Option<String>,
-    /// Separates this checkout from the project's others. Absent in the
-    /// primary checkout, whose daemons sit directly under the project label.
+    /// Separates this checkout from the project's others: a linked worktree's
+    /// label, or the primary checkout's `primary_label`. Without that key the
+    /// primary checkout has none, and its daemons sit directly under the
+    /// project label.
     pub worktree: Option<String>,
 }
 
@@ -50,7 +59,8 @@ impl RootLabels {
 pub enum Proxy {
     /// `proxy = false`: no hostname, and so no URL export.
     Disabled,
-    /// `proxy = "label"`: the declaration names the hostname component.
+    /// `proxy = "label"`: the declaration names the hostname component, or is
+    /// [`APEX_LABEL`] to have none.
     Label(String),
     /// Absent, or `proxy = true`: the label comes from the daemon's name.
     Derived,
@@ -62,6 +72,9 @@ pub struct ProxySettings {
     pub https: bool,
     pub port: u16,
     pub tld: String,
+    /// Pitchfork's `general.worktree`. When off, its proxy routes no linked
+    /// worktree, so none can take a name from the primary checkout.
+    pub worktree_discovery: bool,
 }
 
 impl Default for ProxySettings {
@@ -73,6 +86,7 @@ impl Default for ProxySettings {
             https: true,
             port: 443,
             tld: "localhost".into(),
+            worktree_discovery: true,
         }
     }
 }
@@ -92,8 +106,9 @@ impl ProxySettings {
         }
     }
 
-    /// Where this checkout's own page lives, for `mise daemons urls`. The
-    /// primary checkout has no page of its own; its stack is the project.
+    /// Where this checkout's own page lives, for `mise daemons urls`. A primary
+    /// checkout without a `primary_label` has no page of its own; its stack is
+    /// the project.
     pub fn stack_url(&self, labels: &RootLabels) -> Option<String> {
         let project = labels.project.as_deref()?;
         let worktree = labels.worktree.as_deref()?;
@@ -165,10 +180,7 @@ fn read_proxy_settings() -> ProxySettings {
     let mut settings = ProxySettings::default();
     // Accumulated across the layers and settled once at the end; see below.
     let mut lan = Lan::default();
-    for path in [
-        Path::new("/etc/pitchfork/config.toml").to_path_buf(),
-        user_config_dir().join("config.toml"),
-    ] {
+    for path in settings_dirs().map(|dir| dir.join(SETTINGS_FILE)) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -179,6 +191,9 @@ fn read_proxy_settings() -> ProxySettings {
             );
             continue;
         };
+        if let Some(value) = worktree_discovery(&doc) {
+            settings.worktree_discovery = value;
+        }
         let Some(proxy) = doc.get("settings").and_then(|s| s.get("proxy")) else {
             continue;
         };
@@ -214,6 +229,36 @@ fn read_proxy_settings() -> ProxySettings {
         settings.tld = "local".into();
     }
     settings
+}
+
+/// The machine-wide file in each of [`settings_dirs`].
+const SETTINGS_FILE: &str = "config.toml";
+
+/// Where pitchfork reads its settings from, the machine's before the user's.
+fn settings_dirs() -> [PathBuf; 2] {
+    [PathBuf::from("/etc/pitchfork"), user_config_dir()]
+}
+
+/// The environment variables [`proxy_settings`] reads. An exported URL depends
+/// on them, so whatever keeps one has to notice when they change.
+pub const PROXY_ENV: [&str; 8] = [
+    "PITCHFORK_CONFIG_DIR",
+    "PITCHFORK_PROXY_HTTPS",
+    "PITCHFORK_PROXY_PORT",
+    "PITCHFORK_PROXY_TLD",
+    "PITCHFORK_PROXY_LAN",
+    "PITCHFORK_PROXY_LAN_IP",
+    "PITCHFORK_WORKTREE",
+    "PITCHFORK_PROXY_WORKTREE",
+];
+
+/// `general.worktree` in one of pitchfork's configuration files, or the
+/// `proxy.worktree` it was called before.
+fn worktree_discovery(doc: &toml::Value) -> Option<bool> {
+    let settings = doc.get("settings")?;
+    ["general", "proxy"]
+        .iter()
+        .find_map(|table| settings.get(table)?.get("worktree")?.as_bool())
 }
 
 /// `lan` and `lan_ip` as the layers have left them. They settle independently
@@ -259,6 +304,12 @@ fn apply_proxy_env(
     }
     if let Some(ip) = var("PITCHFORK_PROXY_LAN_IP") {
         lan.ip = ip.trim().to_string();
+    }
+    if let Some(value) = ["PITCHFORK_WORKTREE", "PITCHFORK_PROXY_WORKTREE"]
+        .iter()
+        .find_map(|key| var(key).as_deref().and_then(env_flag))
+    {
+        settings.worktree_discovery = value;
     }
     lan
 }
@@ -315,43 +366,252 @@ fn hostname_fits(host: &str) -> bool {
     host.len() <= MAX_HOSTNAME_LEN
 }
 
-/// The `worktree_label` a checkout's own pitchfork configuration declares.
+/// The configuration files pitchfork reads in a directory, highest precedence
+/// first.
+pub(crate) const PITCHFORK_CONFIGS: [&str; 4] = [
+    "pitchfork.local.toml",
+    "pitchfork.toml",
+    ".config/pitchfork.local.toml",
+    ".config/pitchfork.toml",
+];
+
+/// `root` and the directories above it that are below `checkout`, nearest
+/// first: where a nested project's pitchfork configuration can be.
+fn nested_dirs<'a>(checkout: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
+    root.ancestors()
+        .take_while(move |dir| *dir != checkout && dir.starts_with(checkout))
+}
+
+/// Where the project at `root` sits inside `checkout`, when that is below the
+/// checkout root and has pitchfork configuration of its own.
+fn nested_project(checkout: &Path, root: &Path) -> Option<PathBuf> {
+    nested_dirs(checkout, root)
+        .find(|dir| PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists()))
+        .and_then(|dir| dir.strip_prefix(checkout).ok())
+        .map(Path::to_path_buf)
+}
+
+/// The directories of one checkout pitchfork reads a label key from: its root,
+/// then the nested project's directory.
+fn label_dirs<'a>(
+    checkout: &'a Path,
+    nested: Option<&'a Path>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(checkout.to_path_buf()).chain(nested.map(|rel| checkout.join(rel)))
+}
+
+/// A hostname label key, such as `worktree_label`, as a checkout's own
+/// pitchfork configuration declares it.
 ///
-/// Pitchfork reads this key from the four configuration files in the checkout
+/// Pitchfork reads these keys from the four configuration files in the checkout
 /// itself, not from the file mise generates and registers, so mise has to read
-/// it from the same place or the two would disagree about the hostname. The
+/// them from the same place or the two would disagree about the hostname. The
 /// highest-precedence file wins, as it does for `namespace`.
-fn declared_worktree_label(dir: &Path) -> Option<String> {
-    for name in [
-        "pitchfork.local.toml",
-        "pitchfork.toml",
-        ".config/pitchfork.local.toml",
-        ".config/pitchfork.toml",
-    ] {
-        let path = dir.join(name);
-        if !path.exists() {
-            continue;
-        }
-        let Ok(doc) = std::fs::read_to_string(&path).map(|t| toml::from_str::<toml::Value>(&t))
-        else {
-            continue;
-        };
-        if let Ok(doc) = doc
-            && let Some(label) = doc.get("worktree_label").and_then(toml::Value::as_str)
-        {
-            return Some(label.to_string());
+fn declared_label(checkout: &Path, nested: Option<&Path>, key: &str) -> Option<String> {
+    label_dirs(checkout, nested).find_map(|dir| {
+        PITCHFORK_CONFIGS.iter().find_map(|name| {
+            // Refuses a FIFO or device, which in a sibling worktree would
+            // otherwise hang a checkout that never loads it as a project.
+            let doc = mise_util::file::read_config_to_string_if_exists(dir.join(name)).ok()??;
+            let doc = toml::from_str::<toml::Value>(&doc).ok()?;
+            Some(doc.get(key)?.as_str()?.to_string())
+        })
+    })
+}
+
+/// Render a declared label the way pitchfork does: it is a template that sees
+/// only where the checkout is, as `worktree.name`, `worktree.parent` and
+/// `worktree.path`. `None` when it does not render or leaves nothing usable.
+fn render_label(key: &str, template: &str, dir: &Path) -> Option<String> {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut ctx = tera::Context::new();
+    ctx.insert(
+        "worktree",
+        &std::collections::BTreeMap::from([
+            ("name", name(dir)),
+            ("parent", dir.parent().map(name).unwrap_or_default()),
+            ("path", dir.to_string_lossy().into_owned()),
+        ]),
+    );
+    let mut renderer = label_renderer();
+    let rendered = renderer
+        .add_raw_template(key, template)
+        .and_then(|()| renderer.render(key, &ctx));
+    match rendered {
+        Ok(label) => sanitize_label(&label),
+        Err(err) => {
+            warn_once!(
+                "[daemons] cannot render {key} in {}: {err}",
+                mise_util::file::display_path(dir)
+            );
+            None
         }
     }
-    None
+}
+
+/// Pitchfork's engine for label templates: Tera's built-ins and its own
+/// `default` filter. Not mise's, whose `exec`, `read_file` and `get_env` would
+/// let an unreviewed pitchfork config run commands or name a host pitchfork
+/// does not serve.
+fn label_renderer() -> tera::Tera {
+    let mut tera = tera::Tera::default();
+    tera.register_filter(
+        "default",
+        |value: &tera::Value,
+         kwargs: tera::Kwargs,
+         _: &tera::State|
+         -> tera::TeraResult<tera::Value> {
+            let fallback = kwargs.must_get::<tera::Value>("value")?;
+            let boolean = kwargs.get::<bool>("boolean")?.unwrap_or_default();
+            if value.is_undefined() || value.is_none() || (boolean && !value.is_truthy()) {
+                Ok(fallback)
+            } else {
+                Ok(value.clone())
+            }
+        },
+    );
+    tera
 }
 
 /// The label naming one linked worktree: what its own configuration declares,
 /// otherwise its directory name.
-fn worktree_label(dir: &Path) -> Option<String> {
-    match declared_worktree_label(dir) {
-        Some(label) => sanitize_label(&label),
+fn worktree_label(dir: &Path, nested: Option<&Path>) -> Option<String> {
+    match declared_label(dir, nested, "worktree_label") {
+        Some(label) => render_label("worktree_label", &label, dir),
         None => sanitize_label(&dir.file_name()?.to_string_lossy()),
     }
+}
+
+/// The linked worktrees of `repository` that go by `label`, including any that
+/// pitchfork might leave out of a nested project.
+fn claimants(repository: &Path, nested: Option<&Path>, label: &str) -> Vec<PathBuf> {
+    mise_util::git::linked_worktrees(repository)
+        .into_iter()
+        .filter(|wt| worktree_label(wt, nested).as_deref() == Some(label))
+        .collect()
+}
+
+/// The label pitchfork gives the primary checkout, only when `primary_label`
+/// asks for one. A linked worktree with the same label keeps it, and the
+/// primary checkout then has none, as long as that worktree is the only one:
+/// pitchfork drops a label two worktrees claim. Without worktree discovery it
+/// counts no linked worktree, so none takes the label.
+///
+/// The inner `None` is a checkout with no label. The outer one is a checkout
+/// whose label cannot be told, so it has no URL: pitchfork may leave out a
+/// worktree with no pitchfork file for a nested project, and whether it counts
+/// decides the label.
+fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<Option<String>> {
+    let Some(label) = declared_label(dir, nested, "primary_label")
+        .and_then(|template| render_label("primary_label", &template, dir))
+    else {
+        return Some(None);
+    };
+    let claimants = if discovery {
+        claimants(dir, nested, &label)
+    } else {
+        Vec::new()
+    };
+    // Without a nested project pitchfork counts them all, as far as mise knows.
+    let unsure: Vec<&PathBuf> = claimants
+        .iter()
+        .filter(|wt| {
+            nested.is_some()
+                && !label_dirs(wt, nested).any(|dir| {
+                    PITCHFORK_CONFIGS
+                        .iter()
+                        .any(|name| dir.join(name).is_file())
+                })
+        })
+        .collect();
+    // Only a single claimant takes the label, so two sure ones settle it.
+    if let Some(worktree) = unsure.first()
+        && claimants.len() - unsure.len() <= 1
+    {
+        warn_once!(
+            "[daemons] cannot tell whether pitchfork counts the worktree at {} as claiming `primary_label` '{label}', so the primary checkout has no URL. Set a different `primary_label`.",
+            mise_util::file::display_path(worktree)
+        );
+        return None;
+    }
+    if let [claimant] = claimants.as_slice() {
+        warn_once!(
+            "[daemons] `primary_label` '{label}' is also the label of the worktree at {}, so the primary checkout has none. Set a different `primary_label`, or a different `worktree_label` for the worktree.",
+            mise_util::file::display_path(claimant)
+        );
+        return Some(None);
+    }
+    Some(Some(label))
+}
+
+/// What [`labels`] reads for `root` besides mise's own configuration, so that a
+/// change to it is noticed: pitchfork's settings and project files, and the
+/// linked worktrees that could claim this checkout's label, for a linked
+/// worktree or a primary checkout with a `primary_label`.
+/// Each is a directory and a name in it, listed whether or not it exists, since
+/// creating one changes the labels too.
+pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let checkout = mise_util::git::checkout_of(&root);
+    let linked = checkout.worktree.as_deref();
+    let dir = linked.or(checkout.repository.as_deref()).unwrap_or(&root);
+    let nested = nested_project(dir, &root);
+    let nested = nested.as_deref();
+    // The nearest directory with a pitchfork file is the nested project, so a
+    // first file in any of them can change which one is read.
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(nested_dirs(dir, &root).map(Path::to_path_buf));
+    // The settings decide the URL's scheme, port and TLD, and whether linked
+    // worktrees are discovered at all.
+    let mut inputs: Vec<(PathBuf, &'static str)> = settings_dirs()
+        .into_iter()
+        .map(|dir| (dir, SETTINGS_FILE))
+        .collect();
+    // A bare repository's worktrees have no primary checkout to list them.
+    let repository = match linked {
+        Some(_) => checkout.repository.as_deref(),
+        None => declared_label(dir, nested, "primary_label")
+            .is_some()
+            .then_some(dir),
+    };
+    if let Some(repository) = repository
+        && proxy_settings().worktree_discovery
+    {
+        // Adding or removing a worktree changes this directory, and moving one
+        // rewrites only the pointer to it inside its entry.
+        inputs.push((repository.join(".git"), "worktrees"));
+        let mut entries: Vec<PathBuf> =
+            std::fs::read_dir(repository.join(".git").join("worktrees"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+        // Listed in a stable order: the env cache hashes these as a sequence.
+        entries.sort();
+        inputs.extend(entries.into_iter().map(|entry| (entry, "gitdir")));
+        // A directory deleted by hand stays registered until git prunes it, but
+        // stops being a worktree as soon as its `.git` file is gone, and is one
+        // again if it comes back. So each is watched, there or not.
+        for dot_git in mise_util::git::registered_worktree_dot_gits(repository) {
+            if let Some(wt) = dot_git.parent() {
+                inputs.push((wt.to_path_buf(), ".git"));
+            }
+        }
+        for wt in mise_util::git::linked_worktrees(repository) {
+            dirs.extend(label_dirs(&wt, nested));
+        }
+    }
+    inputs.extend(dirs.into_iter().flat_map(|dir| {
+        PITCHFORK_CONFIGS
+            .iter()
+            .map(move |name| (dir.clone(), *name))
+    }));
+    inputs
 }
 
 /// The hostname components for a project root, derived the way pitchfork
@@ -404,12 +664,30 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
                 .and_then(|name| sanitize_label(&name.to_string_lossy()))
         }
     };
-    let worktree = checkout.worktree.as_deref().and_then(worktree_label);
+    let linked = checkout.worktree.as_deref();
+    let dir = linked.or(checkout.repository.as_deref()).unwrap_or(&root);
+    let nested = nested_project(dir, &root);
+    let worktree = linked.and_then(|wt| worktree_label(wt, nested.as_deref()));
     // A worktree whose name yields no label cannot be told from the primary
     // checkout by the suffix, which would hand both one hostname for two
     // different ports. Without a name for this copy there is no hostname for
     // it at all.
     if checkout.worktree.is_some() && worktree.is_none() {
+        return Ok(RootLabels::default());
+    }
+    // Pitchfork routes neither of two worktrees that claim one label.
+    if let (Some(linked), Some(repository), Some(label)) =
+        (linked, checkout.repository.as_deref(), worktree.as_deref())
+        && proxy_settings().worktree_discovery
+        && let Some(other) = claimants(repository, nested.as_deref(), label)
+            .into_iter()
+            .find(|other| other != linked)
+    {
+        warn_once!(
+            "[daemons] the worktree label '{label}' of {} is also the label of the worktree at {}, so neither has a URL. Set a different `worktree_label` in one of them.",
+            mise_util::file::display_path(linked),
+            mise_util::file::display_path(&other)
+        );
         return Ok(RootLabels::default());
     }
     // A checkout that names itself has no worktree component to be told apart
@@ -429,6 +707,16 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
             settings.namespace.as_deref().unwrap_or_default()
         );
     }
+    // Added after the warning above, which is about linked worktrees only.
+    let worktree = if linked.is_some() {
+        worktree
+    } else {
+        let discovery = proxy_settings().worktree_discovery;
+        let Some(label) = primary_label(dir, nested.as_deref(), discovery) else {
+            return Ok(RootLabels::default());
+        };
+        label
+    };
     Ok(RootLabels { project, worktree })
 }
 
@@ -494,11 +782,15 @@ pub fn apply(
         None | Some(toml::Value::Boolean(true)) => Proxy::Derived,
         Some(toml::Value::Boolean(false)) => Proxy::Disabled,
         Some(toml::Value::String(label)) => {
-            validate_label(&format!("[daemons.{name}].proxy label"), label)?;
+            if label != APEX_LABEL {
+                validate_label(&format!("[daemons.{name}].proxy label"), label)?;
+            }
             Proxy::Label(label.clone())
         }
         Some(other) => {
-            bail!("[daemons.{name}].proxy must be a hostname label, true, or false; got {other}")
+            bail!(
+                "[daemons.{name}].proxy must be a hostname label, \"@\", true, or false; got {other}"
+            )
         }
     };
     if tls.is_some() {
@@ -533,7 +825,13 @@ pub fn apply(
     table.insert("proxy".into(), toml::Value::String(label.clone()));
     let host = labels
         .suffix(tld)
-        .map(|suffix| format!("{label}.{suffix}"))
+        .map(|suffix| {
+            if label == APEX_LABEL {
+                suffix
+            } else {
+                format!("{label}.{suffix}")
+            }
+        })
         .filter(|host| hostname_fits(host));
     // A name too long for DNS is no name at all, and pitchfork refuses it too.
     // Nothing the declaration asked for causes this, so it is withdrawn rather
@@ -625,6 +923,8 @@ mod tests {
         std::fs::write(private.join("commondir"), "../..\n").unwrap();
         let linked = tmp.join("shop-pr-42");
         std::fs::create_dir_all(&linked).unwrap();
+        let pointer = linked.join(".git").display().to_string();
+        std::fs::write(private.join("gitdir"), pointer + "\n").unwrap();
         std::fs::write(
             linked.join(".git"),
             format!("gitdir: {}\n", private.display()),
@@ -665,18 +965,21 @@ mod tests {
             https: false,
             port: 80,
             tld: "localhost".into(),
+            ..ProxySettings::default()
         };
         assert_eq!(plain.url(host), "http://api.shop.localhost");
         let custom = ProxySettings {
             https: true,
             port: 8443,
             tld: "localhost".into(),
+            ..ProxySettings::default()
         };
         assert_eq!(custom.url(host), "https://api.shop.localhost:8443");
         let http_custom = ProxySettings {
             https: false,
             port: 8088,
             tld: "test".into(),
+            ..ProxySettings::default()
         };
         assert_eq!(http_custom.url(host), "http://api.shop.localhost:8088");
     }
@@ -724,7 +1027,8 @@ mod tests {
             ProxySettings {
                 https: false,
                 port: 8088,
-                tld: "test".into()
+                tld: "test".into(),
+                ..ProxySettings::default()
             }
         );
 
@@ -1283,6 +1587,250 @@ mod tests {
                 .worktree
                 .as_deref(),
             Some("pr-42")
+        );
+    }
+
+    #[test]
+    fn primary_label_names_the_primary_checkout_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        for dir in [&primary, &linked] {
+            std::fs::write(dir.join("pitchfork.toml"), "primary_label = 'Main'\n").unwrap();
+        }
+        let resolved = labels(&primary, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("main"));
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("shop-pr-42"));
+    }
+
+    #[test]
+    fn declared_labels_are_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        std::fs::write(
+            primary.join("pitchfork.toml"),
+            "primary_label = '{{ worktree.name }}-main'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            linked.join("pitchfork.toml"),
+            "worktree_label = 'wt-{{ worktree.name }}'\n",
+        )
+        .unwrap();
+        let resolved = labels(&primary, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("shop-main"));
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("wt-shop-pr-42"));
+    }
+
+    #[test]
+    fn a_worktree_keeps_a_label_primary_label_also_asks_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        std::fs::write(primary.join("pitchfork.toml"), "primary_label = 'Main'\n").unwrap();
+        std::fs::write(linked.join("pitchfork.toml"), "worktree_label = 'main'\n").unwrap();
+        assert_eq!(labels(&primary, &settings(None)).unwrap().worktree, None);
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("main"));
+
+        let inputs: Vec<PathBuf> = label_inputs(&primary)
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .collect();
+        let primary = primary.canonicalize().unwrap();
+        assert!(inputs.contains(&primary.join("pitchfork.toml")));
+        assert!(inputs.contains(&primary.join(".git/worktrees")));
+        assert!(inputs.contains(&primary.join(".git/worktrees/pr-42/gitdir")));
+        let claimed = linked.canonicalize().unwrap().join("pitchfork.toml");
+        assert!(inputs.contains(&claimed));
+        // Not there yet, and creating it would change the label.
+        assert!(inputs.contains(&primary.join("pitchfork.local.toml")));
+        // Deleting the worktree by hand is noticed before git prunes it, and so
+        // is putting it back. The path is the one git recorded, which symlinks
+        // in it, as in macOS's temporary directory, leave unresolved.
+        let dot_git = linked.join(".git");
+        assert!(inputs.contains(&dot_git));
+        let pointer = std::fs::read(&dot_git).unwrap();
+        std::fs::remove_file(&dot_git).unwrap();
+        assert!(
+            label_inputs(&primary)
+                .into_iter()
+                .any(|(dir, name)| dir.join(name) == dot_git)
+        );
+        std::fs::write(&dot_git, pointer).unwrap();
+        // pitchfork's settings decide the port, the TLD and worktree discovery.
+        for dir in settings_dirs() {
+            assert!(inputs.contains(&dir.join("config.toml")));
+        }
+    }
+
+    #[test]
+    fn worktrees_that_claim_one_label_get_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let private = primary.join(".git").join("worktrees").join("fix");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("commondir"), "../..\n").unwrap();
+        let other = tmp.path().join("shop-fix");
+        std::fs::create_dir_all(&other).unwrap();
+        let pointer = other.join(".git").display().to_string();
+        std::fs::write(private.join("gitdir"), pointer + "\n").unwrap();
+        std::fs::write(
+            other.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        )
+        .unwrap();
+        std::fs::write(linked.join("pitchfork.toml"), "worktree_label = 'same'\n").unwrap();
+        std::fs::write(other.join("pitchfork.toml"), "worktree_label = 'Same'\n").unwrap();
+        for dir in [&linked, &other] {
+            let resolved = labels(dir, &settings(None)).unwrap();
+            assert_eq!((resolved.project, resolved.worktree), (None, None));
+        }
+        // The other worktree's label is an input of this one.
+        let claimed = other.canonicalize().unwrap().join("pitchfork.toml");
+        assert!(
+            label_inputs(&linked)
+                .into_iter()
+                .any(|(dir, name)| dir.join(name) == claimed)
+        );
+        std::fs::write(other.join("pitchfork.toml"), "worktree_label = 'fix'\n").unwrap();
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("same"));
+        // A nested project's label is claimed by a worktree that lacks it too.
+        std::fs::remove_file(linked.join("pitchfork.toml")).unwrap();
+        std::fs::remove_file(other.join("pitchfork.toml")).unwrap();
+        let api = linked.join("apps").join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("pitchfork.toml"), "worktree_label = 'shop-fix'\n").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_label_file_that_is_not_a_regular_file_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pitchfork.local.toml");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        std::fs::write(
+            tmp.path().join("pitchfork.toml"),
+            "worktree_label = 'next'\n",
+        )
+        .unwrap();
+        let label = declared_label(tmp.path(), None, "worktree_label");
+        assert_eq!(label.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn every_variable_the_proxy_settings_read_is_listed() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        apply_proxy_env(&mut ProxySettings::default(), Lan::default(), |key| {
+            asked.borrow_mut().push(key.to_string());
+            None
+        });
+        for key in asked.into_inner() {
+            assert!(PROXY_ENV.contains(&key.as_str()), "{key}");
+        }
+    }
+
+    #[test]
+    fn no_worktree_takes_primary_label_when_pitchfork_discovers_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        std::fs::write(primary.join("pitchfork.toml"), "primary_label = 'main'\n").unwrap();
+        std::fs::write(linked.join("pitchfork.toml"), "worktree_label = 'main'\n").unwrap();
+        assert_eq!(primary_label(&primary, None, true), Some(None));
+        assert_eq!(
+            primary_label(&primary, None, false).flatten().as_deref(),
+            Some("main")
+        );
+
+        let from_file = |text: &str| worktree_discovery(&toml::from_str(text).unwrap());
+        assert_eq!(
+            from_file("[settings.general]\nworktree = false"),
+            Some(false)
+        );
+        assert_eq!(from_file("[settings.proxy]\nworktree = false"), Some(false));
+        assert_eq!(from_file("[settings.proxy]\ntld = 'test'"), None);
+        for key in ["PITCHFORK_WORKTREE", "PITCHFORK_PROXY_WORKTREE"] {
+            let mut settings = ProxySettings::default();
+            apply_proxy_env(&mut settings, Lan::default(), |asked| {
+                (asked == key).then(|| "false".to_string())
+            });
+            assert!(!settings.worktree_discovery, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_claim_pitchfork_may_not_count_withholds_a_nested_primary_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let api = primary.join("apps").join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("pitchfork.toml"), "primary_label = 'shop-pr-42'\n").unwrap();
+        assert_eq!(
+            labels(&api, &settings(None)).unwrap(),
+            RootLabels::default()
+        );
+        // A directory by that name is not a file pitchfork can load.
+        std::fs::create_dir(linked.join("pitchfork.toml")).unwrap();
+        assert_eq!(
+            labels(&api, &settings(None)).unwrap(),
+            RootLabels::default()
+        );
+        // With a pitchfork file of its own the worktree surely claims the label.
+        std::fs::remove_dir(linked.join("pitchfork.toml")).unwrap();
+        std::fs::write(linked.join("pitchfork.toml"), "").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert!(resolved.project.is_some());
+        assert_eq!(resolved.worktree, None);
+    }
+
+    #[test]
+    fn a_nested_project_declares_labels_the_checkout_root_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, _) = checkout_pair(tmp.path());
+        let api = primary.join("packages").join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("pitchfork.toml"), "primary_label = 'nested'\n").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("nested"));
+        assert_eq!(labels(&primary, &settings(None)).unwrap().worktree, None);
+        std::fs::write(primary.join("pitchfork.toml"), "primary_label = 'root'\n").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn a_first_pitchfork_file_between_project_and_checkout_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, _) = checkout_pair(tmp.path());
+        let web = primary.join("apps").join("web").join("service");
+        std::fs::create_dir_all(&web).unwrap();
+        // The nearest directory with a file is read, so one nearer than the
+        // current choice takes over as much as a first one does.
+        std::fs::write(primary.join("apps").join("pitchfork.toml"), "").unwrap();
+        let inputs: Vec<PathBuf> = label_inputs(&web)
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .collect();
+        let primary = primary.canonicalize().unwrap();
+        for dir in ["", "apps", "apps/web", "apps/web/service"] {
+            let file = primary.join(dir).join("pitchfork.toml");
+            assert!(inputs.contains(&file), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn label_templates_get_only_pitchforks_functions() {
+        let dir = Path::new("/src/shop");
+        let render = |template| render_label("primary_label", template, dir);
+        assert_eq!(render("{{ exec(command='echo ran') }}"), None);
+        assert_eq!(render("{{ get_env(name='HOME') }}"), None);
+        assert_eq!(render("{{ read_file(path='/etc/hostname') }}"), None);
+        assert_eq!(
+            render("{{ worktree.missing | default(value=worktree.name) }}").as_deref(),
+            Some("shop")
         );
     }
 }

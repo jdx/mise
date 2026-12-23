@@ -588,12 +588,12 @@
       ]
     },
     "daemon_proxy": {
-      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.",
+      "description": "Hostname label the reverse proxy routes to this daemon, \"@\" to serve it at its checkout's own address, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout, or `<proxy>.<primary_label>.<project>.<tld>` there when pitchfork's `primary_label` is set. A worktree of a bare repository has no `<worktree>` part. \"@\" leaves out `<proxy>`, and needs pitchfork 2.39.0 or later.",
       "oneOf": [
         {
           "type": "string",
           "maxLength": 63,
-          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+          "pattern": "^(@|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$"
         },
         {
           "type": "boolean",
@@ -4989,6 +4989,10 @@
         "skip_if": {
           "type": "string",
           "description": "shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful"
+        },
+        "mise_env": {
+          "type": "string",
+          "description": "environments whose config files give this task its env, vars and tools, as `mise -E` would"
         },
         "deny_all": {
           "type": "boolean",
@@ -10423,8 +10427,33 @@
           "type": "object",
           "description": "package manager plugins to install with `mise bootstrap plugins apply`, keyed by manager name",
           "additionalProperties": {
-            "type": "string",
-            "description": "plugin git URL"
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "plugin git URL"
+              },
+              {
+                "type": "object",
+                "description": "[experimental] a plugin installed from the newest git tag `version` selects",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "description": "plugin git URL, without a ref"
+                  },
+                  "version": {
+                    "type": "string",
+                    "description": "`latest`, or a version or version prefix such as `0.3`, matched against the repository's git tags",
+                    "minLength": 1
+                  },
+                  "version_prefix": {
+                    "type": "string",
+                    "description": "what the tags put before the version, such as `ps5-config-v`"
+                  }
+                },
+                "required": ["url", "version"],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "packages": {

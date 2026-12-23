@@ -1408,12 +1408,7 @@ pub fn resolve_namespace(root: &Path, settings: Option<&DaemonSettings>) -> Resu
 pub fn namespace(root: &Path) -> Result<String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut has_native = false;
-    for name in [
-        "pitchfork.local.toml",
-        "pitchfork.toml",
-        ".config/pitchfork.local.toml",
-        ".config/pitchfork.toml",
-    ] {
+    for name in crate::urls::PITCHFORK_CONFIGS {
         let path = root.join(name);
         if path.exists() {
             let doc: toml::Value = toml::from_str(&std::fs::read_to_string(path)?)?;
@@ -1489,6 +1484,14 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
         header.push_str(&format!(
             "# Hostname routing (per-daemon proxy labels) needs pitchfork {}.\n",
             crate::urls::REQUIRED_PITCHFORK
+        ));
+    }
+    if set.daemons.values().any(|d| {
+        d.table.get("proxy").and_then(toml::Value::as_str) == Some(crate::urls::APEX_LABEL)
+    }) {
+        header.push_str(&format!(
+            "# proxy = \"@\" needs pitchfork {}.\n",
+            crate::urls::APEX_PITCHFORK
         ));
     }
     for daemon in set.daemons.values() {

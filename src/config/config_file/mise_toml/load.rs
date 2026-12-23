@@ -17,7 +17,7 @@ use crate::tera::{BASE_CONTEXT, contains_template_syntax};
 use crate::{env, file};
 
 use super::super::diagnostic::toml_parse_error;
-use super::super::{tool_key_requires_trust, version_requires_trust};
+use super::super::{tool_key_requires_trust, tool_version_requires_trust};
 use super::template::toml_document_has_template;
 use super::{MiseToml, declared_tool_names};
 
@@ -417,7 +417,8 @@ impl MiseToml {
 ///   whose host would receive the user's forge token like an `api_url`
 ///   option's. A `path:` version is excluded as well: it needs no install,
 ///   so it would put a directory of the repository on PATH as soon as the
-///   config loads.
+///   config loads. So is one that can name a commit nobody published, such as
+///   a pull request's (see [`tool_version_requires_trust`]).
 /// - `[tasks]` definitions are inert until the user explicitly runs one
 /// - no Tera template syntax anywhere — templates render while config and
 ///   tasks load and can run arbitrary commands via exec()
@@ -449,28 +450,32 @@ pub(super) fn is_safe_config_body(body: &str) -> bool {
             _ => None,
         }
     }
-    table.iter().all(|(key, value)| match key.get_ref().as_ref() {
-        "min_version" => true,
-        // a task that lists secrets is only inert once the file is trusted
-        "tasks" => !as_table(value.get_ref()).is_some_and(|tasks| {
-            tasks.values().any(|t| {
-                as_table(t.get_ref()).is_some_and(|t| t.keys().any(|k| k.get_ref() == "secrets"))
-            })
-        }),
-        "tools" => as_table(value.get_ref()).is_some_and(|tools| {
-            tools.iter().all(|(tool, version)| {
-                !tool_key_requires_trust(tool.get_ref())
+    table
+        .iter()
+        .all(|(key, value)| match key.get_ref().as_ref() {
+            "min_version" => true,
+            // a task that lists secrets is only inert once the file is trusted
+            "tasks" => !as_table(value.get_ref()).is_some_and(|tasks| {
+                tasks.values().any(|t| {
+                    as_table(t.get_ref())
+                        .is_some_and(|t| t.keys().any(|k| k.get_ref() == "secrets"))
+                })
+            }),
+            "tools" => as_table(value.get_ref()).is_some_and(|tools| {
+                tools.iter().all(|(tool, version)| {
+                let tool = tool.get_ref();
+                let is_safe = |v: &DeValue| {
+                    matches!(v, DeValue::String(v) if !tool_version_requires_trust(tool, v))
+                };
+                !tool_key_requires_trust(tool)
                     && match version.get_ref() {
-                        DeValue::String(v) => !version_requires_trust(v),
-                        DeValue::Array(versions) => versions.iter().all(
-                            |v| matches!(v.get_ref(), DeValue::String(v) if !version_requires_trust(v)),
-                        ),
-                        _ => false,
+                        DeValue::Array(versions) => versions.iter().all(|v| is_safe(v.get_ref())),
+                        version => is_safe(version),
                     }
             })
-        }),
-        _ => false,
-    })
+            }),
+            _ => false,
+        })
 }
 
 /// Merge version aliases per tool: a name this file defines overrides the same

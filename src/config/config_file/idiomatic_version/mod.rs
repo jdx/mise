@@ -5,7 +5,7 @@ use eyre::{Result, eyre};
 use crate::args::{BackendArg, BackendResolution};
 use crate::backend::BackendList;
 use crate::config::config_file::{
-    ConfigFile, ensure_tool_request_count, trust_check, version_requires_trust,
+    ConfigFile, ensure_tool_request_count, tool_version_requires_trust, trust_check,
 };
 use crate::config::{Settings, is_global_config};
 use crate::file;
@@ -32,8 +32,8 @@ impl IdiomaticVersionFile {
     }
 
     /// Whether the file needs trust before it is parsed. These files only pick
-    /// versions, so nothing but a `path:` one does (see
-    /// [`version_requires_trust`]).
+    /// versions, so only some versions do (see
+    /// [`tool_version_requires_trust`]).
     pub(crate) async fn path_requires_trust(path: &Path, plugins: &BackendList) -> bool {
         if is_global_config(path) {
             return false;
@@ -53,7 +53,7 @@ impl IdiomaticVersionFile {
             if let Ok(versions) = plugin.parse_idiomatic_file_with_options(path).await
                 && versions
                     .iter()
-                    .any(|(version, _)| version_requires_trust(version))
+                    .any(|(version, _)| tool_version_requires_trust(&plugin.ba().short, version))
             {
                 return true;
             }
@@ -100,7 +100,9 @@ impl IdiomaticVersionFile {
                     count += versions.len();
                     ensure_tool_request_count(&path, count)?;
                     for (version, mut options) in versions {
-                        if version_requires_trust(&version) && !is_global_config(&path) {
+                        if tool_version_requires_trust(&plugin.ba().short, &version)
+                            && !is_global_config(&path)
+                        {
                             trust_check(&path)?;
                         }
                         let backend = package_manager_checksum_backend(

@@ -465,9 +465,12 @@ Each command runs with the shell from
 as inline tasks do. A failing hook stops the run, and a dry run prints each
 command instead of running it. A dry run never calls `exec()`, so it prints a
 hook whose template calls `exec()`, or reads a var computed with it, as written,
-with a note that gives the render error. Hooks run in mise's own environment, not a task
-environment, so a command that needs tools from `[tools]` should go through
+with a note that gives the render error. Hooks run in mise's own environment, not
+a task environment, so a command that needs tools from `[tools]` should go through
 `mise exec --`, as above, or move to the [`bootstrap` task](#the-bootstrap-task).
+For the same reason, `[env]` values are not set in a hook. A `mise` that a hook
+starts does use the environments selected with `-E` or `MISE_ENV`, and
+`MISE_ENV` in the hook lists the active ones.
 
 Hook commands are [Tera templates](/templates.html) rendered with the declaring
 config's context, such as <code v-pre>{{ config_root }}</code>,

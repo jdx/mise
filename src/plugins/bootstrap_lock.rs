@@ -1,25 +1,30 @@
-//! Holds a `[bootstrap.plugins]` entry that pins a tag to the commit recorded in
-//! `mise.lock`, so a tag moved upstream doesn't change what gets installed.
-//! Branches are meant to move and a full commit SHA already says where it is,
-//! so neither is recorded.
+//! Holds a `[bootstrap.plugins]` entry that pins a tag, or has a `version`, to
+//! the commit recorded in `mise.lock`, so a tag moved or added upstream doesn't
+//! change what gets installed. Branches are meant to move and a full commit SHA
+//! already says where it is, so neither is recorded.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use eyre::{Result, WrapErr, eyre};
-use heck::ToKebabCase;
+use eyre::{Result, WrapErr, bail, eyre};
 
-use super::{
-    PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path, lock_plugin,
-    managed_git_plugin_repo_path,
-};
+use super::versioned::{self, Release};
+use super::{PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path, lock_plugin};
 use crate::backend::tool_directory_name;
 use crate::config::{Config, Settings, is_global_config};
 use crate::file::display_path;
-use crate::git::Git;
 use crate::lockfile::Lockfile;
 use crate::lockfile::bootstrap_plugins::{LockedPlugin, update_plugins};
+use crate::system::{DeclaredPlugin, PluginVersion};
 use crate::toolset::ToolSource;
 use crate::{dirs, github, lockfile};
+
+/// What an entry asks for, which is what gets locked to a commit.
+enum Follows {
+    /// A tag named in the source.
+    Ref(String),
+    /// The newest tag its `version` selects.
+    Version(PluginVersion),
+}
 
 /// A `[bootstrap.plugins]` entry whose commit a lockfile can hold.
 pub struct PluginPin {
@@ -29,36 +34,35 @@ pub struct PluginPin {
     /// The config file that declares it.
     config_path: PathBuf,
     lockfile: PathBuf,
-    git_ref: String,
-    /// The commit the lockfile records for this entry.
-    pub locked: Option<String>,
+    follows: Follows,
+    /// What the lockfile records for this entry, named by its tag.
+    pub locked: Option<Release>,
 }
 
 impl PluginPin {
     /// `None` for an entry with nothing to lock, or with lockfiles off. Fails
     /// if the lockfile can't be read, since it may hold this entry's commit.
-    pub fn new(
-        config: &Config,
-        name: &str,
-        source: &str,
-        config_path: &Path,
-    ) -> Result<Option<Self>> {
+    pub fn new(config: &Config, name: &str, declared: &DeclaredPlugin) -> Result<Option<Self>> {
+        let source = declared.url.as_str();
         if !Settings::get().lockfile_enabled()
             || source.starts_with("packslip:")
             || local_plugin_source_path(source).is_some()
         {
             return Ok(None);
         }
-        let PluginSource::Git {
-            git_ref: Some(git_ref),
-            ..
-        } = PluginSource::parse(source)
-        else {
+        let PluginSource::Git { git_ref, .. } = PluginSource::parse(source) else {
             return Ok(None);
         };
-        if github::is_full_commit_sha(&git_ref) || git_ref.starts_with("refs/heads/") {
-            return Ok(None);
-        }
+        let follows = match (&declared.version, git_ref) {
+            (Some(spec), None) => Follows::Version(spec.clone()),
+            (None, Some(git_ref))
+                if !github::is_full_commit_sha(&git_ref) && !git_ref.starts_with("refs/heads/") =>
+            {
+                Follows::Ref(git_ref)
+            }
+            _ => return Ok(None),
+        };
+        let config_path = declared.config.as_path();
         let Some((lockfile, _)) = lockfile::lockfile_path_for_tool_source(
             config,
             &ToolSource::MiseToml(config_path.to_path_buf()),
@@ -71,46 +75,76 @@ impl PluginPin {
             Lockfile::read(file)
                 .wrap_err_with(|| format!("failed to read {}", display_path(file)))?;
         }
+        let (version, version_prefix) = version_key(&follows);
         let locked = lockfile::read_lockfile_for_config_path(config, config_path)
-            .locked_plugin(name, &without_credentials(source))
-            .map(|entry| entry.commit.clone());
+            .locked_plugin(name, &without_credentials(source), version, version_prefix)
+            .map(|entry| Release {
+                tag: match &follows {
+                    Follows::Ref(git_ref) => git_ref.clone(),
+                    Follows::Version(_) => entry.tag.clone().unwrap_or_default(),
+                },
+                commit: entry.commit.clone(),
+            });
         Ok(Some(Self {
             name: name.to_string(),
             source: source.to_string(),
             config_path: config_path.to_path_buf(),
             lockfile,
-            git_ref,
+            follows,
             locked,
         }))
     }
 
-    /// What to install: the config's entry, with a locked commit in place of
-    /// the ref it was locked from.
+    /// What to install for an entry that names a tag: the config's entry, with
+    /// a locked commit in place of the ref it was locked from.
     pub fn install_source(&self) -> Result<String> {
-        let Some(commit) = &self.locked else {
+        let (Follows::Ref(git_ref), Some(locked)) = (&self.follows, &self.locked) else {
             return Ok(self.source.clone());
         };
-        with_ref(&self.source, &self.git_ref, commit).ok_or_else(|| {
+        with_ref(&self.source, git_ref, &locked.commit).ok_or_else(|| {
             eyre!(
-                "cannot install the locked commit of plugin {}: its ref {} can't be replaced",
+                "cannot install the locked commit of plugin {}: its ref {git_ref} can't be replaced",
                 self.name,
-                self.git_ref
             )
         })
     }
 
-    /// Locks the commit of an installed tag that has none yet. Writes what
-    /// `[skills]` would: an existing lockfile, or a project's that
-    /// `lockfile = true` asks for, and nothing under `--locked`. True when
-    /// another process locked a different commit first, so the checkout has
-    /// to be replaced with that one.
-    pub async fn record(&self, config: &Config) -> Result<bool> {
-        if self.locked.is_some()
-            || Settings::get().locked
+    /// Locks the commit of an installed entry that has none yet. `release` is
+    /// what was installed for a `version` entry. True when another process
+    /// locked a different commit first, so the checkout has to be replaced
+    /// with that one.
+    pub async fn record(&self, config: &Config, release: Option<&Release>) -> Result<bool> {
+        if self.locked.is_some() {
+            return Ok(false);
+        }
+        Ok(self.write(config, release, false).await? == Written::Superseded)
+    }
+
+    /// Locks `release` in place of what the entry is locked to, once an upgrade
+    /// has installed it.
+    pub async fn replace(&self, config: &Config, release: &Release) -> Result<()> {
+        if self.write(config, Some(release), true).await? == Written::Changed {
+            bail!(
+                "plugin {} was replaced while it was upgraded, so mise.lock was not updated",
+                self.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes what `[skills]` would: an existing lockfile, or a project's that
+    /// `lockfile = true` asks for, and nothing under `--locked`.
+    async fn write(
+        &self,
+        config: &Config,
+        release: Option<&Release>,
+        replace: bool,
+    ) -> Result<Written> {
+        if Settings::get().locked
             || !(self.lockfile.exists()
                 || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
         {
-            return Ok(false);
+            return Ok(Written::NotKept);
         }
         // Projects share a plugin of the same name, so another `apply` may
         // have replaced the checkout since it was installed. Hold the lock the
@@ -125,22 +159,43 @@ impl PluginPin {
         )?
         .is_some()
         {
-            return Ok(false);
+            return Ok(Written::Changed);
         }
-        let Some(commit) = self.tagged_commit()? else {
-            return Ok(false);
+        let (commit, tag) = match &self.follows {
+            Follows::Ref(git_ref) => match self.tagged_commit(git_ref)? {
+                Some(commit) => (commit, None),
+                None => return Ok(Written::Changed),
+            },
+            Follows::Version(_) => {
+                let Some(release) = release else {
+                    return Ok(Written::Changed);
+                };
+                if versioned::installed_commit(&self.name)?.as_deref()
+                    != Some(release.commit.as_str())
+                {
+                    return Ok(Written::Changed);
+                }
+                (release.commit.clone(), Some(release.tag.clone()))
+            }
         };
         // The subprojects of a monorepo share one lockfile, so one of them
         // cannot say which of a name's other entries are stale.
         let shared = config.monorepo_lockfile_root().is_some();
+        let (version, version_prefix) = version_key(&self.follows);
         let entry = LockedPlugin {
             url: without_credentials(&self.source),
+            version: version.map(str::to_string),
+            version_prefix: version_prefix.map(str::to_string),
+            tag,
             commit,
         };
         let mut superseded = false;
         update_plugins(&self.lockfile, |lockfile| {
             // Another process locked this entry first.
-            if let Some(locked) = lockfile.locked_plugin(&self.name, &entry.url) {
+            if !replace
+                && let Some(locked) =
+                    lockfile.locked_plugin(&self.name, &entry.url, version, version_prefix)
+            {
                 superseded = !locked.commit.eq_ignore_ascii_case(&entry.commit);
                 return;
             }
@@ -149,33 +204,47 @@ impl PluginPin {
             }
             lockfile.lock_plugin(&self.name, entry);
         })?;
-        Ok(superseded)
+        Ok(if superseded {
+            Written::Superseded
+        } else {
+            Written::Done
+        })
     }
 
     /// The installed commit, if it is checked out from the tag the entry names.
-    fn tagged_commit(&self) -> Result<Option<String>> {
-        let plugin_path = dirs::PLUGINS.join(self.name.to_kebab_case());
-        let repo_path = match managed_git_plugin_repo_path(&self.name, &plugin_path)? {
-            Some(repo_path) => repo_path,
-            // A linked local plugin says nothing about the entry's repository.
-            None if plugin_path.is_symlink() => return Ok(None),
-            None => plugin_path,
-        };
-        let git = Git::new(&repo_path);
-        if !git.is_repo() {
+    fn tagged_commit(&self, git_ref: &str) -> Result<Option<String>> {
+        // A linked local plugin says nothing about the entry's repository.
+        let Some(git) = versioned::installed_clone(&self.name)? else {
             return Ok(None);
-        }
-        let tag = self
-            .git_ref
-            .strip_prefix("refs/tags/")
-            .unwrap_or(&self.git_ref);
+        };
+        let tag = git_ref.strip_prefix("refs/tags/").unwrap_or(git_ref);
         // A branch wins over a tag of the same name.
-        if tag == self.git_ref && git.current_branch()? == tag {
+        if tag == git_ref && git.current_branch()? == tag {
             return Ok(None);
         }
         let head = git.current_sha()?;
         let tagged = git.resolve_commit(&format!("refs/tags/{tag}"))?;
         Ok((tagged.as_deref() == Some(head.as_str())).then_some(head))
+    }
+}
+
+/// What became of a write to the lockfile.
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    Done,
+    /// Another process had locked a different commit.
+    Superseded,
+    /// No lockfile is maintained for this entry, or `locked` forbids writing.
+    NotKept,
+    /// The checkout is no longer what was to be recorded.
+    Changed,
+}
+
+/// The `version` and `version_prefix` that identify a lock entry.
+fn version_key(follows: &Follows) -> (Option<&str>, Option<&str>) {
+    match follows {
+        Follows::Ref(_) => (None, None),
+        Follows::Version(spec) => (Some(&spec.version), spec.version_prefix.as_deref()),
     }
 }
 
