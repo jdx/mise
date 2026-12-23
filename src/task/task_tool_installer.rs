@@ -146,6 +146,7 @@ impl<'a> TaskToolInstaller<'a> {
                     Box::pin(TaskContextBuilder::environment_view(config, task, &dir)).await?
             {
                 expand_environment_aliases(config, &view, &mut task_requests)?;
+                pin_to_environment_lockfiles(&view, &mut task_requests)?;
             }
             requests.extend(task_requests);
 
@@ -169,7 +170,7 @@ impl<'a> TaskToolInstaller<'a> {
                     Some(_) => config_root,
                     None => canonicalize_path(&config_root),
                 };
-                if seen_config_roots.insert((canonicalize_path(&config_root), task.mise_env())) {
+                if seen_config_roots.insert((config_root.clone(), task.mise_env())) {
                     let mut dir_requests = self
                         .collect_tools_from_dir(config, &config_root, task)
                         .await?;
@@ -360,6 +361,22 @@ fn expand_environment_aliases(
             {
                 *version = alias;
             }
+        }
+    }
+    Ok(())
+}
+
+/// A task's own `tools` name no config file, so they would be locked by the lockfiles of the
+/// config installing them. Take the version the lockfiles of the task's `mise_env` pin.
+fn pin_to_environment_lockfiles(
+    view: &Config,
+    requests: &mut [crate::toolset::ToolRequest],
+) -> Result<()> {
+    for request in requests {
+        if let Some(locked) = request.lockfile_resolve(view)?
+            && let crate::toolset::ToolRequest::Version { version, .. } = request
+        {
+            *version = locked.version;
         }
     }
     Ok(())

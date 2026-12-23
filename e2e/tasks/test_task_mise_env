@@ -252,3 +252,40 @@ for t in once file; do
   assert "wc -l <ran.log" "1"
   assert_contains "mise --no-env run $t" "script= dotenv="
 done
+
+# Lockfiles of the selected environment: an existing one is written after an install, and used by
+# `install --include-task-tools` for a task's own tools.
+# nothing installed yet, so that each command below installs
+mise uninstall --all tiny
+mkdir -p locks/create locks/pin
+cd locks/create || exit 1
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+run = "rtx-tiny"
+TOML
+cat <<'TOML' >mise.sel.toml
+[tools]
+tiny = "2.1.0"
+TOML
+: >mise.sel.lock
+MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v2.1.0"
+assert_contains "cat mise.sel.lock" 'version = "2.1.0"'
+cd ../pin || exit 1
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+tools = { tiny = "1" }
+run = "rtx-tiny"
+TOML
+: >mise.sel.toml
+cat <<'TOML' >mise.sel.lock
+[[tools.tiny]]
+version = "1.0.0"
+TOML
+MISE_LOCKFILE=1 assert_succeed "mise install --include-task-tools"
+assert_contains "mise ls --installed tiny" "1.0.0"
+# and by the run itself
+mise uninstall --all tiny
+MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v1.0.0"
+cd ../.. || exit 1

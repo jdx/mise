@@ -998,12 +998,17 @@ fn lockfile_version_at(path: &Path) -> Result<u32> {
 }
 
 pub(crate) fn active_lockfile_paths_in_dir(root: &Path) -> Vec<PathBuf> {
+    lockfile_paths_in_dir_for(root, &env::MISE_ENV)
+}
+
+/// [`active_lockfile_paths_in_dir`] with `environments` as the selected ones.
+fn lockfile_paths_in_dir_for(root: &Path, environments: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for env_name in env::MISE_ENV.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
+    for env_name in environments.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
         paths.push(root.join(format!("mise.{env_name}.local.lock")));
     }
     paths.push(root.join("mise.local.lock"));
-    for env_name in env::MISE_ENV.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
+    for env_name in environments.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
         paths.push(root.join(format!("mise.{env_name}.lock")));
     }
     paths.push(root.join("mise.lock"));
@@ -8184,6 +8189,12 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
                 .iter()
                 .map(|tool| PathBuf::from(format!("without:{tool}"))),
         )
+        // a view reads the lockfiles of its own environments
+        .chain(
+            config
+                .environment_names()
+                .map(|names| PathBuf::from(format!("environments:{}", names.join(",")))),
+        )
         .collect();
     LockfileDiscovery {
         cache_key,
@@ -8261,7 +8272,8 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
         // 4. mise.lock
         // AUTO_ENV_NAMES is ordered least to most specific, so reverse it here
         // to read the most specific (e.g. macos-arm64) first.
-        for path in active_lockfile_paths_in_dir(&root) {
+        let environments = config.environment_names().unwrap_or(&env::MISE_ENV);
+        for path in lockfile_paths_in_dir_for(&root, environments) {
             push_existing_lockfile(config, &mut all, &path);
         }
     }
