@@ -10,7 +10,7 @@ use crate::file::ExtractLimit;
 use crate::http::decode_limit::{
     Compression, DecodeBudget, DecodeFailure, DecodeLimits, DecodePlan, bound_decoding,
 };
-use crate::http::{HTTP, apply_url_replacements};
+use crate::http::{HTTP, HTTP_FETCH, apply_url_replacements};
 use crate::install_context::InstallContext;
 use crate::lockfile::{Lockfile, PlatformInfo};
 use crate::toolset::{ToolVersion, ToolVersionOptions};
@@ -573,6 +573,26 @@ impl CondaBackend {
             .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", gateway.failure(e)))?
             .to_vec();
         Ok(repodata)
+    }
+
+    /// Fetch the channel's repodata for one package on this platform and noarch,
+    /// without its dependencies.
+    async fn query_package(
+        name: rattler_conda_types::PackageName,
+        channel: Channel,
+    ) -> Result<Vec<RepoData>> {
+        let platform = Self::current_conda_platform()?;
+        let gateway = Self::create_gateway()?;
+        let repodata = gateway
+            .gateway
+            .query(
+                [channel],
+                [platform, CondaPlatform::NoArch],
+                [MatchSpec::from(name)],
+            )
+            .await
+            .map_err(|e| eyre::eyre!("{}", gateway.failure(e)))?;
+        Ok(repodata.to_vec())
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
@@ -2561,28 +2581,10 @@ impl Backend for CondaBackend {
             .literal();
         let opts = CondaOptions::new(&raw_opts);
         let channel = opts.channel()?;
-        let current_platform = Self::current_conda_platform()?;
         let tool_name = self.tool_name();
-
-        let gateway = Self::create_gateway()?;
-        let match_spec = MatchSpec::from(conda_package_name(&tool_name)?);
-
-        let repodata: Vec<RepoData> = gateway
-            .gateway
-            .query(
-                [channel],
-                [current_platform, CondaPlatform::NoArch],
-                [match_spec],
-            )
+        let repodata = Self::query_package(conda_package_name(&tool_name)?, channel)
             .await
-            .map_err(|e| {
-                eyre::eyre!(
-                    "failed to list versions for '{}': {}",
-                    tool_name,
-                    gateway.failure(e)
-                )
-            })?
-            .to_vec();
+            .map_err(|e| eyre::eyre!("failed to list versions for '{tool_name}': {e}"))?;
 
         let versions = collect_version_infos(
             repodata
@@ -2780,6 +2782,90 @@ fn conda_package_name(tool_name: &str) -> Result<rattler_conda_types::PackageNam
         .map_err(|e| eyre::eyre!("invalid conda package name '{tool_name}': {e}"))
 }
 
+/// Search the `conda.channel` channel for packages matching `query`.
+///
+/// anaconda.org's search covers every channel on the site and returns at most
+/// 100 packages in alphabetical order, so for a common word it can leave out the
+/// channel's package of exactly that name. When it does, or when anaconda.org
+/// does not host the channel, that one name is looked up in the channel itself.
+pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::BackendTool>> {
+    let raw = ToolVersionOptions::default();
+    let channel = CondaOptions::new(&raw).channel()?;
+    let searched = match anaconda_owner(&channel) {
+        Some(owner) => search_anaconda(query, &owner).await,
+        None => Ok(vec![]),
+    };
+    let mut tools = searched.as_deref().unwrap_or_default().to_vec();
+    if let Ok(name) = conda_package_name(query)
+        && !tools.iter().any(|t| t.name == name.as_normalized())
+    {
+        match CondaBackend::query_package(name.clone(), channel).await {
+            Ok(repodata) if repodata.iter().any(|data| !data.is_empty()) => {
+                tools.push(vfox::BackendTool {
+                    name: name.as_normalized().to_string(),
+                    description: None,
+                });
+            }
+            Ok(_) => {}
+            // The error can quote a channel URL with a token in it, so it is dropped.
+            Err(_) if tools.is_empty() && searched.is_ok() => {
+                eyre::bail!("failed to fetch repodata from the conda channel");
+            }
+            Err(_) => debug!("failed to look up {query} in the conda channel"),
+        }
+    }
+    if tools.is_empty() {
+        searched?;
+    }
+    rank_search_results(&mut tools, query);
+    tools.truncate(limit);
+    Ok(tools)
+}
+
+/// The anaconda.org account that owns `channel`, or `None` for a channel served
+/// from somewhere else or limited to a label, which the search cannot see.
+fn anaconda_owner(channel: &Channel) -> Option<String> {
+    let url = channel.base_url.url();
+    if url.host_str() != Some("conda.anaconda.org") {
+        return None;
+    }
+    let mut segments = url.path_segments()?.filter(|s| !s.is_empty());
+    let owner = segments.next()?.to_string();
+    segments.next().is_none().then_some(owner)
+}
+
+async fn search_anaconda(query: &str, owner: &str) -> Result<Vec<vfox::BackendTool>> {
+    #[derive(Deserialize)]
+    struct SearchPackage {
+        name: String,
+        summary: Option<String>,
+        owner: String,
+        #[serde(default)]
+        package_types: Vec<String>,
+    }
+
+    let url = url::Url::parse_with_params("https://api.anaconda.org/search", &[("name", query)])?;
+    let packages: Vec<SearchPackage> = HTTP_FETCH.json(url).await?;
+    Ok(packages
+        .into_iter()
+        .filter(|p| p.owner == owner && p.package_types.iter().any(|t| t == "conda"))
+        .map(|p| vfox::BackendTool {
+            name: p.name,
+            description: p.summary,
+        })
+        .collect())
+}
+
+/// Order alphabetical results so that a limit keeps the closest names: the exact
+/// one, then those starting with `query`, then the shortest.
+fn rank_search_results(tools: &mut [vfox::BackendTool], query: &str) {
+    let query = query.to_lowercase();
+    tools.sort_by_cached_key(|tool| {
+        let name = tool.name.to_lowercase();
+        (name != query, !name.starts_with(&query), name.len(), name)
+    });
+}
+
 /// Build the `<name>==<version>` match spec from its parts.
 ///
 /// Formatting the version into a match spec string and parsing that would
@@ -2833,6 +2919,51 @@ mod tests {
     use std::process::Command;
     use std::str::FromStr;
     use url::Url;
+
+    #[test]
+    fn anaconda_owner_names_only_channels_the_search_covers() {
+        for (channel, owner) in [
+            ("conda-forge", Some("conda-forge")),
+            ("https://conda.anaconda.org/my-team", Some("my-team")),
+            ("https://conda.anaconda.org/my-team/label/dev", None),
+            ("https://conda.anaconda.org/t/secret/my-team", None),
+            ("https://conda.example.com/my-team", None),
+        ] {
+            let mut raw = ToolVersionOptions::default();
+            raw.opts
+                .insert("channel".to_string(), toml::Value::String(channel.into()));
+            let parsed = CondaOptions::new(&raw).channel().unwrap();
+            assert_eq!(
+                super::anaconda_owner(&parsed).as_deref(),
+                owner,
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_results_put_the_closest_names_first() {
+        let mut tools = [
+            "dagster-postgres",
+            "postgresql-client",
+            "postgresql",
+            "postgres",
+        ]
+        .map(|name| vfox::BackendTool {
+            name: name.to_string(),
+            description: None,
+        });
+        super::rank_search_results(&mut tools, "Postgres");
+        assert_eq!(
+            tools.map(|t| t.name),
+            [
+                "postgres",
+                "postgresql",
+                "postgresql-client",
+                "dagster-postgres"
+            ]
+        );
+    }
 
     /// An older lockfile may hold the channel login in the main package URL;
     /// a locked install leaves it out and keeps the checksum.
