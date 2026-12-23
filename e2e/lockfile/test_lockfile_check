@@ -87,7 +87,7 @@ sed 's/^checksum = "[a-z0-9]*:/checksum = "no-such-algorithm:/' good.lock >mise.
 assert_fail_contains "mise lock --check" "Invalid lockfile checksum"
 cp good.lock mise.lock
 
-# A remote task include is skipped rather than fetched.
+# A remote task include that was never fetched is skipped rather than fetched.
 cat <<'TOML' >mise.toml
 [tools]
 jq = "1.7.1"
@@ -97,6 +97,68 @@ includes = ["git::https://127.0.0.1:1/does-not-exist.git//tasks?ref=v1"]
 TOML
 assert_contains "GIT_TERMINAL_PROMPT=0 MISE_EXPERIMENTAL=1 mise lock --check 2>&1" "skipping remote task include"
 assert_contains "GIT_TERMINAL_PROMPT=0 MISE_EXPERIMENTAL=1 mise lock --check 2>&1" "mise.lock is up to date"
+
+# One that an earlier command cached is read from there, so the tools its tasks
+# declare are checked. Nothing listens on the port by then.
+printf '[tools]\njq = "1.7.1"\n' >mise.toml
+mkdir -p cached-include/www
+cd cached-include || exit 1
+python3 -c "
+import zipfile
+with zipfile.ZipFile('www/tasks.zip', 'w') as z:
+    z.writestr('hello', '#!/usr/bin/env bash\n#MISE tools={jq=\"1.6\"}\njq --version\n')
+"
+PORT="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1])")"
+(cd www && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+SERVER_PID=$!
+trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  curl -fsS "http://127.0.0.1:$PORT/tasks.zip" -o /dev/null 2>&1 && break
+  sleep 0.2
+done
+cp ../good.lock mise.lock
+cat <<TOML >mise.toml
+[tools]
+jq = "1.7.1"
+
+[task_config]
+includes = ["zip::http://127.0.0.1:$PORT/tasks.zip"]
+TOML
+MISE_EXPERIMENTAL=1 assert_contains "mise tasks ls" "hello"
+
+# The check also reads a sibling project's include, which plain `mise tasks ls`
+# at the monorepo root does not fetch.
+cp www/tasks.zip www/sibling.zip
+mkdir -p ../mono-include/sub
+cp ../good.lock ../mono-include/mise.lock
+cat <<TOML >../mono-include/mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["sub"]
+lockfile = true
+
+[tools]
+jq = "1.7.1"
+TOML
+cat <<TOML >../mono-include/sub/mise.toml
+[task_config]
+includes = ["zip::http://127.0.0.1:$PORT/sibling.zip"]
+TOML
+cd ../mono-include || exit 1
+MISE_EXPERIMENTAL=1 assert_succeed "mise tasks ls"
+MISE_EXPERIMENTAL=1 assert_contains "mise lock --check 2>&1" "skipping remote task include"
+MISE_EXPERIMENTAL=1 assert_contains "mise tasks ls --all" "hello"
+cd ../cached-include || exit 1
+
+kill $SERVER_PID
+wait $SERVER_PID 2>/dev/null || true
+MISE_EXPERIMENTAL=1 assert_fail_contains "mise lock --check" "jq@1.6 is not in the lockfile"
+# A run would fetch a fresh copy, so the cached one is not what it would use.
+MISE_TASK_REMOTE_NO_CACHE=1 MISE_EXPERIMENTAL=1 assert_contains "mise lock --check 2>&1" '`task.remote_no_cache` is set'
+cd ../mono-include || exit 1
+MISE_EXPERIMENTAL=1 assert_fail_contains "mise lock --check" "jq@1.6 is not in the lockfile"
+cd .. || exit 1
 
 # A revision 2 lockfile must record the dependency graph an npm tool replays.
 mkdir missing-graph

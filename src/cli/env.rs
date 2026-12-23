@@ -90,6 +90,7 @@ impl Env {
         let mut ts = ToolsetBuilder::new()
             .with_args(&self.tool)
             .with_deferred_lazy_resolution()
+            .with_enclosing_task_tools()
             .build(&config)
             .await?;
         let (_, missing) = ts
