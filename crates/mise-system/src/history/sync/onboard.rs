@@ -309,7 +309,12 @@ fn is_connected_to(store: &Store, stored: &str, origin: &str, branch: &str) -> R
         return Ok(false);
     }
     let (_preview_dir, preview) = preview_store(store)?;
-    super::origin::holds_synced_history(&preview, origin, branch)
+    let repo = preview
+        .repo()
+        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+    let found =
+        crate::history::convert::fetch(&preview, &Remote::new(repo, origin), branch, false)?;
+    Ok(found && super::origin::holds_synced_history(&preview)?)
 }
 
 /// Fetches the branch into the store and says what the repository is. A

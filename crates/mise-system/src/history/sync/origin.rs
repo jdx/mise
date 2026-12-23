@@ -47,29 +47,21 @@ pub(super) fn may_be_saved_as(stored: &str, url: &str) -> Result<bool> {
     Ok(absolute_local_path(stored)? == url)
 }
 
-/// Whether `branch` of the repository at `url` holds the commit `store` last
-/// fetched from its connection. Fetches over [`UPSTREAM_REF`]: the caller
-/// restores it, or passes a preview store.
-pub(super) fn holds_synced_history(store: &Store, url: &str, branch: &str) -> Result<bool> {
+/// Whether the branch just fetched into `store` holds the upstream commit this
+/// machine last synced. The record is asked rather than [`UPSTREAM_REF`], which
+/// also moves on a fetch that nothing came of. It is read after the fetch, which
+/// may have converted the history's object format.
+pub(super) fn holds_synced_history(store: &Store) -> Result<bool> {
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
-    let Some(synced) = repo.ref_oid(UPSTREAM_REF)? else {
-        return Ok(false);
-    };
-    // as a ref, so a fetch that converts the object format converts it too
-    let previous = repo.ref_oid(PREVIOUS_UPSTREAM_REF)?;
-    repo.update_ref(PREVIOUS_UPSTREAM_REF, &synced, previous.as_deref())?;
-    if !crate::history::convert::fetch(store, &Remote::new(repo, url), branch, false)? {
-        return Ok(false);
-    }
     let (Some(synced), Some(fetched)) = (
-        repo.ref_oid(PREVIOUS_UPSTREAM_REF)?,
+        run::read_status(store.state_dir())?.upstream_commit,
         repo.ref_oid(UPSTREAM_REF)?,
     ) else {
         return Ok(false);
     };
-    Ok(repo.merge_bases(&synced, &fetched)?.contains(&synced))
+    Ok(repo.rev_list(&fetched, usize::MAX)?.contains(&synced))
 }
 
 pub struct SetOptions {
@@ -157,28 +149,32 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let same_url = match (&status_before.origin_url, &status_before.origin_branch) {
-        (Some(stored), _) if *stored == opts.url => true,
-        (Some(stored), Some(branch)) if may_be_saved_as(stored, &opts.url)? => {
-            // only the history can tell whether this is the connected
-            // repository, so without it neither answer may be assumed
-            let held = holds_synced_history(store, &opts.url, branch)?;
-            if !held && !status_before.disconnected {
-                bail!(
-                    "cannot confirm that {} is the repository connected as {stored}: its branch `{branch}` does not hold the history last synced. \
-                     `mise dot origin --remove` disconnects, so that it can be connected as another repository (local checkpoints are kept)",
-                    opts.url
-                );
-            }
-            held
-        }
-        _ => false,
+    let exact = status_before.origin_url.as_ref() == Some(&opts.url);
+    // a path an older mise saved as relative, which may be this one
+    let relative = match &status_before.origin_url {
+        Some(stored) if !exact => may_be_saved_as(stored, &opts.url)?.then_some(stored),
+        _ => None,
     };
-    let connected = (!status_before.disconnected && same_url)
+    let connected = (!status_before.disconnected && (exact || relative.is_some()))
         .then_some(status_before.origin_branch.as_deref())
         .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
-    if !crate::history::convert::fetch(store, &remote, &branch, false)? {
+    let found = crate::history::convert::fetch(store, &remote, &branch, false)?;
+    // only the history can tell whether this is the connected repository, so
+    // without it neither answer may be assumed
+    let confirmed = relative.is_some() && found && holds_synced_history(store)?;
+    if let Some(stored) = relative
+        && !confirmed
+        && !status_before.disconnected
+    {
+        bail!(
+            "cannot confirm that {} is the repository connected as {stored}: its branch `{branch}` does not hold the history last synced. \
+             `mise dot origin --remove` disconnects, so that it can be connected as another repository (local checkpoints are kept)",
+            opts.url
+        );
+    }
+    let same_url = exact || confirmed;
+    if !found {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
         if repo.ref_oid(UPSTREAM_REF)?.is_some() {
             repo.delete_ref(UPSTREAM_REF)?;
