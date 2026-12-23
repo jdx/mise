@@ -92,3 +92,15 @@ assert_contains "mise use --path ../plain/mise.toml tiny@2.0.0 2>&1" "lockfiles 
 assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
 # Nothing to say about a project that turns them off too.
 assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
+
+# An environment's own config decides for its lockfile, active or not.
+cd .. || exit 1
+mkdir staged
+printf '[settings]\nlockfile = true\n' >staged/mise.prod.toml
+printf '[settings]\nlockfile = false\n' >staged/mise.test.toml
+printf '# version: 1\n' >staged/mise.test.lock
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../staged/mise.prod.toml tiny@1.0.0"
+assert_contains "cat ../staged/mise.prod.lock" 'version = "1.0.0"'
+assert_succeed "mise use --path ../staged/mise.test.toml tiny@1.0.0"
+assert_not_contains "cat ../staged/mise.test.lock" 'version = "1.0.0"'

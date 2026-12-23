@@ -1008,12 +1008,13 @@ impl Config {
         extra: Option<&Path>,
     ) -> Result<Arc<Self>> {
         let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
-        if let Some(extra) = extra
-            && extra.is_file()
-            && !paths
-                .iter()
-                .any(|path| crate::lockfile::same_file_path(path, extra))
-        {
+        let extra = extra.filter(|extra| {
+            extra.is_file()
+                && !paths
+                    .iter()
+                    .any(|path| crate::lockfile::same_file_path(path, extra))
+        });
+        if let Some(extra) = extra {
             paths.insert(0, extra.to_path_buf());
         }
         // Loading another project's files must not trust them on this command's behalf.
@@ -1031,7 +1032,17 @@ impl Config {
             // Other untrusted files only pick versions, so they can be left out.
         }
         let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
-        self.seen_from(root, files, true).await
+        let mut view = settings::DirView::resolve_from(root)?;
+        // An inactive environment's config is not among the settings of `root`,
+        // and its lockfile is only read where its own setting applies.
+        if let Some(extra) = extra
+            && crate::lockfile::extract_env_from_config_path(extra).is_some()
+            && config_file::is_path_trusted(extra)
+            && let Some(lockfile) = settings::lockfile_setting_added_by(extra)?
+        {
+            view.lockfile = Some(lockfile);
+        }
+        self.seen_with(root, view, files, true).await
     }
 
     /// The `lockfile` setting of the directory this config is seen from.
@@ -1051,7 +1062,17 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
-        let mut view = settings::DirView::resolve_from(dir)?;
+        let view = settings::DirView::resolve_from(dir)?;
+        self.seen_with(dir, view, config_files, best_effort).await
+    }
+
+    async fn seen_with(
+        &self,
+        dir: &Path,
+        mut view: settings::DirView,
+        config_files: ConfigMap,
+        best_effort: bool,
+    ) -> Result<Arc<Self>> {
         view.tolerate_missing_required = best_effort;
         let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,

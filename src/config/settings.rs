@@ -67,6 +67,19 @@ impl SettingsLoadPolicy {
     };
 }
 
+/// The `lockfile` setting `path` brings when it loads over a directory's
+/// settings, as a `mise.prod.toml` does once its environment is active. `None`
+/// when it has none, or when the command line or environment overrides it.
+pub(crate) fn lockfile_setting_added_by(path: &Path) -> Result<Option<bool>> {
+    if Settings::safe_mode()
+        || Settings::cli_settings_layer().lockfile.is_some()
+        || env_settings_layer()?.lockfile.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(parse_settings_file_once(path)?.lockfile)
+}
+
 /// What loading env depends on the directory mise runs in: `cwd` in templates,
 /// the `no_env` setting and the dotenv files the `env_file` setting selects.
 #[derive(Clone, Debug, Default)]
