@@ -105,6 +105,10 @@ assert_fail "mise bootstrap plugins apply" "failed to read"
 assert_fail "test -e '$plugin'"
 # Status says why it can't compare against a locked commit.
 assert_contains "mise bootstrap plugins status 2>&1" "failed to read"
+# A dry run fails like the real one, whether or not the plugin is there.
+mkdir -p "$plugin"
+assert_fail "mise bootstrap plugins apply --dry-run" "failed to read"
+rmdir "$plugin"
 
 # A linked local plugin says nothing about the configured repository.
 rm mise.lock

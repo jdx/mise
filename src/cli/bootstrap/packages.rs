@@ -173,12 +173,15 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
     let drift = bootstrap_plugin_drift(config);
     for (name, (url, path)) in plugins {
         if dry_run {
+            // Read for every plugin: a real apply fails on a lockfile it
+            // can't read, so a dry run does too.
+            let pin = PluginPin::new(config, &name, &url, &path)?;
             let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
             match drift.get(&name) {
                 Some(drift) => info!("would reinstall plugin {name}, which {}", drift.reason),
                 None if installed => debug!("bootstrap: plugin {name} is already installed"),
                 None => {
-                    let source = match PluginPin::new(config, &name, &url, &path)? {
+                    let source = match pin {
                         Some(pin) => pin.install_source()?,
                         None => url,
                     };
