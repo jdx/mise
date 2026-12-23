@@ -246,7 +246,12 @@ tool's dependencies keep the cutoff, and uv holds back a dependency without an
 upload time. When the graph cannot be locked for that reason, mise warns and
 keeps a version-only entry; set `minimum_release_age = "0s"` for the tool to lock
 the graph. A version-only install from a tool's own
-[`registry_url`](#registry-url) exempts an undated release the same way.
+[`registry_url`](#registry-url) exempts an undated release the same way, with uv
+0.9.25 or newer.
+
+The exemption relies on the version list, which for a tool configured with
+several versions comes from the first entry's registry. A later entry with a
+different `registry_url` keeps the cutoff.
 
 ## Choosing Python
 
@@ -378,6 +383,10 @@ its dependencies against it and installs from it. Include a `{}` placeholder for
 the package name. This overrides the
 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url) setting for this tool.
 
+When a tool is configured with several versions, the first entry's registry is
+the one they are listed from. Each version is locked and installed from its own
+entry's `registry_url`, or from the first entry's when it sets none.
+
 ```toml
 [tools]
 "pypi:my-tool" = { version = "latest", registry_url = "https://packages.example.com/simple/{}/" }
@@ -433,7 +442,9 @@ registry that is not meant to be the sole source. The index searched second is
 PyPI unless you changed it. In this mode mise ignores `UV_EXTRA_INDEX_URL` and
 `UV_INDEX_URL` from the environment and `install_env`, so no other index is
 searched in between. pip cannot rank one index above another, so a pipx install
-of a tool with `priority` fails unless `pipx_args` is set. The option is not
+of a tool with `priority` fails unless `pipx_args` is set, or the registry and
+`pypi.registry_url` are the same index. pipx's own shared pip always comes from
+`pypi.registry_url`. The option is not
 recorded in the lockfile, which pins every package to the index it came from.
 
 ### `install_env`

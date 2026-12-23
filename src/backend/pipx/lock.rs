@@ -509,9 +509,9 @@ impl PIPXBackend {
                 self.ba.short
             ))?;
         }
-        let registry = self.get_registry_url(config).await?;
+        let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+        let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
         let raw = tv.request.options().literal();
-        let index = ToolIndex::new(&registry, PipxOptions::new(&raw).registry_index_priority()?)?;
         let config_env = config.env().await?;
         let install_env = tv.install_env();
         let cmd = CmdLineRunner::new(uv)
@@ -588,6 +588,9 @@ impl PIPXBackend {
     /// for the version mise picked, or `mise lock` would choose a release its own
     /// graph lock then rejects. Only that package is exempt: a dated release, or
     /// a dependency, keeps the cutoff, and an undated dependency stays held back.
+    ///
+    /// Versions are listed from the tool's first entry, so an entry with another
+    /// registry has nothing that says its release is undated and keeps the cutoff.
     pub(super) async fn uv_exempt_undated_release(
         &self,
         config: &Arc<Config>,
@@ -599,6 +602,19 @@ impl PIPXBackend {
         let Ok(PipxRequest::Pypi(package)) = self.tool_name().parse() else {
             return vec![];
         };
+        let (Ok(listed), Ok((own, _))) = (
+            self.get_registry_url(config).await,
+            self.get_request_registry(config, &tv.request).await,
+        ) else {
+            return vec![];
+        };
+        if Self::registry_url_or_global(own.as_deref()).ok() != Some(listed) {
+            debug!(
+                "not exempting {package} {} from the release-age cutoff: its registry is not the one versions are listed from",
+                tv.version
+            );
+            return vec![];
+        }
         // A pinned prerelease is a valid selection whatever `prerelease` says, so
         // list with prereleases included to find it.
         let mut opts = tv.request.options().literal();
@@ -742,7 +758,8 @@ impl PIPXBackend {
     ) -> Result<GraphRef<UvLock>> {
         self.validate_lock_options(tv)?;
         let uv = self.lock_uv_program(config).await?;
-        let registry = self.get_registry_url(config).await?;
+        let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+        let registry = Self::registry_url_or_global(own.as_deref())?;
         let requirements = self.lock_requirements(tv)?;
         let sources = PipxOptions::new(&tv.request.options().literal()).sources()?;
         // A tool pinned to its own index is looked up there: its name must never
@@ -791,8 +808,7 @@ impl PIPXBackend {
         constraints.extend(python_constraint(&root));
         // In `priority` mode a pinned injection the registry does not host comes from
         // the global index, so its release is looked up there too.
-        let fallback = (PipxOptions::new(&tv.request.options().literal())
-            .registry_index_priority()?
+        let fallback = (priority
             && uv_index_url(&registry)? != uv_index_url(&global_registry_url())?)
         .then(global_registry_url);
         // Everything in `with` and `expose` shares the sidecar's interpreter, so a
@@ -1238,7 +1254,8 @@ impl std::error::Error for InconsistentPythonMetadata {}
 /// installs both point uv at them through here, so the two cannot disagree.
 pub(super) struct ToolIndex {
     pub(super) url: String,
-    /// The index searched second. `None` when `url` replaces the default index.
+    /// The index searched second under `priority`, which can be `url` itself. `None`
+    /// when `url` replaces the default index.
     pub(super) fallback: Option<String>,
 }
 
@@ -1246,8 +1263,15 @@ impl ToolIndex {
     pub(super) fn new(registry: &str, priority: bool) -> Result<Self> {
         let url = uv_index_url(registry)?;
         let default_index = uv_index_url(&global_registry_url())?;
-        let fallback = (priority && url != default_index).then_some(default_index);
+        let fallback = priority.then_some(default_index);
         Ok(Self { url, fallback })
+    }
+
+    /// Whether a second, different index is searched.
+    pub(super) fn has_other_fallback(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| *fallback != self.url)
     }
 
     pub(super) fn configure_uv<'a>(&self, cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
@@ -1283,13 +1307,21 @@ fn global_registry_url() -> String {
 }
 
 pub(super) fn uv_index_url(registry: &str) -> Result<String> {
-    let base = registry.split("{}").next().unwrap_or(registry);
+    let (base, template) = match registry.split_once("{}") {
+        Some((base, _)) => (base, true),
+        None => (registry, false),
+    };
     let mut url = url::Url::parse(base)?;
     if url
         .host_str()
         .is_some_and(|host| host == "pypi.org" || host.ends_with(".pypi.org"))
     {
         url.set_path("/simple/");
+    } else if template && !registry.ends_with("/json") {
+        // A simple-index template such as `<index>/{}/` names the index itself,
+        // whatever its path is called (devpi's `+simple`, for one).
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
     } else {
         let path = url.path().trim_end_matches('/');
         // A JSON API at `<root>/pypi/{}/json` serves its simple index at `<root>/simple/`.
@@ -1616,6 +1648,14 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             (
                 "https://packages.example.com/pypi/simple/{}/",
                 "https://packages.example.com/pypi/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
             ),
         ] {
             assert_eq!(uv_index_url(registry).unwrap(), index);

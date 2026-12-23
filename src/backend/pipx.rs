@@ -44,6 +44,7 @@ use versions::Versioning;
 use xx::regex;
 
 const UV_EXCLUDE_NEWER_VERSION: &str = "0.2.22";
+const UV_EXCLUDE_NEWER_OPT_OUT_VERSION: &str = "0.9.25";
 const UV_WITH_EXECUTABLES_FROM_VERSION: &str = "0.8.5";
 
 /// A portable, mise-owned CPython selector for one PyPI tool.
@@ -1178,7 +1179,7 @@ impl Backend for PIPXBackend {
         if uv_program.is_none()
             && tool_index
                 .as_ref()
-                .is_some_and(|index| index.fallback.is_some())
+                .is_some_and(ToolIndex::has_other_fallback)
         {
             bail!(
                 "{} sets registry_index = \"priority\", which pipx cannot apply; install it with uv, or name the indexes in pipx_args",
@@ -1213,7 +1214,10 @@ impl Backend for PIPXBackend {
                 // As when locking, a release the tool's registry does not date is
                 // not held back by the cutoff that already let mise select it.
                 if ctx.before_date.is_some() {
-                    cmd = cmd.args(self.uv_exempt_undated_release(&ctx.config, &tv).await);
+                    let exemption = self.uv_exempt_undated_release(&ctx.config, &tv).await;
+                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx).await {
+                        cmd = cmd.args(exemption);
+                    }
                 }
             } else {
                 cmd = cmd.env("UV_INDEX", index_with_login(&Self::get_index_url()?));
@@ -1245,10 +1249,13 @@ impl Backend for PIPXBackend {
             // that flag (see pypa/pipx#544). Run upgrade-shared without release-age flags
             // first so shared pip is valid; the subsequent install's shared_libs.create()
             // then no-ops and `--uploaded-prior-to` applies only to the package install.
-            if ctx.before_date.is_some() {
+            //
+            // It also keeps pip coming from the global index when the tool has its own
+            // registry: that one serves the tool, and may not host pip at all.
+            if ctx.before_date.is_some() || tool_index.is_some() {
                 ctx.pr.set_message("pipx upgrade-shared".to_string());
                 if let Err(err) = async {
-                    let mut cmd = Self::pipx_cmd(
+                    Self::pipx_cmd(
                         &ctx.config,
                         &["upgrade-shared"],
                         self,
@@ -1256,11 +1263,8 @@ impl Backend for PIPXBackend {
                         &ctx.ts,
                         ctx.pr.as_ref(),
                     )
-                    .await?;
-                    if let Some(index) = &tool_index {
-                        cmd = cmd.env("PIP_INDEX_URL", &index.url);
-                    }
-                    cmd.execute()
+                    .await?
+                    .execute()
                 }
                 .await
                 {
@@ -1802,17 +1806,47 @@ impl PIPXBackend {
             .get_tool_opts_with_overrides(&self.ba)
             .await?
             .literal();
+        Self::registry_url_or_global(PipxOptions::new(&raw_options).registry_url())
+    }
+
+    /// The `registry_url` of one version of a tool, and whether its
+    /// `registry_index` is `priority`: those of the version's config entry, under
+    /// the ones the request itself carries, which a task tool declares nowhere
+    /// else. An entry that names no registry takes the one from the tool's first
+    /// entry, which is where its versions are listed.
+    async fn get_request_registry(
+        &self,
+        config: &Arc<Config>,
+        request: &ToolRequest,
+    ) -> Result<(Option<String>, bool)> {
+        let mut own = config.get_tool_opts_for_request(&self.ba, request).await?;
+        own.apply_overrides(&request.options());
+        let mut raw_options = own.literal();
+        if PipxOptions::new(&raw_options).registry_url().is_none() {
+            let tool = config
+                .get_tool_opts_with_overrides(&self.ba)
+                .await?
+                .literal();
+            if PipxOptions::new(&tool).registry_url().is_some() {
+                raw_options = tool;
+            }
+        }
         let options = PipxOptions::new(&raw_options);
-        let registry_url = options
-            .registry_url()
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                Settings::get()
-                    .pypi
-                    .registry_url
-                    .clone()
-                    .unwrap_or_else(|| "https://pypi.org/pypi/{}/json".to_string())
-            });
+        let registry_url = options.registry_url().map(str::to_owned);
+        if let Some(url) = &registry_url {
+            validate_registry_url(url)?;
+        }
+        Ok((registry_url, options.registry_index_priority()?))
+    }
+
+    fn registry_url_or_global(own: Option<&str>) -> Result<String> {
+        let registry_url = own.map(str::to_owned).unwrap_or_else(|| {
+            Settings::get()
+                .pypi
+                .registry_url
+                .clone()
+                .unwrap_or_else(|| "https://pypi.org/pypi/{}/json".to_string())
+        });
 
         debug!("Pipx registry URL: {}", registry_url);
         validate_registry_url(&registry_url)?;
@@ -1833,16 +1867,11 @@ impl PIPXBackend {
         if installer_args.is_some_and(|args| !args.trim().is_empty()) {
             return Ok(None);
         }
-        let raw_options = config
-            .get_tool_opts_for_request(&self.ba, &tv.request)
-            .await?
-            .literal();
-        let options = PipxOptions::new(&raw_options);
-        let Some(registry_url) = options.registry_url() else {
+        let (Some(registry_url), priority) = self.get_request_registry(config, &tv.request).await?
+        else {
             return Ok(None);
         };
-        validate_registry_url(registry_url)?;
-        ToolIndex::new(registry_url, options.registry_index_priority()?).map(Some)
+        ToolIndex::new(&registry_url, priority).map(Some)
     }
 
     /// Bring `pipx:`/`pypi:` environments up to date after a Python upgrade.
@@ -2012,6 +2041,26 @@ impl PIPXBackend {
                 self.ba.short, version, UV_EXCLUDE_NEWER_VERSION,
             );
         }
+    }
+
+    /// Whether uv takes `--exclude-newer-package <name>=false`. An older one would
+    /// fail on the argument, so it keeps the cutoff instead.
+    async fn uv_can_exempt_package(&self, ctx: &InstallContext) -> bool {
+        let Some(version) =
+            crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, "uv")
+                .await
+        else {
+            return true;
+        };
+        let older =
+            semver_is_older_than(&version, UV_EXCLUDE_NEWER_OPT_OUT_VERSION).unwrap_or(false);
+        if older {
+            warn!(
+                "{} has a release with no upload time, which only uv@{} or newer can exempt from minimum_release_age, but uv@{version} is installed",
+                self.ba.short, UV_EXCLUDE_NEWER_OPT_OUT_VERSION
+            );
+        }
+        !older
     }
 
     async fn ensure_uv_supports_expose(

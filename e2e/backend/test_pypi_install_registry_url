@@ -45,9 +45,20 @@ global="http://127.0.0.1:$port/pypi/{}/json"
 write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\"" "$global"
 assert_fail 'mise install' 'mise-lock-dep'
 
-# With `priority` the global index supplies them, while a project the registry
-# hosts still comes from it, although the global index has a newer version.
-touch index/publish index/private-dep
+# With `priority` the global index supplies them.
+touch index/publish
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\"" "$global"
+mise install
+assert_contains 'mise x -- lock-cli' 'dependency=2.0.0'
+
+# `priority` still ranks the registry above a `UV_INDEX` of the user's when the
+# registry is the global index.
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\"" "$private"
+UV_INDEX="http://127.0.0.1:$port/simple/" assert_fail 'mise install' 'mise-lock-dep'
+
+# A project the registry hosts still comes from it, although the global index has
+# a newer version.
+touch index/private-dep
 write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\"" "$global"
 mise install
 assert_contains 'mise x -- lock-cli' 'dependency=1.0.0'
@@ -57,16 +68,36 @@ write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", uv
 mise install
 assert_succeed 'mise x -- lock-cli'
 
-# pipx gets the same index. A stand-in reports what it was given.
+# A task tool declares its registry nowhere but on the request.
+mise uninstall -a pypi:mise-exposed >/dev/null 2>&1 || true
+cat >mise.toml <<EOF_TASK
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+
+[settings]
+lockfile = false
+pypi.registry_url = "$empty"
+
+[tasks.exposed]
+tools = { "pypi:mise-exposed" = { version = "1.0.0", registry_url = "$registry" } }
+run = "exposed-cli"
+EOF_TASK
+mise trust --yes mise.toml
+assert_contains 'mise run exposed' 'exposed'
+
+# pipx gets the same index, but upgrades its shared pip from the global one, which
+# the tool's registry may not host. A stand-in reports what it was given.
 cat >"$HOME/bin/pipx" <<'EOF_PIPX'
 #!/usr/bin/env bash
-echo "PIP_INDEX_URL=$PIP_INDEX_URL" >&2
-exit 1
+echo "$1 PIP_INDEX_URL=$PIP_INDEX_URL" | tee -a "$HOME/pipx.log" >&2
+[[ $1 == upgrade-shared ]] || exit 1
 EOF_PIPX
 chmod +x "$HOME/bin/pipx"
 export PATH="$HOME/bin:$PATH"
 write_config mise-exposed "version = \"1.0.0\", registry_url = \"$registry\", uvx = false" "$empty"
-assert_fail 'mise install' "PIP_INDEX_URL=http://127.0.0.1:$port/simple/"
+assert_fail 'mise install' "install PIP_INDEX_URL=http://127.0.0.1:$port/simple/"
+assert_contains 'cat "$HOME/pipx.log"' "upgrade-shared PIP_INDEX_URL=http://127.0.0.1:$port/empty/"
 
 # pip cannot put one index ahead of another, so `priority` is refused.
 write_config mise-exposed "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\", uvx = false" "$global"
