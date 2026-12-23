@@ -19,3 +19,10 @@ assert_contains "mise dot origin" "mode fetch-only"
 # Text that is neither a URL, a path, nor OWNER/REPO never reaches git.
 assert_fail "mise dot origin set github.com/you/setup --sync manual --yes" "expected a GitHub repository in OWNER/REPO form"
 assert_contains "mise dot origin" "https://github.com/you/setup.git (branch main)"
+
+# A relative path is saved as an absolute one, so syncing works from elsewhere.
+git init -q --bare -b main "$PWD/local.git"
+assert_succeed "mise dot origin set ./local.git --sync manual --yes"
+assert_contains "mise dot origin" "$PWD/local.git (branch main)"
+mkdir elsewhere
+assert_succeed "cd elsewhere && mise dot sync"

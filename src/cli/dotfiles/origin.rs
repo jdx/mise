@@ -41,7 +41,8 @@ enum DotfilesOriginCommands {
 /// `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in
 /// `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO`
 /// also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for
-/// the path, or the full URL for GitHub.
+/// the path, or the full URL for GitHub. A relative local path is saved as an
+/// absolute one, so later syncs find it from any directory.
 ///
 /// Use a private repository: every saved checkpoint is shared, including those
 /// saved before you connect. mise prints the sync mode and the tracked files,
@@ -135,7 +136,7 @@ impl DotfilesOriginSet {
             bail!("history is disabled (history.enabled = false)");
         }
         // before the prompt, so a value that names nothing fails without one
-        let url = crate::github_relay::expand_repository(&self.url)?;
+        let url = absolute_local_path(crate::github_relay::expand_repository(&self.url)?)?;
         // only `--yes` without `--sync` takes the mode from the settings;
         // a mode named here or answered at the prompt is this connection's
         let mut mode_chosen = true;
@@ -179,4 +180,18 @@ impl DotfilesOriginSet {
         )
         .await
     }
+}
+
+/// Each sync runs git from whatever directory mise is in, so a relative path
+/// to a local repository is saved as an absolute one.
+fn absolute_local_path(url: String) -> Result<String> {
+    let path = std::path::Path::new(&url);
+    // to git, a `:` makes it a URL or a `host:path` address
+    if url.contains(':') || path.is_absolute() || !path.exists() {
+        return Ok(url);
+    }
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
 }

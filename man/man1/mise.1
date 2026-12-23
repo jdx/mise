@@ -6235,7 +6235,7 @@ mise dot origin \-\-remove
 .SH "MISE DOTFILES ORIGIN SET"
 Connect an origin repository
 
-`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap \-\-adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub.
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap \-\-adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
 
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch\-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
