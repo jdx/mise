@@ -19,11 +19,33 @@ use crate::history::tracked::TrackedSet;
 use mise_ui::prompt;
 use mise_util::file::display_path;
 
+/// Each sync runs git from whatever directory mise is in, so a relative path
+/// to a local repository is saved as an absolute one.
+pub fn absolute_local_path(url: &str) -> Result<String> {
+    let path = std::path::Path::new(url);
+    // to git, a `:` before the first `/` makes it a URL or `host:path`
+    let remote = url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if remote || path.is_absolute() || !path.exists() {
+        return Ok(url.to_string());
+    }
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
+}
+
+/// Whether the saved origin `stored` names `url`. An older mise saved a
+/// relative path as typed. The deadline for reading those is
+/// `relative-origin-path` in mise's `src/migrate.rs`.
+pub(super) fn is_saved_as(stored: &str, url: &str) -> Result<bool> {
+    Ok(absolute_local_path(stored)? == url)
+}
+
 pub struct SetOptions {
     pub url: String,
-    /// What was typed for a local path that `url` holds as absolute. A
-    /// connection saved under that spelling is this same repository.
-    pub typed_path: Option<String>,
     /// The branch asked for; `None` takes the repository's own default branch.
     pub branch: Option<String>,
     pub mode: SyncMode,
@@ -107,10 +129,10 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let same_url = status_before
-        .origin_url
-        .as_ref()
-        .is_some_and(|stored| *stored == opts.url || opts.typed_path.as_ref() == Some(stored));
+    let same_url = match &status_before.origin_url {
+        Some(stored) => is_saved_as(stored, &opts.url)?,
+        None => false,
+    };
     let connected = (!status_before.disconnected && same_url)
         .then_some(status_before.origin_branch.as_deref())
         .flatten();

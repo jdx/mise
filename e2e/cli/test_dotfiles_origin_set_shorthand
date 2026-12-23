@@ -27,12 +27,24 @@ assert_contains "mise dot origin" "$PWD/local.git (branch main)"
 mkdir elsewhere
 assert_succeed "cd elsewhere && mise dot sync"
 
-# A connection saved with the relative path, as mise used to, is the same one.
+# A connection saved with a relative path, as mise used to, is the same one
+# however that path is typed now.
+git init -q --bare -b main backups/setup
+assert_succeed "mise dot origin set ./backups/setup --sync manual --yes"
+assert_succeed "mise dot sync"
 sync_state="$(find "$HOME" -name sync.json)"
-sed -i.bak "s|$PWD/local.git|./local.git|" "$sync_state" ~/.config/mise/config.local.toml
-assert_contains "mise dot origin" "./local.git (branch main)"
-assert_not_contains "mise dot origin set ./local.git --sync manual --yes 2>&1" "a different setup repository"
-assert_contains "mise dot origin" "$PWD/local.git (branch main)"
+save_relative() {
+  sed -i.bak "s|$PWD/backups/setup|backups/setup|" "$sync_state" ~/.config/mise/config.local.toml
+  assert_contains "cat '$sync_state'" '"backups/setup"'
+}
+save_relative
+assert_not_contains "mise dot origin set ./backups/setup --sync manual --yes 2>&1" "a different setup repository"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
+
+# `bootstrap --adopt` matches it too, and saves the absolute path.
+save_relative
+assert_succeed "mise bootstrap --adopt ./backups/setup --yes"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
 
 # A `:` after a `/` is part of a path, not a `host:path` address.
 git init -q --bare -b main "$PWD/re:po.git"

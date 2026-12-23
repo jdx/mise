@@ -237,12 +237,13 @@ pub async fn from_git(adopt: Adopt<'_>) -> Result<Option<Outcome>> {
     if let Some(reason) = store.unavailable() {
         bail!("cannot onboard this setup repository: history is unavailable: {reason}");
     }
-    refuse_other_connection(&store, url, &branch)?;
+    let origin = super::origin::absolute_local_path(url)?;
+    refuse_other_connection(&store, &origin, &branch)?;
     let outcome = run(
         &store,
         &Onboarding {
             fetch_from: url.to_string(),
-            origin: url.to_string(),
+            origin,
             branch,
             yes,
             dry_run,
@@ -283,7 +284,8 @@ fn refuse_other_connection(store: &Store, origin: &str, branch: &str) -> Result<
     let status = run::read_status(store.state_dir())?;
     if let Some(url) = &status.origin_url
         && !status.disconnected
-        && (url != origin || status.origin_branch.as_deref() != Some(branch))
+        && (!super::origin::is_saved_as(url, origin)?
+            || status.origin_branch.as_deref() != Some(branch))
     {
         bail!(
             "this machine is connected to {url}; `mise dot origin --remove` disconnects it, or `mise dot origin set {origin}` moves it"

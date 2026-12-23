@@ -136,9 +136,7 @@ impl DotfilesOriginSet {
             bail!("history is disabled (history.enabled = false)");
         }
         // before the prompt, so a value that names nothing fails without one
-        let expanded = crate::github_relay::expand_repository(&self.url)?;
-        let url = absolute_local_path(&expanded)?;
-        let typed_path = (url != expanded).then_some(expanded);
+        let url = origin::absolute_local_path(&crate::github_relay::expand_repository(&self.url)?)?;
         // only `--yes` without `--sync` takes the mode from the settings;
         // a mode named here or answered at the prompt is this connection's
         let mut mode_chosen = true;
@@ -175,7 +173,6 @@ impl DotfilesOriginSet {
             &tracked,
             &origin::SetOptions {
                 url,
-                typed_path,
                 branch: self.branch.clone(),
                 mode,
                 mode_chosen,
@@ -183,22 +180,4 @@ impl DotfilesOriginSet {
         )
         .await
     }
-}
-
-/// Each sync runs git from whatever directory mise is in, so a relative path
-/// to a local repository is saved as an absolute one.
-fn absolute_local_path(url: &str) -> Result<String> {
-    let path = std::path::Path::new(url);
-    // to git, a `:` before the first `/` makes it a URL or `host:path`
-    let remote = url
-        .split('/')
-        .next()
-        .is_some_and(|first| first.contains(':'));
-    if remote || path.is_absolute() || !path.exists() {
-        return Ok(url.to_string());
-    }
-    std::path::absolute(path)?
-        .into_os_string()
-        .into_string()
-        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
 }

@@ -47,6 +47,12 @@ remove_by!("2027.11.0", "legacy-brew-rack-locks");
 // Remove both, and every other remove_by! with this id.
 remove_by!("2027.11.0", "legacy-brew-receipt-tap-names");
 
+// Guards `is_saved_as` in crates/mise-system/src/history/sync/origin.rs, which
+// matches a setup repository that mise 2026.12.15 and earlier saved as a
+// relative path. That crate's version is not mise's, so the guard lives here.
+// Remove both, and every other remove_by! with this id.
+remove_by!("2027.12.0", "relative-origin-path");
+
 /// mise 2026.10.3 and earlier kept incomplete-install markers in the cache,
 /// where `mise cache clear` and pruning delete them. Moves any left there to
 /// the state dir, once.
