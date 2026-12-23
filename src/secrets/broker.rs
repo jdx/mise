@@ -139,6 +139,8 @@ struct OpenKey {
     /// what the source's env comes from: the config file whose hierarchy built a monorepo
     /// task's toolset, or the directory a redirected task's env is seen from
     toolset: Option<PathBuf>,
+    /// that task's own `tools`, which its source's environment can depend on
+    tools: Option<String>,
 }
 
 pub(crate) struct SourceMemo {
@@ -630,6 +632,7 @@ impl SecretBroker {
                 .then(|| task.cf.as_ref().map(|cf| cf.get_path().to_path_buf()))
                 .flatten()
                 .or_else(|| redirected.as_ref().map(|(dir, _)| dir.clone())),
+            tools: monorepo.then(|| format!("{:?}", task.tools)),
         };
         let cell = self.opened.entry(key).or_default().clone();
         let opened = cell
@@ -645,12 +648,13 @@ impl SecretBroker {
                 };
                 let ts: &Toolset = if monorepo {
                     let task_cf = task.cf.as_ref().expect("monorepo task has a config file");
-                    owned = ctx
-                        .build_toolset_for_task(config, task, Some(task_cf), &[])
+                    let (all, own) = ctx
+                        .source_toolsets(config, task, task_cf)
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
+                    owned = all;
                     config_env = ctx
-                        .config_env_for_source(config, task, &owned, false)
+                        .config_env_for_source(config, task, &owned, &own, false)
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     &owned
