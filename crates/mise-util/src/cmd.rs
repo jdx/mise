@@ -411,6 +411,8 @@ pub struct CmdLineRunner<'a> {
     stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
     /// Asked between tries to start a busy executable, see [`Self::stop_waiting_if`].
     stop_waiting_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    /// Set once a spawn was put off for a busy executable.
+    waited: bool,
     observe_stderr: Option<OutputObserver<'a>>,
     timeout: Option<Duration>,
     sandbox: Option<crate::sandbox::SandboxConfig>,
@@ -1798,6 +1800,7 @@ impl<'a> CmdLineRunner<'a> {
             on_spawn: None,
             stop_check: None,
             stop_waiting_check: None,
+            waited: false,
             sweeps_before: SWEEPS.load(Ordering::SeqCst),
             observe_stderr: None,
             timeout: None,
@@ -2141,11 +2144,19 @@ impl<'a> CmdLineRunner<'a> {
     }
 
     /// Called right after the process is registered, see [`Self::stop_once_registered_if`].
+    ///
+    /// A command that waited for its busy executable is held to the rules of that wait
+    /// until here: what happened since the last check found no process to signal.
     fn stop_if_asked(&self, pid: Option<u32>) {
-        let (Some(pid), Some(stop)) = (pid, &self.stop_check) else {
+        let Some(pid) = pid else {
             return;
         };
-        if stop() {
+        let stop = if self.waited {
+            self.ensure_not_stopped().is_err()
+        } else {
+            self.stop_check.as_ref().is_some_and(|stop| stop())
+        };
+        if stop {
             #[cfg(unix)]
             signal_process_tree(pid, nix::sys::signal::SIGTERM);
             #[cfg(windows)]
@@ -3428,6 +3439,7 @@ impl<'a> CmdLineRunner<'a> {
                         return Err(explain_spawn_error(cmd.as_std(), err));
                     };
                     std::thread::sleep(delay);
+                    self.waited = true;
                     self.ensure_not_stopped()?;
                     if retry.timed_out() {
                         return Err(explain_spawn_error(
@@ -3471,6 +3483,7 @@ impl<'a> CmdLineRunner<'a> {
                         return Err(explain_spawn_error(self.cmd.as_std(), err));
                     };
                     tokio::time::sleep(delay).await;
+                    self.waited = true;
                     self.ensure_not_stopped()?;
                     if retry.timed_out() {
                         return Err(explain_spawn_error(self.cmd.as_std(), err));
@@ -3525,6 +3538,7 @@ impl<'a> CmdLineRunner<'a> {
                         return Err(explain_spawn_error(cmd.as_std(), err));
                     };
                     tokio::time::sleep(delay).await;
+                    self.waited = true;
                     self.ensure_not_stopped()?;
                     if retry.timed_out() {
                         return Err(explain_spawn_error(

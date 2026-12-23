@@ -414,6 +414,17 @@ impl TaskExecutor {
                 || self.failed_tasks.lock().unwrap().is_empty())
     }
 
+    /// Whether the run is stopping for another task's failure, as a command of a task sees it:
+    /// cleanup spared from that failure's kill goes on, and so does `--continue-on-error`.
+    fn run_failing(
+        &self,
+        allow_during_interruption: bool,
+    ) -> impl Fn() -> bool + Send + Sync + use<> {
+        let failed_tasks = self.failed_tasks.clone();
+        let stops = !allow_during_interruption && !self.continue_on_error;
+        move || stops && !failed_tasks.lock().unwrap().is_empty()
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.is_interrupted() || !self.failed_tasks.lock().unwrap().is_empty()
     }

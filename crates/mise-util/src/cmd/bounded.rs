@@ -33,7 +33,15 @@ impl CmdLineRunner<'_> {
         }
         // Time spent waiting to spawn is time the command does not get.
         let started = Instant::now();
-        let mut child = self.spawn_async_with_etxtbsy_retry().await?;
+        let mut child = self.spawn_async_with_etxtbsy_retry().await.map_err(|err| {
+            // Still busy at the deadline is this deadline's doing, and callers name the
+            // setting behind it.
+            if is_etxtbsy(&err) && started.elapsed() >= timeout {
+                eyre!(err).wrap_err(format!("timed out after {timeout:?}"))
+            } else {
+                err.into()
+            }
+        })?;
         let _running = RunningPidGuard::new(child.id());
         let tree = ChildTree::new(&mut child)?;
         let stdout = child.stdout.take().expect("piped stdout");

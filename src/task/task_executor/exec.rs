@@ -211,6 +211,7 @@ impl TaskExecutor {
                 .with_timeout(timeout)
                 .with_sandbox(sandbox.clone())
                 .spare_from_failure_kill(allow_during_interruption)
+                .stop_waiting_if(self.run_failing(allow_during_interruption))
                 .optimize_inline(command, &[], self.implicit_inline_shell(task));
             runner.apply_sandbox().await?;
             let (stdout_hash, stderr_hash) = runner
@@ -510,10 +511,8 @@ impl TaskExecutor {
         // interruption: the task ran, and its cleanup and history still apply. A failure
         // between this check and the spawn is caught once the command is registered, and
         // the command is stopped as the failure's sweep stops the others.
-        let failed_tasks = self.failed_tasks.clone();
-        let stops_for_failure = !allow_during_interruption && !self.continue_on_error;
-        let run_failing = move || stops_for_failure && !failed_tasks.lock().unwrap().is_empty();
-        let stop_waiting = run_failing.clone();
+        let stop_waiting = self.run_failing(allow_during_interruption);
+        let run_failing = self.run_failing(allow_during_interruption);
         let retry_stopped = move || retry && run_failing();
         if retry_stopped() {
             bail!("not retried: the run is stopping because another task failed");

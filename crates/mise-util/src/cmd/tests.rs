@@ -1707,6 +1707,45 @@ async fn stop_waiting_if_ends_only_the_wait() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn a_capture_still_waiting_at_its_timeout_says_it_timed_out() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(100))
+        .output_isolated(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("timed out after"), "{err:?}");
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_stopped_between_its_wait_and_its_start_is_signalled() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    let writer = Mutex::new(Some(writer));
+    let checks = AtomicUsize::new(0);
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(|| {
+            // Let go at the first check, and ask to stop only after it.
+            writer.lock().unwrap().take();
+            checks.fetch_add(1, Ordering::SeqCst) > 0
+        })
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        !crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {
     let (_dir, program, _writer) = busy_script();
     for spared in [false, true] {

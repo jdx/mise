@@ -75,3 +75,36 @@ kill "$writer"
 assert_fail "test -e guarded-ran"
 assert "jq -r '.tasks[] | .name + \" \" + .status' report.json" "guarded not_run"
 assert "mise tasks history guarded --json" "[]"
+
+# A sibling that failed before a check or a cache command input was started ends the
+# wait for its busy shell too.
+for probe in skip_if command_inputs; do
+  if [ "$probe" = skip_if ]; then
+    config='skip_if = "false"'
+  else
+    config='sources = ["mise.toml"]
+outputs = []
+cache = { enabled = true, command_inputs = ["true"] }'
+  fi
+  cat <<TOML >mise.toml
+[settings]
+experimental = true
+
+[tasks.guarded]
+shell = "$PWD/myshell -c"
+env = { SLOW = "{{ exec(command='sleep 2') }}" }
+$config
+run = "touch guarded-ran"
+
+[tasks.failing]
+run = "sleep 0.5; false"
+TOML
+  rm -f report.json
+  sleep 30 9>>myshell &
+  writer=$!
+  assert_fail "mise run --report-file report.json failing ::: guarded"
+  kill "$writer"
+  assert_fail "test -e guarded-ran"
+  assert "jq -r '.tasks[] | .name + \" \" + .status' report.json | sort" "failing failed
+guarded cancelled"
+done
