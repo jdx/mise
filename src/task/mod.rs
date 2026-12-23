@@ -704,7 +704,10 @@ impl Task {
 
     /// `mise_env`, when it names something.
     pub(crate) fn mise_env(&self) -> Option<&str> {
-        self.mise_env.as_deref().filter(|names| !names.is_empty())
+        // `,` names nothing, like an empty value
+        self.mise_env
+            .as_deref()
+            .filter(|names| names.split(',').any(|name| !name.trim().is_empty()))
     }
 
     /// The environments this task's `mise_env` selects in place of the invocation's.

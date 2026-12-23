@@ -535,6 +535,20 @@ env = "MISE_DEFAULT_TOOL_VERSIONS_FILENAME"
 env_only = true
 type = "String"
 
+[deps.auto]
+default = true
+description = "Run stale `[deps]` providers that have `auto = true` before `mise run` and `mise exec`."
+docs = """
+Set to `false` to skip them, the same as passing `--no-deps` to every
+`mise run` and `mise exec`. This suits a command line you do not control, such as
+one inside a reusable CI step. `mise deps` still runs providers, and the
+[staleness warning](/dev-tools/deps.html#staleness-warnings) has its own
+setting. See
+[Run providers automatically](/dev-tools/deps.html#auto-install).
+"""
+env = "MISE_DEPS_AUTO"
+type = "Bool"
+
 [disable_backends]
 default = []
 description = "Backends mise ignores when resolving and installing tools, such as `asdf` or `pypi`."

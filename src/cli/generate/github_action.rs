@@ -27,8 +27,8 @@ const DAILY: &str = "0 6 * * 0,2-6";
 /// pass before the pull request is opened or updated. When mise.toml has
 /// `[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
 /// request per group, and --daily-group runs some groups on the other days too.
-/// It also runs when someone ticks the rebase box in one of the pull requests,
-/// and redoes that pull request from the latest base branch. See
+/// It also runs when someone ticks the rebase box mise comments on one of the
+/// pull requests, and redoes that pull request from the latest base branch. See
 /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -191,13 +191,11 @@ jobs:
         }
         // The pull request's branch decides whether mise opened it: the one
         // branch of a run without groups, or a group's.
-        let branch_check = match prefix {
-            Some(prefix) => format!(
-                "startsWith(github.event.pull_request.head.ref, '{}')",
-                prefix.replace('\'', "''")
-            ),
-            None => format!("github.event.pull_request.head.ref == '{DEFAULT_BRANCH}'"),
+        let (branch_check, branch) = match prefix {
+            Some(prefix) => ("(.head.ref | startswith(env.BRANCH))", prefix),
+            None => (".head.ref == env.BRANCH", DEFAULT_BRANCH),
         };
+        let branch = branch.replace('\'', "''");
         let ticked = format!("- [x] {REBASE_MARKER}");
         let (daily_cron, daily_env, daily_args) = if self.daily_group.is_empty() {
             (String::new(), String::new(), String::new())
@@ -232,27 +230,35 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "{WEEKLY}"{daily_cron}
-  # Someone ticked the rebase box in an upgrade pull request's description.
-  pull_request:
+  # Someone ticked the rebase box mise commented on an upgrade pull request.
+  # A comment starts this even while the pull request has merge conflicts.
+  issue_comment:
     types: [edited]
 
 permissions: {{}}
 
 concurrency:
-  group: ${{{{ github.workflow }}}}-${{{{ github.event.pull_request.number || 'schedule' }}}}
+  # A comment edit that asks for no rebase gets a group of its own, so it
+  # cannot replace a rebase that is waiting.
+  group: >-
+    ${{{{ github.workflow }}}}-${{{{ github.event_name != 'issue_comment' && 'schedule' ||
+    github.event.comment.user.id == github.event.issue.user.id &&
+    contains(github.event.comment.body, '{ticked}') &&
+    !contains(github.event.changes.body.from, '{ticked}') && github.event.issue.number ||
+    github.run_id }}}}
   cancel-in-progress: false
 
 jobs:
   {name}:
-    # A description edit runs only when it ticked the rebase box of a pull
-    # request mise opened from this repository. mise checks the box again.
+    # A comment edit runs only when its author's rebase box was ticked. mise
+    # checks the box again.
     if: >-
-      github.event_name != 'pull_request' || (
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        {branch_check} &&
+      github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request &&
+        github.event.comment.user.id == github.event.issue.user.id &&
         github.event.sender.type != 'Bot' &&
         github.event.changes.body &&
-        contains(github.event.pull_request.body, '{ticked}') &&
+        contains(github.event.comment.body, '{ticked}') &&
         !contains(github.event.changes.body.from, '{ticked}'))
     permissions:
       contents: write
@@ -260,10 +266,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # A rebase starts from the base branch of an upgrade pull request from
+      # this repository, which the comment event does not name.
+      - id: rebase
+        if: github.event_name == 'issue_comment'
+        run: |
+          set -o pipefail
+          base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and {branch_check}) | .base.ref')
+          echo "base=$base" >>"$GITHUB_OUTPUT"
+        env:
+          TOKEN: ${{{{ github.token }}}}
+          NUMBER: ${{{{ github.event.issue.number }}}}
+          BRANCH: '{branch}'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A rebase starts from the pull request's base branch.
-          ref: ${{{{ github.event.pull_request.base.ref }}}}{checkout}
+          ref: ${{{{ steps.rebase.outputs.base }}}}{checkout}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
           if [ -n "$REBASE" ]; then
@@ -273,7 +291,7 @@ jobs:
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{{{ secrets.{secret} }}}}
-          REBASE: ${{{{ github.event.pull_request.number }}}}{daily_env}
+          REBASE: ${{{{ github.event.issue.number }}}}{daily_env}
 "#
         ))
     }

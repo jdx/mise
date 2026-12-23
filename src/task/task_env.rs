@@ -173,7 +173,7 @@ impl Task {
     /// For tasks belonging to a different config hierarchy than the current one
     /// (monorepo subproject tasks loaded from outside their directory), replace the
     /// `env` in the tera context with env resolved from the task's own config
-    /// hierarchy. Otherwise templates like `{{env.FOO}}` in `sources`/`outputs`
+    /// hierarchy, including the variables its daemons export. Otherwise templates like `{{env.FOO}}` in `sources`/`outputs`
     /// only see the caller's env and fail or render stale values
     /// (https://github.com/jdx/mise/discussions/10126).
     async fn resolve_base_env(
@@ -216,17 +216,7 @@ impl Task {
             _ => {
                 let task_config_files =
                     TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
-                let entries: Vec<(EnvDirective, PathBuf)> = task_config_files
-                    .iter()
-                    .rev()
-                    .map(|(source, cf)| {
-                        cf.env_entries()
-                            .map(|ee| ee.into_iter().map(|e| (e, source.clone())))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                let entries = TaskContextBuilder::hierarchy_env_entries(&task_config_files)?;
                 let env: EnvMap = env::PRISTINE_ENV.clone();
                 let mut resolve_ctx = tera_ctx.clone();
                 if let Some(root) = self

@@ -381,6 +381,10 @@ class CaskMetadata
   def postflight(*) = @artifacts << { "postflight" => nil }
   def uninstall_preflight(*) = @artifacts << { "uninstall_preflight" => nil }
   def uninstall_postflight(*) = @artifacts << { "uninstall_postflight" => nil }
+  # mise never runs uninstall steps, so record only that the cask has them
+  # (prune skips such a cask) and leave the block unevaluated.
+  def uninstall_preflight_steps(*) = @artifacts << { "uninstall_preflight_steps" => nil }
+  def uninstall_postflight_steps(*) = @artifacts << { "uninstall_postflight_steps" => nil }
 
   def language(code = nil, default: false, &block)
     if code

@@ -377,7 +377,7 @@ impl TaskContextBuilder {
     /// The env directives of a monorepo task's own config hierarchy, lowest precedence first:
     /// the variables its daemons export (`<NAME>_PORT`, ...), then each file's `[env]`, as
     /// `Config::load_env` orders them for the current project.
-    fn hierarchy_env_entries(
+    pub(super) fn hierarchy_env_entries(
         files: &crate::config::ConfigMap,
     ) -> Result<Vec<(EnvDirective, PathBuf)>> {
         use crate::daemons::glue::DaemonSetExt;
@@ -473,12 +473,18 @@ impl TaskContextBuilder {
             .build_tera_context(task, task_cf, ts, config, Some(&files))
             .await?;
         let config_path = Self::config_path(task, task_cf);
-        let task_dir = config_path.parent().unwrap_or(config_path);
+        // the directory the task's own env preparation starts from
+        let hierarchy_dir = task
+            .mise_env()
+            .and_then(|_| Self::environment_dir(config, task));
+        let task_dir = hierarchy_dir
+            .as_deref()
+            .unwrap_or_else(|| config_path.parent().unwrap_or(config_path));
         let mut base = ts.task_base_env(config, &files, task_dir).await?;
-        let mut env = base.env.clone();
         if let Some(envs) = task.environments() {
-            envs.insert_child_vars(&mut env);
+            envs.insert_child_vars(&mut base.env);
         }
+        let env = base.env.clone();
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)

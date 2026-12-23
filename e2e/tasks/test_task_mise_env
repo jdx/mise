@@ -162,3 +162,66 @@ run = 'echo "aliased={{ tools.tiny.version }}"; rtx-tiny'
 TOML
 assert_contains "mise run aliased" "aliased=3.0.1"
 assert_contains "mise run aliased" "v3.0.1"
+
+# a task's own `tools` use the aliases of its environment, not of the one it replaces
+cat <<'TOML' >>mise.alias.toml
+theirs = "1.1.0"
+TOML
+cat <<'TOML' >mise.other.toml
+[tool_alias.tiny.versions]
+theirs = "1.0.0"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.own_tools]
+mise_env = "alias"
+tools = { tiny = "theirs" }
+run = 'rtx-tiny'
+TOML
+assert_contains "mise -E other run own_tools" "v1.1.0"
+
+# a `mise_env` that names nothing is unset
+cat <<'TOML' >>mise.toml
+
+[tasks.comma]
+mise_env = ","
+run = 'echo "comma who={{ vars.who }} env=$MISE_ENV"'
+TOML
+assert_contains "MISE_ENV=ci mise run comma" "comma who=ci-var env=ci"
+
+# `[task_config].dir` is rendered again for a file task that a block gives a `mise_env`
+mkdir -p inherit/mise-tasks inherit/picked
+cat <<'TOML' >inherit/mise.toml
+[task_config]
+dir = "{{ config_root }}/{{ vars.inherit_dir | default(value='.') }}"
+
+[tasks.at]
+mise_env = "inh"
+TOML
+echo 'vars = { inherit_dir = "picked" }' >inherit/mise.inh.toml
+printf '#!/usr/bin/env bash\nbasename "$PWD"\n' >inherit/mise-tasks/at
+chmod +x inherit/mise-tasks/at
+assert_contains "cd inherit && mise run at" "picked"
+
+# tasks of different environments render one file's tool templates each their own way
+echo 'vars = { shared_ver = "2.0.0" }' >mise.one.toml
+echo 'vars = { shared_ver = "2.1.0" }' >mise.two.toml
+mkdir -p shared
+cat <<'TOML' >shared/mise.toml
+[tools]
+tiny = "{{ vars.shared_ver | default(value='1.0.0') }}"
+
+[tasks.first]
+mise_env = "one"
+run = 'echo "first={{ tools.tiny.version }}"; rtx-tiny'
+
+[tasks.second]
+mise_env = "two"
+depends = ["first"]
+run = 'echo "second={{ tools.tiny.version }}"; rtx-tiny'
+TOML
+cp mise.one.toml mise.two.toml shared/
+cd shared || exit 1
+assert_contains "mise run second" "first=2.0.0"
+assert_contains "mise run second" "second=2.1.0"
+assert_contains "mise run second" "v2.1.0"

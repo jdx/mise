@@ -5,8 +5,9 @@ use crate::task::task_helpers::canonicalize_path;
 use crate::task::{Deps, Task};
 use crate::toolset::{InstallOptions, ToolSource, ToolVersion, Toolset};
 use eyre::Result;
+use indexmap::IndexMap;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Handles collection and installation of tools required by tasks
@@ -61,12 +62,63 @@ impl<'a> TaskToolInstaller<'a> {
         previewed_tools: &[ToolVersion],
         reload_config: bool,
     ) -> Result<()> {
-        let all_tool_requests = self.collect_tool_requests(config, &tasks).await?;
-        let toolset = self
-            .build_toolset(config, self.cli_tools.to_vec(), all_tool_requests)
+        // A `mise_env` task's tools are installed with the config of its environment, whose
+        // aliases and lockfiles decide what its requests mean. Its dependencies and the
+        // other tasks keep theirs.
+        let mut plain = vec![];
+        let mut selected: IndexMap<(PathBuf, String), Vec<&Task>> = IndexMap::new();
+        for task in &tasks {
+            let dir = task
+                .mise_env()
+                .and_then(|_| TaskContextBuilder::environment_dir(config, task));
+            match (task.mise_env(), dir) {
+                (Some(mise_env), Some(dir)) => selected
+                    .entry((canonicalize_path(&dir), mise_env.to_string()))
+                    .or_default()
+                    .push(task),
+                _ => plain.push(task),
+            }
+        }
+
+        if !plain.is_empty() || selected.is_empty() {
+            let requests = self.collect_tool_requests(config, plain).await?;
+            let toolset = self
+                .build_toolset(config, self.cli_tools.to_vec(), requests)
+                .await?;
+            self.install_toolset(config, toolset, dry_run, previewed_tools, reload_config)
+                .await?;
+        }
+
+        for ((dir, _), tasks) in selected {
+            let Some(view) =
+                Box::pin(TaskContextBuilder::environment_view(config, tasks[0], &dir)).await?
+            else {
+                continue;
+            };
+            let mut requests = vec![];
+            for task in &tasks {
+                requests.extend(task.tool_args()?.into_iter().filter_map(|tool| tool.tvr));
+            }
+            requests.extend(self.collect_tools_from_dir(config, &dir, tasks[0]).await?);
+            let toolset = self
+                .build_toolset(&view, self.cli_tools.to_vec(), requests)
+                .await?;
+            let mut installed_with = view.clone();
+            self.install_toolset(
+                &mut installed_with,
+                toolset,
+                dry_run,
+                previewed_tools,
+                reload_config,
+            )
             .await?;
-        self.install_toolset(config, toolset, dry_run, previewed_tools, reload_config)
-            .await
+            // the installation reloaded the config, which the caller has to see
+            if !Arc::ptr_eq(&installed_with, &view) {
+                *config = installed_with;
+            }
+        }
+
+        Ok(())
     }
 
     /// Collect every tool request needed to prepare the supplied tasks without
@@ -83,7 +135,18 @@ impl<'a> TaskToolInstaller<'a> {
         trace!("Collecting tools from {} tasks", tasks.len());
 
         for task in tasks {
-            requests.extend(task.tool_args()?.into_iter().filter_map(|tool| tool.tvr));
+            let mut task_requests: Vec<_> = task
+                .tool_args()?
+                .into_iter()
+                .filter_map(|tool| tool.tvr)
+                .collect();
+            if let Some(dir) = TaskContextBuilder::environment_dir(config, task)
+                && let Some(view) =
+                    Box::pin(TaskContextBuilder::environment_view(config, task, &dir)).await?
+            {
+                expand_environment_aliases(config, &view, &mut task_requests)?;
+            }
+            requests.extend(task_requests);
 
             // Task execution combines task-level tools with the config hierarchy
             // that owns the task. Keep pre-installation consistent with that
@@ -102,10 +165,19 @@ impl<'a> TaskToolInstaller<'a> {
             if let Some(config_root) = config_root {
                 let config_root = canonicalize_path(&config_root);
                 if seen_config_roots.insert((config_root.clone(), task.mise_env())) {
-                    requests.extend(
-                        self.collect_tools_from_dir(config, &config_root, task)
-                            .await?,
-                    );
+                    let mut dir_requests = self
+                        .collect_tools_from_dir(config, &config_root, task)
+                        .await?;
+                    if let Some(view) = Box::pin(TaskContextBuilder::environment_view(
+                        config,
+                        task,
+                        &config_root,
+                    ))
+                    .await?
+                    {
+                        expand_environment_aliases(config, &view, &mut dir_requests)?;
+                    }
+                    requests.extend(dir_requests);
                 }
             }
         }
@@ -123,9 +195,6 @@ impl<'a> TaskToolInstaller<'a> {
         let task_name = &task.name;
         let task_config_files = TaskContextBuilder::load_hierarchy(config, task, dir).await?;
 
-        // the aliases of a `mise_env` task's files, which the merged toolset below lacks
-        let view = Box::pin(TaskContextBuilder::environment_view(config, task, dir)).await?;
-
         let mut tool_requests: Vec<crate::toolset::ToolRequest> = vec![];
         let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -133,7 +202,12 @@ impl<'a> TaskToolInstaller<'a> {
             let config_path = canonicalize_path(source);
 
             // Check cache first for this config file's tool request set
-            let trs = {
+            // the cache is keyed by file alone, and a `mise_env` task renders the same file
+            // with its own vars and env
+            let cacheable = task.mise_env().is_none();
+            let trs = if !cacheable {
+                None
+            } else {
                 let cache = self
                     .context_builder
                     .tool_request_set_cache()
@@ -152,13 +226,15 @@ impl<'a> TaskToolInstaller<'a> {
                 match cf.to_tool_request_set() {
                     Ok(trs) => {
                         let trs = Arc::new(trs);
-                        let mut cache = self
-                            .context_builder
-                            .tool_request_set_cache()
-                            .write()
-                            .expect("tool_request_set_cache RwLock poisoned");
-                        cache.insert(config_path.clone(), Arc::clone(&trs));
-                        trace!("Cached tool request set from {}", config_path.display());
+                        if cacheable {
+                            let mut cache = self
+                                .context_builder
+                                .tool_request_set_cache()
+                                .write()
+                                .expect("tool_request_set_cache RwLock poisoned");
+                            cache.insert(config_path.clone(), Arc::clone(&trs));
+                            trace!("Cached tool request set from {}", config_path.display());
+                        }
                         trs
                     }
                     Err(e) => {
@@ -184,18 +260,6 @@ impl<'a> TaskToolInstaller<'a> {
                     );
                     tool_requests.extend(reqs.iter().cloned());
                     seen_tools.insert(tool_key);
-                }
-            }
-        }
-
-        if let Some(view) = view {
-            for request in &mut tool_requests {
-                if let crate::toolset::ToolRequest::Version {
-                    backend, version, ..
-                } = request
-                    && let Some(alias) = view.resolve_static_alias(&backend.backend()?, version)?
-                {
-                    *version = alias;
                 }
             }
         }
@@ -270,6 +334,30 @@ impl<'a> TaskToolInstaller<'a> {
 
         Ok(())
     }
+}
+
+/// For requests that will be resolved with `config`: expand the aliases that only `view`,
+/// the config of a task's `mise_env`, defines that way. Others stay as written, since a
+/// lockfile records what was asked for.
+fn expand_environment_aliases(
+    config: &Config,
+    view: &Config,
+    requests: &mut [crate::toolset::ToolRequest],
+) -> Result<()> {
+    for request in requests {
+        if let crate::toolset::ToolRequest::Version {
+            backend, version, ..
+        } = request
+        {
+            let target = backend.backend()?;
+            if let Some(alias) = view.resolve_static_alias(&target, version)?
+                && config.resolve_static_alias(&target, version)?.as_ref() != Some(&alias)
+            {
+                *version = alias;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
