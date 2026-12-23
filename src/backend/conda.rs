@@ -2788,38 +2788,41 @@ fn conda_package_name(tool_name: &str) -> Result<rattler_conda_types::PackageNam
 /// 100 packages in alphabetical order, so for a common word it can leave out the
 /// channel's package of exactly that name. When it does, or when anaconda.org
 /// does not host the channel, that one name is looked up in the channel itself.
+///
+/// A failure of either fails the search, so that partial results are not cached.
 pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::BackendTool>> {
-    let raw = ToolVersionOptions::default();
-    let channel = CondaOptions::new(&raw).channel()?;
-    let searched = match anaconda_owner(&channel) {
-        Some(owner) => search_anaconda(query, &owner).await,
-        None => Ok(vec![]),
+    let channel = search_channel()?;
+    let mut tools = match anaconda_owner(&channel) {
+        Some(owner) => search_anaconda(query, &owner).await?,
+        None => vec![],
     };
-    let mut tools = searched.as_deref().unwrap_or_default().to_vec();
     if let Ok(name) = conda_package_name(query)
         && !tools.iter().any(|t| t.name == name.as_normalized())
     {
-        match CondaBackend::query_package(name.clone(), channel).await {
-            Ok(repodata) if repodata.iter().any(|data| !data.is_empty()) => {
-                tools.push(vfox::BackendTool {
-                    name: name.as_normalized().to_string(),
-                    description: None,
-                });
-            }
-            Ok(_) => {}
-            // The error can quote a channel URL with a token in it, so it is dropped.
-            Err(_) if tools.is_empty() && searched.is_ok() => {
-                eyre::bail!("failed to fetch repodata from the conda channel");
-            }
-            Err(_) => debug!("failed to look up {query} in the conda channel"),
+        // The error can quote a channel URL with a token in it, so it is dropped.
+        let repodata = CondaBackend::query_package(name.clone(), channel)
+            .await
+            .map_err(|_| eyre::eyre!("failed to fetch repodata from the conda channel"))?;
+        if repodata.iter().any(|data| !data.is_empty()) {
+            tools.push(vfox::BackendTool {
+                name: name.as_normalized().to_string(),
+                description: None,
+            });
         }
-    }
-    if tools.is_empty() {
-        searched?;
     }
     rank_search_results(&mut tools, query);
     tools.truncate(limit);
     Ok(tools)
+}
+
+fn search_channel() -> Result<Channel> {
+    CondaOptions::new(&ToolVersionOptions::default()).channel()
+}
+
+/// The URL of the channel a search goes to, so cached results are not reused for
+/// another one: a relative `conda.channel` depends on the current directory.
+pub(crate) fn search_registry() -> Result<String> {
+    Ok(search_channel()?.base_url.url().to_string())
 }
 
 /// The anaconda.org account that owns `channel`, or `None` for a channel served

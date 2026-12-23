@@ -258,7 +258,7 @@ async fn search_backend_registry(
         BackendType::Npm => npm_registry::search_registry(query)
             .await
             .unwrap_or_default(),
-        BackendType::Conda => settings.conda.channel.clone(),
+        BackendType::Conda => conda::search_registry().unwrap_or_default(),
         BackendType::Dotnet => settings.dotnet.registry_url.clone(),
         _ => String::new(),
     };
