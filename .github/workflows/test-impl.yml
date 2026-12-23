@@ -441,6 +441,50 @@ jobs:
           E2E_TEST_TIMEOUT_SECONDS: "600"
         run: mise run test:e2e '^test_dotfiles_watch_pending$'
 
+  # The Linux run of the Rust tests. Linux-only code (the Landlock and seccomp
+  # sandbox among it) is compiled out of the macOS and Windows runs.
+  unit-linux:
+    # GitHub-hosted even when trusted: the Namespace runners' kernel cannot
+    # enforce Landlock, which the sandbox and Homebrew tap tests need.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [classify-changes, build-ubuntu]
+    if: needs.classify-changes.outputs.full-ci == 'true'
+    env:
+      # Enable the mise Cargo wrapper for the test build.
+      MBX_DISABLE: "0"
+      # Use the mbx the action installs, not a second copy from mise.toml.
+      MISE_DISABLE_TOOLS: mr-boxington
+      MBX_TARGET_VIEWS: "0"
+      MBX_GC_MAX_SIZE: 20GiB
+      # Tests that run Ruby skip without it; this makes them fail instead.
+      MISE_TEST_REQUIRE_RUBY: "1"
+      # Report slow tests but don't kill them: the per-test ceilings are
+      # calibrated on macOS, and tests that only Linux runs have none.
+      NEXTEST_PROFILE: ci-shared
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          backend: github
+          cache-generation: unit-linux-v1
+      # build-ubuntu's binary installs the tools and runs the task. It stays
+      # outside target/, where the test build writes its own.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mise-ubuntu-latest
+          path: ${{ runner.temp }}/mise-bin
+      - run: chmod +x "$RUNNER_TEMP/mise-bin/mise" && echo "$RUNNER_TEMP/mise-bin" >> "$GITHUB_PATH"
+      - uses: $/.github/actions/mise-tools
+      # The Homebrew tap tests need Ruby 3 or newer. Use the system's: the tap
+      # sandbox reads only system paths and mise's data dir, and tests have their
+      # own data dir, so they cannot run a Ruby installed by mise here.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ruby
+      - run: mise run test:unit-ci
+
   lint:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     timeout-minutes: 80
@@ -826,6 +870,7 @@ jobs:
       - build-ubuntu
       - build-windows
       - unit
+      - unit-linux
       - lint
       - e2e
       - bootstrap-linux-host
@@ -860,6 +905,10 @@ jobs:
               echo "unit failed or was skipped"
               exit 1
             fi
+            if [ "${{ needs.unit-linux.result }}" != "success" ]; then
+              echo "unit-linux failed or was skipped"
+              exit 1
+            fi
             if [ "${{ github.event_name }}" == "pull_request" ] && [ "$HEAD_REF" == "release" ] && [ "$BASE_REF" == "main" ]; then
               if [ "${{ needs.e2e.result }}" != "skipped" ]; then
                 echo "e2e should be handled by the release workflow"
@@ -889,6 +938,7 @@ jobs:
             for result in \
               "${{ needs.build-windows.result }}" \
               "${{ needs.unit.result }}" \
+              "${{ needs.unit-linux.result }}" \
               "${{ needs.e2e.result }}" \
               "${{ needs.bootstrap-linux-host.result }}" \
               "${{ needs.windows-unit.result }}" \
