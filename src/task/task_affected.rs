@@ -705,11 +705,16 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
 fn resolve_alternative(task_cwd: &Path, prefix: &str, body: &str) -> Vec<String> {
     let as_is = || {
         // `./` keeps a file's name from reading as a negation, a comment or `!@gitignore`.
-        let literal = (prefix.is_empty()
-            && ["!", "#", "\\!", "\\#"].iter().any(|p| body.starts_with(p)))
-            || is_gitignore_entry(&format!("{prefix}{body}"));
+        // An escaped `\!` or `\#` is written the same way, without its backslash.
+        let marked = |name: &str| name.starts_with('!') || name.starts_with('#');
+        let name = body
+            .strip_prefix('\\')
+            .filter(|name| prefix.is_empty() && marked(name))
+            .unwrap_or(body);
+        let literal =
+            (prefix.is_empty() && marked(name)) || is_gitignore_entry(&format!("{prefix}{name}"));
         let dot = if literal { "./" } else { "" };
-        format!("{prefix}{dot}{body}")
+        format!("{prefix}{dot}{name}")
     };
     let body_path = Path::new(body);
     if parent_dir_pops_glob(body_path) {
@@ -844,6 +849,11 @@ mod tests {
         let selected = resolve_pattern(Path::new("/repo"), r"{\!x,other}");
         let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
         assert_eq!(matches("/repo", &selected, &["a/!x"]), ["a/!x"]);
+
+        // A `./` the user wrote still pins the name to the task directory.
+        let selected = resolve_pattern(Path::new("/repo"), r"./\!x");
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(matches("/repo", &selected, &["!x", "a/!x"]), ["!x"]);
     }
 
     #[test]
