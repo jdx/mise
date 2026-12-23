@@ -69,7 +69,7 @@ mise install
 : >"$MISE_CARGO_HOME/rustup.log"
 
 assert_contains "mise install rust --dry-run-code 2>&1" "already installed"
-assert "cat '$MISE_CARGO_HOME/rustup.log'" ""
+assert_succeed "test ! -s '$MISE_CARGO_HOME/rustup.log'"
 
 # A `-preview` name is the same component as its short name.
 cat >mise.toml <<EOF2
@@ -77,7 +77,7 @@ cat >mise.toml <<EOF2
 rust = { version = "1.81.0", components = ["clippy-preview"], targets = ["wasm32-unknown-unknown"] }
 EOF2
 assert_contains "mise install rust --dry-run-code 2>&1" "already installed"
-assert "cat '$MISE_CARGO_HOME/rustup.log'" ""
+assert_succeed "test ! -s '$MISE_CARGO_HOME/rustup.log'"
 
 # Something the files do not show is left to rustup to decide.
 cat >mise.toml <<EOF2

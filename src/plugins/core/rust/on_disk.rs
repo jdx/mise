@@ -23,6 +23,7 @@ struct RustupSettings {
     version: String,
     profile: Option<String>,
     default_host_triple: Option<String>,
+    default_toolchain: Option<String>,
 }
 
 pub(super) struct Toolchain {
@@ -35,24 +36,18 @@ pub(super) struct Toolchain {
 }
 
 /// Reads the toolchain rustup would select for `name`, such as `stable` or
-/// `1.99.0`. `host` is the triple rustup is assumed to install when its
-/// settings do not name one.
+/// `1.99.0`. `host` is the triple this mise was built for.
 pub(super) fn read(rustup_home: &Path, name: &str, host: &str) -> Option<Toolchain> {
     let settings = fs::read_to_string(rustup_home.join("settings.toml")).ok()?;
     let settings: RustupSettings = toml::from_str(&settings).ok()?;
     if settings.version != SETTINGS_VERSION {
         return None;
     }
-    let dir = toolchain_dir(
-        &rustup_home.join("toolchains"),
-        name,
-        settings.default_host_triple.as_deref(),
-        host,
-    )?;
+    let dir = toolchain_dir(&rustup_home.join("toolchains"), name, &settings, host)?;
     let rustlib = dir.join("lib").join("rustlib");
     let installer = fs::read_to_string(rustlib.join("rust-installer-version")).ok()?;
-    // A linked or partly installed toolchain has no channel manifest, and
-    // rustup refuses to list its components.
+    // A partly installed or locally built toolchain has no channel manifest,
+    // and rustup refuses to list its components.
     if installer.trim() != INSTALLER_VERSION
         || !rustlib.join("multirust-channel-manifest.toml").is_file()
     {
@@ -82,18 +77,28 @@ pub(super) fn read(rustup_home: &Path, name: &str, host: &str) -> Option<Toolcha
 fn toolchain_dir(
     toolchains: &Path,
     name: &str,
-    configured_host: Option<&str>,
+    settings: &RustupSettings,
     host: &str,
 ) -> Option<PathBuf> {
+    let configured = settings.default_host_triple.as_deref();
+    let carries = |name: &str, host: &str| {
+        name.strip_suffix(host)
+            .is_some_and(|channel| channel.ends_with('-'))
+    };
     // A name that already carries its host, such as `stable-<triple>`.
-    let exact = toolchains.join(name);
-    if exact.is_dir() {
-        return Some(exact);
-    }
-    let dir = toolchains.join(format!("{name}-{}", configured_host.unwrap_or(host)));
-    // Without a configured host, a second toolchain of this name for another
-    // host leaves it unclear which one rustup would pick.
-    if configured_host.is_none() {
+    let dir = if carries(name, host) || configured.is_some_and(|host| carries(name, host)) {
+        toolchains.join(name)
+    } else if let Some(configured) = configured {
+        toolchains.join(format!("{name}-{configured}"))
+    } else {
+        // rustup picks its own host, which need not be the one mise was built
+        // for. Its default toolchain is written with that host, so without the
+        // two agreeing the host is unknown.
+        if !carries(settings.default_toolchain.as_deref()?, host) {
+            return None;
+        }
+        // A second toolchain of this name for another host leaves it unclear
+        // which one rustup would pick.
         for entry in fs::read_dir(toolchains).ok()? {
             let other = entry.ok()?.file_name();
             let other_host = other
@@ -105,8 +110,11 @@ fn toolchain_dir(
                 return None;
             }
         }
-    }
-    dir.is_dir().then_some(dir)
+        toolchains.join(format!("{name}-{host}"))
+    };
+    // `rustup toolchain link` makes a symlink, and rustup does not manage the
+    // components of what it points to.
+    (dir.is_dir() && !dir.is_symlink()).then_some(dir)
 }
 
 #[cfg(test)]
@@ -114,6 +122,10 @@ mod tests {
     use super::*;
 
     const HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// Settings as rustup writes them when no host was chosen explicitly.
+    const SETTINGS: &str =
+        "version = \"12\"\ndefault_toolchain = \"stable-x86_64-unknown-linux-gnu\"\n";
 
     fn rustup_home(settings: &str, toolchain: &str, components: &[&str]) -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
@@ -133,7 +145,7 @@ mod tests {
     #[test]
     fn reads_components_and_targets_as_rustup_names_them() {
         let home = rustup_home(
-            "version = \"12\"\nprofile = \"minimal\"\n",
+            &format!("{SETTINGS}profile = \"minimal\"\n"),
             &format!("stable-{HOST}"),
             &[
                 "clippy-preview-x86_64-unknown-linux-gnu",
@@ -179,14 +191,24 @@ mod tests {
         assert!(read(newer_layout.path(), "stable", HOST).is_none());
 
         // The only toolchain is for a host rustup may not select.
-        let other_host = rustup_home("version = \"12\"\n", "stable-aarch64-apple-darwin", &[]);
+        let other_host = rustup_home(SETTINGS, "stable-aarch64-apple-darwin", &[]);
         assert!(read(other_host.path(), "stable", HOST).is_none());
 
-        let two_hosts = rustup_home("version = \"12\"\n", &name, &[]);
+        // rustup's host is not the one mise was built for, or is not shown.
+        for settings in [
+            "version = \"12\"\n",
+            "version = \"12\"\ndefault_toolchain = \"stable-x86_64-unknown-linux-musl\"\n",
+            "version = \"12\"\ndefault_toolchain = \"mine\"\n",
+        ] {
+            let unknown_host = rustup_home(settings, &name, &[]);
+            assert!(read(unknown_host.path(), "stable", HOST).is_none());
+        }
+
+        let two_hosts = rustup_home(SETTINGS, &name, &[]);
         add_toolchain(two_hosts.path(), "stable-x86_64-unknown-linux-musl", &[]);
         assert!(read(two_hosts.path(), "stable", HOST).is_none());
 
-        let partial = rustup_home("version = \"12\"\n", &name, &[]);
+        let partial = rustup_home(SETTINGS, &name, &[]);
         fs::remove_file(
             partial
                 .path()
@@ -196,5 +218,19 @@ mod tests {
         )
         .unwrap();
         assert!(read(partial.path(), "stable", HOST).is_none());
+
+        // A custom name is not looked up as a directory of its own.
+        let custom = rustup_home(SETTINGS, "mine", &[]);
+        assert!(read(custom.path(), "mine", HOST).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_linked_toolchains_to_rustup() {
+        let home = rustup_home(SETTINGS, "dist", &[]);
+        let toolchains = home.path().join("toolchains");
+        let linked = format!("mine-{HOST}");
+        std::os::unix::fs::symlink(toolchains.join("dist"), toolchains.join(&linked)).unwrap();
+        assert!(read(home.path(), &linked, HOST).is_none());
     }
 }
