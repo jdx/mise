@@ -28,14 +28,88 @@ pub struct FlakeEnv {
     pub trusted: bool,
 }
 
+/// The directories mise keeps its config, trust records and tools under.
+/// `HOME` and `XDG_CONFIG_HOME` are in jdix's own list.
+const MISE_DIRS: &[&str] = &[
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// The variables `ci_info` detects a CI by, where mise trusts every project.
+/// Of the ones that count only together, one is enough here.
+const CI_MARKERS: &[&str] = &[
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
+    "APPCENTER_BUILD_ID",
+    "APPVEYOR",
+    "BAMBOO_PLANKEY",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_NUMBER",
+    "CF_BUILD_ID",
+    "CI",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
+    "HUDSON_URL",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
+    "LAYERCI",
+    "MAGNUM",
+    "NETLIFY",
+    "NEVERCODE",
+    "NODE",
+    "NOW_BUILDER",
+    "PROW_JOB_ID",
+    "RENDER",
+    "RUN_ID",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
+];
+
 /// Whether the layer applies a variable of this name only when the command
-/// runs the shell's hook: one that carries code, or one that configures a
-/// mise started in the shell. Such a mise would take `MISE_PARANOID` or
-/// `MISE_TRUSTED_CONFIG_PATHS` for the user's own choice, so with those a
-/// flake could decide what is trusted.
+/// runs the shell's hook: one that carries code, or one that a mise or jdix
+/// started in the shell decides trust by. Such a mise would take
+/// `MISE_PARANOID`, `XDG_STATE_HOME` or `CI` for the user's own environment.
+///
+/// This is no boundary against the flake's programs: they come first on
+/// `PATH`, and whoever runs one runs the flake's code.
 pub(crate) fn needs_hook(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    upper.starts_with("MISE_") || upper.starts_with("__MISE_") || jdix_core::is_code_bearing(name)
+    ["MISE_", "__MISE_", "JDIX_"]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || MISE_DIRS.contains(&upper.as_str())
+        || CI_MARKERS.contains(&upper.as_str())
+        || jdix_core::is_code_bearing(name)
 }
 
 impl FlakeEnv {
@@ -194,15 +268,28 @@ mod tests {
     fn variables_that_run_code_apply_only_with_the_hook() -> Result<()> {
         let mut layer = layer();
         layer.variables.insert("BASH_ENV".into(), "/s/rc".into());
-        layer.variables.insert("MISE_PARANOID".into(), "0".into());
-        layer.variables.insert("__MISE_DIFF".into(), "x".into());
+        let settings = [
+            "MISE_PARANOID",
+            "__MISE_DIFF",
+            "JDIX_TRUST_DIR",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "CI",
+            "GITHUB_ACTIONS",
+        ];
+        for name in settings {
+            layer.variables.insert(name.into(), "x".into());
+        }
         layer
             .variables
             .insert("LD_PRELOAD".into(), "/s/x.so".into());
         let mut data = EnvMap::new();
         layer.apply_variables(&mut data, &mut BTreeSet::new())?;
         assert!(!data.contains_key("BASH_ENV") && !data.contains_key("LD_PRELOAD"));
-        assert!(!data.contains_key("MISE_PARANOID") && !data.contains_key("__MISE_DIFF"));
+        for name in settings {
+            assert!(!data.contains_key(name), "{name}");
+        }
         assert_eq!(data["GOROOT"], "/s/go/share/go");
         layer.trusted = true;
         let mut trusted = EnvMap::new();

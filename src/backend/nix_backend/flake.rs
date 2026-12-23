@@ -35,12 +35,12 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Command-line selection and the only allowed generated inputs.
@@ -190,23 +190,62 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Refuse a flake below the trusted `root` when the user ignored its
-/// directory or one between the two: trust in the project does not undo that.
-/// `trusted_config_paths` does, as for config.
-fn refuse_ignored_flake_dir(root: &Path, flake_dir: &Path) -> Result<()> {
-    let ignored = flake_dir
+/// Refuse the flake in `flake_dir` when the user ignored that directory or one
+/// above it: trust in the project, or from a CI, does not undo that. `named`
+/// is the path the user gave, which `ignored_config_paths` also matches.
+///
+/// As for config, `ignored_config_paths` is a hard block, while
+/// `trusted_config_paths` overrides what `mise trust --ignore` recorded, and
+/// a directory in a linked worktree is ignored when the same one in the main
+/// checkout is. The search for recorded ignores ends at a directory the user
+/// trusted, so one trusted below an ignored one works.
+fn refuse_ignored_flake(named: &Path, flake_dir: &Path) -> Result<()> {
+    use crate::file::display_path;
+    let named = as_named(named);
+    let by_setting = flake_dir
         .ancestors()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| root.join(dir))
-        .find(|dir| config_file::is_ignored(dir) && !config_file::is_trusted_via_config_paths(dir));
-    if let Some(dir) = ignored {
-        bail!(
-            "untrusted flake in {}, which is ignored. Review it, then run `mise trust {}`",
-            crate::file::display_path(root.join(flake_dir)),
-            crate::file::display_path(&dir)
+        .chain(named.iter().flat_map(|dir| dir.ancestors()));
+    for dir in by_setting {
+        ensure!(
+            !config_file::is_ignored_via_setting(dir),
+            "untrusted flake in {}: {} is ignored by the ignored_config_paths setting",
+            display_path(flake_dir),
+            display_path(dir)
         );
     }
+    for dir in flake_dir.ancestors() {
+        let main = crate::git::main_checkout_equivalent(dir).filter(|main| main.exists());
+        // The directory's own answer comes before the main checkout's.
+        for dir in std::iter::once(dir).chain(main.as_deref()) {
+            if config_file::is_persisted_ignored(dir) {
+                ensure!(
+                    config_file::is_trusted_via_config_paths(flake_dir),
+                    "untrusted flake in {}: {} is ignored. Review it, then undo that with \
+                     `mise trust {}` outside paranoid mode",
+                    display_path(flake_dir),
+                    display_path(dir),
+                    display_path(dir)
+                );
+            } else if config_file::has_own_trust_record(dir) {
+                return Ok(());
+            }
+        }
+    }
     Ok(())
+}
+
+/// The absolute path the user named, with symlinks kept and `..` taken out.
+/// None where leaving out `..` that way leads somewhere else.
+fn as_named(path: &Path) -> Option<PathBuf> {
+    let mut named = PathBuf::new();
+    for part in std::path::absolute(path).ok()?.components() {
+        if part == std::path::Component::ParentDir {
+            named.pop();
+        } else {
+            named.push(part);
+        }
+    }
+    (named.canonicalize().ok()? == path.canonicalize().ok()?).then_some(named)
 }
 
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
@@ -414,7 +453,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "expected a local flake directory with an optional #name"
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
-        let project = project::Project::discover(dir, explicit.is_some(), |root| {
+        let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
+            refuse_ignored_flake(dir, flake_dir)?;
             ensure!(
                 config_file::is_project_dir_trusted(&config, root)
                     || (prompt_trust && trust_on_prompt(root)?),
@@ -424,7 +464,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             );
             Ok(())
         })?;
-        refuse_ignored_flake_dir(&project.root, &project.flake_dir)?;
         let system = system()?;
         let profile = if large_eval {
             ClosureProfile::Nixpkgs

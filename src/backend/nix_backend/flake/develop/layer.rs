@@ -126,7 +126,7 @@ pub async fn prepare_layer(
             }
             if !runs_hook && !code.is_empty() {
                 warn!(
-                    "flake shell {} sets variables that run code or configure mise, applied only with --hook: {}",
+                    "flake shell {} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
                     closure.attribute,
                     code.join(", ")
                 );

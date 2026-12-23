@@ -33,7 +33,7 @@ cd project
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 # The default shell also sets a variable that runs code (PAGER), and its
 # hook calls a stdenv function and exports over the shell's MIXED.
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0"; CI = "true"; XDG_STATE_HOME = "\/nonexistent";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
 grep -q flake-pager flake.nix
 git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
@@ -101,6 +101,14 @@ assert_contains "mise x --flake -- true 2>&1" "PAGER"
 # So are variables that would configure a mise started in the shell.
 assert_fail "mise x --flake -- printenv MISE_PARANOID"
 assert_contains "mise x --flake -- true 2>&1" "MISE_PARANOID"
+assert_fail "mise x --flake -- env | grep -E '^XDG_STATE_HOME=/nonexistent$'"
+# A mise in the shell still asks before it loads somebody else's config.
+mkdir ../other
+cat >../other/mise.toml <<'TOML'
+[env]
+OTHER = "loaded"
+TOML
+assert_fail_contains "$attended env MISE_YES=0 mise x --flake -- mise --cd ../other env </dev/null" "not trusted"
 
 # The hook never runs without --hook, nor in a project that is not trusted.
 assert_fail "test -e hook-ran"
@@ -109,9 +117,9 @@ assert_fail_contains "MISE_YES=0 mise x --flake --hook -- true </dev/null" "untr
 assert_fail "test -e hook-ran"
 # An ignored project stays refused.
 mise trust --ignore .
-assert_fail_contains "mise x --flake --hook -- true </dev/null" "untrusted flake project"
+assert_fail_contains "mise x --flake --hook -- true </dev/null" "is ignored"
 # Nobody is asked to undo the ignore on a terminal.
-assert_fail_contains "$(yes_on_tty "mise x --flake --hook -- true")" "untrusted flake project"
+assert_fail_contains "$(yes_on_tty "mise x --flake --hook -- true")" "is ignored"
 assert_fail "test -e hook-ran"
 mise trust .
 # Trust in the project does not cover an ignored flake below it.
@@ -119,11 +127,23 @@ mkdir -p vendored/sub
 cp flake.nix flake.lock vendored/sub
 git add vendored
 mise trust --ignore vendored
-assert_fail_contains "mise x --flake=./vendored/sub --hook -- true </dev/null" "which is ignored"
-assert_fail_contains "mise nix eval ./vendored/sub </dev/null" "which is ignored"
-assert_fail "test -e hook-ran"
+assert_fail_contains "mise x --flake=./vendored/sub --hook -- true </dev/null" "vendored is ignored"
+assert_fail_contains "mise nix eval ./vendored/sub </dev/null" "vendored is ignored"
+# Nor as a source of its own or a nested repository, also in CI, nor in a
+# worktree of the project.
+git clone -q . vendored/clone
+assert_fail_contains "env CI=1 mise x --flake=./vendored/clone --hook -- true </dev/null" "vendored is ignored"
+rm -rf vendored/clone
+assert_fail_contains "env CI=1 mise x --flake=path:./vendored/sub --hook -- true </dev/null" "vendored is ignored"
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qm vendored
+git worktree add -q ../linked
+assert_fail_contains "mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "vendored is ignored"
+git worktree remove --force ../linked
 mise trust --untrust vendored
-git rm -rqf vendored
+# The setting is a hard block, also below a directory another setting trusts.
+assert_fail_contains "env MISE_TRUSTED_CONFIG_PATHS=$PWD MISE_IGNORED_CONFIG_PATHS=$PWD/vendored mise x --flake=./vendored/sub --hook -- true </dev/null" "ignored_config_paths"
+assert_fail "test -e hook-ran"
+git reset -q --hard HEAD~1
 # Paranoid mode's config category binds trust to contents, and approving
 # mise.toml approves no hook: that is asked on a terminal, and neither the yes
 # setting nor a piped stdin answers.
