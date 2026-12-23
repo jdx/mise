@@ -3541,14 +3541,22 @@ impl<'a> CmdLineRunner<'a> {
     }
 
     /// How long to wait before spawning again after `err`, or `None` to give
-    /// up: three retries of a busy executable, at 50ms, 100ms and 200ms.
+    /// up. A busy executable is retried after 50ms, 100ms, 200ms, 400ms and
+    /// then every 500ms, for about ten seconds of waiting in all.
+    ///
+    /// Linux does not run a file that is open for writing, and a child that
+    /// another job forked while mise was writing this one holds it open until
+    /// that child's `execve` gets as far as closing it. With a cold page cache
+    /// the child can spend over a second in there, reading its own program.
     fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
-        if !Self::is_etxtbsy(err) || *attempt >= 3 {
+        const RETRIES: u32 = 23;
+        if !Self::is_etxtbsy(err) || *attempt >= RETRIES {
             return None;
         }
+        let delay = Duration::from_millis((50 << (*attempt).min(4)).min(500));
         *attempt += 1;
-        trace!("retrying spawn after ETXTBSY (attempt {attempt}/3)");
-        Some(Duration::from_millis(50 * (1 << (*attempt - 1))))
+        trace!("retrying spawn after ETXTBSY (attempt {attempt}/{RETRIES})");
+        Some(delay)
     }
 
     #[cfg(unix)]

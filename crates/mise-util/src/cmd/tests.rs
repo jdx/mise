@@ -1596,3 +1596,48 @@ fn a_process_we_may_not_signal_still_counts_as_there() {
     assert!(super::probe_found(Err(nix::errno::Errno::EPERM)));
     assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
 }
+
+// A child forked by another job can keep a newly written binary open for
+// writing for more than a second. (#17402)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_busy_executable_is_run_once_its_writer_lets_go() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("busy");
+    std::fs::write(&program, "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&program)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(writer);
+    });
+
+    let output = super::CmdLineRunner::new(&program)
+        .read_isolated(1024)
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert_eq!(output, "ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
+    let busy = std::io::Error::from_raw_os_error(nix::errno::Errno::ETXTBSY as i32);
+    let mut attempt = 0;
+    let waited: std::time::Duration =
+        std::iter::from_fn(|| super::CmdLineRunner::etxtbsy_backoff(&busy, &mut attempt)).sum();
+    assert_eq!(waited, std::time::Duration::from_millis(10_250));
+
+    let missing = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOENT as i32);
+    assert_eq!(
+        super::CmdLineRunner::etxtbsy_backoff(&missing, &mut 0),
+        None
+    );
+}

@@ -81,6 +81,12 @@ slow-timeout = { period = "1s", terminate-after = 4 }
 filter = 'package(mise-util) & test(cmd::tests::a_timed_out_hash_command_takes_its_process_group_with_it)'
 slow-timeout = { period = "2s", terminate-after = 5 }
 
+# This test holds an executable open for writing for 500ms, which the spawn
+# retries cover at 750ms, so the wait is the point of the test.
+[[profile.default.overrides]]
+filter = 'package(mise-util) & test(cmd::tests::a_busy_executable_is_run_once_its_writer_lets_go)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
 # This oracle runs the real `mise run` on dozens of generated task graphs, so
 # it takes several seconds. It also checks scheduling that used to depend on
 # timing: a retry could pass a run that the first attempt caught failing, so
