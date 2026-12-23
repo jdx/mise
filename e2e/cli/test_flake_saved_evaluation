@@ -110,6 +110,9 @@ cp ../original.lock flake.lock
 
 # A damaged saved evaluation is ignored.
 assert_contains "mise nix eval path:." "input-two"
+hide_inputs
+assert_contains "mise nix eval path:." "input-two"
+show_inputs
 find "$saved" -type f -exec sh -c 'printf damaged >"$1"' _ {} \;
 hide_inputs
 assert_fail_contains "mise nix eval path:." "$missing"
