@@ -104,5 +104,14 @@ assert "$head_sha" "$(sha_of 0.4.1)"
 # Locked mode refuses it even though it is installed.
 assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply 2>&1" "is not locked in mise.lock"
 assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply --dry-run 2>&1" "is not locked in mise.lock"
+# A locked dry run refuses it before reporting that it differs from the config.
+sed -i.bak 's/version = "0.4"/version = "0.3"/' mise.toml
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply --dry-run 2>&1" "is not locked in mise.lock"
+sed -i.bak 's/version = "0.3"/version = "0.4"/' mise.toml
+
+# A bootstrap that skips plugins doesn't upgrade them either.
+mise bootstrap --upgrade --only tools --yes
+assert "$head_sha" "$(sha_of 0.4.1)"
+
 mise upgrade
 assert "$head_sha" "$(sha_of 0.4.2)"

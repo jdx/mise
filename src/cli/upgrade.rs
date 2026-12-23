@@ -287,7 +287,8 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     skip_skills: bool,
 
-    /// Leave `[bootstrap.plugins]` alone, as an `[upgrade_prs]` group does.
+    /// Leave `[bootstrap.plugins]` alone, as an `[upgrade_prs]` group or a
+    /// bootstrap that skips plugins does.
     #[usage(skip)]
     skip_plugins: bool,
 
@@ -383,6 +384,12 @@ impl Upgrade {
             installed_only: true,
             ..Default::default()
         }
+    }
+
+    /// Leaves `[bootstrap.plugins]` alone, for a bootstrap that skips them.
+    pub(super) fn skip_plugins(mut self, skip: bool) -> Self {
+        self.skip_plugins = skip;
+        self
     }
 
     pub(super) fn is_dry_run(&self) -> bool {

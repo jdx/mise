@@ -2,7 +2,6 @@
 //! `mise bootstrap plugins` (package manager plugins).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail};
@@ -189,14 +188,12 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
             // can't read, so a dry run does too.
             let pin = PluginPin::new(config, &name, &declared)?;
             let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
+            if installed && declared.version.is_some() {
+                check_versioned(config, &name, &declared, pin.as_ref())?;
+            }
             match drift.get(&name) {
                 Some(drift) => info!("would reinstall plugin {name}, which {}", drift.reason),
-                None if installed => {
-                    if declared.version.is_some() {
-                        check_versioned(config, &name, &declared, pin.as_ref())?;
-                    }
-                    debug!("bootstrap: plugin {name} is already installed");
-                }
+                None if installed => debug!("bootstrap: plugin {name} is already installed"),
                 None => {
                     let (source, release) =
                         install_target(config, &name, &declared, pin.as_ref()).await?;
@@ -348,14 +345,15 @@ async fn converge_bootstrap_plugin(
             check_manifest(&plugin_path)
                 .wrap_err_with(|| format!("the new source of plugin {name} can't be loaded"))?;
         }
+        // Here, so that the old plugin is put back if this fails.
+        if let Some(release) = &release {
+            versioned::tag_installed(name, release)?;
+        }
         Ok(())
     });
     match installed {
         Ok(()) => {
             old.discard();
-            if let Some(release) = &release {
-                versioned::tag_installed(name, release)?;
-            }
             Ok((pin, release))
         }
         Err(err) => Err(match old.restore() {
@@ -472,14 +470,16 @@ pub(in crate::cli) async fn upgrade_plugin(
     let mut declared = update.declared.clone();
     // Checked before installing, so a config that can't be edited changes nothing.
     if let Some(version) = &update.bump {
-        bumped_config(&declared.config, name, &update.requested, version)?;
+        bumped_config(name, &declared, version)?;
     }
     converge_bootstrap_plugin(config, name, &declared, Some(&update.latest)).await?;
-    if let (Some(version), Some(spec)) = (&update.bump, declared.version.as_mut()) {
+    if let Some(version) = &update.bump {
         // Read again under the lock: the file may have been edited meanwhile.
         let (_lock, _) = config_file::lock_and_parse_or_init(&declared.config).await?;
-        bumped_config(&declared.config, name, &update.requested, version)?.save()?;
-        spec.version = version.clone();
+        bumped_config(name, &declared, version)?.save()?;
+        if let Some(spec) = declared.version.as_mut() {
+            spec.version = version.clone();
+        }
     }
     if let Some(pin) = PluginPin::new(config, name, &declared)? {
         pin.replace(config, &update.latest).await?;
@@ -487,13 +487,20 @@ pub(in crate::cli) async fn upgrade_plugin(
     Ok(())
 }
 
-/// The config file at `path` with `version` in place of `old` as the version of
-/// plugin `name`, not yet saved.
-fn bumped_config(path: &Path, name: &str, old: &str, version: &str) -> Result<MiseToml> {
+/// The config file of `declared` with `version` as the version of plugin
+/// `name`, not yet saved. Fails if the file no longer declares it the same way.
+fn bumped_config(name: &str, declared: &DeclaredPlugin, version: &str) -> Result<MiseToml> {
+    let path = &declared.config;
     let mut config = MiseToml::from_file(path)?;
-    if !config.set_bootstrap_plugin_version(name, old, version)? {
+    let old = declared.version.as_ref().map_or("", |spec| &spec.version);
+    let unchanged = config
+        .bootstrap_config()
+        .and_then(|mut bootstrap| bootstrap.plugins.shift_remove(name))
+        .is_some_and(|now| now.url == declared.url && now.version == declared.version);
+    if !unchanged || !config.set_bootstrap_plugin_version(name, old, version)? {
         bail!(
-            "could not find version {old} of plugin {name} in {}; edit it by hand",
+            "could not find version {old} of plugin {name} from {} in {}; edit it by hand",
+            declared.url,
             display_path(path)
         );
     }
