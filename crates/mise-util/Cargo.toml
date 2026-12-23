@@ -48,7 +48,7 @@ homedir = "0.3"
 http = "1"
 indexmap = { version = "2", features = ["serde"] }
 indoc = "2"
-itertools = "0.15"
+itertools = "0.16"
 jdx-tar = "1"
 jiff = { version = "1", features = ["serde"] }
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
