@@ -78,6 +78,12 @@ printf '[tools]\nmytool = "%s"\n' "$commit" >project/mise.toml
 (cd project && mise trust)
 assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "UNPUBLISHED"
 
+# a backend the user's environment selects hides the alias and the install from git
+mkdir override
+printf '[tools]\nmytool = "20260901"\n' >override/mise.toml
+assert_fail_contains "cd override && mise ls 2>&1" "not trusted"
+assert_succeed "cd override && MISE_OFFLINE=1 MISE_BACKENDS_MYTOOL=npm:gitpkg mise ls"
+
 # An alias that names the git source only since after the install: what is installed says
 # another backend, so the alias itself has to be looked up. `project` is trusted by now.
 rm -rf "$MISE_DATA_DIR/installs"

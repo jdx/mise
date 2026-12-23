@@ -32,7 +32,7 @@ pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
         return super::npm::is_git_spec(name)
             && name
                 .split_once('#')
-                .is_some_and(|(_, git_ref)| may_be_unpublished_commit(git_ref));
+                .is_some_and(|(_, git_ref)| selects_unpublished_commit(git_ref));
     }
     tool.strip_prefix("pypi:")
         .or_else(|| tool.strip_prefix("pipx:"))
@@ -43,25 +43,25 @@ pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
             url.split_once('/').is_some_and(|(_, path)| {
                 path.split('@')
                     .skip(1)
-                    .any(|git_ref| may_be_unpublished_commit(git_ref.trim_end_matches(".git")))
+                    .any(|git_ref| selects_unpublished_commit(git_ref.trim_end_matches(".git")))
             })
         })
 }
 
-/// The backends that the user's environment, aliases and installs give the name `tool`.
+/// The backends that the name `tool` may lead to: the one the user's environment selects, which
+/// hides the others, or those that aliases and installs give it.
 fn sources_named(tool: &str) -> Vec<String> {
     let short = crate::backend::unalias_backend(tool.trim());
+    if let Some(selected) = crate::args::env_backend_override(&short) {
+        return vec![selected];
+    }
     let alias = crate::config::is_loaded()
         .then(crate::config::Config::get_)
         .and_then(|config| config.aliased_backend(&short).map(str::to_string));
-    [
-        crate::args::env_backend_override(&short),
-        alias,
-        crate::toolset::install_state::get_tool_full(&short),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    [alias, crate::toolset::install_state::get_tool_full(&short)]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Whether the tool's version is passed to git as a ref without saying which kind it is.
@@ -78,30 +78,40 @@ fn is_git_source(tool: &str) -> bool {
     }
 }
 
-/// Whether git or a forge may read `version` as a commit that is on no branch or tag.
-///
-/// The spelling cannot always tell: a tag named `20260901` also reads as an abbreviated
-/// commit id. Such a version counts as a commit, since whoever writes the config can make a
-/// commit whose id starts with the digits they want.
+/// Whether git or a forge may read a requested version as a commit that is on no branch or tag.
 fn may_be_unpublished_commit(version: &str) -> bool {
     let version = version.trim();
-    // npm reads `<ref>&path:<dir>` as a ref and the directory of the package.
-    let version = match version.split_once("&path:") {
-        Some((version, dir)) if is_plain_name(dir) => version,
-        _ => version,
-    };
-    // `tag:` and `branch:` do not limit what git looks up here: the npm backend drops them.
     // `prefix:` and `sub-<n>:` fall back to the version they name. `ToolRequest` reads only the
-    // first four with a dash as well: `prefix-1` is a tag's name.
-    let git_ref = match version.split_once([':', '-']) {
+    // other prefixes with a dash as well: `prefix-1` is a tag's name.
+    let git_ref = match version.split_once('-') {
         Some(("ref" | "rev" | "tag" | "branch", git_ref)) => git_ref,
         _ => match version.split_once(':') {
-            // npm picks among the repository's tags
-            Some(("semver", range)) => return !range.chars().all(is_range_char),
             Some(("prefix", version)) => version,
             Some((sub, version)) if sub.starts_with("sub-") => version,
             _ => version,
         },
+    };
+    selects_unpublished_commit(git_ref)
+}
+
+/// Whether what a package manager gets as the ref of a git source may select a commit that is
+/// on no branch or tag.
+///
+/// The spelling cannot always tell: a tag named `20260901` also reads as an abbreviated
+/// commit id. Such a ref counts as a commit, since whoever writes the config can make a
+/// commit whose id starts with the digits they want.
+fn selects_unpublished_commit(selector: &str) -> bool {
+    // npm reads `<ref>&path:<dir>` as a ref and the directory of the package.
+    let selector = match selector.split_once("&path:") {
+        Some((selector, dir)) if is_plain_name(dir) => selector,
+        _ => selector,
+    };
+    // `tag:` and `branch:` do not limit what git looks up here: the npm backend drops them.
+    let git_ref = match selector.split_once(':') {
+        Some(("ref" | "rev" | "tag" | "branch", git_ref)) => git_ref,
+        // npm picks among the repository's tags
+        Some(("semver", range)) => return !range.chars().all(is_range_char),
+        _ => selector,
     };
     // Any other character may belong to an expression that leads to a commit, such as
     // `<commit>^0`, or to a selector the package manager reads, such as `commit=<commit>`.
@@ -177,6 +187,7 @@ mod tests {
             "npm:git+https://github.com/o/r.git#refs/pull/1/head",
             "npm:github:o/r#path:/cli&5a457dc2a9",
             "npm:github:o/r#commit=5a457dc2a9",
+            "npm:github:o/r#tag:5a457dc2a9",
             "pypi:git+https://github.com/o/r@5a457dc2a9",
             "pipx:git+https://github.com/o/r@5a457dc2a9.git#egg=r",
             "pypi:git+https://github.com/o/r.git@refs/pull/1/head",
@@ -190,6 +201,9 @@ mod tests {
         for tool in [
             "npm:github:o/r",
             "npm:github:o/r#main",
+            // no version, so a dash after `tag` is part of the ref's name
+            "npm:github:o/r#tag-deadbeef",
+            "pypi:git+https://github.com/o/r@tag-deadbeef",
             "npm:github:o/r#v1.0.0&path:/cli",
             "npm:github:o/r#semver:^1.0.0",
             "pypi:git+https://github.com/o/r#subdirectory=cli",
@@ -223,6 +237,8 @@ mod tests {
             // the npm backend passes on what follows the prefix
             "tag:5a457dc2a9",
             "tag-5a457dc2a9",
+            "tag-commit=5a457dc2a9",
+            "tag:tag:5a457dc2a9",
             "branch:refs/pull/1/head",
             "prefix:5a457dc2a9",
             "sub-0:5a457dc2a9",

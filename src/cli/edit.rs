@@ -104,16 +104,17 @@ impl VersionProvider for MiseVersionProvider {
 /// `release:1.2` that a config cannot declare. Without a version the editor asks for one in its
 /// text field.
 fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
-    if crate::tera::contains_template_syntax(&version)
-        || config_file::tool_version_requires_trust(&ba.short, &version)
-    {
+    if crate::tera::contains_template_syntax(&version) {
         return None;
     }
     validate_installable_version(&version).ok()?;
     version_variants(&version)
         .iter()
         .filter(|choice| *choice != VERSION_CUSTOM_MARKER)
-        .all(|choice| ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok())
+        .all(|choice| {
+            !config_file::tool_version_requires_trust(&ba.short, choice)
+                && ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok()
+        })
         .then_some(version)
 }
 
@@ -711,6 +712,9 @@ mod tests {
         }
         let ba = Arc::new(BackendArg::from("npm:github:o/r"));
         assert_eq!(offerable_version(&ba, "5a457dc2a9".to_string()), None);
+        // the editor offers `20260901` as well, which can be a commit id
+        assert_eq!(offerable_version(&ba, "20260901.1".to_string()), None);
+        assert!(offerable_version(&ba, "v1.2.0".to_string()).is_some());
     }
 
     #[test]
