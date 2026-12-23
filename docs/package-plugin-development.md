@@ -159,9 +159,20 @@ The `[package-manager]` table describes the manager:
 | `os`                    | every platform | Platforms the manager runs on: `macos`, `linux` or `windows`                                          |
 
 When a program in `requires` is missing, mise reports the manager as unavailable
-and tells the user to add it to `[tools]` or install it. The hooks see the
-process `PATH` plus mise's shims and the tools in the global config. When
+and tells the user to add it to `[tools]` or install it. When
 `supports_version_pins` is `false`, mise skips pinned requests with a warning.
+
+## Hook environment {#hook-environment}
+
+Package manager hooks run with your environment and the `[env]` values of the
+config mise loaded, including variables it unsets. When you select environments
+with `-E` or `MISE_ENV`, hooks get `MISE_ENV`, so a `mise` that a hook starts
+selects the same ones.
+
+`PATH` is the process `PATH` plus mise's shims and the tools in the global
+config. It does not get the project's tools or `_.path` entries. `[env]`
+directives with `tools = true` are not applied, because the tools they need may
+not be installed yet.
 
 ## Hooks {#hooks}
 

@@ -753,6 +753,15 @@ fn matches_shell(hook: &Hook, shell_name: &str) -> bool {
 
 /// The environment a hook starts from, before its own `MISE_*` variables.
 async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
+    let mut env = hook_config_env(config, ts, hook).await?;
+    for (key, value) in crate::env::mise_env_for_child() {
+        env.insert(key.to_string(), value);
+    }
+    Ok(env)
+}
+
+/// The config's env and tools as a hook of this kind sees them.
+async fn hook_config_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
     match hook {
         // Preinstall hooks skip `tools=true` env directives since the tools
         // providing those env vars aren't installed yet (fixes #6162)

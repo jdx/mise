@@ -203,13 +203,8 @@ where
     {
         let val = self.cache.get_or_try_init(|| {
             let path = &self.cache_file_path;
-            if self.is_fresh() {
-                match self.parse() {
-                    Ok(val) => return Ok::<_, eyre::Report>(val),
-                    Err(err) => {
-                        warn!("failed to parse cache file: {} {:#}", path.display(), err);
-                    }
-                }
+            if let Some(val) = self.read_fresh() {
+                return Ok::<_, eyre::Report>(val);
             }
             let val = (fetch)()?;
             if let Err(err) = self.write(&val) {
@@ -229,13 +224,8 @@ where
             .cache_async
             .get_or_try_init(|| async {
                 let path = &self.cache_file_path;
-                if self.is_fresh() {
-                    match self.parse() {
-                        Ok(val) => return Ok::<_, eyre::Report>(val),
-                        Err(err) => {
-                            warn!("failed to parse cache file: {} {:#}", path.display(), err);
-                        }
-                    }
+                if let Some(val) = self.read_fresh() {
+                    return Ok::<_, eyre::Report>(val);
                 }
                 let val = fetch().await?;
                 if let Err(err) = self.write(&val) {
@@ -270,19 +260,12 @@ where
         }
 
         let path = &self.cache_file_path;
-        if self.is_fresh() {
-            match self.parse() {
-                Ok(val) => {
-                    if should_cache(&val) {
-                        let _ = self.cache.set(val.clone());
-                        let _ = self.cache_async.set(val.clone());
-                        return Ok(val);
-                    }
-                }
-                Err(err) => {
-                    warn!("failed to parse cache file: {} {:#}", path.display(), err);
-                }
-            }
+        if let Some(val) = self.read_fresh()
+            && should_cache(&val)
+        {
+            let _ = self.cache.set(val.clone());
+            let _ = self.cache_async.set(val.clone());
+            return Ok(val);
         }
 
         let val = fetch().await?;
@@ -442,6 +425,27 @@ where
         self.cache_async.get().is_some() || self.cache.get().is_some() || self.is_fresh()
     }
 
+    /// The value in the cache file, if the file is fresh and can be read.
+    ///
+    /// Another mise process may remove the file between the freshness check and
+    /// the read. That is a miss like any other, so it is not warned about.
+    fn read_fresh(&self) -> Option<T> {
+        if !self.is_fresh() {
+            return None;
+        }
+        self.parse()
+            .inspect_err(|err| {
+                let path = self.cache_file_path.display();
+                match err.downcast_ref::<std::io::Error>() {
+                    Some(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                        trace!("cache file removed before it was read: {path}");
+                    }
+                    _ => warn!("failed to parse cache file: {path} {err:#}"),
+                }
+            })
+            .ok()
+    }
+
     fn parse(&self) -> Result<T> {
         let path = &self.cache_file_path;
         trace!("reading {}", display_path(path));
@@ -455,7 +459,9 @@ where
                 debug!("{err:#}");
             }
         }
-        let mut zlib = ZlibDecoder::new(File::open(path)?);
+        // Windows denies access to a file another process is still removing.
+        let file = file::retry_transient_lock(|| File::open(path))?;
+        let mut zlib = ZlibDecoder::new(file);
         let mut bytes = Vec::new();
         zlib.read_to_end(&mut bytes)?;
         Ok(rmp_serde::from_slice(&bytes)?)
@@ -495,9 +501,9 @@ where
     pub fn clear(&mut self) -> Result<()> {
         let path = &self.cache_file_path;
         trace!("clearing cache {}", path.display());
-        if path.exists() {
-            file::remove_file(path)?;
-        }
+        // Not a check then a removal: another mise process can remove the file
+        // in between.
+        file::remove_file_if_exists(path)?;
         *self.cache = Default::default();
         *self.cache_async = Default::default();
         self.adopted_at = None;
@@ -1182,6 +1188,42 @@ mod tests {
             ),
             Some(CacheRemoteMode::ReadWrite)
         );
+    }
+
+    /// The threads race, so a check before the removal shows up over many
+    /// rounds rather than in any particular one.
+    #[test]
+    fn clearing_a_cache_that_is_already_being_cleared_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = || CacheManagerBuilder::new(dir.path().join("versions")).build::<u8>();
+        let barrier = std::sync::Barrier::new(2);
+        let clear_repeatedly = || {
+            let mut cache = build();
+            (0..200)
+                .map(|_| {
+                    // Nothing here may panic: the other thread would wait at
+                    // the barrier forever.
+                    let written = if barrier.wait().is_leader() {
+                        cache.write(&1)
+                    } else {
+                        Ok(())
+                    };
+                    barrier.wait();
+                    let cleared = cache.clear();
+                    written.and(cleared)
+                })
+                .collect::<Vec<_>>()
+        };
+        let results = std::thread::scope(|scope| {
+            let other = scope.spawn(clear_repeatedly);
+            let mut results = clear_repeatedly();
+            results.extend(other.join().unwrap());
+            results
+        });
+        for result in results {
+            result.unwrap();
+        }
+        assert!(!build().cache_file_path.exists());
     }
 
     #[test]

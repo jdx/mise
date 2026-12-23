@@ -109,6 +109,19 @@ pub trait VersionProvider: Send + Sync {
     ///
     /// Returns the full version string (e.g., "3.12.4" for python)
     async fn latest_version(&self, tool: &str) -> Option<String>;
+
+    /// Whether to offer `choice`, one of the [`version_variants`] of the latest version
+    fn offers(&self, _tool: &str, _choice: &str) -> bool {
+        true
+    }
+
+    /// The choices to offer for a tool whose latest version is `latest`
+    fn version_choices(&self, tool: &str, latest: &str) -> Vec<String> {
+        version_variants(latest)
+            .into_iter()
+            .filter(|choice| choice == VERSION_CUSTOM_MARKER || self.offers(tool, choice))
+            .collect()
+    }
 }
 
 /// Default empty version provider

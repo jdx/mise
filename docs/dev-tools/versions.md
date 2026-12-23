@@ -58,7 +58,9 @@ packages from Git accept all four, cargo packages from Git accept `tag:`,
 and plugins accept the references they implement. The Python and Erlang core
 tools do not build from references. A `ref:` or `rev:` reference can name any
 commit the forge serves, including a pull request from a fork, so a project
-config that uses one [needs trust](/security.html#what-needs-trust).
+config that uses one [needs trust](/security.html#what-needs-trust). So does a
+commit ID without a prefix for an [npm or PyPI tool installed from
+Git](/security.html#git-refs).
 
 `path:<PATH>` uses a directory you built or installed elsewhere, such as a
 Homebrew keg (`path:/opt/homebrew/opt/node@24`). `~/` expands to your home

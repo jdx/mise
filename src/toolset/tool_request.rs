@@ -665,6 +665,29 @@ impl ToolRequest {
         crate::backend::url_logins::ensure_safe_url_tool_key(self.ba())
     }
 
+    /// Asks for trust in the config that makes this request when its version may name a commit
+    /// nobody published in the git repository the tool is installed from. The config was
+    /// checked when it loaded, but the user's aliases were not known then: one may have been
+    /// pointed at a git source since the tool was installed (see
+    /// [`crate::backend::git_refs::names_unpublished_commit`]).
+    pub(crate) fn ensure_trusted_git_ref(&self) -> Result<()> {
+        match self.source() {
+            ToolSource::ToolVersions(path)
+            | ToolSource::MiseToml(path)
+            | ToolSource::MiseTomlDaemon(path)
+            | ToolSource::IdiomaticVersionFile(path)
+                if !crate::config::is_global_config(path)
+                    && crate::backend::git_refs::installs_unpublished_commit(
+                        &self.ba().full(),
+                        &self.version(),
+                    ) =>
+            {
+                crate::config::config_file::trust_check(path)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Rejects install options that can execute configuration-provided code in safe mode.
     pub(crate) fn ensure_safe_install_options(&self) -> Result<()> {
         if !Settings::safe_mode() {

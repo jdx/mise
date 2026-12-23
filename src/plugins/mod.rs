@@ -570,6 +570,22 @@ pub(crate) fn remove_git_plugin_source(
     Ok(())
 }
 
+/// Removes what a failed install left behind. A plugin counts as installed when
+/// its directory exists, so a process waiting for the plugin lock would
+/// otherwise use the incomplete plugin instead of installing it.
+pub(crate) fn remove_failed_plugin_install(
+    plugin_name: &str,
+    plugin_path: &Path,
+    pr: &dyn SingleReport,
+) {
+    if let Err(err) = remove_git_plugin_source(plugin_name, plugin_path, pr) {
+        warn!(
+            "failed to clean up {} after its install failed: {err:#}",
+            file::display_path(plugin_path)
+        );
+    }
+}
+
 pub(crate) fn install_git_plugin_source(
     plugin_name: &str,
     plugin_path: &Path,

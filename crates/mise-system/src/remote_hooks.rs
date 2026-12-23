@@ -366,6 +366,7 @@ async fn run_command(
     for name in ENV_NAMES {
         cmd.env_remove(name);
     }
+    cmd.envs(crate::host::mise_env_for_child());
     cmd.envs(env.iter().map(|(name, value)| (name, value)));
     if prefix.is_some() {
         cmd.stdin(Stdio::null())

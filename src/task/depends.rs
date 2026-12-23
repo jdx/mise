@@ -84,7 +84,7 @@ impl Task {
 
         // Build context with path hints from self, tasks_to_run, and dependency patterns
         // Resolve patterns before extracting paths to handle local deps (e.g., ":A")
-        let path_hints: Vec<String> = once(&self.name)
+        let path_hints: BTreeSet<String> = once(&self.name)
             .chain(tasks_to_run.iter().map(|t| &t.name))
             .filter_map(|name| extract_monorepo_path(name))
             .chain(
@@ -95,7 +95,6 @@ impl Task {
                     .map(|td| resolve_task_pattern(&td.task, Some(self)))
                     .filter_map(|resolved| extract_monorepo_path(&resolved)),
             )
-            .unique()
             .collect();
 
         let ctx = if !path_hints.is_empty() {

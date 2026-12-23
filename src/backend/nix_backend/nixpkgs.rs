@@ -5,10 +5,13 @@ use crate::config::{Settings, SettingsExt};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::nixpkgs::LargeSource;
+use jdix_nix_build::FetchedSources;
+use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 // Prepend a reviewed revision and NAR hash when updating the default.
 // Retain issued pairs: a lock can select one, never authorize a new one.
@@ -17,11 +20,13 @@ const PINS: &[(&str, &str)] = &[(
     "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
 )];
 
+#[derive(Clone, PartialEq, Eq)]
 enum Origin {
     GitHub(&'static str),
     Local(PathBuf),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Source {
     hash: String,
     origin: Origin,
@@ -143,8 +148,26 @@ fn input_lock(rev: &str, hash: &str) -> String {
     }}).to_string()
 }
 
-/// Call on the blocking pool. Limit simultaneous nixpkgs-sized archives and
-/// evaluator heaps. Return only the selected metadata, never the source tree.
+/// One verified copy of a nixpkgs source, with its index.
+enum Archive {
+    Local(PinnedArchive),
+    GitHub(FetchedSources),
+}
+
+impl Archive {
+    fn index(&self) -> Result<LargeSource<'_>> {
+        match self {
+            Self::Local(archive) => archive.index().wrap_err("invalid pinned nixpkgs source"),
+            Self::GitHub(fetched) => fetched
+                .source("nixpkgs")
+                .wrap_err("indexing pinned nixpkgs"),
+        }
+    }
+}
+
+/// Call on the blocking pool. Calls that overlap share one verified archive.
+/// Hold a permit from [super::admission::admit] while evaluating. Return only
+/// the selected metadata, never the source tree.
 pub(crate) fn with_source<T>(select: impl FnOnce(&LargeSource<'_>) -> Result<T>) -> Result<T> {
     Source::configured()?.with_source(select)
 }
@@ -154,35 +177,49 @@ impl Source {
         &self,
         select: impl FnOnce(&LargeSource<'_>) -> Result<T>,
     ) -> Result<T> {
-        static EVALUATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = EVALUATION.lock().unwrap_or_else(|e| e.into_inner());
-        let local;
-        let fetched;
-        let source = match &self.origin {
-            Origin::Local(path) => {
-                local = read_local(path)?;
-                LargeSource::verify(&local, &self.hash).wrap_err("invalid pinned nixpkgs source")?
-            }
-            Origin::GitHub(rev) => {
-                let lock = input_lock(rev, &self.hash);
-                fetched = flake::fetch_pinned(&lock).wrap_err("fetching pinned nixpkgs")?;
-                let source = fetched
-                    .source("nixpkgs")
-                    .wrap_err("indexing pinned nixpkgs")?;
-                ensure!(
-                    source.nar_hash() == self.hash,
-                    "unexpected pinned nixpkgs source"
-                );
-                source
-            }
-        };
+        let archive = self.archive()?;
+        let source = archive.index()?;
+        ensure!(
+            source.nar_hash() == self.hash,
+            "unexpected pinned nixpkgs source"
+        );
         select(&source)
+    }
+
+    /// The archive another call is using, or a newly verified one. Nothing
+    /// keeps it after the last call, because it holds hundreds of megabytes.
+    fn archive(&self) -> Result<Arc<Archive>> {
+        static SHARED: Mutex<Option<(Source, Weak<Archive>)>> = Mutex::new(None);
+        // Hold the lock while loading, so that waiting calls share the result.
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((source, archive)) = &*shared
+            && source == self
+            && let Some(archive) = archive.upgrade()
+        {
+            return Ok(archive);
+        }
+        let archive = Arc::new(self.load()?);
+        *shared = Some((self.clone(), Arc::downgrade(&archive)));
+        Ok(archive)
+    }
+
+    fn load(&self) -> Result<Archive> {
+        match &self.origin {
+            Origin::Local(path) => TarballLimits::default()
+                .verify_nar(read_local(path)?, &self.hash)
+                .map(Archive::Local)
+                .wrap_err("invalid pinned nixpkgs source"),
+            Origin::GitHub(rev) => flake::fetch_pinned(&input_lock(rev, &self.hash))
+                .map(Archive::GitHub)
+                .wrap_err("fetching pinned nixpkgs"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
     const HASH: &str = PINS[0].1;
 
     #[test]
@@ -224,6 +261,39 @@ mod tests {
         assert!(Source::new(path(), None).is_err());
         assert!(Source::new(Some("relative".into()), hash()).is_err());
         assert!(Source::new(path(), Some("sha256-AA==".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_calls_share_one_verified_archive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("source.nar");
+        let nar = jdix_store::source::nar_from_files([("default.nix", b"{ }".as_slice(), false)])?;
+        std::fs::write(&file, &nar)?;
+        let hash = jdix_store::source::nar_hash(&nar);
+        let source = Source::new(Some(file.clone()), Some(hash.clone().into()))?;
+        let (loaded, changed) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|scope| {
+            // The file is only read once, and both calls run at the same time.
+            let first = scope.spawn(|| {
+                source.with_source(|source| {
+                    loaded.wait();
+                    changed.wait();
+                    Ok(source.nar_hash().to_owned())
+                })
+            });
+            loaded.wait();
+            std::fs::write(&file, b"bad")?;
+            let second = source.with_source(|source| {
+                changed.wait();
+                Ok(source.nar_hash().to_owned())
+            });
+            assert_eq!(second?, hash);
+            assert_eq!(first.join().unwrap()?, hash);
+            Ok::<_, eyre::Report>(())
+        })?;
+        // A later call has to verify the file again.
+        assert!(source.with_source(|_| Ok(())).is_err());
         Ok(())
     }
 

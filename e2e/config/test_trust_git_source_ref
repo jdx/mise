@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+
+# A tool installed from a git repository takes any git ref as its version. A forge also
+# serves commits nobody published there, such as a pull request's head, so an untrusted
+# project must not make a shim install and run one.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+export MISE_YES=0
+
+git config --global user.name t
+git config --global user.email t@example.invalid
+git config --global commit.gpgSign false
+
+src="$PWD/gitpkg"
+mkdir -p "$src"
+echo '{"name":"gitpkg","version":"1.0.0","bin":{"gitpkg":"gitpkg.sh"}}' >"$src/package.json"
+printf '#!/bin/sh\necho published\n' >"$src/gitpkg.sh"
+chmod +x "$src/gitpkg.sh"
+git -C "$src" init -q -b main
+git -C "$src" add -A
+git -C "$src" commit -q -m v1
+git -C "$src" tag v1
+git clone -q --bare "$src" "$PWD/remote.git"
+git -C "$PWD/remote.git" config uploadpack.allowAnySHA1InWant true
+
+# a second release, and a pull request that is on no branch and no tag
+printf '#!/bin/sh\necho published-2\n' >"$src/gitpkg.sh"
+git -C "$src" commit -q -am v2
+git -C "$src" tag v2
+git -C "$src" push -q "$PWD/remote.git" main v2
+printf '#!/bin/sh\necho UNPUBLISHED\n' >"$src/gitpkg.sh"
+git -C "$src" commit -q -am change
+git -C "$src" push -q "$PWD/remote.git" HEAD:refs/pull/1/head
+commit="$(git -C "$src" rev-parse HEAD)"
+
+# A forge's URL, served from the local repository. aube fetches a commit by its id only from the
+# forges it knows, and first tries to download an archive from them, which would use the
+# network, unless the repository is in a GitLab subgroup.
+url=https://gitlab.com/mise-e2e/group/gitpkg.git
+git config --global "url.file://$PWD/remote.git.insteadOf" "$url"
+
+tool="npm:git+$url"
+mkdir -p "$MISE_CONFIG_DIR" project
+export PATH="$MISE_DATA_DIR/shims:$PATH"
+
+# The key as the project spells it, whether the user's config has the same key or an alias.
+for name in "$tool" mytool; do
+  if [[ $name == mytool ]]; then
+    printf '[tool_alias]\nmytool = "%s"\n[tools]\nmytool = "v1"\n' "$tool" >"$MISE_CONFIG_DIR/config.toml"
+  else
+    printf '[tools]\n"%s" = "v1"\n' "$name" >"$MISE_CONFIG_DIR/config.toml"
+  fi
+  mise install
+  assert "gitpkg" "published"
+
+  for version in "$commit" "tag:$commit" "commit=$commit" "tag:commit=$commit" refs/pull/1/head pull/1/head; do
+    printf '[tools]\n"%s" = "%s"\n' "$name" "$version" >project/mise.toml
+    assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
+    rm project/mise.toml
+    echo "$name $version" >project/.tool-versions
+    assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
+    rm project/.tool-versions
+  done
+
+  # a trailing colon is not part of the name
+  echo "$name: $commit" >project/.tool-versions
+  assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
+  rm project/.tool-versions
+
+  # what the maintainers published loads without trust
+  printf '[tools]\n"%s" = "v2"\n' "$name" >project/mise.toml
+  assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "published-2"
+done
+
+# once trusted, the commit installs as before (the global config still has the alias)
+printf '[tools]\nmytool = "%s"\n' "$commit" >project/mise.toml
+(cd project && mise trust)
+assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "UNPUBLISHED"
+
+# a backend the user's environment selects hides the alias and the install from git
+mkdir override
+printf '[tools]\nmytool = "20260901"\n' >override/mise.toml
+assert_fail_contains "cd override && mise ls 2>&1" "not trusted"
+assert_succeed "cd override && MISE_OFFLINE=1 MISE_BACKENDS_MYTOOL=npm:gitpkg mise ls"
+
+# An alias that names the git source only since after the install: what is installed says
+# another backend, so the alias itself has to be looked up. `project` is trusted by now.
+rm -rf "$MISE_DATA_DIR/installs"
+mise install
+assert "gitpkg" "published"
+grep -rl "npm:git" "$MISE_DATA_DIR/installs" --include='*.toml' | xargs sed -i.bak "s|$tool|npm:gitpkg|"
+assert_not_contains "cat $MISE_DATA_DIR/installs/.mise-installs.toml" "npm:git+"
+mkdir repointed
+printf '[tools]\nmytool = "%s"\n' "$commit" >repointed/mise.toml
+assert_fail_contains "cd repointed && gitpkg 2>&1 </dev/null" "not trusted"
+# a variable named after what the alias leads to does not change what is installed
+assert_fail_contains "cd repointed && MISE_BACKENDS_NPM_GIT_HTTPS_GITLAB_COM_MISE_E2E_GROUP_GITPKG_GIT=npm:gitpkg gitpkg 2>&1 </dev/null" "not trusted"
+# refused before the install, not only before the tool runs
+assert_not_contains "ls $MISE_DATA_DIR/installs/mytool" "$commit"
+printf '[tools]\nmytool = "latest"\n' >repointed/mise.toml
+printf '[[tools.mytool]]\nversion = "%s"\n' "$commit" >repointed/mise.lock
+assert_contains "cd repointed && gitpkg 2>&1 </dev/null" "needs its config to be trusted"
+assert "cd repointed && gitpkg 2>/dev/null </dev/null" "published-2"
+
+# the other backend whose version is a git ref
+mkdir python
+for key in pipx:o/r pypi:git+https://github.com/o/r.git; do
+  printf '[tools]\n"%s" = "%s"\n' "$key" "$commit" >python/mise.toml
+  assert_fail_contains "cd python && mise ls 2>&1" "not trusted"
+  printf '[tools]\n"%s" = "v1"\n' "$key" >python/mise.toml
+  assert_succeed "cd python && mise ls"
+done
+
+# a ref in the tool's name, which `latest` installs, whatever the lockfile says
+key=pypi:git+https://github.com/o/r.git@refs/pull/1/head
+printf '[tools]\n"%s" = "latest"\n' "$key" >python/mise.toml
+printf '[[tools."%s"]]\nversion = "latest"\nbackend = "%s"\n' "$key" "$key" >python/mise.lock
+assert_fail_contains "cd python && mise ls 2>&1" "not trusted"

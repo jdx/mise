@@ -93,7 +93,9 @@ A `mise.toml` loads without trust when it has no template syntax
   [`path:`](/dev-tools/versions.html) version, which puts a directory on `PATH`
   without an install, and no `ref:` or `rev:` version, which can name any
   commit the forge serves, such as a pull request from a fork (`tag:` and
-  `branch:` versions load without trust)
+  `branch:` versions load without trust). An `npm:`, `pypi:` or `pipx:` tool
+  installed from Git reads a version without a prefix as a Git ref too, so for
+  those tools a [version that can name such a commit](#git-refs) counts as well
 - `[tasks]`, as long as no task lists `secrets`
 
 Anything else needs trust, including tool option tables, `[env]`, `[hooks]`,
@@ -104,14 +106,14 @@ idea:
 
 - `.tool-versions` needs trust only when it contains template syntax, inline
   tool options such as `node[postinstall=...] 24`, one of the tool names above
-  that needs trust, or a `path:`, `ref:` or `rev:` version.
+  that needs trust, or one of the versions above that needs trust.
 - Idiomatic version files such as `.nvmrc` need trust only when they contain a
-  `path:`, `ref:` or `rev:` version.
+  version that needs trust.
 - A project's [`mise.lock`](/dev-tools/mise-lock.html) is read with its config.
   Until that config is trusted, the lockfile only pins versions and checksums:
   mise ignores an entry that locks a tool to a backend other than the one its
-  tool key or the registry selects, that adds options, or that locks a `ref:` or
-  `rev:` version, and downloads from
+  tool key or the registry selects, that adds options, or that locks a version
+  that needs trust, and downloads from
   where the backend normally would instead of the lockfile's URLs and
   dependency graphs.
 - Task files, including TOML files from
@@ -158,6 +160,31 @@ environment variable the task names.
 [Paranoid mode](/paranoid.html) removes these exemptions apart from
 `.miserc.toml`: every other config file outside global and system config needs
 trust.
+
+### Versions that are Git refs {#git-refs}
+
+An `npm:`, `pypi:` or `pipx:` tool installed from a Git repository passes its
+version to Git as a ref. A forge also serves commits that no maintainer of the
+repository published, such as the head of a pull request, so a project config
+needs trust when the version of such a tool is:
+
+- hexadecimal digits only, four or more, which can be a commit ID (`5a457dc`)
+- a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
+  `pull/1/head` or `merge-requests/1/head`
+- anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
+  and `@`, which can be a Git revision expression (`5a457dc^0`) or a selector
+  the package manager reads (`commit=5a457dc`). `semver:` ranges and
+  `&path:<directory>` are fine
+
+This holds after a `tag:` or `branch:` prefix as well, and for a ref in the tool
+name (`"npm:github:owner/repo#5a457dc"`). Other tag and branch
+names load without trust. A tag of digits only, such as `20260901`, looks the
+same as a short commit ID: run `mise trust`, or write it as
+`refs/tags/20260901`.
+
+A tool that you named yourself with a [tool alias](/dev-tools/aliases.html) is
+checked by the backend the alias names. Where mise cannot tell that yet when it
+loads the config, it asks for trust before it installs such a version.
 
 ### When mise asks
 

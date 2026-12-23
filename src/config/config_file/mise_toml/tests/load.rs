@@ -910,6 +910,16 @@ fn test_is_safe_config_body() {
     assert!(is_safe_config_body(
         "[tools]\n\"cargo:o/r\" = \"tag:v1.0.0\"\n\"cargo:o/s\" = \"branch:main\"\n"
     ));
+    // so does a plain version of a tool whose version is a git ref
+    assert!(!is_safe_config_body(
+        "[tools]\n\"pipx:psf/black\" = \"refs/pull/1/head\"\n"
+    ));
+    assert!(!is_safe_config_body(
+        "[tools]\n\"npm:github:o/r\" = [\"v1\", \"5a457dc2a9\"]\n"
+    ));
+    assert!(is_safe_config_body(
+        "[tools]\n\"pipx:psf/black\" = \"24.3.0\"\nnode = \"20260901\"\n"
+    ));
 
     // templates can execute commands
     assert!(!is_safe_config_body(indoc! {r#"

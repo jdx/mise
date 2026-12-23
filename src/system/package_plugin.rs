@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use mise_util::env::env_key_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use vfox::{
@@ -85,8 +86,12 @@ impl PackagePluginState {
     }
 }
 
-/// The environment bootstrap plugin hooks run with: the process environment, with mise's shims
-/// and the tools of the global config on `PATH`, so a hook can use a host program from `[tools]`.
+/// The environment bootstrap plugin hooks run with: the process environment with the config's
+/// `[env]` applied, and mise's shims and the tools of the global config on `PATH`, so a hook can
+/// use a host program from `[tools]`.
+///
+/// `tools = true` directives are left out, as they can need tools that bootstrap has not installed
+/// yet. So are `_.path` entries: a project does not change which host programs a plugin runs.
 pub(crate) async fn bootstrap_plugin_env() -> Result<IndexMap<String, String>> {
     let config = Config::get().await?;
     let toolset = ToolsetBuilder::new()
@@ -97,8 +102,30 @@ pub(crate) async fn bootstrap_plugin_env() -> Result<IndexMap<String, String>> {
     paths.extend(toolset.list_paths(&config).await);
     let path = join_paths(&paths).wrap_err("failed to construct bootstrap plugin PATH")?;
     let mut env: IndexMap<String, String> = mise_util::env::vars_safe().collect();
-    env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    let results = config.env_results().await?;
+    for key in &results.env_remove {
+        remove_var(&mut env, key);
+    }
+    for (key, (value, _)) in &results.env {
+        set_var(&mut env, key, value.clone());
+    }
+    // A `mise` the hook starts does not get this command's `-E` argument.
+    for (key, value) in crate::env::mise_env_for_child() {
+        set_var(&mut env, key, value);
+    }
+    set_var(&mut env, "PATH", path.to_string_lossy().into_owned());
     Ok(env)
+}
+
+/// Removes the variable `key` names, under any casing on Windows.
+fn remove_var(env: &mut IndexMap<String, String>, key: &str) {
+    env.retain(|name, _| !env_key_eq(name, key));
+}
+
+/// Sets a variable in place of any spelling of it, so a Windows hook never gets two.
+fn set_var(env: &mut IndexMap<String, String>, key: &str, value: String) {
+    remove_var(env, key);
+    env.insert(key.to_string(), value);
 }
 
 /// The first of `requires` not found on the `PATH` of `env`, the environment plugin hooks get.
@@ -872,5 +899,30 @@ mod tests {
         ));
         assert!(state.packages.contains_key("keep"));
         assert!(!state.packages.contains_key("remove"));
+    }
+
+    #[test]
+    fn hook_variables_replace_every_spelling_the_platform_treats_as_one() {
+        let mut env = IndexMap::from([
+            ("Device_Ip".to_string(), "inherited".to_string()),
+            ("Unset_Me".to_string(), "inherited".to_string()),
+        ]);
+
+        set_var(&mut env, "DEVICE_IP", "configured".to_string());
+        remove_var(&mut env, "UNSET_ME");
+
+        let vars: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if cfg!(windows) {
+            assert_eq!(vars, [("DEVICE_IP", "configured")]);
+        } else {
+            assert_eq!(
+                vars,
+                [
+                    ("Device_Ip", "inherited"),
+                    ("Unset_Me", "inherited"),
+                    ("DEVICE_IP", "configured"),
+                ]
+            );
+        }
     }
 }

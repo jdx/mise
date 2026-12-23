@@ -97,6 +97,10 @@ hooks, mise removes its shims directory from that `PATH`, so a hook cannot reach
 another tool through its shim. Package manager plugin hooks keep it; see
 [package manager plugins](/package-plugin-development.html#mise-plugin-toml).
 
+Package manager and settings plugin hooks run for `mise bootstrap` rather than
+for a tool, so their environment differs; see
+[their hook environment](/package-plugin-development.html#hook-environment).
+
 `os.getenv`, `os.execute`, `io.popen`, `cmd.exec` and `cmd.stream` use this
 environment. Values you pass in the `env` option of `cmd.exec` or `cmd.stream`
 are merged over it.

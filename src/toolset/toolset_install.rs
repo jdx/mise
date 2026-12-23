@@ -1476,6 +1476,7 @@ fn lazy_bin_names_eq(configured: &str, requested: &str) -> bool {
 
 fn ensure_safe_install_options(versions: &[ToolRequest]) -> Result<()> {
     for request in versions {
+        request.ensure_trusted_git_ref()?;
         request.ensure_safe_install_options()?;
     }
     Ok(())
