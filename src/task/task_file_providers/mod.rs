@@ -27,6 +27,13 @@ pub(crate) trait TaskFileProvider: Debug + Send + Sync {
     fn is_match(&self, file: &str) -> bool;
     async fn get_local_path(&self, file: &str) -> Result<PathBuf>;
 
+    /// The copy of the task include `file` that an earlier fetch left in the
+    /// cache, found without network requests or writes. `None` when there is
+    /// none, when this provider does not cache, or does not serve includes.
+    fn cached_path(&self, _file: &str) -> Option<PathBuf> {
+        None
+    }
+
     async fn get_local_artifact(&self, file: &str) -> Result<TaskFileArtifact> {
         Ok(TaskFileArtifact::persistent(
             self.get_local_path(file).await?,

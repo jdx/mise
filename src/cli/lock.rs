@@ -473,13 +473,15 @@ pub(crate) struct Lock {
     /// dependency graph that is missing, was edited, or does not describe the
     /// locked package. It checks the platforms `mise lock` would lock (see
     /// `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-    /// and writes nothing: remote task includes are skipped, and a remote
-    /// config include is read from its cache, failing when it was never
-    /// fetched. Each platform entry lists the provenance type recorded when
-    /// the lockfile was generated (such as `github-attestations`), `checksum
-    /// only`, or `none`. A locked install may check only the recorded checksum
-    /// (see `locked_verify_provenance`). Combine with `--json` for one object
-    /// per platform entry.
+    /// and writes nothing: remote task and config includes are read from
+    /// their cache. A task include that was never fetched is skipped with a
+    /// warning, as is every remote task include with `task.remote_no_cache`,
+    /// and a config include that was never fetched fails. Each platform entry
+    /// lists the provenance type recorded when the lockfile was generated
+    /// (such as `github-attestations`), `checksum only`, or `none`. A locked
+    /// install may check only the recorded checksum (see
+    /// `locked_verify_provenance`). Combine with `--json` for one object per
+    /// platform entry.
     #[usage(long, setting = "offline", verbatim_doc_comment)]
     pub check: bool,
 
@@ -1191,9 +1193,9 @@ impl Lock {
             // The check makes no network requests. `--check` turns on offline
             // mode before the config loads (its `setting`), which keeps every
             // lookup to the cache, such as a dotnet `lts` alias, the Python a
-            // pipx tool selects or a remote config include; a remote task
-            // include is skipped.
-            crate::config::skip_remote_task_includes();
+            // pipx tool selects, a remote config include or a remote task
+            // include, which is skipped when it was never fetched.
+            crate::config::use_cached_remote_task_includes();
         }
         let task_load_context = crate::task::TaskLoadContext::all();
         let tasks = match config.tasks_with_context(Some(&task_load_context)).await {
