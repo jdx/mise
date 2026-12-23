@@ -126,17 +126,32 @@ fn read_signals(path: &Path, config_root: &Path) -> Signals {
 ///
 /// A shell with job control makes each command typed at its prompt the leader of a process group
 /// and gives that group the terminal. What the command starts stays in its group without leading
-/// it, so this is false for a mise that a script, `make` or a Git hook runs. `env`, `nice` and
-/// `mise x` replace themselves with the command they run, which then leads; a wrapper that starts
-/// a child, such as `/usr/bin/time`, leads itself, and the mise below it asks.
+/// it, so this is false for a mise that a script, `make` or a Git hook runs. `env` and `nice`
+/// replace themselves with the command they run, which then leads; a wrapper that starts a child,
+/// such as `/usr/bin/time`, leads itself, and the mise below it asks.
 ///
 /// This cannot see who wrote the command line. A mise that a script `exec`s takes the script's
 /// place as leader, a script that turns job control on gives each command a group, and a shell
-/// function, a sourced file or a prompt hook starts commands as the prompt does. A shell without
-/// job control starts typed commands in its own group, so those ask.
+/// function, a sourced file or a prompt hook starts commands as the prompt does. A program can
+/// also hand its child a foreground group, as `mise x` does with flake inputs, or a terminal of
+/// its own, as script(1) and sudo do. A shell without job control starts typed commands in its
+/// own group, so those ask.
 #[cfg(unix)]
 fn leads_foreground_job(tty: impl std::os::fd::AsFd) -> bool {
     nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group == nix::unistd::getpid())
+}
+
+/// Whether another process group has the foreground of `tty`, this process's controlling terminal,
+/// so that the system stops this process when it reads an answer from there.
+#[cfg(unix)]
+pub(super) fn in_background_job(tty: impl std::os::fd::AsFd) -> bool {
+    nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group != nix::unistd::getpgrp())
+}
+
+/// Windows stops no process for reading the console.
+#[cfg(not(unix))]
+pub(super) fn in_background_job<T>(_tty: T) -> bool {
+    false
 }
 
 /// Windows has no process groups that say which program has the console, so there the three
@@ -601,7 +616,9 @@ mod tests {
         assert!(!leads_foreground_job(reader));
         let pty = nix::pty::openpty(None, None).unwrap();
         assert!(nix::unistd::isatty(&pty.slave).unwrap());
-        assert!(!leads_foreground_job(pty.slave));
+        assert!(!leads_foreground_job(&pty.slave));
+        // Nor is there a job to be in the background of, so the prompt is left as it was.
+        assert!(!in_background_job(pty.slave));
     }
 
     // Unix only: there the `~` form comes from `display_path`, which spells separators as the

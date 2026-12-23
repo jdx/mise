@@ -200,8 +200,8 @@ When a command needs a config that is not trusted:
   No adds the
   directory to an ignore list, and mise skips that config without asking again
   until you run `mise trust` on it.
-- Without a terminal, such as in a script or an editor extension, mise cannot
-  ask, so the command fails with
+- Without a terminal, such as in a CI script or an editor extension, or in a
+  background job, mise cannot ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
 - Shell completion never asks. When a config it reads needs trust, completion
   fails as a command without a terminal does, so it completes no task names
@@ -288,7 +288,7 @@ when all of these hold:
 - On Unix systems such as Linux and macOS, mise is the command your shell
   started, not one that another program started. A mise command inside a script,
   a Makefile recipe or a Git hook still asks, also when you start that program
-  from the terminal.
+  from the terminal. Some programs get past this check, as described below.
 - Paranoid mode's `config` category is off.
 - mise is not running as a shim, as the `mise x` a shim runs, as a
   [tool stub](/dev-tools/tool-stubs.html), for shell completion, or for the
@@ -310,16 +310,21 @@ To tell who started it, mise checks that its own process leads the terminal's
 foreground process group, as a command you type at a prompt with job control
 does. This includes `env FOO=1 mise ls`, your shell's `time mise ls`, and an alias
 or shell function that runs mise, such as the one `mise activate` defines. A few
-commands you do type get the prompt instead: one behind a wrapper that starts mise as a child,
-such as `/usr/bin/time mise ls`, one in a subshell with other commands, and any
-command in a shell without job control, such as after `set +m`.
+commands you do type get the prompt instead: one behind a wrapper that starts mise
+as a child, such as `/usr/bin/time mise ls`, one followed by other commands in a
+subshell, such as `(mise ls; pwd)`, and any command in a shell without job
+control, such as Bash after `set +m`, or PowerShell on Linux and
+macOS.
 
 The check cannot tell who wrote the command line. These trust the project
 although you typed no mise command:
 
 - a script that ends in `exec mise ...`, or that turns on job control with `set -m`
-- a file you `source`, a shell function, a prompt hook or a shell startup file that
-  runs mise with its output on the terminal
+- a program that gives the mise command a terminal or a foreground process group of
+  its own, such as `script -c "mise ls"`, `sudo -u "$USER" mise ls`, or an editor that runs
+  its tasks in a built-in terminal
+- a file you `source`, a shell function, a prompt hook or, in some shells such as
+  zsh, a startup file that runs mise with its output on the terminal
 - on Windows, which has no such process groups, any script or program you start
   in a terminal that runs mise with stdin, stdout and stderr still the terminal
 
@@ -341,7 +346,8 @@ untrusted config. Only paranoid mode turns this off.
 The same holds for a project whose config loads without trust, such as a
 `[tasks]`-only `mise.toml`, when the command needs a task's trust: typing
 `mise tasks info <task>` there trusts the project and reads the files the
-task's usage spec includes, where a script or editor running it does not.
+task's usage spec includes, where a script or an editor extension running it does
+not.
 
 ### CI and `--yes`
 

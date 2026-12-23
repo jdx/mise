@@ -83,6 +83,18 @@ assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
 forget_trust
 ok "[trust] a mise command a script or make runs still asks"
 
+# timeout(1) moves itself and its command to a group in the background, where
+# reading an answer would stop both, so nothing would end the script. mise fails
+# as it does without a terminal.
+output="$(on_pty "sh -c 'timeout 5 mise env; echo status=\$?'")"
+assert_contains_text "$output" "not trusted"
+assert_contains_text "$output" "status=1"
+assert_not_contains_text "$output" "Trust them?"
+assert_not_contains_text "$output" "$notice"
+assert_untrusted
+forget_trust
+ok "[trust] a mise command in the background fails instead of asking"
+
 # Paranoid mode keeps the prompt.
 output="$(on_pty 'MISE_PARANOID=1 mise env')" || true
 assert_contains_text "$output" "Trust them?"
@@ -269,18 +281,30 @@ ok "[trust] a command typed on a terminal trusts the project"
 # The same at the prompt of a real interactive shell, which gives each command a
 # process group of its own: directly, through `env` and `time`, and through the
 # `mise` function that `mise activate` defines.
+at_prompt() {
+  # `:` takes the place of a prompt's answer if mise asks after all.
+  printf '%s\n:\nexit\n' "$1" |
+    timeout 20 script -qec "exec env MISE_YES=0 bash --norc --noprofile -i" /dev/null 2>&1
+}
 # shellcheck disable=SC2016
 activate='eval "$(mise activate bash)"'
 for line in 'mise env' 'env FOO=1 mise env' 'time mise env' "$activate; mise env"; do
-  # `:` takes the place of a prompt's answer if mise asks after all.
-  output="$(printf '%s\n:\nexit\n' "$line" |
-    timeout 20 script -qec "exec env MISE_YES=0 bash --norc --noprofile -i" /dev/null 2>&1)" || true
+  output="$(at_prompt "$line")" || true
   assert_contains_text "$output" "$notice"
   assert_not_contains_text "$output" "Trust them?"
   assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
   forget_trust
 done
 ok "[trust] a command typed at a shell prompt trusts the project"
+
+# A command that leads the job but whose stdout is captured still asks. This
+# mise leads its pipeline, so only the captured stdout keeps the prompt.
+output="$(at_prompt 'mise env | cat')" || true
+assert_contains_text "$output" "Trust them?"
+assert_not_contains_text "$output" "$notice"
+assert_untrusted
+forget_trust
+ok "[trust] a piped command at a shell prompt still asks"
 
 # One command can trust a parent project too. Each notice names the file whose
 # directory it trusted, so running every hint it printed undoes all of them.
