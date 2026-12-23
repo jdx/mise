@@ -84,6 +84,16 @@ for checkout in "$PWD" "$PWD/../feature"; do
   )
 done
 
+# A pitchfork file created later is noticed by the next prompt.
+(
+  eval "$(mise hook-env -s bash --force)"
+  assert 'echo $WEB_URL' "http://shop.localhost:$PITCHFORK_PROXY_PORT"
+  echo 'primary_label = "later"' >pitchfork.toml
+  eval "$(mise hook-env -s bash)"
+  assert 'echo $WEB_URL' "http://later.shop.localhost:$PITCHFORK_PROXY_PORT"
+)
+rm pitchfork.toml
+
 # pitchfork's `primary_label` moves the primary checkout's address, and mise
 # follows it.
 # The first pitchfork file changes the namespace, so stop the daemon before it.

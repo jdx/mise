@@ -745,7 +745,27 @@ impl Config {
 
     /// pitchfork's own files that the hostnames of this config's daemons are
     /// read from. Exported URLs name those hosts, so they are inputs too.
+    /// Only the ones that exist.
     pub fn daemon_label_paths(&self) -> Vec<PathBuf> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .filter(|path| path.exists())
+            .collect()
+    }
+
+    /// The same inputs as patterns, which `hook-env` matches again at each
+    /// prompt, so it also notices one that is created later.
+    fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| WatchFilePattern {
+                root: Some(dir),
+                patterns: vec![name.to_string()],
+            })
+    }
+
+    fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {
         let Ok(set) = self.daemons() else {
             return vec![];
         };
@@ -1250,9 +1270,9 @@ impl Config {
             .chain(
                 self.referenced_config_paths()
                     .into_iter()
-                    .chain(self.daemon_label_paths())
                     .map(WatchFilePattern::from),
             )
+            .chain(self.daemon_label_watches())
             .collect())
     }
 
