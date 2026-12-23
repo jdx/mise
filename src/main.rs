@@ -25,6 +25,12 @@ use mise::*;
 
 mod cli;
 
+// musl's allocator takes about a third of the time of `hook-env` and `env`.
+// glibc's is about as fast as mimalloc for short commands, so it stays.
+#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use crate::ui::multi_progress_report::MultiProgressReport;
 
 #[cfg(test)]
