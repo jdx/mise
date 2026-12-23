@@ -121,6 +121,14 @@ impl TaskFileProvider for RemoteTaskOci {
         Ok(artifact.path)
     }
 
+    fn cached_path(&self, file: &str) -> Option<PathBuf> {
+        if !self.is_cached {
+            return None;
+        }
+        let key = Self::get_cache_key(reference_of(file).ok()?);
+        Some(self.storage_path.join(key)).filter(|path| path.is_dir())
+    }
+
     async fn get_local_artifact(&self, file: &str) -> Result<TaskFileArtifact> {
         let reference = reference_of(file)?;
         if !self.is_cached {

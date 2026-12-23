@@ -99,6 +99,14 @@ impl TaskFileProvider for RemoteTaskZip {
         Ok(self.get_local_artifact(file).await?.path)
     }
 
+    fn cached_path(&self, file: &str) -> Option<PathBuf> {
+        if !self.is_cached {
+            return None;
+        }
+        let key = Self::get_cache_key(url_of(file).ok()?);
+        Some(self.storage_path.join(key)).filter(|path| path.is_dir())
+    }
+
     async fn get_local_artifact(&self, file: &str) -> Result<TaskFileArtifact> {
         let url = url_of(file)?;
         if !self.is_cached {
