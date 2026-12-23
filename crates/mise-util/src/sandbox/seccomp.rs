@@ -45,7 +45,12 @@ pub(super) enum NetworkPolicy {
     TcpOnly,
 }
 
-/// Apply the sandbox's seccomp-bpf filter.
+/// Build the sandbox's seccomp-bpf filters and install them on this thread.
+pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -> Result<()> {
+    install_filters(&build_filters(network, deny_process)?)
+}
+
+/// Build the sandbox's seccomp-bpf filters, for `install_filters`.
 ///
 /// Always refuses the ioctls that push input into a terminal (TIOCSTI) or
 /// paste a console selection into it (TIOCLINUX): `/dev/tty` stays writable in
@@ -61,24 +66,15 @@ pub(super) enum NetworkPolicy {
 /// The filter kills a process that makes a system call through another
 /// architecture's ABI, such as a 32-bit program on x86_64, because its numbers
 /// would mean other calls.
-pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -> Result<()> {
+pub(super) fn build_filters(network: NetworkPolicy, deny_process: bool) -> Result<Vec<BpfProgram>> {
     let arch = std::env::consts::ARCH;
     let target_arch = match arch {
         "x86_64" => TargetArch::x86_64,
         "aarch64" => TargetArch::aarch64,
         // the terminal rule alone is not worth refusing to run over
-        _ if network == NetworkPolicy::Unrestricted && !deny_process => return Ok(()),
+        _ if network == NetworkPolicy::Unrestricted && !deny_process => return Ok(Vec::new()),
         _ => return Err(eyre!("unsupported architecture for seccomp: {arch}")),
     };
-
-    // Must set PR_SET_NO_NEW_PRIVS before installing seccomp filter
-    let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    if ret != 0 {
-        return Err(eyre!(
-            "failed to set PR_SET_NO_NEW_PRIVS: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
@@ -209,12 +205,31 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
     )?
     .try_into()?;
 
-    seccompiler::apply_filter(&filter).map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
-
+    let mut filters = vec![filter];
     if deny_process {
-        refuse_clone3(target_arch)?;
+        filters.push(refuse_clone3(target_arch)?);
     }
+    Ok(filters)
+}
 
+/// Install built filters on this thread. It allocates only to report an error,
+/// so `pre_exec` can call it after fork.
+pub(super) fn install_filters(filters: &[BpfProgram]) -> Result<()> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    // Must set PR_SET_NO_NEW_PRIVS before installing seccomp filter
+    let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if ret != 0 {
+        return Err(eyre!(
+            "failed to set PR_SET_NO_NEW_PRIVS: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    for filter in filters {
+        seccompiler::apply_filter(filter)
+            .map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
+    }
     Ok(())
 }
 
@@ -222,7 +237,7 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
 /// the filter cannot read, so it cannot tell a thread from a process; on
 /// ENOSYS the C library falls back to clone, whose flags it can. A separate
 /// filter, because one filter has a single error to answer with.
-fn refuse_clone3(target_arch: TargetArch) -> Result<()> {
+fn refuse_clone3(target_arch: TargetArch) -> Result<BpfProgram> {
     let rules = native_and_x32(syscall_number(libc::SYS_clone3))
         .into_iter()
         .map(|syscall| (syscall, Vec::new()))
@@ -234,8 +249,7 @@ fn refuse_clone3(target_arch: TargetArch) -> Result<()> {
         target_arch,
     )?
     .try_into()?;
-    seccompiler::apply_filter(&filter).map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
-    Ok(())
+    Ok(filter)
 }
 
 fn socket_arg_ne(arg: u8, value: libc::c_int) -> Result<SeccompCondition> {

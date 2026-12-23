@@ -768,14 +768,30 @@ pub fn landlock_apply(
 /// Apply the seccomp filter: terminal input injection always, network and processes as asked (Linux only).
 #[cfg(target_os = "linux")]
 pub fn seccomp_apply(config: &SandboxConfig) -> eyre::Result<()> {
-    let network = if config.effective_deny_net() {
+    seccomp::apply_seccomp_filter(seccomp_network_policy(config), config.deny_process)
+}
+
+/// The filters `seccomp_apply` would install, built ahead of a fork so that
+/// `pre_exec` only has to install them.
+#[cfg(target_os = "linux")]
+pub(crate) fn seccomp_build(config: &SandboxConfig) -> eyre::Result<Vec<seccompiler::BpfProgram>> {
+    seccomp::build_filters(seccomp_network_policy(config), config.deny_process)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn seccomp_install(filters: &[seccompiler::BpfProgram]) -> eyre::Result<()> {
+    seccomp::install_filters(filters)
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_network_policy(config: &SandboxConfig) -> seccomp::NetworkPolicy {
+    if config.effective_deny_net() {
         seccomp::NetworkPolicy::Blocked
     } else if !config.allow_connect_port.is_empty() {
         seccomp::NetworkPolicy::TcpOnly
     } else {
         seccomp::NetworkPolicy::Unrestricted
-    };
-    seccomp::apply_seccomp_filter(network, config.deny_process)
+    }
 }
 
 /// Generate a macOS Seatbelt profile string (macOS only).
