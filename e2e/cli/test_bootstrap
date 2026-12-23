@@ -12,7 +12,8 @@ assert_not_contains "mise bootstrap --yes" "bootstrap: follow-up"
 
 # bootstrap applies dotfiles, installs tools, and runs the
 # `bootstrap` task afterwards, with the installed tools on PATH
-echo "gitconfig content" >gitconfig
+# a comment, because git and mise read this file as the git config
+echo "# gitconfig content" >gitconfig
 cat <<'EOF' >mise.toml
 [tools]
 tiny = "1.0.0"
