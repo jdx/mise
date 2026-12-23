@@ -35,7 +35,8 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure, eyre};
+use crate::file::display_path;
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
@@ -191,21 +192,28 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
 }
 
 /// Refuse the flake in `flake_dir` when the user ignored that directory or one
-/// above it: trust in the project, or from a CI, does not undo that. `named`
-/// is the path the user gave, which `ignored_config_paths` also matches.
+/// above it in the same project, which reaches up to the Git worktree root.
+/// Trust in the project does not undo that, nor does a trust record below the
+/// ignored directory: `mise exec` writes one for any config it loads there.
+/// `named` is the path the user gave, which `ignored_config_paths` also
+/// matches.
 ///
-/// As for config, `ignored_config_paths` is a hard block, while
+/// As for config, `ignored_config_paths` is a hard block wherever it matches,
 /// `trusted_config_paths` overrides what `mise trust --ignore` recorded, and
 /// a directory in a linked worktree is ignored when the same one in the main
-/// checkout is. The search for recorded ignores ends at a directory the user
-/// trusted, so one trusted below an ignored one works.
-fn refuse_ignored_flake(named: &Path, flake_dir: &Path) -> Result<()> {
-    use crate::file::display_path;
+/// checkout is, also when that branch does not have it. Only the worktree's
+/// root can be trusted by itself while the main checkout is ignored, and not
+/// against `ignored_config_paths`.
+fn refuse_ignored_flake(named: &Path, root: &Path, flake_dir: &Path) -> Result<()> {
     let named = as_named(named);
-    let by_setting = flake_dir
+    let project = flake_dir
         .ancestors()
-        .chain(named.iter().flat_map(|dir| dir.ancestors()));
-    for dir in by_setting {
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(root);
+    let main = crate::git::main_checkout_equivalent;
+    let main_flake = main(flake_dir);
+    let by_setting = [Some(flake_dir), main_flake.as_deref(), named.as_deref()];
+    for dir in by_setting.into_iter().flatten().flat_map(Path::ancestors) {
         ensure!(
             !config_file::is_ignored_via_setting(dir),
             "untrusted flake in {}: {} is ignored by the ignored_config_paths setting",
@@ -213,25 +221,89 @@ fn refuse_ignored_flake(named: &Path, flake_dir: &Path) -> Result<()> {
             display_path(dir)
         );
     }
-    for dir in flake_dir.ancestors() {
-        let main = crate::git::main_checkout_equivalent(dir).filter(|main| main.exists());
-        // The directory's own answer comes before the main checkout's.
-        for dir in std::iter::once(dir).chain(main.as_deref()) {
-            if config_file::is_persisted_ignored(dir) {
-                ensure!(
-                    config_file::is_trusted_via_config_paths(flake_dir),
-                    "untrusted flake in {}: {} is ignored. Review it, then undo that with \
-                     `mise trust {}` outside paranoid mode",
-                    display_path(flake_dir),
-                    display_path(dir),
-                    display_path(dir)
-                );
-            } else if config_file::has_own_trust_record(dir) {
+    let mut in_project = flake_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(project));
+    // trusted_config_paths overrides an ignore in the checkout it covers, so
+    // the main checkout's trust leaves an ignore in the worktree alone.
+    let here = config_file::is_trusted_via_config_paths(flake_dir);
+    let in_main = here || trusted_by_setting(flake_dir);
+    let ignored = in_project.find_map(|dir| {
+        if !here && config_file::is_canonical_path_persisted_ignored(dir) {
+            return Some(dir.to_path_buf());
+        }
+        main(dir)
+            .filter(|_| !in_main)
+            .filter(|_| dir != project || !config_file::has_own_trust_record(project))
+            .filter(|main| config_file::is_canonical_path_persisted_ignored(main))
+    });
+    match ignored {
+        Some(ignored) => bail!(
+            "untrusted flake in {}: {ignored} is ignored. Review it, then undo that with \
+             `mise trust {ignored}` outside paranoid mode",
+            display_path(flake_dir),
+            ignored = display_path(&ignored)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a trusted `root` below an ignored directory when nothing trusts it
+/// but a CI or a monorepo root on the other side of that directory. An ignored
+/// home directory therefore does not stop a project trusted in it. A linked
+/// worktree gets its trust from where the main checkout lies, so that place
+/// counts too. Paranoid mode has no such trust.
+fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
+    let main = crate::git::main_checkout_equivalent;
+    let trusted_itself = |dir: &Path| {
+        config_file::has_own_trust_record(dir)
+            || main(dir).is_some_and(|main| config_file::has_own_trust_record(&main))
+            || config_file::is_trusted_in_worktrees(dir)
+    };
+    if Settings::get().paranoid.config() || trusted_by_setting(root) || trusted_itself(root) {
+        return Ok(());
+    }
+    let mut ignored = None;
+    for place in std::iter::once(root.to_path_buf()).chain(main(root)) {
+        for dir in place.ancestors() {
+            let monorepo = config_file::has_monorepo_marker(dir);
+            // A directory's own answer comes before the main checkout's.
+            if config_file::is_canonical_path_persisted_ignored(dir) {
+                ignored.get_or_insert_with(|| dir.to_path_buf());
+                break;
+            }
+            if monorepo && config_file::has_own_trust_record(dir) {
+                return Ok(());
+            }
+            if let Some(main) =
+                main(dir).filter(|main| config_file::is_canonical_path_persisted_ignored(main))
+            {
+                ignored.get_or_insert(main);
+                break;
+            }
+            if monorepo && trusted_itself(dir) {
                 return Ok(());
             }
         }
     }
-    Ok(())
+    match ignored {
+        Some(ignored) => bail!(
+            "untrusted flake project at {}: it, or its main checkout, lies in {}, which is \
+             ignored. Review the project, then {}",
+            display_path(root),
+            display_path(&ignored),
+            config_file::project_dir_trust_hint(root)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Whether `trusted_config_paths` covers `dir`, or the same directory in the
+/// main checkout of a linked worktree, which lends the worktree its trust.
+fn trusted_by_setting(dir: &Path) -> bool {
+    std::iter::once(dir.to_path_buf())
+        .chain(crate::git::main_checkout_equivalent(dir))
+        .any(|dir| config_file::is_trusted_via_config_paths(&dir))
 }
 
 /// The absolute path the user named, with symlinks kept and `..` taken out.
@@ -454,7 +526,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
         let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
-            refuse_ignored_flake(dir, flake_dir)?;
+            refuse_ignored_flake(dir, root, flake_dir)?;
             ensure!(
                 config_file::is_project_dir_trusted(&config, root)
                     || (prompt_trust && trust_on_prompt(root)?),
@@ -462,7 +534,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 root.display(),
                 config_file::project_dir_trust_hint(root)
             );
-            Ok(())
+            refuse_trust_across_ignored(root)
         })?;
         let system = system()?;
         let profile = if large_eval {

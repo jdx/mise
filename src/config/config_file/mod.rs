@@ -1723,7 +1723,7 @@ fn trusted_monorepo_ancestor(canonical: &Path) -> bool {
 
 /// Whether `dir`, resolved, is marked as a monorepo root, under the current record name or an
 /// older one.
-fn has_monorepo_marker(dir: &Path) -> bool {
+pub(crate) fn has_monorepo_marker(dir: &Path) -> bool {
     let record = dirs::TRUSTED_CONFIGS.join(record_name(dir));
     with_appended_extension(&record, "monorepo").exists() || has_legacy_monorepo_marker(dir)
 }
@@ -2000,7 +2000,7 @@ pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
 }
 
 /// [`is_persisted_ignored`] for a path that is already canonical.
-fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
+pub(crate) fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         if !dirs::IGNORED_CONFIGS.exists() {
