@@ -418,8 +418,9 @@ installer.
 
 A tool that is itself the configured installer, such as `npm:pnpm` under
 `npm.package_manager = "pnpm"`, is installed by a copy of that installer from
-outside mise's shims if there is one, and by npm otherwise. npm also installs
-`npm:pnpm` when that copy is pnpm 11 or newer, which refuses to add pnpm.
+outside mise's shims if there is one, and otherwise by an npm from outside them.
+npm also installs `npm:pnpm` when that copy is pnpm 11 or newer, which refuses
+to add pnpm.
 pnpm adding itself runs from the filesystem root, so that no project's
 `packageManager` picks its version; give any path in `pnpm_args` as an absolute one.
 

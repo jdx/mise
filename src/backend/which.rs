@@ -58,7 +58,7 @@ pub(super) fn which_outside_mise(
         .filter(|dir| !file::canonicalize_or_self(dir).starts_with(&destination))
         .filter_map(|dir| std::path::absolute(dir).ok());
     which_in_dirs_where(dirs, bin, true, |candidate| {
-        !is_mise_binary(candidate)
+        !is_same_binary(candidate, env::MISE_BIN.as_path())
             && !crate::shims::is_shim_file(candidate)
             && !file::canonicalize_or_self(candidate).starts_with(&destination)
     })

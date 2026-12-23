@@ -2039,7 +2039,8 @@ impl Backend for NPMBackend {
             _ => {
                 // With no copy to run, bare `npm` could only be mise's shim, which would wait
                 // on the lock this install holds.
-                if installer.outside_mise.is_none() && self.is_own_installer(NpmPackageManager::Npm)
+                if installer.outside_mise.is_none()
+                    && self.is_own_installer(Self::resolved_package_manager())
                 {
                     eyre::bail!(
                         "npm:{} needs an npm outside mise's shims to install it: \
@@ -2143,7 +2144,8 @@ impl Backend for NPMBackend {
 /// The package manager an install runs, settled once so that every step agrees on it.
 struct Installer {
     package_manager: NpmPackageManager,
-    /// For a package manager installing itself, the copy outside mise and its version.
+    /// For a tool that is the configured package manager, the copy outside mise that installs it,
+    /// its own or else npm's, and that copy's version.
     outside_mise: Option<(PathBuf, Option<String>)>,
 }
 
@@ -2812,7 +2814,7 @@ impl NPMBackend {
         min_version: &str,
         flag: &str,
     ) -> bool {
-        // npm installing itself runs a copy from outside mise, not the one found below.
+        // A self-install runs the npm found outside mise, not the one found below.
         if let Some((_, version)) = &installer.outside_mise {
             return version
                 .as_deref()
@@ -3042,9 +3044,11 @@ impl NPMBackend {
         let mut package_manager = Self::resolved_package_manager();
         let mut outside_mise = None;
         if self.is_own_installer(package_manager) {
-            outside_mise = self.own_installer_outside_mise(ctx, tv).await;
-            if outside_mise.is_none() {
+            outside_mise = self.installer_outside_mise(ctx, tv, package_manager).await;
+            // npm installs it then. npm itself has no one else to turn to.
+            if outside_mise.is_none() && package_manager != NpmPackageManager::Npm {
                 package_manager = NpmPackageManager::Npm;
+                outside_mise = self.installer_outside_mise(ctx, tv, package_manager).await;
             }
         }
         Installer {
@@ -3062,22 +3066,19 @@ impl NPMBackend {
         ) && self.tool_name() == package_manager.to_string()
     }
 
-    /// A copy of this package manager that can install the requested one, from the PATH the
-    /// install runs with, and its version. A mise shim does not count: it installs the
-    /// requested version first, and so waits on the lock this install holds.
-    async fn own_installer_outside_mise(
+    /// A copy of `package_manager` that can install this tool, from the PATH the install runs
+    /// with, and its version. A mise shim does not count: it installs what it runs first, and
+    /// so can wait on the lock this install holds.
+    async fn installer_outside_mise(
         &self,
         ctx: &InstallContext,
         tv: &ToolVersion,
+        package_manager: NpmPackageManager,
     ) -> Option<(PathBuf, Option<String>)> {
-        let package_manager = Self::resolved_package_manager();
-        if !self.is_own_installer(package_manager) {
-            return None;
-        }
         let env = self.installer_env(ctx).await.ok()?;
         let path = self.installer_path(ctx, tv, &env).await.ok()??;
         let program = super::which::which_outside_mise(
-            &self.tool_name(),
+            &package_manager.to_string(),
             &std::env::split_paths(&path).collect::<Vec<_>>(),
             &tv.install_path(),
         )?;
