@@ -3098,6 +3098,12 @@ end
             return Ok(());
         };
         let source = r#"
+require "language/java"
+require "language/node"
+require "language/perl"
+require "language/php"
+require "language/python"
+
 class Widget < Formula
   include Language::Python::Virtualenv
   include Language::Python::Shebang
