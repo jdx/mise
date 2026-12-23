@@ -267,7 +267,7 @@ run = "npm test"
 
 `mise run test` starts the requested daemons and waits for pitchfork to report
 them ready. Daemons that are already running are reused, and they keep running
-after the task exits. This replaces prerequisite tasks that launch a background
+after the task exits unless you ask to [stop them](#stop-after-the-run). This replaces prerequisite tasks that launch a background
 process and poll it.
 
 A task with `daemons` and no `run` only starts them:
@@ -282,6 +282,42 @@ the task's project declares. A task can also name a daemon
 [from another project](/daemons/sharing.html#use-a-daemon-from-another-project) by
 its local name or full ID; `true` does not include those. Daemon startup counts
 as a dependency, so `--skip-deps` skips it.
+
+### Stop a daemon after the run {#stop-after-the-run}
+
+A server that only exists for one test run should not outlive it. Write the
+entry as a table with `stop = "after"`:
+
+```toml
+[daemons]
+postgres = "18"
+
+[daemons.api]
+run = "cargo run --bin api-server"
+port = 50051
+
+[tasks."test:api"]
+daemons = [{ name = "api", stop = "after" }, "postgres"]
+run = "cargo test --test api"
+```
+
+`mise run test:api` starts both, and stops `api` when the run ends, whether it
+succeeds, fails, reaches `--timeout` or is interrupted with Ctrl-C. `postgres`
+keeps running.
+
+- Only a daemon this run started is stopped. If `api` was already running, the
+  run uses it as it is, without restarting it, and leaves it running.
+- The daemon stops after the whole run, including `depends_post` tasks, not
+  after the single task that asked for it.
+- It keeps running if any other task in the run requires it without
+  `stop = "after"`, or if a daemon that stays up depends on it.
+- Its `depends` daemons keep running. List one with `stop = "after"` to stop it
+  as well.
+- A second `mise run` that starts while the first is running reuses the daemon,
+  and the first one still stops it when it ends.
+- Killing mise (`SIGTERM` or `SIGKILL`) leaves the daemon running.
+
+This needs mise 2026.12.16 or later. Older versions reject the table form.
 
 Only the tasks resolved before the run starts, the tasks you name and their
 `depends`, start their daemons. A task called from `run = [{ task = "..." }]`

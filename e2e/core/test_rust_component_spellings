@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+# A comma-separated string and a list naming the same rustup components are one
+# request, not two that conflict over an install destination.
+# https://github.com/jdx/mise/issues/17298
+
+export MISE_EXPERIMENTAL=1
+
+cat <<EOF2 >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["rust"]
+
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+rust = { version = "1.100.0", components = "clippy,rustfmt" }
+EOF2
+mkdir -p rust
+cat <<EOF2 >rust/mise.toml
+[tasks]
+EOF2
+cat <<EOF2 >rust/rust-toolchain.toml
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+EOF2
+
+assert_contains "mise install --monorepo --dry-run 2>&1" "rust@1.100.0"
+assert_contains "mise install --monorepo --dry-run rust 2>&1" "rust@1.100.0"
+
+sed -i.bak 's/"clippy,rustfmt"/"clippy"/' mise.toml
+assert_fail "mise install --monorepo --dry-run" 'components = "clippy"'

@@ -185,14 +185,67 @@
               "description": "true requires every daemon declared in [daemons]"
             },
             {
-              "type": "string",
-              "description": "name of a daemon declared in [daemons]"
+              "description": "a daemon declared in [daemons]",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "description": "A daemon entry with options.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "name of a daemon declared in [daemons]"
+                    },
+                    "stop": {
+                      "description": "stop the daemon when the run ends, if this run started it",
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "description": "when the run ends, if this run started it",
+                          "const": "after"
+                        }
+                      ]
+                    }
+                  },
+                  "required": ["name"]
+                }
+              ]
             },
             {
               "type": "array",
-              "description": "names of daemons declared in [daemons]",
+              "description": "daemons declared in [daemons]",
               "items": {
-                "type": "string"
+                "description": "One daemon a task requires: its name, or its name with options.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "description": "A daemon entry with options.",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "name of a daemon declared in [daemons]"
+                      },
+                      "stop": {
+                        "description": "stop the daemon when the run ends, if this run started it",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "when the run ends, if this run started it",
+                            "const": "after"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": ["name"]
+                  }
+                ]
               }
             }
           ]
