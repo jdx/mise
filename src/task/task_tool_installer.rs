@@ -73,7 +73,8 @@ impl<'a> TaskToolInstaller<'a> {
                 .and_then(|_| TaskContextBuilder::environment_dir(config, task));
             match (task.mise_env(), dir) {
                 (Some(mise_env), Some(dir)) => selected
-                    .entry((canonicalize_path(&dir), mise_env.to_string()))
+                    // spelled as task execution spells it, so both use one cached view
+                    .entry((dir, mise_env.to_string()))
                     .or_default()
                     .push(task),
                 _ => plain.push(task),
@@ -163,8 +164,12 @@ impl<'a> TaskToolInstaller<'a> {
                     .or_else(|| task.config_root.clone()),
             };
             if let Some(config_root) = config_root {
-                let config_root = canonicalize_path(&config_root);
-                if seen_config_roots.insert((config_root.clone(), task.mise_env())) {
+                // `mise_env` keeps the spelling task execution builds its view from
+                let config_root = match task.mise_env() {
+                    Some(_) => config_root,
+                    None => canonicalize_path(&config_root),
+                };
+                if seen_config_roots.insert((canonicalize_path(&config_root), task.mise_env())) {
                     let mut dir_requests = self
                         .collect_tools_from_dir(config, &config_root, task)
                         .await?;
