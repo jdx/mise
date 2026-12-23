@@ -1,5 +1,6 @@
 mod age;
 mod bump;
+mod cargo_lock;
 mod ci;
 mod custom;
 pub(in crate::cli) use custom::try_upgrade_hook;
@@ -1126,6 +1127,14 @@ pub(in crate::cli) async fn run_updates(
         {
             let contents = lock.update_cargo(&cmd, cutoff, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
+        } else if lock.provider == "cargo" {
+            let original = std::fs::read_to_string(&lock.lockfile)?;
+            execute(&cmd)?;
+            let updated = std::fs::read_to_string(&lock.lockfile)?;
+            if cargo_lock::only_repoints(&original, &updated) {
+                info!("cargo updated no package, keeping Cargo.lock as it was");
+                crate::file::write_atomic(&lock.lockfile, &original)?;
+            }
         } else {
             execute(&cmd)?;
         }

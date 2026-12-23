@@ -160,6 +160,12 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
+                let contents = if super::cargo_lock::only_repoints(&original, &contents) {
+                    info!("cargo updated no package, keeping Cargo.lock as it was");
+                    original.clone()
+                } else {
+                    contents
+                };
                 if contents != original
                     && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
                 {
@@ -320,6 +326,36 @@ mod tests {
             std::fs::read_to_string(&lock.lockfile).unwrap(),
             entry("1.0.0")
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_lockfile_when_cargo_updates_no_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |dependency: &str| {
+            let source = "source='registry+https://github.com/rust-lang/crates.io-index'";
+            format!(
+                "[[package]]\nname='a'\nversion='1.0.0'\n{source}\ndependencies=['b {dependency}']\n\
+                 [[package]]\nname='b'\nversion='1.0.0'\n{source}\n\
+                 [[package]]\nname='b'\nversion='2.0.0'\n{source}\n"
+            )
+        };
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, entry("2.0.0")).unwrap();
+        let execute = |cmd: &DepsCommand| {
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry("1.0.0"))?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        let contents = lock
+            .resolve_cargo(&lock.command, cutoff, execute, async |_| {
+                panic!("no package is new")
+            })
+            .await
+            .unwrap();
+        // The pull request is checked against the contents this returns.
+        assert_eq!(contents, entry("2.0.0"));
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), contents);
     }
 
     #[tokio::test]
