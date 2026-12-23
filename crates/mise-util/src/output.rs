@@ -2,17 +2,62 @@
 
 use std::fmt;
 use std::io::{Result, Write};
+#[cfg(unix)]
+use std::os::fd::AsFd;
+
+/// Print a line to stdout, so that no line of [`eprint_line`] lands inside it.
+pub fn print_line(line: fmt::Arguments<'_>) -> Result<()> {
+    write_line(&mut std::io::stdout(), line)
+}
+
+/// Print a line to stderr, so that it does not land inside a line of stdout
+/// when both go to the same place.
+///
+/// One write is not enough for that: a pipe takes a write of more than 4 KiB in
+/// parts. Everything that writes to stdout holds its lock, so this holds it too.
+/// It is taken before the lock on stderr; nothing may take them the other way
+/// around. The lock is reentrant, so a thread that holds it can still log.
+pub fn eprint_line(line: fmt::Arguments<'_>) -> Result<()> {
+    // Formatted first: `line` may itself print.
+    let line = line.to_string();
+    let stdout = std::io::stdout();
+    // Apart, a stalled reader of stdout must not hold up stderr.
+    let _stdout = same_destination().then(|| stdout.lock());
+    write_line(&mut std::io::stderr(), format_args!("{line}"))
+}
 
 /// Write a line and its newline to `out` with one write.
 ///
 /// `writeln!` writes each piece of its format string by itself to a stream that
-/// is not buffered, which stderr is not. When stdout and stderr go to the same
-/// place, a line another thread prints to stdout meanwhile lands between the
-/// pieces, and both lines come out broken. A lock on stderr does not help, as
-/// stdout has its own. Stdout is buffered, but it too writes a line that does
-/// not fit its buffer in pieces.
-pub fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<()> {
+/// is not buffered, which stderr is not. Stdout is buffered, but it too writes a
+/// line that does not fit its buffer in pieces.
+fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<()> {
     out.write_all(format!("{line}\n").as_bytes())
+}
+
+/// Whether stdout and stderr lead to the same terminal, pipe or file, and write
+/// to it alike: with `>log 2>>log` only one of them appends.
+#[cfg(unix)]
+pub(crate) fn same_destination() -> bool {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::sys::stat::fstat;
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let appends = |fd: std::os::fd::BorrowedFd<'_>| {
+        fcntl(fd, FcntlArg::F_GETFL).map(|f| OFlag::from_bits_retain(f).contains(OFlag::O_APPEND))
+    };
+    if appends(stdout.as_fd()) != appends(stderr.as_fd()) {
+        return false;
+    }
+    match (fstat(stdout), fstat(stderr)) {
+        (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
+        _ => false,
+    }
+}
+
+/// Not known here, so assume that they do.
+#[cfg(not(unix))]
+fn same_destination() -> bool {
+    true
 }
 
 #[cfg(test)]
