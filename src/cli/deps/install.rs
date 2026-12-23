@@ -118,6 +118,23 @@ impl DepsInstall {
             }
         };
 
+        // Neither installs tools, but a real run does before asking `skip_if`.
+        if (self.explain || self.dry_run)
+            && engine.list_providers().iter().any(|p| {
+                p.skip_if().is_some()
+                    && !skip.iter().any(|id| id == p.id())
+                    && only
+                        .as_ref()
+                        .is_none_or(|only| only.iter().any(|id| id == p.id()))
+            })
+            && !ts.list_missing_versions(&install_config).await.is_empty()
+        {
+            warn!(
+                "some tools are not installed, so a skip_if check may answer differently once \
+                 `mise deps` has installed them"
+            );
+        }
+
         if self.explain {
             let (env, env_remove) = ts.env_with_path_and_removals(&install_config).await?;
             return Self::explain_provider(
@@ -231,26 +248,41 @@ impl DepsInstall {
             }
         }
 
+        // Rendered once, so the check printed is the check that runs: a template can
+        // differ between renders. Inactive providers are not rendered here, since
+        // their templates may not resolve.
+        let rendered = match &applicability {
+            DepsProviderApplicability::Applicable => Some(provider.rendered(effective_env)?),
+            DepsProviderApplicability::Inactive(_) => None,
+        };
+
         // Command
-        if let Ok(cmd) = provider.install_command_with_env(effective_env) {
+        let cmd = match &rendered {
+            Some(rendered) => rendered.install_command(),
+            None => provider.install_command_with_env(effective_env),
+        };
+        if let Ok(cmd) = cmd {
             miseprintln!("Command: {}", cmd.description);
         }
-        // Inactive providers are not rendered: their templates may not resolve.
-        if applicability == DepsProviderApplicability::Applicable
-            && let Some(skip_if) = provider.rendered(effective_env)?.skip_if()
-        {
+        if let Some(skip_if) = rendered.as_ref().and_then(|p| p.skip_if()) {
             miseprintln!("Skip if: {skip_if}");
         }
 
         // Verdict
         miseprintln!("");
-        if let DepsProviderApplicability::Inactive(reason) = applicability {
-            miseprintln!("Status: inactive ({reason})");
-            bail!("provider '{}' is inactive: {reason}", provider.id());
-        }
+        let rendered = match (rendered, applicability) {
+            (Some(rendered), _) => rendered,
+            (None, DepsProviderApplicability::Inactive(reason)) => {
+                miseprintln!("Status: inactive ({reason})");
+                bail!("provider '{}' is inactive: {reason}", provider.id());
+            }
+            (None, DepsProviderApplicability::Applicable) => {
+                bail!("provider '{}' was not rendered", provider.id())
+            }
+        };
 
         let freshness = engine
-            .check_provider_freshness(provider, effective_env, env_remove)
+            .check_provider_freshness(rendered.as_ref(), effective_env, env_remove)
             .await?;
         if freshness.is_fresh() {
             miseprintln!("Status: fresh ({})", freshness.reason());

@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::ConfigFile;
 use crate::config::{Config, Settings, SettingsExt};
+use crate::errors::ProcessError;
 use crate::task::monorepo_scope;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
@@ -195,6 +196,15 @@ struct DepsJob {
     outputs: Vec<PathBuf>,
     depends: Vec<String>,
     timeout: Option<std::time::Duration>,
+    /// A `skip_if` check still to be asked, once the providers this one depends
+    /// on have run.
+    check: Option<SkipIf>,
+}
+
+/// A provider's `skip_if` command, ready to run
+struct SkipIf {
+    command: String,
+    cmd: super::DepsCommand,
 }
 
 impl DepsResult {
@@ -543,56 +553,77 @@ impl DepsEngine {
             .map(|p| p.as_ref())
     }
 
-    /// Check freshness for a specific provider (public API for --explain)
+    /// Check freshness for a specific provider (public API for --explain). The
+    /// caller renders it, once, for `effective_env`.
     pub async fn check_provider_freshness(
         &self,
         provider: &dyn DepsProvider,
         effective_env: &BTreeMap<String, String>,
         env_remove: &BTreeSet<String>,
     ) -> Result<FreshnessResult> {
-        let provider = provider.rendered(effective_env)?;
         if provider.skip_if().is_some() {
-            return Self::check_skip_if(provider.as_ref(), effective_env, env_remove).await;
+            let check = Self::skip_if_command(provider)?;
+            let timeout = provider.timeout();
+            return Self::check_skip_if(provider.id(), &check, timeout, effective_env, env_remove)
+                .await;
         }
         let cmd = provider.install_command()?;
         let command_hash = cmd.freshness_hash();
         let runtimes = runtimes::resolve(&provider.runtimes(), effective_env, &cmd);
-        self.check_freshness(provider.as_ref(), &command_hash, &runtimes)
+        self.check_freshness(provider, &command_hash, &runtimes)
     }
 
-    /// Ask the provider's `skip_if` command whether there is anything to do.
+    /// The provider's `skip_if` command, with the shell and directory of its `run`.
+    fn skip_if_command(provider: &dyn DepsProvider) -> Result<SkipIf> {
+        let base = provider.base();
+        let command = provider.skip_if().unwrap_or_default();
+        if command.trim().is_empty() {
+            bail!(
+                "deps provider '{}' skip_if must not be empty",
+                provider.id()
+            );
+        }
+        let cmd = super::DepsCommand::from_string(command, &base.project_root, &base.config)?;
+        Ok(SkipIf {
+            command: command.to_string(),
+            cmd,
+        })
+    }
+
+    /// Ask a `skip_if` command whether there is anything to do.
     ///
     /// Exit 0 is fresh and any other exit status is stale, like the condition of a shell
-    /// `if`. A command that cannot start, times out, or ends on a signal is an error: none
-    /// of those says whether the work is already done. It runs with the shell, directory,
+    /// `if`. A command that cannot start, times out, is interrupted or ends on a signal
+    /// is an error: none of those says whether the work is already done. It runs with the
     /// environment and timeout of the provider's `run`, with no stdin and no output.
     async fn check_skip_if(
-        provider: &dyn DepsProvider,
+        id: &str,
+        check: &SkipIf,
+        timeout: Option<std::time::Duration>,
         effective_env: &BTreeMap<String, String>,
         env_remove: &BTreeSet<String>,
     ) -> Result<FreshnessResult> {
-        let base = provider.base();
-        let id = provider.id();
-        let command = provider.skip_if().unwrap_or_default();
-        if command.trim().is_empty() {
-            bail!("deps provider '{id}' skip_if must not be empty");
-        }
-        let cmd = super::DepsCommand::from_string(command, &base.project_root, &base.config)?;
         // The null streams come last: `optimize_inline` resets stdio. `never_raw` keeps the
         // `raw` setting from handing the check mise's own terminal.
-        let runner = Self::command_runner(&cmd, effective_env, env_remove, provider.timeout())?
+        let runner = Self::command_runner(&check.cmd, effective_env, env_remove, timeout)?
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .never_raw();
+        let failed = || format!("deps provider '{id}' skip_if failed: {:?}", check.command);
         match runner.execute_async().await {
             Ok(()) => Ok(FreshnessResult::SkipIfMet),
-            Err(err) if crate::errors::ProcessError::get_exit_status(&err).is_some() => Ok(
+            // A shell reports a child ended by Ctrl-C as 130; `run` must not follow.
+            Err(err)
+                if ProcessError::is_sigint(&err)
+                    || ProcessError::get_exit_status(&err) == Some(130) =>
+            {
+                Err(err.wrap_err(format!("{} (interrupted)", failed())))
+            }
+            Err(err) if ProcessError::get_exit_status(&err).is_some() => Ok(
                 FreshnessResult::Stale("skip_if condition not met".to_string()),
             ),
-            Err(err) => {
-                Err(err.wrap_err(format!("deps provider '{id}' skip_if failed: {command:?}")))
-            }
+            Err(err) => Err(err.wrap_err(failed())),
         }
     }
 
@@ -754,16 +785,13 @@ impl DepsEngine {
             let cmd = provider.install_command()?;
             let command_hash = cmd.freshness_hash();
             let runtimes = runtimes::resolve(&provider.runtimes(), &opts.env, &cmd);
+            let mut check = None;
             let freshness = if opts.force {
                 FreshnessResult::Forced
             } else if provider.skip_if().is_some() {
-                // Boxed to keep `mise run`, which awaits this, within its stack.
-                Box::pin(Self::check_skip_if(
-                    provider.as_ref(),
-                    &opts.env,
-                    &opts.env_remove,
-                ))
-                .await?
+                // Asked below: a dependency may have to run before it can answer.
+                check = Some(Self::skip_if_command(provider.as_ref())?);
+                FreshnessResult::Stale("skip_if condition not met".to_string())
             } else {
                 self.check_freshness(provider.as_ref(), &command_hash, &runtimes)?
             };
@@ -789,6 +817,7 @@ impl DepsEngine {
                         outputs,
                         depends,
                         timeout,
+                        check,
                     },
                     reason,
                 ));
@@ -817,7 +846,7 @@ impl DepsEngine {
             }
         }
 
-        let mut to_run: Vec<DepsJob> = vec![];
+        let mut pending: Vec<(DepsJob, String)> = vec![];
         for (job, reason) in candidates {
             if inactive_blocked_ids.contains(&job.id) {
                 if let Some((dependency, reason)) = job
@@ -836,7 +865,51 @@ impl DepsEngine {
                     );
                 }
                 results.push(DepsStepResult::Skipped(job.id));
-            } else if opts.dry_run {
+            } else {
+                pending.push((job, reason));
+            }
+        }
+
+        // Ask every `skip_if` that is not waiting on a dependency. A fresh answer
+        // can free the providers depending on that one to be asked too.
+        loop {
+            let pending_ids: HashSet<&str> =
+                pending.iter().map(|(job, _)| job.id.as_str()).collect();
+            let Some(index) = pending.iter().position(|(job, _)| {
+                job.check.is_some()
+                    && !job
+                        .depends
+                        .iter()
+                        .any(|dependency| pending_ids.contains(dependency.as_str()))
+            }) else {
+                break;
+            };
+            let job = &mut pending[index].0;
+            if let Some(check) = job.check.take() {
+                // Boxed to keep `mise run`, which awaits this, within its stack.
+                let freshness = Box::pin(Self::check_skip_if(
+                    &job.id,
+                    &check,
+                    job.timeout,
+                    &opts.env,
+                    &opts.env_remove,
+                ))
+                .await?;
+                if freshness.is_fresh() {
+                    let (job, _) = pending.remove(index);
+                    trace!("deps step {} is fresh, skipping", job.id);
+                    results.push(DepsStepResult::Fresh(job.id.clone()));
+                    satisfied_ids.insert(job.id);
+                }
+            }
+        }
+
+        let mut to_run: Vec<DepsJob> = vec![];
+        for (job, mut reason) in pending {
+            if opts.dry_run {
+                if job.check.is_some() {
+                    reason = "skip_if is checked after its dependencies run".to_string();
+                }
                 results.push(DepsStepResult::WouldRun(job.id, reason));
             } else {
                 to_run.push(job);
@@ -1098,6 +1171,24 @@ impl DepsEngine {
 
                     let handle = join_set.spawn(async move {
                         let id = job.id;
+                        if let Some(check) = &job.check {
+                            match Self::check_skip_if(
+                                &id,
+                                check,
+                                job.timeout,
+                                &toolset_env,
+                                &env_remove,
+                            )
+                            .await
+                            {
+                                Ok(freshness) if freshness.is_fresh() => {
+                                    let step = DepsStepResult::Fresh(id.clone());
+                                    return Ok((id, step, vec![]));
+                                }
+                                Ok(_) => {}
+                                Err(e) => return Err((id, e)),
+                            }
+                        }
                         let (stdout_prefix, stderr_prefix) = Self::deps_prefixes(&id);
                         let pr = mpr.add(&stderr_prefix);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

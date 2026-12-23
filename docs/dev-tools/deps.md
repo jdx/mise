@@ -331,12 +331,19 @@ install, and deleted packages are installed again.
 
 The command runs with the same shell, directory, environment, and `timeout` as
 `run`. Its output is discarded and it gets no stdin. A command that cannot
-start, times out, or is killed by a signal is an error. `--force` runs the
+start or times out is an error, and so is a shell that is itself killed by a
+signal. A signal that ends a process inside the command reaches mise as the
+shell's exit status. `--force` runs the
 provider without checking.
 
 With `auto = true` the check runs before every `mise run` and `mise exec`, so
 keep it fast. `--explain` and `--dry-run` run it too, so it should only look and
 not change anything.
+
+A provider with `depends` runs its check after the providers it depends on, so the
+check can rely on what they install. An interrupted check (Ctrl-C, or exit status 130) stops with an error instead of running `run`. `--explain` and `--dry-run`
+install no tools: if some are missing, mise warns that the check may answer
+differently in a real run.
 
 ## Monorepos
 

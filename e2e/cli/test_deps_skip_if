@@ -53,7 +53,12 @@ assert_fail "test -f checks.log"
 
 # The shell prompt does not run the check, so it says nothing about the provider.
 rm installed
+# Without `skip_if`, the changed source and missing output would warn.
+echo three >Gemfile.lock
+rm -rf vendor
 eval "$(mise activate bash)"
+# The first call after activation does nothing: activation already ran the hook.
+_mise_hook_prompt_command || true
 _mise_hook_prompt_command 2>prompt.log || true
 assert_not_contains_text "$(cat prompt.log)" "deps:"
 assert_fail "test -f checks.log"
@@ -71,3 +76,55 @@ run = "touch ran"
 EOF
 assert_fail "mise deps" "deps provider 'gems' skip_if failed"
 assert_fail "test -f ran"
+
+# A shell reports a check ended by Ctrl-C as 130: that is not "stale".
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+skip_if = "exit 130"
+run = "touch ran"
+EOF
+assert_fail "mise deps" "interrupted"
+assert_fail "test -f ran"
+
+# A check is asked after the providers it depends on have run.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.app]
+depends = ["base"]
+dir = "sub"
+skip_if = "test -f built"
+run = "touch built && echo app >>../order.log"
+
+[deps.base]
+skip_if = "test -d sub"
+run = "cp -r template sub && echo base >>order.log"
+EOF
+mkdir template
+assert_contains "mise deps --dry-run 2>&1" "Would install: app (skip_if is checked after its dependencies run)"
+assert_contains "mise deps 2>&1" "Installed: app"
+assert "cat order.log" $'base\napp'
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+# The dependency runs again, and the dependent then finds nothing to do.
+rm -r sub
+touch template/built
+assert_contains "mise deps 2>&1" "Installed: base"
+assert "cat order.log" $'base\napp\nbase'
+
+# `--explain` installs no tools, and says the check may differ without them.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[tools]
+dummy = "1.0.0"
+
+[deps.gems]
+skip_if = "true"
+run = "touch ran"
+EOF
+assert_contains "mise deps install gems --explain 2>&1" "some tools are not installed"
