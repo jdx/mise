@@ -1851,7 +1851,7 @@ impl Backend for NPMBackend {
             Some(before_date) => {
                 self.warn_if_package_manager_may_not_support_release_age(ctx, &installer)
                     .await;
-                self.build_transitive_release_age_args(&ctx.config, package_manager, before_date)
+                self.build_transitive_release_age_args(&ctx.config, &installer, before_date)
                     .await
             }
             None => Vec::new(),
@@ -2037,11 +2037,23 @@ impl Backend for NPMBackend {
                 self.without_own_shims(cmd)?.execute()?;
             }
             _ => {
+                // With no copy to run, bare `npm` could only be mise's shim, which would wait
+                // on the lock this install holds.
+                if installer.outside_mise.is_none() && self.is_own_installer(NpmPackageManager::Npm)
+                {
+                    eyre::bail!(
+                        "npm:{} needs an npm outside mise's shims to install it: \
+                         install node, or set npm.package_manager to aube",
+                        self.display_tool_name()
+                    );
+                }
                 let npm_args = options.npm_args().map(shell_words::split).transpose()?;
                 let allow_builds = options.allow_builds()?;
                 let allow_builds_requested = !matches!(allow_builds, AllowBuilds::None);
                 let supports_allow_scripts = allow_builds_requested
-                    && self.npm_supports_allow_scripts_flag(&ctx.config).await;
+                    && self
+                        .npm_supports_allow_scripts_flag(&ctx.config, &installer)
+                        .await;
                 if allow_builds_requested && !supports_allow_scripts {
                     warn!(
                         "allow_builds for npm:{} requires npm >= {} for per-package script approvals. mise will keep {} for this install. {}",
@@ -2357,7 +2369,10 @@ impl NPMBackend {
         if let Some(lock) = &tv.aube_lock {
             self.ensure_aube_lock_installs_archive(tv, lock.load()?, &archive)?;
         }
-        Ok(archive.to_string_lossy().into_owned())
+        // Absolute, as pnpm installing itself runs in another directory.
+        Ok(std::path::absolute(&archive)?
+            .to_string_lossy()
+            .into_owned())
     }
 
     /// The integrity `lock` pins the tool's own package to, when the graph
@@ -2648,11 +2663,11 @@ impl NPMBackend {
     async fn build_transitive_release_age_args(
         &self,
         config: &Arc<Config>,
-        package_manager: NpmPackageManager,
+        installer: &Installer,
         before_date: Timestamp,
     ) -> Vec<OsString> {
         let seconds = elapsed_seconds_ceil(before_date, process_now());
-        match package_manager {
+        match installer.package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube | NpmPackageManager::AubeCli => Vec::new(),
             NpmPackageManager::Npm => {
@@ -2660,8 +2675,10 @@ impl NPMBackend {
                 // is day-granular — which is also the fallback for older npm.
                 // Short-circuiting here lets us skip the `npm --version` probe
                 // entirely when the cutoff is <24h.
-                let supports_min_release_age =
-                    seconds >= 86400 && self.npm_supports_min_release_age_flag(config).await;
+                let supports_min_release_age = seconds >= 86400
+                    && self
+                        .npm_supports_min_release_age_flag(config, installer)
+                        .await;
                 Self::build_npm_release_age_args(before_date, seconds, supports_min_release_age)
             }
             NpmPackageManager::Bun => Self::build_bun_release_age_args(seconds),
@@ -2755,14 +2772,32 @@ impl NPMBackend {
         }
     }
 
-    async fn npm_supports_allow_scripts_flag(&self, config: &Arc<Config>) -> bool {
-        self.npm_version_is_at_least(config, NPM_ALLOW_SCRIPTS_VERSION, "--allow-scripts")
-            .await
+    async fn npm_supports_allow_scripts_flag(
+        &self,
+        config: &Arc<Config>,
+        installer: &Installer,
+    ) -> bool {
+        self.npm_version_is_at_least(
+            config,
+            installer,
+            NPM_ALLOW_SCRIPTS_VERSION,
+            "--allow-scripts",
+        )
+        .await
     }
 
-    async fn npm_supports_min_release_age_flag(&self, config: &Arc<Config>) -> bool {
-        self.npm_version_is_at_least(config, NPM_MIN_RELEASE_AGE_VERSION, "--min-release-age")
-            .await
+    async fn npm_supports_min_release_age_flag(
+        &self,
+        config: &Arc<Config>,
+        installer: &Installer,
+    ) -> bool {
+        self.npm_version_is_at_least(
+            config,
+            installer,
+            NPM_MIN_RELEASE_AGE_VERSION,
+            "--min-release-age",
+        )
+        .await
     }
 
     /// Detect whether the locally installed npm supports a version-gated flag.
@@ -2773,9 +2808,17 @@ impl NPMBackend {
     async fn npm_version_is_at_least(
         &self,
         config: &Arc<Config>,
+        installer: &Installer,
         min_version: &str,
         flag: &str,
     ) -> bool {
+        // npm installing itself runs a copy from outside mise, not the one found below.
+        if let Some((_, version)) = &installer.outside_mise {
+            return version
+                .as_deref()
+                .is_some_and(|version| semver_is_at_least(version, min_version).unwrap_or(false));
+        }
+
         // When npm is explicitly managed by mise (e.g. `mise use npm@11.10.0`),
         // pull the resolved version from the dependency ToolSet and skip the
         // subprocess entirely.

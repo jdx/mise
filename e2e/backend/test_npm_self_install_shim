@@ -47,6 +47,9 @@ case ":$PATH:" in
 *) shims=off ;;
 esac
 echo "outside-mise pnpm ran: $1, global dirs from $dirs, $cwd directory as --version, shims $shims" >&2
+case "$3" in
+*.tgz) [ -f "$3" ] && echo "outside-mise pnpm found the archive" >&2 ;;
+esac
 exit 1
 EOF
 chmod +x "$HOME/outside-mise/pnpm"
@@ -87,6 +90,18 @@ output="$(MISE_DATA_DIR=rel-data OUTSIDE_PNPM_VERSION=10.0.0 MISE_DISABLE_TOOLS=
 export output
 assert_contains 'echo "$output"' "outside-mise pnpm ran: add, global dirs from flags, same directory as --version"
 
+# And the path of the checksummed archive it downloads there is absolute too.
+cat >mise.toml <<EOF
+[tools]
+"npm:pnpm" = { version = "10.34.5", checksum = "sha512:a4ee05f2f73658255bd6a89859c065a45c28a57daefae2c893a168ee2b73168c37b91e83e57ea67654ad03f03031746430e8bce38e362e042605fb8abc80192e" }
+EOF
+status=0
+output="$(MISE_DATA_DIR=rel-data OUTSIDE_PNPM_VERSION=10.0.0 MISE_DISABLE_TOOLS=node \
+  PATH="$HOME/outside-mise:rel-bin:$node_bin:$PATH" run_with_timeout 180 mise install -f npm:pnpm@10.34.5 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside pnpm to fail the install, got $status: $output"
+export output
+assert_contains 'echo "$output"' "outside-mise pnpm found the archive"
+
 # npm installing itself runs the npm found outside mise, not a shim of it that comes first
 # in a shared directory. With another version installed, that shim would install the
 # requested one, and so wait on the lock this install holds.
@@ -117,3 +132,40 @@ output="$(PATH="$HOME/shared-bin:$HOME/outside-npm:$node_bin:$PATH" MISE_DISABLE
 [[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside npm to fail the install, got $status: $output"
 export output
 assert_contains 'echo "$output"' "outside-mise npm ran: install"
+
+# Its flags follow the version of the npm that runs, not of a shim script found first.
+cat >"$HOME/outside-npm/npm" <<'EOF'
+#!/bin/sh
+case "$1" in
+--version) echo 11.16.0 ;;
+install)
+	echo "outside-mise npm ran: $*" >&2
+	exit 1
+	;;
+*) exec "$REAL_NPM" "$@" ;;
+esac
+EOF
+rm "$HOME/shared-bin/npm"
+cat >"$HOME/shared-bin/npm" <<'EOF'
+#!/bin/sh
+# mise generated shim
+echo 10.0.0
+EOF
+chmod +x "$HOME/shared-bin/npm"
+cat >mise.toml <<EOF
+[tools]
+"npm:npm" = { version = "10.9.0", allow_builds = ["npm"] }
+EOF
+status=0
+output="$(PATH="$HOME/shared-bin:$HOME/outside-npm:$node_bin:$PATH" MISE_DISABLE_TOOLS=node run_with_timeout 180 mise install -f npm:npm@10.9.0 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside npm to fail the install, got $status: $output"
+export output
+assert_contains 'echo "$output"' "--allow-scripts"
+
+# With only a shim of npm to run, say so instead of running it.
+mise_bin="$(command -v mise)"
+status=0
+output="$(run_with_timeout 180 env PATH="$HOME/shared-bin" MISE_DISABLE_TOOLS=node "$mise_bin" install -f npm:npm@10.9.0 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the install to fail without npm, got $status: $output"
+export output
+assert_contains 'echo "$output"' "needs an npm outside mise's shims"
