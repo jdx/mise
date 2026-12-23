@@ -88,6 +88,7 @@ TOML
 : >"$DAEMON_LOG"
 MISE_TASK_RUN_AUTO_INSTALL=false mise run check
 assert_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+git checkout -q mise.toml
 
 # A shell in the worktree joins the main checkout's session when that starts
 # only daemons the worktree shares.
