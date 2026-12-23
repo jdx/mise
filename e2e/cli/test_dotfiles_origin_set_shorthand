@@ -57,6 +57,21 @@ save_relative
 mkdir -p other/backups
 cp -R older.git other/backups/setup
 assert_fail "cd other && mise bootstrap --adopt ./backups/setup --yes" "this machine is connected to backups/setup"
+assert_fail "cd other && mise dot origin set ./backups/setup --sync manual --yes" "cannot confirm that"
+assert_contains "cat '$sync_state'" '"backups/setup"'
+# Disconnecting first says it is meant to be another repository.
+assert_succeed "mise dot origin --remove"
+assert_contains "cd other && mise dot origin set ./backups/setup --sync manual --yes 2>&1" "a different setup repository"
+
+# A connection that has synced nothing cannot be confirmed either, so it keeps
+# the branch it follows.
+git init -q --bare -b main unsynced.git
+assert_succeed "mise dot origin --remove"
+assert_succeed "mise dot origin set ./unsynced.git --branch release --sync fetch-only --yes"
+sed -i.bak "s|$PWD/unsynced.git|unsynced.git|" "$sync_state" ~/.config/mise/config.local.toml
+assert_fail "mise dot origin set ./unsynced.git --sync fetch-only --yes" "cannot confirm that"
+assert_contains "cat '$sync_state'" '"release"'
+assert_succeed "mise dot origin --remove"
 
 # `~` is Git's home directory, whatever is below the current one.
 git init -q --bare -b main "$HOME/home.git"

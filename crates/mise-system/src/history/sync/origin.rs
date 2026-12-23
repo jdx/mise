@@ -159,8 +159,18 @@ async fn set_inner(
     // repository's default branch is not the one this machine follows
     let same_url = match (&status_before.origin_url, &status_before.origin_branch) {
         (Some(stored), _) if *stored == opts.url => true,
-        (Some(stored), Some(branch)) => {
-            may_be_saved_as(stored, &opts.url)? && holds_synced_history(store, &opts.url, branch)?
+        (Some(stored), Some(branch)) if may_be_saved_as(stored, &opts.url)? => {
+            // only the history can tell whether this is the connected
+            // repository, so without it neither answer may be assumed
+            let held = holds_synced_history(store, &opts.url, branch)?;
+            if !held && !status_before.disconnected {
+                bail!(
+                    "cannot confirm that {} is the repository connected as {stored}: its branch `{branch}` does not hold the history last synced. \
+                     `mise dot origin --remove` disconnects, so that it can be connected as another repository (local checkpoints are kept)",
+                    opts.url
+                );
+            }
+            held
         }
         _ => false,
     };

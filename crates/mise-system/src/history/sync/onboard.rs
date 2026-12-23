@@ -287,8 +287,14 @@ fn refuse_other_connection(store: &Store, origin: &str, branch: &str) -> Result<
         && (status.origin_branch.as_deref() != Some(branch)
             || !is_connected_to(store, url, origin, branch)?)
     {
+        // `origin set` refuses to move a path it cannot tell from the saved one
+        let moves = if super::origin::may_be_saved_as(url, origin)? {
+            String::new()
+        } else {
+            format!(", or `mise dot origin set {origin}` moves it")
+        };
         bail!(
-            "this machine is connected to {url}; `mise dot origin --remove` disconnects it, or `mise dot origin set {origin}` moves it"
+            "this machine is connected to {url}; `mise dot origin --remove` disconnects it{moves}"
         );
     }
     Ok(())
