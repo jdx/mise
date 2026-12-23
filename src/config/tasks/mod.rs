@@ -182,9 +182,11 @@ impl Config {
         let path_aliases = self.monorepo_path_aliases()?;
         Ok(ctx.map(|ctx| {
             let mut ctx = ctx.clone();
-            for hint in &mut ctx.path_hints {
-                *hint = expand_monorepo_path_alias(hint, &path_aliases);
-            }
+            ctx.path_hints = ctx
+                .path_hints
+                .iter()
+                .map(|hint| expand_monorepo_path_alias(hint, &path_aliases))
+                .collect();
             ctx
         }))
     }
@@ -227,11 +229,7 @@ impl Config {
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<Arc<BTreeMap<String, Task>>> {
-        let path_aliases = self.monorepo_path_aliases()?;
-        let mut cache_key = ctx.cloned().unwrap_or_default();
-        for hint in &mut cache_key.path_hints {
-            *hint = expand_monorepo_path_alias(hint, &path_aliases);
-        }
+        let cache_key = self.expand_path_hints(ctx)?.unwrap_or_default();
         self.tasks_cache.remove(&cache_key);
         self.tasks_with_context(ctx).await
     }
