@@ -1380,6 +1380,10 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
             && Settings::try_get().is_ok_and(|settings| settings.yes && !settings.paranoid.config())
         {
             Confirmation::Yes
+        } else if typed_consent::in_background_job(std::io::stdin()) {
+            // Reading the answer would stop this process, and a script that runs `timeout 60
+            // mise env` would wait for it without end: `timeout` leaves the foreground group.
+            Confirmation::Unavailable
         } else {
             prompt::confirm_with_all(format!(
                 "{} config files in {} are not trusted. Trust them?",
