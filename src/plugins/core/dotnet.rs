@@ -424,11 +424,24 @@ impl Backend for DotnetPlugin {
         #[cfg(not(target_os = "macos"))]
         let script_install_dir = install_dir.as_path();
 
-        // Refresh the upstream script. Each install downloads its own copy:
-        // installs run in parallel, and a shared path could be replaced by one
-        // between another's `chmod` and `exec`.
-        let script_dir = install_script_dir()?;
-        let script_path = script_dir.path().join(INSTALL_SCRIPT_NAME);
+        // Refresh the upstream script. Each install needs its own copy: installs
+        // run in parallel, and a shared path could be replaced by one between
+        // another's `chmod` and `exec`. Shared macOS installs keep it beside
+        // their staged payload, on the .NET root's filesystem.
+        let script_dir;
+        #[cfg(target_os = "macos")]
+        let script_path = match &staged {
+            Some(staged) => staged.path().with_file_name(INSTALL_SCRIPT_NAME),
+            None => {
+                script_dir = install_script_dir()?;
+                script_dir.path().join(INSTALL_SCRIPT_NAME)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let script_path = {
+            script_dir = install_script_dir()?;
+            script_dir.path().join(INSTALL_SCRIPT_NAME)
+        };
         ctx.pr
             .set_message("Downloading dotnet-install script".into());
         HTTP.download_file(install_script_url(), &script_path, Some(ctx.pr.as_ref()))
