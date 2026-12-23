@@ -276,6 +276,35 @@ project's link to global config are never followed, trusted or not; write
 global config with `-g`. A global config file that links into a dotfiles
 checkout is written through.
 
+### Nix flakes {#flakes}
+
+A local flake needs the same trust as a config: trust in the root of its Git
+worktree, or in the flake's own directory outside Git. That covers every flake
+in the worktree except one under a directory you ignored, with
+`mise trust --ignore` outside paranoid mode or with
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths).
+Where the setting matches, only changing it helps.
+
+A repository cloned into a directory ignored with `mise trust --ignore`, or any
+flake there outside Git, is a project of its own. A CI or a trusted monorepo root
+around it does not trust its flake, but `mise trust` there does, and so can a
+`mise exec` you run there, which [trusts the config it loads](#implicit-trust).
+
+Trust a worktree inherits counts here too, so a linked worktree with somebody
+else's branch is trusted when the main checkout is.
+
+A trusted flake's `shellHook` runs only when you pass `--hook`, as in
+`mise exec --flake --hook -- <command>`. It runs on your machine with your
+permissions, and mise does not ask again when it changes.
+[`mise exec` implies trust](#implicit-trust) in the config it loads, so in a
+repository with a mise config that command trusts the project and runs the hook.
+Without `--hook`, mise leaves out variables that can run code, such as
+`BASH_ENV`, and variables a mise started in the shell decides trust by, such as
+`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. Variables that belong to your own
+shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
+variables; only a hook you run can set them. The flake's programs still come
+first on `PATH`, and running one runs the flake's code. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
+
 ### Typed in a terminal
 
 Outside the commands that imply trust, typing any other mise command, such as `mise ls`

@@ -3260,7 +3260,8 @@ paranoid = ["env_files"]
   again. `.miserc.toml` files and configs under
   [`trusted_config_paths`](#trusted_config_paths) still load without it.
   Automatic trust, CI trust and `--yes` for the trust prompt are turned off, and
-  trust is not shared between worktrees or through a monorepo marker.
+  trust is not shared between worktrees or through a monorepo marker. A flake's
+  `shellHook` needs approval tied to its text.
 - `env_files`: files loaded by `env._.file`, `env._.source` and
   [`env_file`](#env_file) need approval tied to their contents.
 - `plugins`: mise refuses to install an unregistered community plugin by short

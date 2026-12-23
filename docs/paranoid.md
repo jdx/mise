@@ -98,6 +98,11 @@ in these ways:
 - A [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) entry must
   set `ref` to a full commit SHA, so that the trusted file names the content.
 - Trust is not shared between git worktrees.
+- Trusting a project does not approve its flake's `shellHook`.
+  [`mise exec --flake --hook`](/cli/exec.html) shows the hook on a terminal and
+  asks you to approve it, and asks again when its text changes, but not when a
+  script or program it calls does. Without this category, trust in the project
+  is enough to run it.
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.
 

@@ -814,6 +814,11 @@ pub static MISE_FORCE_PROGRESS: Lazy<bool> = Lazy::new(|| var_is_true("MISE_FORC
 /// Whether an AI coding agent is driving this process.
 pub static AI_AGENT: Lazy<bool> = Lazy::new(mise_agent_env::is_agent);
 
+/// Whether [`AI_AGENT`] depends on the variable `name`.
+pub fn is_agent_signal(name: &str) -> bool {
+    mise_agent_env::is_signal(name)
+}
+
 pub static PYENV_ROOT: Lazy<PathBuf> =
     Lazy::new(|| var_path("PYENV_ROOT").unwrap_or_else(|| HOME.join(".pyenv")));
 

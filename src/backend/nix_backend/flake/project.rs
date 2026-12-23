@@ -24,10 +24,12 @@ pub(super) struct Project {
 }
 
 impl Project {
+    /// `authorize` gets the source root and the directory of the selected
+    /// flake in it, before anything but directory entries is read.
     pub(super) fn discover(
         path: &Path,
         explicit_path: bool,
-        authorize: impl FnOnce(&Path) -> Result<()>,
+        authorize: impl FnOnce(&Path, &Path) -> Result<()>,
     ) -> Result<Self> {
         let start = path
             .canonicalize()
@@ -45,7 +47,7 @@ impl Project {
                 "no flake.nix in path source {}",
                 start.display()
             );
-            authorize(&start)?;
+            authorize(&start, &start)?;
             return Ok(Self::path(start));
         }
 
@@ -62,12 +64,12 @@ impl Project {
             if entry_type(&dir.join(".git"))?.is_some() {
                 let flake =
                     flake.ok_or_else(|| eyre!("no flake.nix in Git worktree {}", dir.display()))?;
-                authorize(dir)?;
+                authorize(dir, flake)?;
                 return Self::git(dir, flake);
             }
         }
         let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
-        authorize(root)?;
+        authorize(root, root)?;
         Ok(Self::path(root.to_owned()))
     }
 
@@ -224,7 +226,7 @@ mod tests {
     use std::process::Command;
 
     fn discover(path: &Path, explicit_path: bool) -> Result<Project> {
-        Project::discover(path, explicit_path, |_| Ok(()))
+        Project::discover(path, explicit_path, |_, _| Ok(()))
     }
 
     #[test]
@@ -235,8 +237,9 @@ mod tests {
         fs::create_dir(&nested)?;
         fs::write(root.join(".git"), "invalid gitfile")?;
         fs::write(nested.join("flake.nix"), "{}")?;
-        let result = Project::discover(&nested, false, |source| {
+        let result = Project::discover(&nested, false, |source, flake| {
             assert_eq!(source, root);
+            assert_eq!(flake, nested);
             Err(eyre!("trust denied"))
         });
         assert_eq!(result.err().unwrap().to_string(), "trust denied");

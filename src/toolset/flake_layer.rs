@@ -22,10 +22,140 @@ pub struct FlakeEnv {
     pub shell: String,
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
-    /// Whether the command runs the shell's hook, approved. Only then does
-    /// the layer apply variables that carry code (see
-    /// [jdix_core::is_code_bearing]). Otherwise it is data only.
+    /// Whether the command runs the shell's hook. Only then does the layer
+    /// apply variables that carry code (see [needs_hook]). Otherwise it is
+    /// data only.
     pub trusted: bool,
+}
+
+/// The directories mise keeps its config, trust records and tools under.
+/// `HOME` and `XDG_CONFIG_HOME` are in jdix's own list.
+const MISE_DIRS: &[&str] = &[
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// The variables `ci_info` detects a CI by, where mise trusts every project.
+/// Of the ones that count only together, each is here: the user's own
+/// environment may have the other.
+const CI_MARKERS: &[&str] = &[
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
+    "APPCENTER_BUILD_ID",
+    "APPVEYOR",
+    "BAMBOO_PLANKEY",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_ID",
+    "BUILD_NUMBER",
+    "CF_BUILD_ID",
+    "CI",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
+    "HUDSON_URL",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
+    "LAYERCI",
+    "MAGNUM",
+    "NETLIFY",
+    "NEVERCODE",
+    "NODE",
+    "NOW_BUILDER",
+    "PROW_JOB_ID",
+    "RENDER",
+    "RUN_ID",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
+    "STRIDER",
+    "TASK_ID",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
+];
+
+/// Variables that belong to Bash or zsh themselves: which shell it is, and the
+/// numbers it keeps. The variables of a dev shell never set them, only a hook
+/// the user runs can. Every stdenv shell sets some, so there is no warning.
+const SHELL_OWNED: &[&str] = &[
+    "BASH",
+    "BASHPID",
+    "BAUD",
+    "COLUMNS",
+    "DIRSTACKSIZE",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "HISTSIZE",
+    "KEYTIMEOUT",
+    "LINENO",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "MENUSCROLL",
+    "OPTIND",
+    "PERIOD",
+    "PPID",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SAVEHIST",
+    "SECONDS",
+    "SHELL",
+    "SHLVL",
+    "SRANDOM",
+    "TMOUT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZLE_RPROMPT_INDENT",
+];
+
+/// Whether the layer applies a variable of this name only when the command
+/// runs the shell's hook: one that carries code, or one that a mise or jdix
+/// started in the shell decides trust by. Such a mise would take
+/// `MISE_PARANOID`, `XDG_STATE_HOME` or `CI` for the user's own environment, or
+/// an AI agent for a person if the shell clears the variable that tells.
+///
+/// This is no boundary against the flake's programs: they come first on
+/// `PATH`, and whoever runs one runs the flake's code.
+pub(crate) fn needs_hook(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || MISE_DIRS.contains(&upper.as_str())
+        || CI_MARKERS.contains(&upper.as_str())
+        || mise_util::env::is_agent_signal(&upper)
+        || jdix_core::is_code_bearing(name)
 }
 
 impl FlakeEnv {
@@ -59,8 +189,16 @@ impl FlakeEnv {
             env.iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
+        let variables: EnvMap = self
+            .variables
+            .iter()
+            .filter(|(name, _)| {
+                !SHELL_OWNED.contains(&name.as_str()) && (self.trusted || !needs_hook(name))
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         let layer = jdix_env::DevShellLayer {
-            variables: &self.variables,
+            variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
@@ -178,18 +316,63 @@ mod tests {
     fn variables_that_run_code_apply_only_with_the_hook() -> Result<()> {
         let mut layer = layer();
         layer.variables.insert("BASH_ENV".into(), "/s/rc".into());
+        let settings = [
+            "MISE_PARANOID",
+            "__MISE_DIFF",
+            "__USAGE",
+            "JDIX_TRUST_DIR",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "CI",
+            "GITHUB_ACTIONS",
+            // Each half of a pair that marks a CI.
+            "JENKINS_URL",
+            "BUILD_ID",
+            "TASK_ID",
+            "RUN_ID",
+            "CLAUDECODE",
+            "REPL_ID",
+        ];
+        for name in settings {
+            layer.variables.insert(name.into(), "x".into());
+        }
         layer
             .variables
             .insert("LD_PRELOAD".into(), "/s/x.so".into());
         let mut data = EnvMap::new();
         layer.apply_variables(&mut data, &mut BTreeSet::new())?;
         assert!(!data.contains_key("BASH_ENV") && !data.contains_key("LD_PRELOAD"));
+        for name in settings {
+            assert!(!data.contains_key(name), "{name}");
+        }
         assert_eq!(data["GOROOT"], "/s/go/share/go");
         layer.trusted = true;
         let mut trusted = EnvMap::new();
         layer.apply_variables(&mut trusted, &mut BTreeSet::new())?;
         assert_eq!(trusted["BASH_ENV"], "/s/rc");
         assert_eq!(trusted["LD_PRELOAD"], "/s/x.so");
+        Ok(())
+    }
+
+    #[test]
+    fn variables_of_the_users_shell_never_apply() -> Result<()> {
+        let mut layer = layer();
+        for name in SHELL_OWNED {
+            layer.variables.insert(name.to_string(), "x".into());
+        }
+        // Names are case-sensitive in Bash and zsh.
+        layer.variables.insert("lines".into(), "3".into());
+        for trusted in [false, true] {
+            layer.trusted = trusted;
+            let mut env = map(&[("SHELL", "/bin/zsh")]);
+            layer.apply_variables(&mut env, &mut BTreeSet::new())?;
+            assert_eq!(env["SHELL"], "/bin/zsh");
+            assert_eq!(env["lines"], "3");
+            for name in SHELL_OWNED.iter().filter(|name| **name != "SHELL") {
+                assert!(!env.contains_key(*name), "{name}");
+            }
+        }
         Ok(())
     }
 }

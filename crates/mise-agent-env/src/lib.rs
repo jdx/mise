@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -110,6 +111,19 @@ pub fn is_agent() -> bool {
     detect().is_some()
 }
 
+/// Return whether detection reads the variable `name`, so that setting it could
+/// reveal or hide an agent.
+pub fn is_signal(name: &str) -> bool {
+    // Read only once the first variable of their pair is present.
+    const SECOND: [&str; 3] = ["AGENT_DISPLAY_OUT", "PAGER", "REPL_ID"];
+    let read = Cell::new(SECOND.contains(&name));
+    detect_with_env(|asked| {
+        read.set(read.get() || asked == name);
+        None
+    });
+    read.get()
+}
+
 /// Detect an agent using a caller-supplied environment lookup.
 ///
 /// This is useful for deterministic tests and for programs that already hold
@@ -202,6 +216,7 @@ where
             signal: "CURSOR_EXTENSION_HOST_ROLE",
         });
     }
+    // The second variable of each pair below is listed in `is_signal` too.
     if present("CURSOR_TRACE_ID") && equals("PAGER", "head -n 10000 | cat") {
         return Some(Detection {
             agent: Agent::Cursor,
@@ -301,6 +316,24 @@ mod tests {
             .map(|(key, value)| ((*key).to_string(), OsString::from(value)))
             .collect::<HashMap<_, _>>();
         detect_with_env(|name| values.get(name).cloned())
+    }
+
+    #[test]
+    fn knows_the_variables_it_reads() {
+        for name in [
+            "AI_AGENT",
+            "CLAUDECODE",
+            "CURSOR_TRACE_ID",
+            "PAGER",
+            "AGENT_CONTEXT_OUT",
+            "AGENT_DISPLAY_OUT",
+            "REPLIT_MODE",
+            "REPL_ID",
+            "PS1",
+        ] {
+            assert!(is_signal(name), "{name}");
+        }
+        assert!(!is_signal("PATH"));
     }
 
     #[test]
