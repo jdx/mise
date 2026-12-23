@@ -143,15 +143,19 @@ pub async fn search(query: &str) -> Vec<ToolCatalogEntry> {
         .collect()
 }
 
-/// The tools `[tool_alias]` gives a backend, e.g. `nvtop = "conda:nvtop"`.
-pub async fn alias_entries() -> Vec<ToolCatalogEntry> {
+/// Puts the tools `[tool_alias]` gives a backend, e.g. `nvtop = "conda:nvtop"`,
+/// ahead of `catalog`, in place of the registry tools whose names they take over.
+/// An alias that cannot be used is left out, but still hides the registry tool:
+/// that name installs what the alias says.
+pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalogEntry> {
     let config = match Config::get().await {
         Ok(config) => config,
         Err(err) => {
             warn!("not searching [tool_alias]: {err:#}");
-            return vec![];
+            return catalog;
         }
     };
+    catalog.retain(|tool| config.aliased_backend(&tool.id).is_none());
     let settings = Settings::get();
     let enable_tools = settings.enable_tools();
     let disable_tools = settings.disable_tools();
@@ -178,6 +182,7 @@ pub async fn alias_entries() -> Vec<ToolCatalogEntry> {
             })
         })
         .sorted_by(|a, b| a.id.cmp(&b.id))
+        .chain(catalog)
         .collect()
 }
 

@@ -107,3 +107,5 @@ assert "mise search --match-type equal nvtop" "nvtop  Alias for conda:nvtop"
 assert "mise search --match-type equal jq" "jq  Alias for github:jqlang/jq"
 assert_fail "MISE_DISABLE_TOOLS=nvtop mise search --match-type equal nvtop" "not found in registry"
 assert_fail "MISE_DISABLE_BACKENDS=conda mise search --match-type equal nvtop" "not found in registry"
+# An alias that cannot be used does not bring back the registry tool it replaced
+assert "MISE_DISABLE_BACKENDS=github mise search --match-type equal jq" "aqua:jqlang/jq  Command-line JSON processor. https://github.com/jqlang/jq"

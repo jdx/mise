@@ -90,15 +90,13 @@ impl Search {
             self.print_completions(&tools, self.complete)?;
             return Ok(());
         }
-        // First, so an alias replaces the registry tool whose name it takes over
-        let aliases = crate::tool_catalog::alias_entries().await;
         let (catalog, package_registry) = tokio::join!(
             crate::tool_catalog::search(query),
             crate::tool_catalog::search_package_registry(query, self.all),
         );
-        let tools = aliases
+        let tools = crate::tool_catalog::with_aliases(catalog)
+            .await
             .into_iter()
-            .chain(catalog)
             .chain(package_registry)
             .unique_by(|tool| tool.id.clone())
             .collect_vec();
