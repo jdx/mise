@@ -942,6 +942,11 @@ sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 
 See [upstream sources](/tasks/workspace-graph.html#upstream-sources).
 
+`mise run --affected` matches changed files against these patterns the way
+gitignore does. In a task at the monorepo root, a bare name such as `go.mod`
+also matches that name in every subdirectory. A path such as `./go.mod`, or
+`../../go.mod` from a project, names that file alone.
+
 #### Excluding sources
 
 Entries in `sources` that start with `!` are excluded, following the convention
@@ -1519,6 +1524,44 @@ installation, or tasks from another config root.
 `shell = "mise"` runs the tasks under this root with the
 [built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
 macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
+
+### `task_config.project_tools_only` {#task_config.project_tools_only}
+
+Give tasks only the tools that project config files and the task's own `tools` declare, leaving out
+those declared only in global or system config. A script that calls a tool you have globally, but the
+project doesn't declare, then fails for you as it would for someone without it:
+
+```toml [mise.toml]
+[tools]
+node = "22"
+
+[task_config]
+project_tools_only = true
+
+[tasks.build]
+run = "./build.sh" # can't use a `cargo` that only your global config declares
+```
+
+Shims, `mise x` and `mise env` inside such a task leave out the same tools and keep the ones the
+task declares. Your shell is unaffected,
+and so are tasks defined in global or system config. Daemons are not
+limited either, whether a task lists them in `daemons` or runs `mise daemons`. Local config files
+such as `mise.local.toml` count as project config, so the tools they declare stay available. An installed tool the project doesn't declare
+isn't reached through [`shims.fallback_to_installed`](/configuration/settings.html#shims.fallback_to_installed)
+or a tool's install directory left on `PATH` either.
+
+The closest project config that sets the option wins, so a config in a subdirectory can set it back to
+`false`. Setting it in global config has no effect.
+
+Only tools are limited:
+
+- Programs installed outside mise, such as `/usr/bin/git`, are still found.
+- `[env]` and settings from global config still apply.
+- A tool that needs another to run, such as an `npm:` tool needing `node`, needs the project to declare
+  that one too.
+
+To limit a single task to a list of tools, see
+[`enable_tools`](/tasks/task-configuration.html#enable-tools).
 
 ### `task_config.includes` {#task_config.includes}
 

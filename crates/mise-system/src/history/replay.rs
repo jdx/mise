@@ -618,12 +618,17 @@ async fn apply_steps(
     let mut touched = vec![];
     // deletions deepest first, then writes shallowest first: a directory is
     // emptied before the file that replaces it is written, and a directory
-    // that replaces a file exists before its files are written
+    // that replaces a file exists before its files are written. Links come
+    // last, so that what they point at is there to give them their kind
     let mut ordered: Vec<&Step> = steps.iter().filter(|step| step.action.mutates()).collect();
     ordered.sort_by(|a, b| {
-        let rank = |step: &Step| matches!(step.action, Action::Write { .. });
+        let rank = |step: &Step| match &step.action {
+            Action::Write { mode, .. } if mode == "120000" => 2,
+            Action::Write { .. } => 1,
+            _ => 0,
+        };
         rank(a).cmp(&rank(b)).then_with(|| {
-            if rank(a) {
+            if rank(a) > 0 {
                 a.path.cmp(&b.path)
             } else {
                 b.path
@@ -795,7 +800,40 @@ async fn apply_steps(
             scope.with_operation(|op| op.affected.push(affected.clone()));
         }
     }
+    // a link may point at a directory recreated above, or at another link
+    retype_links(&touched)?;
     Ok(touched)
+}
+
+/// Gives the links among `paths` the kind of what they now point at. Windows
+/// decides between a file and a directory link when the link is created.
+pub(crate) fn retype_links(paths: &[PathBuf]) -> Result<()> {
+    // one link may lead through another that only now gets its kind, so go
+    // again while anything changes
+    for _ in paths {
+        let mut changed = false;
+        for path in paths {
+            if file::symlink_needs_retype(path) {
+                // the link is removed and created again: journaled like any
+                // write, so recovery can put it back
+                let pending =
+                    journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
+                let target = std::fs::read_link(path).ok();
+                let retyped = file::retype_symlink(path);
+                // a failure that left the same link is finished with too; anything else
+                // found here is not this write's result, so it stays pending
+                if retyped.is_ok() || std::fs::read_link(path).ok() == target {
+                    journal::commit_changes(pending);
+                }
+                retyped?;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// What replacing or removing `dir` would take with it beyond the plan.
@@ -960,7 +998,8 @@ fn current_object(repo: &HistoryRepo, path: &Path) -> Result<Option<(String, Str
     };
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(path)?;
-        let oid = repo.transient_blob_id(target.to_string_lossy().as_bytes())?;
+        // the spelling history stores: `/` separators on every platform
+        let oid = repo.transient_blob_id(&crate::history::shadow::path_bytes(&target))?;
         return Ok(Some(("120000".into(), oid)));
     }
     if meta.is_dir() {
@@ -1929,7 +1968,7 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     if mode == "040000" {
         // a directory replaces a file or link; its files are their own steps
         if path.is_symlink() || path.is_file() {
-            std::fs::remove_file(path)?;
+            remove_file_or_link(path)?;
         }
         file::create_dir_all(path)?;
         // its own recorded mode, now, not once a child is written
@@ -1942,13 +1981,18 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     }
     let bytes = repo.cat_object(oid)?;
     if path.is_dir() && !path.is_symlink() {
+        if mode == "120000" {
+            // Windows may refuse the link: find out while the directory is still there
+            let target = String::from_utf8_lossy(&bytes);
+            file::check_symlink_creation(Path::new(target.as_ref()), path)?;
+        }
         std::fs::remove_dir_all(path)?;
-    } else if path.is_symlink() || (mode == "120000" && path.exists()) {
-        std::fs::remove_file(path)?;
+    } else if path.is_symlink() && mode != "120000" {
+        remove_file_or_link(path)?;
     }
     if mode == "120000" {
         let target = String::from_utf8_lossy(&bytes).to_string();
-        file::make_symlink(Path::new(&target), path)?;
+        file::replace_symlink(Path::new(&target), path)?;
         return Ok(());
     }
     #[cfg(unix)]
@@ -2053,9 +2097,19 @@ pub(crate) fn write_path_with_mode(
     write_object(repo, &step, mode, oid)
 }
 
+/// Removes a file or a link. Windows refuses `remove_file` for a directory link.
+fn remove_file_or_link(path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        file::remove_symlink_or_junction(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn remove(path: &Path) -> Result<()> {
     if path.is_symlink() || path.is_file() {
-        std::fs::remove_file(path)?;
+        remove_file_or_link(path)?;
     } else if path.is_dir() {
         std::fs::remove_dir_all(path)?;
     }

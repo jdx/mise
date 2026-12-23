@@ -1064,10 +1064,8 @@ impl EnvView {
             return self.clone();
         }
         let overlay = async {
-            let ts = ctx
-                .build_toolset_for_task(config, task, task_cf, &[])
-                .await?;
-            ctx.config_env_for_source(config, task, &ts, skip_scripts)
+            let (all, own) = ctx.source_toolsets(config, task, task_cf).await?;
+            ctx.config_env_for_source(config, task, &all, &own, skip_scripts)
                 .await
         };
         match overlay.await {

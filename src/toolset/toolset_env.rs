@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -41,6 +41,16 @@ fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `path` is a `node_modules/.bin` of the package `cwd` is in: what a package
+/// manager adds for the lifecycle scripts it runs while installing a tool. (#16946)
+fn is_own_package_bin(path: &Path, cwd: &Path) -> bool {
+    path.ends_with("node_modules/.bin")
+        && path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|root| cwd.starts_with(root))
+}
+
 /// The part of `Toolset::env_with_path`'s PATH that does not depend on any tool:
 /// the `_.path` entries and the inherited PATH. For looking up a command before
 /// tools are installed, without running anything that may expect them.
@@ -56,6 +66,22 @@ pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
 }
 
 impl Toolset {
+    /// The inherited PATH the toolset's own entries go in front of. A project-only toolset
+    /// takes every install dir out of it: one kept from a saved environment would still offer
+    /// a tool the project does not declare.
+    fn inherited_path(&self) -> Vec<PathBuf> {
+        let mut path = pristine_path_without_install_dirs();
+        if self.project_tools_only {
+            let install_dirs = crate::path_env::mise_install_dirs();
+            let cwd = env::current_dir().ok();
+            path.retain(|p| {
+                !crate::path_env::is_mise_install_path(p, &install_dirs)
+                    || cwd.as_deref().is_some_and(|cwd| is_own_package_bin(p, cwd))
+            });
+        }
+        path
+    }
+
     /// A flake layer depends on a capture the env cache does not key on.
     fn env_cache_enabled(&self) -> bool {
         CachedEnv::is_enabled() && self.flake.is_none()
@@ -79,7 +105,7 @@ impl Toolset {
     /// already puts tool paths ahead of it, and a shared directory such as
     /// `~/.local/bin` must not be reordered.
     fn child_path_env(&self, paths: impl IntoIterator<Item = PathBuf>) -> PathEnv {
-        let mut pristine = pristine_path_without_install_dirs();
+        let mut pristine = self.inherited_path();
         let mut shim_farms = Vec::new();
         let mut shim_boundary = None;
         let mut inserted_farms = Vec::new();
@@ -361,7 +387,7 @@ impl Toolset {
         // The inherited PATH goes through `from_iter`, which keeps it behind the directories added
         // below; only the command-wrapper directory is dropped from every source.
         let mut path_env = PathEnv::from_iter(
-            pristine_path_without_install_dirs()
+            self.inherited_path()
                 .into_iter()
                 .filter(|p| !file::is_command_wrapper_dir(p)),
         );
@@ -464,7 +490,7 @@ impl Toolset {
             trace!("env_cache: using cached environment with split paths");
             let mut env = cached.env;
             // Reconstruct PATH from cached paths
-            let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+            let mut path_env = PathEnv::from_iter(self.inherited_path());
             for p in cached.user_paths.iter().chain(cached.tool_paths.iter()) {
                 path_env.add(p.clone());
             }
@@ -487,7 +513,7 @@ impl Toolset {
             .await?;
 
         // Build PATH
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
         for p in user_paths.iter().chain(tool_paths.iter()) {
             path_env.add(p.clone());
         }
@@ -673,10 +699,16 @@ impl Toolset {
             "env hook trust".to_string(),
             format!("{cwd_trust} {hook_root:?}"),
         );
+        // A project-only toolset filters the inherited PATH even when it selects the same
+        // tools, and `_.path` entries made from that PATH are cached.
+        let project_tools_only = self
+            .project_tools_only
+            .then(|| ("project tools only".to_string(), String::new()));
         let tool_versions: Vec<(String, String)> = tool_versions
             .into_iter()
             .chain(project_trust)
             .chain([hook_trust])
+            .chain(project_tools_only)
             .collect();
 
         // Get settings hash
@@ -821,7 +853,7 @@ impl Toolset {
             tera_env.remove(key);
         }
         tera_env.extend(env.clone());
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
             path_env.add(p);
@@ -976,5 +1008,24 @@ impl Toolset {
             .into_iter()
             .map(|(k, (v, _))| (k, v))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_package_being_installed_keeps_its_bins() {
+        let bins = Path::new("/installs/npm-a/1/node_modules/.bin");
+        assert!(is_own_package_bin(
+            bins,
+            Path::new("/installs/npm-a/1/node_modules/dep")
+        ));
+        assert!(!is_own_package_bin(bins, Path::new("/project")));
+        assert!(!is_own_package_bin(
+            Path::new("/installs/tiny/1/bin"),
+            Path::new("/installs/tiny/1")
+        ));
     }
 }

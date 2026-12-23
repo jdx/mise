@@ -24,7 +24,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 ## Tasks
 
 - [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (115 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
-- [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (19 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
+- [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (20 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
 - [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (57 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
 - [`monorepo`](https://mise.jdx.dev/configuration/reference/monorepo.md): configuration for monorepo task discovery (16 keys). Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)
 - [`monorepo_root`](https://mise.jdx.dev/configuration/reference/monorepo_root.md): marks this config as a monorepo root for task path syntax. Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)

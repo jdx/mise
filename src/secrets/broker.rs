@@ -141,6 +141,8 @@ struct OpenKey {
     toolset: Option<PathBuf>,
     /// the task's `mise_env`, which selects that hierarchy's files
     mise_env: Option<String>,
+    /// that task's own `tools`, which its source's environment can depend on
+    tools: Option<String>,
 }
 
 pub(crate) struct SourceMemo {
@@ -634,6 +636,7 @@ impl SecretBroker {
                 .flatten()
                 .or_else(|| redirected.as_ref().map(|(dir, _)| dir.clone())),
             mise_env: task.mise_env().map(String::from),
+            tools: own_config.then(|| format!("{:?}", task.tools)),
         };
         let cell = self.opened.entry(key).or_default().clone();
         let opened = cell
@@ -649,12 +652,13 @@ impl SecretBroker {
                 };
                 let ts: &Toolset = if own_config {
                     let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
-                    owned = ctx
-                        .build_toolset_for_task(config, task, task_cf, &[])
+                    let (all, own) = ctx
+                        .source_toolsets(config, task, task_cf)
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
+                    owned = all;
                     config_env = ctx
-                        .config_env_for_source(config, task, &owned, false)
+                        .config_env_for_source(config, task, &owned, &own, false)
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     &owned

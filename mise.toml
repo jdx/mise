@@ -91,9 +91,11 @@ automerge = true
 # release age, then every other crate, a breaking requirement on its own. Each
 # group raises a requirement when a release needs it and also updates its
 # crates within their requirements, including the ones only Cargo.lock holds.
+#
+# rattler alone has no `bump`: its breaking releases need a newer Rust than
+# mise's MSRV, so it stays within its requirements until the MSRV can move.
 [upgrade_prs.groups.cargo-rattler]
 cargo = ["rattler", "rattler_*"]
-bump = true
 automerge = true
 
 [upgrade_prs.groups.cargo-sigstore]
@@ -138,12 +140,8 @@ github-actions = ["*"]
 bump = true
 breaking = "separate"
 age_exclude = ["jdx/workflows"]
-# Held, as the earlier update policy held them. link-discussions is pinned to
-# a commit no release tag names, which arbitre cannot verify.
-exclude_packages = [
-  "taiki-e/install-action",
-  "jdx/workflows/.github/workflows/link-discussions.yml",
-]
+# Held, as the earlier update policy held it.
+exclude_packages = ["taiki-e/install-action"]
 automerge = true
 
 # Fedora stays on its major until the release builders are tested on the next.

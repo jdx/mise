@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# `mise daemons start` in a task limited by project_tools_only still finds a
+# pitchfork that only the global config declares, and the daemons are not limited
+export MISE_EXPERIMENTAL=1
+
+# Exercise this exact release even during the default release-age delay.
+mise install pitchfork@2.25.0 --minimum-release-age 0s
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+export PITCHFORK_PROXY_ENABLE=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR" "$MISE_CONFIG_DIR"
+cat <<TOML >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+pitchfork = "2.25.0"
+TOML
+trap '"$(mise which pitchfork)" supervisor stop >/dev/null 2>&1 || true' EXIT
+
+mkdir project && cd project || exit 1
+cat <<'TOML' >mise.toml
+[task_config]
+project_tools_only = true
+
+[daemons.svc]
+run = "echo \"marker=${__MISE_PROJECT_TOOLS_ONLY:-unset}\" >marker.txt; exec sleep 300"
+ready_delay = 0
+
+[tasks.services]
+run = "mise daemons start svc"
+TOML
+
+assert_succeed "mise run services"
+sleep 1
+assert "cat marker.txt" "marker=unset"
+assert_succeed "mise daemons stop svc"

@@ -35,7 +35,7 @@ use hashing::{
 };
 pub(crate) use matcher::{
     SourceMatcher, build_output_matcher, build_source_matcher, is_output, is_source,
-    lexical_normalize, output_glob_patterns, parent_dir_pops_glob,
+    lexical_normalize, names_one_place, output_glob_patterns, parent_dir_pops_glob,
 };
 use outputs::{compute_output_hash, get_last_modified, output_existing_hash, outputs_hash_path};
 pub(crate) use pruner::DirPruner;

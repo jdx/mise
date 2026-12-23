@@ -8,7 +8,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
 use crate::tera::contains_template_syntax;
-use crate::toolset::{Toolset, ToolsetBuilder};
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
@@ -136,6 +136,10 @@ impl Task {
         let ts = Arc::new(
             ToolsetBuilder::new()
                 .with_config_files(files)
+                .with_project_tools_only(match self.global {
+                    true => ProjectToolsOnly::Off,
+                    false => ProjectToolsOnly::FromConfig,
+                })
                 .build(config)
                 .await?,
         );
