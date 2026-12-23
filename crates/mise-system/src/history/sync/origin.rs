@@ -21,6 +21,9 @@ use mise_util::file::display_path;
 
 pub struct SetOptions {
     pub url: String,
+    /// What was typed for a local path that `url` holds as absolute. A
+    /// connection saved under that spelling is this same repository.
+    pub typed_path: Option<String>,
     /// The branch asked for; `None` takes the repository's own default branch.
     pub branch: Option<String>,
     pub mode: SyncMode,
@@ -104,10 +107,13 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let connected = (!status_before.disconnected
-        && status_before.origin_url.as_deref() == Some(opts.url.as_str()))
-    .then_some(status_before.origin_branch.as_deref())
-    .flatten();
+    let same_url = status_before
+        .origin_url
+        .as_ref()
+        .is_some_and(|stored| *stored == opts.url || opts.typed_path.as_ref() == Some(stored));
+    let connected = (!status_before.disconnected && same_url)
+        .then_some(status_before.origin_branch.as_deref())
+        .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
     if !crate::history::convert::fetch(store, &remote, &branch, false)? {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
@@ -122,8 +128,7 @@ async fn set_inner(
     run::capture_now(store, tracked);
     let shared = share::current(repo, tracked)?;
     let connected_before = status_before.origin_url.is_some();
-    let same_origin = status_before.origin_url.as_deref() == Some(opts.url.as_str())
-        && status_before.origin_branch.as_deref() == Some(branch.as_str());
+    let same_origin = same_url && status_before.origin_branch.as_deref() == Some(branch.as_str());
     miseprintln!("Every committed tracked-file version is eligible for origin synchronization.");
     // disclosure
     miseprintln!("Setup repository: {} (branch {})", opts.url, branch);

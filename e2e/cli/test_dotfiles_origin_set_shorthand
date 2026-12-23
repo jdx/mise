@@ -26,3 +26,16 @@ assert_succeed "mise dot origin set ./local.git --sync manual --yes"
 assert_contains "mise dot origin" "$PWD/local.git (branch main)"
 mkdir elsewhere
 assert_succeed "cd elsewhere && mise dot sync"
+
+# A connection saved with the relative path, as mise used to, is the same one.
+sync_state="$(find "$HOME" -name sync.json)"
+sed -i.bak "s|$PWD/local.git|./local.git|" "$sync_state" ~/.config/mise/config.local.toml
+assert_contains "mise dot origin" "./local.git (branch main)"
+assert_not_contains "mise dot origin set ./local.git --sync manual --yes 2>&1" "a different setup repository"
+assert_contains "mise dot origin" "$PWD/local.git (branch main)"
+
+# A `:` after a `/` is part of a path, not a `host:path` address.
+git init -q --bare -b main "$PWD/re:po.git"
+assert_succeed "mise dot origin set ./re:po.git --sync manual --yes"
+assert_contains "mise dot origin" "$PWD/re:po.git (branch main)"
+assert_succeed "cd elsewhere && mise dot sync"
