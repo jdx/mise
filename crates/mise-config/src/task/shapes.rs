@@ -202,10 +202,10 @@ pub struct TaskDependencyTable {
 pub enum TaskDaemonsDecl {
     /// true requires every daemon declared in [daemons]
     All(bool),
-    /// name of a daemon declared in [daemons]
-    One(String),
-    /// names of daemons declared in [daemons]
-    Many(Vec<String>),
+    /// a daemon declared in [daemons]
+    One(crate::task::TaskDaemon),
+    /// daemons declared in [daemons]
+    Many(Vec<crate::task::TaskDaemon>),
 }
 
 /// files or directories this task creates; compared with `sources` to skip the task when it is up to date

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A small Git flake on the nixpkgs revision mise pins for Nix packages, so
-# every output except devShells.local is in the signed cache. The narHash is
-# the one mise pins for that revision.
+# every output except devShells.local and packages.proj is in the signed
+# cache. The narHash is the one mise pins for that revision.
 require_cmd git
 git init -q
 cat >flake.nix <<'NIX'
@@ -13,6 +13,7 @@ cat >flake.nix <<'NIX'
       packages.x86_64-linux = {
         default = pkgs.hello;
         tool = pkgs.jq;
+        proj = pkgs.writeShellScriptBin "proj" "echo proj";
       };
       apps.x86_64-linux = {
         default = { type = "app"; program = "${pkgs.hello}/bin/hello"; };

@@ -2678,6 +2678,55 @@ end"##,
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_records_uninstall_steps_without_evaluating_them() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        // Modeled on docker/tap/sbx: two steps under one path guard, which
+        // install steps refuse, do not matter for steps mise never runs.
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.invalid/widget.dmg"
+  uninstall_preflight_steps do
+    if_path_exists "#{version}/Widget.app/Contents/MacOS/widget", base: :caskroom_path do
+      symlink ".", ".user-home", source_base: :home, overwrite: true
+      run "/bin/sh", args: ["-c", "true"], writable_base: :home, network_access: true
+    end
+  end
+  uninstall_postflight_steps do
+    mkdir_p "widget"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let _: Cask = serde_json::from_str(&output)?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        assert_eq!(
+            metadata["artifacts"],
+            serde_json::json!([
+                {"uninstall_preflight_steps": null},
+                {"uninstall_postflight_steps": null}
+            ])
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn extracts_cask_zap_not_required_and_zap_directives() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -3049,6 +3098,12 @@ end
             return Ok(());
         };
         let source = r#"
+require "language/java"
+require "language/node"
+require "language/perl"
+require "language/php"
+require "language/python"
+
 class Widget < Formula
   include Language::Python::Virtualenv
   include Language::Python::Shebang
