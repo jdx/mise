@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# A linked worktree inside its main checkout inherits that checkout's config, but
+# not its daemons, which hold its data, unless they set `main_checkout = true`.
+
+export MISE_OFFLINE=1
+export DAEMON_LOG="$PWD/pitchfork.log"
+: >"$DAEMON_LOG"
+cat >~/bin/pitchfork <<'SH'
+#!/usr/bin/env bash
+printf 'cwd=%s args=%s\n' "$PWD" "$*" >>"$DAEMON_LOG"
+case "$1" in
+  usage) echo 'cmd config help="External files" {' ;;
+  schema) echo '{"$defs":{"PitchforkTomlDaemon":{"properties":{"run":{"$ref":"#/$defs/RunCommand"}}},"RunCommand":{"anyOf":[{"type":"string"},{"type":"array"}]}}}' ;;
+  status) printf '{"status":"stopped"}\n' ;;
+  supervisor) printf '{"status":"down"}\n' ;;
+  project) echo '[]' ;;
+esac
+SH
+chmod u+x ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+mkdir -p "$HOME/shop"
+cd "$HOME/shop" || exit 1
+git init -q -b main
+git commit -qm empty --allow-empty
+# A branch from before the project declared any daemon.
+git branch old
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[env]
+INHERITED = "yes"
+[daemons_settings]
+namespace = "shop"
+[daemons.db]
+run = "sleep 30"
+port = { auto = true, base = 25000 }
+[daemons.cache]
+run = "sleep 30"
+port = { auto = true, base = 4000 }
+main_checkout = true
+[daemon_groups]
+data = ["db"]
+default = ["data", "cache"]
+[tasks.migrate]
+daemons = ["db"]
+run = "true"
+TOML
+main_root=$(pwd -P)
+git worktree add -q .claude/worktrees/old old
+
+assert_contains "mise env -s bash" "DB_PORT=25000"
+mise daemons start
+main_conf="$(jq -r --arg root "$main_root" 'select(.root == $root) | input_filename' "$MISE_STATE_DIR"/daemons/*/state.json)"
+main_conf="${main_conf%/state.json}/pitchfork.toml"
+assert_contains "cat '$main_conf'" "daemons.db"
+
+cd .claude/worktrees/old || exit 1
+# Everything but the daemon is inherited.
+assert_contains "mise env -s bash" "INHERITED=yes"
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_not_contains "mise env -s bash" "DB_PORT"
+assert "mise daemons ls --json | jq -r '.[].name'" "cache"
+
+# A start reaches the shared daemon only, and leaves the main checkout's
+# registration whole.
+: >"$DAEMON_LOG"
+mise daemons start
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+assert_not_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/db"
+assert_contains "cat '$main_conf'" "daemons.db"
+assert_fail "mise daemons start db" "db"
+
+# A task of the worktree's own cannot reach the skipped daemon.
+cat >mise.local.toml <<'TOML'
+[tasks.test]
+daemons = ["db"]
+run = "true"
+TOML
+mise trust -q mise.local.toml
+assert_fail "mise run test" "inherits it only with main_checkout = true"
+# An inherited task runs in the main checkout, against its daemons.
+mise run migrate
+rm mise.local.toml
+
+# A config above the main checkout is not the main checkout's.
+printf '[daemons.mail]\nrun = "sleep 30"\n' >"$HOME/mise.toml"
+mise trust -q "$HOME/mise.toml"
+assert_contains "mise daemons ls --json | jq -r '.[].name'" "mail"
+
+# It gets that daemon's variables too, with or without a config in the worktree.
+rm "$HOME/mise.toml"
+cat >>"$main_root/mise.toml" <<'TOML'
+[tasks.port]
+daemons = ["db"]
+run = "echo port=$DB_PORT"
+TOML
+assert_contains "mise run port" "port=25000"
+printf '[env]\nOWN = "1"\n' >mise.toml
+mise trust -q mise.toml
+assert_contains "mise run port" "port=25000"
+
+# A task made to run in the worktree cannot start or reach the main checkout's daemon.
+cat >>"$main_root/mise.toml" <<'TOML'
+[tasks.here]
+dir = "{{cwd}}"
+daemons = ["db"]
+run = "echo here-port=$DB_PORT"
+TOML
+: >"$DAEMON_LOG"
+assert_fail "mise run here" "inherits it only with main_checkout = true"
+assert_not_contains "cat '$DAEMON_LOG'" "shop/db"
+
+# The daemon can be declared above the config that declares the task, and brings
+# its tool with it.
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.tooled]
+preset = "redis"
+tool = "dummy"
+version = "1"
+TOML
+mkdir -p "$main_root/apps"
+cat >"$main_root/apps/mise.toml" <<'TOML'
+[tasks.apps]
+daemons = ["db", "tooled"]
+run = "echo port=$DB_PORT && dummy"
+TOML
+mise trust -q "$main_root/apps/mise.toml"
+git -C "$main_root" worktree add -q apps/wt
+cd "$main_root/apps/wt" || exit 1
+assert_contains "mise run apps" "port=25000"
+assert_contains "mise run apps" "This is Dummy"
+
+# An inherited task run below a worktree that declares the daemon itself gets that
+# daemon's variables, the same one it starts.
+printf '[daemons.db]\nrun = "sleep 30"\nport = 26000\n' >mise.local.toml
+mise trust -q mise.local.toml
+mkdir -p sub
+cd sub || exit 1
+assert_contains "mise run here" "here-port=26000"
+cd .. || exit 1
+
+# The same for a task sent into such a directory from a worktree with no config.
+cat >>"$main_root/mise.toml" <<'TOML'
+[tasks.below]
+dir = "{{cwd}}/sub"
+daemons = ["db"]
+run = "echo below-port=$DB_PORT wt=$FROM_WT"
+TOML
+git -C "$main_root" worktree add -q "$main_root/.claude/worktrees/bare"
+cd "$main_root/.claude/worktrees/bare" || exit 1
+mkdir sub
+printf '[vars]\nlabel = "sub"\n[env]\nFROM_WT = "{{ vars.label }}"\n[daemons.db]\nrun = "sleep 30"\nport = 27000\n' >sub/mise.local.toml
+mise trust -q sub/mise.local.toml
+assert_contains "mise run below" "below-port=27000 wt=sub"
+cd "$main_root/apps/wt" || exit 1
+
+# An inherited file task runs in the main checkout, so it gets the variables of the
+# daemons there, not of the ones this worktree declares.
+mkdir -p "$main_root/mise-tasks"
+cat >"$main_root/mise-tasks/dbfile" <<'SH'
+#!/usr/bin/env bash
+#MISE daemons=["db"]
+echo file-port=$DB_PORT
+SH
+chmod +x "$main_root/mise-tasks/dbfile"
+assert_contains "mise run dbfile" "file-port=25000"
+# Config env still overrides the variables a daemon exports.
+printf '[env]\nDB_PORT = "31000"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+assert_contains "mise run dbfile" "file-port=31000"
+# So do the vars it refers to.
+printf '[vars]\nport = "32000"\n[env]\nDB_PORT = "{{ vars.port }}"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+assert_contains "mise run dbfile" "file-port=32000"
+
+# Its daemons' tools render with the vars and env of where they are declared.
+cat >"$main_root/mise.local.toml" <<'TOML'
+[vars]
+dv = "1.0.0"
+[env]
+TV = "1.0.0"
+[tools]
+dummy = "{{ vars.dv }}"
+tiny = "{{ env.TV }}"
+[daemons.byvar]
+preset = "redis"
+tool = "dummy"
+version = "1.0.0"
+port = 28001
+[daemons.byenv]
+preset = "redis"
+tool = "tiny"
+version = "1.0.0"
+port = 28002
+[tasks.templated]
+daemons = ["byvar", "byenv"]
+run = "true"
+TOML
+mise trust -q "$main_root/mise.local.toml"
+cd "$main_root/.claude/worktrees/bare" || exit 1
+printf '[vars]\ndv = "2.0.0"\n[env]\nTV = "2.0.0"\n' >mise.local.toml
+mise trust -q mise.local.toml
+# Without the task installing its own tools, which are the worktree's.
+MISE_TASK_RUN_AUTO_INSTALL=0 mise run templated
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/tiny/2.0.0"
+# Reading the declarations of another directory runs none of its env scripts.
+printf 'echo run >>"%s/script.log"\n' "$HOME" >"$main_root/count.sh"
+printf '[env]\n_.source = "count.sh"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+rm -f "$HOME/script.log"
+mise run dbfile
+# It was 9 when each view ran them as it was made.
+assert_succeed "test \$(wc -l <'$HOME/script.log') -le 5"
+rm mise.local.toml "$main_root/mise.local.toml"
+cd "$main_root/apps/wt" || exit 1
+
+# The secrets source is read from the same configs as the env.
+mkdir -p "$HOME/bin"
+printf '#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' "$TEST_ROOT/helpers/scripts/fnox_stub.py" >"$HOME/bin/fnox"
+chmod +x "$HOME/bin/fnox"
+export FNOX_STUB_LOG="$HOME/fnox-calls.jsonl"
+printf '[env]\nONLY_MAIN = "1"\n[secrets.fnox]\nprofile = "maincheckout"\n' >"$main_root/mise.local.toml"
+mise trust -q "$main_root/mise.local.toml"
+cp mise.local.toml "$HOME/wt-local.toml"
+printf '[env]\nONLY_WT = "1"\n[secrets.fnox]\nprofile = "worktree"\n' >>mise.local.toml
+mise trust -q mise.local.toml
+printf '#!/usr/bin/env bash\n#MISE daemons=["db"]\n#MISE secrets=["DEPLOY_KEY"]\necho secret-port=$DB_PORT\n' >"$main_root/mise-tasks/dbsecret"
+chmod +x "$main_root/mise-tasks/dbsecret"
+assert_contains "PATH=\"$HOME/bin:\$PATH\" mise run dbsecret </dev/null" "secret-port=25000"
+assert_contains "cat $FNOX_STUB_LOG" "maincheckout"
+assert_not_contains "cat $FNOX_STUB_LOG" '"worktree"'
+# And fnox sees that env, not the worktree's.
+assert_contains "cat $FNOX_STUB_LOG" '"ONLY_MAIN"'
+assert_not_contains "cat $FNOX_STUB_LOG" '"ONLY_WT"'
+cp "$HOME/wt-local.toml" mise.local.toml
+mise trust -q mise.local.toml
+rm "$main_root/mise.local.toml"
+# A worktree with no config of its own is no different.
+cd "$main_root/.claude/worktrees/bare" || exit 1
+assert_contains "mise run dbfile" "file-port=25000"
+cd "$main_root/apps/wt" || exit 1
+
+# The worktree's own task keeps its own daemons wherever it runs.
+cat >mise.local.toml <<TOML
+[daemons.mine]
+run = "sleep 30"
+[tasks.elsewhere]
+dir = "$main_root/.claude/worktrees/old"
+daemons = ["mine"]
+run = "true"
+TOML
+mise trust -q mise.local.toml
+assert_succeed "mise run elsewhere"
+
+# A monorepo task in the worktree takes no tools from a daemon left out of it.
+export MISE_EXPERIMENTAL=1
+mkdir -p "$HOME/mono/apps"
+cd "$HOME/mono" || exit 1
+git init -q -b main
+printf 'monorepo_root = true\n[monorepo]\nconfig_roots = ["apps"]\n' >mise.toml
+printf '[tasks.tool]\nrun = "command -v dummy || echo nodummy"\n' >apps/mise.toml
+git add .
+git commit -qm monorepo
+git worktree add -q .claude/worktrees/old -b old
+cat >>mise.toml <<'TOML'
+[daemons.tooled]
+preset = "redis"
+tool = "dummy"
+version = "1"
+TOML
+mise trust -q mise.toml
+mise trust -q apps/mise.toml
+assert_contains "mise run //apps:tool" "bin/dummy"
+cd .claude/worktrees/old || exit 1
+mise trust -q mise.toml
+mise trust -q apps/mise.toml
+assert "mise run //apps:tool" "nodummy"

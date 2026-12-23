@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+
+# Config roots that inherit one namespace must all start, run in their own
+# directories and answer at the URLs mise prints. Needs a pitchfork with
+# `config add --label`.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  echo "Skipping: set MISE_TEST_PITCHFORK to a pitchfork with 'config add --label'"
+  exit 0
+fi
+if ! "$MISE_TEST_PITCHFORK" config add --help 2>&1 | grep -q -- '--label'; then
+  echo "Skipping: $MISE_TEST_PITCHFORK has no 'config add --label'"
+  exit 0
+fi
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+# Unix socket paths are short; see test_daemons_project_label_slow.
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pfc"
+export PITCHFORK_INTERVAL=500ms
+export PITCHFORK_PROXY_ENABLE=true
+export PITCHFORK_PROXY_HTTPS=false
+export PITCHFORK_PROXY_DNS=false
+export PITCHFORK_PROXY_SYNC_HOSTS=false
+export PITCHFORK_PROXY_AUTO_TRUST=false
+export PITCHFORK_PROXY_TLD=localhost
+PITCHFORK_PROXY_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+export PITCHFORK_PROXY_PORT
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+PITCHFORK_MISE_BIN="$(command -v mise)" pitchfork supervisor start
+
+# The checkout is not named after the namespace, so the URL host can only come
+# from the registration.
+mkdir -p mono/apps/api mono/apps/web
+cd mono
+git init -q
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["apps/*"]
+
+[settings]
+experimental = true
+
+[tools]
+pitchfork = "system"
+
+[daemons_settings]
+namespace = "shop"
+TOML
+port=43200
+for app in api web; do
+  cat >"apps/$app/mise.toml" <<TOML
+[daemons.$app]
+run = "exec python3 -m http.server \$PORT --bind 127.0.0.1"
+port = { auto = true, base = $port }
+TOML
+  printf '%s\n' "$app" >"apps/$app/proof"
+  port=$((port + 100))
+done
+mise trust -a -q
+
+for app in api web; do
+  (
+    cd "apps/$app"
+    mise daemons start "$app"
+    url=$(mise daemons urls --json | jq -r ".[] | select(.name == \"$app\") | .url")
+    assert "echo '$url'" "http://$app.shop.localhost:$PITCHFORK_PROXY_PORT"
+    hostport=${url#http://}
+    status=000
+    for _ in $(seq 20); do
+      status=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 30 --resolve "$hostport:127.0.0.1" "$url/proof") || status=000
+      [[ $status == 200 ]] && break
+      sleep 1
+    done
+    assert "echo $status" "200"
+    # Served from the app's own directory, not the registered one.
+    assert "curl --noproxy '*' -fsS --max-time 30 --resolve '$hostport:127.0.0.1' '$url/proof'" "$app"
+  )
+done
+
+# Upgrading: a registration made at an app's own directory, as older mise made
+# it, has to move to the declaring directory. A pitchfork that cannot move a
+# namespace must leave the app startable.
+mkdir -p ../upgrade/app
+cd ../upgrade
+git init -q
+cat >app/mise.toml <<'TOML'
+[settings]
+experimental = true
+
+[tools]
+pitchfork = "system"
+
+[daemons_settings]
+namespace = "moved"
+
+[daemons.app]
+run = "exec sleep 600"
+TOML
+mise trust -a -q
+(cd app && mise daemons start app)
+
+sed -i.bak '/^\[daemons_settings\]/,/^namespace/d' app/mise.toml
+cat >mise.toml <<'TOML'
+[settings]
+experimental = true
+
+[daemons_settings]
+namespace = "moved"
+TOML
+mise trust -a -q
+(
+  cd app
+  # Not while it runs: that waits, and is not taken as pitchfork refusing.
+  assert_contains "mise daemons register 2>&1" "while its daemons run"
+  assert_succeed "mise daemons stop app"
+  # Twice: the second start must not depend on the first having just failed.
+  assert_succeed "mise daemons start app"
+  assert_succeed "mise daemons stop app"
+  assert_succeed "mise daemons start app"
+  assert_succeed "mise daemons stop app"
+)
