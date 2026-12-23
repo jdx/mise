@@ -47,9 +47,23 @@ node = "e2e-barename"
         }
     }
 
-    It 'runs the tool when its own directory is ahead of the shims on PATH' {
-        (Get-Item (Join-Path $script:ShimDir 'barenametool.exe')).LinkType | Should -Be 'SymbolicLink'
-        $env:PATH = "$($script:ToolRoot);$($script:ShimDir);$($script:OriginalPath)"
+    It 'runs the tool through a <Mode> shim when its own directory is ahead on PATH' -ForEach @(
+        @{ Mode = 'symlink' }
+        @{ Mode = 'hardlink' }
+    ) {
+        $shimDir = $script:ShimDir
+        if ($Mode -eq 'hardlink') {
+            # A hard link cannot cross volumes, so link to a copy of mise.exe beside the shim.
+            $shimDir = Join-Path $TestDrive 'bare-name-hardlinks'
+            New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+            $mise = Join-Path $shimDir 'mise.exe'
+            Copy-Item (Join-Path $PSScriptRoot '..\target\debug\mise.exe') $mise
+            New-Item -ItemType HardLink -Path (Join-Path $shimDir 'barenametool.exe') -Target $mise |
+                Out-Null
+        } else {
+            (Get-Item (Join-Path $shimDir 'barenametool.exe')).LinkType | Should -Be 'SymbolicLink'
+        }
+        $env:PATH = "$($script:ToolRoot);$shimDir;$($script:OriginalPath)"
 
         # PowerShell's own lookup would pick the `.cmd`, so start the process with the bare name.
         $psi = [System.Diagnostics.ProcessStartInfo]::new('barenametool')
