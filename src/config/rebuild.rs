@@ -236,8 +236,13 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let monorepo_root = monorepo_lockfile_root_from_dir(&root);
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
     // In a monorepo that config may belong to the root or to another package.
-    let shared_with_env = conf_d
-        && walked_dirs(&lockfile_start_dirs(&root), &crate::env::MISE_CEILING_PATHS)
+    // What it has locked stays in the lockfile even where a ceiling hides it
+    // here, so the project and its packages are searched whatever the ceilings.
+    let shared_with_env = conf_d && {
+        let starts = lockfile_start_dirs(&root);
+        let mut searched = walked_dirs(&starts, &crate::env::MISE_CEILING_PATHS);
+        searched.extend(starts);
+        searched
             .into_iter()
             .flat_map(|dir| {
                 let files = super::discovery::config_files_in_dir_for_any_env(&dir);
@@ -252,7 +257,8 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
                         &lockfile::lockfile_path_for_config(&file, monorepo_root.as_deref()).0,
                         &lockfile_path,
                     )
-            });
+            })
+    };
     if loads_here && !on_there && !shared_with_env {
         return Ok(leave_differently_loaded_lockfile(path).await);
     }

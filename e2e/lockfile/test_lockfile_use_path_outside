@@ -370,6 +370,11 @@ assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
 assert_succeed "mise -C ../monoenv/packages/a -E prod lock"
 assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
 assert_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
+# A ceiling on that package hides its config from this run, not from the lockfile.
+out="$(MISE_CEILING_PATHS="$(cd ../monoenv/packages/b && pwd)" mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@2.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "2.1.0"'
 
 # `lockfile = false` where you run turns off reading lockfiles, so the other one
 # is left as it is, and mise says so.
