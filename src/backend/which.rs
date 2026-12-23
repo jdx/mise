@@ -8,6 +8,7 @@ use crate::{env, file};
 use eyre::Result;
 
 /// Whether `path` is the running mise binary, including symlinks and hard links.
+#[cfg(unix)]
 pub(super) fn is_mise_binary(path: &Path) -> bool {
     is_same_binary(path, env::MISE_BIN.as_path())
 }
