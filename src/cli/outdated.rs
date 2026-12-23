@@ -5,6 +5,7 @@ use crate::args::ToolArg;
 use crate::config::Config;
 use crate::skills::{OutdatedSkill, SkillsScope};
 use crate::toolset::outdated_info::OutdatedInfo;
+use crate::toolset::outdated_info::drop_replaced_inactive;
 use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
 use crate::ui::table;
 use eyre::Result;
@@ -178,9 +179,12 @@ impl Outdated {
                 None,
             )
             .await;
-        let outdated = std::mem::take(&mut checked.outdated);
+        let mut outdated = std::mem::take(&mut checked.outdated);
+        if self.inactive {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
+        }
         let bump_available = if !self.json && !self.bump && outdated.is_empty() {
-            let bumps = ts
+            let mut bumps = ts
                 .list_outdated_versions_selecting(
                     &config,
                     true,
@@ -199,6 +203,9 @@ impl Outdated {
                 .await;
             // A tool whose backend-wide lookup failed may be out of date too.
             checked.unchecked.extend(bumps.unchecked);
+            if self.inactive {
+                drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
+            }
             let available = bumps.outdated.iter().filter(|o| o.bump.is_some());
             // A tool that sets `bump = false` shows up in `--bump` only when named.
             let names = available

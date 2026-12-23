@@ -168,8 +168,12 @@ mise-config = { path = "crates/mise-config", version = "0.1" }
 mise-ui = { path = "crates/mise-ui", version = "2026" }
 mise-util = { path = "crates/mise-util", version = "2026", default-features = false }
 fslock = "0.2"
-gix = { version = "<1", default-features = false, features = [
-  "max-performance-safe",
+gix = { version = ">=0.91, <1", default-features = false, features = [
+  "max-performance",
+  # optional since 0.91: the legacy `working-tree-encoding` tables
+  "encoding-western",
+  "encoding-legacy",
+  "encoding-asian",
   "worktree-mutation",
   "sha1",
   "sha256",
@@ -189,7 +193,6 @@ hyper-util = { version = "0.1", features = [
 ] }
 indenter = "0.3"
 indexmap = { version = "2", features = ["serde"] }
-clx = "3"
 indoc = "2"
 itertools = "0.15"
 jdx-tar = "1"

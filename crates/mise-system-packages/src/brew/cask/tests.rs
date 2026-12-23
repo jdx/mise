@@ -4262,6 +4262,12 @@ fn cask_shim_supports_completion_stanzas_and_system_command() -> Result<()> {
   postflight_steps do
     raise "structured steps must run only in Rust"
   end
+  uninstall_preflight_steps do
+    raise "mise never runs uninstall steps"
+  end
+  uninstall_postflight_steps do
+    raise "mise never runs uninstall steps"
+  end
   postflight do
     kubectl_target = staged_path/"kubectl-link"
     next if kubectl_target.exist?

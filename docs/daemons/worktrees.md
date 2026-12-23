@@ -76,6 +76,22 @@ or set a namespace in each project. mise rejects duplicate IDs among the
 projects it loads, but it cannot detect a collision with a project outside that
 hierarchy and its references.
 
+When a parent config declares the namespace, mise registers that parent
+directory with pitchfork, so every project inheriting the namespace runs under
+it and shares one proxy project name, as in `http://api.shop.localhost`. Each
+daemon still runs from its own project directory. A parent config above the git
+repository is not registered; each project then registers its own directory.
+
+Entering one such project starts only its own `auto = ["start"]` daemons, not
+those of the other projects in the namespace. mise starts them, so they do not
+start from pitchfork's shell hook alone; activate mise in your shell.
+
+pitchfork 2.39.0 and older cannot move a namespace that is already registered to
+another directory. A project that older mise registered keeps working where it
+is, and mise warns that you need a newer pitchfork before the other projects in
+the namespace can start. While that project's daemons are running, mise leaves
+its registration where it is; stop them and start again to move it.
+
 Global and system config cannot set `[daemons_settings]`; mise ignores the
 table there with a warning.
 
@@ -155,6 +171,26 @@ shell: the daemon can stop when the last shell leaves the main checkout. A shell
 that came from the main checkout is the exception. It keeps counting until it
 leaves for somewhere that shares none of these daemons, so that moving into a
 worktree does not stop what the worktree needs.
+
+### Worktrees inside the main checkout
+
+A worktree inside its main checkout, such as `.claude/worktrees/fix`, also reads
+the main checkout's `mise.toml`, because it is a [parent directory's
+config](/configuration.html). Tools, env vars and tasks are inherited from it,
+but daemons are not: the main checkout's daemons hold its data, and a branch
+that does not declare one would run its tests or migrations against it.
+
+The worktree gets the daemons its own config declares, plus the main checkout's
+`main_checkout = true` daemons. Daemons from configs above the main checkout and
+[`project`](/daemons/sharing.html) references are inherited as usual. When
+several configs declare the same daemon, the nearest declaration decides: a
+`mise.local.toml` override in the main checkout needs `main_checkout = true` too.
+A [group](/daemons.html#groups) from the main checkout keeps only the members the
+worktree can reach, and a `default` group with none left starts nothing.
+
+An inherited task runs in the main checkout's directory, so it uses the main
+checkout's daemons and gets their variables. A task that runs in the worktree,
+for example with `dir = "{{cwd}}"`, can only require the worktree's daemons.
 
 ## Ports
 
