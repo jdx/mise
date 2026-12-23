@@ -656,6 +656,8 @@ environments with commas: `"ci,test"`. The value is not a template.
 only to the task that sets it: [`depends`](#depends) and other tasks keep their
 own environment. It does not change which tasks exist or how they are defined,
 so tasks and `[settings]` in `mise.test.toml` are not applied.
+Neither is a [`[tool_alias]`](/dev-tools/tool-alias.html) `backend` there: which
+backend a tool name stands for is the invocation's for every task.
 
 Setting `MISE_ENV` in a task's [`env`](#env) is different: the config files are
 already chosen by then, so it only reaches the command and any `mise` it starts.

@@ -107,6 +107,10 @@ daemons = ["db"]
 run = "echo sel-port=$DB_PORT"
 TOML
 assert_contains "mise run selport" "sel-port=25000"
+# The worktree's own variable of that name does not stand in for the main checkout's.
+printf '[env]\nDB_PORT = "1"\n' >mise.sel.toml
+assert_contains "mise run selport" "sel-port=25000"
+rm mise.sel.toml
 printf '[env]\nOWN = "1"\n' >mise.toml
 mise trust -q mise.toml
 assert_contains "mise run port" "port=25000"

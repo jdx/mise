@@ -335,6 +335,17 @@ impl TaskContextBuilder {
     /// (tasks with self.cf set, not just those with a config_source), and for imported
     /// package scripts outside the current project: a package with no config of its own
     /// may still pick its tools with idiomatic version files.
+    /// The main checkout of a nested worktree, for one of its tasks that runs there: as
+    /// [`Self::left_out_owner`], but without rendering the task's `dir`, so a task that sets
+    /// one is left to the current directory.
+    fn left_out_root(config: &Config, task: &Task) -> Option<PathBuf> {
+        let root = task.config_root.as_ref().filter(|_| task.dir.is_none())?;
+        let skipped = &config.daemons().ok()?.skipped;
+        let left_out = skipped.iter().any(|(left, _)| root.starts_with(left))
+            && !mise_util::git::in_linked_worktree(root);
+        left_out.then(|| root.clone())
+    }
+
     fn toolset_hierarchy<'a>(
         config: &Config,
         task: &'a Task,
@@ -355,9 +366,10 @@ impl TaskContextBuilder {
                 .map(|dir| (dir.to_path_buf(), dir.to_path_buf()))
                 // `mise_env` reads the hierarchy again even for a task of this project
                 .or_else(|| {
-                    task.mise_env()
-                        .and(crate::dirs::CWD.as_ref())
-                        .map(|cwd| (task.config_source.clone(), cwd.clone()))
+                    task.mise_env()?;
+                    let dir =
+                        Self::left_out_root(config, task).or_else(|| crate::dirs::CWD.clone())?;
+                    Some((task.config_source.clone(), dir))
                 }),
         }
     }
@@ -792,24 +804,11 @@ impl TaskContextBuilder {
             }
         }
         let config_env_results = if let Some(view) = &view {
-            // Already in `env`, so only what the task env below still reads from it. The view
-            // has its own daemons, not the ones of a directory that left them out.
-            let mut results = match &left_out {
-                Some(left_out) => {
-                    use crate::daemons::glue::DaemonSetExt;
-                    let daemons = left_out.daemons()?.env_entries();
-                    let mut results = self
-                        .resolve_env_directives(config, &tera_ctx, &config_resolution_env, daemons)
-                        .await?;
-                    results.env.retain(|key, _| !mise_keys.contains(key));
-                    results
-                }
-                None => EnvResults::default(),
-            };
-            results
-                .redaction_exclusions
-                .extend(view.env_results().await?.redaction_exclusions.clone());
-            results
+            // Already in `env`, so only what the task env below still reads from it
+            EnvResults {
+                redaction_exclusions: view.env_results().await?.redaction_exclusions.clone(),
+                ..Default::default()
+            }
         } else if task_config_files.is_some() {
             self.hierarchy_env_results(
                 config,
