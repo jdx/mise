@@ -70,6 +70,9 @@ sets it:
 A few settings are combined across config files instead. For each, the
 environment variable still replaces the combined value:
 
+- [`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools)
+  combines the lists from every file. An empty list drops the tools from every
+  lower-precedence file.
 - [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes)
   combines the lists from every file.
 - [`aqua.registries`](/dev-tools/backends/aqua.html#aqua.registries) combines the
