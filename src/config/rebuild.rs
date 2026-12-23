@@ -8,6 +8,7 @@ use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -196,15 +197,20 @@ fn loading_ignores(dir: &Path, file: &Path) -> bool {
         || super::discovery::config_path_is_ignored(file, false)
 }
 
-/// The directories whose configs can load into a lockfile of the project in `root`: it
-/// and, in a monorepo, the packages sharing the lockfile, each with its ancestors as far
-/// as discovery walks them.
-fn lockfile_config_dirs(root: &Path) -> IndexSet<PathBuf> {
+/// The project in `root` and, in a monorepo, the packages sharing its lockfile.
+fn lockfile_start_dirs(root: &Path) -> Vec<PathBuf> {
     std::iter::once(root.to_path_buf())
         .chain(monorepo_lockfile_sharing_dirs(root))
+        .collect()
+}
+
+/// `starts` and the directories above them, as far as `ceilings` lets discovery walk.
+fn walked_dirs(starts: &[PathBuf], ceilings: &HashSet<PathBuf>) -> IndexSet<PathBuf> {
+    starts
+        .iter()
         .flat_map(|dir| {
-            let walked = super::discovery::all_dirs_from(&dir).unwrap_or_default();
-            std::iter::once(dir).chain(walked)
+            let walked = file::all_dirs(dir, ceilings).unwrap_or_default();
+            std::iter::once(dir.clone()).chain(walked)
         })
         .collect()
 }
@@ -220,16 +226,10 @@ fn lockfile_config_dirs(root: &Path) -> IndexSet<PathBuf> {
 pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     // What that project ignores and loads cannot be told then.
     super::miserc::check_in(&config_root(path))?;
-    if leave_differing_ceiling_lockfile(path) {
-        return Ok(true);
-    }
-    if leave_differently_ignored_lockfile(path).await {
-        return Ok(true);
-    }
     let Some(env) = lockfile::extract_env_from_config_path(path)
         .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
     else {
-        return Ok(leave_differing_conf_d_lockfile(path));
+        return Ok(leave_differently_loaded_lockfile(path).await);
     };
     let root = config_root(path);
     let conf_d = super::discovery::is_conf_d_file(path);
@@ -239,7 +239,7 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
     // In a monorepo that config may belong to the root or to another package.
     let shared_with_env = conf_d
-        && lockfile_config_dirs(&root)
+        && walked_dirs(&lockfile_start_dirs(&root), &crate::env::MISE_CEILING_PATHS)
             .into_iter()
             .flat_map(|dir| {
                 let files = super::discovery::config_files_in_dir_for_any_env(&dir);
@@ -256,7 +256,7 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
                     )
             });
     if loads_here && !on_there && !shared_with_env {
-        return Ok(leave_differing_conf_d_lockfile(path));
+        return Ok(leave_differently_loaded_lockfile(path).await);
     }
     if lockfile_path.exists() {
         let reason = if conf_d && !on_there && !shared_with_env {
@@ -278,55 +278,26 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `file` is left out of a run in `root` because its environment is not
-/// active. A `conf.d` file also loads without it while `env_conf_d` is off.
-fn needs_inactive_env(file: &Path, root: &Path) -> bool {
-    lockfile::extract_env_from_config_path(file)
-        .is_some_and(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(&env))
-        && (!super::discovery::is_conf_d_file(file) || crate::env::env_conf_d_in(root))
-}
-
-/// Whether `ceiling_paths` hides other configs above the project of `path` there
-/// than here, where the invoking directory's `.miserc.toml` applies and the
-/// project's does not. The lockfile is then left alone, with a warning.
-fn leave_differing_ceiling_lockfile(path: &Path) -> bool {
-    let root = config_root(path);
-    let there = crate::env::ceiling_paths_in(&root);
-    if there == *crate::env::MISE_CEILING_PATHS {
-        return false;
-    }
-    let configured = |ceilings| {
-        file::all_dirs(&root, ceilings)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|dir| {
-                super::discovery::config_files_in_dir_for_any_env(dir)
-                    .iter()
-                    .any(|file| !is_global_config(file))
-            })
-            .collect_vec()
+/// Whether the name of `file` lets it load: a file of an environment loads only
+/// with that environment active, except that a `conf.d` fragment loads whatever
+/// it is called while `env_conf_d` is off.
+fn loads_by_name(file: &Path, env_conf_d: bool) -> bool {
+    let env = if super::discovery::is_conf_d_file(file) {
+        super::discovery::conf_d_file_environment(file)
+            .filter(|_| env_conf_d)
+            .map(|(env, _)| env.to_string())
+    } else {
+        lockfile::extract_env_from_config_path(file)
     };
-    if configured(&there) == configured(&crate::env::MISE_CEILING_PATHS) {
-        return false;
-    }
-    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
-    let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
-    if lockfile_path.exists() {
-        warn!(
-            "not updating {}: `ceiling_paths` is set differently there, run `mise lock` in {}",
-            display_path(&lockfile_path),
-            display_path(&root)
-        );
-    }
-    true
+    env.is_none_or(|env| crate::env::MISE_ENV_WITH_AUTO.contains(&env))
 }
 
-/// Whether `ignored_config_paths` treats a config sharing the lockfile of `path`
-/// differently in its project than here, where the invoking directory's
-/// `.miserc.toml` applies and the project's does not. Seen from here, that
-/// config would be missing or extra, so the lockfile is left alone, with a
-/// warning.
-async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
+/// Whether a run in the project of `path` would load other configs for its
+/// lockfile than this one does: the `.miserc.toml` files that set
+/// `ignored_config_paths`, `ceiling_paths` and `env_conf_d` are read from where
+/// a run starts, as are relative ceilings. Seen from here, a config would then be
+/// missing or extra, so the lockfile is left alone, with a warning.
+async fn leave_differently_loaded_lockfile(path: &Path) -> bool {
     let root = config_root(path);
     let monorepo_root = monorepo_lockfile_root_from_dir(&root);
     let lockfile_of =
@@ -336,25 +307,54 @@ async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
         .await
         .into_keys()
         .collect_vec();
+    let starts = lockfile_start_dirs(&root);
+    let dirs_here = walked_dirs(&starts, &crate::env::MISE_CEILING_PATHS);
+    let dirs_there = walked_dirs(&starts, &crate::env::ceiling_paths_in(&root));
+    let conf_d_here = crate::env::env_conf_d();
+    let conf_d_there = crate::env::env_conf_d_in(&root);
     let ignored = super::config_file::ignored_here_and_in(&root);
-    let differs = lockfile_config_dirs(&root)
-        .into_iter()
+    let differs = dirs_here
+        .union(&dirs_there)
         .flat_map(|dir| {
-            let files = super::discovery::project_config_files(&dir, &idiomatic);
-            files.into_iter().map(move |file| (dir.clone(), file))
+            let files = super::discovery::project_config_files(dir, &idiomatic);
+            files.into_iter().map(move |file| (dir, file))
         })
         .filter(|(dir, file)| {
             // A config above the project loads there whatever it locks, and may be
             // what says which lockfile is shared.
-            let above = *dir != root && root.starts_with(dir) && !needs_inactive_env(file, &root);
+            let above = **dir != root && root.starts_with(dir);
             !is_global_config(file)
                 && (above || lockfile::same_file_path(&lockfile_of(file), &lockfile_path))
         })
         .find_map(|(dir, file)| {
-            let (here, there) = ignored(&dir, &file);
-            (here != there).then_some((file, here))
+            let (ignored_here, ignored_there) = ignored(dir, &file);
+            // Ignored for another reason than the setting, it loads in neither run.
+            if !ignored_here && loading_ignores(dir, &file) {
+                return None;
+            }
+            let (walked_here, walked_there) = (dirs_here.contains(dir), dirs_there.contains(dir));
+            let here = walked_here && !ignored_here && loads_by_name(&file, conf_d_here);
+            let there = walked_there && !ignored_there && loads_by_name(&file, conf_d_there);
+            (here != there).then(|| {
+                let reason = if walked_here != walked_there {
+                    "`ceiling_paths` stops at another directory there".to_string()
+                } else if ignored_here != ignored_there {
+                    let (ignoring, loading) = if ignored_here {
+                        ("here", "there")
+                    } else {
+                        ("there", "here")
+                    };
+                    format!(
+                        "{} is ignored {ignoring} but not {loading}",
+                        display_path(&file)
+                    )
+                } else {
+                    "`env_conf_d` is set differently there".to_string()
+                };
+                (file, reason)
+            })
         });
-    let Some((file, here)) = differs else {
+    let Some((file, reason)) = differs else {
         return false;
     };
     // Without the config that declares a monorepo, `lockfile_path` misses its root's.
@@ -362,57 +362,13 @@ async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
         .into_iter()
         .find(|lockfile| lockfile.exists());
     if let Some(lockfile_path) = stale {
-        let (ignoring, loading) = if here {
-            ("here", "there")
-        } else {
-            ("there", "here")
-        };
         warn!(
-            "not updating {}: {} is ignored {ignoring} but not {loading}, run `mise lock` in {}",
+            "not updating {}: {reason}, run `mise lock` in {}",
             display_path(&lockfile_path),
-            display_path(&file),
             display_path(&root)
         );
     }
     true
-}
-
-/// Whether the project of `path` reads its dotted `conf.d` fragments differently
-/// from this run, because `env_conf_d` is set differently there. Seen from here,
-/// a fragment sharing the lockfile would then be missing or extra, whichever
-/// config was edited, so the lockfile is left alone, with a warning.
-fn leave_differing_conf_d_lockfile(path: &Path) -> bool {
-    let root = config_root(path);
-    if crate::env::env_conf_d_in(&root) == crate::env::env_conf_d() {
-        return false;
-    }
-    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
-    let lockfile_of =
-        |file: &Path| lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0;
-    let lockfile_path = lockfile_of(path);
-    let differs = lockfile_config_dirs(&root)
-        .into_iter()
-        .cartesian_product([".config/mise", "mise", ".mise"])
-        .flat_map(|(dir, config_dir)| {
-            let files = super::discovery::config_glob(&dir, &format!("{config_dir}/conf.d/*.toml"));
-            files
-                .into_iter()
-                .filter(move |file| !loading_ignores(&dir, file))
-        })
-        .any(|file| {
-            // A fragment of an active environment loads either way.
-            super::discovery::conf_d_file_environment(&file)
-                .is_some_and(|(env, _)| !crate::env::MISE_ENV_WITH_AUTO.iter().any(|e| e == env))
-                && lockfile::same_file_path(&lockfile_of(&file), &lockfile_path)
-        });
-    if differs && lockfile_path.exists() {
-        warn!(
-            "not updating {}: `env_conf_d` is set differently there, run `mise lock` in {}",
-            display_path(&lockfile_path),
-            display_path(&root)
-        );
-    }
-    differs
 }
 
 /// `lockfile = false` here turns off reading lockfiles for the whole run, so

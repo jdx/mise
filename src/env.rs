@@ -296,27 +296,33 @@ fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
     })
 }
 pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
-    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths()));
+    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths(), Path::to_path_buf));
 
 /// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
 pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
-    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref())
+    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref(), |p| {
+        dir.join(file::replace_path(p))
+    })
 }
 
-/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`.
-fn ceiling_paths(from_miserc: Option<&BTreeSet<PathBuf>>) -> HashSet<PathBuf> {
+/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`, each
+/// resolved by `from` as the run would from its working directory.
+fn ceiling_paths(
+    from_miserc: Option<&BTreeSet<PathBuf>>,
+    from: impl Fn(&Path) -> PathBuf,
+) -> HashSet<PathBuf> {
     var_os("MISE_CEILING_PATHS")
         .map(|v| {
             split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
-                .flat_map(|p| file::ceiling_path_forms(&p))
+                .flat_map(|p| file::ceiling_path_forms(&from(&p)))
                 .collect()
         })
         .or_else(|| {
             from_miserc.map(|paths| {
                 paths
                     .iter()
-                    .flat_map(|p| file::ceiling_path_forms(p))
+                    .flat_map(|p| file::ceiling_path_forms(&from(p)))
                     .collect()
             })
         })

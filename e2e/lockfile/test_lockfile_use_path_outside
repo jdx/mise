@@ -240,12 +240,45 @@ printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.toml
 printf '[tools]\ntiny = "1.0.0"\n' >../ownceil/projects/app/mise.toml
 printf 'ceiling_paths = ["%s"]\n' "$(cd ../ownceil/projects && pwd)" >../ownceil/projects/app/.miserc.toml
 touch ../ownceil/projects/app/mise.lock
-assert_contains "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0 2>&1" "is set differently there"
+assert_contains "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
 assert_not_contains "cat ../ownceil/projects/app/mise.lock" "version"
 # Hiding nothing changes nothing.
 rm ../ownceil/mise.toml
 assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0"
 assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.1.0"'
+
+# An inactive environment's config that a project's ceiling hides loads in neither run.
+printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.prod.toml
+assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.0.0"
+assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.0.0"'
+
+# A relative ceiling is resolved where a run starts, so it stops elsewhere there.
+mkdir -p ../relceil/app
+printf '[tools]\ndummy = "1.0.0"\n' >../relceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../relceil/app/mise.toml
+touch ../relceil/app/mise.lock
+assert_contains "MISE_CEILING_PATHS=.. mise use --path ../relceil/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../relceil/app/mise.lock" "version"
+
+# A fragment above the project loads here by a name that selects an environment there.
+mkdir -p ../fragabove/.config/mise/conf.d ../fragabove/app
+printf '[tools]\ndummy = "1.0.0"\n' >../fragabove/.config/mise/conf.d/mise.prod.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../fragabove/app/mise.toml
+printf 'env_conf_d = true\n' >../fragabove/app/.miserc.toml
+touch ../fragabove/app/mise.lock
+assert_contains "mise use --path ../fragabove/app/mise.toml tiny@1.1.0 2>&1" '`env_conf_d` is set differently there'
+assert_not_contains "cat ../fragabove/app/mise.lock" "version"
+
+# Another package sharing a monorepo lockfile is walked from its own directory.
+mkdir -p ../monoceil/packages/a ../monoceil/libs/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/a", "libs/b"]\n' >../monoceil/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../monoceil/libs/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoceil/libs/b/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoceil/packages/a/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../monoceil/libs && pwd)" >../monoceil/packages/a/.miserc.toml
+touch ../monoceil/mise.lock
+assert_contains "mise use --path ../monoceil/packages/a/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../monoceil/mise.lock" "version"
 
 # A short name that means another backend here than there is not guessed at.
 mkdir -p ../backends ../aliased
