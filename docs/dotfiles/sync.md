@@ -88,6 +88,10 @@ For a GitHub repository, `OWNER/REPO` is short for
 mise dot origin set you/setup --sync sync
 ```
 
+If `you/setup` also exists as a path where you run the command, mise refuses it
+rather than guess. Write `./you/setup` for the local repository, or the full URL
+for GitHub.
+
 Any Git URL works, including a self-hosted server:
 
 ```sh

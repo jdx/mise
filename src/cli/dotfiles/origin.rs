@@ -39,7 +39,9 @@ enum DotfilesOriginCommands {
 /// Connect an origin repository
 ///
 /// `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in
-/// `mise bootstrap --adopt`. Git URLs and local paths work too.
+/// `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO`
+/// also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for
+/// the path, or the full URL for GitHub.
 ///
 /// Use a private repository: every saved checkpoint is shared, including those
 /// saved before you connect. mise prints the sync mode and the tracked files,
