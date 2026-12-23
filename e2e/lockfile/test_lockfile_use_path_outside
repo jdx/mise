@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+
+# `mise use --path` and `mise unuse --path` update the lockfile of the file they
+# edit, even when the current directory does not load it.
+# https://github.com/jdx/mise/issues/17419
+
+export MISE_LOCKFILE_MODE=generate
+export MISE_EXPERIMENTAL=1
+
+# A lockfile that exists is updated without the project asking for one.
+mkdir -p plain elsewhere
+printf '[tools]\ntiny = "1.0.0"\n' >plain/mise.toml
+touch plain/mise.lock
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../plain/mise.toml tiny@1.1.0"
+assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
+assert_succeed "mise -C ../plain install --locked"
+cd .. || exit 1
+
+mkdir -p project
+
+cat <<EOF >project/mise.toml
+[settings]
+lockfile = true
+
+[tools]
+tiny = "1.0.0"
+
+[tasks.build]
+tools = { dummy = "1.0.0" }
+run = "true"
+EOF
+
+# A project that has no lockfile yet gets one.
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../project/mise.toml tiny@1.1.0"
+assert_contains "cat ../project/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+
+# The one it has is updated, and keeps the tools of the project's tasks.
+assert_succeed "mise use --path ../project/mise.toml tiny@2.0.0"
+assert_contains "cat ../project/mise.lock" 'version = "2.0.0"'
+assert_not_contains "cat ../project/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+assert_succeed "mise -C ../project install --locked"
+assert_fail "test -e mise.lock"
+
+# A config of an environment that is not active.
+assert_succeed "mise use --path ../project/mise.prod.toml tiny@3.0.0"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.0.0"'
+assert_contains "cat ../project/mise.lock" 'version = "2.0.0"'
+
+assert_succeed "mise unuse --path ../project/mise.toml tiny"
+assert_not_contains "cat ../project/mise.lock" "[[tools.tiny]]"
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+
+# A config below the current directory.
+cd ../project || exit 1
+mkdir sub
+assert_succeed "mise use --path sub/mise.toml tiny@3.1.0"
+assert_contains "cat sub/mise.lock" 'version = "3.1.0"'
+assert_not_contains "cat mise.lock" 'version = "3.1.0"'
+
+# `lockfile = false` over there holds from here too.
+mkdir ../unlocked
+printf '[settings]\nlockfile = false\n' >../unlocked/mise.toml
+assert_succeed "mise use --path ../unlocked/mise.toml tiny@1.0.0"
+assert_fail "test -e ../unlocked/mise.lock"
+
+# A config of a monorepo updates the root lockfile and keeps what its other
+# packages lock there.
+cd .. || exit 1
+mkdir -p mono/packages/a mono/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >mono/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >mono/packages/a/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >mono/packages/b/mise.toml
+touch mono/mise.lock
+assert_succeed "mise -C mono/packages/b install"
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../mono/packages/a/mise.toml tiny@1.1.0"
+assert_contains "cat ../mono/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../mono/mise.lock" "[[tools.dummy]]"
+assert_fail "test -e ../mono/packages/a/mise.lock"

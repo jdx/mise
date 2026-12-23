@@ -269,7 +269,7 @@ impl Config {
     /// `MISE_LOCKFILE=1` predates automatic creation and continues to mean
     /// "read and maintain existing lockfiles" for backwards compatibility.
     pub fn lockfile_creation_enabled(&self) -> bool {
-        Settings::get().lockfile_creation_enabled()
+        self.lockfile_setting() == Some(true)
             && self.config_files.values().any(|cf| {
                 cf.settings()
                     .is_some_and(|settings| settings.lockfile == Some(true))

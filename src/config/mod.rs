@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 pub use settings::{CompilePurpose, Settings, SettingsExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -977,6 +978,68 @@ impl Config {
                     None
                 }
             })
+    }
+
+    /// The config as seen from the directory of `path`, a config file that need
+    /// not be loaded here. `None` when mise would never load `path` from there,
+    /// such as `other.toml`.
+    pub async fn seen_from_config(&self, path: &Path) -> Result<Option<Arc<Self>>> {
+        let path = path.absolutize()?;
+        let root = config_file::config_root::config_root(&path);
+        // A `mise.test.toml` loads with its `MISE_ENV`, which need not be set now.
+        if crate::lockfile::extract_env_from_config_path(&path).is_none() {
+            let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
+            if !paths
+                .iter()
+                .any(|loaded| crate::lockfile::same_file_path(loaded, &path))
+            {
+                return Ok(None);
+            }
+        }
+        self.seen_from_root(&root, Some(&path)).await.map(Some)
+    }
+
+    /// The config as mise sees it from `root`, loading `extra` too when the
+    /// hierarchy of `root` does not include it. Vars and env that do not resolve
+    /// are left out. Fails when a TOML config there is not trusted.
+    pub(crate) async fn seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
+        if let Some(extra) = extra
+            && extra.is_file()
+            && !paths
+                .iter()
+                .any(|path| crate::lockfile::same_file_path(path, extra))
+        {
+            paths.insert(0, extra.to_path_buf());
+        }
+        // Loading another project's files must not trust them on this command's behalf.
+        let mut trusted = vec![];
+        for path in paths {
+            // Some configs, such as one that only lists tools, load without trust.
+            if is_global_config(&path)
+                || config_file::is_path_trusted(&path)
+                || !config_file::config_requires_trust(&path)
+            {
+                trusted.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "toml") {
+                bail!("{} is not trusted", display_path(&path));
+            }
+            // Other untrusted files only pick versions, so they can be left out.
+        }
+        let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
+        self.seen_from(root, files, true).await
+    }
+
+    /// The `lockfile` setting of the directory this config is seen from.
+    pub fn lockfile_setting(&self) -> Option<bool> {
+        match &self.dir_view {
+            Some(view) => view.lockfile,
+            None => Settings::get().lockfile,
+        }
     }
 
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
