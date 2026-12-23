@@ -357,11 +357,17 @@ pub(crate) const PITCHFORK_CONFIGS: [&str; 4] = [
     ".config/pitchfork.toml",
 ];
 
+/// `root` and the directories above it that are below `checkout`, nearest
+/// first: where a nested project's pitchfork configuration can be.
+fn nested_dirs<'a>(checkout: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
+    root.ancestors()
+        .take_while(move |dir| *dir != checkout && dir.starts_with(checkout))
+}
+
 /// Where the project at `root` sits inside `checkout`, when that is below the
 /// checkout root and has pitchfork configuration of its own.
 fn nested_project(checkout: &Path, root: &Path) -> Option<PathBuf> {
-    root.ancestors()
-        .take_while(|dir| *dir != checkout && dir.starts_with(checkout))
+    nested_dirs(checkout, root)
         .find(|dir| PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists()))
         .and_then(|dir| dir.strip_prefix(checkout).ok())
         .map(Path::to_path_buf)
@@ -499,11 +505,10 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
     let dir = linked.or(checkout.repository.as_deref()).unwrap_or(&root);
     let nested = nested_project(dir, &root);
     let nested = nested.as_deref();
-    let mut dirs: Vec<PathBuf> = label_dirs(dir, nested).collect();
-    // A nested project's first pitchfork file makes it the one that is read.
-    if root != dir && nested.is_none() {
-        dirs.push(root.clone());
-    }
+    // The nearest directory with a pitchfork file is the nested project, so a
+    // first file in any of them can change which one is read.
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(nested_dirs(dir, &root).map(Path::to_path_buf));
     let mut inputs = Vec::new();
     if linked.is_none()
         && proxy_settings().worktree_discovery
@@ -1590,6 +1595,26 @@ mod tests {
         std::fs::write(primary.join("pitchfork.toml"), "primary_label = 'root'\n").unwrap();
         let resolved = labels(&api, &settings(None)).unwrap();
         assert_eq!(resolved.worktree.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn a_first_pitchfork_file_between_project_and_checkout_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, _) = checkout_pair(tmp.path());
+        let web = primary.join("apps").join("web").join("service");
+        std::fs::create_dir_all(&web).unwrap();
+        // The nearest directory with a file is read, so one nearer than the
+        // current choice takes over as much as a first one does.
+        std::fs::write(primary.join("apps").join("pitchfork.toml"), "").unwrap();
+        let inputs: Vec<PathBuf> = label_inputs(&web)
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .collect();
+        let primary = primary.canonicalize().unwrap();
+        for dir in ["", "apps", "apps/web", "apps/web/service"] {
+            let file = primary.join(dir).join("pitchfork.toml");
+            assert!(inputs.contains(&file), "{}", file.display());
+        }
     }
 
     #[test]
