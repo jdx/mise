@@ -145,6 +145,9 @@ pub struct DaemonSet {
     /// The `import_errors` of `main_checkout` daemons. Unlike a reference to
     /// another project, this project declares them.
     pub shared_errors: std::collections::BTreeSet<(PathBuf, String)>,
+    /// Daemons a linked worktree nested in its main checkout would only inherit
+    /// from that checkout, by declaring root and name. They are not loaded.
+    pub skipped: std::collections::BTreeSet<(PathBuf, String)>,
     /// What each `project =` reference exports into the project that declares
     /// it, keyed by that project's root and the name it gave the reference.
     pub references: IndexMap<(PathBuf, String), Reference>,
@@ -373,8 +376,51 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// is declared in global config, so the global files in `available` define the
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
+    load_from(files, available, None, &Default::default())
+}
+
+/// [`load_among`] without the declarations in `excluded`, by declaring root and
+/// name. They are dropped before they are read, so an invalid one is not an error.
+pub fn load_among_excluding(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    load_from(files, available, None, excluded)
+}
+
+/// [`load`] for the whole configuration of `dir`. In a linked worktree nested
+/// inside its main checkout, that checkout's configs are ancestors of `dir`, but
+/// its daemons hold its data: only those declaring `main_checkout = true` are
+/// shared, and the rest are left out.
+pub fn load_for_dir(files: &ConfigMap, dir: &Path) -> Result<DaemonSet> {
+    load_from(files, files, Some(dir), &Default::default())
+}
+
+/// The main checkout and linked worktree of `dir`, when the worktree is inside
+/// the main checkout.
+fn nested_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let checkout = mise_util::git::checkout_of(&dir);
+    let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let main = canonical(checkout.repository?);
+    let worktree = canonical(checkout.worktree?);
+    (worktree != main && worktree.starts_with(&main)).then_some((main, worktree))
+}
+
+fn load_from(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    dir: Option<&Path>,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
     let provider_files = provider_files(files, available);
     let templates = templates_among(files, available);
+    let nested = dir.and_then(nested_worktree);
+    // Names whose winning declaration `nested` does not inherit.
+    let mut private = std::collections::BTreeSet::new();
+    // Roots of the main checkout, which `nested` can only share daemons from.
+    let mut inherited_roots = std::collections::BTreeSet::new();
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -419,10 +465,44 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                     .merge(file_settings),
             }
         }
+        let inherited = !host::is_global_config(cf.get_path())
+            && nested.as_ref().is_some_and(|(main, worktree)| {
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                root.starts_with(main) && !root.starts_with(worktree)
+            });
+        if inherited {
+            inherited_roots.insert(root.clone());
+        }
         for (name, declaration) in entries {
             let roots = declared_in.entry(name.clone()).or_default();
             if !roots.contains(&root) {
                 roots.push(root.clone());
+            }
+            // A `project` reference names another project, which is shared
+            // wherever it is inherited.
+            let leave_out = inherited
+                && match &declaration {
+                    // An invalid `main_checkout` is kept, to be rejected below
+                    // only if no nearer declaration replaces it.
+                    // The template it `extends` can set `main_checkout` too.
+                    Declaration::Definition(table) => {
+                        !table.contains_key("project")
+                            && matches!(
+                                templates.expand(&name, declaration.clone(), &root),
+                                Ok(Declaration::Definition(expanded)) if matches!(
+                                    expanded.get("main_checkout"),
+                                    None | Some(toml::Value::Boolean(false))
+                                )
+                            )
+                    }
+                    Declaration::Preset(_) => true,
+                };
+            // Only the winning declaration decides, so a nearer config replaces
+            // a farther one before anything is left out.
+            if leave_out {
+                private.insert(name.clone());
+            } else {
+                private.remove(&name);
             }
             declarations.insert(name, (declaration, source.clone(), root.clone()));
         }
@@ -434,6 +514,25 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             );
         }
     }
+    // Every inherited root declaring a left-out name, not only the winning one.
+    let skipped = private
+        .iter()
+        .flat_map(|name| {
+            declared_in
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|root| inherited_roots.contains(*root))
+                .map(|root| (root.clone(), name.clone()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    private.extend(
+        declarations
+            .iter()
+            .filter(|(name, (_, _, root))| excluded.contains(&(root.clone(), (*name).clone())))
+            .map(|(name, _)| name.clone()),
+    );
+    declarations.retain(|name, _| !private.contains(name));
     let provider_names = declarations
         .values()
         .filter_map(|(decl, _, _)| match decl {
@@ -459,6 +558,17 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
         let spec = match &declaration {
             Declaration::Definition(table) if table.contains_key("project") => {
                 Some(parse_import(&name, table.clone())?)
+            }
+            // Inherited from the main checkout, so only `main_checkout = true`
+            // is left: share the daemon that checkout runs.
+            Declaration::Definition(table)
+                if inherited_roots.contains(&root) && wants_main_checkout(&name, table)? =>
+            {
+                Some(Import {
+                    project: root.to_string_lossy().into_owned(),
+                    remote_name: name.clone(),
+                    main_checkout: true,
+                })
             }
             Declaration::Definition(table) => main_checkout_import(&name, table, &root)?,
             Declaration::Preset(_) => None,
@@ -905,6 +1015,16 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     }
     set.blocked = blocked;
     load_groups(&mut set, group_declarations, &declared_in)?;
+    // Groups still name what was left out, so drop those members, and a group
+    // that lost them all. An emptied `default` stays, or a bare `start` would
+    // take every daemon instead.
+    set.groups.retain_mut(|group| {
+        let declared = group.daemons.len();
+        // By name, since a nearer config than the group's may have won.
+        group.daemons.retain(|name| !private.contains(name));
+        group.name == "default" || !group.daemons.is_empty() || declared == 0
+    });
+    set.skipped = skipped;
     Ok(set)
 }
 
@@ -2195,6 +2315,7 @@ impl DaemonSet {
                 .collect(),
             import_errors: self.import_errors.clone(),
             shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self
                 .references
                 .iter()
@@ -2410,6 +2531,7 @@ impl DaemonSet {
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
             shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
@@ -2470,6 +2592,7 @@ impl DaemonSet {
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
             shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
@@ -4531,6 +4654,123 @@ three = ["two", "c"]
         )
         .unwrap();
         (primary, linked)
+    }
+
+    #[test]
+    fn a_nested_worktree_does_not_inherit_its_main_checkouts_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (primary, _) = checkout_pair(&tmp);
+        let nested = primary.join(".claude").join("worktrees").join("old");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                primary
+                    .join(".git")
+                    .join("worktrees")
+                    .join("pr-42")
+                    .display()
+            ),
+        )
+        .unwrap();
+        let above = tmp.join("mise.toml");
+        let main = primary.join("mise.toml");
+        let config = files(&[
+            (
+                main.to_str().unwrap(),
+                "[daemons.db]\nrun = 'db'\n[daemon_groups]\ndata = ['db']\n",
+            ),
+            (above.to_str().unwrap(), "[daemons.mail]\nrun = 'mail'\n"),
+        ]);
+
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
+        assert!(set.skipped.contains(&(primary.clone(), "db".to_string())));
+        assert!(set.groups.is_empty());
+
+        // An excluded declaration is never read, so it cannot fail the load.
+        let invalid = files(&[(main.to_str().unwrap(), "[daemons.db]\nport = 1\n")]);
+        assert!(load_among(&invalid, &invalid).is_err());
+        let excluded = [(primary.clone(), "db".to_string())].into_iter().collect();
+        let set = load_among_excluding(&invalid, &invalid, &excluded).unwrap();
+        assert!(set.daemons.is_empty());
+
+        let set = load_for_dir(&config, &primary).unwrap();
+        assert_eq!(set.daemons.len(), 2);
+        assert!(set.skipped.is_empty());
+        assert_eq!(set.groups.len(), 1);
+
+        // Only the declaration that wins has its `main_checkout` checked.
+        let superseded = |nearer: &str| {
+            let base = "[daemons.db]\nrun = 'db'\nmain_checkout = 'yes'\n";
+            files(&[
+                (nested.join("mise.toml").to_str().unwrap(), nearer),
+                (main.to_str().unwrap(), base),
+            ])
+        };
+        assert!(load_for_dir(&superseded(""), &nested).is_err());
+        load_for_dir(&superseded("[daemons.db]\nrun = 'mine'\n"), &nested).unwrap();
+
+        // The nearer declaration decides, in both directions.
+        let local = primary.join("mise.local.toml");
+        let layered = |base: &str, nearer: &str| {
+            files(&[
+                (local.to_str().unwrap(), nearer),
+                (
+                    main.to_str().unwrap(),
+                    &format!("[daemons.db]\n{base}\n[daemon_groups]\ndefault = ['db']\n"),
+                ),
+                (above.to_str().unwrap(), "[daemons.mail]\nrun = 'mail'\n"),
+            ])
+        };
+        let shared = "run = 'db'\nmain_checkout = true";
+        let config = layered(shared, "[daemons.db]\nrun = 'mine'\n");
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
+        // Emptied, `default` still stops a bare start from taking `mail`.
+        assert!(set.group("default").is_some_and(|g| g.daemons.is_empty()));
+
+        // A shared server is read back from the main checkout's files.
+        let _lock = crate::test_host::IMPORT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::test_host::trust(&primary);
+        std::fs::write(&main, "[daemons.db]\nrun = 'db'\n").unwrap();
+        std::fs::write(&local, format!("[daemons.db]\n{shared}\n")).unwrap();
+        let config = layered("run = 'db'", &format!("[daemons.db]\n{shared}\n"));
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|daemon| daemon.name == "db"));
+        assert!(set.skipped.is_empty());
+        assert_eq!(set.group("default").unwrap().daemons, ["db"]);
+
+        // A template can be what sets `main_checkout`.
+        let extends = "extends = 'shared'";
+        let template = "[daemon_templates.shared]\nrun = 'db'\nmain_checkout = true\n";
+        std::fs::write(&main, format!("{template}[daemons.db]\n{extends}\n")).unwrap();
+        let config = files(&[(
+            main.to_str().unwrap(),
+            &format!("{template}[daemons.db]\n{extends}\n"),
+        )]);
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|daemon| daemon.name == "db"));
+        assert!(set.skipped.is_empty());
+
+        // A group above the config that won loses the daemon too.
+        let apps = primary.join("apps").join("mise.toml");
+        let config = files(&[
+            (apps.to_str().unwrap(), "[daemons.db]\nrun = 'apps'\n"),
+            (
+                main.to_str().unwrap(),
+                "[daemons.db]\nrun = 'db'\n[daemon_groups]\ndata = ['db']\n",
+            ),
+        ]);
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.groups.is_empty());
+        assert_eq!(set.skipped.len(), 2);
     }
 
     #[test]
