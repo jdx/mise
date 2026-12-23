@@ -179,7 +179,8 @@ same as a short commit ID: run `mise trust`, or write it as
 `refs/tags/20260901`.
 
 A tool that you named yourself with a [tool alias](/dev-tools/aliases.html) is
-checked by where its installed versions came from.
+checked by the backend the alias names. Where mise cannot tell that yet when it
+loads the config, it asks for trust before it installs such a version.
 
 ### When mise asks
 

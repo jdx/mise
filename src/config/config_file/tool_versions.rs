@@ -528,6 +528,8 @@ fn body_requires_trust(body: &str) -> bool {
             let line = line.split_once('#').map_or(line, |(line, _)| line);
             let mut tokens = line.split_whitespace();
             tokens.next().is_some_and(|tool| {
+                // as `parse_lines` reads the name
+                let tool = tool.trim_end_matches(':');
                 super::tool_key_requires_trust(tool)
                     || tokens.any(|version| super::tool_version_requires_trust(tool, version))
             })
@@ -590,6 +592,7 @@ mod tests {
         // so does a plain version of a tool whose version is a git ref
         assert!(body_requires_trust("pipx:psf/black refs/pull/1/head\n"));
         assert!(body_requires_trust("npm:github:o/r v1 5a457dc2a9\n"));
+        assert!(body_requires_trust("pipx:psf/black: 5a457dc2a9\n"));
         assert!(!body_requires_trust("pipx:psf/black 24.3.0\n"));
         assert!(!body_requires_trust("node 20260901\n"));
     }

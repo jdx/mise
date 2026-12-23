@@ -11,17 +11,33 @@ const MIN_COMMIT_ID_LEN: usize = 4;
 
 /// Whether `version` of the tool a config calls `tool` is a git ref that may name a commit
 /// the repository's maintainers did not push to one of its branches or tags.
+///
+/// A name the user gave the tool hides its source, so where the name leads counts as well.
+/// `[tool_alias]` is known only once every config is loaded. Before that, install state says
+/// where an installed tool came from, and [`ToolRequest::ensure_trusted_git_ref`] checks what
+/// is about to be installed again.
+///
+/// [`ToolRequest::ensure_trusted_git_ref`]: crate::toolset::ToolRequest::ensure_trusted_git_ref
 pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
     // The version first: it needs no lookup, and few versions pass.
     may_be_unpublished_commit(version)
-        && (is_git_source(tool)
-            // A name the user gave the tool (`[tool_alias]`) hides its source. Only a tool
-            // that is already installed runs without the user asking for an install, and
-            // install state knows where that one came from.
-            || crate::toolset::install_state::get_tool_full(&crate::backend::unalias_backend(
-                tool.trim(),
-            ))
-            .is_some_and(|full| is_git_source(&full)))
+        && (is_git_source(tool) || sources_named(tool).iter().any(|full| is_git_source(full)))
+}
+
+/// The backends that the user's environment, aliases and installs give the name `tool`.
+fn sources_named(tool: &str) -> Vec<String> {
+    let short = crate::backend::unalias_backend(tool.trim());
+    let alias = crate::config::is_loaded()
+        .then(crate::config::Config::get_)
+        .and_then(|config| config.aliased_backend(&short).map(str::to_string));
+    [
+        crate::args::env_backend_override(&short),
+        alias,
+        crate::toolset::install_state::get_tool_full(&short),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Whether the tool's version is passed to git as a ref without saying which kind it is.
@@ -46,11 +62,17 @@ fn is_git_source(tool: &str) -> bool {
 fn may_be_unpublished_commit(version: &str) -> bool {
     let version = version.trim();
     // `tag:` and `branch:` do not limit what git looks up here: the npm backend drops them.
-    // `prefix:` and `sub-<n>:` fall back to the version they name.
+    // `prefix:` and `sub-<n>:` fall back to the version they name. `ToolRequest` reads only the
+    // first four with a dash as well: `prefix-1` is a tag's name.
     let git_ref = match version.split_once([':', '-']) {
-        Some(("ref" | "rev" | "tag" | "branch" | "prefix", git_ref)) => git_ref,
-        Some(("sub", rest)) => rest.split_once(':').map_or(rest, |(_, version)| version),
-        _ => version,
+        Some(("ref" | "rev" | "tag" | "branch", git_ref)) => git_ref,
+        _ => match version.split_once(':') {
+            // npm picks among the repository's tags
+            Some(("semver", _)) => return false,
+            Some(("prefix", version)) => version,
+            Some((sub, version)) if sub.starts_with("sub-") => version,
+            _ => version,
+        },
     };
     // GitHub's API reads `pull/1/head` as `refs/pull/1/head`.
     let name = git_ref.strip_prefix("refs/").unwrap_or(git_ref);
@@ -155,7 +177,10 @@ mod tests {
             "tag:v1.0.0",
             "branch:main",
             "prefix:24",
+            "prefix-deadbeef",
             "sub-1:latest",
+            "sub-deadbeef",
+            "semver:^1.2.0",
             "^1.2",
             "~1.2",
         ] {

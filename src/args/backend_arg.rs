@@ -325,6 +325,16 @@ fn backend_override_env_keys(short: &str) -> Arc<[String]> {
     found
 }
 
+/// The backend a `MISE_BACKENDS_<TOOL>` variable gives the tool `short`.
+pub(crate) fn env_backend_override(short: &str) -> Option<String> {
+    if !crate::env::backend_override_vars_set() {
+        return None;
+    }
+    backend_override_env_keys(short)
+        .iter()
+        .find_map(|key| env::var(key).ok())
+}
+
 fn parse_backend_components(
     short: &str,
     full: Option<&String>,
@@ -1242,12 +1252,7 @@ impl BackendArg {
     }
 
     fn env_backend_override(&self) -> Option<String> {
-        if !crate::env::backend_override_vars_set() {
-            return None;
-        }
-        backend_override_env_keys(&self.short)
-            .iter()
-            .find_map(|key| env::var(key).ok())
+        env_backend_override(&self.short)
     }
 
     fn backend_alias_opts_from_loaded_config(&self) -> Option<ToolVersionOptions> {

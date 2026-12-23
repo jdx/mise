@@ -62,6 +62,11 @@ for name in "$tool" mytool; do
     rm project/.tool-versions
   done
 
+  # a trailing colon is not part of the name
+  echo "$name: $commit" >project/.tool-versions
+  assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
+  rm project/.tool-versions
+
   # what the maintainers published loads without trust
   printf '[tools]\n"%s" = "v2"\n' "$name" >project/mise.toml
   assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "published-2"
@@ -71,6 +76,21 @@ done
 printf '[tools]\nmytool = "%s"\n' "$commit" >project/mise.toml
 (cd project && mise trust)
 assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "UNPUBLISHED"
+
+# An alias that names the git source only since after the install: what is installed says
+# another backend, so the alias itself has to be looked up. `project` is trusted by now.
+rm -rf "$MISE_DATA_DIR/installs"
+mise install
+assert "gitpkg" "published"
+grep -rl "npm:git" "$MISE_DATA_DIR/installs" --include='*.toml' | xargs sed -i.bak "s|$tool|npm:gitpkg|"
+assert_not_contains "cat $MISE_DATA_DIR/installs/.mise-installs.toml" "npm:git+"
+mkdir repointed
+printf '[tools]\nmytool = "%s"\n' "$commit" >repointed/mise.toml
+assert_fail_contains "cd repointed && gitpkg 2>&1 </dev/null" "not trusted"
+printf '[tools]\nmytool = "latest"\n' >repointed/mise.toml
+printf '[[tools.mytool]]\nversion = "%s"\n' "$commit" >repointed/mise.lock
+assert_contains "cd repointed && gitpkg 2>&1 </dev/null" "needs its config to be trusted"
+assert "cd repointed && gitpkg 2>/dev/null </dev/null" "published-2"
 
 # the other backend whose version is a git ref
 mkdir python
