@@ -479,7 +479,18 @@ impl Git {
     /// Fetches the tag `name` as the remote has it, in place of any local one.
     pub fn fetch_tag(&self, name: &str) -> Result<()> {
         let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
-        git_cmd_read!(&self.dir, "fetch", &self.remote_name(), &refspec)?;
+        let cmd = git_cmd!(&self.dir, "fetch", &self.remote_name(), &refspec)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked();
+        let res = cmd.run()?;
+        if !res.status.success() {
+            return Err(eyre!(
+                "git failed: {}",
+                String::from_utf8_lossy(&res.stdout)
+            ));
+        }
         Ok(())
     }
 

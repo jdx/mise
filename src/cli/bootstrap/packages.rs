@@ -293,6 +293,9 @@ async fn converge_bootstrap_plugin(
     // Another process may have locked a commit, or replaced or removed the
     // plugin, while this one waited.
     lockfile::invalidate_caches();
+    if upgrade.is_some() && !plugin_path.exists() {
+        bail!("plugin {name} was uninstalled while the upgrade waited");
+    }
     let pin = PluginPin::new(config, name, declared)?;
     let (source, release) = match upgrade {
         Some(release) => (
