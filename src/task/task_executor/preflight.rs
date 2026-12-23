@@ -120,6 +120,7 @@ impl TaskExecutor {
             .envs(&filtered_env)
             .with_sandbox(sandbox)
             .spare_from_failure_kill(allow_during_interruption)
+            .stop_waiting_if(self.run_failing(allow_during_interruption))
             .optimize_inline(&command, &[], self.implicit_inline_shell(task))
             .stdin(Stdio::null())
             .stdout(Stdio::null())

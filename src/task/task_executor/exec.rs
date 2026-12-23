@@ -12,10 +12,8 @@ use crate::task::task_source_checker::{remove_auto_output, task_cwd};
 use crate::task::{Task, TaskCacheAudit, TaskCacheOutput};
 use crate::ui::style;
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, bail};
+use eyre::{Context, Result, bail};
 use itertools::Itertools;
-#[cfg(unix)]
-use nix::errno::Errno;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::ops::Deref;
@@ -117,7 +115,7 @@ impl TaskExecutor {
             let file = dir.path().join("script");
             tokio::fs::write(&file, script.as_bytes()).await?;
             file::make_executable(&file)?;
-            self.exec_with_text_file_busy_retry(&file, args, ctx).await
+            self.exec(&file, args, ctx).await
         } else {
             let (program, shell_args, cmd_verbatim) =
                 self.get_cmd_program_and_args(script, ctx.task, args)?;
@@ -213,6 +211,7 @@ impl TaskExecutor {
                 .with_timeout(timeout)
                 .with_sandbox(sandbox.clone())
                 .spare_from_failure_kill(allow_during_interruption)
+                .stop_waiting_if(self.run_failing(allow_during_interruption))
                 .optimize_inline(command, &[], self.implicit_inline_shell(task));
             runner.apply_sandbox().await?;
             let (stdout_hash, stderr_hash) = runner
@@ -329,36 +328,6 @@ impl TaskExecutor {
         let (program, args) = self.get_file_program_and_args(script, &shell, args)?;
         self.exec_program(&program, &args, false, None, Some(script), ctx)
             .await
-    }
-
-    async fn exec_with_text_file_busy_retry(
-        &self,
-        file: &Path,
-        args: &[String],
-        ctx: TaskExecContext<'_>,
-    ) -> Result<()> {
-        const ETXTBUSY_RETRIES: usize = 3;
-        const ETXTBUSY_SLEEP_MS: u64 = 50;
-
-        let mut attempt = 0;
-        loop {
-            match self.exec(file, args, ctx).await {
-                Ok(()) => break Ok(()),
-                Err(err) if Self::is_text_file_busy(&err) && attempt < ETXTBUSY_RETRIES => {
-                    attempt += 1;
-                    trace!(
-                        "retrying execution of {} after ETXTBUSY (attempt {}/{})",
-                        display_path(file),
-                        attempt,
-                        ETXTBUSY_RETRIES
-                    );
-                    // Exponential backoff: 50ms, 100ms, 200ms
-                    let sleep_ms = ETXTBUSY_SLEEP_MS * (1 << (attempt - 1));
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                }
-                Err(err) => break Err(err),
-            }
-        }
     }
 
     async fn exec_program(
@@ -542,9 +511,9 @@ impl TaskExecutor {
         // interruption: the task ran, and its cleanup and history still apply. A failure
         // between this check and the spawn is caught once the command is registered, and
         // the command is stopped as the failure's sweep stops the others.
-        let failed_tasks = self.failed_tasks.clone();
-        let stops_retry = retry && !allow_during_interruption && !self.continue_on_error;
-        let retry_stopped = move || stops_retry && !failed_tasks.lock().unwrap().is_empty();
+        let stop_waiting = self.run_failing(allow_during_interruption);
+        let run_failing = self.run_failing(allow_during_interruption);
+        let retry_stopped = move || retry && run_failing();
         if retry_stopped() {
             bail!("not retried: the run is stopping because another task failed");
         }
@@ -947,6 +916,8 @@ impl TaskExecutor {
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
             .stop_once_registered_if(retry_stopped)
+            // A first attempt is left to start, but not after waiting for its file.
+            .stop_waiting_if(stop_waiting)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
@@ -958,25 +929,6 @@ impl TaskExecutor {
         result?;
         trace!("{prefix} exited successfully");
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn is_text_file_busy(err: &Report) -> bool {
-        err.chain().any(|cause| {
-            if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
-                && let Some(code) = io_err.raw_os_error()
-            {
-                // ETXTBUSY (Text file busy) on Unix
-                return code == Errno::ETXTBSY as i32;
-            }
-            false
-        })
-    }
-
-    #[cfg(not(unix))]
-    #[allow(unused_variables)]
-    fn is_text_file_busy(err: &Report) -> bool {
-        false
     }
 }
 
