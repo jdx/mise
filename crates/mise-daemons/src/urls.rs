@@ -1615,8 +1615,9 @@ mod tests {
         // Not there yet, and creating it would change the label.
         assert!(inputs.contains(&primary.join("pitchfork.local.toml")));
         // Deleting the worktree by hand is noticed before git prunes it, and so
-        // is putting it back.
-        let dot_git = linked.canonicalize().unwrap().join(".git");
+        // is putting it back. The path is the one git recorded, which symlinks
+        // in it, as in macOS's temporary directory, leave unresolved.
+        let dot_git = linked.join(".git");
         assert!(inputs.contains(&dot_git));
         let pointer = std::fs::read(&dot_git).unwrap();
         std::fs::remove_file(&dot_git).unwrap();
