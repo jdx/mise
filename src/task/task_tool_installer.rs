@@ -123,6 +123,9 @@ impl<'a> TaskToolInstaller<'a> {
         let task_name = &task.name;
         let task_config_files = TaskContextBuilder::load_hierarchy(config, task, dir).await?;
 
+        // the aliases of a `mise_env` task's files, which the merged toolset below lacks
+        let view = Box::pin(TaskContextBuilder::environment_view(config, task, dir)).await?;
+
         let mut tool_requests: Vec<crate::toolset::ToolRequest> = vec![];
         let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -181,6 +184,18 @@ impl<'a> TaskToolInstaller<'a> {
                     );
                     tool_requests.extend(reqs.iter().cloned());
                     seen_tools.insert(tool_key);
+                }
+            }
+        }
+
+        if let Some(view) = view {
+            for request in &mut tool_requests {
+                if let crate::toolset::ToolRequest::Version {
+                    backend, version, ..
+                } = request
+                    && let Some(alias) = view.resolve_static_alias(&backend.backend()?, version)?
+                {
+                    *version = alias;
                 }
             }
         }

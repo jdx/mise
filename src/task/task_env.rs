@@ -116,7 +116,18 @@ impl Task {
         if let Some(ts) = TASK_TOOLSET_CACHE.lock().unwrap().get(&key) {
             return Ok(Some(ts.clone()));
         }
-        let files = TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
+        let view = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
+        .await?;
+        let (files, config) = match &view {
+            // its aliases are the ones of the selected files
+            Some(view) => (view.config_files.clone(), view),
+            None => (
+                TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?,
+                config,
+            ),
+        };
         let ts = Arc::new(
             ToolsetBuilder::new()
                 .with_config_files(files)

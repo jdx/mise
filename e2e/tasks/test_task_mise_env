@@ -145,3 +145,20 @@ cat <<'TOML' >>mise.toml
 mise_env = "sub"
 TOML
 assert_contains "mise run where" "sub-picked"
+
+# a `[tool_alias]` of the selected environment applies to its tools and `{{ tools.* }}`
+cat <<'TOML' >mise.alias.toml
+[tools]
+tiny = "mine"
+[tool_alias.tiny.versions]
+mine = "3.0.1"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.aliased]
+mise_env = "alias"
+skip_if = 'test "{{ tools.tiny.version }}" != 3.0.1'
+run = 'echo "aliased={{ tools.tiny.version }}"; rtx-tiny'
+TOML
+assert_contains "mise run aliased" "aliased=3.0.1"
+assert_contains "mise run aliased" "v3.0.1"

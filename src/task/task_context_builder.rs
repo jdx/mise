@@ -201,6 +201,8 @@ impl TaskContextBuilder {
             );
 
             let task_config_files = Self::load_hierarchy(config, task, &task_dir).await?;
+            // the view of a `mise_env` task has the aliases of the selected files
+            let view = Box::pin(Self::environment_view(config, task, &task_dir)).await?;
 
             let mut builder = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
@@ -210,7 +212,7 @@ impl TaskContextBuilder {
                 builder =
                     builder.with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?);
             }
-            let task_ts = builder.build(config).await?;
+            let task_ts = builder.build(view.as_ref().unwrap_or(config)).await?;
 
             trace!("task {} final toolset: {:?}", task.name, task_ts);
 
