@@ -325,6 +325,11 @@ mod tests {
         ensure_compatible_install_requests(&requests).unwrap();
     }
 
+    /// How an error names a config file, which differs on Windows.
+    fn source_label(path: &str) -> String {
+        ToolSource::MiseToml(path.into()).to_string()
+    }
+
     #[test]
     fn option_conflict_names_the_values_and_sources() {
         let requests = [
@@ -336,11 +341,17 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains(r#"components = "clippy" (/tmp/first.toml)"#),
+            err.contains(&format!(
+                r#"components = "clippy" ({})"#,
+                source_label("/tmp/first.toml")
+            )),
             "{err}"
         );
         assert!(
-            err.contains(r#"components = ["rustfmt"] (/tmp/second.toml)"#),
+            err.contains(&format!(
+                r#"components = ["rustfmt"] ({})"#,
+                source_label("/tmp/second.toml")
+            )),
             "{err}"
         );
     }
@@ -356,10 +367,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("install_env is set (/tmp/first.toml)"),
+            err.contains(&format!(
+                "install_env is set ({})",
+                source_label("/tmp/first.toml")
+            )),
             "{err}"
         );
-        assert!(err.contains("npm_args is set (/tmp/second.toml)"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "npm_args is set ({})",
+                source_label("/tmp/second.toml")
+            )),
+            "{err}"
+        );
         assert!(!err.contains("123456") && !err.contains("hunter2"), "{err}");
     }
 
@@ -390,7 +410,10 @@ mod tests {
             let err = ensure_compatible_install_requests(&requests)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("is set (/tmp/first.toml)"), "{err}");
+            assert!(
+                err.contains(&format!("is set ({})", source_label("/tmp/first.toml"))),
+                "{err}"
+            );
             assert!(!err.contains("hunter2"), "{err}");
         }
     }
