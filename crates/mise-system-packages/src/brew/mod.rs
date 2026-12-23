@@ -249,6 +249,7 @@ impl BrewManager {
         let resolve::Closure {
             formulae: closure,
             unplanned,
+            trimmed,
         } = resolve::resolve_closure_with_taps(
             pkgs,
             tap_urls,
@@ -310,6 +311,17 @@ impl BrewManager {
         } else {
             formulae_to_pour(&closure, pour::keg_installed)?
         };
+        // resolution trusted the receipt of a keg that has since gone, so the
+        // closure may lack a dependency the replacement needs
+        if let Some(rf) = to_pour
+            .iter()
+            .find(|rf| trimmed.contains(&resolve::formula_identity(&rf.formula)))
+        {
+            bail!(
+                "brew: {} changed while mise was resolving its dependencies; run the command again",
+                rf.formula.name
+            );
+        }
         if to_pour.is_empty() {
             if unplanned.is_empty() {
                 info!("brew: all formulae already poured");
