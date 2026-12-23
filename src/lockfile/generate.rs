@@ -1253,6 +1253,7 @@ pub async fn generate(
         generated_header_url: previous.generated_header_url.clone(),
         tool_stubs: previous.tool_stubs.clone(),
         skills: previous.skills.clone(),
+        bootstrap_plugins: previous.bootstrap_plugins.clone(),
         native_packages: previous.native_packages.clone(),
         ..Default::default()
     };

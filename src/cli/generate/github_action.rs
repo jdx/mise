@@ -267,13 +267,19 @@ jobs:
     timeout-minutes: 30
     steps:
       # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name.
+      # this repository, which the comment event does not name. Whoever opens a
+      # pull request picks its base, whose mise.toml runs here with the
+      # publishing token, so only the default branch is accepted.
       - id: rebase
         if: github.event_name == 'issue_comment'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and {branch_check}) | .base.ref')
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and {branch_check} and
+              .base.ref == .base.repo.default_branch) | .base.ref') || {{
+            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
+            exit 1
+          }}
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{{{ github.token }}}}
