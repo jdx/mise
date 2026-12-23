@@ -1,6 +1,7 @@
 //! Transfer a pinned repository without copying its configuration or credentials.
 use eyre::{Context, Result, bail};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -33,7 +34,14 @@ pub struct InstallOptions {
 /// as one URL, which drops the rest of a line that has a credential in a query.
 /// Control characters are escaped because a remote can send its own messages.
 fn git_failure(output: &Output) -> String {
-    match broken_git_config_key(std::env::vars_os()) {
+    git_failure_in_env(output, std::env::vars_os())
+}
+
+fn git_failure_in_env(
+    output: &Output,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> String {
+    match broken_git_config_var(vars) {
         // git refuses to run and prints the key, which can be a URL whose
         // credential the line break splits, so no line of it is a whole URL.
         Some(name) => format!(
@@ -44,15 +52,17 @@ fn git_failure(output: &Output) -> String {
     }
 }
 
-/// The name of a `GIT_CONFIG_KEY_<n>` variable whose value holds a line break.
-fn broken_git_config_key(
-    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> Option<String> {
+/// The name of a variable that gives git a config key and holds a line break.
+/// `GIT_CONFIG_PARAMETERS`, which `git -c` sets, holds values too. A line break
+/// in one of those is valid, but telling them apart takes git's own parser.
+fn broken_git_config_var(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Option<String> {
     vars.into_iter().find_map(|(name, value)| {
         let name = name.to_str()?.to_ascii_uppercase();
-        let index = name.strip_prefix("GIT_CONFIG_KEY_")?;
-        (index.bytes().all(|b| b.is_ascii_digit()) && value.to_string_lossy().contains('\n'))
-            .then_some(name)
+        let holds_key = name == "GIT_CONFIG_PARAMETERS"
+            || name
+                .strip_prefix("GIT_CONFIG_KEY_")
+                .is_some_and(|index| index.bytes().all(|b| b.is_ascii_digit()));
+        (holds_key && value.to_string_lossy().contains(['\n', '\r'])).then_some(name)
     })
 }
 
@@ -532,20 +542,39 @@ mod tests {
         )
     }
     #[test]
-    fn finds_a_git_config_key_with_a_line_break() {
-        let find = |name: &str, value: &str| broken_git_config_key([(name.into(), value.into())]);
-        let broken = "url.https://u:TOP\nSECRET@host/.insteadOf";
-        assert_eq!(
-            find("GIT_CONFIG_KEY_0", broken).as_deref(),
-            Some("GIT_CONFIG_KEY_0")
-        );
-        assert_eq!(
-            find("GIT_CONFIG_KEY_0", "url.https://u:p@host/.insteadOf"),
-            None
-        );
-        // a value may hold a line break
-        assert_eq!(find("GIT_CONFIG_VALUE_0", broken), None);
-        assert_eq!(find("GIT_CONFIG_KEY_0\nx", broken), None);
+    fn git_failures_hide_a_config_key_split_by_a_line_break() {
+        let failure = |name: &str, value: &str| {
+            // what git prints for a key that holds a line break
+            let output = Output {
+                status: Default::default(),
+                stdout: vec![],
+                stderr: format!("error: invalid key (newline): {value}\nfatal: bye\n").into(),
+            };
+            git_failure_in_env(&output, [(name.into(), value.into())])
+        };
+        for newline in ["\n", "\r", "\r\n"] {
+            let key = format!("url.https://u:TOP{newline}SECRET@host/.insteadOf");
+            for (name, value) in [
+                ("GIT_CONFIG_KEY_0", key.clone()),
+                ("GIT_CONFIG_KEY_12", key.clone()),
+                ("GIT_CONFIG_PARAMETERS", format!("'{key}'='https://x/'")),
+            ] {
+                let message = failure(name, &value);
+                assert!(message.contains(name), "{message}");
+                assert!(!message.contains("TOP"), "{message}");
+                assert!(!message.contains("SECRET"), "{message}");
+            }
+        }
+        // Any other variable leaves git's message in place.
+        for (name, value) in [
+            ("GIT_CONFIG_KEY_0", "url.https://host/.insteadOf"),
+            ("GIT_CONFIG_PARAMETERS", "'a.b'='c'"),
+            ("GIT_CONFIG_VALUE_0", "two\nlines"),
+            ("OTHER", "two\nlines"),
+        ] {
+            let message = failure(name, value);
+            assert!(message.ends_with("\nfatal: bye"), "{message}");
+        }
     }
 
     #[test]
