@@ -433,11 +433,20 @@ its environment:
   `members` and `exclude`.
 
 ```mise-toml
+# packages/api/mise.toml
 [tasks.test]
-dir = "packages/api"
-run = "uv run pytest"
-sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 ```
+
+`uv.lock` does not change when the code of another member does, so
+[`^src/**`](/tasks/workspace-graph.html#upstream-sources) adds the sources of the
+members this one depends on. It requires `monorepo_root = true` in the root config.
+
+List the root `pyproject.toml` only in tasks that read settings from it, such as a
+Ruff task when `[tool.ruff]` is there, or this one when `[tool.pytest]` or
+`[tool.pytest.ini_options]` is. In any other task, a change to an unrelated `[tool.*]`
+table makes it run again for nothing.
 
 A task that runs at the workspace root, or whose project the lockfile does not list or
 the workspace's `members` and `exclude` do not currently select, hashes both files whole, as does a file that does not parse. Without
