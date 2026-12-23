@@ -91,9 +91,11 @@ automerge = true
 # release age, then every other crate, a breaking requirement on its own. Each
 # group raises a requirement when a release needs it and also updates its
 # crates within their requirements, including the ones only Cargo.lock holds.
+#
+# rattler alone has no `bump`: its breaking releases need a newer Rust than
+# mise's MSRV, so it stays within its requirements until the MSRV can move.
 [upgrade_prs.groups.cargo-rattler]
 cargo = ["rattler", "rattler_*"]
-bump = true
 automerge = true
 
 [upgrade_prs.groups.cargo-sigstore]
