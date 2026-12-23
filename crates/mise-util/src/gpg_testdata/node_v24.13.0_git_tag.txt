@@ -1,0 +1,7 @@
+object def0bdf8abee441cfcbf793a8dc24a6f3b899573
+type commit
+tag v24.13.0
+tagger Marco Ippolito <marcoippolito54@gmail.com> 1768310616 +0100
+
+2026-01-13 Node.js v24.13.0 'Krypton' (LTS) Release
+Git-EVTag-v0-SHA512: f6fd214d8fef7bb59d5ca9692798b55f4ac592c11fbaf66e18cafb8dbbfb20ed8787324e69843402e11eb0b6a39f584d0497416ff14f2512b2ab3b6778d9b8ef
