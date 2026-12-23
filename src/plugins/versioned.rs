@@ -49,10 +49,10 @@ pub fn select(tags: &[Release], spec: &PluginVersion) -> Option<Release> {
     let query = spec.version.as_str();
     let wanted = numbers(query);
     if query != "latest" && wanted.is_none() {
-        let full = format!("{prefix}{query}");
-        return tags
+        // as written, or with the `v` that `query` may leave out
+        return [format!("{prefix}{query}"), format!("{prefix}v{query}")]
             .iter()
-            .find(|r| r.tag == full || (prefix.is_empty() && r.tag == format!("v{query}")))
+            .find_map(|full| tags.iter().find(|r| r.tag == *full))
             .cloned();
     }
     tags.iter()
@@ -307,6 +307,10 @@ mod tests {
             Some("ps5-config-v0.3.0")
         );
         assert_eq!(selected(&names, "latest", None), None);
+        assert_eq!(
+            selected(&["plugin-v1.0.0-rc1"], "1.0.0-rc1", Some("plugin-")).as_deref(),
+            Some("plugin-v1.0.0-rc1")
+        );
     }
 
     #[test]
