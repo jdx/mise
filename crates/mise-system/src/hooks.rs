@@ -273,6 +273,7 @@ pub(crate) async fn execute(shell: &[String], command: &str) -> Result<()> {
     };
     mise_util::cmd::CmdLineRunner::new(program)
         .cmd_body_args(shell_args, command)
+        .envs(crate::host::mise_env_for_child())
         .optimize_inline(command, &[], mise_util::shells::implicit_inline_shell())
         .raw(true)
         .execute_async()

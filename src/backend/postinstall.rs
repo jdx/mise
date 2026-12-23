@@ -237,6 +237,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
         .env(env::MISE_TOOL_VERSION_ENV_VAR, tv.version.clone())
         .with_pr(ctx.pr.as_ref())
         .cmd_body_args(shell_args, &rendered_script)
+        .envs(env::mise_env_for_child())
         .envs(env_vars);
     for key in install_env_removals {
         runner = runner.env_remove(key);
