@@ -149,6 +149,8 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
             syscall_number(libc::SYS_kill),
             syscall_number(libc::SYS_tkill),
             syscall_number(libc::SYS_tgkill),
+            // The other ways to send a signal.
+            syscall_number(libc::SYS_pidfd_send_signal),
             syscall_number(libc::SYS_ptrace),
         ]
         .into_iter()
@@ -188,9 +190,15 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         {
             rules.entry(syscall).or_default().push(is_unix.clone());
         }
-        // ptrace is not shared with x32, which has its own number for it.
+        // These are not shared with x32, which has its own numbers for them.
+        for syscall in [libc::SYS_rt_sigqueueinfo, libc::SYS_rt_tgsigqueueinfo] {
+            rules.insert(syscall_number(syscall), deny.clone());
+        }
         #[cfg(target_arch = "x86_64")]
-        rules.insert(521 | X32_SYSCALL_BIT, deny.clone());
+        for syscall in [521, 524, 536] {
+            // ptrace, rt_sigqueueinfo, rt_tgsigqueueinfo
+            rules.insert(syscall | X32_SYSCALL_BIT, deny.clone());
+        }
     }
 
     let filter: BpfProgram = SeccompFilter::new(
@@ -440,6 +448,32 @@ mod tests {
             apply_seccomp_filter(NetworkPolicy::Unrestricted, true).unwrap();
             std::thread::spawn(|| {}).join().unwrap();
             assert!(std::process::Command::new("/bin/true").status().is_err());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A process descriptor or a queued signal reaches another process as
+    /// well as `kill` does.
+    #[test]
+    fn test_deny_process_refuses_every_way_to_signal() {
+        std::thread::spawn(|| {
+            apply_seccomp_filter(NetworkPolicy::Unrestricted, true).unwrap();
+            let null = std::ptr::null::<libc::siginfo_t>();
+            // Arguments the kernel would reject, so an unfiltered call fails
+            // with something other than EPERM.
+            let refused = |result: libc::c_long| {
+                result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            };
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, -1, 0, null, 0)
+            }));
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_rt_sigqueueinfo, -1, -1, null)
+            }));
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_rt_tgsigqueueinfo, -1, -1, -1, null)
+            }));
         })
         .join()
         .unwrap();

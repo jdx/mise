@@ -1005,6 +1005,14 @@ async fn test_deny_process_sandbox_refuses_a_second_program() {
     let dir = tempfile::tempdir().unwrap();
     let second = dir.path().join("cat");
     std::fs::copy("/bin/cat", &second).unwrap();
+    // It runs without the sandbox, so a failure below is the sandbox's and not,
+    // say, a temporary directory mounted noexec.
+    let unsandboxed = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"exec "$0" /dev/null"#])
+        .arg(&second)
+        .status()
+        .unwrap();
+    assert!(unsandboxed.success());
 
     let mut runner = super::CmdLineRunner::new("/bin/sh")
         .args(["-c", r#"exec "$0" /dev/null"#])

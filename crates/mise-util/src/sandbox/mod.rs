@@ -651,7 +651,8 @@ impl SandboxConfig {
     #[cfg(target_os = "linux")]
     fn apply_linux(&self, program: &str) -> eyre::Result<()> {
         if self.needs_landlock() {
-            landlock::apply_landlock(self, Some(std::path::Path::new(program)))?;
+            let executables = launch_executables(std::path::Path::new(program));
+            landlock::apply_landlock(self, &executables)?;
         }
         // the filter also refuses terminal input injection, which every sandbox needs
         if self.restricts_more_than_env() {
@@ -733,9 +734,23 @@ pub fn landlock_check(config: &SandboxConfig) -> eyre::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn landlock_apply(
     config: &SandboxConfig,
-    initial_program: &std::path::Path,
+    executables: &[std::path::PathBuf],
 ) -> eyre::Result<()> {
-    landlock::apply_landlock(config, Some(initial_program))
+    landlock::apply_landlock(config, executables)
+}
+
+/// What the kernel opens for execution to start `program`: the file itself and,
+/// for a dynamic executable, the loader its header names. `deny_process` permits
+/// only these. The loader can be run by hand to start another program, which
+/// still replaces this process: it stays in the sandbox and under the seccomp
+/// filter that refuses new processes.
+///
+/// Reads the file, so call it before forking, not in `pre_exec`.
+#[cfg(target_os = "linux")]
+pub fn launch_executables(program: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::iter::once(program.to_path_buf())
+        .chain(crate::elf::interpreter(program))
+        .collect()
 }
 
 /// Apply the seccomp filter: terminal input injection always, network and processes as asked (Linux only).
