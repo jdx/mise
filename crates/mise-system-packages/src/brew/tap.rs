@@ -492,38 +492,24 @@ async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf
     if let Some(ruby) = first_usable_ruby(crate::host::installed_ruby().await?, refused).await? {
         return Ok(Some(ruby));
     }
-    let homebrew = homebrew_ruby(&super::prefix::prefix()).await;
-    first_usable_ruby(homebrew, refused).await
+    first_usable_ruby(homebrew_rubies(&super::prefix::prefix()), refused).await
 }
 
 /// Every `ruby` on `PATH` that is not a mise shim. A relative `PATH` entry is
 /// made absolute, as evaluation may run from a tap checkout instead.
 fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
-    let prefix = super::prefix::prefix();
     mise_util::file::which_all_no_shims("ruby")
         .map(|ruby| std::path::absolute(&ruby).unwrap_or(ruby))
         .enumerate()
-        .filter(move |(position, ruby)| may_try_path_ruby(*position, ruby, &prefix))
+        .filter(|(position, ruby)| may_try_path_ruby(*position, ruby))
         .map(|(_, ruby)| ruby)
 }
 
 /// The first `ruby` on `PATH` is the one the user's shell runs. Going past it
-/// must not run a program in the Homebrew prefix that another account could
-/// have replaced (see [`super::prefix::may_run`]).
-fn may_try_path_ruby(position: usize, ruby: &Path, prefix: &Path) -> bool {
-    position == 0 || !is_in_prefix(ruby, prefix) || super::prefix::may_run(ruby)
-}
-
-/// Whether `ruby` is spelled under `prefix` or leads into it, however either of
-/// them is reached through links.
-fn is_in_prefix(ruby: &Path, prefix: &Path) -> bool {
-    if ruby.starts_with(prefix) {
-        return true;
-    }
-    match (ruby.canonicalize(), prefix.canonicalize()) {
-        (Ok(ruby), Ok(prefix)) => ruby.starts_with(prefix),
-        _ => false,
-    }
+/// must not run a program that another account could have replaced, wherever it
+/// is or leads (see [`super::prefix::may_run`]).
+fn may_try_path_ruby(position: usize, ruby: &Path) -> bool {
+    position == 0 || super::prefix::may_run(ruby)
 }
 
 async fn first_usable_ruby(
@@ -792,14 +778,11 @@ fn parse_tap_migration(text: &str, name: &str) -> Result<Option<TapMigration>> {
 /// A Ruby 3 or newer that Homebrew keeps in its prefix but not on `PATH`: the
 /// keg-only `ruby` formula (or a versioned `ruby@N`), or the portable Ruby
 /// `brew` itself runs on. Checking its version runs it, so only a Ruby that no
-/// other account can replace is tried (see [`super::prefix::may_run`]).
-async fn homebrew_ruby(prefix: &Path) -> Option<PathBuf> {
-    for ruby in homebrew_ruby_candidates(prefix) {
-        if ruby.is_file() && super::prefix::may_run(&ruby) && ruby_is_compatible(&ruby).await {
-            return Some(ruby);
-        }
-    }
-    None
+/// other account can replace is listed (see [`super::prefix::may_run`]).
+fn homebrew_rubies(prefix: &Path) -> impl Iterator<Item = PathBuf> {
+    homebrew_ruby_candidates(prefix)
+        .into_iter()
+        .filter(|ruby| ruby.is_file() && super::prefix::may_run(ruby))
 }
 
 /// Every candidate is checked for a compatible version, so the order only
@@ -1355,23 +1338,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn passes_over_a_later_prefix_ruby_others_can_replace() -> Result<()> {
+    fn passes_over_a_later_ruby_others_can_replace() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
-        let prefix = temp.path().canonicalize()?.join("brew");
-        let bin = prefix.join("bin");
-        mise_util::file::create_dir_all(&bin)?;
-        let ruby = bin.join("ruby");
+        let root = temp.path().canonicalize()?;
+        let mode =
+            |dir: &Path, mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+        let [safe, open] = ["safe", "open"].map(|dir| root.join(dir));
+        for dir in [&safe, &open] {
+            mise_util::file::create_dir_all(dir)?;
+            mode(dir, 0o755)?;
+        }
+        mode(&root, 0o755)?;
+        let ruby = safe.join("ruby");
         mise_util::file::write(&ruby, "#!/bin/sh\n")?;
         mise_util::file::make_executable(&ruby)?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+        assert!(may_try_path_ruby(1, &ruby));
 
-        assert!(may_try_path_ruby(0, &ruby, &prefix));
-        assert!(!may_try_path_ruby(1, &ruby, &prefix));
-        let link = prefix.with_file_name("linked-brew");
-        std::os::unix::fs::symlink(&prefix, &link)?;
-        assert!(!may_try_path_ruby(1, &ruby, &link));
-        assert!(may_try_path_ruby(1, &ruby, &prefix.join("elsewhere")));
+        // a link out of a safe directory, through one anyone can write to
+        // and back again
+        let hop = open.join("ruby");
+        std::os::unix::fs::symlink(&ruby, &hop)?;
+        let alias = safe.join("ruby-alias");
+        std::os::unix::fs::symlink(&hop, &alias)?;
+        mode(&open, 0o777)?;
+        assert!(may_try_path_ruby(0, &alias));
+        assert!(!may_try_path_ruby(1, &alias));
         Ok(())
     }
 
@@ -3518,6 +3510,16 @@ end
         Ok(())
     }
 
+    #[cfg(unix)]
+    async fn first_compatible(prefix: &Path) -> Option<PathBuf> {
+        for ruby in homebrew_rubies(prefix) {
+            if ruby_is_compatible(&ruby).await {
+                return Some(ruby);
+            }
+        }
+        None
+    }
+
     /// Homebrew's `ruby` is keg-only, so it is found in the prefix rather
     /// than on `PATH`, and only a Ruby 3 or newer is taken.
     #[cfg(unix)]
@@ -3534,27 +3536,27 @@ end
             mise_util::file::make_executable(&path)?;
             Ok(path)
         };
-        assert_eq!(homebrew_ruby(prefix).await, None);
+        assert_eq!(first_compatible(prefix).await, None);
 
         ruby("opt/ruby/bin/ruby", false)?;
         ruby("opt/ruby@2.7/bin/ruby", false)?;
-        assert_eq!(homebrew_ruby(prefix).await, None);
+        assert_eq!(first_compatible(prefix).await, None);
         let portable = ruby(
             "Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby",
             true,
         )?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(portable));
+        assert_eq!(first_compatible(prefix).await, Some(portable));
         let versioned = ruby("opt/ruby@3.4/bin/ruby", true)?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(versioned.clone()));
+        assert_eq!(first_compatible(prefix).await, Some(versioned.clone()));
         let keg = ruby("opt/ruby/bin/ruby", true)?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(keg.clone()));
+        assert_eq!(first_compatible(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
         // a Ruby any account could replace is not run
         {
             use std::os::unix::fs::PermissionsExt;
             let bin = prefix.join("opt/ruby/bin");
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
-            assert_eq!(homebrew_ruby(prefix).await, Some(versioned));
+            assert_eq!(first_compatible(prefix).await, Some(versioned));
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         }
         Ok(())
