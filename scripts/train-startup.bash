@@ -105,10 +105,17 @@ train_nix() {
 		MISE_OFFLINE=1 MISE_HIDE_UPDATE_WARNING=1 MISE_EXPERIMENTAL=1 \
 		bash -c 'cd "$1" && shift && exec "$@"' -- "$nix_dir" "$bin" "$@"
 }
-if train_nix nix eval --help >/dev/null 2>&1; then
-	echo "  train: nix evaluation"
-	train_nix trust "$nix_dir" >/dev/null 2>&1
-	for package in all system; do
-		train_nix nix eval ".#$package" >/dev/null
-	done
-fi
+echo "  train: nix evaluation"
+train_nix trust "$nix_dir" >/dev/null 2>&1
+for package in all system; do
+	# path: keeps mise from taking a Git checkout around TMPDIR as the flake.
+	if ! train_nix nix eval "path:$nix_dir#$package" >/dev/null 2>"$train_dir/nix.log"; then
+		# Every build has the command, so only its error tells that support is missing.
+		if grep -q "requires mise's Nix backend" "$train_dir/nix.log"; then
+			echo "  train: skipped, this binary has no Nix support"
+			break
+		fi
+		cat "$train_dir/nix.log" >&2
+		exit 1
+	fi
+done
