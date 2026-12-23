@@ -755,7 +755,8 @@ pub(super) async fn parse_detected(
     }
 }
 
-/// Whether a tool version string only takes effect once the config is trusted.
+/// Whether a tool version string only takes effect once the config is trusted, whichever tool
+/// it is for. A config is checked with [`tool_version_requires_trust`], which knows the tool.
 ///
 /// A `path:<dir>` version names a directory that is already on disk, so it needs
 /// no install step: its `bin` is put on PATH as soon as the config loads, which
@@ -769,6 +770,15 @@ pub(super) async fn parse_detected(
 /// pushed, as a plain version names what they released.
 pub fn version_requires_trust(version: &str) -> bool {
     is_path_version(version) || matches!(version.split_once([':', '-']), Some(("ref" | "rev", _)))
+}
+
+/// Whether `version` of the tool a config calls `tool` only takes effect once the config is
+/// trusted: for any tool (see [`version_requires_trust`]), or because this tool is installed
+/// from a git repository, where a version without a prefix is a git ref as well and can name
+/// the same commits as a `ref:` one.
+pub(crate) fn tool_version_requires_trust(tool: &str, version: &str) -> bool {
+    version_requires_trust(version)
+        || crate::backend::git_refs::names_unpublished_commit(tool, version)
 }
 
 /// Whether a tool version is a `path:` version, which safe mode ignores in project config.

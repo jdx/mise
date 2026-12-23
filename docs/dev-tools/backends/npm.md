@@ -58,6 +58,10 @@ mise use 'npm:git+https://github.com/owner/repo'
 mise use 'npm:github:owner/repo@v1.2.0'
 ```
 
+In a project's config, a version that can be a commit ID or a pull request's ref
+needs [trust](/security.html#git-refs), because it can name code that nobody
+published in the repository.
+
 For a private repository, keep the credentials in git's credential helper
 rather than in the URL. mise records the tool, and its dependency graph beside
 `mise.lock`, without URL credentials, but the `package.json` and

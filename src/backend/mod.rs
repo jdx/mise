@@ -60,6 +60,7 @@ mod enablement;
 pub(crate) mod expr_env;
 mod external_plugin_cache;
 pub(crate) mod gem;
+pub(crate) mod git_refs;
 pub(crate) mod github;
 pub(crate) mod go;
 pub(crate) mod http;
