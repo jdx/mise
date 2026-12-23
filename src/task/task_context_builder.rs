@@ -47,6 +47,24 @@ pub(crate) struct SourceConfigEnv {
 /// A task's config file, the directory its hierarchy is loaded from, and which tools it takes.
 type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly);
 
+/// `path` with the first run of whole entries equal to those of `from` replaced by those of
+/// `to`, or unchanged when there is none.
+fn replace_path_entries(path: &str, from: &str, to: &str) -> String {
+    let split = |p: &str| std::env::split_paths(p).collect::<Vec<_>>();
+    let (mut entries, run) = (split(path), split(from));
+    let start = (!from.is_empty())
+        .then(|| entries.windows(run.len().max(1)).position(|w| w == run))
+        .flatten();
+    let Some(start) = start else {
+        return path.to_string();
+    };
+    entries.splice(start..start + run.len(), split(to));
+    std::env::join_paths(entries)
+        .ok()
+        .and_then(|p| p.into_string().ok())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Builds toolset and environment context for task execution
 ///
 /// Handles:
@@ -387,6 +405,11 @@ impl TaskContextBuilder {
         let own = self
             .build_toolset_for_task(config, task, Some(task_cf), &task_tools, own_scope)
             .await?;
+        // unrestricted, the source is set up with the hierarchy's tools alone: a task's own
+        // versions would leave its templates and its PATH disagreeing
+        if !own.project_tools_only {
+            return Ok((all.clone(), all));
+        }
         Ok((all, own))
     }
 
@@ -460,7 +483,7 @@ impl TaskContextBuilder {
         if let (Some(task_path), Some(all_path)) = (task_path, all_path)
             && let Some(path) = values.get_mut(&*env::PATH_KEY)
         {
-            *path = path.replacen(&task_path, &all_path, 1);
+            *path = replace_path_entries(path, &task_path, &all_path);
         }
         // the source starts from the task's base env too, never the current project's; the
         // hierarchy's `_.path` entries go in front of it when the source env is built
@@ -986,6 +1009,19 @@ async fn hierarchy_env_cache_distinguishes_vars() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_path_entries_matches_whole_entries() {
+        let join = |p: &[&str]| std::env::join_paths(p).unwrap().into_string().unwrap();
+        let from = join(&["/usr/bin"]);
+        let to = join(&["/tools/bin", "/usr/bin"]);
+        assert_eq!(
+            replace_path_entries(&join(&["/sdk/usr/bin", "/usr/bin", "/m"]), &from, &to),
+            join(&["/sdk/usr/bin", "/tools/bin", "/usr/bin", "/m"])
+        );
+        let other = join(&["/sdk/usr/bin"]);
+        assert_eq!(replace_path_entries(&other, &from, &to), other);
+    }
 
     #[test]
     fn test_task_context_builder_new() {
