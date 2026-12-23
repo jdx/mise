@@ -12,10 +12,8 @@ use crate::task::task_source_checker::{remove_auto_output, task_cwd};
 use crate::task::{Task, TaskCacheAudit, TaskCacheOutput};
 use crate::ui::style;
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, bail};
+use eyre::{Context, Result, bail};
 use itertools::Itertools;
-#[cfg(unix)]
-use nix::errno::Errno;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::ops::Deref;
@@ -117,7 +115,7 @@ impl TaskExecutor {
             let file = dir.path().join("script");
             tokio::fs::write(&file, script.as_bytes()).await?;
             file::make_executable(&file)?;
-            self.exec_with_text_file_busy_retry(&file, args, ctx).await
+            self.exec(&file, args, ctx).await
         } else {
             let (program, shell_args, cmd_verbatim) =
                 self.get_cmd_program_and_args(script, ctx.task, args)?;
@@ -329,36 +327,6 @@ impl TaskExecutor {
         let (program, args) = self.get_file_program_and_args(script, &shell, args)?;
         self.exec_program(&program, &args, false, None, Some(script), ctx)
             .await
-    }
-
-    async fn exec_with_text_file_busy_retry(
-        &self,
-        file: &Path,
-        args: &[String],
-        ctx: TaskExecContext<'_>,
-    ) -> Result<()> {
-        const ETXTBUSY_RETRIES: usize = 3;
-        const ETXTBUSY_SLEEP_MS: u64 = 50;
-
-        let mut attempt = 0;
-        loop {
-            match self.exec(file, args, ctx).await {
-                Ok(()) => break Ok(()),
-                Err(err) if Self::is_text_file_busy(&err) && attempt < ETXTBUSY_RETRIES => {
-                    attempt += 1;
-                    trace!(
-                        "retrying execution of {} after ETXTBUSY (attempt {}/{})",
-                        display_path(file),
-                        attempt,
-                        ETXTBUSY_RETRIES
-                    );
-                    // Exponential backoff: 50ms, 100ms, 200ms
-                    let sleep_ms = ETXTBUSY_SLEEP_MS * (1 << (attempt - 1));
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                }
-                Err(err) => break Err(err),
-            }
-        }
     }
 
     async fn exec_program(
@@ -958,25 +926,6 @@ impl TaskExecutor {
         result?;
         trace!("{prefix} exited successfully");
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn is_text_file_busy(err: &Report) -> bool {
-        err.chain().any(|cause| {
-            if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
-                && let Some(code) = io_err.raw_os_error()
-            {
-                // ETXTBUSY (Text file busy) on Unix
-                return code == Errno::ETXTBSY as i32;
-            }
-            false
-        })
-    }
-
-    #[cfg(not(unix))]
-    #[allow(unused_variables)]
-    fn is_text_file_busy(err: &Report) -> bool {
-        false
     }
 }
 

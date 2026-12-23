@@ -1597,13 +1597,10 @@ fn a_process_we_may_not_signal_still_counts_as_there() {
     assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
 }
 
-// A child forked by another job can keep a newly written binary open for
-// writing for more than a second. (#17402)
+/// A script that cannot be run until the returned writer is dropped.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_busy_executable_is_run_once_its_writer_lets_go() {
+fn busy_script() -> (tempfile::TempDir, std::path::PathBuf, std::fs::File) {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("busy");
@@ -1613,8 +1610,17 @@ async fn a_busy_executable_is_run_once_its_writer_lets_go() {
         .append(true)
         .open(&program)
         .unwrap();
+    (dir, program, writer)
+}
+
+// A child forked by another job can keep a newly written binary open for
+// writing for more than a second. (#17402)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_busy_executable_is_run_once_its_writer_lets_go() {
+    let (_dir, program, writer) = busy_script();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(500));
         drop(writer);
     });
 
@@ -1626,18 +1632,48 @@ async fn a_busy_executable_is_run_once_its_writer_lets_go() {
     assert_eq!(output, "ran");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeout_ends_the_wait_for_a_busy_executable() {
+    let (_dir, program, _writer) = busy_script();
+    let started = std::time::Instant::now();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(60))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancellation_ends_the_wait_for_a_busy_executable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, program, _writer) = busy_script();
+    let checks = AtomicUsize::new(0);
+    let err = super::CmdLineRunner::new(&program)
+        // Not before the first attempt, then after the first wait.
+        .execute_async_with_cancel_check(|| checks.fetch_add(1, Ordering::SeqCst) > 0)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_task_interrupted_before_start(&err),
+        "{err:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
     let busy = std::io::Error::from_raw_os_error(nix::errno::Errno::ETXTBSY as i32);
-    let mut attempt = 0;
-    let waited: std::time::Duration =
-        std::iter::from_fn(|| super::CmdLineRunner::etxtbsy_backoff(&busy, &mut attempt)).sum();
+    let mut retry = super::BusyRetry::new(None);
+    let waited: std::time::Duration = std::iter::from_fn(|| retry.delay(&busy)).sum();
     assert_eq!(waited, std::time::Duration::from_millis(10_250));
 
     let missing = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOENT as i32);
-    assert_eq!(
-        super::CmdLineRunner::etxtbsy_backoff(&missing, &mut 0),
-        None
-    );
+    assert_eq!(super::BusyRetry::new(None).delay(&missing), None);
+    let expired = super::BusyRetry::new(Some(std::time::Duration::ZERO)).delay(&busy);
+    assert_eq!(expired, None);
 }

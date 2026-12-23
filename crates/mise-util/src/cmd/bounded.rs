@@ -19,7 +19,8 @@ impl CmdLineRunner<'_> {
     /// Return the exit status and bounded output without replaying command output.
     pub async fn output_isolated(mut self, limit: usize) -> Result<std::process::Output> {
         let _read_lock = super::raw_read_lock().await;
-        let timeout = self.timeout.unwrap_or(Duration::from_secs(5));
+        // Set on the runner so it also bounds the wait for a busy executable.
+        let timeout = *self.timeout.get_or_insert(Duration::from_secs(5));
         self.kill_on_drop = true;
         // Through the runner, which applies them at spawn over any set earlier.
         self.stdio.stdin = Some(Stdio::null());
@@ -30,7 +31,7 @@ impl CmdLineRunner<'_> {
             self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
             self.cmd.process_group(0);
         }
-        let mut child = self.spawn_async_with_etxtbsy_retry().await?;
+        let mut child = self.spawn_async_with_etxtbsy_retry(&|| false).await?;
         let _running = RunningPidGuard::new(child.id());
         let tree = ChildTree::new(&mut child)?;
         let stdout = child.stdout.take().expect("piped stdout");

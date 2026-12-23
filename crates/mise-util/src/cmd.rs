@@ -1130,6 +1130,60 @@ fn kill_job(pid: u32) -> bool {
     }
 }
 
+/// The waits between attempts to spawn a busy executable: 50ms, 100ms, 200ms,
+/// 400ms and then every 500ms, for about ten seconds of waiting in all.
+///
+/// Linux does not run a file that is open for writing, and a child that another
+/// job forked while mise was writing this one holds it open until that child's
+/// `execve` gets as far as closing it. With a cold page cache the child can
+/// spend over a second in there, reading its own program.
+struct BusyRetry {
+    attempt: u32,
+    /// The command's timeout bounds the waiting too.
+    deadline: Option<Instant>,
+}
+
+impl BusyRetry {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            attempt: 0,
+            deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+        }
+    }
+
+    /// How long to wait before spawning again after `err`, or `None` to report it.
+    fn delay(&mut self, err: &std::io::Error) -> Option<Duration> {
+        const RETRIES: u32 = 23;
+        if !is_etxtbsy(err) || self.attempt >= RETRIES {
+            return None;
+        }
+        let mut delay = Duration::from_millis((50 << self.attempt.min(4)).min(500));
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            delay = delay.min(left);
+        }
+        self.attempt += 1;
+        trace!(
+            "retrying spawn after ETXTBSY (attempt {}/{RETRIES})",
+            self.attempt
+        );
+        Some(delay)
+    }
+}
+
+#[cfg(unix)]
+fn is_etxtbsy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_err: &std::io::Error) -> bool {
+    false
+}
+
 /// Replaces std's "batch file arguments are invalid" with the reason, when that is a line
 /// break in an argument to a `.cmd`/`.bat` file. std refuses to spawn those because
 /// `cmd.exe` would cut the command line off at the line break, so no quoting can pass it.
@@ -2055,6 +2109,7 @@ impl<'a> CmdLineRunner<'a> {
     /// Stop the command with SIGTERM, as [`Self::kill_unspared`] does, when `stop` says so
     /// once the process is registered. A caller that checked `stop` before the spawn covers
     /// the gap until the process could be signalled: a sweep that ran meanwhile missed it.
+    /// It also ends the waiting for a busy executable.
     pub fn stop_once_registered_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
         self.stop_check = Some(Box::new(stop));
         self
@@ -2533,11 +2588,17 @@ impl<'a> CmdLineRunner<'a> {
         let lossy_stdout = shared_output.is_some();
         #[cfg(not(unix))]
         let lossy_stdout = false;
-        let mut cp = self
-            .spawn_waitable()
-            .await
-            .map_err(|err| self.name_missing_program(err))
-            .wrap_err_with(|| format!("failed to execute command: {self}"))?;
+        let mut cp = match self.spawn_waitable(&is_cancelled).await {
+            Ok(cp) => cp,
+            // Cancelled while waiting for a busy executable: it never started.
+            Err(err) if is_etxtbsy(&err) && is_cancelled() => {
+                return Err(crate::errors::ProcessError::TaskInterrupted.into());
+            }
+            Err(err) => {
+                return Err(self.name_missing_program(err))
+                    .wrap_err_with(|| format!("failed to execute command: {self}"));
+            }
+        };
         #[cfg(unix)]
         if let Some(reader) = shared_output {
             // The command still holds the write ends; the read sees no end
@@ -2832,7 +2893,7 @@ impl<'a> CmdLineRunner<'a> {
         }
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_async_with_etxtbsy_retry(&|| false)
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3035,7 +3096,7 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_async_with_etxtbsy_retry(&|| false)
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3094,7 +3155,7 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_async_with_etxtbsy_retry(&|| false)
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3197,10 +3258,13 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stdout = Some(Stdio::inherit());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
-        let mut cp = self
-            .spawn_waitable()
-            .await
-            .map_err(|err| self.name_missing_program(err))?;
+        let mut cp = match self.spawn_waitable(&is_cancelled).await {
+            Ok(cp) => cp,
+            Err(err) if is_etxtbsy(&err) && is_cancelled() => {
+                return Err(crate::errors::ProcessError::TaskInterrupted.into());
+            }
+            Err(err) => return Err(self.name_missing_program(err).into()),
+        };
         // Nothing writes to a piped stdin here; close it as above.
         drop(cp.stdin.take());
         let id = cp.id;
@@ -3297,7 +3361,7 @@ impl<'a> CmdLineRunner<'a> {
                 is_leader,
             );
         }
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
             match cmd.as_std_mut().spawn() {
@@ -3313,10 +3377,15 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => std::thread::sleep(delay),
-                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    if let Some(delay) = retry.delay(&err) {
+                        std::thread::sleep(delay);
+                        if !self.stop_check.as_ref().is_some_and(|stop| stop()) {
+                            continue;
+                        }
+                    }
+                    return Err(explain_spawn_error(cmd.as_std(), err));
+                }
             }
         }
     }
@@ -3324,15 +3393,20 @@ impl<'a> CmdLineRunner<'a> {
     /// Spawns the command for the `execute_async` methods. With a usage
     /// recorder on Unix, mise reaps the process itself: tokio's reaper discards
     /// what `wait4` reports.
-    async fn spawn_waitable(&mut self) -> std::io::Result<WaitableChild> {
+    async fn spawn_waitable(
+        &mut self,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<WaitableChild> {
         #[cfg(unix)]
         if let Some(recorder) = self.usage.clone()
             && !self.kill_on_drop
         {
-            let child = self.spawn_std_child_with_async_etxtbsy_retry().await?;
+            let child = self
+                .spawn_std_child_with_async_etxtbsy_retry(cancelled)
+                .await?;
             return WaitableChild::measured(child, recorder);
         }
-        let child = self.spawn_async_with_etxtbsy_retry().await?;
+        let child = self.spawn_async_with_etxtbsy_retry(cancelled).await?;
         Ok(WaitableChild::from(child))
     }
 
@@ -3341,16 +3415,22 @@ impl<'a> CmdLineRunner<'a> {
     #[cfg(unix)]
     async fn spawn_std_child_with_async_etxtbsy_retry(
         &mut self,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> std::io::Result<std::process::Child> {
         self.prepare_spawn();
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         let child = loop {
             match self.cmd.as_std_mut().spawn() {
                 Ok(child) => break child,
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(explain_spawn_error(self.cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    if let Some(delay) = retry.delay(&err) {
+                        tokio::time::sleep(delay).await;
+                        if !cancelled() && !self.stop_check.as_ref().is_some_and(|stop| stop()) {
+                            continue;
+                        }
+                    }
+                    return Err(explain_spawn_error(self.cmd.as_std(), err));
+                }
             }
         };
         if let Some(on_spawn) = self.on_spawn.take() {
@@ -3360,15 +3440,21 @@ impl<'a> CmdLineRunner<'a> {
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
-    async fn spawn_async_with_etxtbsy_retry(&mut self) -> std::io::Result<tokio::process::Child> {
-        let child = self.spawn_child_with_etxtbsy_retry().await?;
+    async fn spawn_async_with_etxtbsy_retry(
+        &mut self,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<tokio::process::Child> {
+        let child = self.spawn_child_with_etxtbsy_retry(cancelled).await?;
         if let Some(on_spawn) = self.on_spawn.take() {
             on_spawn();
         }
         Ok(child)
     }
 
-    async fn spawn_child_with_etxtbsy_retry(&mut self) -> std::io::Result<tokio::process::Child> {
+    async fn spawn_child_with_etxtbsy_retry(
+        &mut self,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<tokio::process::Child> {
         let mut leader = self.prepare_spawn();
         #[cfg(windows)]
         {
@@ -3378,7 +3464,7 @@ impl<'a> CmdLineRunner<'a> {
                 is_leader,
             );
         }
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
             match cmd.spawn() {
@@ -3395,10 +3481,15 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    if let Some(delay) = retry.delay(&err) {
+                        tokio::time::sleep(delay).await;
+                        if !cancelled() && !self.stop_check.as_ref().is_some_and(|stop| stop()) {
+                            continue;
+                        }
+                    }
+                    return Err(explain_spawn_error(cmd.as_std(), err));
+                }
             }
         }
     }
@@ -3538,35 +3629,6 @@ impl<'a> CmdLineRunner<'a> {
             );
         }
         Ok(())
-    }
-
-    /// How long to wait before spawning again after `err`, or `None` to give
-    /// up. A busy executable is retried after 50ms, 100ms, 200ms, 400ms and
-    /// then every 500ms, for about ten seconds of waiting in all.
-    ///
-    /// Linux does not run a file that is open for writing, and a child that
-    /// another job forked while mise was writing this one holds it open until
-    /// that child's `execve` gets as far as closing it. With a cold page cache
-    /// the child can spend over a second in there, reading its own program.
-    fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
-        const RETRIES: u32 = 23;
-        if !Self::is_etxtbsy(err) || *attempt >= RETRIES {
-            return None;
-        }
-        let delay = Duration::from_millis((50 << (*attempt).min(4)).min(500));
-        *attempt += 1;
-        trace!("retrying spawn after ETXTBSY (attempt {attempt}/{RETRIES})");
-        Some(delay)
-    }
-
-    #[cfg(unix)]
-    fn is_etxtbsy(err: &std::io::Error) -> bool {
-        err.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32)
-    }
-
-    #[cfg(not(unix))]
-    fn is_etxtbsy(_err: &std::io::Error) -> bool {
-        false
     }
 
     fn on_stdout(&self, line: String) {
