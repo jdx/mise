@@ -1416,6 +1416,14 @@ pub async fn generate(
                     .flatten()
                     .filter(|info| {
                         info.url.is_some() || info.install.is_some() || info.conda_deps.is_some()
+                    })
+                    // An install that did nothing still carries the old entry, which may
+                    // hold another platform's build.
+                    .filter(|info| {
+                        info.url.as_deref().is_none_or(|url| {
+                            let target = PlatformTarget::new(platform.clone());
+                            backend.locked_url_suits_platform(&target, url)
+                        })
                     })?;
                 // The dependency packages the install downloaded, with the
                 // checksums it pinned, go in with the entry that names them.

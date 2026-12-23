@@ -506,19 +506,6 @@ impl PythonPlugin {
             return self.install_compiled(ctx, tv).await;
         }
         let platform_key = self.get_platform_key();
-        // A locked install has refused such an entry by now. Without `--locked`, resolve the
-        // build again, so the lockfile does not get the unusable one back from this install.
-        // The recorded provenance stays, and the new build has to meet it.
-        if let Some(info) = tv.lock_platforms.get_mut(&platform_key)
-            && info.url.as_deref().is_some_and(|url| {
-                !self.locked_url_suits_platform(&PlatformTarget::from_current(), url)
-            })
-        {
-            info.url = None;
-            info.url_api = None;
-            info.checksum = None;
-            info.size = None;
-        }
         let url = if let Some(url) = tv
             .lock_platforms
             .get(&platform_key)
@@ -1229,26 +1216,25 @@ impl Backend for PythonPlugin {
         let settings = Settings::get();
         let platform_key = self.get_platform_key();
         let target = PlatformTarget::from_current();
-        let rejected = |tv: &ToolVersion| {
-            tv.lock_platforms
-                .get(&platform_key)
-                .and_then(|pi| pi.url.as_deref())
-                .is_some_and(|url| !self.locked_url_suits_platform(&target, url))
-        };
-        let had_rejected_url = rejected(&tv);
+        // The install pipeline has dropped such a URL from `lock_platforms` by now, so ask
+        // what mise.lock recorded.
+        let had_rejected_url = tv
+            .lockfile_platforms
+            .get(&platform_key)
+            .and_then(|pi| pi.url.as_deref())
+            .is_some_and(|url| !self.locked_url_suits_platform(&target, url));
         if cfg!(windows) || settings.python_compile(CompilePurpose::Install) != Some(true) {
             validate_python_precompiled_settings(&settings)?;
             self.install_precompiled(ctx, &mut tv).await?;
         } else {
             self.install_compiled(ctx, &tv).await?;
         }
-        // python-build ran instead of replacing the URL. An entry without one would keep the
-        // lockfile's, so say the build came from source, which drops it.
+        // python-build ran instead of resolving another URL. An entry without one would keep
+        // the lockfile's, so say the build came from source, which drops it.
         let replaced_url = tv
             .lock_platforms
             .get(&platform_key)
-            .is_some_and(|pi| pi.url.is_some())
-            && !rejected(&tv);
+            .is_some_and(|pi| pi.url.is_some());
         if had_rejected_url && !replaced_url {
             *tv.lock_platforms.entry(platform_key.clone()).or_default() = PlatformInfo {
                 install: Some("source".to_string()),

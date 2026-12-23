@@ -289,6 +289,26 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
     }
 
+    // Without --locked, an entry whose URL is a build for another platform is resolved
+    // again. Drop it before anything reads it: the checksum names the install directory, and
+    // the lockfile is written from what this install returns, even one that does nothing.
+    if !ctx.locked {
+        let platform_key = backend.get_platform_key_for(&tv);
+        let target = PlatformTarget::from_current();
+        if let Some(info) = tv.lock_platforms.get_mut(&platform_key)
+            && info
+                .url
+                .as_deref()
+                .is_some_and(|url| !backend.locked_url_suits_platform(&target, url))
+        {
+            // The recorded provenance stays, and the new build has to meet it.
+            info.url = None;
+            info.url_api = None;
+            info.checksum = None;
+            info.size = None;
+        }
+    }
+
     // A rolling release (e.g. a `nightly` tag) keeps the same version string,
     // so its install dir already existing does NOT mean it's up-to-date.
     let rolling_reinstall = !ctx.force
