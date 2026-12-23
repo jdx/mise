@@ -506,6 +506,19 @@ impl PythonPlugin {
             return self.install_compiled(ctx, tv).await;
         }
         let platform_key = self.get_platform_key();
+        // A locked install has refused such an entry by now. Without `--locked`, resolve the
+        // build again, so the lockfile does not get the unusable one back from this install.
+        // The recorded provenance stays, and the new build has to meet it.
+        if let Some(info) = tv.lock_platforms.get_mut(&platform_key)
+            && info.url.as_deref().is_some_and(|url| {
+                !self.locked_url_suits_platform(&PlatformTarget::from_current(), url)
+            })
+        {
+            info.url = None;
+            info.url_api = None;
+            info.checksum = None;
+            info.size = None;
+        }
         let url = if let Some(url) = tv
             .lock_platforms
             .get(&platform_key)

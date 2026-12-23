@@ -39,3 +39,25 @@ assert_fail "mise install --locked python" "build for another platform"
 mise lock
 assert_contains "cat mise.lock" "aarch64-$triple"
 assert_not_contains "cat mise.lock" "pc-windows-msvc"
+
+# an unlocked install does not put such a build back: it resolves this host's
+arch="$(uname -m | sed -e 's/x86_64/x64/' -e 's/aarch64/arm64/')"
+if [[ "$(uname -s)" == Darwin ]]; then
+  host="macos-$arch" host_triple=apple-darwin
+else
+  host="linux-$arch" host_triple=unknown-linux-gnu
+fi
+cat <<TOML >mise.toml
+[settings]
+lockfile_platforms = ["$host"]
+
+[tools]
+python = "3.13.5"
+TOML
+rm mise.lock
+mise lock
+sed -i.bak "s/-$host_triple/-pc-windows-msvc/" mise.lock
+assert_contains "cat mise.lock" "pc-windows-msvc"
+mise install python
+assert_contains "mise x -- python --version" "Python 3.13.5"
+assert_not_contains "cat mise.lock" "pc-windows-msvc"
