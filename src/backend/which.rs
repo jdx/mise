@@ -17,7 +17,8 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
     which_non_pristine_executable_in(bin, &env::PATH_NON_PRISTINE)
 }
 
-fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+/// [`which_non_pristine_executable`] over explicit directories, in order.
+pub(super) fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
             .filter(|dir| !file::is_mise_dispatch_dir_here(dir))

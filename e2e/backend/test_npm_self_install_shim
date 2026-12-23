@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Installing the configured package manager must not run mise's own shim of it: the
+# shim waits on the install lock the outer `mise install` holds (#17400).
+
+export MISE_NPM_PACKAGE_MANAGER=pnpm
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=pnpm
+
+mise use -g node@22
+ln -sf "$(command -v mise)" "$MISE_DATA_DIR/shims/pnpm"
+export PATH="$MISE_DATA_DIR/shims:$PATH"
+
+# A checksum suffix makes mise install pnpm from the npm registry (`npm:pnpm`).
+cat >package.json <<EOF
+{
+  "packageManager": "pnpm@10.34.5+sha512.a4ee05f2f73658255bd6a89859c065a45c28a57daefae2c893a168ee2b73168c37b91e83e57ea67654ad03f03031746430e8bce38e362e042605fb8abc80192e"
+}
+EOF
+
+assert_succeed "timeout 180 mise install"
+assert "mise x -- pnpm --version" "10.34.5"
+
+# A pnpm from outside mise still installs it, although the shim comes first on PATH.
+mkdir -p "$HOME/outside-mise"
+cat >"$HOME/outside-mise/pnpm" <<'EOF'
+#!/bin/sh
+echo "outside-mise pnpm ran: $1" >&2
+exit 1
+EOF
+chmod +x "$HOME/outside-mise/pnpm"
+export PATH="$MISE_DATA_DIR/shims:$HOME/outside-mise:${PATH#"$MISE_DATA_DIR/shims:"}"
+assert_fail "timeout 180 mise install -f npm:pnpm@10.34.5" "outside-mise pnpm ran: add"

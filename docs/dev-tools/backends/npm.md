@@ -416,6 +416,12 @@ An explicit installer takes precedence over `npm.shell_out` for installation.
 Installer-specific options such as `pnpm_args` apply only to the selected
 installer.
 
+A tool that is itself the configured installer, such as `npm:pnpm` under
+`npm.package_manager = "pnpm"`, is installed by a copy of that installer from
+outside mise's shims if there is one, and by npm otherwise. npm skips install
+scripts by default, and `npm:bun` needs its `postinstall` to run: without a bun
+to install it with, set `npm_args = "--ignore-scripts=false"` on that tool.
+
 ## Tool options
 
 Set these on the tool's entry in `[tools]`, or inline, as in
