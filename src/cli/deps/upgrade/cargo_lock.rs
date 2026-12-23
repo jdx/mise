@@ -2,6 +2,50 @@
 //! `Cargo.lock`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use eyre::Result;
+
+use super::DepsCommand;
+
+/// Puts `original` back at `path` when `cargo update` moved no package, and
+/// returns whether it did. `path` holds `updated`, what Cargo wrote.
+///
+/// Cargo has the last word: a manifest that changed since the lockfile was
+/// written, such as in the features it asks of a dependency, can need the new
+/// one.
+pub(super) fn keep_original(
+    path: &Path,
+    original: &str,
+    updated: &str,
+    update: &DepsCommand,
+    execute: impl Fn(&DepsCommand) -> Result<()>,
+) -> Result<bool> {
+    if !only_repoints(original, updated) || !replace(path, updated, original)? {
+        return Ok(false);
+    }
+    let mut check = update.clone();
+    check.args = ["update", "--workspace", "--locked", "--quiet"]
+        .map(String::from)
+        .to_vec();
+    check.description = format!("{} {}", check.program, check.args.join(" "));
+    if let Err(err) = execute(&check) {
+        debug!("the previous Cargo.lock does not fit the project: {err:#}");
+        replace(path, original, updated)?;
+        return Ok(false);
+    }
+    info!("cargo updated no package, keeping Cargo.lock as it was");
+    Ok(true)
+}
+
+/// Writes `to` unless something else changed the file from `from` meanwhile.
+fn replace(path: &Path, from: &str, to: &str) -> Result<bool> {
+    if std::fs::read_to_string(path)? != from {
+        return Ok(false);
+    }
+    crate::file::write_atomic(path, to)?;
+    Ok(true)
+}
 
 /// Whether `after` holds the same packages as `before`, and differs only in
 /// which locked version of a crate the registry and Git packages depend on.
@@ -9,12 +53,12 @@ use std::collections::BTreeMap;
 /// Where several locked versions meet a wide requirement, `cargo update` can
 /// choose another one than last time, as with `windows-sys = ">=0.52, <0.62"`.
 /// That can also turn off a feature, and with it an optional dependency. No
-/// package moves, and the lockfile it had is as valid as the new one, since
-/// those packages still state the same requirements. A dependency that was not
+/// package moves, and the lockfile it had is normally as valid as the new one,
+/// since those packages still state the same requirements. A dependency that was not
 /// there before can be needed, so it counts as an update. The project's own
 /// crates have no source and are compared whole: their requirements can have
 /// changed.
-pub(super) fn only_repoints(before: &str, after: &str) -> bool {
+fn only_repoints(before: &str, after: &str) -> bool {
     let (Ok(mut before), Ok(mut after)) =
         (before.parse::<toml::Table>(), after.parse::<toml::Table>())
     else {

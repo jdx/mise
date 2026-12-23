@@ -1131,10 +1131,7 @@ pub(in crate::cli) async fn run_updates(
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            if cargo_lock::only_repoints(&original, &updated) {
-                info!("cargo updated no package, keeping Cargo.lock as it was");
-                crate::file::write_atomic(&lock.lockfile, &original)?;
-            }
+            cargo_lock::keep_original(&lock.lockfile, &original, &updated, &cmd, execute)?;
         } else {
             execute(&cmd)?;
         }

@@ -160,8 +160,9 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
-                let contents = if super::cargo_lock::only_repoints(&original, &contents) {
-                    info!("cargo updated no package, keeping Cargo.lock as it was");
+                let contents = if super::cargo_lock::keep_original(
+                    &candidate, &original, &contents, &cmd, &execute,
+                )? {
                     original.clone()
                 } else {
                     contents
@@ -342,20 +343,31 @@ mod tests {
         };
         std::fs::write(&lock.manifest, "").unwrap();
         std::fs::write(&lock.lockfile, entry("2.0.0")).unwrap();
-        let execute = |cmd: &DepsCommand| {
-            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry("1.0.0"))?;
-            Ok(())
-        };
-        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
-        let contents = lock
-            .resolve_cargo(&lock.command, cutoff, execute, async |_| {
-                panic!("no package is new")
-            })
-            .await
-            .unwrap();
-        // The pull request is checked against the contents this returns.
-        assert_eq!(contents, entry("2.0.0"));
-        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), contents);
+        // Cargo refuses the old lockfile when the manifest needs the new one.
+        for (fits, expected) in [(true, "2.0.0"), (false, "1.0.0")] {
+            let execute = |cmd: &DepsCommand| {
+                let candidate = &cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"];
+                if cmd.args.iter().any(|arg| arg == "--locked") {
+                    assert_eq!(std::fs::read_to_string(candidate)?, entry("2.0.0"));
+                    if !fits {
+                        bail!("cannot update the lock file");
+                    }
+                    return Ok(());
+                }
+                std::fs::write(candidate, entry("1.0.0"))?;
+                Ok(())
+            };
+            let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+            let contents = lock
+                .resolve_cargo(&lock.command, cutoff, execute, async |_| {
+                    panic!("no package is new")
+                })
+                .await
+                .unwrap();
+            // The pull request is checked against the contents this returns.
+            assert_eq!(contents, entry(expected));
+            assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), contents);
+        }
     }
 
     #[tokio::test]

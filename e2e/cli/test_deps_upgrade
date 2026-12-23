@@ -96,6 +96,7 @@ case "$*" in
   "--version") echo "cargo 1.97.0" ;;
   "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
   "update") sed "$UPDATE" Cargo.lock >new; cat new >"${CARGO_RESOLVER_LOCKFILE_PATH:-Cargo.lock}" ;;
+  "update --workspace --locked --quiet") exit "${STALE:-0}" ;;
   *) exit 1 ;;
 esac
 SH
@@ -129,6 +130,10 @@ assert_contains "mise --cd repoint deps upgrade cargo 2>&1" "cargo updated no pa
 assert_empty "cmp before.lock repoint/Cargo.lock"
 assert_contains "mise --cd repoint deps upgrade cargo --minimum-release-age 7d 2>&1" "cargo updated no package"
 assert_empty "cmp before.lock repoint/Cargo.lock"
+# Unless cargo says the project needs the new one.
+STALE=1 mise --cd repoint deps upgrade cargo
+assert_not_contains "cat repoint/Cargo.lock" '"windows-sys 0.61.2"'
+cp before.lock repoint/Cargo.lock
 export UPDATE='s/0\.3\.14/0.3.15/'
 mise --cd repoint deps upgrade cargo
 assert_contains "cat repoint/Cargo.lock" 'version = "0.3.15"'
