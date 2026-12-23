@@ -203,7 +203,8 @@ When the index authenticates through a keyring, write the URL with a username
 and no password, and set
 [`pypi.keyring_provider`](/dev-tools/backends/pypi.html#pypi.keyring_provider)
 to `subprocess` so mise's own version listing and locking read the password
-from `keyring get` as uv does:
+from `keyring get` as uv does. mise also turns on uv's keyring provider when uv
+installs the tool:
 
 ```toml
 [settings.pypi]
@@ -248,6 +249,10 @@ keeps a version-only entry; set `minimum_release_age = "0s"` for the tool to loc
 the graph. A version-only install from a tool's own
 [`registry_url`](#registry-url) exempts an undated release the same way, with uv
 0.9.25 or newer.
+
+uv exempts a package whichever index it comes from. So without
+`registry_index = "priority"`, the cutoff also stays when `UV_INDEX` or
+`UV_EXTRA_INDEX_URL` adds an index, which uv searches before the registry.
 
 The exemption relies on the version list, which for a tool configured with
 several versions comes from the first entry's registry. A later entry with a
@@ -445,8 +450,10 @@ PyPI unless you changed it. In this mode mise ignores `UV_EXTRA_INDEX_URL` and
 `UV_INDEX_URL` from the environment and `install_env`, so no other index is
 searched in between. pip cannot rank one index above another, so a pipx install
 of a tool with `priority` fails unless `pipx_args` is set, or the registry and
-`pypi.registry_url` are the same index. pipx's own shared pip always comes from
-`pypi.registry_url`. The option is not
+`pypi.registry_url` are the same index. Before installing from a tool's own
+registry, mise runs `pipx upgrade-shared` to get pipx's shared pip from
+`pypi.registry_url`; if that fails, the install goes on and pipx may get pip from
+the tool's registry instead. The option is not
 recorded in the lockfile, which pins every package to the index it came from.
 
 ### `install_env`

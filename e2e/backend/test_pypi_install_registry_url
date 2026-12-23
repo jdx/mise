@@ -39,6 +39,22 @@ write_config mise-exposed "version = \"latest\", registry_url = \"$registry\"" "
 mise install
 assert_contains 'mise x -- exposed-cli' 'exposed'
 
+# uv exempts a package from the cutoff whichever index supplies it, and searches a
+# `UV_INDEX` before the registry, so the cutoff then stays.
+write_config mise-exposed "version = \"latest\", registry_url = \"$registry\"" "$empty"
+UV_INDEX="http://127.0.0.1:$port/private/simple/" assert_fail 'mise install' 'minimum_release_age still applies'
+
+# A registry URL that names only a user gets its password from `keyring`.
+cat >"$HOME/bin/keyring" <<'EOF_KEYRING'
+#!/usr/bin/env bash
+[[ "$1 $3" == "get tester" ]] && echo s3cret
+EOF_KEYRING
+chmod +x "$HOME/bin/keyring"
+export PATH="$HOME/bin:$PATH"
+write_config mise-exposed "version = \"1.0.0\", registry_url = \"http://tester@127.0.0.1:$port/auth/simple/{}/\"" "$empty"
+MISE_PYPI_KEYRING_PROVIDER=subprocess mise install
+assert_contains 'mise x -- exposed-cli' 'exposed'
+
 # The registry replaces the global index: dependencies it lacks are not fetched
 # from there.
 global="http://127.0.0.1:$port/pypi/{}/json"
@@ -91,13 +107,16 @@ assert_contains 'mise run exposed' 'exposed'
 cat >"$HOME/bin/pipx" <<'EOF_PIPX'
 #!/usr/bin/env bash
 echo "$1 PIP_INDEX_URL=$PIP_INDEX_URL" | tee -a "$HOME/pipx.log" >&2
-[[ $1 == upgrade-shared ]] || exit 1
+[[ $1 == upgrade-shared && ! -e $HOME/upgrade-fails ]] || exit 1
 EOF_PIPX
 chmod +x "$HOME/bin/pipx"
-export PATH="$HOME/bin:$PATH"
 write_config mise-exposed "version = \"1.0.0\", registry_url = \"$registry\", uvx = false" "$empty"
 assert_fail 'mise install' "install PIP_INDEX_URL=http://127.0.0.1:$port/simple/"
 assert_contains 'cat "$HOME/pipx.log"' "upgrade-shared PIP_INDEX_URL=http://127.0.0.1:$port/empty/"
+
+# A failed upgrade does not stop the install from the tool's registry.
+touch "$HOME/upgrade-fails"
+assert_fail 'mise install' "install PIP_INDEX_URL=http://127.0.0.1:$port/simple/"
 
 # pip cannot put one index ahead of another, so `priority` is refused.
 write_config mise-exposed "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\", uvx = false" "$global"

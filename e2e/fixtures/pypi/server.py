@@ -108,6 +108,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split('?')[0]
+        # Everything under `/auth/` needs tester:s3cret.
+        if path.startswith('/auth/'):
+            expected = 'Basic ' + base64.b64encode(b'tester:s3cret').decode()
+            if self.headers.get('Authorization') != expected:
+                self.send_response(401)
+                self.end_headers()
+                return
+            path = path[len('/auth'):]
         if path.startswith('/pypi/') and path.endswith('/json'):
             package = path.strip('/').split('/')[1].replace('-', '_')
             requires_python = python_requirements.get(package, '>=3.10')

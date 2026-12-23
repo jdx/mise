@@ -1230,12 +1230,17 @@ impl Backend for PIPXBackend {
                 // not held back by the cutoff that already let mise select it.
                 if ctx.before_date.is_some() {
                     let exemption = self.uv_exempt_undated_release(&ctx.config, &tv).await;
-                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx).await {
+                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx, &tv, index).await? {
                         cmd = cmd.args(exemption);
                     }
                 }
             } else {
                 cmd = cmd.env("UV_INDEX", index_with_login(&Self::get_index_url()?));
+            }
+            // The index URL names at most a user, so uv needs the setting mise reads the
+            // password with.
+            if keyring::enabled() {
+                cmd = cmd.env("UV_KEYRING_PROVIDER", "subprocess");
             }
             cmd = cmd.args(options.uv_install_args()?);
             let user_args = match options.uvx_args() {
@@ -2056,12 +2061,38 @@ impl PIPXBackend {
 
     /// Whether uv takes `--exclude-newer-package <name>=false`. An older one would
     /// fail on the argument, so it keeps the cutoff instead.
-    async fn uv_can_exempt_package(&self, ctx: &InstallContext) -> bool {
+    async fn uv_can_exempt_package(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        index: &ToolIndex,
+    ) -> Result<bool> {
+        // uv exempts a package whichever index it comes from. A registry that replaces
+        // the default index is searched after any other one, so the undated release
+        // mise selected there might not be the one uv installs.
+        if index.replaces_default() {
+            let env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+            let install_env = tv.install_env();
+            let other = ["UV_INDEX", "UV_EXTRA_INDEX_URL"].into_iter().find(|key| {
+                let value = match install_env.get(*key) {
+                    Some(value) => value.clone().into_string(),
+                    None => env.get(*key).cloned().or_else(|| std::env::var(key).ok()),
+                };
+                value.is_some_and(|value| !value.trim().is_empty())
+            });
+            if let Some(key) = other {
+                warn!(
+                    "{} has a release with no upload time and {key} could supply it from another index, so minimum_release_age still applies; set registry_index = \"priority\" or unset {key}",
+                    self.ba.short
+                );
+                return Ok(false);
+            }
+        }
         let Some(version) =
             crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, "uv")
                 .await
         else {
-            return true;
+            return Ok(true);
         };
         let older =
             semver_is_older_than(&version, UV_EXCLUDE_NEWER_OPT_OUT_VERSION).unwrap_or(false);
@@ -2071,7 +2102,7 @@ impl PIPXBackend {
                 self.ba.short, UV_EXCLUDE_NEWER_OPT_OUT_VERSION
             );
         }
-        !older
+        Ok(!older)
     }
 
     async fn ensure_uv_supports_expose(

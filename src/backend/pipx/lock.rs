@@ -546,7 +546,7 @@ impl PIPXBackend {
         // The lock runs with `--no-config`, which also skips a `keyring-provider` in
         // the user's uv.toml, so the setting that authenticates mise's own index
         // requests has to reach uv here too.
-        if Settings::get().pypi.keyring_provider.as_deref() == Some("subprocess") {
+        if keyring::enabled() {
             cmd = cmd.env("UV_KEYRING_PROVIDER", "subprocess");
         }
         Ok(cmd)
@@ -1272,6 +1272,11 @@ impl ToolIndex {
         self.fallback
             .as_ref()
             .is_some_and(|fallback| *fallback != self.url)
+    }
+
+    /// Whether `url` is the default index, which uv searches after any other.
+    pub(super) fn replaces_default(&self) -> bool {
+        self.fallback.is_none()
     }
 
     pub(super) fn configure_uv<'a>(&self, cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
