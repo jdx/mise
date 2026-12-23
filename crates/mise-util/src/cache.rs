@@ -499,9 +499,9 @@ where
     pub fn clear(&mut self) -> Result<()> {
         let path = &self.cache_file_path;
         trace!("clearing cache {}", path.display());
-        // Attempt the removal without checking first: another mise process
-        // can remove the file between a check and the removal.
-        forgive_if_gone(path, file::remove_file(path))?;
+        // Not a check then a removal: another mise process can remove the file
+        // in between.
+        file::remove_file_if_exists(path)?;
         *self.cache = Default::default();
         *self.cache_async = Default::default();
         self.adopted_at = None;

@@ -352,6 +352,21 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> Result<()> {
     fs::remove_file(path).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
 }
 
+/// Like [`remove_file`], but a file that is not there is not an error.
+///
+/// Only the removal's own result is consulted, so a file another process writes
+/// to the path just afterwards does not turn this into a failure.
+pub fn remove_file_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
+    let path = path.as_ref();
+    trace!("rm {}", display_path(path));
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn remove_file_async_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     trace!("rm {}", display_path(path));
