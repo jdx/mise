@@ -363,6 +363,11 @@ pub fn setting_choices(key: &str) -> &'static [&'static str] {
                     "layers.iter_mut().rev()",
                     "values.flatten().unique().collect()",
                 ),
+                // Every layer adds to the set, down to the first one that sets it to empty.
+                ("union", "SetString") => (
+                    "layers.iter_mut()",
+                    "values.take_while(|set| !set.is_empty()).flatten().collect()",
+                ),
                 // Highest precedence first, for lists that are searched in order.
                 ("prepend_unique", "ListString") => {
                     ("layers.iter_mut()", "values.flatten().unique().collect()")

@@ -25,6 +25,27 @@ pub fn declares_daemons(task: &Task) -> bool {
     }
 }
 
+/// For a task declared by a project whose daemons this nested worktree left out,
+/// that project's root and the directory the task runs in. Its daemons are the
+/// ones reachable from that directory: the main checkout's own when it runs
+/// there, and only the worktree's when it runs in the worktree.
+pub(crate) async fn left_out_for(
+    config: &Arc<Config>,
+    task: &Task,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let Some(root) = task.config_root.clone() else {
+        return Ok(None);
+    };
+    let skipped = &config.daemons()?.skipped;
+    // The worktree is inside the main checkout, so its own tasks are under that root too.
+    if !skipped.iter().any(|(left, _)| root.starts_with(left))
+        || mise_util::git::in_linked_worktree(&root)
+    {
+        return Ok(None);
+    }
+    Ok(task.dir(config).await?.map(|dir| (root, dir)))
+}
+
 fn project_for_task(project_root: Option<&Path>, task: &Task) -> Result<Option<PathBuf>> {
     if !declares_daemons(task) {
         return Ok(None);
@@ -119,8 +140,13 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<Strin
         };
         for name in requested {
             let Some(key) = key_for(set, &name) else {
+                let hint = if set.skipped.iter().any(|(_, skipped)| *skipped == name) {
+                    "; the main checkout declares it, and this worktree inherits it only with main_checkout = true"
+                } else {
+                    ""
+                };
                 bail!(
-                    "task {} requires daemon {name:?}, which is not defined in [daemons]",
+                    "task {} requires daemon {name:?}, which is not defined in [daemons]{hint}",
                     task.display_name
                 );
             };
@@ -174,9 +200,14 @@ pub async fn start(
     Settings::ensure_not_safe("starting task daemons")?;
     let mut by_project: IndexMap<PathBuf, Vec<Task>> = IndexMap::new();
     for task in tasks {
-        let Some(project) = project_for_task(config.project_root.as_deref(), task)? else {
+        let Some(mut project) = project_for_task(config.project_root.as_deref(), task)? else {
             continue;
         };
+        if let Some((_, dir)) = left_out_for(config, task).await?
+            && mise_util::git::in_linked_worktree(&dir)
+        {
+            project = dir;
+        }
         by_project.entry(project).or_default().push(task.clone());
     }
     // A daemon root can be shared by several projects, so collect the whole

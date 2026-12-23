@@ -486,6 +486,23 @@ pub(super) fn runtime_deps<'a>(formula: &'a Formula, tag: &str) -> Vec<&'a Strin
     deps
 }
 
+/// The keg whose npm `Language::Node.setup_npm_environment` puts on PATH: the
+/// `node`, else the first `node@N`, that the formula itself installs or builds
+/// with. It is the name that dependency installs as, so an alias resolves to
+/// its keg, and a test-only dependency is never chosen.
+pub(super) fn node_keg<'a>(
+    by_name: &HashMap<Cow<'_, str>, &'a ResolvedFormula>,
+    rf: &ResolvedFormula,
+    tag: &str,
+) -> Option<&'a str> {
+    install_deps(&rf.formula, tag)
+        .into_iter()
+        .filter_map(|dep| dependency(by_name, rf, dep))
+        .map(|dep| dep.formula.name.as_str())
+        .filter(|name| *name == "node" || name.starts_with("node@"))
+        .min_by_key(|name| *name != "node")
+}
+
 /// dependencies that must be installed before this formula: runtime deps
 /// always, plus build deps when the formula will be built from source
 pub(super) fn install_deps<'a>(formula: &'a Formula, tag: &str) -> Vec<&'a String> {
@@ -1285,6 +1302,31 @@ mod tests {
             install,
             ["libpng", "zlib-ng-compat", "bzip2", "recommended-tool"]
         );
+    }
+
+    #[test]
+    fn node_keg_follows_the_formulas_own_node_dependency() {
+        let dep = |name: &str, aliases: &[&str]| {
+            resolved(serde_json::json!({
+                "name": name, "aliases": aliases, "versions": { "stable": "1" },
+            }))
+        };
+        let closure = [
+            dep("node", &["nodejs", "node@26"]),
+            dep("node@24", &[]),
+            dep("yarn", &[]),
+        ];
+        let by_name = formulae_by_name(&closure);
+        let keg = |deps: &[&str]| {
+            let app = resolved(serde_json::json!({
+                "name": "app", "versions": { "stable": "1" }, "build_dependencies": deps,
+            }));
+            node_keg(&by_name, &app, "arm64_sequoia").map(str::to_string)
+        };
+        assert_eq!(keg(&["yarn", "node@24"]).as_deref(), Some("node@24"));
+        assert_eq!(keg(&["node@26"]).as_deref(), Some("node"));
+        assert_eq!(keg(&["node@24", "nodejs"]).as_deref(), Some("node"));
+        assert_eq!(keg(&["yarn"]), None);
     }
 
     #[test]

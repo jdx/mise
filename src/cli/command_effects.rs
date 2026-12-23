@@ -205,6 +205,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("config get", Read),
     ("config ls", Read),
     ("config set", Write),
+    ("config unset", Write),
     ("current", Read),
     ("deactivate", Read),
     ("daemons", Read),

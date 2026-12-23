@@ -10,6 +10,7 @@ mod get;
 mod keys;
 mod ls;
 mod set;
+mod unset;
 
 /// Manage config files
 ///
@@ -32,6 +33,7 @@ enum Commands {
     #[usage(visible_alias = "list")]
     Ls(ls::ConfigLs),
     Set(set::ConfigSet),
+    Unset(unset::ConfigUnset),
 }
 
 impl Commands {
@@ -41,6 +43,7 @@ impl Commands {
             Self::Get(cmd) => cmd.run(),
             Self::Ls(cmd) => cmd.run().await,
             Self::Set(cmd) => cmd.run(),
+            Self::Unset(cmd) => cmd.run(),
         }
     }
 }
@@ -60,7 +63,7 @@ impl Config {
     }
 }
 
-/// The TOML file `config get` and `config set` act on.
+/// The TOML file `config get`, `config set` and `config unset` act on.
 ///
 /// Only an explicitly named target goes through the shared resolver — the default is a
 /// different rule (the top TOML config of the loaded set, not the nearest writable one).
