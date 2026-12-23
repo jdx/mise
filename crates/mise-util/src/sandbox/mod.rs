@@ -659,6 +659,9 @@ impl SandboxConfig {
     /// `current_dir` is the one the program will be started in, which a
     /// relative `program` is found from. The rules are added after the change
     /// of directory, so the path itself is returned as given.
+    ///
+    /// `program` has to be a path: a bare name is not looked up on `PATH`, so
+    /// under `deny_process` the file the lookup finds is not permitted to run.
     #[cfg(target_os = "linux")]
     pub(crate) fn launch_executables(
         &self,
