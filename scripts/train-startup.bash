@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Exercise mise's startup-heavy paths for profile-guided optimizers.
+# Exercise mise's startup-heavy paths, and an evaluation of Nix code, for
+# profile-guided optimizers.
 #
 # The caller is responsible for configuring its profiler. rustc PGO sets
 # LLVM_PROFILE_FILE; BOLT instrumentation bakes its output path into the
@@ -84,3 +85,30 @@ for pass in 1 2 3; do
 	echo "  train: pass $pass"
 	train "$pass"
 done
+
+# Evaluating a flake is by far the most CPU-bound thing mise does. Skipped where
+# the binary has no Nix support. This is a synthetic flake without inputs, so it
+# needs no network either (see benchmarks/nix-fixture).
+nix_dir="$train_dir/nix"
+bash "$(dirname "$0")/../benchmarks/nix-fixture/generate.sh" "$nix_dir"
+# mise keeps Nix state only where other users cannot write.
+chmod 700 "$train_dir" "$train_dir/home"
+train_nix() {
+	# Run in the flake, away from the configs above the caller's directory.
+	local root="$train_dir/state.nix"
+	mkdir -p "$root"
+	env -i PATH="$PATH" HOME="$train_dir/home" TMPDIR="${TMPDIR:-/tmp}" \
+		LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE:-}" \
+		MISE_DATA_DIR="$root/data" MISE_CACHE_DIR="$root/cache" \
+		MISE_CONFIG_DIR="$root/config" MISE_STATE_DIR="$root/state" \
+		MISE_GLOBAL_CONFIG_FILE="$root/config/config.toml" \
+		MISE_OFFLINE=1 MISE_HIDE_UPDATE_WARNING=1 MISE_EXPERIMENTAL=1 \
+		bash -c 'cd "$1" && shift && exec "$@"' -- "$nix_dir" "$bin" "$@"
+}
+if train_nix nix eval --help >/dev/null 2>&1; then
+	echo "  train: nix evaluation"
+	train_nix trust "$nix_dir" >/dev/null 2>&1
+	for package in all system; do
+		train_nix nix eval ".#$package" >/dev/null
+	done
+fi

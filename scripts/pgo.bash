@@ -8,10 +8,11 @@
 #      workload covering the startup
 #      hot paths: settings/config load, toolset resolution, hook-env
 #      (both the full run and the per-prompt early-exit fast path),
-#      env rendering, task listing, and exec. No network, no registry —
+#      env rendering, task listing, and exec, plus an evaluation of a
+#      synthetic flake. No network, no registry —
 #      everything runs in a throwaway HOME with isolated MISE_*_DIR s.
 #   3. Merge .profraw via the rustup toolchain's llvm-profdata,
-#      recompile with -Cprofile-use.
+#      recompile with -Cprofile-use, and check that the profile matched.
 #
 # The startup path dominates every mise invocation (shell prompts via
 # hook-env, shims, version checks), so the training workload is biased
@@ -100,15 +101,20 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 
 # ---------- Phase 1: instrumented build ----------
-# Disable LTO for the throwaway instrumented binary. -Cprofile-generate
-# inflates LLVM IR across every basic block, and combining that with fat LTO
+# Skip LTO for the throwaway instrumented binary. -Cprofile-generate inflates
+# LLVM IR across every basic block, and combining that with fat LTO
 # (profile.serious.lto = true) OOMs macOS arm64 release runners. LLVM IR PGO
-# instruments pre-LTO, so profiles collected without LTO still apply cleanly
-# to the fat-LTO final build in phase 3b.
+# instruments pre-LTO, so profiles collected without LTO still apply to the
+# fat-LTO final build in phase 3b.
+#
+# Turn it off with rustc flags and not with the Cargo profile. Cargo hashes the
+# profile settings, but not RUSTFLAGS, into the crate part of every symbol name.
+# With another lto setting here, none of the recorded names exist in the final
+# build, and LLVM drops the whole profile without failing. Phase 4 checks this.
 echo ">>> [1/3] Building instrumented binary ($PGO_BUILD_TOOL, profile=$PGO_PROFILE${PGO_TARGET:+, target=$PGO_TARGET}, lto=off)"
 # shellcheck disable=SC2086 # intentional word-splitting on $target_arg
-RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=$PGO_PROFRAW_DIR" \
-	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" --config "profile.${PGO_PROFILE}.lto=\"off\"" $target_arg --bin mise "$@"
+RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=$PGO_PROFRAW_DIR -Clto=off -Clinker-plugin-lto=off" \
+	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" $target_arg --bin mise "$@"
 
 INSTRUMENTED_BIN="$REPO_ROOT/target/${target_dir_part}${PGO_PROFILE}/mise"
 if [ ! -x "$INSTRUMENTED_BIN" ]; then
@@ -177,5 +183,24 @@ RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=$PGO_MERGED -Cllvm-args=-pgo-warn-missin
 # $INSTRUMENTED_BIN is now the PGO-optimized build, not the instrumented
 # one. Alias for clarity.
 PGO_FINAL_BIN="$INSTRUMENTED_BIN"
+
+# ---------- Phase 4: check ----------
+# LLVM ignores a function whose name the profile does not have, and the warning
+# for it is off above. So compare the names: without this check, a build that
+# lost its whole profile looks like one that worked.
+check_dir="$(mktemp -d "${TMPDIR:-/tmp}/mise-pgo-check.XXXXXX")"
+trap 'rm -rf "$check_dir"' EXIT
+# mise's own functions. macOS puts one more underscore before each name.
+names='_R[A-Za-z0-9_]*_4mise[A-Za-z0-9_]*'
+"$LLVM_PROFDATA" show --all-functions "$PGO_MERGED" | grep -oE "$names" | LC_ALL=C sort -u >"$check_dir/profile"
+nm "$PGO_FINAL_BIN" | grep -oE "$names" | LC_ALL=C sort -u >"$check_dir/binary"
+total=$(($(wc -l <"$check_dir/binary")))
+shared=$(($(LC_ALL=C comm -12 "$check_dir/profile" "$check_dir/binary" | wc -l)))
+echo ">>> the profile names $shared of the $total mise functions in the binary"
+if [ "$total" -eq 0 ] || [ $((shared * 2)) -lt "$total" ]; then
+	echo "ERROR: the final build does not match the recorded profile" >&2
+	exit 1
+fi
+
 echo ">>> PGO build complete: $PGO_FINAL_BIN"
 ls -lh "$PGO_FINAL_BIN"
