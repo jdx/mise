@@ -112,10 +112,7 @@ impl InteractiveConfig {
                 section_idx,
                 entry_idx,
             );
-            // Use preferred specificity, clamped to valid range
-            vs.selected = self
-                .preferred_specificity
-                .min(variants.len().saturating_sub(2));
+            vs.selected = self.preferred_choice(&variants);
             self.mode = Mode::VersionSelect(vs);
         } else {
             // Fall back to inline edit

@@ -98,3 +98,35 @@ fn save_writes_to_the_file_the_check_approved() {
     assert!(approved.exists());
     assert!(!path.exists());
 }
+
+#[test]
+fn preferred_precision_does_not_depend_on_choices_left_out() {
+    let choices = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    // `20260901` is not offered here, so the full version moves to its place
+    let filtered = choices(&["latest", "20260901.1", "other..."]);
+    let all = choices(&["latest", "24", "24.4", "24.4.1", "other..."]);
+
+    let mut editor = InteractiveConfig::new(PathBuf::from("mise.toml"));
+    editor.doc = TomlDocument::parse("[tools]\na = \"latest\"\n").unwrap();
+    let tools = editor
+        .doc
+        .sections
+        .iter()
+        .position(|s| s.name == "tools")
+        .unwrap();
+    assert_eq!(editor.preferred_choice(&all), 0);
+
+    let mut select =
+        crate::render::VersionSelectState::new("a".to_string(), filtered.clone(), tools, 0);
+    select.selected = 1;
+    editor.mode = Mode::VersionSelect(select);
+    editor.handle_version_select_key(Key::Enter).unwrap();
+    assert!(editor.doc.to_toml().contains("a = \"20260901.1\""));
+    assert_eq!(all[editor.preferred_choice(&all)], "24.4");
+
+    // a precision that is left out leads to the next one, not to `latest` or the custom entry
+    editor.preferred_specificity = 1;
+    assert_eq!(filtered[editor.preferred_choice(&filtered)], "20260901.1");
+    editor.preferred_specificity = 9;
+    assert_eq!(all[editor.preferred_choice(&all)], "24.4.1");
+}

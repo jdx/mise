@@ -101,22 +101,27 @@ impl VersionProvider for MiseVersionProvider {
 /// from a version list or release API, not from the user: a template in it would render, and
 /// could run commands with exec(), every time the saved config loads, and control characters
 /// would reach the terminal the choices are drawn on. Nor is a selector that needs trust, such
-/// as `path:` or the commit id that is the latest version of an `npm:` git source, offered: the
-/// editor may save into global config, which is trusted, and the version was not the user's
-/// choice; in a project's config it would make a file that needs no trust need it. Each choice
-/// must also read back from `[tools]` as a request for `ba`: an install accepts a name such as
-/// `release:1.2` that a config cannot declare. Without a version the editor asks for one in its
-/// text field.
+/// as `path:`, offered: the editor may save into global config, which is trusted, and the
+/// version was not the user's choice. The version must also read back from `[tools]` as a
+/// request for `ba`: an install accepts a name such as `release:1.2` that a config cannot
+/// declare. Without a version the editor asks for one in its text field. Each choice is checked
+/// again by [`is_offerable_choice`].
 fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
-    if crate::tera::contains_template_syntax(&version) {
+    if crate::tera::contains_template_syntax(&version)
+        || config_file::version_requires_trust(&version)
+    {
         return None;
     }
     validate_installable_version(&version).ok()?;
-    is_offerable_choice(ba, &version).then_some(version)
+    ToolRequest::new(ba.clone(), &version, ToolSource::Unknown)
+        .is_ok()
+        .then_some(version)
 }
 
-/// Whether the editor may offer `choice`, a version or a prefix it cuts from one. A prefix can
-/// need trust where the version does not: `20260901.1` is a tag, `20260901` may be a commit id.
+/// Whether the editor may offer `choice`, a version or a prefix it cuts from one. The version of
+/// a tool from git needs trust if it may be a commit id: the latest version of an `npm:` git
+/// source without tags is one, and `20260901`, cut from the tag `20260901.1`, may be. The editor
+/// still offers the other choices, such as `latest`.
 fn is_offerable_choice(ba: &Arc<BackendArg>, choice: &str) -> bool {
     !config_file::tool_version_requires_trust(&ba.short, choice)
         && ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok()
@@ -682,6 +687,12 @@ mod tests {
             provider.version_choices(git, "20260901.1"),
             ["latest", "20260901.1", VERSION_CUSTOM_MARKER]
         );
+        // the tip of the default branch is not offered as a pin, but following it is
+        assert!(offerable_version(&ba, "5a457dc2a9".to_string()).is_some());
+        assert_eq!(
+            provider.version_choices(git, "5a457dc2a9"),
+            ["latest", VERSION_CUSTOM_MARKER]
+        );
         assert_eq!(
             provider.version_choices("dummy", "20260901.1"),
             ["latest", "20260901", "20260901.1", VERSION_CUSTOM_MARKER]
@@ -734,7 +745,6 @@ mod tests {
             assert_eq!(offerable_version(&ba, v.to_string()), None, "{v:?}");
         }
         let ba = Arc::new(BackendArg::from("npm:github:o/r"));
-        assert_eq!(offerable_version(&ba, "5a457dc2a9".to_string()), None);
         assert!(offerable_version(&ba, "v1.2.0".to_string()).is_some());
     }
 
