@@ -443,13 +443,19 @@ jobs:
     timeout-minutes: 30
     steps:
       # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name.
+      # this repository, which the comment event does not name. Whoever opens a
+      # pull request picks its base, whose mise.toml runs here with the
+      # publishing token, so only the default branch is accepted.
       - id: rebase
         if: github.event_name == 'issue_comment'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | .base.ref')
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
+              .base.ref == .base.repo.default_branch) | .base.ref') || {
+            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
+            exit 1
+          }
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{ github.token }}
@@ -500,6 +506,11 @@ only for a box someone ticked (not a bot), in a comment by whoever opened the
 pull request, which only they and people with write access can edit. It checks
 out the pull request's base branch, not the pull request, and runs
 `mise upgrade --pr --pr-rebase <number>` with the pull request's number.
+
+The pull request has to target the repository's default branch. The run installs
+the tools of the base branch's `mise.toml` in a job that holds the publishing
+token, and whoever opens a pull request picks its base, so the workflow fails
+for any other base.
 
 Before it plans anything, mise checks that the pull request is open, on a
 branch of this repository, opened by mise, with the box ticked in a comment by
