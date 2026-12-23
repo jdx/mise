@@ -70,3 +70,23 @@ on_change = 'echo "on_change \$MISE_ENV \$(mise env --json | jq -r .DEVICE_IP)" 
 EOF
 assert_succeed "mise -E phone bootstrap --yes --only files"
 assert "cat out" "on_change phone 192.0.2.8"
+
+# `[env]` cannot replace the selection in a tool's `postinstall`. `install_env`
+# can, as it is set for that tool.
+rm -f out
+cat <<'EOF2' >mise.toml
+[env]
+DEVICE_IP = "192.0.2.7"
+MISE_ENV = "elsewhere"
+
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'echo "tool-postinstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>"$MISE_PROJECT_ROOT/out"'
+EOF2
+assert_succeed "mise -E phone install --force"
+assert "cat out" "tool-postinstall phone 192.0.2.8"
+
+rm out
+echo 'install_env = { MISE_ENV = "explicit" }' >>mise.toml
+assert_succeed "mise -E phone install --force"
+assert "cat out" "tool-postinstall explicit 192.0.2.7"

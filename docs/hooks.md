@@ -339,7 +339,9 @@ leaves it in place, so they are not detected.
 
 A `mise` command that a hook starts uses the same environments as the mise that
 ran the hook, including ones selected with `-E`. The same is true of a tool's own
-`postinstall`, `preuninstall` and `postuninstall` commands.
+`postinstall`, `preuninstall` and `postuninstall` commands. A `MISE_ENV` set in
+the tool's [`install_env`](/dev-tools/tool-options.html) still applies to its
+`postinstall`.
 
 Global hooks get the active project's root as `MISE_PROJECT_ROOT`, or the global
 config root when no project is active, and the global config root as

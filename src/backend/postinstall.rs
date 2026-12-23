@@ -189,6 +189,15 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
         }
     }
 
+    // A nested mise keeps the environments selected here, whatever `[env]` says.
+    // `install_env` names this tool, so it still wins.
+    let install_env = tv.install_env();
+    for (key, value) in env::mise_env_for_child() {
+        if !install_env.contains_key(key) {
+            env_vars.insert(key.to_string(), value);
+        }
+    }
+
     // Use the backend's list_bin_paths to get the correct binary directories
     // instead of hardcoding install_path/bin, which may not match the actual
     // binary location for backends like aqua.
@@ -237,7 +246,6 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
         .env(env::MISE_TOOL_VERSION_ENV_VAR, tv.version.clone())
         .with_pr(ctx.pr.as_ref())
         .cmd_body_args(shell_args, &rendered_script)
-        .envs(env::mise_env_for_child())
         .envs(env_vars);
     for key in install_env_removals {
         runner = runner.env_remove(key);
