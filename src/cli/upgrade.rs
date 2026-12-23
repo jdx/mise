@@ -19,8 +19,8 @@ use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
-use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
+use crate::toolset::outdated_info::{OutdatedInfo, drop_replaced_inactive};
 use crate::toolset::{
     ConfigScope, InstallOptions, NeededVersions, ResolveOptions, ToolRequest, ToolSource,
     ToolVersion, Toolset, ToolsetBuilder, get_versions_needed_by_tracked_configs_excluding_locks,
@@ -959,6 +959,12 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
+        // `--prune` still takes these, since it removes them right away.
+        let pending_prune = if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?
+        } else {
+            vec![]
+        };
         let pin = self.pin || Settings::get().pin;
         // Groups claim tools by the name the config gives them, so two aliases
         // of one backend are two tools here too.
@@ -1097,8 +1103,14 @@ impl Upgrade {
             outdated.retain(|o| o.current.is_some());
         }
         if self.vulnerable {
-            self.keep_vulnerable(&config, &ts, &mut outdated, &mut explicit_config_bumps)
-                .await?;
+            self.keep_vulnerable(
+                &config,
+                &ts,
+                &mut outdated,
+                &mut explicit_config_bumps,
+                &pending_prune,
+            )
+            .await?;
             if outdated.is_empty() && explicit_config_bumps.is_empty() {
                 checked.warn_unchecked();
                 return Ok(());
@@ -1205,7 +1217,7 @@ impl Upgrade {
             } else {
                 // The note only reports, and installs nothing, so a missing lazy tool
                 // is left out even when a reported tool depends on it.
-                let bumps = ts
+                let mut bumps = ts
                     .list_outdated_versions_selecting(
                         &config,
                         true,
@@ -1221,6 +1233,9 @@ impl Upgrade {
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
+                if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+                    drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
+                }
                 // With `python = ["3.15", "3.14"]`, 3.15.2 is not news for the
                 // 3.14 entry: another entry of the same tool already uses it.
                 let current = ts.list_current_versions();
@@ -1312,6 +1327,7 @@ impl Upgrade {
         ts: &Toolset,
         outdated: &mut Vec<OutdatedInfo>,
         bumps: &mut Vec<ExplicitConfigBump>,
+        pending_prune: &[OutdatedInfo],
     ) -> Result<()> {
         let selected = |ba: &BackendArg| {
             (self.tool.is_empty()
@@ -1464,6 +1480,14 @@ impl Upgrade {
         let (kept_in_range, stuck): (Vec<_>, Vec<_>) = report
             .findings
             .iter()
+            // One waiting to be pruned was already replaced, so it is not
+            // missing a newer version.
+            .filter(|f| {
+                !pending_prune.iter().any(|o| {
+                    o.current.as_deref() == Some(f.version.as_str())
+                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                })
+            })
             .filter(|f| {
                 !outdated.iter().zip(&replaced).any(|(o, version)| {
                     version.as_deref() == Some(f.version.as_str())

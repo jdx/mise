@@ -25,7 +25,7 @@ pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Co
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
     ensure_foreign_root_trusted(config, root, &paths)?;
     let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
-    Ok(config.with_config_files(files))
+    Ok(config.with_daemons_dir(files, root).await)
 }
 
 /// A root can be one a `project =` reference named, inside this project's
@@ -70,6 +70,7 @@ fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) 
 /// install path entirely. That path reaches code which is not `Send`, and a
 /// caller inside a spawned task would not compile if this future contained it.
 pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
+    config.prepare_tool_templates().await;
     let pitchfork: ToolArg = "pitchfork".parse()?;
     let configured = config
         .get_tool_request_set()
@@ -610,12 +611,26 @@ pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
 }
 
+/// [`super::load_for_dir`] over mise's config files.
+pub fn load_for_dir(files: &crate::config::ConfigMap, dir: &std::path::Path) -> Result<DaemonSet> {
+    super::load_for_dir(&view_map(files), dir)
+}
+
 /// [`super::load_among`] over mise's config files.
 pub fn load_among(
     files: &crate::config::ConfigMap,
     available: &crate::config::ConfigMap,
 ) -> Result<DaemonSet> {
     super::load_among(&view_map(files), &view_map(available))
+}
+
+/// [`super::load_among_excluding`] over mise's config files.
+pub fn load_among_excluding(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    super::load_among_excluding(&view_map(files), &view_map(available), excluded)
 }
 
 pub fn register() {

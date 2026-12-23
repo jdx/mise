@@ -443,13 +443,19 @@ jobs:
     timeout-minutes: 30
     steps:
       # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name.
+      # this repository, which the comment event does not name. Whoever opens a
+      # pull request picks its base, whose mise.toml runs here with the
+      # publishing token, so only the default branch is accepted.
       - id: rebase
         if: github.event_name == 'issue_comment'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | .base.ref')
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
+              .base.ref == .base.repo.default_branch) | .base.ref') || {
+            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
+            exit 1
+          }
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{ github.token }}
@@ -500,6 +506,11 @@ only for a box someone ticked (not a bot), in a comment by whoever opened the
 pull request, which only they and people with write access can edit. It checks
 out the pull request's base branch, not the pull request, and runs
 `mise upgrade --pr --pr-rebase <number>` with the pull request's number.
+
+The pull request has to target the repository's default branch. The run installs
+the tools of the base branch's `mise.toml` in a job that holds the publishing
+token, and whoever opens a pull request picks its base, so the workflow fails
+for any other base.
 
 Before it plans anything, mise checks that the pull request is open, on a
 branch of this repository, opened by mise, with the box ticked in a comment by
@@ -681,22 +692,22 @@ mise upgrade --pr --dry-run --json
 
 Each group takes these keys:
 
-| Key                      | What it does                                                                                                                                                                                                                      |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                                                                                                      |
-| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                                                                                                   |
-| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions                                                                                           |
-| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                                                                                           |
-| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                                                                                        |
-| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                                                                                 |
-| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins. In safe mode, a value shorter than the operator's is ignored, with a warning |
-| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                                                                                             |
-| `exclude_paths`          | Files or directories the docker provider skips                                                                                                                                                                                    |
-| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action                              |
-| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                                                |
-| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                                                         |
-| `commit_message`         | Overrides `upgrade_prs.commit_message`, the template of the commit message's first line and the pull request's title                                                                                                              |
-| `automerge`              | Turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass: by squash if the repository allows it, else a merge commit, else rebase. A split-off breaking update waits for review         |
+| Key                      | What it does                                                                                                                                                                                                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                 |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                                                                                                                              |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions                                                                                                                      |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                                                                                                                      |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                                                                                                                   |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                            |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins. In safe mode, a value shorter than the operator's is ignored, with a warning                            |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                                                                                                                        |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                                                                                                                               |
+| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action                                                         |
+| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                                                                           |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                                                                                    |
+| `commit_message`         | Overrides `upgrade_prs.commit_message`, the template of the commit message's first line and the pull request's title                                                                                                                                         |
+| `automerge`              | Turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass: by squash if the repository allows it, else a merge commit, else rebase. A split-off breaking update waits for review. Overrides `upgrade_prs.automerge` |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git
@@ -759,6 +770,10 @@ The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-
 `mise install` without a tool argument records them, and so do `mise lock` and
 `mise lock --bump` without one. `mise upgrade` without a tool argument, and
 `mise skills upgrade`, move them.
+
+It also records the commit of each
+[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags),
+which `mise bootstrap plugins apply` writes.
 
 ### Switching to a new registry backend {#registry-backend-changes}
 
