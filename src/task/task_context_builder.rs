@@ -1,7 +1,7 @@
 use crate::args::ToolArg;
-use crate::config::Config;
 use crate::config::config_file::ConfigFile;
 use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
@@ -579,14 +579,18 @@ impl TaskContextBuilder {
         };
         let left_out = Self::left_out_view(config, task).await?;
         let dir = Self::files_dir(config, task, task_cf);
+        let no_env = Settings::no_env() || Settings::get().no_env.unwrap_or(false);
         let entries: Vec<(EnvDirective, PathBuf)> =
             Self::hierarchy_env_entries(&files, &dir, left_out.as_deref())?
                 .into_iter()
+                // `--no-env`: the task does not get these, so neither does its source
+                .filter(|_| !no_env)
                 // A static preflight must not run `_.source` scripts or modules: the keys they
                 // could set are then simply unknown, and the spawn-time check decides.
                 .filter(|(d, _)| !skip_scripts || !runs_script(d))
                 .collect();
         let skipped_scripts = skip_scripts
+            && !no_env
             && files.values().any(|cf| {
                 cf.env_entries()
                     .map(|entries| entries.iter().any(runs_script))

@@ -373,6 +373,24 @@ assert_contains "mise run build" "fetched env=win"
 assert_fail "test -e lost"
 cd .. || exit 1
 
+# templates see the environment's tools and `tools = true` values, as under `-E`
+mkdir tooldir
+cat <<'TOML' >mise.tpl.toml
+[env]
+TOOL_DIR = { value = "tooldir", tools = true }
+
+[tools]
+tiny = "2.0.1"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.tooltpl]
+mise_env = "tpl"
+dir = "{{ env.TOOL_DIR }}"
+run = 'echo "in=$(basename "$PWD")"'
+TOML
+assert_contains "mise run tooltpl 2>&1" "in=tooldir"
+
 # values the selected environment marks for redaction stay out of the output
 mkdir hidden
 cat <<'TOML' >hidden/mise.toml

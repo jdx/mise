@@ -269,6 +269,17 @@ impl Task {
                 &results.redaction_exclusions,
             );
         }
+        // A `mise_env` task's templates see what `mise -E` would give them, which includes the
+        // tools' PATH and `tools = true` values
+        if self.mise_env().is_some()
+            && let Some(view) = Box::pin(TaskContextBuilder::environment_view(
+                config, self, &task_dir,
+            ))
+            .await?
+            && let Some(ts) = Box::pin(self.environment_toolset(config)).await?
+        {
+            env = ts.full_env(&view).await?;
+        }
         TASK_ENV_CACHE.lock().unwrap().insert(key, env.clone());
         tera_ctx.insert("env", &env);
         Ok(())
