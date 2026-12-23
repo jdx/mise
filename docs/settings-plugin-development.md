@@ -70,6 +70,10 @@ requires = ["hyprctl"]  # programs the hooks run
 os = ["linux"]          # platforms the plugin runs on
 ```
 
+The hooks run with the same
+[environment as package manager hooks](/package-plugin-development.html#hook-environment),
+including the `[env]` values of the config mise loaded.
+
 ## Keys {#keys}
 
 mise flattens the section into dotted keys. `[bootstrap.settings.desk.appearance]`
