@@ -52,7 +52,7 @@ cp receipt.bak "$receipt"
 python313=$(mise where python@3.13)
 printf '{"schema_version":1,"entries":{"python":{"install_path":"%s","display":"python@3.13","remove_after":0}}}' \
   "$python313" >"$MISE_STATE_DIR/tool-purgatory.json"
-assert_succeed "mise ls"
+assert_succeed "mise install"
 assert_directory_exists "$python313"
 # The cleanup ran and put it off, rather than not running at all.
 assert_not_contains "cat '$MISE_STATE_DIR/tool-purgatory.json'" '"remove_after": 0'
@@ -65,7 +65,7 @@ echo 'not a receipt' >"$broken/.mise-uv/python.json"
 cp -a "$broken" "$installs/6.1~uv~fedcba9876543210"
 printf '{"schema_version":1,"entries":{"broken":{"install_path":"%s","display":"broken cowsay","remove_after":0}}}' \
   "$broken" >"$MISE_STATE_DIR/tool-purgatory.json"
-assert_succeed "mise ls"
+assert_succeed "mise install"
 assert_directory_not_exists "$broken"
 rm -rf "$MISE_STATE_DIR/tool-purgatory.json" "$installs/6.1~uv~fedcba9876543210"
 # Declining the old environment at the prompt keeps its Python too, even when the

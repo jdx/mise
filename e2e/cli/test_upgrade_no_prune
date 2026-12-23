@@ -106,14 +106,14 @@ assert "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
 
 # A due receipt remains pending while a config reselects the old version.
 sed -i.bak 's/dummy = "1"/dummy = "1.0.0"/' mise.toml
-assert_contains "MISE_DEBUG=1 mise current 2>&1" "dummy@1.0.0 because it is still in use"
+assert_contains "MISE_DEBUG=1 mise install 2>&1" "dummy@1.0.0 because it is still in use"
 assert "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
 assert "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 
 # Deciding that loads every tracked config, so the kept receipt is not due
 # again for a day instead of being re-evaluated by every command.
 assert "jq '[.entries[].remove_after] | min > (now + 23 * 3600)' '$MISE_STATE_DIR/tool-purgatory.json'" "true"
-assert_not_contains "MISE_DEBUG=1 mise current 2>&1" "keeping deferred"
+assert_not_contains "MISE_DEBUG=1 mise install 2>&1" "keeping deferred"
 
 # Once the reference goes away and the receipt is due again, the next
 # invocation can remove it.
@@ -123,14 +123,19 @@ mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
 ln -s ./1.0.0 "$MISE_DATA_DIR/installs/dummy/retired"
 touch "$MISE_DATA_DIR/shims/deferred-prune-orphan"
 chmod +x "$MISE_DATA_DIR/shims/deferred-prune-orphan"
+# Commands that only read never remove anything, even with a receipt due.
+mise ls >/dev/null
 mise current >/dev/null
+mise x -- true
+assert "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
+mise install >/dev/null
 assert_fail "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
 assert_fail "test -L '$MISE_DATA_DIR/installs/dummy/retired'"
 assert_fail "test -e '$MISE_DATA_DIR/shims/deferred-prune-orphan'"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 
 # Recreate a due receipt and verify that prompt-critical shell integration
-# leaves it for an ordinary command. Loading every tracked project from a
+# leaves it for a later install or upgrade. Loading every tracked project from a
 # prompt hook can otherwise freeze every newly opened terminal.
 cat <<'EOF' >mise.toml
 [tools]
@@ -152,7 +157,9 @@ assert "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 cat <<'EOF' >nested-mise-version
 #!/usr/bin/env bash
 echo invocation >>"$MISE_STATE_DIR/deferred-prune-invocations"
-mise completion bash >/dev/null
+# An unknown tool fails the nested command before it loads any tools, after the
+# point where it would have started a cleanup of its own.
+mise uninstall nosuchtool@1 >/dev/null 2>&1 || true
 echo 1.1.0
 EOF
 cat <<'EOF' >mise.toml
@@ -164,11 +171,11 @@ upgrade.prune_after = "0s"
 EOF
 
 # --no-config must not make automatic cleanup load this tracked config.
-mise --no-config config ls >/dev/null
+assert_fail "mise --no-config uninstall nosuchtool@1"
 assert_fail "test -f '$MISE_STATE_DIR/deferred-prune-invocations'"
 assert "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
 
-timeout 15 mise config ls >/dev/null
+timeout 15 mise install >/dev/null
 assert "awk 'END { print (NR < 10) }' '$MISE_STATE_DIR/deferred-prune-invocations'" "1"
 assert_fail "ls $MISE_DATA_DIR/installs/dummy/1.0.0"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"

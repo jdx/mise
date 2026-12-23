@@ -65,7 +65,8 @@ After `mise upgrade` replaces a system install, the old version is removed like
 a user install once the
 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) grace
 period ends. When removing it needs `sudo`, mise keeps it instead, because the
-cleanup runs during a later command that must not ask for a password. Use
+cleanup runs during a later command that you did not ask to remove anything, so
+it must not ask for a password. Use
 `mise upgrade --prune` to remove it during the upgrade, or `mise prune --system`
 later.
 

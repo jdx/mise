@@ -17,7 +17,7 @@ const STATE_SCHEMA_VERSION: u8 = 1;
 /// How long a due receipt waits before it is evaluated again after pruning
 /// kept it. Deciding whether a version is still in use loads every tracked
 /// config and scans installed versions, which is far too slow to repeat on
-/// every command while a tracked config keeps referencing the version.
+/// every install while a tracked config keeps referencing the version.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -191,7 +191,7 @@ pub async fn auto_prune() -> Result<()> {
     if !state_path().exists() {
         return Ok(());
     }
-    // This runs on nearly every command, so check for due receipts without
+    // This runs on every command that changes installed tools, so check for due receipts without
     // taking either lock. Saves are atomic renames, so an unlocked read sees
     // a complete state. A failed read falls through to the locked path.
     let now = now_epoch_seconds()?;
