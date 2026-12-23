@@ -62,6 +62,14 @@ pub(crate) fn reset_environment_views() {
     ENVIRONMENT_VIEWS.lock().unwrap().clear();
 }
 
+/// Directives that run code when resolved.
+fn runs_script(directive: &EnvDirective) -> bool {
+    matches!(
+        directive,
+        EnvDirective::Source(..) | EnvDirective::Module(..) | EnvDirective::PythonVenv { .. }
+    )
+}
+
 /// Builds toolset and environment context for task execution
 ///
 /// Handles:
@@ -322,6 +330,17 @@ impl TaskContextBuilder {
         Ok(Some(view.clone()))
     }
 
+    /// The view of a `mise_env` task's own directory; `None` for other tasks.
+    async fn selected_view(config: &Arc<Config>, task: &Task) -> Result<Option<Arc<Config>>> {
+        match task
+            .mise_env()
+            .and_then(|_| Self::environment_dir(config, task))
+        {
+            Some(dir) => Box::pin(Self::environment_view(config, task, &dir)).await,
+            None => Ok(None),
+        }
+    }
+
     async fn parse_hierarchy(task: &Task, dir: &Path) -> Result<crate::config::ConfigMap> {
         let envs = task.environments();
         let (config_paths, idiomatic_filenames) =
@@ -449,24 +468,16 @@ impl TaskContextBuilder {
         let Some(files) = self.task_config_files(config, task, task_cf).await? else {
             return Ok(None);
         };
-        let is_script = |d: &EnvDirective| {
-            matches!(
-                d,
-                EnvDirective::Source(..)
-                    | EnvDirective::Module(..)
-                    | EnvDirective::PythonVenv { .. }
-            )
-        };
         let entries: Vec<(EnvDirective, PathBuf)> = Self::hierarchy_env_entries(&files)?
             .into_iter()
             // A static preflight must not run `_.source` scripts or modules: the keys they
             // could set are then simply unknown, and the spawn-time check decides.
-            .filter(|(d, _)| !skip_scripts || !is_script(d))
+            .filter(|(d, _)| !skip_scripts || !runs_script(d))
             .collect();
         let skipped_scripts = skip_scripts
             && files.values().any(|cf| {
                 cf.env_entries()
-                    .map(|entries| entries.iter().any(is_script))
+                    .map(|entries| entries.iter().any(runs_script))
                     .unwrap_or(false)
             });
         let (tera_ctx, _) = self
@@ -486,6 +497,29 @@ impl TaskContextBuilder {
         }
         let env = base.env.clone();
         // the full (script-running) result is shared with the task's own env preparation
+        let view = match skip_scripts {
+            true => None,
+            false => Self::selected_view(config, task).await?,
+        };
+        if let Some(view) = view {
+            let (full, unset, _) = ts.full_env_with_removals_and_keys(&view).await?;
+            let paths = view.env_results().await?.env_paths.clone();
+            base.env.insert(
+                env::PATH_KEY.to_string(),
+                base.path(ts, &[], &view.env_results().await?.env_paths_append),
+            );
+            let values = full
+                .into_iter()
+                .filter(|(k, v)| k != env::PATH_KEY.as_str() && base.env.get(k) != Some(v))
+                .collect();
+            return Ok(Some(SourceConfigEnv {
+                base: Some(base.env),
+                values,
+                unset,
+                paths,
+                skipped_scripts,
+            }));
+        }
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
                 .await?
@@ -531,6 +565,7 @@ impl TaskContextBuilder {
         // Load task config files for monorepo and `mise_env` tasks (reused for both vars and
         // env resolution)
         let task_config_files = self.task_config_files(config, task, task_cf).await?;
+        let view = Self::selected_view(config, task).await?;
 
         // Get env entries - load the FULL config hierarchy for monorepo tasks
         let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
@@ -603,8 +638,9 @@ impl TaskContextBuilder {
 
         // A task of another project starts from the process env and its own toolset, not
         // from the current project's env: its own hierarchy's `[env]` is resolved below.
-        let base = match task_config_files {
-            Some(ref files) => {
+        // A `mise_env` task takes it all from its view instead, as `mise -E` would.
+        let base = match task_config_files.as_ref().filter(|_| view.is_none()) {
+            Some(files) => {
                 // the task's own wrappers, which the shims written for the current project
                 // may not include
                 crate::shims::ensure_command_wrapper_shims_for(files, ts)?;
@@ -618,9 +654,16 @@ impl TaskContextBuilder {
             }
             None => None,
         };
-        let (mut env, mut env_remove, mut mise_keys) = match base {
-            Some(ref base) => (base.env.clone(), BTreeSet::new(), base.keys.clone()),
-            None => ts.full_env_with_removals_and_keys(config).await?,
+        let (mut env, mut env_remove, mut mise_keys) = match (&base, &view) {
+            (Some(base), _) => (base.env.clone(), BTreeSet::new(), base.keys.clone()),
+            (None, Some(view)) => {
+                if let Some(files) = &task_config_files {
+                    crate::shims::ensure_command_wrapper_shims_for(files, ts)?;
+                }
+                // scripts the view already ran are not run again
+                ts.full_env_with_removals_and_keys(view).await?
+            }
+            (None, None) => ts.full_env_with_removals_and_keys(config).await?,
         };
         // env directives run with the task's environments, as its command does
         if let Some(envs) = task.environments() {
@@ -644,7 +687,13 @@ impl TaskContextBuilder {
                 config_resolution_env.insert(key.clone(), value.clone());
             }
         }
-        let config_env_results = if task_config_files.is_some() {
+        let config_env_results = if let Some(view) = &view {
+            // already in `env`: only what the task env below still reads from it
+            EnvResults {
+                redaction_exclusions: view.env_results().await?.redaction_exclusions.clone(),
+                ..Default::default()
+            }
+        } else if task_config_files.is_some() {
             self.hierarchy_env_results(
                 config,
                 &config_path,

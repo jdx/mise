@@ -61,6 +61,11 @@ impl Toolset {
         CachedEnv::is_enabled() && self.flake.is_none()
     }
 
+    /// The cache key does not tell directories apart, so a view's env is never cached.
+    fn env_cache_enabled_for(&self, config: &Config) -> bool {
+        self.env_cache_enabled() && !config.is_dir_view()
+    }
+
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
     /// `mise run`, `mise env`): the pristine PATH with the given mise-managed paths
     /// ahead of it.
@@ -396,7 +401,7 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
@@ -423,7 +428,7 @@ impl Toolset {
 
         // Save to cache if enabled and no uncacheable directives
         // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -453,7 +458,7 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment with split paths");
@@ -489,7 +494,7 @@ impl Toolset {
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
         // Save to cache if enabled and no uncacheable directives
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \

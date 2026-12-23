@@ -225,3 +225,30 @@ cd shared || exit 1
 assert_contains "mise run second" "first=2.0.0"
 assert_contains "mise run second" "second=2.1.0"
 assert_contains "mise run second" "v2.1.0"
+
+# the env is what `mise -E` gives: scripts run once, dotenv files count, `--no-env` opts out
+cd .. || exit 1
+mkdir -p once/mise-tasks
+cat <<'TOML' >once/mise.toml
+[tasks.once]
+mise_env = "sel"
+run = 'echo "script=$FROM_SCRIPT dotenv=$FROM_DOTENV"'
+TOML
+cat <<'TOML' >once/mise.sel.toml
+env = { _.source = "count.sh" }
+TOML
+echo 'echo ran >>ran.log; export FROM_SCRIPT=yes' >once/count.sh
+echo 'FROM_DOTENV=yes' >once/.env
+cat <<'EOS' >once/mise-tasks/file
+#!/usr/bin/env bash
+#MISE mise_env="sel"
+echo "script=$FROM_SCRIPT dotenv=$FROM_DOTENV"
+EOS
+chmod +x once/mise-tasks/file
+cd once || exit 1
+for t in once file; do
+  rm -f ran.log
+  assert_contains "MISE_ENV_FILE=.env mise run $t" "script=yes dotenv=yes"
+  assert "wc -l <ran.log" "1"
+  assert_contains "mise --no-env run $t" "script= dotenv="
+done

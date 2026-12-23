@@ -909,6 +909,10 @@ impl Config {
 
     /// [`Self::seen_from`] for a task's `mise_env`: `config_files` is the hierarchy of
     /// `dir` with `envs` selected, and what it renders and runs sees them.
+    pub(crate) fn is_dir_view(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
     pub(crate) async fn seen_with_environments(
         &self,
         dir: &Path,
