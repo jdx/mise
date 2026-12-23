@@ -201,6 +201,13 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
         transform = crate::experimental::DAEMONS.labels()
     )]
     pub daemon_providers: IndexMap<String, toml::Table>,
+    /// Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.
+    #[serde(default)]
+    #[schemars(
+        schema_with = "daemon_templates",
+        transform = crate::experimental::DAEMONS.labels()
+    )]
+    pub daemon_templates: IndexMap<String, toml::Table>,
     #[serde(default)]
     pub daemons_settings: Option<DaemonSettings>,
     /// Named groups of project daemons. Members are daemon names or other group names declared in the same project.
@@ -306,6 +313,21 @@ fn dotfile_groups(generator: &mut SchemaGenerator) -> Schema {
 
 fn daemons(generator: &mut SchemaGenerator) -> Schema {
     generator.subschema_for::<IndexMap<String, crate::daemons::DaemonDecl>>()
+}
+
+fn daemon_templates(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "not": {"anyOf": [
+                {"required": ["extends"]},
+                {"required": ["project"]},
+                {"required": ["provider"]},
+                {"required": ["resource"]}
+            ]}
+        }
+    })
 }
 
 fn daemon_providers(generator: &mut SchemaGenerator) -> Schema {

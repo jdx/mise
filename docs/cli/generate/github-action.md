@@ -23,8 +23,8 @@ newest versions of the project's tools; --task then names a task that must
 pass before the pull request is opened or updated. When mise.toml has
 `[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
 request per group, and --daily-group runs some groups on the other days too.
-It also runs when someone ticks the rebase box in one of the pull requests,
-and redoes that pull request from the latest base branch. See
+It also runs when someone ticks the rebase box mise comments on one of the
+pull requests, and redoes that pull request from the latest base branch. See
 <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests>
 
 ## Flags

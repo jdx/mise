@@ -65,6 +65,11 @@ there is nothing left to update, and leave it alone if someone pushes their own
 commits to it. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
 without stopping those updates.
 
+The description lists the files changed and, where mise knows them, the old and
+new versions. It also has a table of the packages whose versions moved in a
+changed `Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod` or JavaScript
+lockfile, so an update that touches only a lockfile still says what it updates.
+
 Pull requests made with the workflow's own token do not start CI. To have CI
 run on them, store a fine-grained personal access token as a repository secret
 and name it. A GitHub App's installation token expires after an hour, so it
@@ -240,9 +245,9 @@ every `mise upgrade --pr` and `mise deps upgrade --pr` branch.
 
 ## Rebase a pull request
 
-Each pull request mise opens has a box in its description. Ticking it has the
-workflow redo that pull request from the latest base branch, replacing any
-commits pushed to its branch. See
+mise comments a box on each pull request it opens. Ticking it has the workflow
+redo that pull request from the latest base branch, replacing any commits
+pushed to its branch, also while it has merge conflicts. See
 [Rebasing a pull request](/dev-tools/mise-lock.html#rebasing-upgrade-pull-requests).
 
 ## Coming from Renovate
@@ -264,7 +269,7 @@ commits pushed to its branch. See
 | `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as `"chore(deps): {{ summary }}"` (the default)                                             |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
 | `automerge`                              | `automerge = true`, which turns on GitHub auto-merge; a split-off breaking update is never merged automatically    |
-| The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
+| The rebase checkbox                      | The rebase box mise comments on each pull request                                                                  |
 | `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)       |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
 
@@ -295,10 +300,3 @@ commits pushed to its branch. See
   pull request to wait for them.
 - There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
   what each group would open.
-- GitHub starts no workflow for a pull request with merge conflicts, so its
-  rebase box does nothing until the next scheduled run, which rebuilds it from
-  the latest base. A scheduled run leaves alone a branch with commits mise did
-  not make, so if you pushed to a conflicted pull request, delete its branch,
-  or push a commit that resolves the conflict and then tick the box, to let
-  mise rebuild it. Either way mise replaces your commits, the resolution
-  included, so keep anything you need from them elsewhere first.

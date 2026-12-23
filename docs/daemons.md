@@ -166,10 +166,52 @@ greeting = "hello"
 run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 ```
 
+## Daemon templates {#daemon-templates}
+
+Define a daemon template when several daemons share keys. Each daemon names its
+template with `extends` and sets only what differs. A template is not a daemon:
+declaring one starts nothing.
+
+```toml
+[daemon_templates.registry]
+port = { auto = true, base = 5432 }
+proxy = false
+env = { POSTGRES_PASSWORD = "dev" }
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }}"
+ready_cmd = "{{ runtime }} exec {{ container }} pg_isready -U postgres"
+
+[daemons.db]
+extends = "registry"
+image = "registry.example.com/team/db:3"
+data_mount = "/var/lib/postgresql"
+
+[daemons.reporting]
+extends = "registry"
+image = "registry.example.com/team/reporting:7"
+port = { auto = true, base = 5532 }
+env = { POSTGRES_DB = "reporting" }
+```
+
+A template takes the same keys as a daemon, except `extends`, `project`,
+`provider`, and `resource`. A key set on the daemon replaces the template's,
+including lists such as `init` and `runtime_args`. `env`, `ports`, and `options`
+are merged by key, so `reporting` above gets both variables. Relative paths in a
+template resolve against the project of the daemon that extends it.
+
+A daemon can extend a template from its own project, a parent directory, or
+global config, so a template in `~/.config/mise/config.toml` serves every
+repository on your machine. Teammates and CI need the same definition, so keep
+templates a project depends on in the repository. When several files define one
+name, the highest-precedence file wins.
+
+[`init` in a container daemon](/daemons/containers.html#variables) can use the
+container's image, name, runtime, and ports, as readiness checks do.
+
 ## Daemon keys
 
 | Key                    | Forms                           | Meaning                                                                                                                                                                                                                                          |
 | ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `extends`              | custom, task, container, preset | The [daemon template](#daemon-templates) to inherit keys from.                                                                                                                                                                                   |
 | `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                                                       |
 | `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                                                       |
 | `image`                | container                       | A container image to run with Docker, Podman or wslc. See [Container daemons](/daemons/containers.html), which also covers `command`, `container_port`, `ports`, `volumes`, `data_mount`, `runtime`, and `runtime_args`.                         |

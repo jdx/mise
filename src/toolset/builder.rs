@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::daemons::glue::DaemonSetExt;
@@ -55,6 +57,8 @@ pub struct ToolsetBuilder {
     skip_runtime_env: bool,
     args_are_task_tools: bool,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
+    daemons_config: Option<Arc<Config>>,
+    left_out_daemons: BTreeSet<(PathBuf, String)>,
 }
 
 impl ToolsetBuilder {
@@ -148,6 +152,18 @@ impl ToolsetBuilder {
     /// Use custom config files instead of config.config_files
     pub fn with_config_files(mut self, config_files: ConfigMap) -> Self {
         self.config_files = Some(config_files);
+        self
+    }
+
+    /// Take daemon tools from another project's view of its daemons.
+    pub(crate) fn with_daemons_from(mut self, config: Arc<Config>) -> Self {
+        self.daemons_config = Some(config);
+        self
+    }
+
+    /// Take no tools from these daemons, by declaring root and name.
+    pub(crate) fn without_daemons(mut self, daemons: BTreeSet<(PathBuf, String)>) -> Self {
+        self.left_out_daemons = daemons;
         self
     }
 
@@ -251,13 +267,34 @@ impl ToolsetBuilder {
             .map(|(path, cf)| (path.clone(), cf.clone()))
             .collect();
         let scoped_daemons;
-        let daemons = if self.config_files.is_none()
-            && self.scope == ConfigScope::All
+        let owner = self
+            .daemons_config
+            .as_ref()
+            .or(self.config_files.is_none().then_some(config));
+        let daemons = if let Some(owner) = owner
+            && matches!(self.scope, ConfigScope::All)
             && !ts.project_tools_only
         {
-            config.daemons()?
+            owner.daemons()?
         } else {
-            scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
+            // A restricted task that uses another project's daemons takes the ones that
+            // project declares, not those of its global config.
+            let (files, all_files) = match &self.daemons_config {
+                Some(view) if ts.project_tools_only => (
+                    view.config_files
+                        .iter()
+                        .filter(|(_, cf)| !config::is_global_config(cf.get_path()))
+                        .map(|(path, cf)| (path.clone(), cf.clone()))
+                        .collect(),
+                    &view.config_files,
+                ),
+                _ => (scoped_files, &config.config_files),
+            };
+            scoped_daemons = crate::daemons::glue::load_among_excluding(
+                &files,
+                all_files,
+                &self.left_out_daemons,
+            )?;
             &scoped_daemons
         };
         if !daemons.daemons.values().any(|daemon| daemon.tool.is_some()) {

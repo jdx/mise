@@ -308,8 +308,8 @@ pub(crate) struct Upgrade {
 
     /// With --pr, redo this pull request from the latest commit of its base branch
     ///
-    /// This is what ticking the rebase box in an upgrade pull request's
-    /// description asks for; the workflow `mise generate github-action
+    /// This is what ticking the rebase box mise comments on an upgrade pull
+    /// request asks for; the workflow `mise generate github-action
     /// --upgrade-pr` writes runs it. The pull request must be open, on a branch
     /// of this repository, opened by mise, with that box ticked, and the
     /// checkout must be at the latest commit of its base. Commits someone else

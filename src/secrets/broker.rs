@@ -136,7 +136,8 @@ type Opened = std::result::Result<Arc<dyn SecretSource>, Arc<str>>;
 struct OpenKey {
     root: PathBuf,
     profile: Option<String>,
-    /// the config file whose hierarchy built a monorepo task's toolset
+    /// what the source's env comes from: the config file whose hierarchy built a monorepo
+    /// task's toolset, or the directory a redirected task's env is seen from
     toolset: Option<PathBuf>,
     /// that task's own `tools`, which its source's environment can depend on
     tools: Option<String>,
@@ -619,12 +620,18 @@ impl SecretBroker {
         selected: &super::config::SelectedSource,
     ) -> Result<Arc<SourceMemo>> {
         let monorepo = task.cf.is_some() && !task.is_remote();
+        let redirected = if monorepo {
+            None
+        } else {
+            TaskContextBuilder::redirected_env(config, task).await?
+        };
         let key = OpenKey {
             root: selected.root.clone(),
             profile: selected.profile.clone(),
             toolset: monorepo
                 .then(|| task.cf.as_ref().map(|cf| cf.get_path().to_path_buf()))
-                .flatten(),
+                .flatten()
+                .or_else(|| redirected.as_ref().map(|(dir, _)| dir.clone())),
             tools: monorepo.then(|| format!("{:?}", task.tools)),
         };
         let cell = self.opened.entry(key).or_default().clone();
@@ -632,6 +639,13 @@ impl SecretBroker {
             .get_or_init(|| async {
                 let owned: Toolset;
                 let mut config_env = None;
+                // A redirected task's source sees the env its source selection came from.
+                let source_config = match &redirected {
+                    Some(_) => TaskContextBuilder::env_config(config, task)
+                        .await
+                        .map_err(|e| Arc::<str>::from(format!("{e:#}")))?,
+                    None => config.clone(),
+                };
                 let ts: &Toolset = if monorepo {
                     let task_cf = task.cf.as_ref().expect("monorepo task has a config file");
                     let (all, own) = ctx
@@ -645,12 +659,12 @@ impl SecretBroker {
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     &owned
                 } else {
-                    config
+                    source_config
                         .get_toolset()
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?
                 };
-                super::open_source(config, selected, ts, config_env)
+                super::open_source(&source_config, selected, ts, config_env)
                     .await
                     .map_err(|e| Arc::<str>::from(format!("{e:#}")))
             })

@@ -858,6 +858,24 @@ impl TaskExecutor {
                 }
             }
         }
+        // Keep the task's lines in the order it wrote them. Only for the styles that
+        // print both streams alike, and not where stdout and stderr are kept apart
+        // (the artifact cache and exported logs). Nor where a line is scrubbed of
+        // secrets or URL credentials (redaction and the task log), which a write to
+        // the other stream in the middle of one would break.
+        #[cfg(unix)]
+        if matches!(
+            output,
+            TaskOutput::Prefix | TaskOutput::KeepOrder | TaskOutput::Summary
+        ) && !needs_redaction
+            && !task.silent.suppresses_stdout()
+            && !task.silent.suppresses_stderr()
+            && output_capture.is_none()
+            && !forwards_output
+            && !logs_output
+        {
+            cmd = cmd.share_output_pipe();
+        }
         if logs_output {
             let stdout = run_log.clone();
             let stderr = run_log.clone();

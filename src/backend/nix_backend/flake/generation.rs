@@ -10,6 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const ID: usize = 16;
+/// The longest file name that supported filesystems allow.
+const NAME_MAX: usize = 255;
 pub(super) const OFFLINE_MISS: &str =
     "missing signed flake build receipt and no independent local build pin in offline mode";
 
@@ -79,6 +81,22 @@ pub(super) struct Entry {
     _lock: File,
     generations: PathBuf,
     pin: PathBuf,
+}
+
+/// A build prefix kept for reuse by later builds of the same output.
+#[derive(Debug, PartialEq)]
+pub(super) struct RetainedBuild {
+    pub(super) id: String,
+    pub(super) digest: [u8; 32],
+    /// The output's name in the prefix, when relocation had to shorten it.
+    /// Otherwise it has its store name.
+    pub(super) alias: Option<String>,
+}
+
+fn is_alias(name: &str) -> bool {
+    (1..=NAME_MAX).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.bytes().any(|b| b == b'/' || b == 0)
 }
 
 impl Entry {
@@ -201,9 +219,9 @@ impl Entry {
         self.pin.with_file_name(name)
     }
 
-    /// Read the pinned retained build prefix ID and tree digest for this local
-    /// build, if one was published.
-    pub(super) fn retained_build(&self) -> Result<Option<(String, [u8; 32])>> {
+    /// Read the pinned retained build prefix for this local build, if one was
+    /// published.
+    pub(super) fn retained_build(&self) -> Result<Option<RetainedBuild>> {
         let path = self.build_pin_path();
         let mut file = match File::options()
             .read(true)
@@ -214,37 +232,55 @@ impl Entry {
             other => other?,
         };
         let meta = file.metadata()?;
+        let fixed = (roots::ID_LEN + 32) as u64;
         ensure!(
             meta.is_file()
                 && meta.nlink() == 1
                 && meta.uid() == nix::unistd::geteuid().as_raw()
                 && meta.mode() & 0o077 == 0
-                && meta.len() == (roots::ID_LEN + 32) as u64,
+                && (fixed..=fixed + NAME_MAX as u64).contains(&meta.len()),
             "invalid local Nix build prefix pin"
         );
         let mut id = [0; roots::ID_LEN];
         let mut digest = [0; 32];
         file.read_exact(&mut id)?;
         file.read_exact(&mut digest)?;
+        let mut alias = String::new();
+        file.take(NAME_MAX as u64 + 1).read_to_string(&mut alias)?;
         ensure!(
             id.iter().all(u8::is_ascii_alphanumeric),
             "invalid local Nix build prefix reservation"
         );
-        Ok(Some((String::from_utf8(id.to_vec())?, digest)))
+        ensure!(
+            alias.is_empty() || is_alias(&alias),
+            "invalid local Nix build output name"
+        );
+        Ok(Some(RetainedBuild {
+            id: String::from_utf8(id.to_vec())?,
+            digest,
+            alias: Some(alias).filter(|alias| !alias.is_empty()),
+        }))
     }
 
-    /// Atomically record the retained build prefix ID and verified tree digest
+    /// Atomically record the retained build prefix and its verified tree digest
     /// so repeated local builds/replays reuse it instead of exhausting prefixes.
-    pub(super) fn publish_retained_build(&self, id: &str, digest: [u8; 32]) -> Result<()> {
+    /// Without an alias the pin is one that older versions of mise can read.
+    pub(super) fn publish_retained_build(&self, build: &RetainedBuild) -> Result<()> {
+        let RetainedBuild { id, digest, alias } = build;
         ensure!(
             id.len() == roots::ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()),
             "invalid local Nix build prefix reservation"
+        );
+        ensure!(
+            alias.as_deref().is_none_or(is_alias),
+            "invalid local Nix build output name"
         );
         let parent = self.pin.parent().unwrap();
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o600))?;
         pending.write_all(id.as_bytes())?;
-        pending.write_all(&digest)?;
+        pending.write_all(digest)?;
+        pending.write_all(alias.as_deref().unwrap_or_default().as_bytes())?;
         pending.as_file().sync_all()?;
         pending.persist(self.build_pin_path())?;
         gc::sync_dir(parent)?;
@@ -359,6 +395,39 @@ mod tests {
         fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
         assert!(Entry::pinned(&data, digest)?);
         assert!(!Entry::pinned(&data, [8; 32])?);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_build_pin_records_only_a_shortened_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let entry = Entry {
+            _lock: File::open(dir.path())?,
+            generations: dir.path().join("generations"),
+            pin: dir.path().join("key"),
+        };
+        assert_eq!(entry.retained_build()?, None);
+        let build = |alias: Option<&str>| RetainedBuild {
+            id: "a".repeat(roots::ID_LEN),
+            digest: [7; 32],
+            alias: alias.map(str::to_owned),
+        };
+        for (alias, len) in [(None, 0), (Some("AAAAAAAAAAAAAAAAA"), 17)] {
+            entry.publish_retained_build(&build(alias))?;
+            assert_eq!(entry.retained_build()?, Some(build(alias)));
+            let pin = fs::read(entry.build_pin_path())?;
+            assert_eq!(pin.len(), roots::ID_LEN + 32 + len);
+        }
+        let long = "a".repeat(NAME_MAX + 1);
+        for alias in ["", ".", "..", "../other", &long] {
+            assert!(entry.publish_retained_build(&build(Some(alias))).is_err());
+        }
+        // The pin is only trusted as far as it names an entry of the prefix.
+        let mut pin = fs::read(entry.build_pin_path())?;
+        pin.truncate(roots::ID_LEN + 32);
+        pin.extend(b"../other");
+        fs::write(entry.build_pin_path(), pin)?;
+        assert!(entry.retained_build().is_err());
         Ok(())
     }
 

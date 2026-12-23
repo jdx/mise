@@ -381,6 +381,10 @@ pub trait ConfigFile: Debug + Send + Sync {
         IndexMap::new()
     }
 
+    fn daemon_templates(&self) -> IndexMap<String, ::toml::Table> {
+        Default::default()
+    }
+
     fn daemon_providers(&self) -> IndexMap<String, ::toml::Table> {
         Default::default()
     }

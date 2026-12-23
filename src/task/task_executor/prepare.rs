@@ -2,6 +2,7 @@ use crate::config::{Config, Settings};
 use crate::env_diff::EnvDiff;
 use crate::task::Task;
 use crate::task::TaskTemplateExtras;
+use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_tool_scope;
 use crate::toolset::env_cache::CachedEnv;
@@ -92,15 +93,17 @@ impl TaskExecutor {
 
         let env_render_start = std::time::Instant::now();
         // extra_vars contains resolved vars from the task's config hierarchy.
-        let (mut env, task_env, extra_vars, mut env_remove, env_keys) =
-            if let Some(task_cf) = task_cf {
-                self.context_builder
-                    .resolve_task_env_with_config(config, task, task_cf, &toolset)
-                    .await?
-            } else {
-                let (env, task_env, env_remove, keys) = task.render_env(config, &toolset).await?;
-                (env, task_env, None, env_remove, keys)
-            };
+        let (mut env, task_env, extra_vars, mut env_remove, env_keys) = if let Some(task_cf) =
+            task_cf
+        {
+            self.context_builder
+                .resolve_task_env_with_config(config, task, task_cf, &toolset)
+                .await?
+        } else {
+            let env_config = TaskContextBuilder::env_config(config, task).await?;
+            let (env, task_env, env_remove, keys) = task.render_env(&env_config, &toolset).await?;
+            (env, task_env, None, env_remove, keys)
+        };
         trace!(
             "task {} render_env took {}ms",
             task.name,

@@ -45,6 +45,12 @@ use_flake
 assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "proj"
 assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "missing from the signed cache"
 assert_contains "mise nix dev '.#local' -- proj" "proj"
+# A repeated local build prints the same path. On macOS relocation shortens
+# the output's name, so it is not the store name there.
+# https://github.com/jdx/mise/issues/17339
+built=$(mise nix build '.#proj')
+assert "$built/bin/proj" "proj"
+assert "mise nix build '.#proj'" "$built"
 
 # The checkout is untouched: no config, lock, result link, cache or hook.
 assert_empty "git status --porcelain --ignored --untracked-files=all"
@@ -69,6 +75,7 @@ export MISE_OFFLINE=1
 use_flake
 # The local build is reused offline.
 assert_contains "mise nix dev '.#local' -- proj" "proj"
+assert "mise nix build '.#proj'" "$built"
 # A result link is made only with -o, and only where it names.
 assert_succeed "mise nix build -o ../result"
 assert_succeed "test -L ../result && test -x ../result/bin/hello"

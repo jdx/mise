@@ -6,6 +6,7 @@ use crate::config::{self, Config, SettingsExt};
 use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
+use crate::task::task_context_builder::TaskContextBuilder;
 use crate::tera::contains_template_syntax;
 use crate::toolset::Toolset;
 use eyre::Result;
@@ -118,7 +119,7 @@ impl Task {
     /// For tasks belonging to a different config hierarchy than the current one
     /// (monorepo subproject tasks loaded from outside their directory), replace the
     /// `env` in the tera context with env resolved from the task's own config
-    /// hierarchy. Otherwise templates like `{{env.FOO}}` in `sources`/`outputs`
+    /// hierarchy, including the variables its daemons export. Otherwise templates like `{{env.FOO}}` in `sources`/`outputs`
     /// only see the caller's env and fail or render stale values
     /// (https://github.com/jdx/mise/discussions/10126).
     async fn resolve_base_env(
@@ -157,17 +158,10 @@ impl Task {
         let task_config_files =
             crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
                 .await?;
-        let entries: Vec<(EnvDirective, PathBuf)> = task_config_files
-            .iter()
-            .rev()
-            .map(|(source, cf)| {
-                cf.env_entries()
-                    .map(|ee| ee.into_iter().map(|e| (e, source.clone())))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        // No view of left-out daemons: finding one renders the task's `dir`, which needs this
+        // context. The hierarchy's own daemons give the variables.
+        let dir = TaskContextBuilder::hierarchy_dir(self, task_cf);
+        let entries = TaskContextBuilder::hierarchy_env_entries(&task_config_files, dir, None)?;
         let mut env: EnvMap = env::PRISTINE_ENV.clone();
         let mut resolve_ctx = tera_ctx.clone();
         resolve_ctx.insert("config_root", &task_project_root.to_string_lossy());
