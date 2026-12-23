@@ -465,6 +465,13 @@ impl RustPlugin {
         if !file::is_executable(&runtime.bin_dir.join(RUSTUP_BIN)) {
             return false;
         }
+        // These override the host rustup picks, over anything its files say.
+        if ["RUSTUP_OVERRIDE_HOST_TRIPLE", "RUSTUP_OVERRIDE_HOST_TUPLE"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+        {
+            return false;
+        }
         let Some(toolchain) = on_disk::read(&runtime.homes.rustup, &tv.version, TARGET) else {
             return false;
         };
@@ -797,10 +804,9 @@ impl RustPlugin {
         requested
             .iter()
             .filter(|component| {
-                // rustup installs `clippy-preview` and then lists it as `clippy`.
-                let listed = component.strip_suffix("-preview").unwrap_or(component);
                 !rustup_component_installed(installed, component, host)
-                    && !rustup_component_installed(installed, listed, host)
+                    && !rustup_listed_name(component)
+                        .is_some_and(|listed| rustup_component_installed(installed, &listed, host))
             })
             .cloned()
             .collect()
@@ -1272,11 +1278,19 @@ impl Backend for RustPlugin {
                 .contains(&tv.version)
     }
 
-    /// Confirm the compiler of a restored install still runs, which
-    /// `is_install_satisfied` (rustup's component state) does not.
+    /// Confirm the compiler of a restored install still runs and that rustup can
+    /// report on it. `is_install_satisfied` does not run the compiler, and may
+    /// have answered from rustup's files without asking rustup.
     async fn verify_repaired_install(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
         let runtime = RustRuntime::resolve_for_tool_version(&ctx.config, tv).await?;
-        self.test_rust(ctx, tv, &runtime).await
+        self.test_rust(ctx, tv, &runtime).await?;
+        if self
+            .rustup_installed_items(tv, "component", &runtime)?
+            .is_none()
+        {
+            bail!("rustup cannot list the components of {}", tv.style());
+        }
+        Ok(())
     }
 
     /// `rustup toolchain install stable` updates the installed toolchain in place.
@@ -2058,6 +2072,35 @@ fn required_components(profile: &str, requested: &[String]) -> Vec<String> {
     components
 }
 
+/// Components rustup installs as `<name>-preview` and lists as `<name>`, from
+/// the `renames` of its channel manifest. `gcc-<triple>` is renamed likewise.
+const RUSTUP_PREVIEW_COMPONENTS: &[&str] = &[
+    "clippy",
+    "enzyme",
+    "llvm-bitcode-linker",
+    "llvm-tools",
+    "miri",
+    "offload",
+    "rls",
+    "rust-analyzer",
+    "rust-docs-json",
+    "rustc-codegen-cranelift",
+    "rustc-codegen-gcc",
+    "rustfmt",
+];
+
+/// The name rustup lists a `-preview` component under, whether or not it was
+/// requested with a host suffix.
+fn rustup_listed_name(component: &str) -> Option<String> {
+    let (name, suffix) = component.split_once("-preview")?;
+    let renamed = RUSTUP_PREVIEW_COMPONENTS.contains(&name) || name.starts_with("gcc-");
+    let host_suffix = suffix.is_empty()
+        || suffix
+            .strip_prefix('-')
+            .is_some_and(rustup_component_suffix_is_host_triple);
+    (renamed && host_suffix).then(|| format!("{name}{suffix}"))
+}
+
 /// The toolchain's host triple, read from its `rustc-<triple>` component;
 /// `rustc` only ever exists for the host.
 fn rustup_installed_host(installed: &BTreeSet<String>) -> Option<&str> {
@@ -2146,6 +2189,26 @@ const RUST_TARGET_ARCHES: &[&str] = &[
 mod tests {
     use super::*;
     use confique::Layer;
+
+    #[test]
+    fn only_renamed_components_are_listed_without_preview() {
+        for (component, listed) in [
+            ("clippy-preview", Some("clippy")),
+            (
+                "llvm-tools-preview-x86_64-unknown-linux-gnu",
+                Some("llvm-tools-x86_64-unknown-linux-gnu"),
+            ),
+            (
+                "gcc-x86_64-unknown-linux-gnu-preview",
+                Some("gcc-x86_64-unknown-linux-gnu"),
+            ),
+            ("rustc-preview", None),
+            ("clippy-preview-nonsense", None),
+            ("clippy", None),
+        ] {
+            assert_eq!(rustup_listed_name(component).as_deref(), listed);
+        }
+    }
 
     #[tokio::test]
     async fn check_once_repeats_a_passed_check_only_once() {

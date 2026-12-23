@@ -19,9 +19,13 @@ default_host_triple = "$host"
 profile = "minimal"
 EOF2
 printf 3 >"$rustlib/rust-installer-version"
-touch "$rustlib/multirust-channel-manifest.toml"
+printf 'manifest-version = "2"\n' >"$rustlib/multirust-channel-manifest.toml"
 printf '%s\n' "cargo-$host" "rust-std-$host" "rustc-$host" \
   "clippy-preview-$host" rust-std-wasm32-unknown-unknown >"$rustlib/components"
+{
+  echo 'config_version = "1"'
+  sed 's/.*/[[components]]\npkg = "&"/' "$rustlib/components"
+} >"$rustlib/multirust-config.toml"
 
 cat >"$MISE_CARGO_HOME/bin/cargo" <<'EOF2'
 #!/usr/bin/env bash

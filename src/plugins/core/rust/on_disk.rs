@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -15,6 +16,10 @@ use serde::Deserialize;
 const SETTINGS_VERSION: &str = "12";
 /// The `rust-installer-version` of the `components` list read here.
 const INSTALLER_VERSION: &str = "3";
+/// The line of a channel manifest rustup can read.
+const MANIFEST_VERSION: &str = "manifest-version = \"2\"";
+/// The `config_version` of `multirust-config.toml` read here.
+const CONFIG_VERSION: &str = "1";
 
 #[derive(Deserialize)]
 struct RustupSettings {
@@ -22,6 +27,20 @@ struct RustupSettings {
     profile: Option<String>,
     default_host_triple: Option<String>,
     default_toolchain: Option<String>,
+}
+
+/// A toolchain's `multirust-config.toml`, rustup's record of what it installed.
+#[derive(Deserialize)]
+struct ToolchainConfig {
+    config_version: String,
+    #[serde(default)]
+    components: Vec<ConfiguredComponent>,
+}
+
+#[derive(Deserialize)]
+struct ConfiguredComponent {
+    pkg: String,
+    target: Option<String>,
 }
 
 pub(super) struct Toolchain {
@@ -44,20 +63,20 @@ pub(super) fn read(rustup_home: &Path, name: &str, host: &str) -> Option<Toolcha
     let dir = toolchain_dir(&rustup_home.join("toolchains"), name, &settings, host)?;
     let rustlib = dir.join("lib").join("rustlib");
     let installer = fs::read_to_string(rustlib.join("rust-installer-version")).ok()?;
-    // A partly installed or locally built toolchain has no channel manifest,
-    // and rustup refuses to list its components.
-    if installer.trim() != INSTALLER_VERSION
-        || !rustlib.join("multirust-channel-manifest.toml").is_file()
-    {
+    // A partly installed, damaged or locally built toolchain has no usable
+    // channel manifest, and rustup refuses to list its components.
+    if installer.trim() != INSTALLER_VERSION || !has_supported_manifest(&rustlib) {
         return None;
     }
+    // rustup only lists what its own record names, whatever files are there.
+    let configured = configured_components(&rustlib)?;
     let installed = fs::read_to_string(rustlib.join("components")).ok()?;
     let mut components = BTreeSet::new();
     let mut targets = BTreeSet::new();
     for line in installed
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|line| configured.contains(*line))
     {
         if let Some(target) = line.strip_prefix("rust-std-") {
             targets.insert(target.to_string());
@@ -70,6 +89,35 @@ pub(super) fn read(rustup_home: &Path, name: &str, host: &str) -> Option<Toolcha
         components,
         targets,
     })
+}
+
+/// Only the head of the manifest is read, since the whole is about a megabyte.
+fn has_supported_manifest(rustlib: &Path) -> bool {
+    let Ok(manifest) = fs::File::open(rustlib.join("multirust-channel-manifest.toml")) else {
+        return false;
+    };
+    BufReader::new(manifest)
+        .lines()
+        .map_while(Result::ok)
+        .take_while(|line| !line.starts_with('['))
+        .any(|line| line.trim() == MANIFEST_VERSION)
+}
+
+/// Named as in the `components` list.
+fn configured_components(rustlib: &Path) -> Option<BTreeSet<String>> {
+    let config = fs::read_to_string(rustlib.join("multirust-config.toml")).ok()?;
+    let config: ToolchainConfig = toml::from_str(&config).ok()?;
+    if config.config_version != CONFIG_VERSION {
+        return None;
+    }
+    let names = config.components.into_iter().map(|component| {
+        // `*` marks a component that is not for any one target, such as `rust-src`.
+        match component.target {
+            Some(target) if target != "*" => format!("{}-{target}", component.pkg),
+            _ => component.pkg,
+        }
+    });
+    Some(names.collect())
 }
 
 fn toolchain_dir(
@@ -130,8 +178,27 @@ mod tests {
         let rustlib = home.join("toolchains").join(toolchain).join("lib/rustlib");
         fs::create_dir_all(&rustlib).unwrap();
         fs::write(rustlib.join("rust-installer-version"), "3").unwrap();
-        fs::write(rustlib.join("multirust-channel-manifest.toml"), "").unwrap();
+        fs::write(
+            rustlib.join("multirust-channel-manifest.toml"),
+            format!("{MANIFEST_VERSION}\ndate = \"2026-01-01\"\n\n[pkg.rustc]\n"),
+        )
+        .unwrap();
         fs::write(rustlib.join("components"), components.join("\n")).unwrap();
+        // A whole name as `pkg` spells the same component as `pkg` and `target`.
+        let config: String = components
+            .iter()
+            .map(|component| format!("[[components]]\npkg = \"{component}\"\n"))
+            .collect();
+        write_config(
+            home,
+            toolchain,
+            &format!("config_version = \"1\"\n{config}"),
+        );
+    }
+
+    fn write_config(home: &Path, toolchain: &str, config: &str) {
+        let rustlib = home.join("toolchains").join(toolchain).join("lib/rustlib");
+        fs::write(rustlib.join("multirust-config.toml"), config).unwrap();
     }
 
     #[test]
@@ -177,6 +244,45 @@ mod tests {
     }
 
     #[test]
+    fn counts_only_what_rustup_records_as_installed() {
+        let name = format!("stable-{HOST}");
+        let home = rustup_home(
+            SETTINGS,
+            &name,
+            &[
+                &format!("rustc-{HOST}"),
+                "rust-src",
+                &format!("cargo-{HOST}"),
+            ],
+        );
+        write_config(
+            home.path(),
+            &name,
+            &format!(
+                "config_version = \"1\"\n\
+                 [[components]]\npkg = \"rustc\"\ntarget = \"{HOST}\"\n\
+                 [[components]]\npkg = \"rust-src\"\ntarget = \"*\"\n"
+            ),
+        );
+        let toolchain = read(home.path(), "stable", HOST).unwrap();
+        assert_eq!(
+            toolchain.components,
+            BTreeSet::from([format!("rustc-{HOST}"), "rust-src".into()])
+        );
+
+        write_config(home.path(), &name, "config_version = \"2\"\n");
+        assert!(read(home.path(), "stable", HOST).is_none());
+        fs::remove_file(
+            home.path()
+                .join("toolchains")
+                .join(&name)
+                .join("lib/rustlib/multirust-config.toml"),
+        )
+        .unwrap();
+        assert!(read(home.path(), "stable", HOST).is_none());
+    }
+
+    #[test]
     fn leaves_anything_unclear_to_rustup() {
         let name = format!("stable-{HOST}");
         let newer_layout = rustup_home("version = \"13\"\n", &name, &[]);
@@ -216,6 +322,17 @@ mod tests {
         )
         .unwrap();
         assert!(read(partial.path(), "stable", HOST).is_none());
+
+        for manifest in ["", "manifest-version = \"3\"\n"] {
+            let damaged = rustup_home(SETTINGS, &name, &[]);
+            let rustlib = damaged.path().join("toolchains").join(&name);
+            fs::write(
+                rustlib.join("lib/rustlib/multirust-channel-manifest.toml"),
+                manifest,
+            )
+            .unwrap();
+            assert!(read(damaged.path(), "stable", HOST).is_none());
+        }
 
         // A custom name is not looked up as a directory of its own.
         let custom = rustup_home(SETTINGS, "mine", &[]);
