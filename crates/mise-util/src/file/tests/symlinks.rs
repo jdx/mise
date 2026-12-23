@@ -1201,3 +1201,19 @@ fn test_retype_symlink_reports_a_link_left_missing() {
     restore_symlink(Path::new("target"), &staged_symlink_path(&link)).unwrap();
     assert!(retype_symlink(&link).is_err());
 }
+
+#[test]
+fn test_check_symlink_creation_leaves_no_trace() {
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    // Windows needs Developer Mode or elevation for this one
+    if check_symlink_creation(Path::new("target"), &link).is_err() && cfg!(windows) {
+        return;
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    // nor does one that could not be removed count as an interrupted replacement
+    let prefix = staged_symlink_prefix(&link);
+    let probe = link.with_file_name(format!("{prefix}probe-1"));
+    restore_symlink(Path::new("target"), &probe).unwrap();
+    assert!(!symlink_was_interrupted(&link));
+}

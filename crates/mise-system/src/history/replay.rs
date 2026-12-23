@@ -818,10 +818,11 @@ pub(crate) fn retype_links(paths: &[PathBuf]) -> Result<()> {
                 // write, so recovery can put it back
                 let pending =
                     journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
+                let target = std::fs::read_link(path).ok();
                 let retyped = file::retype_symlink(path);
-                // a link still there is a finished write, kept or put back; a lost one is
-                // left for recovery
-                if std::fs::symlink_metadata(path).is_ok() {
+                // a failure that left the same link is finished with too; anything else
+                // found here is not this write's result, so it stays pending
+                if retyped.is_ok() || std::fs::read_link(path).ok() == target {
                     journal::commit_changes(pending);
                 }
                 retyped?;

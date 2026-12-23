@@ -1771,7 +1771,9 @@ fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
 /// Fails when a link to `target` cannot be made at `link`, by making one beside it. For a
 /// caller that has to clear the way first.
 pub fn check_symlink_creation(target: &Path, link: &Path) -> Result<()> {
-    let probe = unused_staged_symlink_path(link);
+    // not a staged name: a probe left behind must not look like an interrupted replacement
+    let prefix = staged_symlink_prefix(link);
+    let probe = link.with_file_name(format!("{prefix}probe-{}", std::process::id()));
     restore_symlink(target, &probe)?;
     remove_symlink_or_junction(&probe)?;
     Ok(())
