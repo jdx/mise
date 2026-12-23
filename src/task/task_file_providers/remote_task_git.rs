@@ -244,6 +244,17 @@ impl TaskFileProvider for RemoteTaskGit {
         self.fetch_to_destination(&repo_structure, &destination, self.is_cached)
     }
 
+    fn cached_path(&self, file: &str) -> Option<PathBuf> {
+        if !self.is_cached {
+            return None;
+        }
+        let repo_structure = self.get_repo_structure(file);
+        let checkout = self.storage_path.join(self.get_cache_key(&repo_structure));
+        let path = checkout.join(&repo_structure.path);
+        validate_remote_git_path(&checkout, &path).ok()?;
+        Some(path)
+    }
+
     async fn get_local_artifact(&self, file: &str) -> Result<TaskFileArtifact> {
         if self.is_cached {
             return Ok(TaskFileArtifact::persistent(
