@@ -978,7 +978,13 @@ impl Applying<'_> {
         for directory in self.directories.iter_mut() {
             directory.apply()?;
         }
-        for step in self.ready {
+        // links come last, so that what they point at is there to give them
+        // their kind
+        let mut ready: Vec<_> = self.ready.iter().collect();
+        ready.sort_by_key(
+            |step| matches!(&step.pending.object, Some((mode, _)) if mode == "120000"),
+        );
+        for step in ready {
             // the file may have changed since the plan was made: an edit
             // that landed meanwhile is never overwritten (undo would bring
             // back the planned version, not it)
@@ -1028,6 +1034,8 @@ impl Applying<'_> {
             self.sync_state
                 .insert(step.pending.branch_path.clone(), next);
         }
+        // a link may point at another link written after it
+        replay::retype_links(&self.touched)?;
         Ok(())
     }
 
@@ -1120,19 +1128,26 @@ impl Applying<'_> {
         } = self;
         let repo = pull.repo;
         let mut recovery_errors = vec![];
+        let mut restored = vec![];
         for step in ready
             .iter()
             .rev()
             .filter(|step| touched.contains(&step.path))
         {
-            if let Err(err) = recover_step(repo, step) {
-                recovery_errors.push(format!("{err:#}"));
+            match recover_step(repo, step) {
+                Ok(true) => restored.push(step.path.clone()),
+                Ok(false) => {}
+                Err(err) => recovery_errors.push(format!("{err:#}")),
             }
         }
         for directory in directories.iter().rev() {
             if let Err(err) = directory.recover() {
                 recovery_errors.push(format!("{err:#}"));
             }
+        }
+        // a link put back before what it points at was given the wrong kind
+        if let Err(err) = replay::retype_links(&restored) {
+            recovery_errors.push(format!("{err:#}"));
         }
         status.application_failure = Some(format!(
             "application failed ({:#}); {}. Sharing is paused. Inspect `mise dot history` and retry `mise dot pull`",
@@ -1510,13 +1525,17 @@ fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str
     super::files::audit_history(repo, head, &Default::default())
 }
 
-fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<()> {
+fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<bool> {
     let current = live_object(repo, &step.path)?;
     if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
-        return Ok(());
+        mise_util::file::remove_staged_symlinks(&step.path);
+        return Ok(false);
     }
-    if !same_object(&current, &step.pending.object)
-        || live_permissions(&step.path)? != step.desired_mode
+    // replacing a link may stop with the path empty, which is not a deletion
+    let lost_link = current.is_none() && mise_util::file::symlink_was_interrupted(&step.path);
+    if !lost_link
+        && (!same_object(&current, &step.pending.object)
+            || live_permissions(&step.path)? != step.desired_mode)
     {
         bail!(
             "{} changed during recovery; left untouched",
@@ -1536,12 +1555,13 @@ fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Resu
         }
         None => replay::remove(&step.path)?,
     }
+    mise_util::file::remove_staged_symlinks(&step.path);
     if !step.path.is_symlink()
         && let Some(permissions) = &step.permissions
     {
         std::fs::set_permissions(&step.path, permissions.clone())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why a step must wait: unsaved local edits, git changes in a user
