@@ -6,9 +6,11 @@
 pub(super) fn available() -> Option<u64> {
     let read = |path: &str| std::fs::read_to_string(path).ok();
     let system = meminfo(&read("/proc/meminfo")?)?;
-    match read("/proc/self/cgroup") {
-        Some(groups) => within(system, &groups, read),
-        None => Some(system),
+    match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(groups) => within(system, &groups, read),
+        // A kernel without cgroups.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(system),
+        Err(_) => None,
     }
 }
 
@@ -57,7 +59,7 @@ const V2: Files = Files {
 };
 
 /// How much of `system` the cgroups in `groups`, from `/proc/self/cgroup`,
-/// leave this process.
+/// leave this process, or `None` if there may be a limit that cannot be read.
 #[cfg(any(target_os = "linux", test))]
 fn within(system: u64, groups: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     // Version 1 has one line for each hierarchy. If it controls memory,
@@ -73,9 +75,13 @@ fn within(system: u64, groups: &str, read: impl Fn(&str) -> Option<String>) -> O
         // Even its root has a limit, so without one the limit is unknown.
         return left(&V1, path, read).map(|left| left.min(system));
     }
-    let v2 = groups.lines().find_map(|line| line.strip_prefix("0::"));
-    let left = v2.and_then(|path| left(&V2, path, read));
-    Some(left.map_or(system, |left| left.min(system)))
+    let Some(path) = groups.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return Some(system);
+    };
+    // Groups without a limit may have no memory files, but every mounted
+    // hierarchy has this one.
+    read(&format!("{}/cgroup.controllers", V2.root))?;
+    Some(left(&V2, path, read).map_or(system, |left| left.min(system)))
 }
 
 /// What the tightest limit on `path` and its parents leaves. The page cache
@@ -154,6 +160,7 @@ mod tests {
     #[test]
     fn the_tightest_cgroup_limit_counts() {
         let files = files(&[
+            ("cgroup.controllers", "cpu memory"),
             ("a/b/memory.max", "max"),
             ("a/memory.max", "1000"),
             ("a/memory.current", "700"),
@@ -164,7 +171,10 @@ mod tests {
         assert_eq!(within(9000, "1:cpu:/x\n0::/a/b\n", &files), Some(500));
         assert_eq!(within(9000, "0::/\n", &files), Some(4900));
         assert_eq!(within(300, "0::/a/b\n", &files), Some(300));
-        assert_eq!(within(9000, "0::/a/b\n", |_| None), Some(9000));
+        // No limit, and one that cannot be read.
+        let mounted = |path: &str| path.ends_with("/cgroup.controllers").then(String::new);
+        assert_eq!(within(9000, "0::/a/b\n", mounted), Some(9000));
+        assert_eq!(within(9000, "0::/a/b\n", |_| None), None);
         assert_eq!(within(9000, "1:cpu:/x\n", &files), Some(9000));
     }
 
