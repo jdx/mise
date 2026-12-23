@@ -1142,6 +1142,10 @@ impl Applying<'_> {
                 recovery_errors.push(format!("{err:#}"));
             }
         }
+        // a link put back before what it points at was given the wrong kind
+        if let Err(err) = replay::retype_links(&touched) {
+            recovery_errors.push(format!("{err:#}"));
+        }
         status.application_failure = Some(format!(
             "application failed ({:#}); {}. Sharing is paused. Inspect `mise dot history` and retry `mise dot pull`",
             error,

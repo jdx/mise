@@ -1297,6 +1297,7 @@ pub fn recover_operation(
         for (_, record) in &mut pending {
             record.recovery = store::RecoveryState::Finished;
             if let Some(operation) = &mut record.checkpoint.operation {
+                super::recovery::discard_link_traces(&operation.journal);
                 operation.status = OperationStatus::Failed;
                 operation.finished_at = Some(store::now_rfc3339());
                 operation.error =

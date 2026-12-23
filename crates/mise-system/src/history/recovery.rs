@@ -20,6 +20,22 @@ pub(crate) fn recover_unfinished(state_dir: &Path, journal: &[JournalEntry]) -> 
     recover_entries(state_dir, journal, true)
 }
 
+/// Removes what interrupted link replacements left behind, once the live files have been
+/// accepted as they are. Left there, it would make a later deletion look like one of them.
+pub(crate) fn discard_link_traces(journal: &[JournalEntry]) {
+    for entry in journal {
+        let JournalEntry::PathChanged { path, prior, .. } = entry else {
+            continue;
+        };
+        mise_util::file::remove_staged_symlinks(path);
+        if let PathSnapshot::Dir { links, .. } = prior {
+            for link in links {
+                mise_util::file::remove_staged_symlinks(&path.join(&link.rel));
+            }
+        }
+    }
+}
+
 fn recover_entries(
     state_dir: &Path,
     journal: &[JournalEntry],

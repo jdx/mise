@@ -1157,3 +1157,47 @@ fn test_junction_reads_back_as_its_target() {
     make_symlink(&target, &link).unwrap();
     assert_eq!(fs::read_link(&link).unwrap(), target);
 }
+
+#[cfg(windows)]
+#[test]
+fn test_replace_symlink_puts_a_directory_link_over_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    fs::create_dir(root.path().join("target")).unwrap();
+    let link = root.path().join("link");
+    fs::write(&link, "").unwrap();
+    replace_symlink(Path::new("target"), &link).unwrap();
+    assert!(fs::read_dir(&link).is_ok());
+    assert!(!symlink_was_interrupted(&link));
+}
+
+#[test]
+fn test_replace_symlink_keeps_an_earlier_trace_when_it_cannot_make_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    restore_symlink(Path::new("target"), &staged_symlink_path(&link)).unwrap();
+    // no platform can make a link to a target holding a NUL
+    assert!(replace_symlink(Path::new("bad\0target"), &link).is_err());
+    assert!(symlink_was_interrupted(&link));
+    replace_symlink(Path::new("target"), &link).unwrap();
+    assert!(!symlink_was_interrupted(&link));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_retype_symlink_reports_a_link_left_missing() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    retype_symlink(&link).unwrap();
+    restore_symlink(Path::new("target"), &staged_symlink_path(&link)).unwrap();
+    assert!(retype_symlink(&link).is_err());
+}

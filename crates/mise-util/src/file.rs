@@ -1681,25 +1681,43 @@ pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
 /// stops between removing and renaming leaves a trace: see [`symlink_was_interrupted`].
 pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
     let before = fs::read_link(link).ok();
-    remove_staged_symlinks(link);
-    let staged = staged_symlink_path(link);
+    let staged = unused_staged_symlink_path(link);
     restore_symlink(target, &staged)?;
+    // only now: an earlier trace must outlast a failure to make this one
+    for earlier in staged_symlinks(link) {
+        if earlier != staged {
+            let _ = remove_symlink_or_junction(&earlier);
+        }
+    }
     let replaced = (|| {
         // the path is opened again below: keep a link that has changed since
         if fs::read_link(link).ok() != before {
             bail!("link changed while being recreated: {}", display_path(link));
         }
-        // Windows cannot rename over a directory link
+        // Windows cannot rename over a directory link, nor a directory link over a file
         #[cfg(windows)]
-        if fs::symlink_metadata(link).is_ok_and(|meta| meta.is_symlink()) {
-            remove_symlink_or_junction(link)?;
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let staged_is_dir = fs::symlink_metadata(&staged)?.file_type().is_symlink_dir();
+            if let Ok(meta) = fs::symlink_metadata(link) {
+                if meta.is_symlink() {
+                    remove_symlink_or_junction(link)?;
+                } else if staged_is_dir && meta.is_file() {
+                    remove_file(link)?;
+                }
+            }
         }
-        fs::rename(&staged, link)
+        rename(&staged, link)
             .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
     })();
     if replaced.is_err() {
-        // keep the staged link as the trace if the path is left empty
-        if fs::symlink_metadata(link).is_ok() || restore_symlink(target, link).is_ok() {
+        // put back what was there, so that recovery still finds the prior state; a path left
+        // empty keeps the staged link as the trace
+        let kept = fs::symlink_metadata(link).is_ok()
+            || before
+                .as_deref()
+                .is_some_and(|before| restore_symlink(before, link).is_ok());
+        if kept {
             remove_staged_symlinks(link);
         }
     }
@@ -1712,13 +1730,24 @@ fn staged_symlink_prefix(link: &Path) -> String {
     format!(".mise-link-{name}-")
 }
 
-/// Where this process makes the replacement for `link`.
+/// Where this process first tries to make the replacement for `link`.
 pub fn staged_symlink_path(link: &Path) -> PathBuf {
-    link.with_file_name(format!(
-        "{}{}",
-        staged_symlink_prefix(link),
-        std::process::id()
-    ))
+    numbered_staged_symlink_path(link, std::process::id())
+}
+
+fn numbered_staged_symlink_path(link: &Path, number: u32) -> PathBuf {
+    link.with_file_name(format!("{}{number}", staged_symlink_prefix(link)))
+}
+
+fn unused_staged_symlink_path(link: &Path) -> PathBuf {
+    let mut number = std::process::id();
+    loop {
+        let path = numbered_staged_symlink_path(link, number);
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        number = number.wrapping_add(1);
+    }
 }
 
 fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
@@ -1733,7 +1762,7 @@ fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_prefix(&prefix))
-                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+                .is_some_and(|number| number.parse::<u32>().is_ok())
         })
         .map(|entry| entry.path())
         .collect()
@@ -1761,6 +1790,9 @@ pub fn retype_symlink(link: &Path) -> Result<()> {
         let target = fs::read_link(link)
             .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
         replace_symlink(&target, link)?;
+    } else if symlink_was_interrupted(link) && fs::symlink_metadata(link).is_err() {
+        // an earlier attempt failed, which a later pass must not take for success
+        bail!("link was left missing: {}", display_path(link));
     }
     Ok(())
 }
