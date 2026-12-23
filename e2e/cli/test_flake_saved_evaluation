@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# mise saves the evaluation of a local flake. An unchanged flake is not
+# evaluated again, and any change that evaluation can see evaluates it again.
+# Evaluation needs the locked input, so without that input and offline only a
+# saved evaluation can succeed.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+mkdir project
+cd project
+cat >flake.nix <<'NIX'
+{
+  inputs.lib.url = "github:example/lib";
+  outputs = { self, lib }: {
+    packages = builtins.listToAttrs (map (system: {
+      name = system;
+      value =
+        let
+          named = name: derivation {
+            inherit system name;
+            builder = "/never-built";
+          };
+        in {
+          default = named (lib.label + "-" + builtins.readFile ./label);
+          other = named "other";
+          revision = named (self.shortRev or "uncommitted");
+        };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+printf one >label
+printf 'not read' >notes
+
+python3 - <<'PY'
+import base64, hashlib, json, os
+from pathlib import Path
+
+def field(value):
+    data = value.encode()
+    return len(data).to_bytes(8, 'little') + data + bytes(-len(data) % 8)
+
+def lock(label):
+    source = '{ outputs = { self }: { label = "%s"; }; }' % label
+    nar = b''.join(map(field, [
+        'nix-archive-1', '(', 'type', 'directory',
+        'entry', '(', 'name', 'flake.nix', 'node', '(', 'type', 'regular',
+        'contents', source, ')', ')', ')',
+    ]))
+    digest = 'sha256-' + base64.b64encode(hashlib.sha256(nar).digest()).decode()
+    original = dict(type='github', owner='example', repo='lib')
+    locked = dict(original, narHash=digest, rev='a' * 40, lastModified=1000000000)
+    nodes = dict(root=dict(inputs=dict(lib='lib')), lib=dict(original=original, locked=locked))
+    cache = Path(os.environ['MISE_CACHE_DIR']) / 'nix-inputs'
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (cache / hashlib.sha256(digest.encode()).hexdigest()).write_bytes(nar)
+    return json.dumps(dict(nodes=nodes, root='root', version=7))
+
+Path('flake.lock').write_text(lock('input'))
+Path('../updated.lock').write_text(lock('updated'))
+PY
+
+inputs="$MISE_CACHE_DIR/nix-inputs"
+saved="$MISE_CACHE_DIR/nix-evaluations"
+missing="missing locked flake input in offline mode"
+hide_inputs() { mv "$inputs" ../inputs; }
+show_inputs() {
+  rm -rf "$inputs"
+  mv ../inputs "$inputs"
+}
+
+# Trust is checked on every run, before the saved evaluation is looked up.
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+assert_fail_contains "mise nix eval path:." "untrusted flake project"
+assert_fail "test -e '$saved'"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert "mise nix eval path:. --json >../first"
+hide_inputs
+assert "mise nix eval path:. --json >../second"
+assert_succeed "cmp ../first ../second"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS= mise nix eval path:." "untrusted flake project"
+
+# Only what evaluation read matters.
+printf 'still not read' >notes
+assert_contains "mise nix eval path:." "input-one"
+
+# Another output, and a file that evaluation read.
+assert_fail_contains "mise nix eval path:.#other" "$missing"
+printf two >label
+assert_fail_contains "mise nix eval path:." "$missing"
+show_inputs
+assert_contains "mise nix eval path:." "input-two"
+
+# The lock.
+cp flake.lock ../original.lock
+cp ../updated.lock flake.lock
+hide_inputs
+assert_fail_contains "mise nix eval path:." "$missing"
+show_inputs
+assert_contains "mise nix eval path:." "updated-two"
+cp ../original.lock flake.lock
+
+# A damaged saved evaluation is ignored.
+assert_contains "mise nix eval path:." "input-two"
+find "$saved" -type f -exec sh -c 'printf damaged >"$1"' _ {} \;
+hide_inputs
+assert_fail_contains "mise nix eval path:." "$missing"
+show_inputs
+assert_contains "mise nix eval path:." "input-two"
+
+# Git state: a commit changes self.shortRev, and so does a change after it.
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -q --allow-empty -m "$1"; }
+git init -q
+git add .
+commit first
+assert_contains "mise nix eval .#revision" "$(git rev-parse --short=7 HEAD)"
+hide_inputs
+assert_contains "mise nix eval .#revision" "$(git rev-parse --short=7 HEAD)"
+commit second
+assert_fail_contains "mise nix eval .#revision" "$missing"
+show_inputs
+assert_contains "mise nix eval .#revision" "$(git rev-parse --short=7 HEAD)"
+printf three >label
+assert_contains "mise nix eval .#revision" "uncommitted"
+
+# Saving needs a private directory outside the project. Without one, evaluate.
+rm -r "$saved"
+printf 'not a directory' >"$saved"
+assert_contains "mise nix eval path:." "input-three"
+assert_contains "mise nix eval path:." "input-three"
