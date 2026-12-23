@@ -93,6 +93,10 @@ fn lock_pause_flag() -> MutexGuard<'static, ()> {
     PAUSE_FLAG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// clx's pause flag is process-wide, so tests that change it take turns.
+#[cfg(test)]
+pub(crate) static PAUSE_TESTS: Mutex<()> = Mutex::new(());
+
 /// Write to the terminal with the progress frame cleared, then put it back.
 ///
 /// If progress is already paused, a prompt or an elevated child owns the
@@ -193,7 +197,9 @@ impl MultiProgressReport {
     pub fn pause_progress(self: &Arc<Self>) -> ProgressPauseGuard {
         let mut state = self.pause_state.lock().unwrap();
         {
-            let _flag = lock_pause_flag();
+            // Without an animated display there is no flag to change, so don't
+            // wait on a log line that is still being written.
+            let _flag = self.use_progress_ui.then(lock_pause_flag);
             let renderer_is_paused = !self.use_progress_ui || progress::is_paused();
             if state.acquire(renderer_is_paused) {
                 progress::pause();
@@ -418,6 +424,7 @@ mod tests {
 
     #[test]
     fn print_above_progress_leaves_an_existing_pause_in_place() {
+        let _serial = PAUSE_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         print_above_progress(|| assert!(progress::is_paused()));
         assert!(!progress::is_paused());
 
