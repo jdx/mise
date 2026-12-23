@@ -105,9 +105,9 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
-          # A cached mise older than this ignores [upgrade_prs] and opens a
-          # single pull request; mise-action replaces it with a newer release.
-          min_version: 2026.12.14
+          # A cached mise older than this does not know the groups' automerge
+          # option; mise-action replaces it with a newer release.
+          min_version: 2026.12.15
       - name: Create the publishing token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
