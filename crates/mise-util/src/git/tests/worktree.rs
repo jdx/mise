@@ -504,6 +504,8 @@ fn linked_worktrees_need_their_git_file() {
     }
     std::fs::write(tmp.path().join("kept").join(".git"), "gitdir: elsewhere\n").unwrap();
     std::fs::create_dir(tmp.path().join("replaced").join(".git")).unwrap();
+    // All three stay registered, so all three can be watched.
+    assert_eq!(registered_worktree_dot_gits(&repository).len(), 3);
     assert_eq!(
         linked_worktrees(&repository),
         vec![tmp.path().join("kept").canonicalize().unwrap()]

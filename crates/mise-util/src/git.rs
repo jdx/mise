@@ -8,6 +8,7 @@ use duct::Expression;
 use eyre::{Result, WrapErr, eyre};
 use gix::{self};
 use once_cell::sync::OnceCell;
+use path_absolutize::Absolutize;
 use xx::file;
 
 use crate::cmd::CmdLineRunner;
@@ -1311,18 +1312,32 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
         .is_some()
 }
 
-/// The directories of the linked worktrees registered in an ordinary checkout,
-/// without running git, sorted. An entry whose directory or `.git` file is gone
-/// is left out.
-pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(repository.join(".git").join("worktrees"))
+/// Where the `.git` file of each linked worktree registered in an ordinary
+/// checkout belongs, without running git, sorted. Listed whether or not anything
+/// is there now.
+pub fn registered_worktree_dot_gits(repository: &Path) -> Vec<PathBuf> {
+    let mut dot_gits: Vec<PathBuf> = std::fs::read_dir(repository.join(".git").join("worktrees"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let pointer = read_pointer_file(&entry.path().join("gitdir"))?;
             // Relative under `worktree.useRelativePaths`, to the entry itself.
-            let dotgit = entry.path().join(pointer.trim());
+            let dot_git = entry.path().join(pointer.trim());
+            dot_git.absolutize().ok().map(|path| path.into_owned())
+        })
+        .collect();
+    dot_gits.sort();
+    dot_gits
+}
+
+/// The directories of the linked worktrees registered in an ordinary checkout,
+/// without running git, sorted. An entry whose directory or `.git` file is gone
+/// is left out.
+pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = registered_worktree_dot_gits(repository)
+        .into_iter()
+        .filter_map(|dotgit| {
             let dotgit = dotgit.canonicalize().ok()?;
             // A directory there makes it a checkout of its own.
             if !dotgit.is_file() {

@@ -550,10 +550,15 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
         // Listed in a stable order: the env cache hashes these as a sequence.
         entries.sort();
         inputs.extend(entries.into_iter().map(|entry| (entry, "gitdir")));
+        // A directory deleted by hand stays registered until git prunes it, but
+        // stops being a worktree as soon as its `.git` file is gone, and is one
+        // again if it comes back. So each is watched, there or not.
+        for dot_git in mise_util::git::registered_worktree_dot_gits(dir) {
+            if let Some(wt) = dot_git.parent() {
+                inputs.push((wt.to_path_buf(), ".git"));
+            }
+        }
         for wt in mise_util::git::linked_worktrees(dir) {
-            // A directory deleted by hand stays registered until git prunes it,
-            // but stops being a worktree as soon as its `.git` file is gone.
-            inputs.push((wt.clone(), ".git"));
             dirs.extend(label_dirs(&wt, nested));
         }
     }
@@ -1581,8 +1586,18 @@ mod tests {
         assert!(inputs.contains(&claimed));
         // Not there yet, and creating it would change the label.
         assert!(inputs.contains(&primary.join("pitchfork.local.toml")));
-        // Deleting the worktree by hand is noticed before git prunes it.
-        assert!(inputs.contains(&linked.canonicalize().unwrap().join(".git")));
+        // Deleting the worktree by hand is noticed before git prunes it, and so
+        // is putting it back.
+        let dot_git = linked.canonicalize().unwrap().join(".git");
+        assert!(inputs.contains(&dot_git));
+        let pointer = std::fs::read(&dot_git).unwrap();
+        std::fs::remove_file(&dot_git).unwrap();
+        assert!(
+            label_inputs(&primary)
+                .into_iter()
+                .any(|(dir, name)| dir.join(name) == dot_git)
+        );
+        std::fs::write(&dot_git, pointer).unwrap();
         // pitchfork's settings decide the port, the TLD and worktree discovery.
         for dir in settings_dirs() {
             assert!(inputs.contains(&dir.join("config.toml")));
