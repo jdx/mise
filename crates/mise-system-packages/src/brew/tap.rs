@@ -24,6 +24,8 @@ use mise_util::sandbox::SandboxConfig;
 const METADATA_SHIM_RB: &str = include_str!("tap_formula_metadata.rb");
 const CASK_METADATA_SHIM_RB: &str = include_str!("tap_cask_metadata.rb");
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a `ruby` has to report its version before the next one is tried.
+const RUBY_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -446,13 +448,29 @@ pub(super) fn remember_no_published_metadata(
 }
 
 pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
-    tokio::process::Command::new(ruby)
+    ruby_is_compatible_within(ruby, RUBY_VERSION_TIMEOUT).await
+}
+
+async fn ruby_is_compatible_within(ruby: &Path, timeout: Duration) -> bool {
+    // With no pipes to read, only the process itself is waited for, not
+    // whatever a wrapper left running.
+    let status = tokio::process::Command::new(ruby)
         .args(["-e", "exit RUBY_VERSION.split('.').first.to_i >= 3 ? 0 : 1"])
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(timeout, status).await {
+        Ok(status) => status.is_ok_and(|status| status.success()),
+        Err(_) => {
+            debug!(
+                "brew: not using {}, which did not report its version in time",
+                ruby.display()
+            );
+            false
+        }
+    }
 }
 
 /// A Ruby 3 or newer that is already on this machine and that the metadata
@@ -481,8 +499,24 @@ async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf
 /// Every `ruby` on `PATH` that is not a mise shim. A relative `PATH` entry is
 /// made absolute, as evaluation may run from a tap checkout instead.
 fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
+    let prefix = super::prefix::prefix();
     mise_util::file::which_all_no_shims("ruby")
         .map(|ruby| std::path::absolute(&ruby).unwrap_or(ruby))
+        .enumerate()
+        .filter(move |(position, ruby)| may_try_path_ruby(*position, ruby, &prefix))
+        .map(|(_, ruby)| ruby)
+}
+
+/// The first `ruby` on `PATH` is the one the user's shell runs. Going past it
+/// must not run a program in the Homebrew prefix that another account could
+/// have replaced (see [`super::prefix::may_run`]).
+fn may_try_path_ruby(position: usize, ruby: &Path, prefix: &Path) -> bool {
+    position == 0
+        || !(ruby.starts_with(prefix)
+            || ruby
+                .canonicalize()
+                .is_ok_and(|ruby| ruby.starts_with(prefix)))
+        || super::prefix::may_run(ruby)
 }
 
 async fn first_usable_ruby(
@@ -1296,6 +1330,38 @@ mod tests {
         err.provisioned_refused = true;
         let message = err.to_string();
         assert!(!message.contains("mise installs one"), "{message}");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn gives_up_on_a_ruby_that_does_not_answer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ruby = temp.path().join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\nexec sleep 30\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        let started = std::time::Instant::now();
+        assert!(!ruby_is_compatible_within(&ruby, Duration::from_millis(100)).await);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_over_a_later_prefix_ruby_others_can_replace() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let prefix = temp.path().canonicalize()?.join("brew");
+        let bin = prefix.join("bin");
+        mise_util::file::create_dir_all(&bin)?;
+        let ruby = bin.join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+
+        assert!(may_try_path_ruby(0, &ruby, &prefix));
+        assert!(!may_try_path_ruby(1, &ruby, &prefix));
+        assert!(may_try_path_ruby(1, &ruby, &prefix.join("elsewhere")));
         Ok(())
     }
 
