@@ -618,12 +618,17 @@ async fn apply_steps(
     let mut touched = vec![];
     // deletions deepest first, then writes shallowest first: a directory is
     // emptied before the file that replaces it is written, and a directory
-    // that replaces a file exists before its files are written
+    // that replaces a file exists before its files are written. Links come
+    // last, so that what they point at is there to give them their kind
     let mut ordered: Vec<&Step> = steps.iter().filter(|step| step.action.mutates()).collect();
     ordered.sort_by(|a, b| {
-        let rank = |step: &Step| matches!(step.action, Action::Write { .. });
+        let rank = |step: &Step| match &step.action {
+            Action::Write { mode, .. } if mode == "120000" => 2,
+            Action::Write { .. } => 1,
+            _ => 0,
+        };
         rank(a).cmp(&rank(b)).then_with(|| {
-            if rank(a) {
+            if rank(a) > 0 {
                 a.path.cmp(&b.path)
             } else {
                 b.path
@@ -753,10 +758,6 @@ async fn apply_steps(
         journal::commit_changes(pending);
         touched.push(step.path.clone());
     }
-    // a link may have been written before the directory it points at
-    for path in &touched {
-        file::retype_symlink(path)?;
-    }
     for dir in &exec.restore_dirs {
         if dir.is_dir() && !dir.is_symlink() {
             continue;
@@ -799,7 +800,25 @@ async fn apply_steps(
             scope.with_operation(|op| op.affected.push(affected.clone()));
         }
     }
+    // a link may point at a directory recreated above, or at another link
+    retype_links(&touched)?;
     Ok(touched)
+}
+
+/// Gives the links among `paths` the kind of what they now point at. Windows
+/// decides between a file and a directory link when the link is created.
+pub(crate) fn retype_links(paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        if file::symlink_needs_retype(path) {
+            // the link is removed and created again: journaled like any
+            // write, so an interrupted run can put it back
+            let pending =
+                journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
+            file::retype_symlink(path)?;
+            journal::commit_changes(pending);
+        }
+    }
+    Ok(())
 }
 
 /// What replacing or removing `dir` would take with it beyond the plan.

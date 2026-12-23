@@ -978,7 +978,13 @@ impl Applying<'_> {
         for directory in self.directories.iter_mut() {
             directory.apply()?;
         }
-        for step in self.ready {
+        // links come last, so that what they point at is there to give them
+        // their kind
+        let mut ready: Vec<_> = self.ready.iter().collect();
+        ready.sort_by_key(
+            |step| matches!(&step.pending.object, Some((mode, _)) if mode == "120000"),
+        );
+        for step in ready {
             // the file may have changed since the plan was made: an edit
             // that landed meanwhile is never overwritten (undo would bring
             // back the planned version, not it)
@@ -1028,10 +1034,8 @@ impl Applying<'_> {
             self.sync_state
                 .insert(step.pending.branch_path.clone(), next);
         }
-        // a link may have been written before the directory it points at
-        for path in &self.touched {
-            mise_util::file::retype_symlink(path)?;
-        }
+        // a link may point at another link written after it
+        replay::retype_links(&self.touched)?;
         Ok(())
     }
 

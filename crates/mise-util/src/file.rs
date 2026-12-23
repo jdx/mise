@@ -1681,19 +1681,9 @@ pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
 /// anything else, a missing target included.
 #[cfg(windows)]
 pub fn retype_symlink(link: &Path) -> Result<()> {
-    use std::os::windows::fs::FileTypeExt;
-    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
-        return Ok(());
-    };
-    if !file_type.is_symlink() {
-        return Ok(());
-    }
-    let target = fs::read_link(link)
-        .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
-    let Ok(meta) = fs::metadata(resolve_relative_link_target(link, target.clone())) else {
-        return Ok(());
-    };
-    if meta.is_dir() != file_type.is_symlink_dir() {
+    if symlink_needs_retype(link) {
+        let target = fs::read_link(link)
+            .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
         remove_symlink_or_junction(link)?;
         restore_symlink(&target, link)?;
     }
@@ -1703,6 +1693,27 @@ pub fn retype_symlink(link: &Path) -> Result<()> {
 #[cfg(unix)]
 pub fn retype_symlink(_link: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Whether [`retype_symlink`] would recreate `link`.
+#[cfg(windows)]
+pub fn symlink_needs_retype(link: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
+        return false;
+    };
+    if !file_type.is_symlink() {
+        return false;
+    }
+    fs::read_link(link)
+        .and_then(|target| fs::metadata(resolve_relative_link_target(link, target)))
+        .is_ok_and(|meta| meta.is_dir() != file_type.is_symlink_dir())
+}
+
+#[cfg(unix)]
+pub fn symlink_needs_retype(_link: &Path) -> bool {
+    false
 }
 
 #[cfg(windows)]

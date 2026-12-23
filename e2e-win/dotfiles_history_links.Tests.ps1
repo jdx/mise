@@ -44,7 +44,7 @@ Describe 'dotfiles-history-links' {
         New-Item -ItemType Directory -Force -Path "$probe\agent\skills" | Out-Null
         Set-Content -LiteralPath "$probe\agent\AGENTS.md" -Value 'rules'
         Set-Content -LiteralPath "$probe\agent\skills\one.md" -Value 'skill'
-        # the links sort before what they point at, so adoption writes them first
+        # the links sort before what they point at by name
         cmd /c mklink "$probe\a-file-link.md" agent\AGENTS.md | Out-Null
         cmd /c mklink /D "$probe\a-dir-link" agent\skills | Out-Null
         git init --quiet --bare $origin
