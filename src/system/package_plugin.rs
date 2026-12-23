@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use mise_util::env::env_key_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use vfox::{
@@ -103,20 +104,28 @@ pub(crate) async fn bootstrap_plugin_env() -> Result<IndexMap<String, String>> {
     let mut env: IndexMap<String, String> = mise_util::env::vars_safe().collect();
     let results = config.env_results().await?;
     for key in &results.env_remove {
-        env.shift_remove(key);
+        remove_var(&mut env, key);
     }
-    env.extend(
-        results
-            .env
-            .iter()
-            .map(|(key, (value, _))| (key.clone(), value.clone())),
-    );
+    for (key, (value, _)) in &results.env {
+        set_var(&mut env, key, value.clone());
+    }
     // A `mise` the hook starts does not get this command's `-E` argument.
     for (key, value) in crate::env::mise_env_for_child() {
-        env.insert(key.to_string(), value);
+        set_var(&mut env, key, value);
     }
-    env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    set_var(&mut env, "PATH", path.to_string_lossy().into_owned());
     Ok(env)
+}
+
+/// Removes the variable `key` names, under any casing on Windows.
+fn remove_var(env: &mut IndexMap<String, String>, key: &str) {
+    env.retain(|name, _| !env_key_eq(name, key));
+}
+
+/// Sets a variable in place of any spelling of it, so a Windows hook never gets two.
+fn set_var(env: &mut IndexMap<String, String>, key: &str, value: String) {
+    remove_var(env, key);
+    env.insert(key.to_string(), value);
 }
 
 /// The first of `requires` not found on the `PATH` of `env`, the environment plugin hooks get.
@@ -890,5 +899,30 @@ mod tests {
         ));
         assert!(state.packages.contains_key("keep"));
         assert!(!state.packages.contains_key("remove"));
+    }
+
+    #[test]
+    fn hook_variables_replace_every_spelling_the_platform_treats_as_one() {
+        let mut env = IndexMap::from([
+            ("Device_Ip".to_string(), "inherited".to_string()),
+            ("Unset_Me".to_string(), "inherited".to_string()),
+        ]);
+
+        set_var(&mut env, "DEVICE_IP", "configured".to_string());
+        remove_var(&mut env, "UNSET_ME");
+
+        let vars: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if cfg!(windows) {
+            assert_eq!(vars, [("DEVICE_IP", "configured")]);
+        } else {
+            assert_eq!(
+                vars,
+                [
+                    ("Device_Ip", "inherited"),
+                    ("Unset_Me", "inherited"),
+                    ("DEVICE_IP", "configured"),
+                ]
+            );
+        }
     }
 }
