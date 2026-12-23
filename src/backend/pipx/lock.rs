@@ -1262,13 +1262,21 @@ fn global_registry_url() -> String {
 }
 
 pub(super) fn uv_index_url(registry: &str) -> Result<String> {
-    let base = registry.split("{}").next().unwrap_or(registry);
+    let (base, template) = match registry.split_once("{}") {
+        Some((base, _)) => (base, true),
+        None => (registry, false),
+    };
     let mut url = url::Url::parse(base)?;
     if url
         .host_str()
         .is_some_and(|host| host == "pypi.org" || host.ends_with(".pypi.org"))
     {
         url.set_path("/simple/");
+    } else if template && !registry.ends_with("/json") {
+        // A simple-index template such as `<index>/{}/` names the index itself,
+        // whatever its path is called (devpi's `+simple`, for one).
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
     } else {
         let path = url.path().trim_end_matches('/');
         // A JSON API at `<root>/pypi/{}/json` serves its simple index at `<root>/simple/`.
@@ -1595,6 +1603,14 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             (
                 "https://packages.example.com/pypi/simple/{}/",
                 "https://packages.example.com/pypi/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
             ),
         ] {
             assert_eq!(uv_index_url(registry).unwrap(), index);
