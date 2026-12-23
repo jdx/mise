@@ -459,7 +459,9 @@ where
                 debug!("{err:#}");
             }
         }
-        let mut zlib = ZlibDecoder::new(File::open(path)?);
+        // Windows denies access to a file another process is still removing.
+        let file = file::retry_transient_lock(|| File::open(path))?;
+        let mut zlib = ZlibDecoder::new(file);
         let mut bytes = Vec::new();
         zlib.read_to_end(&mut bytes)?;
         Ok(rmp_serde::from_slice(&bytes)?)
@@ -1188,6 +1190,8 @@ mod tests {
         );
     }
 
+    /// The threads race, so a check before the removal shows up over many
+    /// rounds rather than in any particular one.
     #[test]
     fn clearing_a_cache_that_is_already_being_cleared_succeeds() {
         let dir = tempfile::tempdir().unwrap();
@@ -1197,11 +1201,16 @@ mod tests {
             let mut cache = build();
             (0..200)
                 .map(|_| {
-                    if barrier.wait().is_leader() {
-                        cache.write(&1).unwrap();
-                    }
+                    // Nothing here may panic: the other thread would wait at
+                    // the barrier forever.
+                    let written = if barrier.wait().is_leader() {
+                        cache.write(&1)
+                    } else {
+                        Ok(())
+                    };
                     barrier.wait();
-                    cache.clear()
+                    let cleared = cache.clear();
+                    written.and(cleared)
                 })
                 .collect::<Vec<_>>()
         };
