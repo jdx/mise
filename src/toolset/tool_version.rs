@@ -104,7 +104,7 @@ pub struct ToolVersion {
     unconfirmed: bool,
     pub lock_platforms: LockPlatforms,
     /// `lock_platforms` as mise.lock recorded it, before this run added to it
-    lockfile_platforms: LockPlatforms,
+    pub(crate) lockfile_platforms: LockPlatforms,
     /// Platforms mise.lock records this version has no build for.
     pub lock_unsupported_platforms: BTreeSet<String>,
     pub install_path: Option<PathBuf>,

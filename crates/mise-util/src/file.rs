@@ -1627,6 +1627,213 @@ pub fn make_symlink(target: &Path, link: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((target.to_path_buf(), link.to_path_buf()))
 }
 
+/// Recreates a symlink the user made, keeping `target` as recorded.
+///
+/// [`make_symlink`] is for mise's own directory links: on Windows it writes a junction, which
+/// can only point at a directory and resolves a relative target against the current directory.
+/// This writes a symbolic link instead. Nothing may exist at `link`.
+#[cfg(unix)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    make_symlink(target, link)?;
+    Ok(())
+}
+
+/// Windows links are typed: a directory link when `target` is a directory now, else a file
+/// link. A caller that may write the target afterwards calls [`retype_symlink`] once it has.
+#[cfg(windows)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    // Windows does not resolve a relative link target written with `/`
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let is_dir = resolve_relative_link_target(link, target.clone()).is_dir();
+    let result = if is_dir {
+        symlink_dir(&target, link)
+    } else {
+        symlink_file(&target, link)
+    };
+    let Err(err) = result else {
+        return Ok(());
+    };
+    let denied = err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
+    // an absolute directory target reads back the same from a junction, which needs no privilege
+    if denied && is_dir && target.is_absolute() && !is_unc_path(&target) {
+        make_symlink(&target, link)?;
+        return Ok(());
+    }
+    let hint = if denied {
+        ". Creating symlinks on Windows requires Developer Mode or an elevated shell"
+    } else {
+        ""
+    };
+    Err(err).wrap_err_with(|| {
+        format!(
+            "failed to link {} to {}{hint}",
+            display_path(link),
+            display_path(&target)
+        )
+    })
+}
+
+/// Puts a link to `target` at `link`, replacing a file or link there. The new link is made
+/// beside `link` first, so a failure to create it leaves what was there, and a process that
+/// stops between removing and renaming leaves a trace: see [`symlink_was_interrupted`].
+pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let before = fs::read_link(link).ok();
+    let staged = unused_staged_symlink_path(link);
+    restore_symlink(target, &staged)?;
+    // only now: an earlier trace must outlast a failure to make this one
+    for earlier in staged_symlinks(link) {
+        if earlier != staged {
+            let _ = remove_symlink_or_junction(&earlier);
+        }
+    }
+    let replaced = (|| {
+        // the path is opened again below: keep a link that has changed since
+        if fs::read_link(link).ok() != before {
+            bail!("link changed while being recreated: {}", display_path(link));
+        }
+        // Windows cannot rename over a directory link, nor a directory link over a file
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let staged_is_dir = fs::symlink_metadata(&staged)?.file_type().is_symlink_dir();
+            if let Ok(meta) = fs::symlink_metadata(link) {
+                if meta.is_symlink() {
+                    remove_symlink_or_junction(link)?;
+                } else if staged_is_dir && meta.is_file() {
+                    remove_file(link)?;
+                }
+            }
+        }
+        rename(&staged, link)
+            .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
+    })();
+    if replaced.is_err() {
+        // put back what was there, so that recovery still finds the prior state; a path left
+        // empty keeps the staged link as the trace
+        let kept = fs::symlink_metadata(link).is_ok()
+            || before
+                .as_deref()
+                .is_some_and(|before| restore_symlink(before, link).is_ok());
+        if kept {
+            remove_staged_symlinks(link);
+        }
+    }
+    replaced
+}
+
+// a hash, not the name itself: a name near the length limit leaves no room to add to it
+fn staged_symlink_prefix(link: &Path) -> String {
+    let name = crate::hash::hash_to_str(&link.file_name());
+    format!(".mise-link-{name}-")
+}
+
+/// Where this process first tries to make the replacement for `link`.
+pub fn staged_symlink_path(link: &Path) -> PathBuf {
+    numbered_staged_symlink_path(link, std::process::id())
+}
+
+fn numbered_staged_symlink_path(link: &Path, number: u32) -> PathBuf {
+    link.with_file_name(format!("{}{number}", staged_symlink_prefix(link)))
+}
+
+fn unused_staged_symlink_path(link: &Path) -> PathBuf {
+    let mut number = std::process::id();
+    loop {
+        let path = numbered_staged_symlink_path(link, number);
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        number = number.wrapping_add(1);
+    }
+}
+
+fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
+    let prefix = staged_symlink_prefix(link);
+    let Some(entries) = link.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Fails when a link to `target` cannot be made at `link`, by making one beside it. For a
+/// caller that has to clear the way first.
+pub fn check_symlink_creation(target: &Path, link: &Path) -> Result<()> {
+    // not a staged name: a probe left behind must not look like an interrupted replacement
+    let prefix = staged_symlink_prefix(link);
+    let probe = link.with_file_name(format!("{prefix}probe-{}", std::process::id()));
+    restore_symlink(target, &probe)?;
+    remove_symlink_or_junction(&probe)?;
+    Ok(())
+}
+
+/// Whether [`replace_symlink`] stopped partway through replacing `link`, which tells a path it
+/// left empty from one that was deleted.
+pub fn symlink_was_interrupted(link: &Path) -> bool {
+    !staged_symlinks(link).is_empty()
+}
+
+/// Removes what an interrupted [`replace_symlink`] left beside `link`.
+pub fn remove_staged_symlinks(link: &Path) {
+    for staged in staged_symlinks(link) {
+        let _ = remove_symlink_or_junction(&staged);
+    }
+}
+
+/// Recreates the link at `link` when its kind no longer suits its target: one written before
+/// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
+/// anything else, a missing target included.
+#[cfg(windows)]
+pub fn retype_symlink(link: &Path) -> Result<()> {
+    if symlink_needs_retype(link) {
+        let target = fs::read_link(link)
+            .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
+        replace_symlink(&target, link)?;
+    } else if symlink_was_interrupted(link) && fs::symlink_metadata(link).is_err() {
+        // an earlier attempt failed, which a later pass must not take for success
+        bail!("link was left missing: {}", display_path(link));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn retype_symlink(_link: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Whether [`retype_symlink`] would recreate `link`.
+#[cfg(windows)]
+pub fn symlink_needs_retype(link: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
+        return false;
+    };
+    if !file_type.is_symlink() {
+        return false;
+    }
+    fs::read_link(link)
+        .and_then(|target| fs::metadata(resolve_relative_link_target(link, target)))
+        .is_ok_and(|meta| meta.is_dir() != file_type.is_symlink_dir())
+}
+
+#[cfg(unix)]
+pub fn symlink_needs_retype(_link: &Path) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn make_symlink_or_file(target: &Path, link: &Path) -> Result<()> {
     trace!("ln -sf {} {}", target.display(), link.display());
@@ -2874,11 +3081,17 @@ fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
 /// use this for internal tool lookups to avoid recursive shim invocations
 /// (shims call `mise exec`, which would re-enter the same code path)
 pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
-    let name = name.as_ref();
+    which_all_no_shims(name).next()
+}
+
+/// [`which_no_shims`] for every match, in `PATH` order, for a caller that may
+/// have to pass one over.
+pub fn which_all_no_shims<P: AsRef<Path>>(name: P) -> impl Iterator<Item = PathBuf> {
+    let name = name.as_ref().to_path_buf();
     // Telling whether a directory is one of mise's resolves it, so that is asked only of a
     // directory that holds the command, not of every `PATH` entry.
-    env::PATH_NON_PRISTINE.iter().find_map(|path| {
-        let bin = path.join(name);
+    env::PATH_NON_PRISTINE.iter().filter_map(move |path| {
+        let bin = path.join(&name);
         (is_executable(&bin) && !is_mise_dispatch_dir_here(path)).then_some(bin)
     })
 }

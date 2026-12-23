@@ -128,6 +128,7 @@ fn selector(value: &str) -> Option<(&str, FetchPin)> {
             url: url.into(),
             rev: rev.into(),
             shallow: true,
+            submodules: false,
             last_modified: Some(seconds),
             rev_count: None,
         },

@@ -759,6 +759,9 @@ pub struct TaskConfig {
     pub cascade: Option<bool>,
     /// default directory to run tasks in defined in this file
     pub dir: Option<String>,
+    /// give tasks only the tools that project config and the task declare, leaving out those declared only in global or system config
+    #[schemars(extend("default" = false))]
+    pub project_tools_only: Option<bool>,
     /// default shell to run tasks with in this config scope, or "mise" for the built-in shell
     pub shell: Option<String>,
     #[schemars(with = "Option<shapes::TaskConfigCacheDecl>")]

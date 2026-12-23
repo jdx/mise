@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+
+# task_config.project_tools_only keeps tools declared only in global config out of tasks
+# (discussion #17294)
+
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<TOML >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+tiny = "1.0.0"
+
+[tasks.global-tiny]
+run = "rtx-tiny"
+TOML
+cat <<TOML >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[tasks.declared]
+run = "dummy"
+
+[tasks.undeclared]
+run = "rtx-tiny"
+
+[tasks.own]
+tools = { tiny = "2.0.0" }
+run = "rtx-tiny"
+
+[tasks.exec]
+run = "mise x -- rtx-tiny"
+
+[tasks.nested]
+run = "mise run global-tiny"
+
+[tasks.own-exec]
+tools = { tiny = "2.0.0" }
+run = "mise x -- rtx-tiny"
+
+[tasks.own-env]
+tools = { tiny = "2.0.0" }
+run = 'eval "\$(mise env -s bash)" && rtx-tiny'
+TOML
+assert "mise install"
+assert "mise install tiny@2.0.0"
+
+assert_contains "mise run undeclared" "rtx-tiny: v1.0.0"
+
+cat <<TOML >>mise.toml
+
+[task_config]
+project_tools_only = true
+TOML
+
+assert "mise run declared" "This is Dummy 1.0.0!"
+assert_fail "mise run undeclared" "rtx-tiny"
+assert_contains "mise run own" "rtx-tiny: v2.0.0"
+# the variable picks a version of a declared tool; it declares none
+assert_fail "MISE_TINY_VERSION=1.0.0 mise run undeclared" "rtx-tiny"
+# `mise x` inside a task follows the task
+assert_fail "mise run exec" "rtx-tiny"
+# and keeps the task's own tools, which global config lists too
+assert_contains "mise run own-exec" "rtx-tiny: v2.0.0"
+assert_contains "mise run own-env" "rtx-tiny: v2.0.0"
+# global tasks keep global tools, even when a project task starts them
+assert_contains "mise run global-tiny" "rtx-tiny: v1.0.0"
+assert_contains "mise run nested" "rtx-tiny: v1.0.0"
+# the shell is unaffected
+assert_contains "mise x -- rtx-tiny" "rtx-tiny: v1.0.0"
+
+# shims inside a task follow it too
+mise reshim
+assert_fail "PATH=\"$MISE_DATA_DIR/shims:\$PATH\" mise run undeclared" "tiny"
+
+# applies in directories below, and a closer config turns it off
+mkdir sub
+cd sub || exit 1
+cat <<TOML >mise.toml
+[tasks.below]
+run = "rtx-tiny"
+TOML
+assert_fail "mise run below" "rtx-tiny"
+cat <<TOML >>mise.toml
+
+[task_config]
+project_tools_only = false
+TOML
+assert_contains "mise run below" "rtx-tiny: v1.0.0"
+
+# a restricted task's nested run sets up like any other run, auto deps included
+cd .. || exit 1
+mkdir deps
+cd deps || exit 1
+cat <<TOML >mise.toml
+[tasks.outer]
+run = "mise run global-tiny"
+
+[deps.probe]
+auto = true
+run = "mise x -- rtx-tiny > probe.txt"
+outputs = ["probe.txt"]
+TOML
+assert_succeed "mise run --no-deps outer"
+assert_contains "cat probe.txt" "rtx-tiny: v1.0.0"
+
+cd .. || exit 1
+# an installed tool is not offered through the shim fallback
+assert_fail "MISE_SHIMS_FALLBACK_TO_INSTALLED=1 PATH=\"$MISE_DATA_DIR/shims:\$PATH\" mise run undeclared" "rtx-tiny"
+# nor through an install dir carried in on PATH
+tiny_bin="$(dirname "$(cd .. && mise which rtx-tiny)")"
+assert_fail "PATH=\"$tiny_bin:\$PATH\" mise run undeclared" "rtx-tiny"
+
+# an env cached by an unrestricted call is not reused by a restricted task
+cd .. && mkdir cached && cd cached || exit 1
+cat <<'TOML' >mise.toml
+[task_config]
+project_tools_only = true
+
+[env]
+_.path = { path = "{{ env.PATH }}", tools = true }
+
+[tasks.undeclared]
+run = "rtx-tiny"
+TOML
+: >"$MISE_CONFIG_DIR/config.toml"
+export MISE_ENV_CACHE=1
+__MISE_ENV_CACHE_KEY="$(openssl rand -base64 32)"
+export __MISE_ENV_CACHE_KEY
+assert_succeed "PATH=\"$tiny_bin:\$PATH\" mise env"
+assert_fail "PATH=\"$tiny_bin:\$PATH\" mise run undeclared" "rtx-tiny"

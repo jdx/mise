@@ -1060,3 +1060,160 @@ fn test_ensure_symlinks_stay_within_bounds_the_work_for_one_tree() {
         "{err:#}"
     );
 }
+
+/// Whether this process may create symlinks (Developer Mode or elevation).
+#[cfg(windows)]
+fn can_symlink(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    let created = std::os::windows::fs::symlink_file("missing", &probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    created
+}
+
+#[cfg(windows)]
+#[test]
+fn test_restore_symlink_keeps_relative_targets_and_kind() {
+    use std::os::windows::fs::FileTypeExt;
+
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    fs::create_dir_all(root.path().join("agent/skills")).unwrap();
+    fs::write(root.path().join("agent/AGENTS.md"), "rules").unwrap();
+    let file_link = root.path().join("file-link.md");
+    let dir_link = root.path().join("dir-link");
+
+    restore_symlink(Path::new("agent/AGENTS.md"), &file_link).unwrap();
+    restore_symlink(Path::new("agent/skills"), &dir_link).unwrap();
+
+    assert_eq!(
+        fs::read_link(&file_link).unwrap().to_str(),
+        Some(r"agent\AGENTS.md")
+    );
+    assert_eq!(fs::read_to_string(&file_link).unwrap(), "rules");
+    let dir_type = fs::symlink_metadata(&dir_link).unwrap().file_type();
+    assert!(dir_type.is_symlink_dir());
+    assert!(fs::read_dir(&dir_link).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn test_retype_symlink_follows_a_target_written_after_the_link() {
+    use std::os::windows::fs::FileTypeExt;
+
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    restore_symlink(Path::new("later"), &link).unwrap();
+    // a target that is still missing leaves the link alone
+    retype_symlink(&link).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink_file()
+    );
+
+    fs::create_dir(root.path().join("later")).unwrap();
+    retype_symlink(&link).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir()
+    );
+    assert_eq!(fs::read_link(&link).unwrap().to_str(), Some("later"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_retype_symlink_leaves_nothing_beside_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let dir = root.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    let link = dir.join("link");
+    restore_symlink(Path::new("target"), &link).unwrap();
+    fs::create_dir(dir.join("target")).unwrap();
+    retype_symlink(&link).unwrap();
+    assert!(fs::read_dir(&link).is_ok());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+/// History records what `read_link` returns: the junction fallback is only
+/// usable if a junction reads back as the target it was made with.
+#[cfg(windows)]
+#[test]
+fn test_junction_reads_back_as_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let link = root.path().join("link");
+    make_symlink(&target, &link).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+}
+
+#[cfg(windows)]
+#[test]
+fn test_replace_symlink_puts_a_directory_link_over_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    fs::create_dir(root.path().join("target")).unwrap();
+    let link = root.path().join("link");
+    fs::write(&link, "").unwrap();
+    replace_symlink(Path::new("target"), &link).unwrap();
+    assert!(fs::read_dir(&link).is_ok());
+    assert!(!symlink_was_interrupted(&link));
+}
+
+#[test]
+fn test_replace_symlink_keeps_an_earlier_trace_when_it_cannot_make_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    restore_symlink(Path::new("target"), &staged_symlink_path(&link)).unwrap();
+    // no platform can make a link to a target holding a NUL
+    assert!(replace_symlink(Path::new("bad\0target"), &link).is_err());
+    assert!(symlink_was_interrupted(&link));
+    replace_symlink(Path::new("target"), &link).unwrap();
+    assert!(!symlink_was_interrupted(&link));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_retype_symlink_reports_a_link_left_missing() {
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    retype_symlink(&link).unwrap();
+    restore_symlink(Path::new("target"), &staged_symlink_path(&link)).unwrap();
+    assert!(retype_symlink(&link).is_err());
+}
+
+#[test]
+fn test_check_symlink_creation_leaves_no_trace() {
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    // Windows needs Developer Mode or elevation for this one
+    if check_symlink_creation(Path::new("target"), &link).is_err() && cfg!(windows) {
+        return;
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    // nor does one that could not be removed count as an interrupted replacement
+    let prefix = staged_symlink_prefix(&link);
+    let probe = link.with_file_name(format!("{prefix}probe-1"));
+    restore_symlink(Path::new("target"), &probe).unwrap();
+    assert!(!symlink_was_interrupted(&link));
+}

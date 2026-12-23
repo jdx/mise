@@ -2727,7 +2727,9 @@ pub async fn installed_fallback_bin(
     shim_name: &str,
     bin_name: &str,
 ) -> Result<Option<PathBuf>> {
-    if !Settings::get().shims.fallback_to_installed {
+    // `task_config.project_tools_only` leaves out what the project does not declare, installed
+    // or not.
+    if !Settings::get().shims.fallback_to_installed || ts.project_tools_only {
         return Ok(None);
     }
     // A configured tool that is named like the command owns it, even when its version is missing

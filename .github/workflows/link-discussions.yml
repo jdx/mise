@@ -51,6 +51,6 @@ jobs:
       issues: read
       pull-requests: read
       discussions: write
-    uses: jdx/workflows/.github/workflows/link-discussions.yml@5209f775cc466a4df9d8a75b400a15632b11062c
+    uses: jdx/workflows/.github/workflows/link-discussions.yml@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
     with:
       pr_number: ${{ fromJSON(needs.find-pull-request.outputs.number || '0') }}
