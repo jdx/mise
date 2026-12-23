@@ -199,10 +199,11 @@ fn invoked_shim_path() -> PathBuf {
             .map(|path| path.into_owned())
             .unwrap_or(argv0);
     }
-    which::which(&argv0)
-        .ok()
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or(argv0)
+    // A bare name does not say which file was started. `CreateProcess` appends only `.exe` and
+    // Node's `execFile` passes the name on unchanged, while a `PATH` lookup also tries the other
+    // `PATHEXT` extensions and finds a tool's own `npx.cmd` ahead of the `npx.exe` shim. Ask the
+    // OS which file is running instead.
+    std::env::current_exe().unwrap_or(argv0)
 }
 
 /// Whether a selected but uninstalled tool version may provide `shim_name`: it is named after the
