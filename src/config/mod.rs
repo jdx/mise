@@ -756,7 +756,7 @@ impl Config {
 
     /// The same inputs as patterns, which `hook-env` matches again at each
     /// prompt, so it also notices one that is created later.
-    fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+    pub fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
         self.daemon_label_inputs()
             .into_iter()
             .map(|(dir, name)| WatchFilePattern {

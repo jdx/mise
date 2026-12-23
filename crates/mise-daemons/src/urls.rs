@@ -382,11 +382,15 @@ fn nested_dirs<'a>(checkout: &'a Path, root: &'a Path) -> impl Iterator<Item = &
         .take_while(move |dir| *dir != checkout && dir.starts_with(checkout))
 }
 
+fn has_pitchfork_config(dir: &Path) -> bool {
+    PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists())
+}
+
 /// Where the project at `root` sits inside `checkout`, when that is below the
 /// checkout root and has pitchfork configuration of its own.
 fn nested_project(checkout: &Path, root: &Path) -> Option<PathBuf> {
     nested_dirs(checkout, root)
-        .find(|dir| PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists()))
+        .find(|dir| has_pitchfork_config(dir))
         .and_then(|dir| dir.strip_prefix(checkout).ok())
         .map(Path::to_path_buf)
 }
@@ -412,7 +416,7 @@ fn declared_label(checkout: &Path, nested: Option<&Path>, key: &str) -> Option<S
         PITCHFORK_CONFIGS.iter().find_map(|name| {
             // Refuses a FIFO or device, which in a sibling worktree would
             // otherwise hang a checkout that never loads it as a project.
-            let doc = mise_util::file::read_config_to_string(dir.join(name)).ok()?;
+            let doc = mise_util::file::read_config_to_string_if_exists(dir.join(name)).ok()??;
             let doc = toml::from_str::<toml::Value>(&doc).ok()?;
             Some(doc.get(key)?.as_str()?.to_string())
         })
@@ -486,10 +490,15 @@ fn worktree_label(dir: &Path, nested: Option<&Path>) -> Option<String> {
     }
 }
 
-/// The linked worktrees of `repository` that go by `label`.
+/// The linked worktrees of `repository` that go by `label`. A nested project is
+/// not claimed by a worktree that lacks its directory, such as a branch without
+/// it, and has no pitchfork configuration at its root: pitchfork leaves that one
+/// out. It can also leave out one that has the directory, depending on the
+/// configuration registered with it, which mise does not read, so that one counts.
 fn claimants(repository: &Path, nested: Option<&Path>, label: &str) -> Vec<PathBuf> {
     mise_util::git::linked_worktrees(repository)
         .into_iter()
+        .filter(|wt| nested.is_none_or(|rel| wt.join(rel).is_dir() || has_pitchfork_config(wt)))
         .filter(|wt| worktree_label(wt, nested).as_deref() == Some(label))
         .collect()
 }
@@ -1665,6 +1674,17 @@ mod tests {
         std::fs::write(other.join("pitchfork.toml"), "worktree_label = 'fix'\n").unwrap();
         let resolved = labels(&linked, &settings(None)).unwrap();
         assert_eq!(resolved.worktree.as_deref(), Some("same"));
+        // A nested project is not claimed by a worktree that lacks it.
+        std::fs::remove_file(linked.join("pitchfork.toml")).unwrap();
+        std::fs::remove_file(other.join("pitchfork.toml")).unwrap();
+        let api = linked.join("apps").join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("pitchfork.toml"), "worktree_label = 'shop-fix'\n").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("shop-fix"));
+        std::fs::create_dir_all(other.join("apps").join("api")).unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree, None);
     }
 
     #[cfg(unix)]

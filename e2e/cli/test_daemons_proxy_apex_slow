@@ -123,7 +123,19 @@ git checkout -q mise.toml
 
 # Two worktrees that claim one label get no URL, as pitchfork routes neither.
 git worktree add -qb other ../other
-echo 'worktree_label = "feature"' >../other/pitchfork.local.toml
+# A shell whose environment came from the env cache notices a label file that
+# is created later.
+(
+  cd ../feature
+  export MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q=
+  # The first two runs write the cache, so the third is the one that reads it.
+  for _ in 1 2 3; do eval "$(mise hook-env -s bash --force)"; done
+  assert 'echo $WEB_URL' "http://feature.shop.localhost:$PITCHFORK_PROXY_PORT"
+  sleep 1
+  echo 'worktree_label = "feature"' >../other/pitchfork.local.toml
+  eval "$(mise hook-env -s bash)"
+  assert 'echo ${WEB_URL:-unset}' unset
+)
 (
   cd ../feature
   assert "mise env --json | jq -r .WEB_URL" "null"
