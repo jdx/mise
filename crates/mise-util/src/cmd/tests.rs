@@ -1718,30 +1718,64 @@ async fn a_capture_still_waiting_at_its_timeout_says_it_timed_out() {
     assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
 }
 
+/// A busy script, and a stop check that lets go of it and asks to stop only afterwards,
+/// as a failure landing between the last check and the start would.
+#[cfg(target_os = "linux")]
+fn stopped_just_before_starting() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    impl Fn() -> bool + Send + Sync,
+) {
+    use std::sync::Mutex;
+
+    let (dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    let writer = Mutex::new(Some(writer));
+    let stop = move || writer.lock().unwrap().take().is_none();
+    (dir, program, stop)
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_command_stopped_between_its_wait_and_its_start_is_signalled() {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let (_dir, program, writer) = busy_script();
-    std::fs::write(&program, "#!/bin/sh\nexec sleep 5\n").unwrap();
-    let writer = Mutex::new(Some(writer));
-    let checks = AtomicUsize::new(0);
+    let (_dir, program, stop) = stopped_just_before_starting();
     let err = super::CmdLineRunner::new(&program)
-        .stop_waiting_if(|| {
-            // Let go at the first check, and ask to stop only after it.
-            writer.lock().unwrap().take();
-            checks.fetch_add(1, Ordering::SeqCst) > 0
-        })
+        .stop_waiting_if(stop)
         .execute_async()
         .await
         .unwrap_err();
     assert!(
-        !crate::errors::ProcessError::is_stopped_before_start(&err),
+        crate::errors::ProcessError::is_killed_by_signal(&err),
         "{err:?}"
     );
-    assert_eq!(checks.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hashed_command_stopped_just_before_starting_reads_as_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_isolated_capture_stopped_just_before_starting_is_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let output = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .with_timeout(std::time::Duration::from_secs(10))
+        .output_isolated(1024)
+        .await
+        .unwrap();
+    assert!(!output.status.success(), "{:?}", output.status);
 }
 
 #[cfg(target_os = "linux")]

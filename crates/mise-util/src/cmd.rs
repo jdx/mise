@@ -3101,6 +3101,11 @@ impl<'a> CmdLineRunner<'a> {
         if let Some(timeout) = timed_out_by_exit {
             bail!("timed out after {timeout:?}");
         }
+        // Signalled, so the status is kept: a run tells a command mise stopped apart
+        // from one that failed by it.
+        if status.code().is_none() {
+            return Err(ScriptFailed(self.get_program(), Some(status), None).into());
+        }
         if !status.success() {
             bail!("exited with non-zero status: {status}");
         }

@@ -44,6 +44,7 @@ impl CmdLineRunner<'_> {
         })?;
         let _running = RunningPidGuard::new(child.id());
         let tree = ChildTree::new(&mut child)?;
+        self.stop_if_asked(child.id());
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         // One budget for both pipes: judging them only once both reach EOF
