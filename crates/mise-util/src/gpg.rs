@@ -795,11 +795,13 @@ mod tests {
     fn rejects_other_content_signed_with_the_revoked_node_key() {
         // The v24.13.0 git tag: content that key really signed and that is no known
         // `SHASUMS256.txt`, as one made by whoever took the key would be.
-        let err = verify_node(
-            include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt"),
-            include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt.asc"),
-        )
-        .unwrap_err();
+        let tag = include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt");
+        let signature = include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt.asc");
+        verify_detached(include_str!("assets/gpg/node.asc"), signature, || {
+            Ok(Cursor::new(tag))
+        })
+        .expect("the signature is valid, so only the revocation can refuse it");
+        let err = verify_node(tag, signature).unwrap_err();
         assert!(err.to_string().contains(REVOKED_NODE_KEY), "{err}");
     }
 
