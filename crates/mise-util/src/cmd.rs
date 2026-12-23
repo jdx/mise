@@ -3403,14 +3403,8 @@ impl<'a> CmdLineRunner<'a> {
             // before it execs the target program. This avoids restricting the mise process.
             let sandbox = sandbox.clone();
             // Read here rather than after fork: it opens and reads the program.
-            let executables = if sandbox.deny_process {
-                crate::sandbox::launch_executables(
-                    &initial_program,
-                    self.cmd.as_std().get_current_dir(),
-                )
-            } else {
-                Vec::new()
-            };
+            let executables =
+                sandbox.launch_executables(&initial_program, self.cmd.as_std().get_current_dir());
             unsafe {
                 self.cmd.as_std_mut().pre_exec(move || {
                     if sandbox.needs_landlock() {

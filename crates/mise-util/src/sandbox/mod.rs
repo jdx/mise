@@ -648,10 +648,36 @@ impl SandboxConfig {
         }
     }
 
+    /// What the kernel opens for execution to start `program`, which is what
+    /// `deny_process` permits: the file itself and, for a dynamic executable,
+    /// the loader its header names. The loader can be run by hand to start
+    /// another program, which still replaces this process: it stays in the
+    /// sandbox and under the seccomp filter that refuses new processes.
+    ///
+    /// Empty without `deny_process`, which leaves the program unread. With it
+    /// the file is read, so call this before forking, not in `pre_exec`.
+    /// `current_dir` is the one the program will be started in, which a
+    /// relative `program` is found from. The rules are added after the change
+    /// of directory, so the path itself is returned as given.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn launch_executables(
+        &self,
+        program: &std::path::Path,
+        current_dir: Option<&std::path::Path>,
+    ) -> Vec<std::path::PathBuf> {
+        if !self.deny_process {
+            return Vec::new();
+        }
+        let file = current_dir.map_or_else(|| program.to_path_buf(), |dir| dir.join(program));
+        std::iter::once(program.to_path_buf())
+            .chain(crate::elf::interpreter(&file))
+            .collect()
+    }
+
     #[cfg(target_os = "linux")]
     fn apply_linux(&self, program: &str) -> eyre::Result<()> {
         if self.needs_landlock() {
-            let executables = launch_executables(std::path::Path::new(program), None);
+            let executables = self.launch_executables(std::path::Path::new(program), None);
             landlock::apply_landlock(self, &executables)?;
         }
         // the filter also refuses terminal input injection, which every sandbox needs
@@ -737,27 +763,6 @@ pub fn landlock_apply(
     executables: &[std::path::PathBuf],
 ) -> eyre::Result<()> {
     landlock::apply_landlock(config, executables)
-}
-
-/// What the kernel opens for execution to start `program`: the file itself and,
-/// for a dynamic executable, the loader its header names. `deny_process` permits
-/// only these. The loader can be run by hand to start another program, which
-/// still replaces this process: it stays in the sandbox and under the seccomp
-/// filter that refuses new processes.
-///
-/// Reads the file, so call it before forking, not in `pre_exec`. `current_dir`
-/// is the one the program will be started in, which a relative `program` is
-/// found from. The rules are added after the change of directory, so the path
-/// itself is returned as given.
-#[cfg(target_os = "linux")]
-pub fn launch_executables(
-    program: &std::path::Path,
-    current_dir: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
-    let file = current_dir.map_or_else(|| program.to_path_buf(), |dir| dir.join(program));
-    std::iter::once(program.to_path_buf())
-        .chain(crate::elf::interpreter(&file))
-        .collect()
 }
 
 /// Apply the seccomp filter: terminal input injection always, network and processes as asked (Linux only).
