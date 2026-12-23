@@ -692,10 +692,21 @@ impl TaskContextBuilder {
             let split = ts.env_with_path_and_split(&view).await?;
             base.env
                 .insert(env::PATH_KEY.to_string(), ts.child_path(split.tool_paths));
+            // what the config assigns stays, even when the value matches the inherited one:
+            // the collision check for secret grants reads these names
+            let mut assigned: BTreeSet<String> =
+                view.env_results().await?.env.keys().cloned().collect();
+            assigned.extend(entries.iter().filter_map(|(d, _)| match d {
+                EnvDirective::Val(key, ..) | EnvDirective::Age { key, .. } => Some(key.clone()),
+                _ => None,
+            }));
             let values = split
                 .env
                 .into_iter()
-                .filter(|(k, v)| k != env::PATH_KEY.as_str() && base.env.get(k) != Some(v))
+                .filter(|(k, v)| {
+                    k != env::PATH_KEY.as_str()
+                        && (assigned.contains(k) || base.env.get(k) != Some(v))
+                })
                 .collect();
             return Ok(Some(SourceConfigEnv {
                 base: Some(base.env),
