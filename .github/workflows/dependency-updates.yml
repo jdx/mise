@@ -74,7 +74,6 @@ jobs:
           !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')) || (
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == github.event.repository.default_branch &&
           startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
           github.event.sender.type != 'Bot' &&
           github.event.changes.body &&
@@ -92,7 +91,7 @@ jobs:
       # pull request picks its base, whose mise.toml runs here with the
       # publishing token, so only the default branch is accepted.
       - id: rebase
-        if: github.event_name == 'issue_comment'
+        if: github.event_name == 'issue_comment' || github.event_name == 'pull_request'
         run: |
           set -o pipefail
           base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
@@ -104,10 +103,10 @@ jobs:
           echo "base=$base" >>"$GITHUB_OUTPUT"
         env:
           TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.ref || steps.rebase.outputs.base }}
+          ref: ${{ steps.rebase.outputs.base }}
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
