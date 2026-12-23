@@ -580,7 +580,7 @@ impl PIPXBackend {
     ) -> Result<String> {
         // JSON release metadata supplies the Python constraint without running a
         // build backend. Simple-only indexes expose it on wheel links.
-        if registry.ends_with("/json") {
+        if is_json_api(registry) {
             let url = registry.replace("{}", &format!("{package}/{version}"));
             let (url, headers) = keyring::index_request(registry, &url).await?;
             let metadata: Value = HTTP_FETCH.json_with_headers(url, &headers).await?;
@@ -1272,7 +1272,7 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
         .is_some_and(|host| host == "pypi.org" || host.ends_with(".pypi.org"))
     {
         url.set_path("/simple/");
-    } else if template && !registry.ends_with("/json") {
+    } else if template && !is_json_api(registry) {
         // A simple-index template such as `<index>/{}/` names the index itself,
         // whatever its path is called (devpi's `+simple`, for one).
         let path = format!("{}/", url.path().trim_end_matches('/'));
@@ -1280,7 +1280,7 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
     } else {
         let path = url.path().trim_end_matches('/');
         // A JSON API at `<root>/pypi/{}/json` serves its simple index at `<root>/simple/`.
-        let path = if registry.ends_with("/json") {
+        let path = if is_json_api(registry) {
             path.strip_suffix("/pypi").unwrap_or(path)
         } else {
             path
@@ -1289,6 +1289,11 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
         url.set_path(&format!("{path}/simple/"));
     }
     Ok(url.into())
+}
+
+/// Whether a registry URL names the JSON API, with or without a trailing slash.
+fn is_json_api(registry: &str) -> bool {
+    registry.trim_end_matches('/').ends_with("/json")
 }
 
 /// Whether two paths name one directory: the same path, or the same place once links
@@ -1590,6 +1595,10 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             ),
             (
                 "https://packages.example.com/pypi/{}/json",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://packages.example.com/pypi/{}/json/",
                 "https://packages.example.com/simple/",
             ),
             (
