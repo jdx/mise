@@ -99,7 +99,7 @@ pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
 pub use rebuild::{
     generate_lockfiles_after_changes, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
-    rebuild_shims_and_runtime_symlinks_targeting,
+    rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;

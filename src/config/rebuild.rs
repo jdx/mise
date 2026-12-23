@@ -1,11 +1,14 @@
+use super::config_file::{config_root::config_root, saved_configs};
 use super::settings::{Settings, SettingsExt};
+use crate::file::display_path;
 use crate::toolset::{ToolVersion, Toolset};
 use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
-use std::path::PathBuf;
+use itertools::Itertools;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::Config;
+use super::{Config, ConfigMap, is_global_config};
 
 #[async_backtrace::framed]
 pub async fn rebuild_shims_and_runtime_symlinks(
@@ -86,6 +89,57 @@ pub async fn generate_lockfiles_after_changes(
             lockfile_update_mode,
         ))
         .await?;
+    } else if Settings::get().generate_lockfiles() && !Settings::get().lockfile_enabled() {
+        warn_lockfiles_left_elsewhere(config).await?;
+    }
+    Ok(())
+}
+
+/// The mise.toml files this command wrote whose tools no lockfile run over
+/// `config` covers.
+pub async fn saved_configs_elsewhere(config: &Arc<Config>) -> Result<Vec<PathBuf>> {
+    fn loaded(config_files: &ConfigMap, path: &Path) -> bool {
+        config_files
+            .keys()
+            .any(|loaded| lockfile::same_file_path(loaded, path))
+    }
+    let mut saved = saved_configs();
+    saved.retain(|path| !is_global_config(path) && !loaded(&config.config_files, path));
+    // A run in a monorepo also covers every config root.
+    if !saved.is_empty() && config.monorepo_lockfile_root().is_some() {
+        let union = config.monorepo_lockfile_union().await?;
+        saved.retain(|path| !loaded(&union.config_files, path));
+    }
+    Ok(saved.into_iter().unique().collect())
+}
+
+/// `lockfile = false` here turns off reading lockfiles for the whole run, so
+/// generating another project's would drop what it has locked. Say which ones
+/// were left alone, unless that project turns lockfiles off too.
+async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
+    for path in saved_configs_elsewhere(config).await? {
+        let view = match config.seen_from_config(&path).await {
+            Ok(Some(view)) => view,
+            Ok(None) => continue,
+            Err(err) => {
+                debug!("failed to see from {}: {err:#}", display_path(&path));
+                continue;
+            }
+        };
+        let (lockfile_path, _) =
+            lockfile::lockfile_path_for_config(&path, view.monorepo_lockfile_root().as_deref());
+        let wanted = match view.lockfile_setting() {
+            Some(enabled) => enabled,
+            None => lockfile_path.exists(),
+        };
+        if wanted {
+            let root = config_root(&path);
+            warn!(
+                "not updating {}: lockfiles are disabled here, run `mise -C {} lock`",
+                display_path(&lockfile_path),
+                display_path(&root)
+            );
+        }
     }
     Ok(())
 }

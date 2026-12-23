@@ -36,25 +36,6 @@ use crate::lockfile::transaction::{prepare_lockfile_rollback, restore_lockfile_s
 mod check;
 mod dry_run;
 
-/// The mise.toml files this command wrote whose tools no run over `config` locks.
-async fn saved_elsewhere(config: &Arc<Config>) -> Result<Vec<PathBuf>> {
-    fn loaded(config_files: &ConfigMap, path: &Path) -> bool {
-        config_files
-            .keys()
-            .any(|loaded| lockfile::same_file_path(loaded, path))
-    }
-    let mut saved = crate::config::config_file::saved_configs();
-    saved.retain(|path| {
-        !crate::config::is_global_config(path) && !loaded(&config.config_files, path)
-    });
-    // A run in a monorepo also covers every config root.
-    if !saved.is_empty() && config.monorepo_lockfile_root().is_some() {
-        let union = config.monorepo_lockfile_union().await?;
-        saved.retain(|path| !loaded(&union.config_files, path));
-    }
-    Ok(saved.into_iter().unique().collect())
-}
-
 /// Every platform entry locking `tools` on `platforms` resolves: each
 /// supported platform, expanded into the variants its backend locks.
 fn platform_tasks(
@@ -1144,7 +1125,7 @@ impl Lock {
             .await?;
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
-        for path in saved_elsewhere(&config).await? {
+        for path in crate::config::saved_configs_elsewhere(&config).await? {
             let view = match config.seen_from_config(&path).await {
                 Ok(Some(view)) => view,
                 Ok(None) => continue,

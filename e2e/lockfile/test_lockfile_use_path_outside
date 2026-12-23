@@ -81,3 +81,14 @@ assert_succeed "mise use --path ../mono/packages/a/mise.toml tiny@1.1.0"
 assert_contains "cat ../mono/mise.lock" 'version = "1.1.0"'
 assert_contains "cat ../mono/mise.lock" "[[tools.dummy]]"
 assert_fail "test -e ../mono/packages/a/mise.lock"
+
+# `lockfile = false` where you run turns off reading lockfiles, so the other one
+# is left as it is, and mise says so.
+cd .. || exit 1
+mkdir off
+printf '[settings]\nlockfile = false\n' >off/mise.toml
+cd off || exit 1
+assert_contains "mise use --path ../plain/mise.toml tiny@2.0.0 2>&1" "lockfiles are disabled here"
+assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
+# Nothing to say about a project that turns them off too.
+assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
