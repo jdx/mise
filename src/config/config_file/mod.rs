@@ -776,7 +776,7 @@ pub fn version_requires_trust(version: &str) -> bool {
 /// trusted: for any tool (see [`version_requires_trust`]), or because this tool is installed
 /// from a git repository, where a version without a prefix is a git ref as well and can name
 /// the same commits as a `ref:` one.
-pub(crate) fn tool_version_requires_trust(tool: &str, version: &str) -> bool {
+pub fn tool_version_requires_trust(tool: &str, version: &str) -> bool {
     version_requires_trust(version)
         || crate::backend::git_refs::names_unpublished_commit(tool, version)
 }
@@ -793,7 +793,8 @@ pub(crate) fn is_path_version(version: &str) -> bool {
 /// that host's API from the name and send it the user's forge token, as an
 /// `api_url` option would. An `npm:` tarball or `npm:`/`pipx:` git source on a
 /// host other than a public forge gets the user's netrc and git
-/// credential-helper logins for that host when mise or git fetches it.
+/// credential-helper logins for that host when mise or git fetches it. An `npm:` git source
+/// can name a commit nobody published after its `#`, as a version can.
 ///
 /// The key is checked as `BackendArg` reads it, after `unalias_backend` drops
 /// leading `core:` prefixes, so `core:spm:<url>` is the same `spm:` key.
@@ -802,6 +803,7 @@ pub fn tool_key_requires_trust(tool: &str) -> bool {
     tool.contains('[')
         || crate::backend::spm::tool_key_selects_api_host(&tool)
         || crate::backend::url_logins::tool_key_login_url(&tool).is_some()
+        || crate::backend::git_refs::key_names_unpublished_commit(&tool)
 }
 
 /// Whether a detected config requires trust before tracked loading may parse it.

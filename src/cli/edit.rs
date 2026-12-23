@@ -97,13 +97,15 @@ impl VersionProvider for MiseVersionProvider {
 /// from a version list or release API, not from the user: a template in it would render, and
 /// could run commands with exec(), every time the saved config loads, and control characters
 /// would reach the terminal the choices are drawn on. Nor is a selector that needs trust, such
-/// as `path:`, offered: the editor may save into global config, which is trusted, and the
-/// version was not the user's choice. Each choice must also read back from `[tools]` as a
-/// request for `ba`: an install accepts a name such as `release:1.2` that a config cannot
-/// declare. Without a version the editor asks for one in its text field.
+/// as `path:` or the commit id that is the latest version of an `npm:` git source, offered: the
+/// editor may save into global config, which is trusted, and the version was not the user's
+/// choice; in a project's config it would make a file that needs no trust need it. Each choice
+/// must also read back from `[tools]` as a request for `ba`: an install accepts a name such as
+/// `release:1.2` that a config cannot declare. Without a version the editor asks for one in its
+/// text field.
 fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
     if crate::tera::contains_template_syntax(&version)
-        || config_file::version_requires_trust(&version)
+        || config_file::tool_version_requires_trust(&ba.short, &version)
     {
         return None;
     }
@@ -707,6 +709,8 @@ mod tests {
         ] {
             assert_eq!(offerable_version(&ba, v.to_string()), None, "{v:?}");
         }
+        let ba = Arc::new(BackendArg::from("npm:github:o/r"));
+        assert_eq!(offerable_version(&ba, "5a457dc2a9".to_string()), None);
     }
 
     #[test]

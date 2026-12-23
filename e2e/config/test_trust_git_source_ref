@@ -34,9 +34,10 @@ git -C "$src" commit -q -am change
 git -C "$src" push -q "$PWD/remote.git" HEAD:refs/pull/1/head
 commit="$(git -C "$src" rev-parse HEAD)"
 
-# A forge's URL, served from the local repository. mise fetches a commit by its id from an
-# https remote, but only what is on a branch or tag from a file:// one.
-url=https://gitlab.com/mise-e2e/gitpkg.git
+# A forge's URL, served from the local repository. aube fetches a commit by its id only from the
+# forges it knows, and first tries to download an archive from them, which would use the
+# network, unless the repository is in a GitLab subgroup.
+url=https://gitlab.com/mise-e2e/group/gitpkg.git
 git config --global "url.file://$PWD/remote.git.insteadOf" "$url"
 
 tool="npm:git+$url"

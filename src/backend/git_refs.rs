@@ -24,6 +24,16 @@ pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
         && (is_git_source(tool) || sources_named(tool).iter().any(|full| is_git_source(full)))
 }
 
+/// Whether the tool key itself holds such a ref: `npm:github:o/r#<commit>`, which npm installs
+/// for the version `latest`. What follows the `#` of a `pypi:` or `pipx:` source is no ref.
+pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
+    tool.strip_prefix("npm:")
+        .filter(|name| super::npm::is_git_spec(name))
+        .and_then(|name| name.split_once('#'))
+        // `<ref>&path:<dir>` selects a directory as well
+        .is_some_and(|(_, fragment)| fragment.split('&').any(may_be_unpublished_commit))
+}
+
 /// The backends that the user's environment, aliases and installs give the name `tool`.
 fn sources_named(tool: &str) -> Vec<String> {
     let short = crate::backend::unalias_backend(tool.trim());
@@ -68,7 +78,7 @@ fn may_be_unpublished_commit(version: &str) -> bool {
         Some(("ref" | "rev" | "tag" | "branch", git_ref)) => git_ref,
         _ => match version.split_once(':') {
             // npm picks among the repository's tags
-            Some(("semver", _)) => return false,
+            Some(("semver" | "path", _)) => return false,
             Some(("prefix", version)) => version,
             Some((sub, version)) if sub.starts_with("sub-") => version,
             _ => version,
@@ -137,6 +147,27 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_hold_a_ref() {
+        for tool in [
+            "npm:github:o/r#5a457dc2a9",
+            "npm:git+https://github.com/o/r.git#refs/pull/1/head",
+            "npm:github:o/r#path:/cli&5a457dc2a9",
+        ] {
+            assert!(key_names_unpublished_commit(tool), "{tool}");
+        }
+        for tool in [
+            "npm:github:o/r",
+            "npm:github:o/r#main",
+            "npm:github:o/r#v1.0.0&path:/cli",
+            "npm:github:o/r#semver:^1.0.0",
+            "pypi:git+https://github.com/o/r#subdirectory=cli",
+            "pipx:o/r#egg=deadbeef",
+        ] {
+            assert!(!key_names_unpublished_commit(tool), "{tool}");
+        }
+    }
+
+    #[test]
     fn refs_that_may_name_an_unpublished_commit() {
         for version in [
             COMMIT,
@@ -152,7 +183,7 @@ mod tests {
             "5a457dc2a9^0",
             "5a457dc2a9~0",
             "refs/tags/v1^2",
-            "v1@{upstream}",
+            "v1@{1}",
             // the npm backend passes on what follows the prefix
             "tag:5a457dc2a9",
             "tag-5a457dc2a9",

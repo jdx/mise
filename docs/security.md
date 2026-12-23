@@ -173,7 +173,8 @@ needs trust when the version of such a tool is:
   `pull/1/head` or `merge-requests/1/head`
 - a Git revision expression, such as `5a457dc^0`
 
-This holds after a `tag:` or `branch:` prefix as well. Other tag and branch
+This holds after a `tag:` or `branch:` prefix as well, and for a ref in the tool
+name (`"npm:github:owner/repo#5a457dc"`). Other tag and branch
 names load without trust. A tag of digits only, such as `20260901`, looks the
 same as a short commit ID: run `mise trust`, or write it as
 `refs/tags/20260901`.
