@@ -10675,7 +10675,7 @@ commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
                 legacy_trusted || path.ends_with("primary.lock")
             });
             let pinned = lockfile
-                .locked_plugin("pinned", "https://example.com/p.git#v1")
+                .locked_plugin("pinned", "https://example.com/p.git#v1", None, None)
                 .is_some();
             assert_eq!(pinned, legacy_trusted);
         }

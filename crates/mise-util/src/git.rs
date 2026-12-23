@@ -469,6 +469,38 @@ impl Git {
         git_cmd_read!(&self.dir, "config", "--get", &key).ok()
     }
 
+    /// The tags that name the checked out commit, from local refs.
+    pub fn tags_at_head(&self) -> Result<Vec<String>> {
+        // `column.tag` would put several names on one line
+        let tags = git_cmd_read!(&self.dir, "tag", "--no-column", "--points-at", "HEAD")?;
+        Ok(tags.lines().map(str::to_string).collect())
+    }
+
+    /// Fetches the tag `name` as the remote has it, in place of any local one.
+    pub fn fetch_tag(&self, name: &str) -> Result<()> {
+        let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
+        let cmd = git_cmd!(&self.dir, "fetch", &self.remote_name(), &refspec)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked();
+        let res = cmd.run()?;
+        if !res.status.success() {
+            return Err(eyre!(
+                "git failed: {}",
+                String::from_utf8_lossy(&res.stdout)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Points the tag `name` at HEAD, in place of any tag of that name.
+    pub fn tag_head(&self, name: &str) -> Result<()> {
+        let reference = format!("refs/tags/{name}");
+        git_cmd_read!(&self.dir, "update-ref", &reference, "HEAD")?;
+        Ok(())
+    }
+
     /// `url` as git would contact it, after `url.<base>.insteadOf` rewrites.
     /// Uses no network.
     pub fn rewritten_url(&self, url: &str) -> Result<String> {

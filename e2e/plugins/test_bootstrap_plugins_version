@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+
+# A `[bootstrap.plugins]` entry with a `version` installs from the repository's
+# tags, is locked in mise.lock, and moves with `upgrade`.
+
+export MISE_EXPERIMENTAL=1
+
+plugin_repo="$TMPDIR/bootstrap-plugin"
+mkdir -p "$plugin_repo/hooks"
+printf 'PLUGIN = { name = "tagged", version = "0.1.0" }\n' >"$plugin_repo/metadata.lua"
+printf '[package-manager]\n' >"$plugin_repo/mise.plugin.toml"
+echo 'function PLUGIN:PackageInstalled() return { packages = {} } end' \
+  >"$plugin_repo/hooks/package_installed.lua"
+echo 'function PLUGIN:PackageInstall() return {} end' \
+  >"$plugin_repo/hooks/package_install.lua"
+
+release() {
+  echo "$1" >"$plugin_repo/version"
+  git -C "$plugin_repo" add .
+  git -C "$plugin_repo" -c user.email=t@t -c user.name=t commit -q -m "$1"
+  git -C "$plugin_repo" -c user.email=t@t -c user.name=t tag -a -m "$1" "tagged-v$1"
+}
+sha_of() {
+  git -C "$plugin_repo" rev-parse "tagged-v$1^{commit}"
+}
+git -C "$plugin_repo" -c init.defaultBranch=main init -q
+release 0.3.0
+
+plugin="$MISE_DATA_DIR/plugins/tagged"
+head_sha="git -C '$plugin' rev-parse HEAD"
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+
+# keep this comment
+[bootstrap.plugins]
+tagged = { url = "file://$plugin_repo", version = "0.3", version_prefix = "tagged-v" }
+EOF
+
+assert_contains "mise bootstrap plugins apply --dry-run 2>&1" "would install plugin tagged at tagged-v0.3.0"
+assert_succeed "test ! -e '$plugin'"
+assert_succeed "test ! -e mise.lock"
+
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.3.0)"
+assert_contains "cat mise.lock" "lockfile_version = 8"
+assert_contains "cat mise.lock" 'tag = "tagged-v0.3.0"'
+assert_contains "cat mise.lock" "$(sha_of 0.3.0)"
+assert_succeed "mise bootstrap plugins status --missing"
+
+# The installed tag stays the remote's annotated one, so it can be fetched again.
+tag_type="git -C '$plugin' cat-file -t refs/tags/tagged-v0.3.0"
+assert "$tag_type" "tag"
+git -C "$plugin" tag -d tagged-v0.3.0
+# Offline, apply leaves the tag missing instead of fetching it.
+MISE_OFFLINE=1 mise bootstrap plugins apply
+assert_empty "git -C '$plugin' tag -l tagged-v0.3.0"
+mise bootstrap plugins apply
+assert "$tag_type" "tag"
+
+# A newer matching tag is outdated, and apply stays on the lock.
+release 0.3.1
+release 0.4.0
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.3.0)"
+assert_contains "mise outdated 2>&1" "plugin:tagged"
+assert_contains "mise outdated 2>&1" "tagged-v0.3.1"
+assert_contains "mise upgrade --dry-run 2>&1" "Would upgrade plugin tagged from tagged-v0.3.0 to tagged-v0.3.1"
+assert "$head_sha" "$(sha_of 0.3.0)"
+
+mise upgrade
+assert "$head_sha" "$(sha_of 0.3.1)"
+assert_contains "cat mise.lock" "$(sha_of 0.3.1)"
+assert_not_contains "mise outdated 2>&1" "plugin:tagged"
+
+mise upgrade --bump
+assert "$head_sha" "$(sha_of 0.4.0)"
+assert_contains "cat mise.toml" 'version = "0.4"'
+assert_contains "cat mise.toml" "# keep this comment"
+assert_contains "cat mise.lock" "$(sha_of 0.4.0)"
+
+# Another machine installs the locked commit even though a newer one matches.
+release 0.4.1
+rm -rf "$plugin"
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.0)"
+
+# An edited installation is drift from the lock.
+git -C "$plugin" checkout -q "$(sha_of 0.3.0)"
+assert_contains "mise bootstrap plugins status 2>&1" "differs"
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.0)"
+
+# Locked mode refuses a plugin without a lock entry.
+rm -rf "$plugin" mise.lock
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply 2>&1" "is not locked in mise.lock"
+
+# Without a lockfile, the installed release stays until `upgrade` moves it.
+rm mise.lock 2>/dev/null || true
+sed -i.bak 's/^lockfile = true/lockfile = false/' mise.toml
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.1)"
+release 0.4.2
+assert_succeed "mise bootstrap plugins status --missing"
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.1)"
+# Locked mode refuses it even though it is installed.
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply 2>&1" "is not locked in mise.lock"
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply --dry-run 2>&1" "is not locked in mise.lock"
+# A locked dry run refuses it before reporting that it differs from the config.
+sed -i.bak 's/version = "0.4"/version = "0.3"/' mise.toml
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply --dry-run 2>&1" "is not locked in mise.lock"
+sed -i.bak 's/version = "0.3"/version = "0.4"/' mise.toml
+
+# A bootstrap that skips plugins doesn't upgrade them either.
+mise bootstrap --upgrade --only tools --yes
+assert "$head_sha" "$(sha_of 0.4.1)"
+
+mise upgrade
+assert "$head_sha" "$(sha_of 0.4.2)"

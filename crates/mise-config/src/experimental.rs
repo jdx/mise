@@ -51,6 +51,8 @@ experimental! {
     AGE = "age encryption", revisit "2027.3.0";
     /// `[bootstrap.settings]`.
     BOOTSTRAP_SETTINGS = "bootstrap settings plugins", revisit "2027.12.0";
+    /// `version` on a `[bootstrap.plugins]` entry.
+    PLUGIN_VERSIONS = "versioned bootstrap plugins", revisit "2027.12.0";
     /// `[completions]`.
     COMPLETIONS = "declared completions", revisit "2027.12.0";
     /// `[daemons]`, `[daemon_providers]`, `[daemons_settings]`, `[daemon_groups]` and a task's

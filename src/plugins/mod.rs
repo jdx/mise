@@ -31,6 +31,7 @@ pub(crate) mod mise_plugin_toml;
 pub(crate) mod packslip;
 pub(crate) mod script_manager;
 pub mod system_plugins;
+pub mod versioned;
 pub(crate) mod vfox_plugin;
 
 #[derive(Clone, Debug)]
@@ -708,42 +709,59 @@ impl Display for PluginDrift {
 /// mismatch. A name in both tables is compared with `[bootstrap.plugins]`, so
 /// the two warnings can't undo each other.
 pub fn plugin_drift(config: &Config) -> Vec<PluginDrift> {
-    let mut entries: BTreeMap<String, (PluginTable, String, Option<String>)> = BTreeMap::new();
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
     for key in config.repo_urls.keys() {
         let (_, name) = PluginType::from_plugin_config(key);
         if let Some(url) = config.configured_plugin_url(name) {
-            entries.insert(name.to_string(), (PluginTable::Plugins, url, None));
+            entries.insert(name.to_string(), url);
         }
     }
-    for (name, (url, path)) in crate::system::plugin_declarations_from_config(config) {
-        let locked = match PluginPin::new(config, &name, &url, &path) {
+    let declarations = crate::system::plugin_declarations_from_config(config);
+    for name in declarations.keys() {
+        entries.remove(name);
+    }
+    let bootstrap = declarations.into_iter().map(|(name, declared)| {
+        let locked = match PluginPin::new(config, &name, &declared) {
             Ok(pin) => pin.and_then(|pin| pin.locked),
             Err(err) => {
                 warn_once!("{err:#}");
                 None
             }
         };
-        entries.insert(name, (PluginTable::BootstrapPlugins, url, locked));
-    }
-    entries
-        .into_iter()
-        .filter_map(|(name, (table, url, locked))| {
-            match git_plugin_drift(&name, &url, table, locked.as_deref()) {
-                Ok(reason) => reason.map(|reason| PluginDrift {
-                    name,
-                    table,
-                    reason,
-                }),
-                Err(err) => {
-                    debug!(
-                        "failed to compare plugin {name} with {}: {err:#}",
-                        table.header()
-                    );
-                    None
-                }
+        let reason = match &declared.version {
+            Some(spec) => versioned::drift(&name, &declared.url, spec, locked.as_ref()),
+            None => git_plugin_drift(
+                &name,
+                &declared.url,
+                PluginTable::BootstrapPlugins,
+                locked.as_ref().map(|release| release.commit.as_str()),
+            ),
+        };
+        (name, PluginTable::BootstrapPlugins, reason)
+    });
+    let plugins = entries.into_iter().map(|(name, url)| {
+        let reason = git_plugin_drift(&name, &url, PluginTable::Plugins, None);
+        (name, PluginTable::Plugins, reason)
+    });
+    let mut drift: Vec<PluginDrift> = plugins
+        .chain(bootstrap)
+        .filter_map(|(name, table, reason)| match reason {
+            Ok(reason) => reason.map(|reason| PluginDrift {
+                name,
+                table,
+                reason,
+            }),
+            Err(err) => {
+                debug!(
+                    "failed to compare plugin {name} with {}: {err:#}",
+                    table.header()
+                );
+                None
             }
         })
-        .collect()
+        .collect();
+    drift.sort_by(|a, b| a.name.cmp(&b.name));
+    drift
 }
 
 pub fn warn_plugin_drift(config: &Config) {
