@@ -57,6 +57,8 @@ pub struct ToolsetBuilder {
     skip_runtime_env: bool,
     args_are_task_tools: bool,
     enclosing_task_tools: bool,
+    /// The args that came from the enclosing task rather than the command line.
+    inherited_task_tools: Vec<ToolArg>,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
     daemons_config: Option<Arc<Config>>,
     left_out_daemons: BTreeSet<(PathBuf, String)>,
@@ -191,7 +193,7 @@ impl ToolsetBuilder {
         let mut tools = crate::shims::task_tool_args_from_env()?;
         tools.retain(|tool| !self.args.iter().any(|arg| arg.ba == tool.ba));
         if !tools.is_empty() {
-            self.args_are_task_tools |= self.args.is_empty();
+            self.inherited_task_tools = tools.clone();
             self.args.extend(tools);
         }
         Ok(())
@@ -530,12 +532,16 @@ impl ToolsetBuilder {
                         // tool at a different version; reading only that config's
                         // lockfile would not find it. `mise x tool@1` is not declared
                         // by anything and keeps the owner scope below.
-                        _ if self.args_are_task_tools => match &self.task_tools_lockfile_owner {
-                            Some((owner, tools)) if tools.contains(arg) => {
-                                LockfileScope::Source(owner.clone())
+                        _ if self.args_are_task_tools
+                            || self.inherited_task_tools.contains(arg) =>
+                        {
+                            match &self.task_tools_lockfile_owner {
+                                Some((owner, tools)) if tools.contains(arg) => {
+                                    LockfileScope::Source(owner.clone())
+                                }
+                                _ => LockfileScope::Default,
                             }
-                            _ => LockfileScope::Default,
-                        },
+                        }
                         Some(configured) if configured.source().path().is_some() => {
                             LockfileScope::Source(configured.source().clone())
                         }
@@ -857,6 +863,20 @@ mod tests {
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_source(),
             Some(&ToolSource::Argument)
+        );
+
+        // A tool inherited from the enclosing task keeps the task's lookup when the
+        // command also names a tool of its own.
+        let mut ts = Toolset::default();
+        let mut builder = ToolsetBuilder::new().with_args(&["other@1".parse().unwrap()]);
+        builder.inherited_task_tools = vec!["dummy@1".parse().unwrap()];
+        builder.args.extend(builder.inherited_task_tools.clone());
+        builder
+            .load_runtime_overrides(&mut ts, EnvMap::new())
+            .unwrap();
+        assert_eq!(
+            ts.versions[&ba].requests[0].lockfile_scope(),
+            &LockfileScope::Default
         );
 
         let source = ToolSource::Environment("MISE_DUMMY_VERSION".into(), "2".into());
