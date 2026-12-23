@@ -1976,12 +1976,12 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     let bytes = repo.cat_object(oid)?;
     if path.is_dir() && !path.is_symlink() {
         std::fs::remove_dir_all(path)?;
-    } else if path.is_symlink() || (mode == "120000" && path.exists()) {
+    } else if path.is_symlink() && mode != "120000" {
         remove_file_or_link(path)?;
     }
     if mode == "120000" {
         let target = String::from_utf8_lossy(&bytes).to_string();
-        file::restore_symlink(Path::new(&target), path)?;
+        file::replace_symlink(Path::new(&target), path)?;
         return Ok(());
     }
     #[cfg(unix)]

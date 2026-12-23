@@ -1676,33 +1676,91 @@ pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
     })
 }
 
+/// Puts a link to `target` at `link`, replacing a file or link there. The new link is made
+/// beside `link` first, so a failure to create it leaves what was there, and a process that
+/// stops between removing and renaming leaves a trace: see [`symlink_was_interrupted`].
+pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let before = fs::read_link(link).ok();
+    remove_staged_symlinks(link);
+    let staged = staged_symlink_path(link);
+    restore_symlink(target, &staged)?;
+    let replaced = (|| {
+        // the path is opened again below: keep a link that has changed since
+        if fs::read_link(link).ok() != before {
+            bail!("link changed while being recreated: {}", display_path(link));
+        }
+        // Windows cannot rename over a directory link
+        #[cfg(windows)]
+        if fs::symlink_metadata(link).is_ok_and(|meta| meta.is_symlink()) {
+            remove_symlink_or_junction(link)?;
+        }
+        fs::rename(&staged, link)
+            .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
+    })();
+    if replaced.is_err() {
+        // keep the staged link as the trace if the path is left empty
+        if fs::symlink_metadata(link).is_ok() || restore_symlink(target, link).is_ok() {
+            remove_staged_symlinks(link);
+        }
+    }
+    replaced
+}
+
+// a hash, not the name itself: a name near the length limit leaves no room to add to it
+fn staged_symlink_prefix(link: &Path) -> String {
+    let name = crate::hash::hash_to_str(&link.file_name());
+    format!(".mise-link-{name}-")
+}
+
+/// Where this process makes the replacement for `link`.
+pub fn staged_symlink_path(link: &Path) -> PathBuf {
+    link.with_file_name(format!(
+        "{}{}",
+        staged_symlink_prefix(link),
+        std::process::id()
+    ))
+}
+
+fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
+    let prefix = staged_symlink_prefix(link);
+    let Some(entries) = link.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Whether [`replace_symlink`] stopped partway through replacing `link`, which tells a path it
+/// left empty from one that was deleted.
+pub fn symlink_was_interrupted(link: &Path) -> bool {
+    !staged_symlinks(link).is_empty()
+}
+
+/// Removes what an interrupted [`replace_symlink`] left beside `link`.
+pub fn remove_staged_symlinks(link: &Path) {
+    for staged in staged_symlinks(link) {
+        let _ = remove_symlink_or_junction(&staged);
+    }
+}
+
 /// Recreates the link at `link` when its kind no longer suits its target: one written before
 /// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
-/// anything else, a missing target included. The replacement is made beside the link first, so
-/// a failure to create it leaves the old link in place.
+/// anything else, a missing target included.
 #[cfg(windows)]
 pub fn retype_symlink(link: &Path) -> Result<()> {
     if symlink_needs_retype(link) {
         let target = fs::read_link(link)
             .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
-        let mut name = std::ffi::OsString::from(".");
-        name.push(link.file_name().unwrap_or_default());
-        name.push(format!(".mise-retype-{}", std::process::id()));
-        let staged = link.with_file_name(name);
-        restore_symlink(&target, &staged)?;
-        let replaced = (|| {
-            // removing opens the path again: keep a link that has changed since
-            if fs::read_link(link).ok().as_ref() != Some(&target) {
-                bail!("link changed while being recreated: {}", display_path(link));
-            }
-            remove_symlink_or_junction(link)?;
-            fs::rename(&staged, link)
-                .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
-        })();
-        if replaced.is_err() {
-            let _ = remove_symlink_or_junction(&staged);
-        }
-        replaced?;
+        replace_symlink(&target, link)?;
     }
     Ok(())
 }

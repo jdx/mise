@@ -1521,11 +1521,11 @@ fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str
 fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<()> {
     let current = live_object(repo, &step.path)?;
     if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
+        mise_util::file::remove_staged_symlinks(&step.path);
         return Ok(());
     }
-    // retyping a link removes it before creating it again
-    let lost_link =
-        current.is_none() && matches!(&step.pending.object, Some((mode, _)) if mode == "120000");
+    // replacing a link may stop with the path empty, which is not a deletion
+    let lost_link = current.is_none() && mise_util::file::symlink_was_interrupted(&step.path);
     if !lost_link
         && (!same_object(&current, &step.pending.object)
             || live_permissions(&step.path)? != step.desired_mode)
@@ -1548,6 +1548,7 @@ fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Resu
         }
         None => replay::remove(&step.path)?,
     }
+    mise_util::file::remove_staged_symlinks(&step.path);
     if !step.path.is_symlink()
         && let Some(permissions) = &step.permissions
     {

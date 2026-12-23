@@ -1,7 +1,7 @@
 //! Private write-ahead recovery. These bytes never enter Git or durable history.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use eyre::{Result, bail};
 use sha2::Digest;
@@ -27,7 +27,7 @@ fn recover_entries(
 ) -> Result<()> {
     let mut failures = vec![];
     let mut blocked: Vec<&Path> = vec![];
-    let mut links: Vec<&Path> = vec![];
+    let mut links: Vec<PathBuf> = vec![];
     for (seq, entry) in journal.iter().enumerate().rev() {
         let JournalEntry::PathChanged { path, prior, .. } = entry else {
             continue;
@@ -54,16 +54,34 @@ fn recover_entries(
                 "{}: {error:#}",
                 mise_util::file::display_path(path)
             ));
-        } else if matches!(prior, PathSnapshot::Symlink { .. }) {
-            links.push(path);
+        } else {
+            match prior {
+                PathSnapshot::Symlink { .. } => links.push(path.clone()),
+                PathSnapshot::Dir { links: inside, .. } => {
+                    links.extend(inside.iter().map(|link| path.join(&link.rel)));
+                }
+                _ => {}
+            }
         }
     }
-    // a link restored before what it points at was given the wrong kind
-    for path in links {
-        if let Err(error) = mise_util::file::retype_symlink(path) {
+    // a link restored before what it points at was given the wrong kind. One may lead
+    // through another that only now gets its kind, so go again while anything changes
+    for _ in 0..links.len() {
+        let mut changed = false;
+        for link in &links {
+            if mise_util::file::symlink_needs_retype(link) {
+                changed |= mise_util::file::retype_symlink(link).is_ok();
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for link in &links {
+        if let Err(error) = mise_util::file::retype_symlink(link) {
             failures.push(format!(
                 "{}: {error:#}",
-                mise_util::file::display_path(path)
+                mise_util::file::display_path(link)
             ));
         }
     }
@@ -92,16 +110,19 @@ fn recover_path(
     // Comparing must not leave copies of concurrent user edits in the store.
     let current = PathSnapshot::capture_with(comparison.path(), path, depth);
     if !matches!(prior, PathSnapshot::Unrecorded { .. }) && &current == prior {
+        mise_util::file::remove_staged_symlinks(path);
+        return Ok(());
+    }
+    // replacing a link stopped with the path empty, which is not a deletion
+    if PathState::observe(path) == PathState::Missing
+        && mise_util::file::symlink_was_interrupted(path)
+    {
+        validate_snapshot(state_dir, prior)?;
+        restore(state_dir, path, prior)?;
+        mise_util::file::remove_staged_symlinks(path);
         return Ok(());
     }
     let Some(after) = after else {
-        // a link that is gone holds nothing to lose, and retyping one removes
-        // it before creating it again: put it back
-        if matches!(prior, PathSnapshot::Symlink { .. })
-            && PathState::observe(path) == PathState::Missing
-        {
-            return restore(state_dir, path, prior);
-        }
         bail!("write completion was not recorded; inspect the live file before retrying recovery");
     };
     if PathState::observe(path) != *after {
@@ -253,8 +274,10 @@ fn restore(state_dir: &Path, path: &Path, snapshot: &PathSnapshot) -> Result<()>
             temporary.persist(path)?;
         }
         PathSnapshot::Symlink { dest } => {
-            remove_leaf(path)?;
-            mise_util::file::restore_symlink(dest, path)?;
+            if path.is_dir() && !path.is_symlink() {
+                std::fs::remove_dir(path)?;
+            }
+            mise_util::file::replace_symlink(dest, path)?;
         }
         PathSnapshot::Directory { mode } => {
             if path.is_symlink() || path.is_file() {
@@ -555,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_lost_before_completion_was_recorded_is_put_back() -> Result<()> {
+    fn a_link_lost_while_being_replaced_is_put_back() -> Result<()> {
         let temp = tempfile::tempdir()?;
         // macOS reaches its temporary directory through a link, which recovery refuses
         let root = std::fs::canonicalize(temp.path())?;
@@ -563,8 +586,17 @@ mod tests {
         let dest = std::path::PathBuf::from("target");
         let mut journal = change(&link, PathSnapshot::Symlink { dest: dest.clone() });
         journal.truncate(1);
+        // without the trace of a replacement it was deleted: that is left alone
+        assert!(recover(&root, &journal).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        let staged = mise_util::file::staged_symlink_path(&link);
+        // Windows needs Developer Mode or elevation for this one
+        if mise_util::file::restore_symlink(&dest, &staged).is_err() && cfg!(windows) {
+            return Ok(());
+        }
         recover(&root, &journal)?;
         assert_eq!(std::fs::read_link(&link)?, dest);
+        assert!(std::fs::symlink_metadata(&staged).is_err());
         Ok(())
     }
 }
