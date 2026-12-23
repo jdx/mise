@@ -2874,11 +2874,17 @@ fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
 /// use this for internal tool lookups to avoid recursive shim invocations
 /// (shims call `mise exec`, which would re-enter the same code path)
 pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
-    let name = name.as_ref();
+    which_all_no_shims(name).next()
+}
+
+/// [`which_no_shims`] for every match, in `PATH` order, for a caller that may
+/// have to pass one over.
+pub fn which_all_no_shims<P: AsRef<Path>>(name: P) -> impl Iterator<Item = PathBuf> {
+    let name = name.as_ref().to_path_buf();
     // Telling whether a directory is one of mise's resolves it, so that is asked only of a
     // directory that holds the command, not of every `PATH` entry.
-    env::PATH_NON_PRISTINE.iter().find_map(|path| {
-        let bin = path.join(name);
+    env::PATH_NON_PRISTINE.iter().filter_map(move |path| {
+        let bin = path.join(&name);
         (is_executable(&bin) && !is_mise_dispatch_dir_here(path)).then_some(bin)
     })
 }
