@@ -5,7 +5,7 @@ use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, 
 use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
-use crate::toolset::{Toolset, ToolsetBuilder};
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +44,27 @@ pub(crate) struct SourceConfigEnv {
     pub(crate) skipped_scripts: bool,
 }
 
+/// A task's config file, the directory its hierarchy is loaded from, and which tools it takes.
+type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly);
+
+/// `path` with the first run of whole entries equal to those of `from` replaced by those of
+/// `to`, or unchanged when there is none.
+fn replace_path_entries(path: &str, from: &str, to: &str) -> String {
+    let split = |p: &str| std::env::split_paths(p).collect::<Vec<_>>();
+    let (mut entries, run) = (split(path), split(from));
+    let start = (!from.is_empty())
+        .then(|| entries.windows(run.len().max(1)).position(|w| w == run))
+        .flatten();
+    let Some(start) = start else {
+        return path.to_string();
+    };
+    entries.splice(start..start + run.len(), split(to));
+    std::env::join_paths(entries)
+        .ok()
+        .and_then(|p| p.into_string().ok())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Builds toolset and environment context for task execution
 ///
 /// Handles:
@@ -53,7 +74,7 @@ pub(crate) struct SourceConfigEnv {
 pub struct TaskContextBuilder {
     /// Keyed by the task's config file and the directory its hierarchy is loaded from
     /// ([`Self::hierarchy_dir`]): packages that share a parent config differ in the latter.
-    toolset_cache: RwLock<IndexMap<(PathBuf, PathBuf), Arc<Toolset>>>,
+    toolset_cache: RwLock<IndexMap<ToolsetCacheKey, Arc<Toolset>>>,
     tool_request_set_cache: RwLock<IndexMap<PathBuf, Arc<crate::toolset::ToolRequestSet>>>,
     /// Keyed like `toolset_cache`, plus whether the env came from the task's own config
     /// hierarchy: a task of the same config that runs in the project root (`dir = "{{cwd}}"`)
@@ -144,11 +165,16 @@ impl TaskContextBuilder {
         task: &Task,
         task_cf: Option<&Arc<dyn ConfigFile>>,
         tools: &[ToolArg],
+        project_tools_only: ProjectToolsOnly,
     ) -> Result<Toolset> {
         let task_cf = task_cf.filter(|_| task.cf.is_some());
         if let Some((config_path, task_dir)) = Self::toolset_hierarchy(config, task, task_cf) {
             let config_path = canonicalize_path(config_path);
-            let cache_key = (config_path.clone(), canonicalize_path(task_dir));
+            let cache_key = (
+                config_path.clone(),
+                canonicalize_path(task_dir),
+                project_tools_only,
+            );
             // Such a view depends on where the task runs, which the cache key does not hold.
             let view = Self::left_out_view(config, task).await?;
             let cacheable = view.is_none() && tools.is_empty() && task.tools.is_empty();
@@ -196,6 +222,7 @@ impl TaskContextBuilder {
 
             let mut builder = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
+                .with_project_tools_only(project_tools_only)
                 .with_args(tools)
                 .with_task_tool_args();
             if let Some(task_cf) = task_cf {
@@ -230,7 +257,10 @@ impl TaskContextBuilder {
         } else {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
-            let mut builder = ToolsetBuilder::new().with_args(tools).with_task_tool_args();
+            let mut builder = ToolsetBuilder::new()
+                .with_project_tools_only(project_tools_only)
+                .with_args(tools)
+                .with_task_tool_args();
             if let Some(view) = Self::left_out_view(config, task).await? {
                 builder = builder.with_daemons_from(view);
             }
@@ -444,6 +474,34 @@ impl TaskContextBuilder {
         ))
     }
 
+    /// The toolsets a monorepo task's secrets source is set up with: every tool in reach, to
+    /// find what reads the secrets, and the tools the task itself gets.
+    pub(crate) async fn source_toolsets(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: &Arc<dyn ConfigFile>,
+    ) -> Result<(Toolset, Toolset)> {
+        let task_tools = task.tool_args()?;
+        let all = self
+            .build_toolset_for_task(config, task, Some(task_cf), &[], ProjectToolsOnly::Off)
+            .await?;
+        let own_scope = if task.global {
+            ProjectToolsOnly::Off
+        } else {
+            ProjectToolsOnly::FromConfig
+        };
+        let own = self
+            .build_toolset_for_task(config, task, Some(task_cf), &task_tools, own_scope)
+            .await?;
+        // unrestricted, the source is set up with the hierarchy's tools alone: a task's own
+        // versions would leave its templates and its PATH disagreeing
+        if !own.project_tools_only {
+            return Ok((all.clone(), all));
+        }
+        Ok((all, own))
+    }
+
     /// The config-level `[env]` of a monorepo task's own hierarchy, for a secrets source that
     /// runs from that subproject (so fnox sees its `AWS_PROFILE`, `FNOX_PROFILE`, ...). Returns
     /// the resolved values and the keys the hierarchy unsets, or `None` when the task runs in the
@@ -453,6 +511,7 @@ impl TaskContextBuilder {
         config: &Arc<Config>,
         task: &Task,
         ts: &Toolset,
+        task_ts: &Toolset,
         skip_scripts: bool,
     ) -> Result<Option<SourceConfigEnv>> {
         let Some(task_cf) = task.cf.as_ref() else {
@@ -484,12 +543,20 @@ impl TaskContextBuilder {
                     .map(|entries| entries.iter().any(is_script))
                     .unwrap_or(false)
             });
+        // `[env]` resolves with the task's tools, so that its `_.source` scripts run once for
+        // both. The source itself starts from `ts`, which may hold more tools than the task.
         let (tera_ctx, _) = self
-            .build_tera_context(task_cf, ts, config, Some(&files))
+            .build_tera_context(task_cf, task_ts, config, Some(&files))
             .await?;
         let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
         let mut base = ts.task_base_env(config, &files, task_dir).await?;
-        let env = base.env.clone();
+        let env = if task_ts.project_tools_only {
+            task_ts.task_base_env(config, &files, task_dir).await?.env
+        } else {
+            base.env.clone()
+        };
+        let task_path = env.get(&*env::PATH_KEY).cloned();
+        let all_path = base.env.get(&*env::PATH_KEY).cloned();
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
@@ -498,11 +565,18 @@ impl TaskContextBuilder {
             self.hierarchy_env_results(config, task_cf, &tera_ctx, &env, entries)
                 .await?
         };
-        let values = results
+        let mut values: BTreeMap<String, String> = results
             .env
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
+        // an `[env]` PATH that extends `{{env.PATH}}` extended the task's; the source keeps
+        // every tool in reach
+        if let (Some(task_path), Some(all_path)) = (task_path, all_path)
+            && let Some(path) = values.get_mut(&*env::PATH_KEY)
+        {
+            *path = replace_path_entries(path, &task_path, &all_path);
+        }
         // the source starts from the task's base env too, never the current project's; the
         // hierarchy's `_.path` entries go in front of it when the source env is built
         let path = base.path(ts, &[], &results.env_paths_append);
@@ -1025,6 +1099,19 @@ async fn hierarchy_env_cache_distinguishes_vars() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_path_entries_matches_whole_entries() {
+        let join = |p: &[&str]| std::env::join_paths(p).unwrap().into_string().unwrap();
+        let from = join(&["/usr/bin"]);
+        let to = join(&["/tools/bin", "/usr/bin"]);
+        assert_eq!(
+            replace_path_entries(&join(&["/sdk/usr/bin", "/usr/bin", "/m"]), &from, &to),
+            join(&["/sdk/usr/bin", "/tools/bin", "/usr/bin", "/m"])
+        );
+        let other = join(&["/sdk/usr/bin"]);
+        assert_eq!(replace_path_entries(&other, &from, &to), other);
+    }
 
     #[test]
     fn test_task_context_builder_new() {

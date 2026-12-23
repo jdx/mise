@@ -241,6 +241,7 @@ pub(crate) fn try_exec(args: &[String]) {
     // parent mise handed down, which the dispatch withholds from the command.
     let dispatch_differs = [
         TASK_TOOL_ARGS_ENV,
+        crate::toolset::PROJECT_TOOLS_ONLY_ENV,
         crate::cli::exec::PITCHFORK_TEMPLATE_CONTEXT_ENV,
         env::MISE_SHIM_PATH_ENV,
         env::SECRET_KEYS_MARKER,
