@@ -15,6 +15,13 @@ use std::sync::LazyLock;
 /// Named in errors and docs so an older supervisor's rejection is explicable.
 pub const REQUIRED_PITCHFORK: &str = "2.26.0";
 
+/// The `proxy` value that serves a daemon at its checkout's own address, with
+/// no daemon component.
+pub const APEX_LABEL: &str = "@";
+
+/// Pitchfork release that understands `proxy = "@"` and `primary_label`.
+pub const APEX_PITCHFORK: &str = "2.39.0";
+
 /// Maximum length of one DNS label (RFC 1035).
 const MAX_LABEL_LEN: usize = 63;
 
@@ -28,8 +35,10 @@ const MAX_HOSTNAME_LEN: usize = 253;
 pub struct RootLabels {
     /// Identifies the project itself across all of its checkouts.
     pub project: Option<String>,
-    /// Separates this checkout from the project's others. Absent in the
-    /// primary checkout, whose daemons sit directly under the project label.
+    /// Separates this checkout from the project's others: a linked worktree's
+    /// label, or the primary checkout's `primary_label`. Without that key the
+    /// primary checkout has none, and its daemons sit directly under the
+    /// project label.
     pub worktree: Option<String>,
 }
 
@@ -50,7 +59,8 @@ impl RootLabels {
 pub enum Proxy {
     /// `proxy = false`: no hostname, and so no URL export.
     Disabled,
-    /// `proxy = "label"`: the declaration names the hostname component.
+    /// `proxy = "label"`: the declaration names the hostname component, or is
+    /// [`APEX_LABEL`] to have none.
     Label(String),
     /// Absent, or `proxy = true`: the label comes from the daemon's name.
     Derived,
@@ -92,8 +102,15 @@ impl ProxySettings {
         }
     }
 
-    /// Where this checkout's own page lives, for `mise daemons urls`. The
-    /// primary checkout has no page of its own; its stack is the project.
+    /// The URL of the checkout's own address, which a `proxy = "@"` daemon is
+    /// served at in place of pitchfork's page.
+    pub fn checkout_url(&self, labels: &RootLabels) -> Option<String> {
+        self.page_url(&labels.suffix(&self.tld)?)
+    }
+
+    /// Where this checkout's own page lives, for `mise daemons urls`. A primary
+    /// checkout without a `primary_label` has no page of its own; its stack is
+    /// the project.
     pub fn stack_url(&self, labels: &RootLabels) -> Option<String> {
         let project = labels.project.as_deref()?;
         let worktree = labels.worktree.as_deref()?;
@@ -315,13 +332,14 @@ fn hostname_fits(host: &str) -> bool {
     host.len() <= MAX_HOSTNAME_LEN
 }
 
-/// The `worktree_label` a checkout's own pitchfork configuration declares.
+/// A hostname label key, such as `worktree_label`, as a checkout's own
+/// pitchfork configuration declares it.
 ///
-/// Pitchfork reads this key from the four configuration files in the checkout
+/// Pitchfork reads these keys from the four configuration files in the checkout
 /// itself, not from the file mise generates and registers, so mise has to read
-/// it from the same place or the two would disagree about the hostname. The
+/// them from the same place or the two would disagree about the hostname. The
 /// highest-precedence file wins, as it does for `namespace`.
-fn declared_worktree_label(dir: &Path) -> Option<String> {
+fn declared_label(dir: &Path, key: &str) -> Option<String> {
     for name in [
         "pitchfork.local.toml",
         "pitchfork.toml",
@@ -337,7 +355,7 @@ fn declared_worktree_label(dir: &Path) -> Option<String> {
             continue;
         };
         if let Ok(doc) = doc
-            && let Some(label) = doc.get("worktree_label").and_then(toml::Value::as_str)
+            && let Some(label) = doc.get(key).and_then(toml::Value::as_str)
         {
             return Some(label.to_string());
         }
@@ -345,13 +363,58 @@ fn declared_worktree_label(dir: &Path) -> Option<String> {
     None
 }
 
+/// Render a declared label the way pitchfork does: it is a template that sees
+/// only where the checkout is, as `worktree.name`, `worktree.parent` and
+/// `worktree.path`. `None` when it does not render or leaves nothing usable.
+fn render_label(key: &str, template: &str, dir: &Path) -> Option<String> {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut ctx = tera::Context::new();
+    ctx.insert(
+        "worktree",
+        &std::collections::BTreeMap::from([
+            ("name", name(dir)),
+            ("parent", dir.parent().map(name).unwrap_or_default()),
+            ("path", dir.to_string_lossy().into_owned()),
+        ]),
+    );
+    let mut renderer = mise_util::tera::get_tera(None);
+    match mise_util::tera::render_str(&mut renderer, template, &ctx) {
+        Ok(label) => sanitize_label(&label),
+        Err(err) => {
+            warn_once!(
+                "[daemons] cannot render {key} in {}: {err}",
+                mise_util::file::display_path(dir)
+            );
+            None
+        }
+    }
+}
+
 /// The label naming one linked worktree: what its own configuration declares,
 /// otherwise its directory name.
 fn worktree_label(dir: &Path) -> Option<String> {
-    match declared_worktree_label(dir) {
-        Some(label) => sanitize_label(&label),
+    match declared_label(dir, "worktree_label") {
+        Some(label) => render_label("worktree_label", &label, dir),
         None => sanitize_label(&dir.file_name()?.to_string_lossy()),
     }
+}
+
+/// The label pitchfork gives the primary checkout, only when `primary_label`
+/// asks for one.
+fn primary_label(dir: &Path) -> Option<String> {
+    render_label("primary_label", &declared_label(dir, "primary_label")?, dir)
+}
+
+/// Whether the primary checkout of `root`'s repository sets a `primary_label`,
+/// which leaves the project's address to pitchfork's project page.
+pub fn has_primary_label(root: &Path) -> bool {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let checkout = mise_util::git::checkout_of(&root);
+    primary_label(checkout.repository.as_deref().unwrap_or(&root)).is_some()
 }
 
 /// The hostname components for a project root, derived the way pitchfork
@@ -404,7 +467,8 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
                 .and_then(|name| sanitize_label(&name.to_string_lossy()))
         }
     };
-    let worktree = checkout.worktree.as_deref().and_then(worktree_label);
+    let linked = checkout.worktree.as_deref();
+    let worktree = linked.and_then(worktree_label);
     // A worktree whose name yields no label cannot be told from the primary
     // checkout by the suffix, which would hand both one hostname for two
     // different ports. Without a name for this copy there is no hostname for
@@ -429,6 +493,13 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
             settings.namespace.as_deref().unwrap_or_default()
         );
     }
+    // Added after the warning above, which is about linked worktrees only.
+    let worktree = worktree.or_else(|| {
+        linked
+            .is_none()
+            .then(|| primary_label(checkout.repository.as_deref().unwrap_or(&root)))
+            .flatten()
+    });
     Ok(RootLabels { project, worktree })
 }
 
@@ -494,11 +565,15 @@ pub fn apply(
         None | Some(toml::Value::Boolean(true)) => Proxy::Derived,
         Some(toml::Value::Boolean(false)) => Proxy::Disabled,
         Some(toml::Value::String(label)) => {
-            validate_label(&format!("[daemons.{name}].proxy label"), label)?;
+            if label != APEX_LABEL {
+                validate_label(&format!("[daemons.{name}].proxy label"), label)?;
+            }
             Proxy::Label(label.clone())
         }
         Some(other) => {
-            bail!("[daemons.{name}].proxy must be a hostname label, true, or false; got {other}")
+            bail!(
+                "[daemons.{name}].proxy must be a hostname label, \"@\", true, or false; got {other}"
+            )
         }
     };
     if tls.is_some() {
@@ -533,7 +608,13 @@ pub fn apply(
     table.insert("proxy".into(), toml::Value::String(label.clone()));
     let host = labels
         .suffix(tld)
-        .map(|suffix| format!("{label}.{suffix}"))
+        .map(|suffix| {
+            if label == APEX_LABEL {
+                suffix
+            } else {
+                format!("{label}.{suffix}")
+            }
+        })
         .filter(|host| hostname_fits(host));
     // A name too long for DNS is no name at all, and pitchfork refuses it too.
     // Nothing the declaration asked for causes this, so it is withdrawn rather
@@ -1284,5 +1365,38 @@ mod tests {
                 .as_deref(),
             Some("pr-42")
         );
+    }
+
+    #[test]
+    fn primary_label_names_the_primary_checkout_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        for dir in [&primary, &linked] {
+            std::fs::write(dir.join("pitchfork.toml"), "primary_label = 'Main'\n").unwrap();
+        }
+        let resolved = labels(&primary, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("main"));
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("shop-pr-42"));
+    }
+
+    #[test]
+    fn declared_labels_are_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        std::fs::write(
+            primary.join("pitchfork.toml"),
+            "primary_label = '{{ worktree.name }}-main'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            linked.join("pitchfork.toml"),
+            "worktree_label = 'wt-{{ worktree.name }}'\n",
+        )
+        .unwrap();
+        let resolved = labels(&primary, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("shop-main"));
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("wt-shop-pr-42"));
     }
 }

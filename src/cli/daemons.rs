@@ -1027,10 +1027,25 @@ fn print_urls(
         let Some(labels) = labels else {
             continue;
         };
-        if let Some(stack) = proxy.stack_url(labels) {
+        // A `proxy = "@"` daemon is served where the checkout's page would be.
+        let served = |url: &str| {
+            rows.iter().any(|row| {
+                row["root"].as_str().map(std::path::Path::new) == Some(root.as_path())
+                    && row["url"].as_str() == Some(url)
+            })
+        };
+        if let Some(stack) = proxy.stack_url(labels)
+            && !served(&stack)
+        {
             miseprintln!("  stack:   {stack}");
         }
-        if let Some(project) = proxy.project_url(labels) {
+        // Without a `primary_label` the project's address is the primary
+        // checkout's own, so a config that asks for `@` takes it there too.
+        let takes_project = proxy.checkout_url(labels).is_some_and(|url| served(&url))
+            && !daemons::urls::has_primary_label(root);
+        if let Some(project) = proxy.project_url(labels)
+            && !takes_project
+        {
             miseprintln!("  project: {project}");
         }
     }

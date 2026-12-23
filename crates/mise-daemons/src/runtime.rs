@@ -1491,6 +1491,14 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
             crate::urls::REQUIRED_PITCHFORK
         ));
     }
+    if set.daemons.values().any(|d| {
+        d.table.get("proxy").and_then(toml::Value::as_str) == Some(crate::urls::APEX_LABEL)
+    }) {
+        header.push_str(&format!(
+            "# proxy = \"@\" needs pitchfork {}.\n",
+            crate::urls::APEX_PITCHFORK
+        ));
+    }
     for daemon in set.daemons.values() {
         header.push_str(&format!(
             "# {} from {}\n",

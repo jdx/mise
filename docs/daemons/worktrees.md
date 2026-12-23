@@ -515,6 +515,25 @@ client expects.
 `proxy = true` gives a preset a hostname, using the daemon's name as the label.
 The preset still exports no `<NAME>_URL`.
 
+`proxy = "@"` serves a daemon at its checkout's own address, without a daemon
+label. This suits an app's front door, or an app that reads a tenant from the
+first label of the hostname:
+
+```toml
+# https://shop.localhost, and https://shop-pr-42.shop.localhost in a worktree
+[daemons.web]
+run = "exec npm run dev"
+port = 3000
+proxy = "@"
+```
+
+`WEB_URL` is that address. With pitchfork's `proxy.wildcard` (on by default),
+names under it that no other daemon claims reach this daemon too, such as
+`acme.shop.localhost`. The daemon replaces pitchfork's page at that address, so
+`mise daemons urls` leaves that page out. One daemon per checkout can take the
+address; if two ask for it, neither gets a URL. It needs pitchfork 2.39.0 or
+later.
+
 `proxy_tls` sets what the proxy does with TLS. The default, `"terminate"`,
 serves HTTPS at the proxy and forwards plain HTTP to the daemon. Use
 `"passthrough"` when the daemon serves TLS itself and the connection should
@@ -583,14 +602,25 @@ worktree_label = "pr-42"
 ```
 
 mise reads the key from the same place, so the URL it exports and the hostname
-the proxy serves agree. Use `pitchfork.local.toml` and gitignore it: a tracked
-file is shared by every checkout, and each worktree needs a different label.
+the proxy serves agree.
+
+The primary checkout has no label of its own unless a pitchfork config file in
+it sets `primary_label`, which mise reads too (pitchfork 2.39.0 or later). With
+`primary_label = "main"`, its `api` daemon is at
+`https://api.main.shop.localhost` and a `proxy = "@"` daemon is at
+`https://main.shop.localhost`. Both keys can be
+[templates](https://pitchfork.jdx.dev/guides/port-management.html).
+
+Unless `worktree_label` is a template, set it in `pitchfork.local.toml` and
+gitignore it: a tracked file is shared by every checkout, and each worktree
+needs a different label.
 
 If the project sets no `[daemons_settings] namespace` and has no other
 pitchfork file, this file also changes the worktree's namespace from
 `<directory>-<hash>` to its directory name, as step 3 of
 [the namespace order](#namespaces) describes. Stop the worktree's daemons before
-you add it.
+you add it. The same goes for the primary checkout when you add its first
+pitchfork file to set `primary_label`.
 
 Labels are folded to lowercase letters, digits, and `-`. When two daemons,
 worktrees, or projects fold to the same hostname, pitchfork routes none of

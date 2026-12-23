@@ -588,12 +588,12 @@
       ]
     },
     "daemon_proxy": {
-      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.",
+      "description": "Hostname label the reverse proxy routes to this daemon, \"@\" to serve it at its checkout's own address, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout; \"@\" leaves out `<proxy>`, and needs pitchfork 2.39.0 or later.",
       "oneOf": [
         {
           "type": "string",
           "maxLength": 63,
-          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+          "pattern": "^(@|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$"
         },
         {
           "type": "boolean",

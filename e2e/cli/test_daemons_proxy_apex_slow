@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+# `proxy = "@"` serves a daemon at its checkout's own address, and the URL mise
+# prints must be the one pitchfork's proxy serves. Needs pitchfork 2.39.0.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  echo "Skipping: set MISE_TEST_PITCHFORK to pitchfork 2.39.0 or later"
+  exit 0
+fi
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pfc"
+export PITCHFORK_INTERVAL=500ms
+export PITCHFORK_PROXY_ENABLE=true
+export PITCHFORK_PROXY_HTTPS=false
+export PITCHFORK_PROXY_DNS=false
+export PITCHFORK_PROXY_SYNC_HOSTS=false
+export PITCHFORK_PROXY_AUTO_TRUST=false
+export PITCHFORK_PROXY_TLD=localhost
+PITCHFORK_PROXY_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+export PITCHFORK_PROXY_PORT
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+PITCHFORK_MISE_BIN="$(command -v mise)" pitchfork supervisor start
+
+mkdir shop
+cd shop
+git init -q
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.web]
+run = "exec python3 -m http.server $WEB_PORT --bind 127.0.0.1"
+port = { auto = true, base = 43200 }
+ready_cmd = "curl -fsS http://127.0.0.1:$WEB_PORT/proof"
+proxy = "@"
+TOML
+git add mise.toml
+git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
+git worktree add -qb feature ../feature
+
+serves() {
+  local host=$1 body=$2 status=000
+  local hostport="$host:$PITCHFORK_PROXY_PORT"
+  # A checkout registered a moment ago can take a second to be routable.
+  for _ in $(seq 20); do
+    status=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 30 --resolve "$hostport:127.0.0.1" "http://$hostport/proof") || status=000
+    [[ $status == 200 ]] && break
+    sleep 1
+  done
+  assert "echo $status" "200"
+  assert_contains "curl --noproxy '*' -fsS --max-time 30 --resolve '$hostport:127.0.0.1' 'http://$hostport/proof'" "$body"
+}
+
+for checkout in "$PWD" "$PWD/../feature"; do
+  (
+    cd "$checkout"
+    name=$(basename "$checkout")
+    printf '%s\n' "$name" >proof
+    mise daemons start web
+    host=shop.localhost
+    [[ $name == feature ]] && host=feature.shop.localhost
+    url="http://$host:$PITCHFORK_PROXY_PORT"
+    assert "mise env --json | jq -r .WEB_URL" "$url"
+    assert "mise daemons urls --json | jq -r '.[] | select(.name == \"web\") | .url'" "$url"
+    # The daemon stands where the checkout's page would be.
+    assert_not_contains "mise daemons urls" "project:"
+    serves "$host" "$name"
+    # Names under the address reach it too.
+    serves "acme.$host" "$name"
+  )
+done
+
+# pitchfork's `primary_label` moves the primary checkout's address, and mise
+# follows it.
+# The first pitchfork file changes the namespace, so stop the daemon before it.
+mise daemons stop web
+echo 'primary_label = "main"' >pitchfork.local.toml
+mise daemons start web
+assert "mise env --json | jq -r .WEB_URL" "http://main.shop.localhost:$PITCHFORK_PROXY_PORT"
+serves main.shop.localhost shop
+# The project's address is now free for pitchfork's project page.
+assert_contains "mise daemons urls" "project: http://shop.localhost:$PITCHFORK_PROXY_PORT"
+assert_not_contains "mise daemons urls" "stack:"
