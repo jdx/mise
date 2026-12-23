@@ -428,6 +428,7 @@ impl ToolsetBuilder {
                 .map(|tvl| tvl.requests.clone())
                 .unwrap_or_default();
             let apply_arg_options = |mut tvr: ToolRequest, arg: &ToolArg| {
+                tvr.reapply_alias_options();
                 if let Some(config_options) = configured_options_for_runtime_request(
                     ts.pre_env_requests.get(&arg.ba).unwrap_or(&configured),
                     &tvr,
