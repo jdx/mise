@@ -2561,6 +2561,39 @@ mod tests {
         assert!(layers[2].minimum_release_age_excludes.is_none());
     }
 
+    /// Idiomatic version file tools add up across files until one of them sets an empty set.
+    #[test]
+    fn test_merge_idiomatic_version_file_enable_tools() {
+        let layer = |tools: &[&str]| {
+            let mut layer = SettingsPartial::empty();
+            layer.idiomatic_version_file_enable_tools =
+                Some(tools.iter().map(|t| t.to_string()).collect());
+            layer
+        };
+        let merged = |mut layers: Vec<SettingsPartial>| {
+            merge_settings_file_layers(&mut layers);
+            layers.swap_remove(0).idiomatic_version_file_enable_tools
+        };
+
+        assert_eq!(
+            merged(vec![
+                layer(&["rust"]),
+                SettingsPartial::empty(),
+                layer(&["node", "ruby"]),
+            ]),
+            layer(&["node", "ruby", "rust"]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(
+            merged(vec![layer(&["rust"]), layer(&[]), layer(&["ruby"])]),
+            layer(&["rust"]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(
+            merged(vec![layer(&[]), layer(&["ruby"])]),
+            layer(&[]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(merged(vec![SettingsPartial::empty()]), None);
+    }
+
     /// `normalize_verbosity` is the whole answer to "what level is this run at", and it is now
     /// reached from two places -- the settings load and `cli_log_level`. Pin the precedence so the
     /// two cannot drift apart.
