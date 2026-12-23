@@ -43,7 +43,7 @@ mise dot origin --remove
 
 ## Subcommands
 
-- [`mise dotfiles origin set [FLAGS] <URL>`](/cli/dotfiles/origin/set.html)
+- [`mise dotfiles origin set [FLAGS] <GIT_URL|OWNER/REPO>`](/cli/dotfiles/origin/set.html)
 
 <!-- generated reference navigation -->
 

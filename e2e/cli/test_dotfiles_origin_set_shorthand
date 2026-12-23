@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# `origin set` takes `OWNER/REPO` for a GitHub repository, as `--adopt` does.
+require_cmd git
+
+# GitHub is stood in for by a local repository.
+origin="$PWD/setup.git"
+git init -q --bare -b main "$origin"
+git config --global url."file://$origin".insteadOf https://github.com/you/setup.git
+
+echo local >~/.native
+assert_succeed "mise dot track ~/.native"
+assert_succeed "mise dot origin set you/setup --sync manual --yes"
+assert_contains "mise dot origin" "https://github.com/you/setup.git (branch main)"
+
+# The full URL names the same connection.
+assert_succeed "mise dot origin set https://github.com/you/setup.git --sync fetch-only --yes"
+assert_contains "mise dot origin" "mode fetch-only"
+
+# Text that is neither a URL, a path, nor OWNER/REPO never reaches git.
+assert_fail "mise dot origin set github.com/you/setup --sync manual --yes" "expected a GitHub repository in OWNER/REPO form"
+assert_contains "mise dot origin" "https://github.com/you/setup.git (branch main)"

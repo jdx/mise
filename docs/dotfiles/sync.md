@@ -80,6 +80,14 @@ mise dot origin set https://github.com/you/setup.git --sync sync
 mise dot status
 ```
 
+For a GitHub repository, `OWNER/REPO` is short for
+`https://github.com/OWNER/REPO.git`, as in
+[`mise bootstrap --adopt`](/bootstrap/from-repository.html):
+
+```sh
+mise dot origin set you/setup --sync sync
+```
+
 Any Git URL works, including a self-hosted server:
 
 ```sh
