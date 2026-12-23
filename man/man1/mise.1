@@ -8560,10 +8560,11 @@ locked package. It checks the platforms `mise lock` would lock (see
 `\-\-platform`) and the scopes `locked_scopes` enforces. It runs offline
 and writes nothing: remote task and config includes are read from
 their cache. A task include that was never fetched is skipped with a
-warning, and a config include that was never fetched fails. Each
-platform entry lists the provenance type recorded when the lockfile
-was generated (such as `github\-attestations`), `checksum only`, or
-`none`. A locked install may check only the recorded checksum (see
+warning, as is every remote task include with `task.remote_no_cache`,
+and a config include that was never fetched fails. Each platform entry
+lists the provenance type recorded when the lockfile was generated
+(such as `github\-attestations`), `checksum only`, or `none`. A locked
+install may check only the recorded checksum (see
 `locked_verify_provenance`). Combine with `\-\-json` for one object per
 platform entry.
 .TP
