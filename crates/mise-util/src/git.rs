@@ -476,6 +476,13 @@ impl Git {
         Ok(tags.lines().map(str::to_string).collect())
     }
 
+    /// Fetches the tag `name` as the remote has it, in place of any local one.
+    pub fn fetch_tag(&self, name: &str) -> Result<()> {
+        let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
+        git_cmd_read!(&self.dir, "fetch", &self.remote_name(), &refspec)?;
+        Ok(())
+    }
+
     /// Points the tag `name` at HEAD, in place of any tag of that name.
     pub fn tag_head(&self, name: &str) -> Result<()> {
         let reference = format!("refs/tags/{name}");

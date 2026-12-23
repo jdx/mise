@@ -193,8 +193,16 @@ pub fn installed_commit(name: &str) -> Result<Option<String>> {
 pub fn tag_installed(name: &str, release: &Release) -> Result<()> {
     if let Some(git) = installed_clone(name)?
         && git.current_sha()?.eq_ignore_ascii_case(&release.commit)
+        && !git.tags_at_head()?.contains(&release.tag)
     {
-        git.tag_head(&release.tag)?;
+        // The remote's own tag if it can be had: git refuses to fetch an
+        // annotated tag over a lightweight stand-in.
+        if let Err(err) = git.fetch_tag(&release.tag) {
+            debug!("could not fetch tag {}: {err:#}", release.tag);
+        }
+        if !git.tags_at_head()?.contains(&release.tag) {
+            git.tag_head(&release.tag)?;
+        }
     }
     Ok(())
 }

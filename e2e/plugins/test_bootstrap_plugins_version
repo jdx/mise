@@ -48,6 +48,13 @@ assert_contains "cat mise.lock" 'tag = "tagged-v0.3.0"'
 assert_contains "cat mise.lock" "$(sha_of 0.3.0)"
 assert_succeed "mise bootstrap plugins status --missing"
 
+# The installed tag stays the remote's annotated one, so it can be fetched again.
+tag_type="git -C '$plugin' cat-file -t refs/tags/tagged-v0.3.0"
+assert "$tag_type" "tag"
+git -C "$plugin" tag -d tagged-v0.3.0
+mise bootstrap plugins apply
+assert "$tag_type" "tag"
+
 # A newer matching tag is outdated, and apply stays on the lock.
 release 0.3.1
 release 0.4.0
