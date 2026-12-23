@@ -483,15 +483,32 @@ pub fn redact_output_by_line(text: &str) -> String {
 
 fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
     let mut spans = redactor.match_spans(text.as_bytes());
-    spans.extend(url_credential_spans(text, true));
-    let mut offset = 0;
-    for line in text.split(['\n', '\r']) {
-        spans.extend(
-            url_credential_spans(line, false)
-                .into_iter()
-                .map(|(start, end)| (offset + start, offset + end)),
+    // A delimiter inside a registered secret does not end the URL credential
+    // around it. The mask keeps the length, so offsets stay the same. The text
+    // as written is read too, for a URL that is itself part of a secret.
+    let mut masked = text.to_string();
+    for &(start, end) in &spans {
+        let secret = text[start..end].replace(
+            |c: char| {
+                c.is_ascii_whitespace()
+                    || c.is_ascii_control()
+                    || matches!(c, '&' | '#' | '/' | '?' | '"' | '\'')
+            },
+            "x",
         );
-        offset += line.len() + 1;
+        masked.replace_range(start..end, &secret);
+    }
+    for text in [text, &masked] {
+        spans.extend(url_credential_spans(text, true));
+        let mut offset = 0;
+        for line in text.split(['\n', '\r']) {
+            spans.extend(
+                url_credential_spans(line, false)
+                    .into_iter()
+                    .map(|(start, end)| (offset + start, offset + end)),
+            );
+            offset += line.len() + 1;
+        }
     }
     replace_spans(text, spans)
 }
@@ -1105,6 +1122,21 @@ mod tests {
                 out,
                 "one\r\nfatal: 'https://host/r?[redacted]=[redacted]\nlast"
             );
+        }
+        // A delimiter in a secret does not end the credential around it, also
+        // when another secret spells the parameter's name.
+        for delimiter in ["&", "#", "/", "?", " ", "\"", "\n"] {
+            let secret = format!("a{delimiter}b");
+            let redactor = Redactor::new([secret.clone(), "token".to_string()]);
+            for url in [
+                format!("https://host/r?token=x{secret}TAIL"),
+                format!("https://u:x{secret}TAIL@host/r"),
+            ] {
+                let out = redact_output_by_line_with(&redactor, &format!("bad {url}\nlast"));
+                assert!(!out.contains("TAIL"), "{url}: {out}");
+                assert!(out.starts_with("bad https://"), "{url}: {out}");
+                assert!(out.ends_with("\nlast"), "{url}: {out}");
+            }
         }
         // A secret that spans lines.
         assert_eq!(redact("two\nlines", "a two\nlines b"), "a [redacted] b");
