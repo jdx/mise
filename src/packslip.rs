@@ -2106,30 +2106,42 @@ local __mise_status=0
   # before the script read last.
   {forget}
   local -a __mise_before __mise_names
-  local __mise_name
+  local __mise_name __mise_line __mise_source
   if [[ -n $__mise_script ]]; then
     # The names this script defines are found in a subshell that keeps only
     # the functions zsh has not loaded yet. Functions of those names in this
     # shell are set aside, to be put back when this script is forgotten.
-    # The script's own commands may fail there, where compdef is gone too.
+    # The script's own commands may fail there, where compdef is gone too,
+    # and what it prints is dropped so it is not read as a name.
+    # Each is listed with the file it came from, quoted to keep it on one line.
     __mise_names=(${{(f)"$({{
       for __mise_name in ${{(k)functions}}; do
         [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
       done
       {{
-        eval "$__mise_script"
+        eval "$__mise_script" >/dev/null
       }} always {{
         for __mise_name in ${{(k)functions}}; do
-          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name
+          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name$'\t'${{(q)functions_source[$__mise_name]-}}
         done
       }}
     }} 2>/dev/null)"}}) || :
     typeset -gA {shadowed}
-    for __mise_name in $__mise_names; do
-      if [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )); then
-        {shadowed}[$__mise_name]=${{functions[$__mise_name]}}
-        unfunction -- $__mise_name
+    for __mise_line in $__mise_names; do
+      __mise_name=${{__mise_line%%$'\t'*}} __mise_source=${{(Q)__mise_line#*$'\t'}}
+      [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )) || continue
+      # A function zsh loaded while the script ran, as _arguments, is the
+      # shell's own where both come from the same file, and stays. For one
+      # the shell has not loaded yet, a subshell loads it to see which.
+      if [[ $__mise_source == */"$__mise_name" ]]; then
+        if [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]]; then
+          [[ $__mise_source != "$(autoload +X -- $__mise_name 2>/dev/null; print -r -- ${{functions_source[$__mise_name]-}})" ]] || continue
+        else
+          [[ $__mise_source != "${{functions_source[$__mise_name]-}}" ]] || continue
+        fi
       fi
+      {shadowed}[$__mise_name]=${{functions[$__mise_name]}}
+      unfunction -- $__mise_name
     done
   fi
   # The functions the script defines are noted, to be removed with it.

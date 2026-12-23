@@ -25,6 +25,7 @@ use std::{
 };
 
 pub(crate) mod asdf_plugin;
+pub mod bootstrap_lock;
 pub mod core;
 pub(crate) mod mise_plugin_toml;
 pub(crate) mod packslip;
@@ -691,20 +692,27 @@ impl Display for PluginDrift {
 /// mismatch. A name in both tables is compared with `[bootstrap.plugins]`, so
 /// the two warnings can't undo each other.
 pub fn plugin_drift(config: &Config) -> Vec<PluginDrift> {
-    let mut entries: BTreeMap<String, (PluginTable, String)> = BTreeMap::new();
+    let mut entries: BTreeMap<String, (PluginTable, String, Option<String>)> = BTreeMap::new();
     for key in config.repo_urls.keys() {
         let (_, name) = PluginType::from_plugin_config(key);
         if let Some(url) = config.configured_plugin_url(name) {
-            entries.insert(name.to_string(), (PluginTable::Plugins, url));
+            entries.insert(name.to_string(), (PluginTable::Plugins, url, None));
         }
     }
-    for (name, url) in crate::system::plugins_from_config(config) {
-        entries.insert(name, (PluginTable::BootstrapPlugins, url));
+    for (name, (url, path)) in crate::system::plugin_declarations_from_config(config) {
+        let locked = match PluginPin::new(config, &name, &url, &path) {
+            Ok(pin) => pin.and_then(|pin| pin.locked),
+            Err(err) => {
+                warn_once!("{err:#}");
+                None
+            }
+        };
+        entries.insert(name, (PluginTable::BootstrapPlugins, url, locked));
     }
     entries
         .into_iter()
-        .filter_map(
-            |(name, (table, url))| match git_plugin_drift(&name, &url, table) {
+        .filter_map(|(name, (table, url, locked))| {
+            match git_plugin_drift(&name, &url, table, locked.as_deref()) {
                 Ok(reason) => reason.map(|reason| PluginDrift {
                     name,
                     table,
@@ -717,8 +725,8 @@ pub fn plugin_drift(config: &Config) -> Vec<PluginDrift> {
                     );
                     None
                 }
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -727,6 +735,8 @@ pub fn warn_plugin_drift(config: &Config) {
         warn!("{drift}");
     }
 }
+
+use bootstrap_lock::PluginPin;
 
 tokio::task_local! {
     static LOCKED_PLUGIN: PathBuf;
@@ -855,7 +865,12 @@ impl Drop for SetAsidePlugin {
     }
 }
 
-fn git_plugin_drift(name: &str, configured: &str, table: PluginTable) -> Result<Option<String>> {
+fn git_plugin_drift(
+    name: &str,
+    configured: &str,
+    table: PluginTable,
+    locked: Option<&str>,
+) -> Result<Option<String>> {
     if configured.starts_with("packslip:") || local_plugin_source_path(configured).is_some() {
         return Ok(None);
     }
@@ -914,6 +929,15 @@ fn git_plugin_drift(name: &str, configured: &str, table: PluginTable) -> Result<
     };
     let head = git.current_sha()?;
     let head_short = head.get(..7).unwrap_or(&head);
+    // A locked commit is the answer wherever the tag has moved to since.
+    if let Some(locked) = locked {
+        let locked_short = locked.get(..7).unwrap_or(locked);
+        return Ok((!head.eq_ignore_ascii_case(locked)).then(|| {
+            format!(
+                "is checked out at {head_short}, but mise.lock records {locked_short} for {git_ref}"
+            )
+        }));
+    }
     let name = git_ref.strip_prefix("refs/heads/").unwrap_or(&git_ref);
     if !git_ref.starts_with("refs/tags/") && git.current_branch()? == name {
         return Ok(None);

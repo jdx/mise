@@ -1851,6 +1851,7 @@ impl Bootstrap {
             executor: None,
             telemetry: None,
             task_history: None,
+            stop_after: Default::default(),
             secrets_denied: Some(crate::secrets::SecretsDenied::Bootstrap),
             cli_secrets: None,
             secrets: vec![],

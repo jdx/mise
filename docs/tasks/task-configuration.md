@@ -567,7 +567,7 @@ configured task. Matching depends on what the entry specifies:
 
 ### `daemons` <Badge type="warning" text="experimental" />
 
-- **Type**: `bool | string | string[]`
+- **Type**: `bool | string | table | (string | table)[]`
 
 [Project daemons](/daemons.html) that must be running and ready before the task
 runs. Requires pitchfork 2.25.0 or later.
@@ -576,6 +576,7 @@ runs. Requires pitchfork 2.25.0 or later.
 | ----------------------- | ------------------------------------------------ |
 | `"postgres"`            | One named daemon.                                |
 | `["postgres", "redis"]` | Each named daemon.                               |
+| `{ name, stop }`        | One named daemon, with options.                  |
 | `true`                  | All daemons in the task's project configuration. |
 | `false` or omitted      | No daemon requirement.                           |
 
@@ -591,6 +592,24 @@ run = "npm test"
 mise starts missing daemons and waits until they are ready before the task
 runs. They keep running afterwards; stop them with
 [`mise daemons stop`](/cli/daemons/stop.html).
+
+A table entry with `stop = "after"` instead stops the daemon when the run ends,
+if the run started it. It can stand alone or sit in a list with names:
+
+```mise-toml
+[daemons]
+postgres = "18"
+
+[daemons.api]
+run = "cargo run --bin api-server"
+
+[tasks."test:api"]
+daemons = [{ name = "api", stop = "after" }, "postgres"]
+run = "cargo test --test api"
+```
+
+See [Stop a daemon after the run](/daemons.html#stop-after-the-run) for when the
+daemon is left running.
 
 Names must match `[daemons]` entries in the task's own project configuration
 hierarchy, including inherited declarations. In a monorepo, a dependency task
