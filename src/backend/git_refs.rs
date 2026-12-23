@@ -28,22 +28,24 @@ pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
 /// `npm:github:o/r#<commit>`, or `pypi:git+https://host/o/r@<commit>`. What follows the `#` of a
 /// `pypi:` or `pipx:` source is no ref.
 pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
-    let git_ref = if let Some(name) = tool.strip_prefix("npm:") {
-        super::npm::is_git_spec(name)
-            .then(|| name.split_once('#'))
-            .flatten()
-            .map(|(_, fragment)| fragment.to_string())
-    } else {
-        tool.strip_prefix("pypi:")
-            .or_else(|| tool.strip_prefix("pipx:"))
-            .and_then(super::pipx::fetched_url)
-            .and_then(|url| {
-                let (_, repo) = url.rsplit_once('/')?;
-                let (_, git_ref) = repo.split_once('@')?;
-                Some(git_ref.trim_end_matches(".git").to_string())
+    if let Some(name) = tool.strip_prefix("npm:") {
+        return super::npm::is_git_spec(name)
+            && name
+                .split_once('#')
+                .is_some_and(|(_, git_ref)| may_be_unpublished_commit(git_ref));
+    }
+    tool.strip_prefix("pypi:")
+        .or_else(|| tool.strip_prefix("pipx:"))
+        .and_then(super::pipx::fetched_url)
+        .is_some_and(|url| {
+            // An `@` before the path ends the user name. A ref may hold slashes itself.
+            let url = url.split_once("://").map_or(&*url, |(_, rest)| rest);
+            url.split_once('/').is_some_and(|(_, path)| {
+                path.split('@')
+                    .skip(1)
+                    .any(|git_ref| may_be_unpublished_commit(git_ref.trim_end_matches(".git")))
             })
-    };
-    git_ref.is_some_and(|git_ref| may_be_unpublished_commit(&git_ref))
+        })
 }
 
 /// The backends that the user's environment, aliases and installs give the name `tool`.
@@ -177,6 +179,11 @@ mod tests {
             "npm:github:o/r#commit=5a457dc2a9",
             "pypi:git+https://github.com/o/r@5a457dc2a9",
             "pipx:git+https://github.com/o/r@5a457dc2a9.git#egg=r",
+            "pypi:git+https://github.com/o/r.git@refs/pull/1/head",
+            "pypi:git+https://github.com/o/r.git@pull/1/head#subdirectory=cli",
+            "pypi:git+ssh://git@github.com/o/r.git@refs/pull/1/head",
+            "pypi:git+https://github.com/o/r.git@v1@refs/pull/1/head",
+            "pipx:o/r@refs/pull/1/head",
         ] {
             assert!(key_names_unpublished_commit(tool), "{tool}");
         }
@@ -187,6 +194,8 @@ mod tests {
             "npm:github:o/r#semver:^1.0.0",
             "pypi:git+https://github.com/o/r#subdirectory=cli",
             "pypi:git+https://github.com/o/r@v1.0.0",
+            "pypi:git+https://github.com/o/r.git@feature/x",
+            "pypi:git+https://github.com/o/r.git@refs/tags/v1.0.0",
             "pypi:git+ssh://git@github.com/o/r.git",
             "pipx:o/r#egg=deadbeef",
         ] {

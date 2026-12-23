@@ -101,3 +101,9 @@ for key in pipx:o/r pypi:git+https://github.com/o/r.git; do
   printf '[tools]\n"%s" = "v1"\n' "$key" >python/mise.toml
   assert_succeed "cd python && mise ls"
 done
+
+# a ref in the tool's name, which `latest` installs, whatever the lockfile says
+key=pypi:git+https://github.com/o/r.git@refs/pull/1/head
+printf '[tools]\n"%s" = "latest"\n' "$key" >python/mise.toml
+printf '[[tools."%s"]]\nversion = "latest"\nbackend = "%s"\n' "$key" "$key" >python/mise.lock
+assert_fail_contains "cd python && mise ls 2>&1" "not trusted"
