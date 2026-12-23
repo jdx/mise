@@ -380,6 +380,11 @@ cat >eager-1.0.0/bin/eager <<'EOF'
 cat <<'SCRIPT'
 _eager() { print -r -- completed; }
 core_helper
+source "$FIXTURE_ROOT/eager-vendor/sourced_helper"
+sourced_helper
+fpath=("$FIXTURE_ROOT/eager-vendor" $fpath)
+autoload -Uz added_helper
+added_helper
 compdef _eager eager
 SCRIPT
 EOF
@@ -393,19 +398,33 @@ cat >eager-project/mise.toml <<'EOF'
 eager = { run = "eager completion {shell}", shells = ["zsh"] }
 EOF
 echo 'print -r -- helped' >zsh-functions/core_helper
+# The script's own helpers win over ones the shell already has, though each
+# comes from a file of its name.
+mkdir eager-vendor
+echo '(( $+functions[sourced_helper] )) || sourced_helper() { print -r -- sourced; }' >eager-vendor/sourced_helper
+echo 'print -r -- added' >eager-vendor/added_helper
 zsh -f <<'ZSH' >zsh-eager.out
 set -eu
 cd "$FIXTURE_ROOT/eager-project"
 fpath=("$FIXTURE_ROOT/zsh-functions" $fpath)
 autoload -Uz compinit core_helper
+sourced_helper() { print -r -- stale; }
+added_helper() { print -r -- stale; }
 compinit -i -D
 typeset -A compstate
 compstate[nmatches]=0
 eval "$(mise activate zsh)"
 eval "$(mise hook-env -s zsh --force)"
 _eager
+_eager
 ZSH
 assert "cat zsh-eager.out" "helped
+sourced
+added
+completed
+helped
+sourced
+added
 completed"
 
 if command -v fish >/dev/null; then
