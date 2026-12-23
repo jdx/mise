@@ -23,12 +23,13 @@ use mise_util::file::display_path;
 /// to a local repository is saved as an absolute one.
 pub fn absolute_local_path(url: &str) -> Result<String> {
     let path = std::path::Path::new(url);
-    // to git, a `:` before the first `/` makes it a URL or `host:path`
+    // to git, a `:` before the first `/` makes it a URL or `host:path`, and a
+    // leading `~` is a home directory
     let remote = url
         .split('/')
         .next()
         .is_some_and(|first| first.contains(':'));
-    if remote || path.is_absolute() || !path.exists() {
+    if remote || url.starts_with('~') || path.is_absolute() || !path.exists() {
         return Ok(url.to_string());
     }
     std::path::absolute(path)?
@@ -37,11 +38,38 @@ pub fn absolute_local_path(url: &str) -> Result<String> {
         .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
 }
 
-/// Whether the saved origin `stored` names `url`. An older mise saved a
-/// relative path as typed. The deadline for reading those is
-/// `relative-origin-path` in mise's `src/migrate.rs`.
-pub(super) fn is_saved_as(stored: &str, url: &str) -> Result<bool> {
+/// Whether the saved origin `stored` may name `url`. An older mise saved a
+/// relative path as typed, without the directory it was typed in, so when the
+/// two differ only [`holds_synced_history`] says whether they are one
+/// repository. The deadline for reading those paths is `relative-origin-path`
+/// in mise's `src/migrate.rs`.
+pub(super) fn may_be_saved_as(stored: &str, url: &str) -> Result<bool> {
     Ok(absolute_local_path(stored)? == url)
+}
+
+/// Whether `branch` of the repository at `url` holds the commit `store` last
+/// fetched from its connection. Fetches over [`UPSTREAM_REF`]: the caller
+/// restores it, or passes a preview store.
+pub(super) fn holds_synced_history(store: &Store, url: &str, branch: &str) -> Result<bool> {
+    let repo = store
+        .repo()
+        .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
+    let Some(synced) = repo.ref_oid(UPSTREAM_REF)? else {
+        return Ok(false);
+    };
+    // as a ref, so a fetch that converts the object format converts it too
+    let previous = repo.ref_oid(PREVIOUS_UPSTREAM_REF)?;
+    repo.update_ref(PREVIOUS_UPSTREAM_REF, &synced, previous.as_deref())?;
+    if !crate::history::convert::fetch(store, &Remote::new(repo, url), branch, false)? {
+        return Ok(false);
+    }
+    let (Some(synced), Some(fetched)) = (
+        repo.ref_oid(PREVIOUS_UPSTREAM_REF)?,
+        repo.ref_oid(UPSTREAM_REF)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(repo.merge_bases(&synced, &fetched)?.contains(&synced))
 }
 
 pub struct SetOptions {
@@ -129,9 +157,12 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let same_url = match &status_before.origin_url {
-        Some(stored) => is_saved_as(stored, &opts.url)?,
-        None => false,
+    let same_url = match (&status_before.origin_url, &status_before.origin_branch) {
+        (Some(stored), _) if *stored == opts.url => true,
+        (Some(stored), Some(branch)) => {
+            may_be_saved_as(stored, &opts.url)? && holds_synced_history(store, &opts.url, branch)?
+        }
+        _ => false,
     };
     let connected = (!status_before.disconnected && same_url)
         .then_some(status_before.origin_branch.as_deref())

@@ -284,14 +284,26 @@ fn refuse_other_connection(store: &Store, origin: &str, branch: &str) -> Result<
     let status = run::read_status(store.state_dir())?;
     if let Some(url) = &status.origin_url
         && !status.disconnected
-        && (!super::origin::is_saved_as(url, origin)?
-            || status.origin_branch.as_deref() != Some(branch))
+        && (status.origin_branch.as_deref() != Some(branch)
+            || !is_connected_to(store, url, origin, branch)?)
     {
         bail!(
             "this machine is connected to {url}; `mise dot origin --remove` disconnects it, or `mise dot origin set {origin}` moves it"
         );
     }
     Ok(())
+}
+
+/// Whether the saved origin `stored` is the repository at `origin`.
+fn is_connected_to(store: &Store, stored: &str, origin: &str, branch: &str) -> Result<bool> {
+    if stored == origin {
+        return Ok(true);
+    }
+    if !super::origin::may_be_saved_as(stored, origin)? {
+        return Ok(false);
+    }
+    let (_preview_dir, preview) = preview_store(store)?;
+    super::origin::holds_synced_history(&preview, origin, branch)
 }
 
 /// Fetches the branch into the store and says what the repository is. A

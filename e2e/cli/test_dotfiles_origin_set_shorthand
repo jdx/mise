@@ -32,6 +32,11 @@ assert_succeed "cd elsewhere && mise dot sync"
 git init -q --bare -b main backups/setup
 assert_succeed "mise dot origin set ./backups/setup --sync manual --yes"
 assert_succeed "mise dot sync"
+# a copy taken now misses what is synced later
+git clone -q --bare backups/setup older.git
+echo more >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
 sync_state="$(find "$HOME" -name sync.json)"
 save_relative() {
   sed -i.bak "s|$PWD/backups/setup|backups/setup|" "$sync_state" ~/.config/mise/config.local.toml
@@ -45,6 +50,19 @@ assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
 save_relative
 assert_succeed "mise bootstrap --adopt ./backups/setup --yes"
 assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
+
+# The saved path says nothing about its directory: a repository found at it
+# from elsewhere that lacks the synced history is another one.
+save_relative
+mkdir -p other/backups
+cp -R older.git other/backups/setup
+assert_fail "cd other && mise bootstrap --adopt ./backups/setup --yes" "this machine is connected to backups/setup"
+
+# `~` is Git's home directory, whatever is below the current one.
+git init -q --bare -b main "$HOME/home.git"
+mkdir -p './~/home.git'
+assert_succeed "mise dot origin set '~/home.git' --sync manual --yes"
+assert_contains "mise dot origin" "~/home.git (branch main)"
 
 # A `:` after a `/` is part of a path, not a `host:path` address.
 git init -q --bare -b main "$PWD/re:po.git"
