@@ -141,6 +141,9 @@ struct OpenKey {
     toolset: Option<PathBuf>,
     /// the task's `mise_env`, which selects that hierarchy's files
     mise_env: Option<String>,
+    /// the directory that task's env is read from, `None` for the current project's: tasks
+    /// of one config file differ in it by where they run
+    env_dir: Option<PathBuf>,
     /// that task's own `tools`, which its source's environment can depend on
     tools: Option<String>,
 }
@@ -628,6 +631,13 @@ impl SecretBroker {
         } else {
             TaskContextBuilder::redirected_env(config, task).await?
         };
+        let env_dir = match own_config {
+            true => {
+                let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
+                Box::pin(TaskContextBuilder::source_env_dir(config, task, task_cf)).await?
+            }
+            false => None,
+        };
         let key = OpenKey {
             root: selected.root.clone(),
             profile: selected.profile.clone(),
@@ -636,6 +646,7 @@ impl SecretBroker {
                 .flatten()
                 .or_else(|| redirected.as_ref().map(|(dir, _)| dir.clone())),
             mise_env: task.mise_env().map(String::from),
+            env_dir,
             tools: own_config.then(|| format!("{:?}", task.tools)),
         };
         let cell = self.opened.entry(key).or_default().clone();

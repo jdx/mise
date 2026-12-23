@@ -581,6 +581,30 @@ impl TaskContextBuilder {
         Ok(entries)
     }
 
+    /// The directory [`Self::task_config_files`] reads for a task, without loading it; `None`
+    /// for a task that takes the current project's env. It tells apart the secrets sources of
+    /// tasks that share a config file but not an env.
+    pub(crate) async fn source_env_dir(
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+    ) -> Result<Option<PathBuf>> {
+        if task.mise_env().is_some() {
+            return Box::pin(Self::env_dir(config, task)).await;
+        }
+        let Some(task_cf) = task_cf else {
+            return Ok(None);
+        };
+        let takes_current_env = if task_cf.project_root() != config.project_root {
+            Box::pin(Self::takes_current_env(config, task)).await?
+        } else {
+            Box::pin(Self::main_checkout_root(config, task))
+                .await?
+                .is_none()
+        };
+        Ok((!takes_current_env).then(|| Self::hierarchy_dir(task, task_cf).to_path_buf()))
+    }
+
     /// The config hierarchy of a monorepo task's own directory, or `None` when the task runs
     /// in the current project. This is what task `[env]` is resolved from, and where the
     /// task's secrets source is selected.
@@ -590,34 +614,18 @@ impl TaskContextBuilder {
         task: &Task,
         task_cf: Option<&Arc<dyn ConfigFile>>,
     ) -> Result<Option<crate::config::ConfigMap>> {
-        if task.mise_env().is_some() {
-            return Ok(match Box::pin(Self::env_dir(config, task)).await? {
-                Some(dir) => Some(Box::pin(Self::load_hierarchy(config, task, &dir)).await?),
-                None => None,
-            });
-        }
-        let Some(task_cf) = task_cf else {
+        let Some(task_dir) = Box::pin(Self::source_env_dir(config, task, task_cf)).await? else {
             return Ok(None);
         };
-        let is_monorepo_task = task_cf.project_root() != config.project_root;
-        let takes_current_env = if is_monorepo_task {
-            Box::pin(Self::takes_current_env(config, task)).await?
-        } else {
-            Self::main_checkout_root(config, task).await?.is_none()
-        };
-        if takes_current_env {
-            return Ok(None);
-        }
-        let task_dir = Self::hierarchy_dir(task, task_cf);
 
         trace!(
-            "Loading config hierarchy for monorepo task {} from {}",
+            "Loading config hierarchy for task {} from {}",
             task.name,
             task_dir.display()
         );
 
         Ok(Some(
-            Box::pin(Self::load_hierarchy(config, task, task_dir)).await?,
+            Box::pin(Self::load_hierarchy(config, task, &task_dir)).await?,
         ))
     }
 
