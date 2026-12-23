@@ -7,6 +7,7 @@ mod foreground;
 pub use foreground::ForegroundWatch;
 mod resource_usage;
 
+use crate::output::write_line;
 pub use resource_usage::{ResourceUsage, UsageRecorder};
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -3580,9 +3581,9 @@ impl<'a> CmdLineRunner<'a> {
         } else {
             let mut stdout = std::io::stdout().lock();
             let _ = if console::colors_enabled() {
-                writeln!(stdout, "{line}\x1b[0m")
+                write_line(&mut stdout, format_args!("{line}\x1b[0m"))
             } else {
-                writeln!(stdout, "{line}")
+                write_line(&mut stdout, format_args!("{line}"))
             };
         }
     }
@@ -3606,7 +3607,7 @@ impl<'a> CmdLineRunner<'a> {
                 }
             } else {
                 let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{line}");
+                let _ = write_line(&mut stdout, format_args!("{line}"));
             }
             return;
         }
@@ -3622,9 +3623,9 @@ impl<'a> CmdLineRunner<'a> {
             None => {
                 let mut stderr = std::io::stderr().lock();
                 let _ = if console::colors_enabled_stderr() {
-                    writeln!(stderr, "{line}\x1b[0m")
+                    write_line(&mut stderr, format_args!("{line}\x1b[0m"))
                 } else {
-                    writeln!(stderr, "{line}")
+                    write_line(&mut stderr, format_args!("{line}"))
                 };
             }
         }

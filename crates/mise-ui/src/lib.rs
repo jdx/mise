@@ -1,9 +1,9 @@
 /// Like `eprintln!`, but ignores write failures instead of panicking when
 /// stderr is unwritable (e.g. the process that spawned mise closed its end
-/// of the pipe).
+/// of the pipe). The line is written whole; see [`mise_util::output::write_line`].
 macro_rules! safe_eprintln {
     ($($arg:tt)*) => {{
-        let _ = calm_io::stderrln!($($arg)*);
+        let _ = mise_util::output::write_line(&mut std::io::stderr().lock(), format_args!($($arg)*));
     }};
 }
 
