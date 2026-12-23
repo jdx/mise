@@ -25,22 +25,24 @@ const CONFIG_VERSION: &str = "1";
 struct RustupSettings {
     version: String,
     profile: Option<String>,
-    default_host_triple: Option<String>,
+    /// `default_host_triple` before rustup 1.29.1.
+    #[serde(alias = "default_host_triple")]
+    default_host_tuple: Option<String>,
     default_toolchain: Option<String>,
 }
 
 /// A toolchain's `multirust-config.toml`, rustup's record of what it installed.
+/// rustup rejects one without these fields.
 #[derive(Deserialize)]
 struct ToolchainConfig {
     config_version: String,
-    #[serde(default)]
     components: Vec<ConfiguredComponent>,
 }
 
 #[derive(Deserialize)]
 struct ConfiguredComponent {
     pkg: String,
-    target: Option<String>,
+    target: String,
 }
 
 pub(super) struct Toolchain {
@@ -112,9 +114,9 @@ fn configured_components(rustlib: &Path) -> Option<BTreeSet<String>> {
     }
     let names = config.components.into_iter().map(|component| {
         // `*` marks a component that is not for any one target, such as `rust-src`.
-        match component.target {
-            Some(target) if target != "*" => format!("{}-{target}", component.pkg),
-            _ => component.pkg,
+        match component.target.as_str() {
+            "*" => component.pkg,
+            target => format!("{}-{target}", component.pkg),
         }
     });
     Some(names.collect())
@@ -126,7 +128,7 @@ fn toolchain_dir(
     settings: &RustupSettings,
     host: &str,
 ) -> Option<PathBuf> {
-    let configured = settings.default_host_triple.as_deref();
+    let configured = settings.default_host_tuple.as_deref();
     let carries = |name: &str, host: &str| {
         name.strip_suffix(host)
             .is_some_and(|channel| channel.ends_with('-'))
@@ -185,10 +187,13 @@ mod tests {
         .unwrap();
         fs::write(rustlib.join("components"), components.join("\n")).unwrap();
         // A whole name as `pkg` spells the same component as `pkg` and `target`.
-        let config: String = components
+        let mut config: String = components
             .iter()
-            .map(|component| format!("[[components]]\npkg = \"{component}\"\n"))
+            .map(|component| format!("[[components]]\npkg = \"{component}\"\ntarget = \"*\"\n"))
             .collect();
+        if config.is_empty() {
+            config = "components = []\n".to_string();
+        }
         write_config(
             home,
             toolchain,
@@ -232,15 +237,17 @@ mod tests {
 
     #[test]
     fn defaults_to_the_default_profile_and_the_configured_host() {
-        let home = rustup_home(
-            "version = \"12\"\ndefault_host_triple = \"aarch64-apple-darwin\"\n",
-            "1.99.0-aarch64-apple-darwin",
-            &["rust-src"],
-        );
-        add_toolchain(home.path(), &format!("1.99.0-{HOST}"), &[]);
-        let toolchain = read(home.path(), "1.99.0", HOST).unwrap();
-        assert_eq!(toolchain.profile, "default");
-        assert!(toolchain.components.contains("rust-src"));
+        for key in ["default_host_tuple", "default_host_triple"] {
+            let home = rustup_home(
+                &format!("version = \"12\"\n{key} = \"aarch64-apple-darwin\"\n"),
+                "1.99.0-aarch64-apple-darwin",
+                &["rust-src"],
+            );
+            add_toolchain(home.path(), &format!("1.99.0-{HOST}"), &[]);
+            let toolchain = read(home.path(), "1.99.0", HOST).unwrap();
+            assert_eq!(toolchain.profile, "default");
+            assert!(toolchain.components.contains("rust-src"));
+        }
     }
 
     #[test]
@@ -270,7 +277,11 @@ mod tests {
             BTreeSet::from([format!("rustc-{HOST}"), "rust-src".into()])
         );
 
-        write_config(home.path(), &name, "config_version = \"2\"\n");
+        write_config(
+            home.path(),
+            &name,
+            "config_version = \"2\"\ncomponents = []\n",
+        );
         assert!(read(home.path(), "stable", HOST).is_none());
         fs::remove_file(
             home.path()
@@ -285,6 +296,10 @@ mod tests {
     #[test]
     fn leaves_anything_unclear_to_rustup() {
         let name = format!("stable-{HOST}");
+        // What each case below spoils is otherwise readable.
+        let intact = rustup_home(SETTINGS, &name, &[]);
+        assert!(read(intact.path(), "stable", HOST).is_some());
+
         let newer_layout = rustup_home("version = \"13\"\n", &name, &[]);
         assert!(read(newer_layout.path(), "stable", HOST).is_none());
 
@@ -331,6 +346,15 @@ mod tests {
                 manifest,
             )
             .unwrap();
+            assert!(read(damaged.path(), "stable", HOST).is_none());
+        }
+
+        for config in [
+            "config_version = \"1\"\n",
+            "config_version = \"1\"\n[[components]]\npkg = \"rust-src\"\n",
+        ] {
+            let damaged = rustup_home(SETTINGS, &name, &["rust-src"]);
+            write_config(damaged.path(), &name, config);
             assert!(read(damaged.path(), "stable", HOST).is_none());
         }
 

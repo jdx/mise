@@ -15,7 +15,7 @@ rustlib="$MISE_RUSTUP_HOME/toolchains/1.81.0-$host/lib/rustlib"
 mkdir -p "$rustlib" "$MISE_CARGO_HOME/bin"
 cat >"$MISE_RUSTUP_HOME/settings.toml" <<EOF2
 version = "12"
-default_host_triple = "$host"
+default_host_tuple = "$host"
 profile = "minimal"
 EOF2
 printf 3 >"$rustlib/rust-installer-version"
@@ -25,7 +25,7 @@ printf '%s\n' "cargo-$host" "rust-std-$host" "rustc-$host" \
 {
   echo 'config_version = "1"'
   while read -r component; do
-    printf '[[components]]\npkg = "%s"\n' "$component"
+    printf '[[components]]\npkg = "%s"\ntarget = "*"\n' "$component"
   done <"$rustlib/components"
 } >"$rustlib/multirust-config.toml"
 
