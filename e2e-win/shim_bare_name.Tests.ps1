@@ -30,6 +30,9 @@ node = "e2e-barename"
     }
 
     AfterAll {
+        # First, so the `mise` below is not the copy the hardlink case put on PATH: reshim would
+        # point the shims at it, and it goes away with TestDrive.
+        $env:PATH = $script:OriginalPath
         # `Remove-Item` for an unset variable: `$null` would leave it present and empty.
         if ($null -ne $script:OriginalShimMode) {
             $env:MISE_WINDOWS_SHIM_MODE = $script:OriginalShimMode
@@ -39,7 +42,6 @@ node = "e2e-barename"
         mise uninstall node@e2e-barename | Out-Null
         mise reshim --force | Out-Null
         Set-Location $script:OriginalDir
-        $env:PATH = $script:OriginalPath
         if ($null -ne $script:OriginalTrusted) {
             $env:MISE_TRUSTED_CONFIG_PATHS = $script:OriginalTrusted
         } else {
