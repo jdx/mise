@@ -1,5 +1,7 @@
 use super::*;
 use crate::cursor::{AddButtonKind, CursorTarget};
+use crate::picker::{PickerItem, PickerState};
+use crate::render::PickerKind;
 use console::Key;
 
 /// Run "Load .env" on the `[env]` section of `editor`, entering `file`.
@@ -99,34 +101,95 @@ fn save_writes_to_the_file_the_check_approved() {
     assert!(!path.exists());
 }
 
-#[test]
-fn preferred_precision_does_not_depend_on_choices_left_out() {
-    let choices = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
-    // `20260901` is not offered here, so the full version moves to its place
-    let filtered = choices(&["latest", "20260901.1", "other..."]);
-    let all = choices(&["latest", "24", "24.4", "24.4.1", "other..."]);
+/// Offers no choice `20260901` for the tool `filtered`, so its full version moves up one place.
+struct Versions;
 
-    let mut editor = InteractiveConfig::new(PathBuf::from("mise.toml"));
-    editor.doc = TomlDocument::parse("[tools]\na = \"latest\"\n").unwrap();
+#[async_trait::async_trait]
+impl VersionProvider for Versions {
+    async fn latest_version(&self, tool: &str) -> Option<String> {
+        let version = match tool {
+            "filtered" => "20260901.1",
+            _ => "24.4.1",
+        };
+        Some(version.to_string())
+    }
+
+    fn offers(&self, tool: &str, choice: &str) -> bool {
+        (tool, choice) != ("filtered", "20260901")
+    }
+}
+
+/// An editor whose `[tools]` holds `filtered = "latest"`, and the index of that section.
+fn editor_with_versions() -> (InteractiveConfig, usize) {
+    let mut editor = InteractiveConfig::new(PathBuf::from("mise.toml"))
+        .with_version_provider(Box::new(Versions));
+    editor.doc = TomlDocument::parse("[tools]\nfiltered = \"latest\"\n").unwrap();
     let tools = editor
         .doc
         .sections
         .iter()
         .position(|s| s.name == "tools")
         .unwrap();
-    assert_eq!(editor.preferred_choice(&all), 0);
+    editor.doc.sections[tools].expanded = true;
+    (editor, tools)
+}
 
-    let mut select =
-        crate::render::VersionSelectState::new("a".to_string(), filtered.clone(), tools, 0);
-    select.selected = 1;
-    editor.mode = Mode::VersionSelect(select);
-    editor.handle_version_select_key(Key::Enter).unwrap();
-    assert!(editor.doc.to_toml().contains("a = \"20260901.1\""));
-    assert_eq!(all[editor.preferred_choice(&all)], "24.4");
+/// Adds `tool` through the tool picker, which opens its version choices.
+async fn pick_tool(editor: &mut InteractiveConfig, tools: usize, tool: &str) {
+    let picker = PickerState::new(vec![PickerItem::new(tool)]);
+    editor.mode = Mode::Picker(PickerKind::Tool(tools), Box::new(picker));
+    editor.handle_picker_key(Key::Enter).await.unwrap();
+}
 
-    // a precision that is left out leads to the next one, not to `latest` or the custom entry
-    editor.preferred_specificity = 1;
-    assert_eq!(filtered[editor.preferred_choice(&filtered)], "20260901.1");
-    editor.preferred_specificity = 9;
-    assert_eq!(all[editor.preferred_choice(&all)], "24.4.1");
+/// The version choice that is selected.
+fn selected_version(editor: &InteractiveConfig) -> &str {
+    match &editor.mode {
+        Mode::VersionSelect(select) => select.current(),
+        _ => panic!("no version choices are open"),
+    }
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn a_version_confirmed_for_an_existing_tool_sets_the_precision_for_the_next() {
+    block_on(async {
+        let (mut editor, tools) = editor_with_versions();
+        editor
+            .cursor
+            .goto(&editor.doc, &CursorTarget::Entry(tools, 0));
+        editor.handle_enter().await.unwrap();
+        assert_eq!(selected_version(&editor), "latest");
+        editor.handle_version_select_key(Key::ArrowRight).unwrap();
+        assert_eq!(selected_version(&editor), "20260901.1");
+        editor.handle_version_select_key(Key::Enter).unwrap();
+
+        pick_tool(&mut editor, tools, "other").await;
+        assert_eq!(selected_version(&editor), "24.4");
+    });
+}
+
+#[test]
+fn a_version_confirmed_for_an_added_tool_sets_the_precision_for_the_next() {
+    block_on(async {
+        let (mut editor, tools) = editor_with_versions();
+        editor.preferred_specificity = 1;
+        pick_tool(&mut editor, tools, "filtered").await;
+        // `20260901` is left out: the next more precise choice, not `latest`
+        assert_eq!(selected_version(&editor), "20260901.1");
+        editor.handle_version_select_key(Key::Enter).unwrap();
+
+        pick_tool(&mut editor, tools, "other").await;
+        assert_eq!(selected_version(&editor), "24.4");
+
+        // more precise than any version: the full one, not the custom entry
+        editor.preferred_specificity = 9;
+        pick_tool(&mut editor, tools, "other").await;
+        assert_eq!(selected_version(&editor), "24.4.1");
+    });
 }
