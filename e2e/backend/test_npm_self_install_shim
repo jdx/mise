@@ -67,3 +67,35 @@ export OUTSIDE_PNPM_VERSION=11.0.0
 run_with_timeout 180 mise install -f npm:pnpm@10.34.5
 # Run the installed copy by its path: `_.path` puts the outside one ahead of it.
 assert "\"$(mise where npm:pnpm@10.34.5)/bin/pnpm\" --version" "10.34.5"
+
+# npm installing itself runs the npm found outside mise, not a shim of it that comes first
+# in a shared directory. With another version installed, that shim would install the
+# requested one, and so wait on the lock this install holds.
+node_bin="$(mise where node@22)/bin"
+MISE_NPM_PACKAGE_MANAGER=aube run_with_timeout 180 mise install npm:npm@10.8.0
+export MISE_NPM_PACKAGE_MANAGER=npm REAL_NPM="$node_bin/npm"
+mkdir -p "$HOME/shared-bin" "$HOME/outside-npm"
+ln -sf "$(command -v mise)" "$HOME/shared-bin/npm"
+cat >"$HOME/outside-npm/npm" <<'EOF'
+#!/bin/sh
+case "$1" in
+--version) echo 10.0.0 ;;
+install)
+	echo "outside-mise npm ran: install" >&2
+	exit 1
+	;;
+*) exec "$REAL_NPM" "$@" ;;
+esac
+EOF
+chmod +x "$HOME/outside-npm/npm"
+cat >mise.toml <<EOF
+[tools]
+"npm:npm" = "10.9.0"
+EOF
+
+# With node disabled, no tool mise manages supplies npm.
+status=0
+output="$(PATH="$HOME/shared-bin:$HOME/outside-npm:$node_bin:$PATH" MISE_DISABLE_TOOLS=node run_with_timeout 180 mise install -f npm:npm@10.9.0 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside npm to fail the install, got $status: $output"
+export output
+assert_contains 'echo "$output"' "outside-mise npm ran: install"
