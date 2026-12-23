@@ -288,6 +288,12 @@ impl TaskEnvironments {
         }
     }
 
+    /// The auto platform environments these leave unnamed, least specific first. Not
+    /// [`AUTO_ENV_NAMES`], which leaves out what the invocation names.
+    pub(crate) fn auto_names(&self) -> &[String] {
+        &self.with_auto[..self.with_auto.len() - self.names.len()]
+    }
+
     /// Set the `mise_env` template variable to these environments.
     pub(crate) fn apply_to(&self, tera_ctx: &mut tera::Context) {
         if self.names.is_empty() {

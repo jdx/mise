@@ -429,7 +429,7 @@ impl Task {
             || self
                 .daemons
                 .as_ref()
-                .is_some_and(|d| d.names().iter().any(|n| tera_template_has_usage_ref(n)))
+                .is_some_and(|d| d.names().any(tera_template_has_usage_ref))
     }
 
     pub async fn render_runtime_templates_with_usage(
@@ -572,7 +572,7 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
 }
 
 fn daemons_have_template(daemons: Option<&TaskDaemons>) -> bool {
-    daemons.is_some_and(|d| d.names().iter().any(|n| contains_template_syntax(n)))
+    daemons.is_some_and(|d| d.names().any(contains_template_syntax))
 }
 
 /// Render the daemon names a task requires. `skip_usage` defers a name holding

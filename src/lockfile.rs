@@ -1,3 +1,4 @@
+pub mod bootstrap_plugins;
 mod extra_bindings;
 pub mod generate;
 mod graph;
@@ -297,9 +298,9 @@ impl LockfileEntries {
             .map(|value| value.try_into())
             .transpose()?
             .unwrap_or(0);
-        if lockfile_version > NATIVE_PACKAGES_LOCKFILE_VERSION {
+        if lockfile_version > BOOTSTRAP_PLUGINS_LOCKFILE_VERSION {
             bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {NATIVE_PACKAGES_LOCKFILE_VERSION}"
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {BOOTSTRAP_PLUGINS_LOCKFILE_VERSION}"
             );
         }
         let tools_table = table
@@ -842,6 +843,8 @@ const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 const SKILLS_LOCKFILE_VERSION: u32 = 6;
 /// Like skills, native packages need a revision older writers refuse to rewrite.
 const NATIVE_PACKAGES_LOCKFILE_VERSION: u32 = 7;
+/// And so do locked `[bootstrap.plugins]`.
+const BOOTSTRAP_PLUGINS_LOCKFILE_VERSION: u32 = 8;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -998,17 +1001,22 @@ fn lockfile_version_at(path: &Path) -> Result<u32> {
 }
 
 pub(crate) fn active_lockfile_paths_in_dir(root: &Path) -> Vec<PathBuf> {
-    lockfile_paths_in_dir_for(root, &env::MISE_ENV)
+    lockfile_paths_in_dir_for(root, &env::MISE_ENV, &env::AUTO_ENV_NAMES)
 }
 
-/// [`active_lockfile_paths_in_dir`] with `environments` as the selected ones.
-fn lockfile_paths_in_dir_for(root: &Path, environments: &[String]) -> Vec<PathBuf> {
+/// [`active_lockfile_paths_in_dir`] with `environments` as the selected ones and `auto` as
+/// the platform ones.
+fn lockfile_paths_in_dir_for(
+    root: &Path,
+    environments: &[String],
+    auto: &[String],
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for env_name in environments.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
+    for env_name in environments.iter().chain(auto.iter().rev()) {
         paths.push(root.join(format!("mise.{env_name}.local.lock")));
     }
     paths.push(root.join("mise.local.lock"));
-    for env_name in environments.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
+    for env_name in environments.iter().chain(auto.iter().rev()) {
         paths.push(root.join(format!("mise.{env_name}.lock")));
     }
     paths.push(root.join("mise.lock"));
@@ -1215,6 +1223,9 @@ pub struct Lockfile {
     /// What each skill `[skills]` declares is locked to, by name.
     #[serde(skip)]
     skills: skills::LockedSkills,
+    /// What each `[bootstrap.plugins]` tag pin is locked to, by name.
+    #[serde(skip)]
+    bootstrap_plugins: bootstrap_plugins::LockedPlugins,
     /// Native dependency groups by platform and project or task scope.
     #[serde(skip)]
     native_packages: crate::packages::NativeLocks,
@@ -1383,6 +1394,7 @@ impl Default for Lockfile {
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
             skills: BTreeMap::new(),
+            bootstrap_plugins: BTreeMap::new(),
             native_packages: BTreeMap::new(),
         }
     }
@@ -3578,6 +3590,10 @@ impl Lockfile {
             lockfile.skills = skills::parse(locked)?;
         }
 
+        if let Some(locked) = table.remove("bootstrap-plugins") {
+            lockfile.bootstrap_plugins = bootstrap_plugins::parse(locked)?;
+        }
+
         if let Some(locked) = table.remove("native-packages") {
             if lockfile_version < NATIVE_PACKAGES_LOCKFILE_VERSION {
                 bail!(
@@ -3750,8 +3766,18 @@ impl Lockfile {
             );
         }
 
+        let write_plugins = !self.bootstrap_plugins.is_empty() && self.can_record_plugins();
+        if !self.bootstrap_plugins.is_empty() && !write_plugins {
+            warn!(
+                "locking plugins requires lockfile revision {CURRENT_LOCKFILE_VERSION}; omitting them from revision {}. Run `mise lock --upgrade` to record them",
+                self.lockfile_version
+            );
+        }
+
         if self.lockfile_version > 0 {
-            let version = if !self.native_packages.is_empty() {
+            let version = if write_plugins {
+                BOOTSTRAP_PLUGINS_LOCKFILE_VERSION
+            } else if !self.native_packages.is_empty() {
                 NATIVE_PACKAGES_LOCKFILE_VERSION
             } else if write_skills {
                 SKILLS_LOCKFILE_VERSION
@@ -3770,6 +3796,11 @@ impl Lockfile {
 
         if write_skills {
             lockfile.insert("skills".to_string(), toml::Value::try_from(&self.skills)?);
+        }
+
+        if write_plugins {
+            let value = toml::Value::try_from(&self.bootstrap_plugins)?;
+            lockfile.insert("bootstrap-plugins".to_string(), value);
         }
 
         if !self.native_packages.is_empty() {
@@ -5721,6 +5752,11 @@ pub(crate) fn lockfile_variant_paths_in_dir(dir: &Path) -> Vec<PathBuf> {
     paths.into_iter().collect()
 }
 
+/// The legacy monorepo lockfile that reads for `config_path` also merge in.
+pub(crate) fn legacy_lockfile_path(config: &Config, config_path: &Path) -> Option<PathBuf> {
+    legacy_lockfile_path_for_config(config_path, &config.monorepo_lockfile_root()?)
+}
+
 fn legacy_lockfile_path_for_config(config_path: &Path, monorepo_root: &Path) -> Option<PathBuf> {
     if !config_path.starts_with(monorepo_root) {
         return None;
@@ -5752,9 +5788,15 @@ fn merge_legacy_lockfile_if_present(
     lockfile_path: &Path,
     legacy_path: &Path,
     primary_exists: bool,
+    trusted: &impl Fn(&Path) -> bool,
 ) -> Result<()> {
     match read_parsed_lockfile(legacy_path) {
-        Ok(legacy) => {
+        Ok(mut legacy) => {
+            // A trusted shared lockfile must not lend its trust to the commits
+            // a legacy one pins plugins to.
+            if !legacy.bootstrap_plugins.is_empty() && !trusted(legacy_path) {
+                Arc::make_mut(&mut legacy).bootstrap_plugins.clear();
+            }
             // Stub references are relative to their lockfile, so rebase them.
             let stubs = live_tool_stub_paths(&legacy, legacy_path);
             // The parsed files are shared with the cache; only a lockfile
@@ -5820,6 +5862,13 @@ fn merge_legacy_lockfile(
             display_path(source)
         );
     }
+    // Nor may it choose the commit a shared lock installs a plugin from.
+    if !legacy.bootstrap_plugins.is_empty() && !lockfile_is_trusted(config, source) {
+        bail!(
+            "cannot migrate bootstrap plugins from untrusted lockfile {}",
+            display_path(source)
+        );
+    }
     native_packages::merge_legacy(
         &mut root.native_packages,
         std::mem::take(&mut legacy.native_packages),
@@ -5872,6 +5921,7 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
     }
 
     skills::merge(&mut root.skills, other.skills);
+    bootstrap_plugins::merge(&mut root.bootstrap_plugins, other.bootstrap_plugins);
 
     for (platform, packages) in other.conda_packages {
         let root_packages = root.conda_packages.entry(platform).or_default();
@@ -8270,10 +8320,13 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
         // 2. mise.local.lock
         // 3. mise.<env>.lock (explicit MISE_ENV, then auto platform envs)
         // 4. mise.lock
-        // AUTO_ENV_NAMES is ordered least to most specific, so reverse it here
+        // The auto names are ordered least to most specific, so reverse them here
         // to read the most specific (e.g. macos-arm64) first.
-        let environments = config.environment_names().unwrap_or(&env::MISE_ENV);
-        for path in lockfile_paths_in_dir_for(&root, environments) {
+        let (environments, auto) = match config.task_environments() {
+            Some(envs) => (envs.names.as_slice(), envs.auto_names()),
+            None => (env::MISE_ENV.as_slice(), env::AUTO_ENV_NAMES.as_slice()),
+        };
+        for path in lockfile_paths_in_dir_for(&root, environments, auto) {
             push_existing_lockfile(config, &mut all, &path);
         }
     }
@@ -8485,6 +8538,7 @@ impl Lockfile {
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
         self.native_packages.clear();
+        self.bootstrap_plugins.clear();
     }
 }
 
@@ -8935,11 +8989,12 @@ pub(crate) fn read_lockfile_with_task_view(
 /// lockfile. Unless `trusted` says so, it is reduced to what a lockfile may
 /// decide before its config is trusted ([`Lockfile::drop_what_needs_trust`]).
 /// `trusted` is only asked on a cache miss: it costs a scan of the config
-/// paths, and lookups ask for the same lockfile once per tool.
+/// paths, and lookups ask for the same lockfile once per tool. A legacy file's
+/// plugin pins need it to be trusted itself.
 fn read_lockfile_at(
     lockfile_path: PathBuf,
     legacy_path: Option<PathBuf>,
-    trusted: impl FnOnce(&Path) -> bool,
+    trusted: impl Fn(&Path) -> bool,
 ) -> Arc<Lockfile> {
     let cache_key: Vec<PathBuf> = std::iter::once(lockfile_path.clone())
         .chain(legacy_path.iter().cloned())
@@ -8962,6 +9017,7 @@ fn read_lockfile_at(
             &lockfile_path,
             legacy_path,
             primary_exists,
+            &trusted,
         )
     {
         warn!(
@@ -10611,5 +10667,36 @@ mod migration_cleanup_tests {
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&first).unwrap(), "original");
         assert_eq!(fs::read_to_string(&second).unwrap(), "other");
+    }
+}
+
+#[cfg(test)]
+mod legacy_plugin_pin_tests {
+    use super::*;
+
+    #[test]
+    fn an_untrusted_legacy_lockfile_pins_no_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        for (subdir, legacy_trusted) in [("trusted", true), ("untrusted", false)] {
+            let dir = dir.path().join(subdir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let primary = dir.join("primary.lock");
+            let legacy = dir.join("legacy.lock");
+            std::fs::write(&primary, "").unwrap();
+            let pin = r#"
+[[bootstrap-plugins.pinned]]
+url = "https://example.com/p.git#v1"
+commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
+"#;
+            let text = format!("lockfile_version = {BOOTSTRAP_PLUGINS_LOCKFILE_VERSION}\n{pin}");
+            std::fs::write(&legacy, text).unwrap();
+            let lockfile = read_lockfile_at(primary, Some(legacy), |path| {
+                legacy_trusted || path.ends_with("primary.lock")
+            });
+            let pinned = lockfile
+                .locked_plugin("pinned", "https://example.com/p.git#v1")
+                .is_some();
+            assert_eq!(pinned, legacy_trusted);
+        }
     }
 }

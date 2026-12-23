@@ -308,6 +308,27 @@ TOML
   MISE_LOCKFILE=1 assert_succeed "mise install --include-task-tools"
   assert_contains "mise ls --installed tiny" "1.0.0"
 done
+# and in a platform lockfile the invocation's `-E` takes out of its own automatic ones
+os=linux
+[[ "$(uname)" == Darwin ]] && os=macos
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+tools = { tiny = "1" }
+run = "rtx-tiny"
+TOML
+mise uninstall --all tiny
+rm mise.sel.lock
+cat <<'TOML' >mise.lock
+[[tools.tiny]]
+version = "1.0.1"
+TOML
+cat <<'TOML' >"mise.$os.lock"
+[[tools.tiny]]
+version = "1.0.0"
+TOML
+MISE_LOCKFILE=1 MISE_AUTO_ENV=1 assert_contains "mise -E $os run check 2>&1" "rtx-tiny: v1.0.0"
+rm mise.lock
 cd ../.. || exit 1
 
 # a `tools = true` template sees the task's `MISE_ENV`, not the caller's
@@ -350,3 +371,21 @@ echo 'touch lost' >lose.sh
 : >mise.win.toml
 assert_contains "mise run build" "fetched env=win"
 assert_fail "test -e lost"
+cd .. || exit 1
+
+# values the selected environment marks for redaction stay out of the output
+mkdir hidden
+cat <<'TOML' >hidden/mise.toml
+[tasks.hidden]
+mise_env = "sel"
+run = 'echo "one=$ONE two=$TWO_SECRET"'
+TOML
+cat <<'TOML' >hidden/mise.sel.toml
+redactions = ["*_SECRET"]
+
+[env]
+ONE = { value = "first-value", redact = true }
+TWO_SECRET = "second-value"
+TOML
+cd hidden || exit 1
+assert_contains "mise run --output prefix hidden 2>&1" "one=[redacted] two=[redacted]"

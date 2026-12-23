@@ -792,11 +792,24 @@ impl TaskContextBuilder {
             }
         }
         let config_env_results = if let Some(view) = &view {
-            // already in `env`: only what the task env below still reads from it
-            EnvResults {
-                redaction_exclusions: view.env_results().await?.redaction_exclusions.clone(),
-                ..Default::default()
-            }
+            // Already in `env`, so only what the task env below still reads from it. The view
+            // has its own daemons, not the ones of a directory that left them out.
+            let mut results = match &left_out {
+                Some(left_out) => {
+                    use crate::daemons::glue::DaemonSetExt;
+                    let daemons = left_out.daemons()?.env_entries();
+                    let mut results = self
+                        .resolve_env_directives(config, &tera_ctx, &config_resolution_env, daemons)
+                        .await?;
+                    results.env.retain(|key, _| !mise_keys.contains(key));
+                    results
+                }
+                None => EnvResults::default(),
+            };
+            results
+                .redaction_exclusions
+                .extend(view.env_results().await?.redaction_exclusions.clone());
+            results
         } else if task_config_files.is_some() {
             self.hierarchy_env_results(
                 config,

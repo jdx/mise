@@ -1010,8 +1010,12 @@ impl Config {
     /// The environments a task's `mise_env` selected for this view, `None` where
     /// the invocation's apply.
     pub(crate) fn environment_names(&self) -> Option<&[String]> {
-        let envs = self.dir_view.as_ref()?.environments.as_ref()?;
-        Some(&envs.names)
+        Some(&self.task_environments()?.names)
+    }
+
+    /// The environments of a `mise_env` task's view.
+    pub(crate) fn task_environments(&self) -> Option<&env::TaskEnvironments> {
+        self.dir_view.as_ref()?.environments.as_ref()
     }
 
     pub(crate) fn is_dir_view(&self) -> bool {

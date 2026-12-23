@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
 
 /// A config file and the task's `mise_env`.
-type CacheKey = (PathBuf, Option<String>);
+/// The config file, and for a `mise_env` task its selection and the directory read.
+type CacheKey = (PathBuf, Option<(String, PathBuf)>);
 
 static TASK_VARS_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, IndexMap<String, String>>>> =
     Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
@@ -94,17 +95,21 @@ impl Task {
     /// The config hierarchy this task's templates read `vars` and `env` from, and the key
     /// to cache them by; `None` for the current config's.
     fn template_hierarchy(&self, config: &Config) -> Option<(CacheKey, PathBuf)> {
-        let key = |path: &Path| (path.to_path_buf(), self.mise_env().map(String::from));
-        if self.mise_env().is_some() {
+        if let Some(mise_env) = self.mise_env() {
             let dir = TaskContextBuilder::environment_dir(config, self)?;
-            return Some((key(&self.config_source), dir));
+            // one definition can be applied to several packages
+            let selection = (mise_env.to_string(), dir.clone());
+            return Some(((self.config_source.clone(), Some(selection)), dir));
         }
         let task_cf = self.cf(config)?;
         if task_cf.project_root() == config.project_root {
             return None;
         }
         let path = task_cf.get_path();
-        Some((key(path), path.parent().unwrap_or(path).to_path_buf()))
+        Some((
+            (path.to_path_buf(), None),
+            path.parent().unwrap_or(path).to_path_buf(),
+        ))
     }
 
     /// The tools of the config hierarchy a task with `mise_env` reads, for `{{ tools.* }}`.

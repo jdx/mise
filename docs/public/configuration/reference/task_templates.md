@@ -11,7 +11,9 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.alias` (`string | string[]`): alias for this task.
 - `task_templates.<name>.confirm` (`string | table`): prompt to answer before this task's own command runs, after its dependencies. Same keys as `tasks.<name>.confirm`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
 - `task_templates.<name>.depends` (`string | (string | string[] | table)[] | table`): tasks that must finish before this task runs. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs.
+- `task_templates.<name>.daemons` (`boolean | string | table | (string | table)[]`, experimental): project daemons that must be running and ready before this task runs.
+- `task_templates.<name>.daemons.name` (`string`): name of a daemon declared in [daemons].
+- `task_templates.<name>.daemons.stop` (`"after"`): stop the daemon when the run ends, if this run started it.
 - `task_templates.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
 - `task_templates.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
 - `task_templates.<name>.description` (`string`): description of task.
@@ -149,6 +151,34 @@ postgres = "18"
 [task_templates.dev]
 daemons = "postgres"
 run = "npm run dev"
+```
+
+### `task_templates.<name>.daemons.name`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[task_templates.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+```
+
+### `task_templates.<name>.daemons.stop`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[task_templates.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
 ```
 
 ### `task_templates.<name>.depends_post`

@@ -812,7 +812,7 @@ rust_cache = { unknown = true }
         // explicit opt-out both mean what they say.
         assert_eq!(
             overlay(Some(TaskDaemons::Names(vec!["nats".into()]))),
-            Some(TaskDaemons::Names(vec!["nats".to_string()]))
+            Some(TaskDaemons::Names(vec!["nats".into()]))
         );
         assert_eq!(
             overlay(Some(TaskDaemons::All(false))),
@@ -821,7 +821,7 @@ rust_cache = { unknown = true }
         // An overlay that says nothing leaves the file task's declaration.
         assert_eq!(
             overlay(None),
-            Some(TaskDaemons::Names(vec!["postgres".to_string()]))
+            Some(TaskDaemons::Names(vec!["postgres".into()]))
         );
     }
 
