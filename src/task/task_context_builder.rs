@@ -445,15 +445,45 @@ impl TaskContextBuilder {
         Ok(Some(view.clone()))
     }
 
-    /// The view of a `mise_env` task's own directory; `None` for other tasks.
+    /// The view a `mise_env` task takes its env and vars from; `None` for other tasks.
     async fn selected_view(config: &Arc<Config>, task: &Task) -> Result<Option<Arc<Config>>> {
-        match task
-            .mise_env()
-            .and_then(|_| Self::environment_dir(config, task))
-        {
+        if task.mise_env().is_none() {
+            return Ok(None);
+        }
+        match Box::pin(Self::env_dir(config, task)).await? {
             Some(dir) => Box::pin(Self::environment_view(config, task, &dir)).await,
             None => Ok(None),
         }
+    }
+
+    /// The directory whose config hierarchy a `mise_env` task's env comes from:
+    /// [`Self::environment_dir`], except for a monorepo task that runs in the current project,
+    /// which takes the current directory's env, as it does without `mise_env`. Its tools and
+    /// templates still come from its own config.
+    async fn env_dir(config: &Arc<Config>, task: &Task) -> Result<Option<PathBuf>> {
+        let monorepo_cf = task
+            .cf
+            .as_ref()
+            .filter(|cf| !task.is_remote() && cf.project_root() != config.project_root);
+        if monorepo_cf.is_some() && Box::pin(Self::takes_current_env(config, task)).await? {
+            return Ok(crate::dirs::CWD.clone());
+        }
+        Ok(Self::environment_dir(config, task))
+    }
+
+    /// Whether a monorepo task runs in the current project's root, so that its env is the
+    /// current project's rather than its own config's.
+    async fn takes_current_env(config: &Arc<Config>, task: &Task) -> Result<bool> {
+        let task_runs_in_cwd = task
+            .dir(config)
+            .await?
+            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
+            .unwrap_or(false);
+        // In a linked worktree nested inside its main checkout, the current config leaves out
+        // that checkout's daemons. A task that runs in the main checkout still uses them, and
+        // one that runs elsewhere takes its daemons from there, so neither can take its env
+        // from the current config.
+        Ok(task_runs_in_cwd && Self::main_checkout_root(config, task).await?.is_none())
     }
 
     async fn parse_hierarchy(task: &Task, dir: &Path) -> Result<crate::config::ConfigMap> {
@@ -499,13 +529,19 @@ impl TaskContextBuilder {
     }
 
     /// The directory [`Self::task_config_files`] is the hierarchy of.
-    fn files_dir(config: &Config, task: &Task, task_cf: Option<&Arc<dyn ConfigFile>>) -> PathBuf {
-        match task_cf {
+    async fn files_dir(
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+    ) -> Result<PathBuf> {
+        Ok(match task_cf {
             Some(task_cf) if task.mise_env().is_none() => {
                 Self::hierarchy_dir(task, task_cf).to_path_buf()
             }
-            _ => Self::environment_dir(config, task).unwrap_or_default(),
-        }
+            _ => Box::pin(Self::env_dir(config, task))
+                .await?
+                .unwrap_or_default(),
+        })
     }
 
     /// The directory a monorepo task's own config hierarchy is loaded from: its config's
@@ -555,7 +591,7 @@ impl TaskContextBuilder {
         task_cf: Option<&Arc<dyn ConfigFile>>,
     ) -> Result<Option<crate::config::ConfigMap>> {
         if task.mise_env().is_some() {
-            return Ok(match Self::environment_dir(config, task) {
+            return Ok(match Box::pin(Self::env_dir(config, task)).await? {
                 Some(dir) => Some(Box::pin(Self::load_hierarchy(config, task, &dir)).await?),
                 None => None,
             });
@@ -564,17 +600,12 @@ impl TaskContextBuilder {
             return Ok(None);
         };
         let is_monorepo_task = task_cf.project_root() != config.project_root;
-        let task_runs_in_cwd = task
-            .dir(config)
-            .await?
-            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
-            .unwrap_or(false);
-        // In a linked worktree nested inside its main checkout, the current config leaves out
-        // that checkout's daemons. A task that runs in the main checkout still uses them, and
-        // one that runs elsewhere takes its daemons from there, so neither can take its env
-        // from the current config.
-        let runs_on_left_out_daemons = Self::main_checkout_root(config, task).await?.is_some();
-        if !runs_on_left_out_daemons && (!is_monorepo_task || task_runs_in_cwd) {
+        let takes_current_env = if is_monorepo_task {
+            Box::pin(Self::takes_current_env(config, task)).await?
+        } else {
+            Self::main_checkout_root(config, task).await?.is_none()
+        };
+        if takes_current_env {
             return Ok(None);
         }
         let task_dir = Self::hierarchy_dir(task, task_cf);
@@ -635,7 +666,7 @@ impl TaskContextBuilder {
             return Ok(None);
         };
         let left_out = Box::pin(Self::left_out_view(config, task)).await?;
-        let dir = Self::files_dir(config, task, task_cf);
+        let dir = Box::pin(Self::files_dir(config, task, task_cf)).await?;
         let no_env = Settings::no_env() || Settings::get().no_env.unwrap_or(false);
         let entries: Vec<(EnvDirective, PathBuf)> =
             Self::hierarchy_env_entries(&files, &dir, left_out.as_deref())?
@@ -660,9 +691,10 @@ impl TaskContextBuilder {
             .await?;
         let config_path = Self::config_path(task, task_cf);
         // the directory the task's own env preparation starts from
-        let hierarchy_dir = task
-            .mise_env()
-            .and_then(|_| Self::environment_dir(config, task));
+        let hierarchy_dir = match task.mise_env() {
+            Some(_) => Box::pin(Self::env_dir(config, task)).await?,
+            None => None,
+        };
         let task_dir = hierarchy_dir
             .as_deref()
             .unwrap_or_else(|| config_path.parent().unwrap_or(config_path));
@@ -781,7 +813,7 @@ impl TaskContextBuilder {
         let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
             if let Some(ref task_config_files) = task_config_files {
                 // Extract env entries from all config files in the task's hierarchy
-                let dir = Self::files_dir(config, task, task_cf);
+                let dir = Box::pin(Self::files_dir(config, task, task_cf)).await?;
                 Self::hierarchy_env_entries(task_config_files, &dir, left_out.as_deref())?
             } else {
                 // For regular tasks OR monorepo tasks that run in cwd:
@@ -814,7 +846,7 @@ impl TaskContextBuilder {
         }
 
         let config_path = canonicalize_path(Self::config_path(task, task_cf));
-        let hierarchy_dir = Self::files_dir(config, task, task_cf);
+        let hierarchy_dir = Box::pin(Self::files_dir(config, task, task_cf)).await?;
         let cache_key = (
             config_path.clone(),
             canonicalize_path(&hierarchy_dir),
@@ -1120,8 +1152,7 @@ impl TaskContextBuilder {
         }
         let mut resolved_vars = None;
         if let Some(envs) = task.environments()
-            && let Some(dir) = Self::environment_dir(config, task)
-            && let Some(view) = Box::pin(Self::environment_view(config, task, &dir)).await?
+            && let Some(view) = Box::pin(Self::selected_view(config, task)).await?
         {
             envs.apply_to(&mut tera_ctx);
             tera_ctx.insert("vars", &view.vars);

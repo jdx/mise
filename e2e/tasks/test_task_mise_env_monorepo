@@ -37,3 +37,21 @@ TOML
 
 assert_contains "mise run //app:check 2>&1" "run mode=test env=test"
 assert_contains "mise run //app:check 2>&1" "rtx-tiny: v2.0.0"
+
+# A task that runs in the project root takes the current directory's env, as it does without
+# `mise_env`. Its tools are still its own.
+cat <<'TOML' >mise.test.toml
+[env]
+MODE = "root-test"
+TOML
+cat <<'TOML' >>app/mise.toml
+
+[tasks.here]
+mise_env = "test"
+dir = "{{cwd}}"
+run = ['echo "run mode=$MODE env=$MISE_ENV"', 'rtx-tiny']
+TOML
+
+assert_contains "mise run //app:here 2>&1" "run mode=root-test env=test"
+assert_contains "mise run //app:here 2>&1" "rtx-tiny: v2.0.0"
+assert_contains "mise -E test run //app:here 2>&1" "run mode=root-test env=test"

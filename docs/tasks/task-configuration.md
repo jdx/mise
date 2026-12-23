@@ -651,6 +651,9 @@ ruby = "3.4"
 `mise run test` gives `run` and `skip_if` what they would get from
 `mise -E test run test`, including `MISE_ENV=test`. Separate several
 environments with commas: `"ci,test"`. The value is not a template.
+As with `-E`, a monorepo task that runs in the project root (`dir = "{{cwd}}"`
+from there) takes `env` and `vars` from the current directory's config, and its
+tools from its own.
 
 `mise_env` replaces any environment selected with `-E` or `MISE_ENV`. It applies
 only to the task that sets it: [`depends`](#depends) and other tasks keep their
