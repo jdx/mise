@@ -17,8 +17,7 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
     which_non_pristine_executable_in(bin, &env::PATH_NON_PRISTINE)
 }
 
-/// [`which_non_pristine_executable`] over explicit directories, in order.
-pub(super) fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
             .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
@@ -27,6 +26,28 @@ pub(super) fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> O
                 candidate.is_file() && file::is_spawnable(candidate) && !is_mise_binary(candidate)
             })
     })
+}
+
+/// The first `bin` on `dirs`, in directory order, that does not re-enter mise and is not in
+/// `destination`, the directory an install is writing.
+///
+/// Unlike [`which_non_pristine_executable_in`], a shim is told by the file as well as by its
+/// directory: shims can be in a shared directory, and can be scripts or copies.
+pub(super) fn which_outside_mise(
+    bin: &str,
+    dirs: &[PathBuf],
+    destination: &Path,
+) -> Option<PathBuf> {
+    let destination = file::canonicalize_or_self(destination);
+    dirs.iter()
+        .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
+        .filter(|dir| !file::canonicalize_or_self(dir).starts_with(&destination))
+        .filter_map(|dir| std::path::absolute(dir).ok())
+        .find_map(|dir| {
+            which_in_dirs([dir], bin, true).filter(|candidate| {
+                !is_mise_binary(candidate) && !crate::shims::is_shim_file(candidate)
+            })
+        })
 }
 
 /// On macOS's default case-insensitive volume `dir/python` also opens `dir/Python`, so a
@@ -178,6 +199,30 @@ mod tests {
     use super::*;
 
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_lookup_skips_shim_files_and_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let program = |dir: &str, contents: &str| {
+            let dir = root.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pnpm");
+            fs::write(&path, contents).unwrap();
+            file::make_executable(&path).unwrap();
+            (dir, path)
+        };
+        // A shim script outside a directory named `shims`.
+        let (shared, _) = program("shared", "#!/bin/sh\n# mise generated shim\n");
+        let (destination, _) = program("installs/pnpm/1/bin", "#!/bin/sh\n");
+        let (first, expected) = program("first", "#!/bin/sh\n");
+        let (second, _) = program("second", "#!/bin/sh\n");
+        let dirs = vec![shared, destination, first, second];
+        assert_eq!(
+            which_outside_mise("pnpm", &dirs, &root.path().join("installs/pnpm/1")),
+            Some(expected)
+        );
+    }
 
     #[cfg(unix)]
     #[test]

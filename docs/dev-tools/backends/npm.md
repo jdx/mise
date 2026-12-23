@@ -418,9 +418,14 @@ installer.
 
 A tool that is itself the configured installer, such as `npm:pnpm` under
 `npm.package_manager = "pnpm"`, is installed by a copy of that installer from
-outside mise's shims if there is one, and by npm otherwise. npm skips install
-scripts by default, and `npm:bun` needs its `postinstall` to run: without a bun
-to install it with, set `npm_args = "--ignore-scripts=false"` on that tool.
+outside mise's shims if there is one, and by npm otherwise. npm also installs
+`npm:pnpm` when that copy is pnpm 11 or newer, which refuses to add pnpm.
+
+npm skips install scripts by default, and `npm:bun` and pnpm 12 need their
+`postinstall` to run. A checksum-pinned `packageManager` in `package.json`
+already approves it, which takes npm 11.16 or later. Otherwise set
+`allow_builds = true` on the tool, or with an older npm,
+`npm_args = "--ignore-scripts=false"`.
 
 ## Tool options
 

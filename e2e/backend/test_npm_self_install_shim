@@ -16,16 +16,44 @@ cat >package.json <<EOF
 }
 EOF
 
-assert_succeed "timeout 180 mise install"
+run_with_timeout 180 mise install
 assert "mise x -- pnpm --version" "10.34.5"
 
-# A pnpm from outside mise still installs it, although the shim comes first on PATH.
+# A pnpm from outside mise still installs it, although the shim comes first on PATH. It is
+# found through `_.path`, and it gets the flags of its own version, not of the one installed.
 mkdir -p "$HOME/outside-mise"
 cat >"$HOME/outside-mise/pnpm" <<'EOF'
 #!/bin/sh
-echo "outside-mise pnpm ran: $1" >&2
+if [ "$1" = --version ]; then
+	# Like an npm-installed pnpm, it needs the node that mise installed.
+	case "$(command -v node)" in
+	"$MISE_DATA_DIR"/installs/*) ;;
+	*) exit 1 ;;
+	esac
+	echo "${OUTSIDE_PNPM_VERSION:-10.0.0}"
+	exit
+fi
+case "$*" in
+*--global-dir*) dirs=flags ;;
+*) dirs=env ;;
+esac
+echo "outside-mise pnpm ran: $1, global dirs from $dirs" >&2
 exit 1
 EOF
 chmod +x "$HOME/outside-mise/pnpm"
-export PATH="$MISE_DATA_DIR/shims:$HOME/outside-mise:${PATH#"$MISE_DATA_DIR/shims:"}"
-assert_fail "timeout 180 mise install -f npm:pnpm@10.34.5" "outside-mise pnpm ran: add"
+cat >mise.toml <<EOF
+[env]
+_.path = ["$HOME/outside-mise"]
+EOF
+
+status=0
+output="$(run_with_timeout 180 mise install -f npm:pnpm@12.0.0 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside pnpm to fail the install, got $status: $output"
+export output
+assert_contains 'echo "$output"' "outside-mise pnpm ran: add, global dirs from flags"
+
+# pnpm 11 and newer refuse to add pnpm, so npm installs it then.
+export OUTSIDE_PNPM_VERSION=11.0.0
+run_with_timeout 180 mise install -f npm:pnpm@10.34.5
+# Run the installed copy by its path: `_.path` puts the outside one ahead of it.
+assert "\"$(mise where npm:pnpm@10.34.5)/bin/pnpm\" --version" "10.34.5"

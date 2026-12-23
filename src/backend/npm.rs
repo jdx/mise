@@ -49,6 +49,8 @@ const NPM_IGNORE_SCRIPTS_ARG: &str = "--ignore-scripts=true";
 const NPM_PACKAGE_MANAGER_IDENTITY_KEY: &str = "npm.package_manager";
 const PNPM_MIN_RELEASE_AGE_VERSION: &str = "10.16.0";
 const PNPM_GLOBAL_DIR_ENV_VERSION: &str = "12.0.0";
+/// From this version `pnpm add --global pnpm` fails in favor of `pnpm self-update`.
+const PNPM_SELF_ADD_REFUSED_VERSION: &str = "11.0.0";
 
 /// Whether the tool name is a git source (`git+https://…`, `github:o/r`, …)
 /// rather than a registry package.
@@ -1711,9 +1713,7 @@ impl Backend for NPMBackend {
         ctx: &InstallContext,
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
-        let package_manager = self
-            .package_manager_for_install(&ctx.config, Some(&ctx.ts))
-            .await;
+        let package_manager = self.package_manager_for_install(ctx, &tv).await;
         if package_manager == NpmPackageManager::Aube
             && tv.aube_lock.is_none()
             && let Some(version) = tv
@@ -1801,11 +1801,12 @@ impl Backend for NPMBackend {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         forget_aube_install_health(&tv.install_path());
-        let package_manager = self
-            .package_manager_for_install(&ctx.config, Some(&ctx.ts))
-            .await;
-        self.check_install_deps(&ctx.config, package_manager, Some(&ctx.ts))
-            .await;
+        let package_manager = self.package_manager_for_install(ctx, &tv).await;
+        // A copy installing itself was already found, possibly where this check does not look.
+        if package_manager == NpmPackageManager::Npm || !self.is_own_installer(package_manager) {
+            self.check_install_deps(&ctx.config, package_manager, Some(&ctx.ts))
+                .await;
+        }
         let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
         // Lock lookup needs matching install options, but the repository a
@@ -1847,7 +1848,7 @@ impl Backend for NPMBackend {
         let package = self.package_install_spec(ctx, &tv, &options).await?;
         let install_before_args = match ctx.before_date {
             Some(before_date) => {
-                self.warn_if_package_manager_may_not_support_release_age(ctx, package_manager)
+                self.warn_if_package_manager_may_not_support_release_age(ctx, &tv, package_manager)
                     .await;
                 self.build_transitive_release_age_args(&ctx.config, package_manager, before_date)
                     .await
@@ -1929,7 +1930,7 @@ impl Backend for NPMBackend {
                 crate::file::write(bun_install_marker(&tv.install_path()), "")?;
                 let allow_builds = options.allow_builds()?;
                 write_bun_global_manifest(&tv.install_path(), &allow_builds)?;
-                let bun = self.installer_program(ctx, "bun").await;
+                let bun = self.installer_program(ctx, &tv, "bun").await;
                 let install_env = self.installer_env(ctx).await?;
                 let tool_paths = ctx.ts.list_paths(&ctx.config).await;
                 let dependency_paths = self
@@ -1982,15 +1983,9 @@ impl Backend for NPMBackend {
             NpmPackageManager::Pnpm => {
                 let bin_dir = tv.install_path().join("bin");
                 crate::file::create_dir_all(&bin_dir)?;
-                let pnpm_version = crate::backend::semver_version_from_toolsets_or_path(
-                    self,
-                    &ctx.config,
-                    &ctx.ts,
-                    "pnpm",
-                )
-                .await;
+                let pnpm_version = self.installer_version(ctx, &tv, "pnpm").await;
                 let use_global_dir_env = Self::pnpm_uses_global_dir_env(pnpm_version.as_deref());
-                let mut cmd = CmdLineRunner::new(self.installer_program(ctx, "pnpm").await)
+                let mut cmd = CmdLineRunner::new(self.installer_program(ctx, &tv, "pnpm").await)
                     .arg("add")
                     .arg("--global")
                     .arg(&package)
@@ -2695,6 +2690,7 @@ impl NPMBackend {
     async fn warn_if_package_manager_may_not_support_release_age(
         &self,
         ctx: &InstallContext,
+        tv: &ToolVersion,
         package_manager: NpmPackageManager,
     ) {
         let Some((tool, required_version, flag)) =
@@ -2703,10 +2699,7 @@ impl NPMBackend {
             return;
         };
 
-        let Some(version) =
-            crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, tool)
-                .await
-        else {
+        let Some(version) = self.installer_version(ctx, tv, tool).await else {
             warn!(
                 "minimum_release_age is set for npm:{} but could not determine {} version required to verify {} support. Release-age filtering for transitive dependencies may not work as expected. See https://mise.jdx.dev/dev-tools/backends/npm.html",
                 self.display_tool_name(),
@@ -2992,12 +2985,12 @@ impl NPMBackend {
 
     async fn package_manager_for_install(
         &self,
-        config: &Arc<Config>,
-        ts: Option<&Toolset>,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
     ) -> NpmPackageManager {
         let package_manager = Self::resolved_package_manager();
         if self.is_own_installer(package_manager)
-            && self.own_installer_outside_mise(config, ts).await.is_none()
+            && self.own_installer_outside_mise(ctx, tv).await.is_none()
         {
             return NpmPackageManager::Npm;
         }
@@ -3013,31 +3006,98 @@ impl NPMBackend {
         ) && self.tool_name() == package_manager.to_string()
     }
 
-    /// A copy of this package manager that can install the requested one, from where the
-    /// install would look for it. A mise shim does not count: it installs the requested
-    /// version first, and so waits on the lock this install holds.
+    /// A copy of this package manager that can install the requested one, from the PATH the
+    /// install runs with, and its version. A mise shim does not count: it installs the
+    /// requested version first, and so waits on the lock this install holds.
     async fn own_installer_outside_mise(
         &self,
-        config: &Arc<Config>,
-        ts: Option<&Toolset>,
-    ) -> Option<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Some(ts) = ts {
-            dirs.extend(ts.list_paths(config).await);
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let package_manager = Self::resolved_package_manager();
+        if !self.is_own_installer(package_manager) {
+            return None;
         }
-        if let Ok(ts) = self.dependency_toolset(config).await {
-            dirs.extend(ts.list_paths(config).await);
+        let env = ctx.ts.env_with_path_without_tools(&ctx.config).await.ok()?;
+        let search_path = self.installer_path(ctx, &env).await.ok()??;
+        let program = super::which::which_outside_mise(
+            &self.tool_name(),
+            &std::env::split_paths(&search_path).collect::<Vec<_>>(),
+            &tv.install_path(),
+        )?;
+        // Ask the program itself: the toolset holds the version being installed. Ask from the
+        // filesystem root, where no project's `packageManager` makes pnpm switch versions.
+        let mut env = self.installer_env(ctx).await.ok()?;
+        // With the tools on PATH: an npm-installed pnpm or bun needs `node` to run.
+        let path = self.installer_path(ctx, &env).await.ok()??;
+        env.insert(crate::env::PATH_KEY.clone(), path.into_string().ok()?);
+        let root = tv.install_path().ancestors().last()?.to_path_buf();
+        // Layer the install's variables over the inherited ones, as the install command does.
+        let probe = env.iter().fold(
+            cmd!(&program, "--version").dir(root),
+            |probe, (key, value)| probe.env(key, value),
+        );
+        let version = probe
+            .read()
+            .ok()
+            .and_then(|output| crate::backend::parse_cli_version_output(&output));
+        if package_manager == NpmPackageManager::Pnpm
+            && !version.as_deref().is_some_and(|version| {
+                semver_is_older_than(version, PNPM_SELF_ADD_REFUSED_VERSION).unwrap_or(false)
+            })
+        {
+            debug!(
+                "{} cannot install pnpm, which npm will do instead",
+                program.display()
+            );
+            return None;
         }
-        dirs.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
-        super::which::which_non_pristine_executable_in(&self.tool_name(), &dirs)
+        Some((program, version))
+    }
+
+    /// The PATH an external package manager's install runs with, over the PATH in `env`.
+    async fn installer_path(
+        &self,
+        ctx: &InstallContext,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<OsString>> {
+        let dependency_paths = self
+            .dependency_toolset(&ctx.config)
+            .await?
+            .list_paths(&ctx.config)
+            .await;
+        // Composed as the install commands compose it, and never run.
+        let cmd = CmdLineRunner::new("")
+            .envs(env)
+            .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
+            .prepend_path(dependency_paths)?;
+        Ok(cmd.get_env(&crate::env::PATH_KEY).map(OsString::from))
+    }
+
+    /// The version of the package manager `tool` that this install runs.
+    async fn installer_version(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        tool: &str,
+    ) -> Option<String> {
+        if tool == self.tool_name()
+            && let Some((_, version)) = self.own_installer_outside_mise(ctx, tv).await
+        {
+            return version;
+        }
+        crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, tool).await
     }
 
     /// The program to run for the external package manager `bin`.
-    async fn installer_program(&self, ctx: &InstallContext, bin: &str) -> OsString {
+    async fn installer_program(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        bin: &str,
+    ) -> OsString {
         if bin == self.tool_name()
-            && let Some(path) = self
-                .own_installer_outside_mise(&ctx.config, Some(&ctx.ts))
-                .await
+            && let Some((path, _)) = self.own_installer_outside_mise(ctx, tv).await
         {
             return path.into_os_string();
         }
