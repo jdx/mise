@@ -189,14 +189,17 @@ impl ToolsetBuilder {
         Ok(toolset)
     }
 
-    fn add_enclosing_task_tools(&mut self) -> Result<()> {
-        let mut tools = crate::shims::task_tool_args_from_env()?;
-        tools.retain(|tool| !self.args.iter().any(|arg| arg.ba == tool.ba));
-        if !tools.is_empty() {
-            self.inherited_task_tools = tools.clone();
-            self.args.extend(tools);
-        }
-        Ok(())
+    /// A shim passes the task's tools to `mise x` as its args, so an arg equal to one of
+    /// them is still the task's. An arg that names another version replaces the task's.
+    fn add_enclosing_task_tools(&mut self, tools: Vec<ToolArg>) {
+        let (same, added): (Vec<_>, Vec<_>) = tools
+            .into_iter()
+            .filter(|tool| {
+                self.args.contains(tool) || !self.args.iter().any(|arg| arg.ba == tool.ba)
+            })
+            .partition(|tool| self.args.contains(tool));
+        self.args.extend(added.iter().cloned());
+        self.inherited_task_tools = same.into_iter().chain(added).collect();
     }
 
     pub async fn build(mut self, config: &Arc<Config>) -> Result<Toolset> {
@@ -206,7 +209,7 @@ impl ToolsetBuilder {
         let runtime_env: EnvMap = env::vars_safe().collect();
         toolset.project_tools_only = self.only_project_tools(config);
         if self.enclosing_task_tools && toolset.project_tools_only {
-            self.add_enclosing_task_tools()?;
+            self.add_enclosing_task_tools(crate::shims::task_tool_args_from_env()?);
         }
         measure!("toolset_builder::build::load_config_files", {
             self.load_config_files(config, &mut toolset)?;
@@ -869,8 +872,7 @@ mod tests {
         // command also names a tool of its own.
         let mut ts = Toolset::default();
         let mut builder = ToolsetBuilder::new().with_args(&["other@1".parse().unwrap()]);
-        builder.inherited_task_tools = vec!["dummy@1".parse().unwrap()];
-        builder.args.extend(builder.inherited_task_tools.clone());
+        builder.add_enclosing_task_tools(vec!["dummy@1".parse().unwrap()]);
         builder
             .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
@@ -878,6 +880,19 @@ mod tests {
             ts.versions[&ba].requests[0].lockfile_scope(),
             &LockfileScope::Default
         );
+
+        // A shim names the task's tools itself; they are still the task's.
+        let task_tool: ToolArg = "dummy@1".parse().unwrap();
+        let mut builder = ToolsetBuilder::new().with_args(std::slice::from_ref(&task_tool));
+        builder.add_enclosing_task_tools(vec![task_tool.clone()]);
+        assert_eq!(builder.args, vec![task_tool.clone()]);
+        assert_eq!(builder.inherited_task_tools, vec![task_tool.clone()]);
+
+        // ...but another version of one is the command's own.
+        let mut builder = ToolsetBuilder::new().with_args(&["dummy@3".parse().unwrap()]);
+        builder.add_enclosing_task_tools(vec![task_tool]);
+        assert_eq!(builder.args.len(), 1);
+        assert!(builder.inherited_task_tools.is_empty());
 
         let source = ToolSource::Environment("MISE_DUMMY_VERSION".into(), "2".into());
         let mut ts = Toolset::new(source.clone());
