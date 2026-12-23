@@ -244,14 +244,27 @@ that has the `registry` option, so request an exact version such as `"0.2.1"`. F
 a registry selected by `cargo.registry_name`, it lists them from crates.io in
 both cases.
 
-If projects point the same registry name at different indexes, set the index in
-the tool's [`install_env`](/dev-tools/backends/cargo.html#install-env), or give each index its own name:
+#### Index URL in `mise.toml`
+
+To name an index URL without any Cargo configuration, as
+`cargo install --index` does, set it in the tool's
+[`install_env`](/dev-tools/backends/cargo.html#install-env). The registry name,
+`corp` here, is then any name you choose:
 
 ```toml
-[tools]
-"cargo:my-tool" = { version = "0.2.1", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://a.example.com/index/" } }
+[tools."cargo:my-tool"]
+version = "latest"
+registry = "corp"
+install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://cargo.example.com/index/" }
 ```
 
+If the registry requires authentication, Cargo also needs a credential provider.
+To have it use a token, add
+`CARGO_REGISTRIES_CORP_CREDENTIAL_PROVIDER = "cargo:token"` to `install_env`.
+Keep the token out of `mise.toml`: set `CARGO_REGISTRIES_CORP_TOKEN` in your
+environment, or store it in `$CARGO_HOME/credentials.toml`.
+
+This also keeps apart projects that use one registry name for different indexes.
 With [`install_layout = "identity"`](/configuration/settings.html#install_layout),
 `install_env` is part of what identifies an install, so each index gets its own.
 An index set in `[env]`, the shell or Cargo's config files is not, and projects
