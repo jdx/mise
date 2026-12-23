@@ -9,7 +9,11 @@ use eyre::Result;
 
 /// Whether `path` is the running mise binary, including symlinks and hard links.
 pub(super) fn is_mise_binary(path: &Path) -> bool {
-    same_file::is_same_file(path, env::MISE_BIN.as_path()).unwrap_or(false)
+    is_same_binary(path, env::MISE_BIN.as_path())
+}
+
+fn is_same_binary(path: &Path, binary: &Path) -> bool {
+    same_file::is_same_file(path, binary).unwrap_or(false)
 }
 
 /// Internal commands must not re-enter mise through its dispatch directories or binary.
@@ -18,12 +22,18 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
 }
 
 fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    which_executable_skipping(bin, dirs, env::MISE_BIN.as_path())
+}
+
+fn which_executable_skipping(bin: &str, dirs: &[PathBuf], mise_bin: &Path) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
             .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
             .filter_map(|dir| std::path::absolute(dir.join(&name)).ok())
             .find(|candidate| {
-                candidate.is_file() && file::is_spawnable(candidate) && !is_mise_binary(candidate)
+                candidate.is_file()
+                    && file::is_spawnable(candidate)
+                    && !is_same_binary(candidate, mise_bin)
             })
     })
 }
@@ -207,23 +217,29 @@ mod tests {
 
     #[test]
     fn internal_lookup_skips_a_foreign_mise_hard_link() {
-        let dir = tempfile::tempdir_in(env::MISE_BIN.parent().unwrap()).unwrap();
+        // A stand-in for mise, not the running test binary: macOS checks a binary again
+        // after it gets a new hard link, which held up the start of every test that
+        // came next for more than their time limit.
+        let dir = tempfile::tempdir().unwrap();
+        let mise_bin = dir.path().join("mise-fixture");
+        fs::write(&mise_bin, "#!/bin/sh\n").unwrap();
+        file::make_executable(&mise_bin).unwrap();
         let outer_shims = dir.path().join("outer-shims");
         let real_bin = dir.path().join("real-bin");
         fs::create_dir_all(&outer_shims).unwrap();
         fs::create_dir_all(&real_bin).unwrap();
         let name = format!("sops{}", std::env::consts::EXE_SUFFIX);
-        fs::hard_link(env::MISE_BIN.as_path(), outer_shims.join(&name)).unwrap();
+        fs::hard_link(&mise_bin, outer_shims.join(&name)).unwrap();
         let sops = real_bin.join(&name);
         fs::write(&sops, "#!/bin/sh\n").unwrap();
         file::make_executable(&sops).unwrap();
 
         assert_eq!(
-            which_non_pristine_executable_in("sops", &[outer_shims.clone(), real_bin]),
+            which_executable_skipping("sops", &[outer_shims.clone(), real_bin], &mise_bin),
             Some(sops)
         );
         assert_eq!(
-            which_non_pristine_executable_in("sops", &[outer_shims]),
+            which_executable_skipping("sops", &[outer_shims], &mise_bin),
             None
         );
     }
