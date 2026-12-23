@@ -511,12 +511,19 @@ fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
 /// must not run a program in the Homebrew prefix that another account could
 /// have replaced (see [`super::prefix::may_run`]).
 fn may_try_path_ruby(position: usize, ruby: &Path, prefix: &Path) -> bool {
-    position == 0
-        || !(ruby.starts_with(prefix)
-            || ruby
-                .canonicalize()
-                .is_ok_and(|ruby| ruby.starts_with(prefix)))
-        || super::prefix::may_run(ruby)
+    position == 0 || !is_in_prefix(ruby, prefix) || super::prefix::may_run(ruby)
+}
+
+/// Whether `ruby` is spelled under `prefix` or leads into it, however either of
+/// them is reached through links.
+fn is_in_prefix(ruby: &Path, prefix: &Path) -> bool {
+    if ruby.starts_with(prefix) {
+        return true;
+    }
+    match (ruby.canonicalize(), prefix.canonicalize()) {
+        (Ok(ruby), Ok(prefix)) => ruby.starts_with(prefix),
+        _ => false,
+    }
 }
 
 async fn first_usable_ruby(
@@ -1361,6 +1368,9 @@ mod tests {
 
         assert!(may_try_path_ruby(0, &ruby, &prefix));
         assert!(!may_try_path_ruby(1, &ruby, &prefix));
+        let link = prefix.with_file_name("linked-brew");
+        std::os::unix::fs::symlink(&prefix, &link)?;
+        assert!(!may_try_path_ruby(1, &ruby, &link));
         assert!(may_try_path_ruby(1, &ruby, &prefix.join("elsewhere")));
         Ok(())
     }
