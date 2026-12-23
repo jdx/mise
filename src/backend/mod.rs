@@ -607,6 +607,26 @@ pub trait Backend: Debug + Send + Sync {
         true
     }
 
+    /// Why the lockfile's entry on `key` is a build for another platform, if it
+    /// is. A locked install and `mise lock --check` both refuse it.
+    fn locked_platform_error(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        key: &str,
+        locked: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        let url = locked?.url.as_deref()?;
+        if self.locked_url_suits_platform(target, url) {
+            return None;
+        }
+        Some(eyre::eyre!(
+            "{}@{}: the locked url on {key} is a build for another platform; run `mise lock` to update it",
+            tv.ba().short,
+            tv.version,
+        ))
+    }
+
     /// Why the lockfile's entry on `key` names a URL that cannot be installed
     /// there: a build for another platform, or another URL than the config
     /// sets now, whose checksum is of that other artifact.
@@ -617,14 +637,10 @@ pub trait Backend: Debug + Send + Sync {
         key: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<eyre::Report> {
-        let locked = locked?.url.as_deref()?;
-        if !self.locked_url_suits_platform(target, locked) {
-            return Some(eyre::eyre!(
-                "{}@{}: the locked url on {key} is a build for another platform; run `mise lock` to update it",
-                tv.ba().short,
-                tv.version,
-            ));
+        if let Some(err) = self.locked_platform_error(tv, target, key, locked) {
+            return Some(err);
         }
+        let locked = locked?.url.as_deref()?;
         let configured = self.configured_lock_url(tv, target)?;
         if static_helpers::is_lock_url(Some(locked), &configured) {
             return None;

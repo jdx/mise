@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Backend;
+use super::platform_target::PlatformTarget;
 use crate::config::{Settings, SettingsExt};
 use crate::file::{display_path, remove_all_with_warning};
 use crate::install_context::InstallContext;
@@ -276,6 +277,10 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         let locked_platform = tv.lock_platforms.get(&platform_key);
         if let Some(err) = backend
             .locked_entry_error(&tv, &platform_key, locked_platform)
+            .or_else(|| {
+                let target = PlatformTarget::from_current();
+                backend.locked_platform_error(&tv, &target, &platform_key, locked_platform)
+            })
             .or_else(|| {
                 backend.locked_dependencies_error(&ctx.config, &tv, &platform_key, locked_platform)
             })

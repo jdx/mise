@@ -34,6 +34,8 @@ assert_contains "cat mise.lock" "aarch64-$triple"
 sed -i.bak "s/aarch64-$triple/aarch64-pc-windows-msvc/" mise.lock
 assert_contains "cat mise.lock" "pc-windows-msvc"
 assert_fail "mise lock --check"
+# the os setting makes this entry the current platform's, so a locked install reads it
+assert_fail "mise install --locked python" "build for another platform"
 mise lock
 assert_contains "cat mise.lock" "aarch64-$triple"
 assert_not_contains "cat mise.lock" "pc-windows-msvc"
