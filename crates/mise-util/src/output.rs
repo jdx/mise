@@ -1,12 +1,21 @@
 //! Printing whole lines to stdout and stderr.
 
 use std::fmt;
+#[cfg(windows)]
+use std::io::IsTerminal;
 use std::io::{Result, Write};
 #[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
+#[cfg(windows)]
+use std::sync::LazyLock;
 
 /// Print a line to stdout, so that no line of [`eprint_line`] lands inside it.
 pub fn print_line(line: fmt::Arguments<'_>) -> Result<()> {
+    // Asked before the write below can block; see `same_destination`.
+    #[cfg(windows)]
+    same_destination();
     write_line(&mut std::io::stdout(), line)
 }
 
@@ -54,10 +63,29 @@ pub(crate) fn same_destination() -> bool {
     }
 }
 
-/// Not known here, so assume that they do.
-#[cfg(not(unix))]
+/// Whether stdout and stderr lead to the same terminal, pipe or file.
+///
+/// Asked once, by the first line printed: on Windows a question about a pipe
+/// waits for a write to it that is blocked, which is what this is to avoid.
+/// Comparing handles does not wait, and stdout is only asked if stderr is a
+/// terminal.
+#[cfg(windows)]
 fn same_destination() -> bool {
-    true
+    static SAME: LazyLock<bool> = LazyLock::new(|| {
+        let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+        same_object(stdout.as_handle(), stderr.as_handle())
+            // Two handles to one console need not be the same object.
+            || (stderr.is_terminal() && stdout.is_terminal())
+    });
+    *SAME
+}
+
+/// Whether one handle duplicates the other, as `2>&1` makes them.
+#[cfg(windows)]
+fn same_object(a: BorrowedHandle<'_>, b: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+    // SAFETY: both handles are borrowed, so they stay open during the call.
+    unsafe { CompareObjectHandles(a.as_raw_handle(), b.as_raw_handle()) != 0 }
 }
 
 #[cfg(test)]
@@ -94,5 +122,17 @@ mod tests {
         let mut out = LineWriter::new(Writes::default());
         write_line(&mut out, format_args!("{} {long}", "[a]")).unwrap();
         assert_eq!(out.get_ref().0, [format!("[a] {long}\n")]);
+    }
+
+    /// Two pipes must not count as one: a parent that reads only stderr would
+    /// hang mise once stdout is full.
+    #[cfg(windows)]
+    #[test]
+    fn same_object_tells_a_duplicate_from_another_pipe() {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let duplicate = writer.try_clone().unwrap();
+        let (_other_reader, other) = std::io::pipe().unwrap();
+        assert!(same_object(writer.as_handle(), duplicate.as_handle()));
+        assert!(!same_object(writer.as_handle(), other.as_handle()));
     }
 }
