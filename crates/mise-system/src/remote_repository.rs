@@ -53,16 +53,29 @@ fn git_failure_in_env(
 }
 
 /// The name of a variable that gives git a config key and holds a line break.
+/// git reads `GIT_CONFIG_KEY_<n>` only for an `n` below `GIT_CONFIG_COUNT`.
 /// `GIT_CONFIG_PARAMETERS`, which `git -c` sets, holds values too. A line break
 /// in one of those is valid, but telling them apart takes git's own parser.
 fn broken_git_config_var(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Option<String> {
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?.to_ascii_uppercase();
+            Some((name, value.to_string_lossy().into_owned()))
+        })
+        .collect();
+    let count = vars
+        .iter()
+        .find(|(name, _)| name == "GIT_CONFIG_COUNT")
+        .and_then(|(_, count)| count.trim_start().parse::<u32>().ok())
+        .unwrap_or(0);
     vars.into_iter().find_map(|(name, value)| {
-        let name = name.to_str()?.to_ascii_uppercase();
         let holds_key = name == "GIT_CONFIG_PARAMETERS"
             || name
                 .strip_prefix("GIT_CONFIG_KEY_")
-                .is_some_and(|index| index.bytes().all(|b| b.is_ascii_digit()));
-        (holds_key && value.to_string_lossy().contains(['\n', '\r'])).then_some(name)
+                .and_then(|index| index.parse::<u32>().ok())
+                .is_some_and(|index| index < count);
+        (holds_key && value.contains(['\n', '\r'])).then_some(name)
     })
 }
 
@@ -543,36 +556,40 @@ mod tests {
     }
     #[test]
     fn git_failures_hide_a_config_key_split_by_a_line_break() {
-        let failure = |name: &str, value: &str| {
+        let failure = |count: &str, name: &str, value: &str| {
             // what git prints for a key that holds a line break
             let output = Output {
                 status: Default::default(),
                 stdout: vec![],
                 stderr: format!("error: invalid key (newline): {value}\nfatal: bye\n").into(),
             };
-            git_failure_in_env(&output, [(name.into(), value.into())])
+            let vars = [("GIT_CONFIG_COUNT", count), (name, value)];
+            git_failure_in_env(&output, vars.map(|(k, v)| (k.into(), v.into())))
         };
         for newline in ["\n", "\r", "\r\n"] {
             let key = format!("url.https://u:TOP{newline}SECRET@host/.insteadOf");
-            for (name, value) in [
-                ("GIT_CONFIG_KEY_0", key.clone()),
-                ("GIT_CONFIG_KEY_12", key.clone()),
-                ("GIT_CONFIG_PARAMETERS", format!("'{key}'='https://x/'")),
+            for (count, name, value) in [
+                ("1", "GIT_CONFIG_KEY_0", key.clone()),
+                ("13", "GIT_CONFIG_KEY_12", key.clone()),
+                ("", "GIT_CONFIG_PARAMETERS", format!("'{key}'='https://x/'")),
             ] {
-                let message = failure(name, &value);
+                let message = failure(count, name, &value);
                 assert!(message.contains(name), "{message}");
                 assert!(!message.contains("TOP"), "{message}");
                 assert!(!message.contains("SECRET"), "{message}");
             }
         }
-        // Any other variable leaves git's message in place.
-        for (name, value) in [
-            ("GIT_CONFIG_KEY_0", "url.https://host/.insteadOf"),
-            ("GIT_CONFIG_PARAMETERS", "'a.b'='c'"),
-            ("GIT_CONFIG_VALUE_0", "two\nlines"),
-            ("OTHER", "two\nlines"),
+        // Any other variable leaves git's message in place, as does a key that
+        // git does not read.
+        for (count, name, value) in [
+            ("1", "GIT_CONFIG_KEY_0", "url.https://host/.insteadOf"),
+            ("1", "GIT_CONFIG_KEY_1", "two\nlines"),
+            ("", "GIT_CONFIG_KEY_0", "two\nlines"),
+            ("1", "GIT_CONFIG_PARAMETERS", "'a.b'='c'"),
+            ("1", "GIT_CONFIG_VALUE_0", "two\nlines"),
+            ("1", "OTHER", "two\nlines"),
         ] {
-            let message = failure(name, value);
+            let message = failure(count, name, value);
             assert!(message.ends_with("\nfatal: bye"), "{message}");
         }
     }
