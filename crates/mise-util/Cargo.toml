@@ -28,8 +28,12 @@ eyre = "0.6"
 flate2 = "1"
 fslock = "0.2"
 futures-util = "0.3"
-gix = { version = "<1", default-features = false, features = [
-  "max-performance-safe",
+gix = { version = ">=0.91, <1", default-features = false, features = [
+  "max-performance",
+  # keep every `working-tree-encoding` that checkouts supported before 0.91
+  "encoding-western",
+  "encoding-legacy",
+  "encoding-asian",
   "worktree-mutation",
   "sha1",
   "sha256",
