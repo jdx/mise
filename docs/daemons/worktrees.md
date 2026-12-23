@@ -770,6 +770,11 @@ which take precedence. A project's own `[settings.proxy]` in a pitchfork file
 is ignored. In pitchfork's LAN mode (`proxy.lan = true` or a `proxy.lan_ip`),
 the TLD is `local`.
 
+Set the `PITCHFORK_PROXY_*` variables in your shell or in pitchfork's config
+files rather than in a project's `[env]`. One supervisor serves every project
+and reads them when it starts, so with a value from `[env]` mise can print an
+address the proxy does not serve.
+
 Without any pitchfork config, mise uses pitchfork's defaults: `https://` on
 port 443 under `.localhost`. `mise env` therefore exports a URL even before the
 proxy is turned on. See pitchfork's
