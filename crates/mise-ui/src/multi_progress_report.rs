@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use clx::progress::{self, ProgressJobBuilder, ProgressOutput};
 
@@ -80,6 +80,37 @@ impl Drop for ProgressPauseGuard {
 }
 
 static INSTANCE: Mutex<Option<Arc<MultiProgressReport>>> = Mutex::new(None);
+
+/// Serializes every change to clx's pause flag, which is a single boolean: a
+/// writer that pauses and resumes around its own line must not interleave with
+/// a suspension being taken.
+///
+/// Nothing may log or take another lock of ours while holding it, because the
+/// logger takes it for every line.
+static PAUSE_FLAG: Mutex<()> = Mutex::new(());
+
+fn lock_pause_flag() -> MutexGuard<'static, ()> {
+    PAUSE_FLAG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// clx's pause flag is process-wide, so tests that change it take turns.
+#[cfg(test)]
+pub(crate) static PAUSE_TESTS: Mutex<()> = Mutex::new(());
+
+/// Write to the terminal with the progress frame cleared, then put it back.
+///
+/// If progress is already paused, a prompt or an elevated child owns the
+/// terminal, so `print` runs and progress stays paused for its owner to resume.
+pub fn print_above_progress(print: impl FnOnce()) {
+    let _flag = lock_pause_flag();
+    if progress::is_paused() {
+        print();
+        return;
+    }
+    progress::pause();
+    print();
+    progress::resume();
+}
 
 /// Print through [`MultiProgressReport::print_unless_paused`] when a report
 /// exists, and immediately otherwise.
@@ -165,9 +196,14 @@ impl MultiProgressReport {
     /// parallel. The renderer resumes only after the final guard is dropped.
     pub fn pause_progress(self: &Arc<Self>) -> ProgressPauseGuard {
         let mut state = self.pause_state.lock().unwrap();
-        let renderer_is_paused = !self.use_progress_ui || progress::is_paused();
-        if state.acquire(renderer_is_paused) {
-            progress::pause();
+        {
+            // Without an animated display there is no flag to change, so don't
+            // wait on a log line that is still being written.
+            let _flag = self.use_progress_ui.then(lock_pause_flag);
+            let renderer_is_paused = !self.use_progress_ui || progress::is_paused();
+            if state.acquire(renderer_is_paused) {
+                progress::pause();
+            }
         }
         ProgressPauseGuard {
             report: self.clone(),
@@ -213,6 +249,7 @@ impl MultiProgressReport {
     fn resume_progress(&self) {
         let mut state = self.pause_state.lock().unwrap();
         if state.release() {
+            let _flag = lock_pause_flag();
             progress::resume();
         }
         if state.count == 0 {
@@ -383,6 +420,19 @@ mod tests {
         pr.finish_with_message("test".into());
         pr.println("".into());
         pr.set_message("test".into());
+    }
+
+    #[test]
+    fn print_above_progress_leaves_an_existing_pause_in_place() {
+        let _serial = PAUSE_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        print_above_progress(|| assert!(progress::is_paused()));
+        assert!(!progress::is_paused());
+
+        progress::pause();
+        print_above_progress(|| assert!(progress::is_paused()));
+        let still_paused = progress::is_paused();
+        progress::resume();
+        assert!(still_paused, "a log line resumed someone else's pause");
     }
 
     #[test]

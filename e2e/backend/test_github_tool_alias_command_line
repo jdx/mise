@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# A tool named on the command line, and listed in no `[tools]`, installs with
+# the options of its `[tool_alias]`.
+
+export MISE_GPG_VERIFY=false
+# The default mode, under which `mise use` moves the request to the config it
+# writes before installing. The test harness runs with `merge`.
+export MISE_LOCKFILE_MODE=generate
+
+# `mise use` adds a `[tools]` entry, which would supply the options to the
+# commands after it, so each starts from the alias alone.
+alias_only() {
+  cat <<EOF >mise.toml
+[tool_alias]
+kz = "github:jdx/tiny[rename_exe=my-tiny]"
+EOF
+}
+
+alias_only
+assert_succeed "mise use kz@1.0.0"
+assert "ls '$MISE_DATA_DIR/installs/kz/1.0.0/bin'" "my-tiny"
+# The alias keeps its options: they are not copied into the new entry.
+assert_contains "cat mise.toml" 'kz = "1.0.0"'
+
+alias_only
+assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-tiny"
+
+alias_only
+assert_contains "mise x kz@1.1.0 -- my-tiny" "tiny v1.1.0"
+
+# `--global` does not install from project files, so one that lists the tool
+# does not get the alias options copied into the global config.
+alias_only
+cat <<EOF >>mise.toml
+[tools]
+kz = "2.0.0"
+EOF
+assert_succeed "mise use -g kz@1.0.0"
+assert_contains "cat '$MISE_CONFIG_DIR/config.toml'" 'kz = "1.0.0"'
+
+# Nor does it render their templates.
+cat <<'EOF' >mise.toml
+[tools]
+tiny = "{{ env.UNSET_VERSION }}"
+EOF
+assert_succeed "mise use -g --dry-run --remove kz"
+
+# Nor does an entry that does not apply here.
+alias_only
+cat <<EOF >>mise.toml
+[tools]
+kz = { version = "2.0.0", os = ["windows"] }
+EOF
+assert_succeed "mise use -e test kz@1.0.0"
+assert_contains "cat mise.test.toml" 'kz = "1.0.0"'

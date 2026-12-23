@@ -390,6 +390,7 @@ fn apply_config_options_to_runtime_request(
     candidates: Option<&[ToolRequest]>,
     mut tvr: ToolRequest,
 ) -> ToolRequest {
+    tvr.reapply_alias_options();
     if let Some(config_options) =
         candidates.and_then(|requests| configured_options_for_runtime_request(requests, &tvr))
     {
