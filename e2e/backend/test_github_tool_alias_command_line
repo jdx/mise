@@ -27,3 +27,20 @@ assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-
 
 alias_only
 assert_contains "mise x kz@1.1.0 -- my-tiny" "tiny v1.1.0"
+
+# `--global` does not install from project files, so one that lists the tool
+# does not get the alias options copied into the global config.
+alias_only
+cat <<EOF >>mise.toml
+[tools]
+kz = "2.0.0"
+EOF
+assert_succeed "mise use -g kz@1.0.0"
+assert_contains "cat '$MISE_CONFIG_DIR/config.toml'" 'kz = "1.0.0"'
+
+# Nor does it render their templates.
+cat <<'EOF' >mise.toml
+[tools]
+tiny = "{{ env.UNSET_VERSION }}"
+EOF
+assert_succeed "mise use -g --dry-run --remove kz"

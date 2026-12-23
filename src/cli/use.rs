@@ -317,6 +317,29 @@ impl Use {
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
+        // A tool named with a version that no `[tools]` lists is written as that
+        // version alone. Its alias options were for installing it: copying them
+        // could put one file's settings or credentials into another.
+        // Ask the files this run installs from, as they are before installing:
+        // the loaded request set also holds the arguments, `--global` skips
+        // project files, and another process can edit the destination meanwhile.
+        // Declared names render no templates.
+        let listed: std::collections::HashSet<_> = config
+            .config_files
+            .iter()
+            .filter(|(path, _)| !self.global || config::is_global_config(path))
+            .map(|(_, file)| file)
+            .chain([&cf])
+            .flat_map(|file| file.declared_tool_names())
+            .collect();
+        let version_only: std::collections::HashSet<_> = self
+            .tools
+            .iter()
+            .filter(|target| !target.has_options())
+            .filter_map(|target| target.tool.tvr.as_ref())
+            .map(|tvr| tvr.ba().short.clone())
+            .filter(|short| !listed.contains(short))
+            .collect();
         let pin = self.pin || !self.fuzzy && (Settings::get().pin || Settings::get().asdf_compat);
         let mut resolve_options = ResolveOptions {
             latest_versions: false,
@@ -403,26 +426,6 @@ impl Use {
             cf = latest_cf;
             Some(lock)
         };
-
-        // A tool named with a version that no `[tools]` lists is written as that
-        // version alone. Its alias options were for installing it: copying them
-        // could put one file's settings or credentials into another.
-        // The loaded request set also holds the arguments, so ask the files.
-        // Declared names render no templates.
-        let listed: std::collections::HashSet<_> = config
-            .config_files
-            .values()
-            .chain([&cf])
-            .flat_map(|file| file.declared_tool_names())
-            .collect();
-        let version_only: std::collections::HashSet<_> = self
-            .tools
-            .iter()
-            .filter(|target| !target.has_options())
-            .filter_map(|target| target.tool.tvr.as_ref())
-            .map(|tvr| &tvr.ba().short)
-            .filter(|short| !listed.contains(*short))
-            .collect();
 
         for (ba, tvl) in &versions.iter().chunk_by(|tv| tv.ba()) {
             let versions: Vec<_> = tvl
