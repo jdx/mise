@@ -76,6 +76,22 @@ or set a namespace in each project. mise rejects duplicate IDs among the
 projects it loads, but it cannot detect a collision with a project outside that
 hierarchy and its references.
 
+When a parent config declares the namespace, mise registers that parent
+directory with pitchfork, so every project inheriting the namespace runs under
+it and shares one proxy project name, as in `http://api.shop.localhost`. Each
+daemon still runs from its own project directory. A parent config above the git
+repository is not registered; each project then registers its own directory.
+
+Entering one such project starts only its own `auto = ["start"]` daemons, not
+those of the other projects in the namespace. mise starts them, so they do not
+start from pitchfork's shell hook alone; activate mise in your shell.
+
+pitchfork 2.39.0 and older cannot move a namespace that is already registered to
+another directory. A project that older mise registered keeps working where it
+is, and mise warns that you need a newer pitchfork before the other projects in
+the namespace can start. While that project's daemons are running, mise leaves
+its registration where it is; stop them and start again to move it.
+
 Global and system config cannot set `[daemons_settings]`; mise ignores the
 table there with a warning.
 

@@ -2,6 +2,34 @@
 
 git init -q -b main .
 
+# rebase_lookup WORKFLOW HEAD_REPO HEAD BASE runs the workflow's step that looks
+# up a ticked pull request, with a curl that answers with that pull request.
+mkdir -p stub
+cat >stub/curl <<'SH'
+#!/usr/bin/env bash
+cat "$PULL"
+SH
+chmod +x stub/curl
+cat >rebase_lookup <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+awk '/- id: rebase$/ { step = 1 }
+  step && /^        env:$/ { exit }
+  run { print substr($0, 11) }
+  step && /^        run: [|]$/ { run = 1 }' "$1" >lookup.sh
+[ -s lookup.sh ] || { echo "no lookup step in $1"; exit 2; }
+BRANCH=$(sed -n "s/^          BRANCH: '\(.*\)'$/\1/p" "$1")
+jq -n --arg repo "$2" --arg head "$3" --arg base "$4" \
+  '{head: {ref: $head, repo: {full_name: $repo}}, base: {ref: $base, repo: {default_branch: "main"}}}' >pull.json
+: >output
+export BRANCH PULL=pull.json GITHUB_OUTPUT=output GITHUB_REPOSITORY=acme/app
+export GITHUB_API_URL=https://api.invalid TOKEN=token NUMBER=7
+status=0
+PATH="$PWD/stub:$PATH" bash -e lookup.sh || status=$?
+cat output
+exit "$status"
+SH
+
 assert_contains "mise generate github-action" "uses: actions/checkout@v7"
 assert_contains "mise generate github-action" "uses: jdx/mise-action@v5"
 assert_contains "mise generate github-action --task=build" "run: mise run build"
@@ -38,6 +66,13 @@ assert_contains "mise generate github-action --upgrade-pr" "contains(github.even
 assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
 assert_contains "mise generate github-action --upgrade-pr" '.head.ref == env.BRANCH'
 assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'mise/upgrade'"
+# The base branch's mise.toml runs with the token, so it has to be the default one.
+mise generate github-action --upgrade-pr >single.yml
+refused="::error::#7 is not an upgrade pull request from this repository to its default branch"
+assert "bash rebase_lookup single.yml acme/app mise/upgrade main" "base=main"
+assert_fail_contains "bash rebase_lookup single.yml acme/app mise/upgrade other" "$refused"
+assert_fail_contains "bash rebase_lookup single.yml fork/app mise/upgrade main" "$refused"
+assert_fail_contains "bash rebase_lookup single.yml acme/app mise/upgrade-node main" "$refused"
 assert_contains "mise generate github-action --upgrade-pr" 'REBASE: ${{ github.event.issue.number }}'
 assert_contains "mise generate github-action --upgrade-pr" 'ref: ${{ steps.rebase.outputs.base }}'
 assert_contains "mise generate github-action --upgrade-pr" 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
@@ -67,6 +102,11 @@ export MISE_EXPERIMENTAL=1
 assert_contains "mise generate github-action --upgrade-pr" 'exec mise upgrade --pr "$@"'
 assert_not_contains "mise generate github-action --upgrade-pr" "--bump"
 assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'deps/'"
+mise generate github-action --upgrade-pr >groups.yml
+assert "bash rebase_lookup groups.yml acme/app deps/tools main" "base=main"
+assert_fail_contains "bash rebase_lookup groups.yml acme/app deps/tools other" "$refused"
+assert_fail_contains "bash rebase_lookup groups.yml fork/app deps/tools main" "$refused"
+assert_fail_contains "bash rebase_lookup groups.yml acme/app feature main" "$refused"
 assert_contains "mise generate github-action --upgrade-pr" "persist-credentials: false"
 assert_not_contains "mise generate github-action --upgrade-pr" "SCHEDULE"
 assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'cron: "0 6 * * 0,2-6"'

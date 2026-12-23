@@ -158,7 +158,16 @@ pub struct State {
     pub root: PathBuf,
     pub profile: Vec<String>,
     pub namespace: String,
+    /// The directory registered for the namespace, when it is an ancestor of
+    /// `root`. Empty when the registration names `root` itself.
+    #[serde(default)]
+    pub dir: PathBuf,
     pub ids: Vec<String>,
+    /// Retired IDs that another root of the namespace now declares. This root
+    /// no longer stops them, but prune still waits for them to stop: the
+    /// process under one may be this root's, using its data.
+    #[serde(default)]
+    pub claimed: Vec<String>,
     pub bin: PathBuf,
     pub config_hash: String,
     /// Ports allocated per daemon name. Persisting them keeps an `auto`
@@ -194,6 +203,10 @@ pub struct State {
     /// stopped; until then the unchanged fast path must not be taken.
     #[serde(default)]
     pub label_detach_pending: bool,
+    /// The pitchfork that refused to move this registration to another
+    /// directory, which mise does not ask again.
+    #[serde(default)]
+    pub move_refused_by: String,
     /// Identity of the pitchfork executable `named_depends` was probed with, so
     /// a shell hook does not run `pitchfork schema` on every prompt.
     #[serde(default)]
@@ -203,6 +216,15 @@ pub struct State {
     /// by the qualified key.
     #[serde(default)]
     pub named_depends: bool,
+    /// When each daemon name was last added to this root's configuration, in
+    /// nanoseconds since the epoch. Says which of two roots that have both
+    /// dropped a name had it last.
+    #[serde(default)]
+    pub declared_at: BTreeMap<String, u64>,
+    /// The daemon names of the last registration that succeeded. The generated
+    /// file cannot say: a failed registration writes it too.
+    #[serde(default)]
+    pub declared: BTreeSet<String>,
     /// Databases on shared server providers that mise named after this root.
     /// Kept, like `ids`, after the configuration stops using them, so
     /// `mise daemons prune` can drop them once the root is deleted.
@@ -253,7 +275,196 @@ pub fn read_state(root: &Path) -> Result<State> {
             ..State::default()
         });
     }
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let mut state = serde_json::from_slice(&std::fs::read(path)?)?;
+    disown_claimed(
+        &mise_util::dirs::STATE.join("daemons"),
+        &state_dir(root),
+        &mut state,
+    );
+    Ok(state)
+}
+
+/// The daemon names in the configuration last generated into a state directory,
+/// or `None` when it cannot be read, which is not the same as declaring nothing.
+fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
+    std::fs::read_to_string(dir.join("pitchfork.toml"))
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+        .map(|mut config| match config.remove("daemons") {
+            Some(toml::Value::Table(daemons)) => {
+                daemons.into_iter().map(|(name, _)| name).collect()
+            }
+            _ => BTreeSet::new(),
+        })
+}
+
+/// The [`State::declared_at`] of a registration declaring `declared`, after
+/// `previous`. `moved` says the namespace changed, so the old dates say nothing
+/// about the new IDs.
+fn date_declarations(
+    previous: &State,
+    moved: bool,
+    declared: &BTreeSet<String>,
+    now: u64,
+) -> BTreeMap<String, u64> {
+    let mut dated = if moved {
+        BTreeMap::new()
+    } else {
+        previous.declared_at.clone()
+    };
+    for name in declared {
+        if !previous.declared.contains(name) || !dated.contains_key(name) {
+            dated.insert(name.clone(), now);
+        }
+    }
+    dated
+}
+
+/// Lets go of the IDs a root retired whose name another root of the namespace
+/// now declares. Roots can share a namespace, so such an ID names the other
+/// root's daemon, and stopping it from here would stop that one. The other root
+/// keeps the ID after dropping the declaration, since its daemon may still run.
+/// Once no other root holds the name, the ID comes back: nothing else would stop
+/// a process still running under it. It does not come back while another root's
+/// state cannot be read. An ID from a namespace the root has since left stays
+/// released. A root whose directory is gone declares nothing.
+///
+/// Port claims stay, since the process under a released ID may still be this
+/// root's; see [`is_stale_claim`].
+pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
+    let declared = if state.root.is_dir() {
+        let Some(declared) = declared_names(mine) else {
+            return;
+        };
+        declared
+    } else {
+        BTreeSet::new()
+    };
+    let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    let retired: BTreeSet<String> = state
+        .ids
+        .iter()
+        .chain(&state.claimed)
+        .map(|id| name(id))
+        .filter(|name| !declared.contains(name))
+        .collect();
+    // The common case, which reads no other project's state.
+    if retired.is_empty() {
+        return;
+    }
+    let others = Holders::read(base, mine, &state.namespace);
+    let gone = !state.root.is_dir();
+    let mut all = std::mem::take(&mut state.ids);
+    let released = std::mem::take(&mut state.claimed);
+    for id in &released {
+        if !all.contains(id) {
+            all.push(id.clone());
+        }
+    }
+    let namespace = state.namespace.as_str();
+    (state.claimed, state.ids) = all.into_iter().partition(|id| {
+        if id.split_once('/').is_some_and(|(ns, _)| ns != namespace) {
+            return true;
+        }
+        let name = name(id);
+        if !retired.contains(&name) {
+            return false;
+        }
+        // A root that dropped the declaration too has only a claim to the ID,
+        // which counts when it had the name later than this root did, or this
+        // root has already given it up or is gone.
+        let was_released = released.contains(id);
+        let mine = state.declared_at.get(&name).copied().unwrap_or_default();
+        others.declared.contains(&name)
+            || others
+                .registered
+                .get(&name)
+                .is_some_and(|theirs| was_released || gone || *theirs > mine)
+            || (was_released && others.unreadable)
+    });
+}
+
+/// The names the other roots of a namespace hold.
+#[derive(Default)]
+struct Holders {
+    /// Registered with pitchfork, whether or not still declared, with the
+    /// latest [`State::declared_at`] among the roots holding it.
+    registered: BTreeMap<String, u64>,
+    /// Registered and still declared.
+    declared: BTreeSet<String>,
+    /// Some root's state could not be read, so it may hold anything.
+    unreadable: bool,
+}
+
+impl Holders {
+    fn read(base: &Path, mine: &Path, namespace: &str) -> Self {
+        let mut holders = Self::default();
+        let entries = std::fs::read_dir(base).into_iter().flatten().flatten();
+        for dir in entries.map(|entry| entry.path()) {
+            if dir == mine || !dir.is_dir() {
+                continue;
+            }
+            let content = match std::fs::read(dir.join("state.json")) {
+                Ok(content) => content,
+                Err(err) => {
+                    holders.unreadable |= err.kind() != std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            let Ok(other) = serde_json::from_slice::<State>(&content) else {
+                holders.unreadable = true;
+                continue;
+            };
+            if other.namespace != namespace {
+                continue;
+            }
+            match std::fs::metadata(&other.root) {
+                Ok(root) if root.is_dir() => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    holders.unreadable |= err.kind() != std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            }
+            // The generated file is written before pitchfork accepts it, and
+            // the IDs only after, so a failed registration claims nothing.
+            let registered: BTreeSet<String> = other
+                .ids
+                .iter()
+                .map(|id| id.rsplit('/').next().unwrap_or(id).to_string())
+                .collect();
+            match declared_names(&dir) {
+                Some(declared) => holders
+                    .declared
+                    .extend(declared.intersection(&registered).cloned()),
+                None => holders.unreadable |= dir.join("pitchfork.toml").exists(),
+            }
+            for name in registered {
+                let declared_at = other.declared_at.get(&name).copied().unwrap_or_default();
+                let latest = holders.registered.entry(name).or_default();
+                *latest = declared_at.max(*latest);
+            }
+        }
+        holders
+    }
+}
+
+/// A claim under a released ID says nothing by its status, which is now the
+/// other root's to report. It still counts while something holds its port.
+fn is_stale_claim(state: &State, daemon: &str, port: u16) -> bool {
+    let holds = |ids: &[String]| ids.iter().any(|id| id.rsplit('/').next() == Some(daemon));
+    holds(&state.claimed) && !holds(&state.ids) && !port_is_taken(port)
+}
+
+/// Whether `other` released this daemon's ID to a root holding `registered`.
+fn is_taken_over(other: &State, daemon: &str, registered: &[String]) -> bool {
+    let named = |id: &&String| id.rsplit('/').next() == Some(daemon);
+    !other.ids.iter().any(|id| named(&id))
+        && other
+            .claimed
+            .iter()
+            .filter(named)
+            .any(|id| registered.contains(id))
 }
 
 /// Fail before registering configuration when another project root on this
@@ -331,9 +542,11 @@ fn claimed_ports(mine: &Path) -> Vec<(State, String, u16)> {
         let Ok(other) = std::fs::read(dir.join("state.json")) else {
             continue;
         };
-        let Ok(other) = serde_json::from_slice::<State>(&other) else {
+        let Ok(mut other) = serde_json::from_slice::<State>(&other) else {
             continue;
         };
+        // A name another root took over is that root's daemon now.
+        disown_claimed(&mise_util::dirs::STATE.join("daemons"), &dir, &mut other);
         // A removed checkout keeps no claim; its ports are free to reuse.
         if !other.root.is_dir() {
             continue;
@@ -486,15 +699,8 @@ impl Runtime {
     }
 
     pub async fn active(&self, root: &Path, state: &State) -> Result<bool> {
-        for id in &state.ids {
-            if let Ok(value) = self.status(root, id).await
-                && matches!(
-                    value["status"].as_str(),
-                    Some("running" | "waiting" | "stopping")
-                )
-            {
-                return Ok(true);
-            }
+        if self.running(root, state).await {
+            return Ok(true);
         }
         if self.supervisor_up(root).await? {
             let sessions: Vec<serde_json::Value> = serde_json::from_str(
@@ -512,6 +718,21 @@ impl Runtime {
             }
         }
         Ok(false)
+    }
+
+    /// Whether any of these daemons has a process, or is waiting for one.
+    async fn running(&self, root: &Path, state: &State) -> bool {
+        for id in &state.ids {
+            if let Ok(value) = self.status(root, id).await
+                && matches!(
+                    value["status"].as_str(),
+                    Some("running" | "waiting" | "stopping")
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// See [`claimed_ports`]: only a port that another root is actively serving
@@ -541,6 +762,8 @@ impl Runtime {
         if ports.is_empty() {
             return Ok(clear);
         }
+        // As saved by the last registration, not the one being made.
+        let registered = read_state(root)?.ids;
         for (other, other_name, port) in claimed {
             let Some((name, _)) = ports.iter().find(|(_, claim)| claim.port == port) else {
                 continue;
@@ -553,6 +776,16 @@ impl Runtime {
             // here. An unreachable supervisor leaves the port available rather
             // than blocking a start that used to work.
             let other_daemon = claim_daemon(&other_name);
+            if is_stale_claim(&other, other_daemon, port) {
+                continue;
+            }
+            // What runs under an ID this root has registered and another has
+            // released is this root's own daemon.
+            if claim_daemon(name) == other_daemon
+                && is_taken_over(&other, other_daemon, &registered)
+            {
+                continue;
+            }
             let id = other
                 .ids
                 .iter()
@@ -667,6 +900,7 @@ impl Runtime {
         // entries cost nothing because a conflict is only reported once the
         // daemon holding the port answers as running.
         let ports = carry_port_claims(&previous.ports, set);
+        let declared: BTreeSet<String> = set.daemons.values().map(|d| d.name.clone()).collect();
         let mut state = State {
             // Canonical, like the directory this state lives in: recording an
             // alias against a directory named for its target leaves a record
@@ -675,6 +909,13 @@ impl Runtime {
             root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
             profile,
             namespace: desired,
+            // Nothing is registered for a project without daemons.
+            dir: set
+                .namespace_dirs
+                .get(root)
+                .filter(|_| !set.daemons.is_empty())
+                .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+                .unwrap_or_default(),
             // IDs from the previous namespace name daemons that are no longer
             // reachable; nothing is running under them, so drop them here rather
             // than forwarding unresolvable IDs to pitchfork.
@@ -683,6 +924,9 @@ impl Runtime {
             } else {
                 previous.ids.clone()
             },
+            // Kept across a namespace change: the check above cannot ask
+            // whether these still run, and prune has to.
+            claimed: previous.claimed.clone(),
             bin: self.bin.clone(),
             config_hash: String::new(),
             ports,
@@ -697,8 +941,18 @@ impl Runtime {
             label_registered: false,
             label_unsupported_by: String::new(),
             label_detach_pending: false,
+            move_refused_by: String::new(),
             named_depends_for: previous.named_depends_for.clone(),
             named_depends: previous.named_depends,
+            declared_at: date_declarations(
+                &previous,
+                changed,
+                &declared,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos() as u64),
+            ),
+            declared,
             resources: previous.resources.clone(),
         };
         for owned in super::providers::owned_resources(root, set) {
@@ -737,7 +991,34 @@ impl Runtime {
                 state.ids.push(id);
             }
         }
-        let content = render(set, &state, named_depends)?;
+        let bin_stamp = executable_stamp(&self.bin);
+        // Stay where the last attempt left this namespace until pitchfork is
+        // replaced. Chosen before rendering, which depends on the directory.
+        if !changed && !previous.move_refused_by.is_empty() && previous.move_refused_by == bin_stamp
+        {
+            state.dir = previous.dir.clone();
+            state.move_refused_by = bin_stamp.clone();
+        }
+        // A registration with running daemons stays put until they stop.
+        // pitchfork may refuse to move it, which would read as a lasting refusal.
+        if !changed
+            && !previous.config_hash.is_empty()
+            && state.dir != previous.dir
+            && self.running(root, &previous).await
+        {
+            state.dir = previous.dir.clone();
+            let message = format!(
+                "{} stays registered where it is while its daemons run; stop them so projects can share namespace {:?}",
+                root.display(),
+                state.namespace,
+            );
+            if force_registration {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+        let mut content = render(set, &state, named_depends)?;
         let file = state_dir(root).join("pitchfork.toml");
         // The pitchfork is part of it: a different or replaced one, such as one a
         // project was downgraded to, may not read this configuration, so it has to
@@ -776,11 +1057,11 @@ impl Runtime {
         };
         // The label lives in pitchfork's registry rather than the rendered file,
         // so the file comparing equal says nothing about it.
-        let bin_stamp = executable_stamp(&self.bin);
         let label_current = label_is_current(&previous, &state, &bin_stamp);
         if !force_registration
             && !changed
             && label_current
+            && state.dir == previous.dir
             && state.config_hash == previous.config_hash
             && std::fs::read(&file).ok().as_deref() == Some(content.as_bytes())
         {
@@ -812,14 +1093,17 @@ impl Runtime {
         // leaves the old one in place. That is done only when nothing runs,
         // like a namespace change; a running project keeps the stale label
         // until it is stopped, which only affects how its hostname routes.
-        let removing = changed || set.daemons.is_empty();
+        // pitchfork also refuses to move a namespace to another directory while
+        // this file is still attached to the old one.
+        let moved = !previous.config_hash.is_empty() && state.dir != previous.dir;
+        let removing = changed || moved || set.daemons.is_empty();
         let stale = label_is_stale(&previous, label.is_some());
         let running = stale && !removing && self.active(root, &previous).await?;
         let plan = plan_label(stale, removing, running);
         state.label_registered = label.is_some() || plan.pending;
         state.label_detach_pending = plan.pending;
         if !state.label.is_empty() && !external.label {
-            state.label_unsupported_by = bin_stamp;
+            state.label_unsupported_by = bin_stamp.clone();
         }
         if removing || plan.detach {
             self.output(
@@ -834,20 +1118,51 @@ impl Runtime {
         }
         write_if_changed(&file, content.as_bytes())?;
         if !set.daemons.is_empty() {
-            let mut args = vec![
-                "config".into(),
-                "add".into(),
-                file.to_string_lossy().into_owned(),
-                "--dir".into(),
-                root.to_string_lossy().into_owned(),
-                "--namespace".into(),
-                state.namespace.clone(),
-            ];
-            if let Some(label) = label {
-                args.push("--label".into());
-                args.push(label);
+            let namespace = state.namespace.clone();
+            let add = |dir: &Path| {
+                let dir = if dir.as_os_str().is_empty() {
+                    root
+                } else {
+                    dir
+                };
+                let mut args = vec![
+                    "config".into(),
+                    "add".into(),
+                    file.to_string_lossy().into_owned(),
+                    "--dir".into(),
+                    dir.to_string_lossy().into_owned(),
+                    "--namespace".into(),
+                    namespace.clone(),
+                ];
+                if let Some(label) = &label {
+                    args.push("--label".into());
+                    args.push(label.clone());
+                }
+                args
+            };
+            if let Err(err) = self.output(root, &add(&state.dir)).await {
+                // pitchfork 2.39.0 keeps a detached namespace bound to its old
+                // directory. The file was detached above, so put it back.
+                // Any other failure is left for the next run to retry.
+                if !moved || !is_move_refusal(&err.to_string()) {
+                    return Err(err);
+                }
+                let desired = std::mem::replace(&mut state.dir, previous.dir.clone());
+                content = render(set, &state, named_depends)?;
+                state.config_hash =
+                    mise_util::hash::hash_to_str(&(&content, pitchfork_identity(&self.bin)));
+                write_if_changed(&file, content.as_bytes())?;
+                if self.output(root, &add(&state.dir)).await.is_err() {
+                    return Err(err);
+                }
+                warn!(
+                    "pitchfork cannot move namespace {:?} to {}, so {} stays registered where it was and other projects sharing the namespace cannot start: update pitchfork",
+                    state.namespace,
+                    desired.display(),
+                    root.display(),
+                );
+                state.move_refused_by = bin_stamp;
             }
-            self.output(root, &args).await?;
         }
         write_if_changed(
             &state_dir(root).join("state.json"),
@@ -1092,6 +1407,26 @@ pub fn namespace(root: &Path) -> Result<String> {
     Ok(format!("{base}-{}", mise_util::hash::hash_to_str(&root)))
 }
 
+/// Whether `config add` failed because the namespace is bound to another
+/// directory. The message can arrive wrapped, with a gutter on each line.
+fn is_move_refusal(error: &str) -> bool {
+    error
+        .split_whitespace()
+        .filter(|word| *word != "│")
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("conflicts with namespace")
+}
+
+/// Pitchfork starts every `auto = ["start"]` daemon it can see from a shell's
+/// directory, which under a registration shared with sibling projects includes
+/// theirs. mise starts such a root's own daemons itself instead.
+fn without_auto_start(table: &mut toml::Table) {
+    if let Some(auto) = table.get_mut("auto").and_then(toml::Value::as_array_mut) {
+        auto.retain(|value| value.as_str() != Some("start"));
+    }
+}
+
 /// `named_depends` says whether the pitchfork that reads the file accepts
 /// `{ id, as }` entries in `depends`; when it does not they are written as IDs.
 pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<String> {
@@ -1156,6 +1491,10 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
                 toml::Value::String(state.profile.join(",")),
             );
         }
+        if !state.dir.as_os_str().is_empty() {
+            anchor_paths(&mut table, &state.root);
+            without_auto_start(&mut table);
+        }
         daemons.insert(daemon.name.clone(), toml::Value::Table(table));
     }
     let mut groups = toml::Table::new();
@@ -1196,6 +1535,52 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
         doc.insert("groups".into(), toml::Value::Table(groups));
     }
     Ok(header + &toml::to_string_pretty(&doc)?)
+}
+
+/// Make a daemon's paths absolute under its project root.
+///
+/// pitchfork resolves `dir`, `env_file` and `watch` against the directory the
+/// configuration is registered for, and runs a daemon there when it sets no
+/// `dir`. A registration for an ancestor would otherwise move the daemon.
+fn anchor_paths(table: &mut toml::Table, root: &Path) {
+    // `~` is pitchfork's to expand, for the user the daemon runs as.
+    let anchor = |base: &str, path: &str| {
+        if path.starts_with('~') {
+            path.to_string()
+        } else {
+            Path::new(base).join(path).to_string_lossy().into_owned()
+        }
+    };
+    let root = root.to_string_lossy();
+    let dir = table
+        .get("dir")
+        .and_then(toml::Value::as_str)
+        .map(|dir| anchor(&root, dir))
+        .unwrap_or_else(|| root.to_string());
+    table.insert("dir".into(), toml::Value::String(dir));
+    // `watch` holds globs, so a `[` in the project's own path must stay literal.
+    let pattern_root: String = root
+        .chars()
+        .map(|c| match c {
+            '*' | '?' | '[' | ']' | '{' | '}' => format!("[{c}]"),
+            // An escape to pitchfork's globs, except on Windows.
+            '\\' if !cfg!(windows) => "\\\\".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    for (key, base) in [("env_file", root.as_ref()), ("watch", &pattern_root)] {
+        match table.get_mut(key) {
+            Some(toml::Value::String(path)) => *path = anchor(base, path),
+            Some(toml::Value::Array(paths)) => {
+                for value in paths {
+                    if let toml::Value::String(path) = value {
+                        *path = anchor(base, path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Which pitchfork executable this is, from its path, size and modification time,
@@ -1239,6 +1624,178 @@ fn schema_accepts_argv_run(schema: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_id_another_root_declares_is_let_go() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("daemons");
+        let root = |name: &str, namespace: &str, declared: &[&str]| {
+            let root = temp.path().join(name);
+            let dir = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let daemons: String = declared
+                .iter()
+                .map(|daemon| format!("[daemons.{daemon}]\nrun = \"true\"\n"))
+                .collect();
+            std::fs::write(dir.join("pitchfork.toml"), daemons).unwrap();
+            let state = State {
+                root,
+                namespace: namespace.into(),
+                ids: declared
+                    .iter()
+                    .map(|daemon| format!("{namespace}/{daemon}"))
+                    .collect(),
+                ..State::default()
+            };
+            std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            (dir, state)
+        };
+        let (dir, mut state) = root("api", "shop", &["own"]);
+        state.ids = ["own", "moved", "kept", "elsewhere"]
+            .map(|daemon| format!("shop/{daemon}"))
+            .into();
+        root("web", "shop", &["moved"]);
+        root("other", "another", &["elsewhere"]);
+        // A generated file that cannot be read declares nothing for certain.
+        let (damaged, mut unknown) = root("damaged", "shop", &["db"]);
+        std::fs::remove_file(damaged.join("pitchfork.toml")).unwrap();
+        unknown.ids = vec!["shop/moved".into()];
+        disown_claimed(temp.path(), &damaged, &mut unknown);
+        assert_eq!(unknown.ids, vec!["shop/moved"]);
+        // Its file was rewritten, but the registration never succeeded.
+        let (failed, _) = root("failed", "shop", &["kept"]);
+        let unregistered = State {
+            root: temp.path().join("failed"),
+            namespace: "shop".into(),
+            ..State::default()
+        };
+        std::fs::write(
+            failed.join("state.json"),
+            serde_json::to_vec(&unregistered).unwrap(),
+        )
+        .unwrap();
+
+        let mut current = state.clone();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.ids, ["shop/own", "shop/kept", "shop/elsewhere"]);
+        assert_eq!(current.claimed, ["shop/moved"]);
+
+        // The sibling keeps the ID after dropping the declaration.
+        std::fs::remove_dir_all(&damaged).unwrap();
+        std::fs::write(base.join("web/pitchfork.toml"), "").unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["shop/moved"]);
+
+        // A sibling that cannot be read may still hold it.
+        let web = std::fs::read(base.join("web/state.json")).unwrap();
+        std::fs::write(base.join("web/state.json"), "{").unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["shop/moved"]);
+
+        // The ID comes back once the sibling forgets it.
+        let mut forgot: State = serde_json::from_slice(&web).unwrap();
+        forgot.ids.clear();
+        std::fs::write(
+            base.join("web/state.json"),
+            serde_json::to_vec(&forgot).unwrap(),
+        )
+        .unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(
+            current.ids,
+            ["shop/own", "shop/kept", "shop/elsewhere", "shop/moved"]
+        );
+        assert!(current.claimed.is_empty());
+        // One from a namespace the root has left is not taken back.
+        current.claimed = vec!["before/gone".into()];
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["before/gone"]);
+        // A root that is gone leaves an ID to any sibling still holding it,
+        // whether or not the release was ever saved.
+        std::fs::write(base.join("web/state.json"), web).unwrap();
+
+        // Once its directory is gone it no longer declares anything.
+        root("twin", "shop", &["own"]);
+        std::fs::remove_dir(&state.root).unwrap();
+        let mut gone = state.clone();
+        disown_claimed(&base, &dir, &mut gone);
+        assert_eq!(gone.ids, ["shop/kept", "shop/elsewhere"]);
+        assert_eq!(gone.claimed, ["shop/own", "shop/moved"]);
+    }
+
+    #[test]
+    fn the_root_that_declared_a_name_last_keeps_its_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let root = |name: &str, declared: u64| {
+            let root = temp.path().join(name);
+            let dir = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            // Both have since dropped the declaration.
+            std::fs::write(dir.join("pitchfork.toml"), "").unwrap();
+            let state = State {
+                root,
+                namespace: "shop".into(),
+                ids: vec!["shop/db".into()],
+                declared_at: [("db".to_string(), declared)].into(),
+                ..State::default()
+            };
+            std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            (dir, state)
+        };
+        let (api, mut earlier) = root("api", 1);
+        let (web, mut later) = root("web", 2);
+
+        disown_claimed(&base, &api, &mut earlier);
+        assert_eq!(earlier.claimed, ["shop/db"]);
+        disown_claimed(&base, &web, &mut later);
+        assert_eq!(later.ids, ["shop/db"]);
+    }
+
+    #[test]
+    fn a_name_is_dated_from_when_it_was_last_declared() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let previous = State {
+            declared_at: [("db".to_string(), 1), ("web".to_string(), 1)].into(),
+            declared: names(&["db"]),
+            ..State::default()
+        };
+        let dated = date_declarations(&previous, false, &names(&["db", "web"]), 2);
+        assert_eq!(dated["db"], 1, "declared all along");
+        // Also after a failed registration, which saved no state.
+        assert_eq!(dated["web"], 2, "declared again");
+        let dated = date_declarations(&previous, false, &names(&[]), 3);
+        assert_eq!(dated["web"], 1, "a dropped name keeps its date");
+        let dated = date_declarations(&previous, true, &names(&["db"]), 4);
+        assert_eq!(dated, [("db".to_string(), 4)].into());
+    }
+
+    #[test]
+    fn a_released_claim_counts_only_while_its_port_is_held() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = listener.local_addr().unwrap().port();
+        let state = State {
+            claimed: vec!["shop/db".into()],
+            ..State::default()
+        };
+        assert!(!is_stale_claim(&state, "db", held));
+        drop(listener);
+        assert!(is_stale_claim(&state, "db", held));
+        // A claim under an ID the root still holds is judged by status alone.
+        assert!(!is_stale_claim(&state, "web", held));
+        // Only the root that took the ID over ignores the claim.
+        assert!(is_taken_over(&state, "db", &["shop/db".into()]));
+        assert!(!is_taken_over(&state, "db", &["shop/web".into()]));
+    }
+
+    #[test]
+    fn a_shared_registration_leaves_starting_to_mise() {
+        let mut table: toml::Table = toml::from_str(r#"auto = ["start", "stop"]"#).unwrap();
+        without_auto_start(&mut table);
+        assert_eq!(table["auto"], toml::Value::Array(vec!["stop".into()]));
+    }
 
     #[test]
     fn a_bound_loopback_port_is_taken() {
@@ -1534,6 +2091,34 @@ cmd config help="Attach externally generated configuration to a project." {
         // The worktree component never becomes part of the registered label.
         assert_eq!(project_label(&set, &root), "shop");
         assert_eq!(project_label(&set, Path::new("/other")), "");
+    }
+
+    #[test]
+    fn paths_stay_in_the_project_when_an_ancestor_is_registered() {
+        let root = Path::new("/repo/apps/[web]");
+        let joined = |base: &str, path: &str| {
+            toml::Value::String(Path::new(base).join(path).to_string_lossy().into_owned())
+        };
+        let text = |s: &str| toml::Value::String(s.into());
+        let mut table = toml::Table::new();
+        anchor_paths(&mut table, root);
+        assert_eq!(table["dir"].as_str(), root.to_str());
+
+        let mut table = toml::Table::from_iter([
+            ("dir".to_string(), text("server")),
+            ("env_file".to_string(), text("~/shared.env")),
+            (
+                "watch".to_string(),
+                toml::Value::Array(vec![text("src/**/*.rs")]),
+            ),
+        ]);
+        anchor_paths(&mut table, root);
+        assert_eq!(table["dir"], joined("/repo/apps/[web]", "server"));
+        assert_eq!(table["env_file"].as_str(), Some("~/shared.env"));
+        assert_eq!(
+            table["watch"][0],
+            joined("/repo/apps/[[]web[]]", "src/**/*.rs")
+        );
     }
 
     /// The shape of `run` in the schemas pitchfork 2.27.0 and 2.28.0 print.
