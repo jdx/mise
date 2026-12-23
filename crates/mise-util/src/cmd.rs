@@ -3404,7 +3404,10 @@ impl<'a> CmdLineRunner<'a> {
             let sandbox = sandbox.clone();
             // Read here rather than after fork: it opens and reads the program.
             let executables = if sandbox.deny_process {
-                crate::sandbox::launch_executables(&initial_program)
+                crate::sandbox::launch_executables(
+                    &initial_program,
+                    self.cmd.as_std().get_current_dir(),
+                )
             } else {
                 Vec::new()
             };

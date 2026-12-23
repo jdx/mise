@@ -651,7 +651,7 @@ impl SandboxConfig {
     #[cfg(target_os = "linux")]
     fn apply_linux(&self, program: &str) -> eyre::Result<()> {
         if self.needs_landlock() {
-            let executables = launch_executables(std::path::Path::new(program));
+            let executables = launch_executables(std::path::Path::new(program), None);
             landlock::apply_landlock(self, &executables)?;
         }
         // the filter also refuses terminal input injection, which every sandbox needs
@@ -745,11 +745,18 @@ pub fn landlock_apply(
 /// still replaces this process: it stays in the sandbox and under the seccomp
 /// filter that refuses new processes.
 ///
-/// Reads the file, so call it before forking, not in `pre_exec`.
+/// Reads the file, so call it before forking, not in `pre_exec`. `current_dir`
+/// is the one the program will be started in, which a relative `program` is
+/// found from. The rules are added after the change of directory, so the path
+/// itself is returned as given.
 #[cfg(target_os = "linux")]
-pub fn launch_executables(program: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub fn launch_executables(
+    program: &std::path::Path,
+    current_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let file = current_dir.map_or_else(|| program.to_path_buf(), |dir| dir.join(program));
     std::iter::once(program.to_path_buf())
-        .chain(crate::elf::interpreter(program))
+        .chain(crate::elf::interpreter(&file))
         .collect()
 }
 

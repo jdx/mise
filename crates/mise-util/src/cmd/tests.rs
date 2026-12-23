@@ -996,6 +996,27 @@ async fn test_deny_process_sandbox_runs_a_dynamic_program() {
     assert_eq!(runner.read().await.unwrap(), "sandboxed stdin");
 }
 
+/// A relative program is found from the directory it is started in, and so is
+/// the loader it names.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_deny_process_sandbox_runs_a_relative_program() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("/bin/cat", dir.path().join("cat")).unwrap();
+
+    let mut runner = super::CmdLineRunner::new("./cat")
+        .arg("/dev/null")
+        .current_dir(dir.path())
+        .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_process: true,
+            ..Default::default()
+        });
+
+    runner.apply_sandbox().await.unwrap();
+
+    assert_eq!(runner.read().await.unwrap(), "");
+}
+
 /// Letting the loader run does not let the program replace itself with another.
 #[cfg(target_os = "linux")]
 #[tokio::test]
