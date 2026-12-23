@@ -87,14 +87,19 @@ pub fn verify_node(shasums: &[u8], signature: &[u8]) -> Result<()> {
     })
 }
 
-/// Whether a signature in `signature` names [`REVOKED_NODE_KEY`] as its issuer.
+/// Whether a signature in `signature` names [`REVOKED_NODE_KEY`] as its issuer, by fingerprint or
+/// by key id, which is the end of the fingerprint.
 fn names_revoked_node_key(signature: &[u8]) -> bool {
     parse_signatures(signature).is_ok_and(|signatures| {
         signatures.iter().any(|sig| {
             let fingerprints = sig.signature.issuer_fingerprint();
+            let key_ids = sig.signature.issuer_key_id();
             fingerprints
                 .iter()
                 .any(|fingerprint| format!("{fingerprint:X}") == REVOKED_NODE_KEY)
+                || key_ids
+                    .iter()
+                    .any(|key_id| REVOKED_NODE_KEY.ends_with(&key_id.to_string().to_uppercase()))
         })
     })
 }
@@ -803,6 +808,20 @@ mod tests {
         .expect("the signature is valid, so only the revocation can refuse it");
         let err = verify_node(tag, signature).unwrap_err();
         assert!(err.to_string().contains(REVOKED_NODE_KEY), "{err}");
+    }
+
+    #[test]
+    fn a_signature_naming_only_a_key_id_reports_the_revoked_node_key() {
+        // an issuer key id subpacket (type 16), first for that key and then for one that is unknown
+        let error_for = |key_id: [u8; 8]| {
+            let unhashed = [&[9, 16], key_id.as_slice()].concat();
+            let err = verify_node(b"data", &bogus_signature(&unhashed)).unwrap_err();
+            err.to_string()
+        };
+        let revoked = error_for(0x27F5_E38D_5B0A_215F_u64.to_be_bytes());
+        assert!(revoked.contains(REVOKED_NODE_KEY), "{revoked}");
+        let unknown = error_for([0xaa; 8]);
+        assert!(!unknown.contains(REVOKED_NODE_KEY), "{unknown}");
     }
 
     #[test]
