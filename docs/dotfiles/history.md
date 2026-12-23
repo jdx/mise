@@ -101,6 +101,13 @@ tracking, and a scan that reaches its limit is reported as incomplete.
 Trim the tree with an exclusion before you track it, for example
 `mise dot exclude '~/.codex/sessions/**'`.
 
+A tracked symlink is saved as its target text, and `pull`, `--adopt`, and
+rollback recreate the link with that target. On Windows this creates a
+symbolic link, which needs Developer Mode or an elevated shell. Without
+either, only a link to an existing directory by absolute path can be restored,
+as a junction. A link to something that does not exist yet is created as a
+file link.
+
 ## Save a checkpoint {#saving}
 
 A checkpoint is a saved version of your tracked files, stored as a Git commit.
