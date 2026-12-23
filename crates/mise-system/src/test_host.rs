@@ -56,6 +56,7 @@ fn init() {
         safe_mode_ignores_bootstrap: |_| false,
         describe_command_setting: |_| Ok(None),
         mise_env_with_auto: || &[],
+        mise_env_for_child: Vec::new,
         verify_release_signature,
         parse_config_file: |path| {
             let body = mise_util::file::read_to_string(path)?;

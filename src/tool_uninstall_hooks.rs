@@ -810,6 +810,9 @@ async fn hook_env(
     set("MISE_TOOL_NAME", tv.ba().short.clone().into());
     set(env::MISE_TOOL_VERSION_ENV_VAR, tv.version.clone().into());
     set("MISE_TOOL_INSTALL_PATH", tv.install_path().into());
+    for (key, value) in env::mise_env_for_child() {
+        set(key, value.into());
+    }
     // As for `[hooks]`: a nested mise must neither run hooks again nor put back what
     // is being removed.
     set("MISE_NO_HOOKS", "1".into());
