@@ -27,15 +27,18 @@ cat >"$HOME/outside-mise/pnpm" <<'EOF'
 if [ "$1" = --version ]; then
 	# Like an npm-installed pnpm, it needs the node that mise installed.
 	case "$(command -v node)" in
-	"$MISE_DATA_DIR"/installs/*) ;;
+	*/installs/node/*) ;;
 	*) exit 1 ;;
 	esac
+	# And a program that only a relative PATH entry has.
+	command -v pnpm-helper >/dev/null || exit 1
 	pwd >"$HOME/probe-dir"
 	echo "${OUTSIDE_PNPM_VERSION:-10.0.0}"
 	exit
 fi
 case "$*" in
-*--global-dir*) dirs=flags ;;
+*"--global-dir /"*) dirs=flags ;;
+*--global-dir*) dirs="relative flags" ;;
 *) dirs=env ;;
 esac
 [ "$(pwd)" = "$(cat "$HOME/probe-dir")" ] && cwd=same || cwd=other
@@ -47,13 +50,16 @@ echo "outside-mise pnpm ran: $1, global dirs from $dirs, $cwd directory as --ver
 exit 1
 EOF
 chmod +x "$HOME/outside-mise/pnpm"
+mkdir -p rel-bin
+printf '#!/bin/sh\n' >rel-bin/pnpm-helper
+chmod +x rel-bin/pnpm-helper
 cat >mise.toml <<EOF
 [env]
 _.path = ["$HOME/outside-mise"]
 
 # A PATH from install_env does not put the shims back.
 [tools]
-"npm:pnpm" = { version = "12.0.0", install_env = { PATH = "$MISE_DATA_DIR/shims:$HOME/outside-mise:/usr/bin:/bin" } }
+"npm:pnpm" = { version = "12.0.0", install_env = { PATH = "$MISE_DATA_DIR/shims:$HOME/outside-mise:rel-bin:/usr/bin:/bin" } }
 EOF
 
 status=0
@@ -68,10 +74,22 @@ run_with_timeout 180 mise install -f npm:pnpm@10.34.5
 # Run the installed copy by its path: `_.path` puts the outside one ahead of it.
 assert "\"$(mise where npm:pnpm@10.34.5)/bin/pnpm\" --version" "10.34.5"
 
+# A relative data directory still gives pnpm an absolute directory to install into.
+node_bin="$(mise where node@22)/bin"
+cat >mise.toml <<EOF
+[tools]
+"npm:pnpm" = "10.34.5"
+EOF
+status=0
+output="$(MISE_DATA_DIR=rel-data OUTSIDE_PNPM_VERSION=10.0.0 MISE_DISABLE_TOOLS=node \
+  PATH="$HOME/outside-mise:rel-bin:$node_bin:$PATH" run_with_timeout 180 mise install -f npm:pnpm@10.34.5 2>&1)" || status=$?
+[[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside pnpm to fail the install, got $status: $output"
+export output
+assert_contains 'echo "$output"' "outside-mise pnpm ran: add, global dirs from flags, same directory as --version"
+
 # npm installing itself runs the npm found outside mise, not a shim of it that comes first
 # in a shared directory. With another version installed, that shim would install the
 # requested one, and so wait on the lock this install holds.
-node_bin="$(mise where node@22)/bin"
 MISE_NPM_PACKAGE_MANAGER=aube run_with_timeout 180 mise install npm:npm@10.8.0
 export MISE_NPM_PACKAGE_MANAGER=npm REAL_NPM="$node_bin/npm"
 mkdir -p "$HOME/shared-bin" "$HOME/outside-npm"

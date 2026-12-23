@@ -38,18 +38,19 @@ pub(super) fn which_outside_mise(
     dirs: &[PathBuf],
     destination: &Path,
 ) -> Option<PathBuf> {
-    let destination = file::canonicalize_or_self(destination);
-    dirs.iter()
+    let destination =
+        std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let destination = file::canonicalize_or_self(&destination);
+    let dirs = dirs
+        .iter()
         .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
         .filter(|dir| !file::canonicalize_or_self(dir).starts_with(&destination))
-        .filter_map(|dir| std::path::absolute(dir).ok())
-        .find_map(|dir| {
-            which_in_dirs([dir], bin, true).filter(|candidate| {
-                !is_mise_binary(candidate)
-                    && !crate::shims::is_shim_file(candidate)
-                    && !file::canonicalize_or_self(candidate).starts_with(&destination)
-            })
-        })
+        .filter_map(|dir| std::path::absolute(dir).ok());
+    which_in_dirs_where(dirs, bin, true, |candidate| {
+        !is_mise_binary(candidate)
+            && !crate::shims::is_shim_file(candidate)
+            && !file::canonicalize_or_self(candidate).starts_with(&destination)
+    })
 }
 
 /// On macOS's default case-insensitive volume `dir/python` also opens `dir/Python`, so a
@@ -103,6 +104,20 @@ pub(super) fn which_in_dirs<I>(dirs: I, bin: &str, spawnable: bool) -> Option<Pa
 where
     I: IntoIterator<Item = PathBuf>,
 {
+    which_in_dirs_where(dirs, bin, spawnable, |_| true)
+}
+
+/// [`which_in_dirs`] for a caller that rejects some candidates, and so has to go on to the
+/// other names in the same directory.
+fn which_in_dirs_where<I>(
+    dirs: I,
+    bin: &str,
+    spawnable: bool,
+    accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
     let names = file::executable_names(bin);
     dirs.into_iter().find_map(|dir| {
         names.iter().map(|name| dir.join(name)).find(|candidate| {
@@ -114,6 +129,7 @@ where
                 } else {
                     file::is_executable(candidate)
                 }
+                && accept(candidate)
         })
     })
 }
@@ -227,6 +243,25 @@ mod tests {
         assert_eq!(
             which_outside_mise("pnpm", &dirs, &root.path().join("installs/pnpm/1")),
             Some(expected)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn outside_lookup_tries_the_next_extension_in_a_directory() {
+        let dir = tempfile::tempdir_in(env::MISE_BIN.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::hard_link(env::MISE_BIN.as_path(), outside.join("pnpm.exe")).unwrap();
+        fs::write(outside.join("pnpm.cmd"), "@echo off\r\n").unwrap();
+
+        assert_eq!(
+            which_outside_mise(
+                "pnpm",
+                std::slice::from_ref(&outside),
+                &dir.path().join("installs")
+            ),
+            Some(outside.join("pnpm.cmd"))
         );
     }
 

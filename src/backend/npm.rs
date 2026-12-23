@@ -1983,7 +1983,9 @@ impl Backend for NPMBackend {
                 }
             }
             NpmPackageManager::Pnpm => {
-                let bin_dir = tv.install_path().join("bin");
+                // Absolute, as pnpm installing itself runs in another directory.
+                let global_dir = std::path::absolute(tv.install_path())?;
+                let bin_dir = global_dir.join("bin");
                 crate::file::create_dir_all(&bin_dir)?;
                 let pnpm_version = self.installer_version(ctx, &installer, "pnpm").await;
                 let use_global_dir_env = Self::pnpm_uses_global_dir_env(pnpm_version.as_deref());
@@ -2015,12 +2017,12 @@ impl Backend for NPMBackend {
                     // pnpm 12's replacement Rust CLI does not accept both path settings
                     // as flags, but reads them from PNPM_CONFIG_* environment variables.
                     cmd = cmd
-                        .env("PNPM_CONFIG_GLOBAL_DIR", tv.install_path())
+                        .env("PNPM_CONFIG_GLOBAL_DIR", &global_dir)
                         .env("PNPM_CONFIG_GLOBAL_BIN_DIR", &bin_dir);
                 } else {
                     cmd = cmd
                         .arg("--global-dir")
-                        .arg(tv.install_path())
+                        .arg(&global_dir)
                         .arg("--global-bin-dir")
                         .arg(&bin_dir);
                 }
@@ -3067,12 +3069,15 @@ impl NPMBackend {
     /// both runs the same version.
     fn self_install_dir(tv: &ToolVersion) -> PathBuf {
         let install_path = tv.install_path();
+        // A relative data directory has no root to take.
+        let install_path = std::path::absolute(&install_path).unwrap_or(install_path);
         let root = install_path.ancestors().last().unwrap_or(&install_path);
         root.to_path_buf()
     }
 
     /// Takes mise's shims off the PATH of a package manager installing itself, also when
-    /// `install_env` set that PATH.
+    /// `install_env` set that PATH. It may run in another directory, so relative entries are
+    /// made absolute from this one.
     fn without_own_shims<'a>(&self, cmd: CmdLineRunner<'a>) -> Result<CmdLineRunner<'a>> {
         if !self.is_own_installer(Self::resolved_package_manager()) {
             return Ok(cmd);
@@ -3081,7 +3086,9 @@ impl NPMBackend {
             return Ok(cmd);
         };
         let path = std::env::join_paths(
-            std::env::split_paths(path).filter(|dir| !crate::file::is_mise_dispatch_dir(dir)),
+            std::env::split_paths(path)
+                .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+                .filter(|dir| !crate::file::is_mise_dispatch_dir(dir)),
         )?;
         Ok(cmd.env(&*crate::env::PATH_KEY, path))
     }
