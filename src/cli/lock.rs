@@ -275,19 +275,6 @@ fn push_unique_lock_tool(tools: &mut Vec<LockTool>, mut tool: LockTool) {
     }
 }
 
-/// [`trust_check`] while locking `config`. When that is another project seen from
-/// here, nobody ran a command there, so an untrusted file fails instead of asking,
-/// which `yes` would answer for them.
-fn trust_check_for_lock(config: &Config, path: &Path) -> Result<()> {
-    if config.is_seen_from_elsewhere()
-        && !Settings::safe_mode()
-        && !crate::config::config_file::is_path_trusted(path)
-    {
-        eyre::bail!("{} is not trusted", display_path(path));
-    }
-    trust_check(path)
-}
-
 /// Tool stubs listed in a lockfile that still find it from where they live,
 /// each paired with its parsed stub or the error parsing it.
 ///
@@ -297,7 +284,6 @@ fn trust_check_for_lock(config: &Config, path: &Path) -> Result<()> {
 /// to, have to be trusted before any of them is read, and in paranoid mode,
 /// where trust is bound to each file's content, each stub as well.
 fn live_tool_stubs(
-    config: &Config,
     lockfile_path: &Path,
     config_paths: &[PathBuf],
     merged: Option<&Lockfile>,
@@ -318,7 +304,7 @@ fn live_tool_stubs(
     lockfile.retain_live_tool_stubs(lockfile_path);
     if !lockfile.tool_stubs().is_empty() {
         for path in config_paths {
-            trust_check_for_lock(config, path)?;
+            trust_check(path)?;
         }
     }
     lockfile
@@ -327,7 +313,7 @@ fn live_tool_stubs(
         .map(|reference| {
             let path = lockfile::tool_stub_path(lockfile_path, reference);
             if Settings::get().paranoid.config() {
-                trust_check_for_lock(config, &path)?;
+                trust_check(&path)?;
             }
             let stub = crate::cli::tool_stub::ToolStubFile::from_file(&path);
             Ok((path, stub))
@@ -1160,6 +1146,8 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
     ) -> Result<()> {
+        // Nobody ran a command in that project, so all of this takes its trust as it is.
+        let _refused = crate::config::config_file::refuse_new_trust();
         if crate::config::leave_inactive_env_lockfile(path).await? {
             return Ok(());
         }
@@ -3530,7 +3518,7 @@ impl Lock {
             }
         }
 
-        let stubs = match live_tool_stubs(config, target_lockfile_path, config_paths, merged) {
+        let stubs = match live_tool_stubs(target_lockfile_path, config_paths, merged) {
             Ok(stubs) => stubs,
             Err(err) => {
                 debug!(
@@ -4028,7 +4016,7 @@ impl Lock {
         let python_named = self.tool.iter().any(|t| t.ba.short == "python");
         // The Pythons that stubs not named by a filtered `mise lock` select.
         let mut stub_python_requests = Vec::new();
-        for (path, stub) in live_tool_stubs(config, target_lockfile_path, config_paths, merged)? {
+        for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths, merged)? {
             // The error of a file that does not parse quotes its content, and the
             // file is one the lockfile names, so only the debug log carries it.
             let skip = |err: eyre::Report| {
@@ -4354,12 +4342,12 @@ impl Lock {
                 // the trust they need on a `[tools]` entry of the config the
                 // task is locked for.
                 if tool.ba.explicit_opts().is_some_and(|opts| !opts.is_empty()) {
-                    trust_check_for_lock(config, &config_path)?;
+                    trust_check(&config_path)?;
                 }
                 // So does a tool key that is a URL off a public forge, which
                 // gets the user's logins for its host when it is fetched.
                 if crate::backend::url_logins::tool_key_login_url(&tool.ba.full()).is_some() {
-                    trust_check_for_lock(config, &config_path)?;
+                    trust_check(&config_path)?;
                 }
                 let request = ToolRequest::new_with_options(
                     tool.ba.clone(),

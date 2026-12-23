@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -1272,6 +1272,30 @@ fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> eyre::Result<()
     Ok(())
 }
 
+static NEW_TRUST_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`refuse_new_trust`].
+pub struct NewTrustRefused(());
+
+impl Drop for NewTrustRefused {
+    fn drop(&mut self) {
+        NEW_TRUST_REFUSED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Until the returned guard is dropped, nothing is trusted and nothing is asked: a file that
+/// is not trusted already fails to load. For work on another project that nobody ran a
+/// command in, such as generating its lockfile, where neither the command typed nor a `yes`
+/// setting speaks for that project.
+pub fn refuse_new_trust() -> NewTrustRefused {
+    NEW_TRUST_REFUSED.fetch_add(1, Ordering::Relaxed);
+    NewTrustRefused(())
+}
+
+fn new_trust_refused() -> bool {
+    NEW_TRUST_REFUSED.load(Ordering::Relaxed) > 0
+}
+
 /// Checks whether a config may load, prompting for trust when appropriate.
 /// Automatic yes decisions cannot grant trust in paranoid mode.
 pub fn trust_check(path: &Path) -> eyre::Result<()> {
@@ -1301,6 +1325,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
     // Global config is trusted without a record; its root is the home directory,
     // so a record would trust a project in `~` and clear an ignore for it.
     if implicitly_trusts_active_config()
+        && !new_trust_refused()
         && !config::is_global_config(path)
         && !*mise_util::env::IS_CI
         && Settings::try_get().is_ok_and(|settings| !settings.paranoid.config())
@@ -1334,7 +1359,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
     if decided(path) || mise_util::testing::in_tests() {
         return Ok(());
     }
-    if *REQUIRE_EXPLICIT_TRUST {
+    if *REQUIRE_EXPLICIT_TRUST || new_trust_refused() {
         Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
     }
     ensure_trust_can_approve(path)?;
@@ -1394,6 +1419,7 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
         && env::ARGS.read().unwrap().get(1).map(String::as_str) == Some("hook-env");
     if Settings::safe_mode()
         || *REQUIRE_EXPLICIT_TRUST
+        || new_trust_refused()
         || STRICT_TRUST.load(Ordering::Relaxed)
         || hook_env
         || mise_util::testing::in_tests()

@@ -6,6 +6,7 @@ use crate::file::display_path;
 use crate::toolset::{ToolSource, ToolVersion, Toolset};
 use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
+use indexmap::IndexSet;
 use itertools::Itertools;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -195,6 +196,15 @@ fn loading_ignores(dir: &Path, file: &Path) -> bool {
         || super::discovery::config_path_is_ignored(file, false)
 }
 
+/// The directories whose configs can load into a lockfile of the project in `root`: it
+/// and, in a monorepo, the packages sharing the lockfile, each with its ancestors.
+fn lockfile_config_dirs(root: &Path) -> IndexSet<PathBuf> {
+    std::iter::once(root.to_path_buf())
+        .chain(monorepo_lockfile_sharing_dirs(root))
+        .flat_map(|dir| dir.ancestors().map(Path::to_path_buf).collect_vec())
+        .collect()
+}
+
 /// Whether `path` belongs to an environment that is not active. Only a run with
 /// it active sees everything its lockfile holds, so that lockfile is left alone,
 /// with a warning when there is one to go stale.
@@ -204,6 +214,8 @@ fn loading_ignores(dir: &Path, file: &Path) -> bool {
 /// loads anyway still shares its lockfile with the environment's own config,
 /// whose tools a run without the environment would drop.
 pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
+    // What that project ignores and loads cannot be told then.
+    super::miserc::check_in(&config_root(path))?;
     if leave_differently_ignored_lockfile(path).await {
         return Ok(true);
     }
@@ -220,8 +232,8 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
     // In a monorepo that config may belong to the root or to another package.
     let shared_with_env = conf_d
-        && std::iter::once(root.clone())
-            .chain(monorepo_lockfile_sharing_dirs(&root))
+        && lockfile_config_dirs(&root)
+            .into_iter()
             .flat_map(|dir| {
                 let files = super::discovery::config_files_in_dir_for_any_env(&dir);
                 files
@@ -275,14 +287,18 @@ async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
         .into_keys()
         .collect_vec();
     let ignored = super::config_file::ignored_here_and_in(&root);
-    let differs = std::iter::once(root.clone())
-        .chain(monorepo_lockfile_sharing_dirs(&root))
+    let differs = lockfile_config_dirs(&root)
+        .into_iter()
         .flat_map(|dir| {
             let files = super::discovery::project_config_files(&dir, &idiomatic);
             files.into_iter().map(move |file| (dir.clone(), file))
         })
-        .filter(|(_, file)| {
-            !is_global_config(file) && lockfile::same_file_path(&lockfile_of(file), &lockfile_path)
+        .filter(|(dir, file)| {
+            // A config above the project loads there whatever it locks, and may be
+            // what says which lockfile is shared.
+            let above = *dir != root && root.starts_with(dir);
+            !is_global_config(file)
+                && (above || lockfile::same_file_path(&lockfile_of(file), &lockfile_path))
         })
         .find_map(|(dir, file)| {
             let (here, there) = ignored(&dir, &file);
@@ -291,7 +307,11 @@ async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
     let Some((file, here)) = differs else {
         return false;
     };
-    if lockfile_path.exists() {
+    // Without the config that declares a monorepo, `lockfile_path` misses its root's.
+    let stale = [lockfile_path.clone(), lockfile_of(&file)]
+        .into_iter()
+        .find(|lockfile| lockfile.exists());
+    if let Some(lockfile_path) = stale {
         let (ignoring, loading) = if here {
             ("here", "there")
         } else {
@@ -320,8 +340,8 @@ fn leave_differing_conf_d_lockfile(path: &Path) -> bool {
     let lockfile_of =
         |file: &Path| lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0;
     let lockfile_path = lockfile_of(path);
-    let differs = std::iter::once(root.clone())
-        .chain(monorepo_lockfile_sharing_dirs(&root))
+    let differs = lockfile_config_dirs(&root)
+        .into_iter()
         .cartesian_product([".config/mise", "mise", ".mise"])
         .flat_map(|(dir, config_dir)| {
             let files = super::discovery::config_glob(&dir, &format!("{config_dir}/conf.d/*.toml"));

@@ -152,16 +152,27 @@ pub(crate) fn ignored_config_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
     settings_in(dir)?.ignored_config_paths
 }
 
+/// Fails as a run from `dir` would when it cannot read one of its miserc files.
+pub(crate) fn check_in(dir: &Path) -> Result<()> {
+    load_in(dir).map(drop)
+}
+
 fn settings_in(dir: &Path) -> Option<MisercSettings> {
     if super::Settings::no_config() {
         return None;
     }
+    Some(load_in(dir).unwrap_or_default())
+}
+
+fn load_in(dir: &Path) -> Result<MisercSettings> {
+    if super::Settings::no_config() {
+        return Ok(MisercSettings::default());
+    }
     // the path such a run would see as its working directory
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let settings =
-        load_miserc_files_from(find_miserc_files(Some(&dir)), Some(&dir)).unwrap_or_default();
+    let settings = load_miserc_files_from(find_miserc_files(Some(&dir)), Some(&dir));
     let _ = take_tera_accessed_files();
-    Some(settings)
+    settings
 }
 
 /// Get the ceiling_paths value from miserc, if set.

@@ -154,10 +154,66 @@ touch ../tasktrust/mise.lock
 (
   unset CI GITHUB_ACTIONS GITHUB_ACTION
   export MISE_TRUSTED_CONFIG_PATHS=""
-  assert_contains "mise use --path ../tasktrust/mise.toml tiny@1.1.0 2>&1" ".mise.toml is not trusted"
+  assert_contains "mise use --path ../tasktrust/mise.toml tiny@1.1.0 2>&1" ".mise.toml are not trusted"
   assert_contains "mise -C ../tasktrust trust --show" "tasktrust: untrusted"
 )
 assert_not_contains "cat ../tasktrust/mise.lock" "version"
+
+# Nor does a task file it includes, which needs trust for its template.
+mkdir -p ../includetrust/mise-tasks
+printf '[tools]\ntiny = "1.0.0"\n' >../includetrust/mise.toml
+printf '[t]\nrun = "echo {{ 1 }}"\n' >../includetrust/mise-tasks/t.toml
+touch ../includetrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  assert_contains "mise use --path ../includetrust/mise.toml tiny@1.1.0 2>&1" "not trusted"
+  assert_contains "mise -C ../includetrust trust --show" "includetrust: untrusted"
+)
+assert_not_contains "cat ../includetrust/mise.lock" "version"
+
+# Nor does another package of a monorepo, whose configs load for the root lockfile.
+mkdir -p ../monotrust/packages/a ../monotrust/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >../monotrust/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monotrust/packages/a/mise.toml
+printf '[env]\nB = "1"\n' >../monotrust/packages/b/mise.toml
+touch ../monotrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  MISE_TRUSTED_CONFIG_PATHS="$(cd ../monotrust && pwd)/mise.toml"
+  export MISE_TRUSTED_CONFIG_PATHS
+  assert_contains "mise use --path ../monotrust/packages/a/mise.toml tiny@1.1.0 2>&1" "not trusted"
+  assert_contains "mise -C ../monotrust/packages/b trust --show" "b: untrusted"
+)
+assert_not_contains "cat ../monotrust/mise.lock" "version"
+
+# A config between a monorepo root and a package loads for the root lockfile, and
+# the root's own config says there is one: ignoring either holds it back.
+mkdir -p ../monoanc/packages/group/a ../ignoreanc ../ignoreroot
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/group/*"]\n' >../monoanc/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../monoanc/packages/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoanc/packages/group/a/mise.toml
+touch ../monoanc/mise.lock
+assert_succeed "mise -C ../monoanc/packages/group/a install"
+assert_contains "cat ../monoanc/mise.lock" "[[tools.dummy]]"
+printf 'ignored_config_paths = ["../monoanc/packages/mise.toml"]\n' >../ignoreanc/.miserc.toml
+printf 'ignored_config_paths = ["../monoanc/mise.toml"]\n' >../ignoreroot/.miserc.toml
+for d in ignoreanc ignoreroot; do
+  cd "../$d" || exit 1
+  out="$(mise use --path ../monoanc/packages/group/a/mise.toml tiny@1.1.0 2>&1)"
+  assert_contains "echo '$out'" "is ignored here but not there"
+  assert_contains "cat ../monoanc/mise.lock" "[[tools.dummy]]"
+  assert_not_contains "cat ../monoanc/mise.lock" 'version = "1.1.0"'
+done
+cd ../elsewhere || exit 1
+
+# A run there fails on a `.miserc.toml` it cannot read, so nothing is guessed at.
+mkdir ../badrc
+printf '[tools]\ntiny = "1.0.0"\n' >../badrc/mise.toml
+printf '[broken\n' >../badrc/.miserc.toml
+touch ../badrc/mise.lock
+assert_contains "mise use --path ../badrc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
+assert_not_contains "cat ../badrc/mise.lock" "version"
 
 # A short name that means another backend here than there is not guessed at.
 mkdir -p ../backends ../aliased
