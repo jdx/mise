@@ -488,6 +488,9 @@ List config files currently in use, from lowest to highest precedence
 \fBconfig set\fR
 Set a value in one mise TOML file
 .TP
+\fBconfig unset\fR
+Remove a key from one mise TOML file
+.TP
 \fBdeactivate\fR
 Print the script to disable mise in the current shell session
 .TP
@@ -4953,6 +4956,68 @@ Edit the global config
 .RS 4
 mise config set \-g settings.experimental true
 .RE
+.SH "MISE CONFIG UNSET"
+Remove a key from one mise TOML file
+
+Edits the highest\-precedence loaded TOML file by default, like `mise config set`.
+Use `\-\-file` to select an existing project file, or `\-\-global`/`\-\-system` to edit
+those config files.
+
+The key may name a value or a whole table. Tables left empty by the removal are
+removed too. Comments directly above, or on the same line as, what is removed go
+with it; the rest of the file is left as it is. It is an error if the file does
+not have the key.
+
+To remove one item from a list, use `mise config set \-\-remove`. This edits
+configuration without uninstalling tools; see `mise unuse` for that.
+.PP
+\fBUsage:\fR mise config unset [OPTIONS] <KEY>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-f, \-\-file, \-\-path\fR \fI<FILE>\fR
+Config file to edit, or a directory whose config file to edit
+
+For a directory, mise edits the TOML config file already there, such as `.mise.toml`, or `mise.toml` when there is none. Defaults to the highest\-precedence loaded TOML file other than the global override files.
+.TP
+\fB\-g, \-\-global\fR
+Edit the global config file
+.TP
+\fB\-\-override\fR
+Edit the global override file, `config.override.toml`
+.TP
+\fB\-\-system\fR
+Edit the system config file
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<KEY>\fR
+Dotted key path to remove, such as `tools.python`
+
+Quote a key with a dot in its name as TOML does, inside shell quotes: `'tasks."build.sh"'`. Unquoted, `tasks.build.sh` still finds the task `build.sh` when there is no key `build` in the way.
+\fBExamples:\fR
+.PP
+Stop requesting python
+.PP
+.RS 4
+mise config unset tools.python
+.RE
+.PP
+Remove a variable from one file
+.PP
+.RS 4
+mise config unset \-f mise.staging.toml env.NODE_ENV
+.RE
+.PP
+Remove a setting from the global config
+.PP
+.RS 4
+mise config unset \-g settings.jobs
+.RE
 .SH "MISE DEACTIVATE"
 Print the script to disable mise in the current shell session
 
@@ -7542,8 +7607,8 @@ newest versions of the project's tools; \-\-task then names a task that must
 pass before the pull request is opened or updated. When mise.toml has
 `[upgrade_prs]` groups, it runs `mise upgrade \-\-pr`, which opens one pull
 request per group, and \-\-daily\-group runs some groups on the other days too.
-It also runs when someone ticks the rebase box in one of the pull requests,
-and redoes that pull request from the latest base branch. See
+It also runs when someone ticks the rebase box mise comments on one of the
+pull requests, and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
@@ -14417,7 +14482,7 @@ Branch to push the upgrade to [default: mise/upgrade]
 \fB\-\-pr\-rebase\fR \fI<NUMBER>\fR
 With \-\-pr, redo this pull request from the latest commit of its base branch
 
-This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github\-action \-\-upgrade\-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one \-\-pr\-branch names.
+This is what ticking the rebase box mise comments on an upgrade pull request asks for; the workflow `mise generate github\-action \-\-upgrade\-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one \-\-pr\-branch names.
 .TP
 \fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
 A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it

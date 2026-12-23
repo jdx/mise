@@ -1550,6 +1550,7 @@ impl Cli {
                         executor: None,
                         telemetry: None,
                         task_history: None,
+                        stop_after: Default::default(),
                         secrets_denied: None,
                         cli_secrets: None,
                         secrets: vec![],

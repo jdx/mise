@@ -116,7 +116,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Service presets](https://mise.jdx.dev/daemons/presets.md): Run PostgreSQL, Redis, CockroachDB, NATS, and SpiceDB as project daemons with built-in service presets.
 - [Container daemons](https://mise.jdx.dev/daemons/containers.md): Run a container image with Docker, Podman or wslc as a project daemon, with per-worktree ports, stale-container cleanup, and clean shutdown.
 - [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.md): Run the same daemons in several Git worktrees at once, with separate daemon IDs, ports, and stable HTTPS hostnames.
-- [Share daemons across projects](https://mise.jdx.dev/daemons/sharing.md): Start a daemon defined in another repository, or share one PostgreSQL, CockroachDB, or NATS server across checkouts.
+- [Share daemons across projects](https://mise.jdx.dev/daemons/sharing.md): Reuse a daemon declaration across projects, start a daemon defined in another repository, or share one PostgreSQL, CockroachDB, or NATS server across checkouts.
 - [Data and cleanup](https://mise.jdx.dev/daemons/data.md): Find where daemon data and generated config live, keep data in a checkout, reset a database, and prune deleted projects.
 
 ## Bootstrap
@@ -250,4 +250,4 @@ pages for the version that is installed, as a skill for coding agents:
 
 ## CLI reference
 
-- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 289 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
+- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 290 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).

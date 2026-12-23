@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# Skipping [deps] providers, with --no-deps or deps.auto = false, must not change
+# which of a subproject's config files its tools are resolved from.
+
+export MISE_EXPERIMENTAL=1
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[settings]
+experimental = true
+
+[monorepo]
+config_roots = ["sub"]
+EOF
+
+mkdir -p sub
+cat <<'EOF' >sub/mise.toml
+[tasks.hello]
+run = 'echo hello'
+EOF
+cat <<'EOF' >sub/mise.local.toml
+[tools]
+dummy = "1.0.0"
+EOF
+
+for skip in "mise run --no-deps //sub:hello" "env MISE_DEPS_AUTO=false mise run //sub:hello" "mise run //sub:hello"; do
+  rm -rf "$MISE_DATA_DIR/installs/dummy"
+  assert_succeed "$skip"
+  assert_succeed "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+done
+
+# including a version that a local overlay overrides: only that one is installed
+cat <<'EOF' >sub/mise.toml
+[tools]
+dummy = "1.0.0"
+
+[tasks.hello]
+run = 'mise current dummy'
+EOF
+cat <<'EOF' >sub/mise.local.toml
+[tools]
+dummy = "2.0.0"
+EOF
+
+for skip in "mise run --no-deps //sub:hello" "env MISE_DEPS_AUTO=false mise run //sub:hello" "mise run //sub:hello"; do
+  rm -rf "$MISE_DATA_DIR/installs/dummy"
+  assert_contains "$skip" "2.0.0"
+  assert_fail "test -e '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+done

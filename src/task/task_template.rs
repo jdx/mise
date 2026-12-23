@@ -440,7 +440,7 @@ mod tests {
         task.merge_extended_template(&template);
         assert_eq!(
             task.daemons,
-            Some(TaskDaemons::Names(vec!["postgres".to_string()]))
+            Some(TaskDaemons::Names(vec!["postgres".into()]))
         );
         // A local declaration wins, including one that asks for nothing.
         let mut task = Task {

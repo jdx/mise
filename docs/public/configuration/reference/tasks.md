@@ -21,7 +21,9 @@ task runner tasks.
 - `tasks.<name>.depends.env` (`table`): environment variables to set for this dependency only.
 - `tasks.<name>.depends.env.<NAME>` (`string`): value of this environment variable.
 - `tasks.<name>.depends.optional` (`boolean`): do not fail when the task name or pattern has no matches.
-- `tasks.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs.
+- `tasks.<name>.daemons` (`boolean | string | table | (string | table)[]`, experimental): project daemons that must be running and ready before this task runs.
+- `tasks.<name>.daemons.name` (`string`): name of a daemon declared in [daemons].
+- `tasks.<name>.daemons.stop` (`"after"`): stop the daemon when the run ends, if this run started it.
 - `tasks.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes. Same keys as `tasks.<name>.depends`.
 - `tasks.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run. Same keys as `tasks.<name>.depends`.
 - `tasks.<name>.description` (`string`): description of task.
@@ -251,6 +253,34 @@ postgres = "18"
 [tasks.dev]
 daemons = "postgres"
 run = "npm run dev"
+```
+
+### `tasks.<name>.daemons.name`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+```
+
+### `tasks.<name>.daemons.stop`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
 ```
 
 ### `tasks.<name>.depends_post`

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# The tools that read idiomatic version files add up across config files, so a
+# nested config that enables one more tool keeps the ones its parents enable.
+
+mise plugin install tiny
+
+mkdir -p ~/.config/mise
+cat <<EOF >~/.config/mise/config.toml
+[settings]
+idiomatic_version_file_enable_tools = ["tiny"]
+EOF
+
+mkdir -p project/sub
+echo "1.0.1" >project/.tiny-version
+cat <<EOF >project/sub/mise.toml
+[settings]
+idiomatic_version_file_enable_tools = ["node"]
+EOF
+
+cd project/sub || exit 1
+assert_contains "mise settings get idiomatic_version_file_enable_tools" "node"
+assert_contains "mise settings get idiomatic_version_file_enable_tools" "tiny"
+assert_contains "mise ls --current tiny 2>&1" "1.0.1"
+
+# The environment variable replaces the combined list.
+assert_not_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise ls --current tiny 2>&1" "1.0.1"
+
+# An empty list drops the tools from every lower-precedence file.
+cat <<EOF >mise.local.toml
+[settings]
+idiomatic_version_file_enable_tools = []
+EOF
+assert_not_contains "mise ls --current tiny 2>&1" "1.0.1"

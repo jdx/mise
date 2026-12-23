@@ -45,7 +45,10 @@ require "tmpdir"
 # the configured credentials), so these only let the formula load. Kept in
 # step with tap_formula_metadata.rb.
 module Kernel
-  HOMEBREW_INTERNAL_LIBS = %w[download_strategy formula utils utils/github utils/curl utils/formatter].freeze
+  HOMEBREW_INTERNAL_LIBS = %w[
+    download_strategy formula utils utils/github utils/curl utils/formatter
+    language/java language/node language/perl language/php language/python
+  ].freeze
   alias_method :mise_original_require, :require
   def require(name) = HOMEBREW_INTERNAL_LIBS.include?(name.to_s) ? true : mise_original_require(name)
 end
@@ -948,6 +951,29 @@ module Language
         self.class.declared_dependency_names.find { |name| name.match?(/\Apython@3\.\d+\z/) } || "python3"
       end
     end
+  end
+end
+
+module Language
+  # From Library/Homebrew/language/node.rb. The `std_npm_*` argument helpers are
+  # not provided, so a call to one names it in the error.
+  module Node
+    # Homebrew puts its own npm ahead of one the user installed globally, and
+    # always takes `node`'s. mise names the keg of the formula's own Node
+    # dependency instead, so an unrelated `node` in the prefix cannot take over
+    # from a `node@N`. A formula with no Node dependency of its own keeps the
+    # PATH its dependencies gave it.
+    def self.setup_npm_environment
+      return if @env_set
+
+      @env_set = true
+      node = ENV["MISE_BREW_NODE"]
+      return unless node
+
+      ENV.prepend_path "PATH", DependencyFormula.new(node).opt_libexec + "bin"
+    end
+
+    def self.method_missing(name, *) = shim_unsupported!("Language::Node.#{name}")
   end
 end
 
