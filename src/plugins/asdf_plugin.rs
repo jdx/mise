@@ -7,7 +7,8 @@ use crate::http::HTTP;
 use crate::plugins::{
     Plugin, PluginSource, PluginType, Script, ScriptManager, install_git_plugin_source,
     install_local_plugin_source, local_plugin_source_path, lock_plugin,
-    managed_git_plugin_repo_path, remove_git_plugin_source, validate_local_plugin_source,
+    managed_git_plugin_repo_path, remove_failed_plugin_install, remove_git_plugin_source,
+    validate_local_plugin_source,
 };
 use crate::result::Result;
 use crate::toolset::install_state;
@@ -199,6 +200,44 @@ impl AsdfPlugin {
             })
             .collect()
     }
+
+    async fn install_from_source(
+        &self,
+        source: PluginSource,
+        pr: &dyn SingleReport,
+    ) -> eyre::Result<()> {
+        match source {
+            PluginSource::Zip { url } => {
+                self.install_from_zip(&url, pr).await?;
+                self.exec_hook(pr, "post-plugin-add")?;
+                pr.finish_with_message(url.to_string());
+                Ok(())
+            }
+            PluginSource::Git {
+                url: repo_url,
+                git_ref,
+                subdir,
+            } => {
+                let git = install_git_plugin_source(
+                    &self.name,
+                    &self.plugin_path,
+                    &repo_url,
+                    git_ref.as_deref(),
+                    subdir.as_deref(),
+                    pr,
+                )?;
+                self.exec_hook(pr, "post-plugin-add")?;
+
+                let sha = git.current_sha_short()?;
+                pr.finish_with_message(format!(
+                    "{repo_url}#{}",
+                    style(&sha).bright().yellow().for_stderr(),
+                ));
+                Ok(())
+            }
+        }
+    }
+
     async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let temp_archive = temp_dir.path().join("archive.zip");
@@ -414,49 +453,18 @@ impl Plugin for AsdfPlugin {
         if let Some(source) = local_source {
             install_local_plugin_source(&self.plugin_path, &source, pr)?;
             if let Err(err) = self.exec_hook(pr, "post-plugin-add") {
-                if let Err(cleanup_err) =
-                    remove_git_plugin_source(&self.name, &self.plugin_path, pr)
-                {
-                    warn!(
-                        "failed to clean up local plugin link after post-plugin-add failed: {cleanup_err:#}"
-                    );
-                }
+                remove_failed_plugin_install(&self.name, &self.plugin_path, pr);
                 return Err(err);
             }
             pr.finish_with_message(format!("linked {}", display_path(source)));
             return Ok(());
         }
 
-        match source {
-            PluginSource::Zip { url } => {
-                self.install_from_zip(&url, pr).await?;
-                self.exec_hook(pr, "post-plugin-add")?;
-                pr.finish_with_message(url.to_string());
-                Ok(())
-            }
-            PluginSource::Git {
-                url: repo_url,
-                git_ref,
-                subdir,
-            } => {
-                let git = install_git_plugin_source(
-                    &self.name,
-                    &self.plugin_path,
-                    &repo_url,
-                    git_ref.as_deref(),
-                    subdir.as_deref(),
-                    pr,
-                )?;
-                self.exec_hook(pr, "post-plugin-add")?;
-
-                let sha = git.current_sha_short()?;
-                pr.finish_with_message(format!(
-                    "{repo_url}#{}",
-                    style(&sha).bright().yellow().for_stderr(),
-                ));
-                Ok(())
-            }
+        let result = self.install_from_source(source, pr).await;
+        if result.is_err() {
+            remove_failed_plugin_install(&self.name, &self.plugin_path, pr);
         }
+        result
     }
 
     fn external_commands(&self) -> eyre::Result<Vec<super::ExternalCommand>> {

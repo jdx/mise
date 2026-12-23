@@ -7,8 +7,8 @@ use crate::plugins::packslip;
 use crate::plugins::warn_if_env_plugin_shadows_registry;
 use crate::plugins::{
     Plugin, PluginSource, PluginType, install_git_plugin_source, install_local_plugin_source,
-    local_plugin_source_path, managed_git_plugin_repo_path, remove_git_plugin_source,
-    validate_local_plugin_source,
+    local_plugin_source_path, managed_git_plugin_repo_path, remove_failed_plugin_install,
+    remove_git_plugin_source, validate_local_plugin_source,
 };
 use crate::result::Result;
 use crate::toolset::install_state;
@@ -222,6 +222,41 @@ impl VfoxPlugin {
         vfox.backend_list_tools(&self.name)
             .await
             .map_err(Into::into)
+    }
+
+    async fn install_from_source(
+        &self,
+        source: PluginSource,
+        pr: &dyn SingleReport,
+    ) -> eyre::Result<()> {
+        match source {
+            PluginSource::Zip { url } => {
+                self.install_from_zip(&url, pr).await?;
+                pr.finish_with_message(url.to_string());
+                Ok(())
+            }
+            PluginSource::Git {
+                url: repo_url,
+                git_ref,
+                subdir,
+            } => {
+                let git = install_git_plugin_source(
+                    &self.name,
+                    &self.plugin_path,
+                    &repo_url,
+                    git_ref.as_deref(),
+                    subdir.as_deref(),
+                    pr,
+                )?;
+
+                let sha = git.current_sha_short()?;
+                pr.finish_with_message(format!(
+                    "{repo_url}#{}",
+                    style(&sha).bright().yellow().for_stderr(),
+                ));
+                Ok(())
+            }
+        }
     }
 
     async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> eyre::Result<()> {
@@ -509,34 +544,11 @@ impl Plugin for VfoxPlugin {
             return Ok(());
         }
 
-        match source {
-            PluginSource::Zip { url } => {
-                self.install_from_zip(&url, pr).await?;
-                pr.finish_with_message(url.to_string());
-                Ok(())
-            }
-            PluginSource::Git {
-                url: repo_url,
-                git_ref,
-                subdir,
-            } => {
-                let git = install_git_plugin_source(
-                    &self.name,
-                    &self.plugin_path,
-                    &repo_url,
-                    git_ref.as_deref(),
-                    subdir.as_deref(),
-                    pr,
-                )?;
-
-                let sha = git.current_sha_short()?;
-                pr.finish_with_message(format!(
-                    "{repo_url}#{}",
-                    style(&sha).bright().yellow().for_stderr(),
-                ));
-                Ok(())
-            }
+        let result = self.install_from_source(source, pr).await;
+        if result.is_err() {
+            remove_failed_plugin_install(&self.name, &self.plugin_path, pr);
         }
+        result
     }
 }
 
