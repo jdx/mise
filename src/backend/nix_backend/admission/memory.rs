@@ -1,7 +1,7 @@
 //! How much memory this process can still use without swapping, to bound
 //! concurrent nixpkgs evaluations.
 #[cfg(any(target_os = "linux", test))]
-use std::io;
+use std::{collections::BTreeMap, io};
 
 /// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "linux")]
@@ -109,11 +109,13 @@ fn within(
 
 /// Where the hierarchy that limits memory is mounted, and the group `path`
 /// below that. A container may mount only its own group, but see `path` from
-/// outside.
+/// outside. Of several mounts, this is the one that shows the most parents.
 #[cfg(any(target_os = "linux", test))]
 fn locate(mounts: &str, path: &str, v1: bool) -> Option<(String, String)> {
-    // A later mount may cover an earlier one.
-    mounts.lines().rev().find_map(|line| {
+    // The root of the hierarchy at each mount point, or `None` for any other
+    // filesystem. A later mount covers an earlier one at the same point.
+    let mut points = BTreeMap::new();
+    for line in mounts.lines() {
         let (mount, filesystem) = line.split_once(" - ")?;
         let mut filesystem = filesystem.split(' ');
         let kind = filesystem.next()?;
@@ -123,16 +125,17 @@ fn locate(mounts: &str, path: &str, v1: bool) -> Option<(String, String)> {
         } else {
             kind == "cgroup2"
         };
-        if !wanted {
-            return None;
-        }
         // Backslashes are escaped, and systemd uses them in group names.
         let mut mount = mount.split(' ').skip(3).map(|s| s.replace("\\134", "\\"));
         let (root, point) = (mount.next()?, mount.next()?);
-        let below = path.strip_prefix(root.trim_end_matches('/'))?;
+        points.insert(point, wanted.then_some(root));
+    }
+    let shown = points.into_iter().filter_map(|(point, root)| {
+        let below = path.strip_prefix(root?.trim_end_matches('/'))?;
         let below = below.trim_end_matches('/');
         (below.is_empty() || below.starts_with('/')).then(|| (point, below.to_owned()))
-    })
+    });
+    shown.max_by_key(|(_, below)| below.len())
 }
 
 /// What the tightest limit on `path` and its parents up to `point` leaves,
@@ -330,9 +333,39 @@ mod tests {
         let mount = r"30 20 0:26 /a\134x2db.slice /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw";
         let group = r"0::/a\x2db.slice/child";
         assert_eq!(within(9000, group, mount, &v2), Some(400));
-        let covering = format!("{V2_MOUNT}{mount}\n");
-        assert_eq!(within(9000, group, &covering, &v2), Some(400));
         assert_eq!(within(9000, group, "", &v2), None);
+    }
+
+    #[test]
+    fn the_mount_that_shows_the_most_parents_is_used() {
+        let all = "0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw";
+        let part = "0:26 /a /sys/fs/cgroup/part rw - cgroup2 cgroup2 rw";
+        let covering = "0:26 /a /sys/fs/cgroup rw - cgroup2 cgroup2 rw";
+        let hiding = "0:30 / /sys/fs/cgroup rw - tmpfs tmpfs rw";
+        let files = files(&[
+            ("a/b/cgroup.controllers", "memory"),
+            ("a/memory.max", "500"),
+            ("a/memory.current", "100"),
+            ("memory.max", "300"),
+            ("memory.current", "100"),
+            ("part/b/cgroup.controllers", "memory"),
+            ("part/memory.max", "500"),
+            ("part/memory.current", "100"),
+            ("b/cgroup.controllers", "memory"),
+            ("b/memory.max", "50"),
+            ("b/memory.current", "0"),
+        ]);
+        let within = |mounts: &[&str]| {
+            let mounts: String = mounts.iter().map(|m| format!("30 20 {m}\n")).collect();
+            within(9000, "0::/a/b\n", &mounts, &files)
+        };
+        assert_eq!(within(&[part]), Some(400));
+        assert_eq!(within(&[all, part]), Some(200));
+        assert_eq!(within(&[part, all]), Some(200));
+        // At the same point only the last one can be seen.
+        assert_eq!(within(&[all, covering]), Some(50));
+        assert_eq!(within(&[all, hiding, part]), Some(400));
+        assert_eq!(within(&[all, hiding]), None);
     }
 
     #[test]
