@@ -409,6 +409,8 @@ pub struct CmdLineRunner<'a> {
     sweeps_before: usize,
     /// Asked once the process is registered, see [`Self::stop_once_registered_if`].
     stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    /// Asked between tries to start a busy executable, see [`Self::stop_waiting_if`].
+    stop_waiting_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
     observe_stderr: Option<OutputObserver<'a>>,
     timeout: Option<Duration>,
     sandbox: Option<crate::sandbox::SandboxConfig>,
@@ -1795,6 +1797,7 @@ impl<'a> CmdLineRunner<'a> {
             observe_stdout: None,
             on_spawn: None,
             stop_check: None,
+            stop_waiting_check: None,
             sweeps_before: SWEEPS.load(Ordering::SeqCst),
             observe_stderr: None,
             timeout: None,
@@ -2125,6 +2128,15 @@ impl<'a> CmdLineRunner<'a> {
     /// It also ends the waiting for a busy executable.
     pub fn stop_once_registered_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
         self.stop_check = Some(Box::new(stop));
+        self
+    }
+
+    /// Give up waiting for a busy executable when `stop` says so. Unlike
+    /// [`Self::stop_once_registered_if`], a command that started is left alone. `stop`
+    /// reads what has happened so far, so it also sees a failure whose sweep ran
+    /// before this runner was made.
+    pub fn stop_waiting_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
+        self.stop_waiting_check = Some(Box::new(stop));
         self
     }
 
@@ -3363,6 +3375,7 @@ impl<'a> CmdLineRunner<'a> {
         if swept
             || TERMINATING.load(Ordering::SeqCst)
             || self.stop_check.as_ref().is_some_and(|stop| stop())
+            || self.stop_waiting_check.as_ref().is_some_and(|stop| stop())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,

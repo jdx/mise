@@ -25,3 +25,20 @@ assert_fail "test -e busy-ran"
 assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
   $'busy cancelled\nfail failed'
 wait "$writer"
+
+# The same when `fail` has failed while `busy` was still preparing to start.
+rm report.json
+cat <<'TASK' >mise-tasks/busy
+#!/usr/bin/env bash
+#MISE env={SLOW="{{ exec(command='sleep 2') }}"}
+touch busy-ran
+TASK
+
+sleep 5 9>>mise-tasks/busy &
+writer=$!
+
+assert_fail "mise run --report-file report.json --jobs 2 busy ::: fail" "task failed"
+assert_fail "test -e busy-ran"
+assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
+  $'busy cancelled\nfail failed'
+wait "$writer"

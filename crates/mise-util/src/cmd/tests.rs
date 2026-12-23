@@ -1687,6 +1687,26 @@ async fn a_stopped_wait_for_a_busy_executable_says_so() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn stop_waiting_if_ends_only_the_wait() {
+    super::CmdLineRunner::new("true")
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap();
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {
     let (_dir, program, _writer) = busy_script();
     for spared in [false, true] {
