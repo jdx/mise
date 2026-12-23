@@ -10,6 +10,8 @@ use std::thread;
 use std::time::Instant;
 
 const MODE: &str = "__MISE_TEST_FLAKE_INTERRUPT";
+/// The interrupt grace of the `grace` helper, see `orphan_grace`.
+const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 
 // Exercise the full launch and marker cleanup on both Unix backends.
 #[test]
@@ -115,7 +117,12 @@ fn interrupt_cases(modes: &[&str]) -> Result<()> {
         if mode == "cleanup" {
             nix::unistd::write(&terminal.master, b"answer\n")?;
         }
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut limit = Duration::from_secs(8);
+        if mode == "grace" {
+            // It may wait out its longer grace on top of starting up.
+            limit += ORPHAN_GRACE;
+        }
+        let deadline = Instant::now() + limit;
         let mut sent = false;
         loop {
             if matches!(mode, "terminal" | "redirected" | "grace" | "pre-fork")
@@ -153,6 +160,10 @@ fn interrupt_cases(modes: &[&str]) -> Result<()> {
 // The intermediate shell exits before Ctrl-C. Keep the orphan's prefix
 // alive through its 300 ms of cleanup.
 fn orphan_grace(root: &Path) -> Result<()> {
+    // Those 300 ms outlast the normal 100 ms wait. The interrupt grace must
+    // also cover starting `sleep` and exiting, which a loaded runner can
+    // delay past the production 500 ms. mise then rightly keeps the prefix.
+    TEST_INTERRUPT_GRACE.set(ORPHAN_GRACE).unwrap();
     let cache = runtime::Runtime::open(root, "test")?;
     let mut dir = Prefix::new(root, &cache.lease)?;
     let path = dir.path.clone();
