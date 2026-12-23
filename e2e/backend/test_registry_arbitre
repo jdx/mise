@@ -11,7 +11,6 @@ assert_contains "mise ls-remote arbitre" "3.0.0"
 assert_not_contains "mise ls-remote arbitre" "2.7.2"
 assert_fail_contains "mise latest arbitre@2" "none of its backends"
 
-# 3.0.0 was released 2026-12-17, so only 2.x is older than this
-output=$(mise latest --minimum-release-age 2026-12-15 arbitre 2>&1) || true
-assert_not_contains "echo '$output'" "signed by"
-assert_not_contains "echo '$output'" "2.7."
+# 3.0.0 was released 2026-12-17, so only 2.x is older than this: no version
+# matches, which `latest` reports by succeeding with no output
+assert_empty "mise latest --minimum-release-age 2026-12-15 arbitre 2>&1"
