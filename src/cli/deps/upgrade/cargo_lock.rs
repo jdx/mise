@@ -1,7 +1,7 @@
 //! Tells a `cargo update` that updated something from one that only shuffled
 //! `Cargo.lock`.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Whether `after` holds the same packages as `before`, and differs only in
 /// which locked version of a crate the registry and Git packages depend on.
@@ -27,25 +27,34 @@ pub(super) fn only_repoints(before: &str, after: &str) -> bool {
     let old = take_dependencies(&mut before);
     let new = take_dependencies(&mut after);
     // With the rest equal, both list the same packages in the same order.
-    before == after && new.iter().zip(&old).all(|(new, old)| new.is_subset(old))
+    before == after
+        && new.iter().zip(&old).all(|(new, old)| {
+            new.iter()
+                .all(|(name, count)| old.get(name).is_some_and(|had| count <= had))
+        })
 }
 
-/// Removes the dependencies of each package that has a source, and returns
-/// their names: `name` of `name version (source)`.
-fn take_dependencies(lock: &mut toml::Table) -> Vec<BTreeSet<String>> {
+/// Removes the dependencies of each package that has a source, and returns how
+/// many it has by each name: `name` of `name version (source)`. A renamed
+/// dependency lets a package depend on several versions of one crate.
+fn take_dependencies(lock: &mut toml::Table) -> Vec<BTreeMap<String, usize>> {
     let packages = lock.get_mut("package").and_then(|p| p.as_array_mut());
     packages
         .into_iter()
         .flatten()
         .filter_map(|package| package.as_table_mut())
         .filter(|package| package.contains_key("source"))
-        .map(|package| match package.remove("dependencies") {
-            Some(toml::Value::Array(dependencies)) => dependencies
-                .iter()
-                .filter_map(|d| d.as_str()?.split(' ').next())
-                .map(str::to_string)
-                .collect(),
-            _ => BTreeSet::new(),
+        .map(|package| {
+            let mut names = BTreeMap::new();
+            if let Some(toml::Value::Array(dependencies)) = package.remove("dependencies") {
+                for name in dependencies
+                    .iter()
+                    .filter_map(|d| d.as_str()?.split(' ').next())
+                {
+                    *names.entry(name.to_string()).or_default() += 1;
+                }
+            }
+            names
         })
         .collect()
 }
@@ -102,6 +111,11 @@ checksum = "cc"
             (r#"version = "0.52.0""#, r#"version = "0.52.1""#),
             (r#"checksum = "bb""#, r#"checksum = "dd""#),
             (r#"["libc", "windows"#, r#"["libc", "once_cell", "windows"#),
+            // Another locked version of a crate it already depends on.
+            (
+                r#"["libc", "windows-sys 0.61.2"]"#,
+                r#"["libc", "windows-sys 0.52.0", "windows-sys 0.61.2"]"#,
+            ),
             // A project crate, whose requirement can have changed.
             (
                 r#"["errno", "windows-sys 0.61.2"]"#,
