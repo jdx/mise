@@ -273,7 +273,9 @@ permissions, and mise does not ask again when it changes.
 repository with a mise config that command trusts the project and runs the hook.
 Without `--hook`, mise leaves out variables that can run code, such as
 `BASH_ENV`, and variables a mise started in the shell decides trust by, such as
-`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. The flake's programs still come
+`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. Variables that belong to your own
+shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
+variables; only a hook you run can set them. The flake's programs still come
 first on `PATH`, and running one runs the flake's code. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
 
 ### Typed in a terminal

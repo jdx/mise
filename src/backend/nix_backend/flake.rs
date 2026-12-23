@@ -269,7 +269,7 @@ fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
     let mut ignored = None;
     for place in std::iter::once(root.to_path_buf()).chain(main(root)) {
         for dir in place.ancestors() {
-            let monorepo = config_file::has_monorepo_marker(dir);
+            let monorepo = is_real_path(dir) && config_file::has_monorepo_marker(dir);
             // A directory's own answer comes before the main checkout's.
             if config_file::is_canonical_path_persisted_ignored(dir) {
                 ignored.get_or_insert_with(|| dir.to_path_buf());
@@ -325,16 +325,24 @@ fn in_main_checkout(dir: &Path) -> Option<PathBuf> {
 
 /// Whether `trusted_config_paths` covers `dir`, or the same directory in the
 /// main checkout of a linked worktree, which lends the worktree its trust. If
-/// the main checkout lacks the directory, the nearest one above it counts.
+/// the main checkout lacks the directory, the nearest one above it counts,
+/// unless a symlink leads there: it would lend the trust of its target.
 fn trusted_by_setting(dir: &Path) -> bool {
     let main = crate::git::main_checkout_equivalent(dir);
     let main = main
         .iter()
         .flat_map(|main| main.ancestors())
-        .find(|dir| dir.exists());
+        .find(|dir| dir.exists())
+        .filter(|dir| is_real_path(dir));
     std::iter::once(dir)
         .chain(main)
         .any(config_file::is_trusted_via_config_paths)
+}
+
+/// Whether `dir` exists and no symlink leads to it. Trust looked up for a path
+/// through a symlink would be that of the target.
+fn is_real_path(dir: &Path) -> bool {
+    dir.canonicalize().is_ok_and(|real| real == dir)
 }
 
 /// The absolute path the user named, with symlinks kept and `..` taken out.

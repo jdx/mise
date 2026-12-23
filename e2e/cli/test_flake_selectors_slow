@@ -33,7 +33,7 @@ cd project
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 # The default shell also sets a variable that runs code (PAGER), and its
 # hook calls a stdenv function and exports over the shell's MIXED.
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0"; CI = "true"; XDG_STATE_HOME = "\/nonexistent";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0"; CI = "true"; XDG_STATE_HOME = "\/nonexistent"; LISTMAX = "7";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
 grep -q flake-pager flake.nix
 git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
@@ -100,7 +100,17 @@ assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
 assert_fail "mise x --flake -- printenv PAGER"
 assert_contains "mise x --flake -- true 2>&1" "applied only with --hook:"
 assert_contains "mise x --flake -- true 2>&1" "PAGER"
-# So are variables that would configure a mise started in the shell.
+# Variables of the user's own shell never apply, without a word: every stdenv
+# shell sets some.
+assert "SHELL=/bin/sh mise x --flake -- printenv SHELL" "/bin/sh"
+assert_fail "mise x --flake -- printenv LISTMAX"
+assert_fail "cd ../project && mise x --flake --hook -- printenv LISTMAX"
+assert "cat hook-ran"
+rm -rf hook-ran from-hook
+assert_not_contains "mise x --flake -- true 2>&1" "LISTMAX"
+assert_not_contains "mise env --flake -s zsh" "LISTMAX"
+assert_not_contains "mise env --flake -s bash" "export SHELL="
+# Variables that would configure a mise started in the shell are, with a warning.
 assert_fail "mise x --flake -- printenv MISE_PARANOID"
 assert_contains "mise x --flake -- true 2>&1" "MISE_PARANOID"
 assert_fail "mise x --flake -- env | grep -E '^XDG_STATE_HOME=/nonexistent$'"
@@ -167,6 +177,12 @@ rm ../linked/vendored/flake.*
 ln -s ../kept vendored
 assert_fail_contains "env MISE_IGNORED_CONFIG_PATHS=$PWD/vendored mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "ignored_config_paths"
 assert_fail_contains "mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "vendored is ignored"
+# Nor does the symlink lend a directory below it the trust of its target.
+cp -R ../linked/vendored/sub ../linked/vendored/new
+kept=$(cd ../kept && pwd -P)
+assert_fail_contains "env MISE_TRUSTED_CONFIG_PATHS=$kept mise x --flake=../linked/vendored/new --hook -- true </dev/null" "vendored is ignored"
+assert_fail_contains "env CI=1 MISE_TRUSTED_CONFIG_PATHS=$kept mise x --flake=path:../linked/vendored/new --hook -- true </dev/null" "vendored is ignored"
+rm -rf ../linked/vendored/new
 rm vendored
 mv ../kept vendored
 mise trust --untrust vendored

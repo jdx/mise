@@ -95,6 +95,41 @@ const CI_MARKERS: &[&str] = &[
     "XCS",
 ];
 
+/// Variables that belong to Bash or zsh themselves: which shell it is, and the
+/// numbers it keeps. The variables of a dev shell never set them, only a hook
+/// the user runs can. Every stdenv shell sets some, so there is no warning.
+const SHELL_OWNED: &[&str] = &[
+    "BASH",
+    "BASHPID",
+    "COLUMNS",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "HISTSIZE",
+    "KEYTIMEOUT",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "OPTIND",
+    "PPID",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SAVEHIST",
+    "SECONDS",
+    "SHELL",
+    "SHLVL",
+    "SRANDOM",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZLE_RPROMPT_INDENT",
+];
+
 /// Whether the layer applies a variable of this name only when the command
 /// runs the shell's hook: one that carries code, or one that a mise or jdix
 /// started in the shell decides trust by. Such a mise would take
@@ -146,7 +181,9 @@ impl FlakeEnv {
         let variables: EnvMap = self
             .variables
             .iter()
-            .filter(|(name, _)| self.trusted || !needs_hook(name))
+            .filter(|(name, _)| {
+                !SHELL_OWNED.contains(&name.as_str()) && (self.trusted || !needs_hook(name))
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         let layer = jdix_env::DevShellLayer {
@@ -296,6 +333,27 @@ mod tests {
         layer.apply_variables(&mut trusted, &mut BTreeSet::new())?;
         assert_eq!(trusted["BASH_ENV"], "/s/rc");
         assert_eq!(trusted["LD_PRELOAD"], "/s/x.so");
+        Ok(())
+    }
+
+    #[test]
+    fn variables_of_the_users_shell_never_apply() -> Result<()> {
+        let mut layer = layer();
+        for name in SHELL_OWNED {
+            layer.variables.insert(name.to_string(), "x".into());
+        }
+        // Names are case-sensitive in Bash and zsh.
+        layer.variables.insert("lines".into(), "3".into());
+        for trusted in [false, true] {
+            layer.trusted = trusted;
+            let mut env = map(&[("SHELL", "/bin/zsh")]);
+            layer.apply_variables(&mut env, &mut BTreeSet::new())?;
+            assert_eq!(env["SHELL"], "/bin/zsh");
+            assert_eq!(env["lines"], "3");
+            for name in SHELL_OWNED.iter().filter(|name| **name != "SHELL") {
+                assert!(!env.contains_key(*name), "{name}");
+            }
+        }
         Ok(())
     }
 }
