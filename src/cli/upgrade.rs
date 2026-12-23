@@ -959,6 +959,12 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
+        // `--prune` still takes these, since it removes them right away.
+        let pending_prune = if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?
+        } else {
+            vec![]
+        };
         let pin = self.pin || Settings::get().pin;
         // Groups claim tools by the name the config gives them, so two aliases
         // of one backend are two tools here too.
@@ -1097,18 +1103,18 @@ impl Upgrade {
             outdated.retain(|o| o.current.is_some());
         }
         if self.vulnerable {
-            self.keep_vulnerable(&config, &ts, &mut outdated, &mut explicit_config_bumps)
-                .await?;
+            self.keep_vulnerable(
+                &config,
+                &ts,
+                &mut outdated,
+                &mut explicit_config_bumps,
+                &pending_prune,
+            )
+            .await?;
             if outdated.is_empty() && explicit_config_bumps.is_empty() {
                 checked.warn_unchecked();
                 return Ok(());
             }
-        }
-        // After the `--vulnerable` audit, which would otherwise report no newer
-        // version for one of these. `--prune` still takes them, since it removes
-        // them right away.
-        if self.inactive && self.prune_mode()? != PruneMode::Immediate {
-            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
         }
         if self.for_auto_update {
             // Another version of the same tool can opt out: `auto_update` upgrades
@@ -1321,6 +1327,7 @@ impl Upgrade {
         ts: &Toolset,
         outdated: &mut Vec<OutdatedInfo>,
         bumps: &mut Vec<ExplicitConfigBump>,
+        pending_prune: &[OutdatedInfo],
     ) -> Result<()> {
         let selected = |ba: &BackendArg| {
             (self.tool.is_empty()
@@ -1473,6 +1480,14 @@ impl Upgrade {
         let (kept_in_range, stuck): (Vec<_>, Vec<_>) = report
             .findings
             .iter()
+            // One waiting to be pruned was already replaced, so it is not
+            // missing a newer version.
+            .filter(|f| {
+                !pending_prune.iter().any(|o| {
+                    o.current.as_deref() == Some(f.version.as_str())
+                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                })
+            })
             .filter(|f| {
                 !outdated.iter().zip(&replaced).any(|(o, version)| {
                     version.as_deref() == Some(f.version.as_str())

@@ -20,26 +20,28 @@ use versions::Version;
 ///
 /// One that has no other installed version of its tool to stand in for it, such
 /// as after the replacement was uninstalled, is still upgraded.
+///
+/// Returns the entries it dropped.
 pub async fn drop_replaced_inactive(
     config: &Arc<Config>,
     ts: &Toolset,
     outdated: &mut Vec<OutdatedInfo>,
-) -> Result<()> {
+) -> Result<Vec<OutdatedInfo>> {
     if !outdated.iter().any(|o| o.source == ToolSource::Unknown) {
-        return Ok(());
+        return Ok(vec![]);
     }
     let scheduled = match crate::tool_purgatory::scheduled_removals() {
         Ok(scheduled) => scheduled,
         Err(err) => {
             warn!("failed to read tool purgatory state: {err:#}");
-            return Ok(());
+            return Ok(vec![]);
         }
     };
     if scheduled.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let installed = ts.list_installed_versions(config).await?;
-    outdated.retain(|o| {
+    let (kept, dropped) = std::mem::take(outdated).into_iter().partition(|o| {
         o.source != ToolSource::Unknown
             || !scheduled.contains_key(&o.tool_version.install_path())
             || !installed.iter().any(|(backend, tv)| {
@@ -49,7 +51,8 @@ pub async fn drop_replaced_inactive(
                     && backend.is_version_installed(config, tv, true)
             })
     });
-    Ok(())
+    *outdated = kept;
+    Ok(dropped)
 }
 
 #[derive(Debug, Serialize, Clone, Tabled, PartialEq, Eq, Hash)]
