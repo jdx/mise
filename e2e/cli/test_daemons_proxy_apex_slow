@@ -111,6 +111,26 @@ rm pitchfork.toml
   rm "$PITCHFORK_CONFIG_DIR/config.toml"
 )
 
+# A variable that mise's own [env] exports counts once the shell has it.
+printf '\n[env]\nPITCHFORK_PROXY_TLD = "fromenv"\n' >>mise.toml
+(
+  unset PITCHFORK_PROXY_TLD
+  eval "$(mise hook-env -s bash --force)"
+  eval "$(mise hook-env -s bash)"
+  assert 'echo $WEB_URL' "http://shop.fromenv:$PITCHFORK_PROXY_PORT"
+)
+git checkout -q mise.toml
+
+# Two worktrees that claim one label get no URL, as pitchfork routes neither.
+git worktree add -qb other ../other
+echo 'worktree_label = "feature"' >../other/pitchfork.local.toml
+(
+  cd ../feature
+  assert "mise env --json | jq -r .WEB_URL" "null"
+  assert_contains "mise daemons urls 2>&1" "so neither has a URL"
+)
+git worktree remove --force ../other
+
 # pitchfork's `primary_label` moves the primary checkout's address, and mise
 # follows it.
 # The first pitchfork file changes the namespace, so stop the daemon before it.

@@ -933,12 +933,13 @@ fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
         .iter()
-        .filter(|(k, _)| {
-            k.starts_with("MISE_") || crate::daemons::urls::PROXY_ENV.contains(&k.as_str())
-        })
+        .filter(|(k, _)| k.starts_with("MISE_"))
         .sorted()
         .collect();
-    hash_to_str(&env_vars)
+    // Read as the URLs are built, from the process environment: the pristine
+    // one leaves out a variable that mise's own `[env]` exported.
+    let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
+    hash_to_str(&(env_vars, proxy_env))
 }
 
 pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {

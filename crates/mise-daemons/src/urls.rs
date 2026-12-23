@@ -410,7 +410,9 @@ fn label_dirs<'a>(
 fn declared_label(checkout: &Path, nested: Option<&Path>, key: &str) -> Option<String> {
     label_dirs(checkout, nested).find_map(|dir| {
         PITCHFORK_CONFIGS.iter().find_map(|name| {
-            let doc = std::fs::read_to_string(dir.join(name)).ok()?;
+            // Refuses a FIFO or device, which in a sibling worktree would
+            // otherwise hang a checkout that never loads it as a project.
+            let doc = mise_util::file::read_config_to_string(dir.join(name)).ok()?;
             let doc = toml::from_str::<toml::Value>(&doc).ok()?;
             Some(doc.get(key)?.as_str()?.to_string())
         })
@@ -484,6 +486,14 @@ fn worktree_label(dir: &Path, nested: Option<&Path>) -> Option<String> {
     }
 }
 
+/// The linked worktrees of `repository` that go by `label`.
+fn claimants(repository: &Path, nested: Option<&Path>, label: &str) -> Vec<PathBuf> {
+    mise_util::git::linked_worktrees(repository)
+        .into_iter()
+        .filter(|wt| worktree_label(wt, nested).as_deref() == Some(label))
+        .collect()
+}
+
 /// The label pitchfork gives the primary checkout, only when `primary_label`
 /// asks for one. A linked worktree with the same label keeps it, and the
 /// primary checkout then has none, as long as that worktree is the only one:
@@ -492,15 +502,11 @@ fn worktree_label(dir: &Path, nested: Option<&Path>) -> Option<String> {
 fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<String> {
     let template = declared_label(dir, nested, "primary_label")?;
     let label = render_label("primary_label", &template, dir)?;
-    let linked = if discovery {
-        mise_util::git::linked_worktrees(dir)
+    let claimants = if discovery {
+        claimants(dir, nested, &label)
     } else {
         Vec::new()
     };
-    let claimants: Vec<PathBuf> = linked
-        .into_iter()
-        .filter(|wt| worktree_label(wt, nested).as_ref() == Some(&label))
-        .collect();
     if let [claimant] = claimants.as_slice() {
         warn_once!(
             "[daemons] `primary_label` '{label}' is also the label of the worktree at {}, so the primary checkout has none. Set a different `primary_label`, or a different `worktree_label` for the worktree.",
@@ -512,9 +518,9 @@ fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<S
 }
 
 /// What [`labels`] reads for `root` besides mise's own configuration, so that a
-/// change to it is noticed: pitchfork's settings and project files, and for a
-/// primary checkout with a `primary_label`, the linked worktrees that could
-/// claim it.
+/// change to it is noticed: pitchfork's settings and project files, and the
+/// linked worktrees that could claim this checkout's label, for a linked
+/// worktree or a primary checkout with a `primary_label`.
 /// Each is a directory and a name in it, listed whether or not it exists, since
 /// creating one changes the labels too.
 pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
@@ -534,31 +540,38 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
         .into_iter()
         .map(|dir| (dir, SETTINGS_FILE))
         .collect();
-    if linked.is_none()
+    // A bare repository's worktrees have no primary checkout to list them.
+    let repository = match linked {
+        Some(_) => checkout.repository.as_deref(),
+        None => declared_label(dir, nested, "primary_label")
+            .is_some()
+            .then_some(dir),
+    };
+    if let Some(repository) = repository
         && proxy_settings().worktree_discovery
-        && declared_label(dir, nested, "primary_label").is_some()
     {
         // Adding or removing a worktree changes this directory, and moving one
         // rewrites only the pointer to it inside its entry.
-        inputs.push((dir.join(".git"), "worktrees"));
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir.join(".git").join("worktrees"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .collect();
+        inputs.push((repository.join(".git"), "worktrees"));
+        let mut entries: Vec<PathBuf> =
+            std::fs::read_dir(repository.join(".git").join("worktrees"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
         // Listed in a stable order: the env cache hashes these as a sequence.
         entries.sort();
         inputs.extend(entries.into_iter().map(|entry| (entry, "gitdir")));
         // A directory deleted by hand stays registered until git prunes it, but
         // stops being a worktree as soon as its `.git` file is gone, and is one
         // again if it comes back. So each is watched, there or not.
-        for dot_git in mise_util::git::registered_worktree_dot_gits(dir) {
+        for dot_git in mise_util::git::registered_worktree_dot_gits(repository) {
             if let Some(wt) = dot_git.parent() {
                 inputs.push((wt.to_path_buf(), ".git"));
             }
         }
-        for wt in mise_util::git::linked_worktrees(dir) {
+        for wt in mise_util::git::linked_worktrees(repository) {
             dirs.extend(label_dirs(&wt, nested));
         }
     }
@@ -629,6 +642,21 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
     // different ports. Without a name for this copy there is no hostname for
     // it at all.
     if checkout.worktree.is_some() && worktree.is_none() {
+        return Ok(RootLabels::default());
+    }
+    // Pitchfork routes neither of two worktrees that claim one label.
+    if let (Some(linked), Some(repository), Some(label)) =
+        (linked, checkout.repository.as_deref(), worktree.as_deref())
+        && proxy_settings().worktree_discovery
+        && let Some(other) = claimants(repository, nested.as_deref(), label)
+            .into_iter()
+            .find(|other| other != linked)
+    {
+        warn_once!(
+            "[daemons] the worktree label '{label}' of {} is also the label of the worktree at {}, so neither has a URL. Set a different `worktree_label` in one of them.",
+            mise_util::file::display_path(linked),
+            mise_util::file::display_path(&other)
+        );
         return Ok(RootLabels::default());
     }
     // A checkout that names itself has no worktree component to be told apart
@@ -1602,6 +1630,55 @@ mod tests {
         for dir in settings_dirs() {
             assert!(inputs.contains(&dir.join("config.toml")));
         }
+    }
+
+    #[test]
+    fn worktrees_that_claim_one_label_get_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let private = primary.join(".git").join("worktrees").join("fix");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("commondir"), "../..\n").unwrap();
+        let other = tmp.path().join("shop-fix");
+        std::fs::create_dir_all(&other).unwrap();
+        let pointer = other.join(".git").display().to_string();
+        std::fs::write(private.join("gitdir"), pointer + "\n").unwrap();
+        std::fs::write(
+            other.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        )
+        .unwrap();
+        std::fs::write(linked.join("pitchfork.toml"), "worktree_label = 'same'\n").unwrap();
+        std::fs::write(other.join("pitchfork.toml"), "worktree_label = 'Same'\n").unwrap();
+        for dir in [&linked, &other] {
+            let resolved = labels(dir, &settings(None)).unwrap();
+            assert_eq!((resolved.project, resolved.worktree), (None, None));
+        }
+        // The other worktree's label is an input of this one.
+        let claimed = other.canonicalize().unwrap().join("pitchfork.toml");
+        assert!(
+            label_inputs(&linked)
+                .into_iter()
+                .any(|(dir, name)| dir.join(name) == claimed)
+        );
+        std::fs::write(other.join("pitchfork.toml"), "worktree_label = 'fix'\n").unwrap();
+        let resolved = labels(&linked, &settings(None)).unwrap();
+        assert_eq!(resolved.worktree.as_deref(), Some("same"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_label_file_that_is_not_a_regular_file_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pitchfork.local.toml");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        std::fs::write(
+            tmp.path().join("pitchfork.toml"),
+            "worktree_label = 'next'\n",
+        )
+        .unwrap();
+        let label = declared_label(tmp.path(), None, "worktree_label");
+        assert_eq!(label.as_deref(), Some("next"));
     }
 
     #[test]
