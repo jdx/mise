@@ -2112,7 +2112,7 @@ local __mise_status=0
     # the functions zsh has not loaded yet. Functions of those names in this
     # shell are set aside, to be put back when this script is forgotten.
     # The script's own commands may fail there, where compdef is gone too.
-    # Each is listed with the file it came from.
+    # Each is listed with the file it came from, quoted to keep it on one line.
     __mise_names=(${{(f)"$({{
       for __mise_name in ${{(k)functions}}; do
         [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
@@ -2121,13 +2121,13 @@ local __mise_status=0
         eval "$__mise_script"
       }} always {{
         for __mise_name in ${{(k)functions}}; do
-          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name$'\t'${{functions_source[$__mise_name]-}}
+          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name$'\t'${{(q)functions_source[$__mise_name]-}}
         done
       }}
     }} 2>/dev/null)"}}) || :
     typeset -gA {shadowed}
     for __mise_line in $__mise_names; do
-      __mise_name=${{__mise_line%%$'\t'*}} __mise_source=${{__mise_line#*$'\t'}}
+      __mise_name=${{__mise_line%%$'\t'*}} __mise_source=${{(Q)__mise_line#*$'\t'}}
       [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )) || continue
       # A function zsh loaded while the script ran, as _arguments, is the
       # shell's own where both come from the same file, and stays. For one
