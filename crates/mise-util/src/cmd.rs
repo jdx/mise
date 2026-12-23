@@ -7,6 +7,9 @@ mod foreground;
 pub use foreground::ForegroundWatch;
 mod resource_usage;
 
+#[cfg(unix)]
+use crate::output::same_destination;
+use crate::output::{eprint_line, print_line};
 pub use resource_usage::{ResourceUsage, UsageRecorder};
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -26,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -2775,7 +2778,7 @@ impl<'a> CmdLineRunner<'a> {
         // whole process, such as another task's.
         if !self.share_output_pipe
             || !self.line_redactor().patterns_arc().is_empty()
-            || !same_destination(std::io::stdout(), std::io::stderr())
+            || !same_destination()
         {
             return Ok(None);
         }
@@ -3578,11 +3581,10 @@ impl<'a> CmdLineRunner<'a> {
                 pr.set_process_output(line)
             }
         } else {
-            let mut stdout = std::io::stdout().lock();
             let _ = if console::colors_enabled() {
-                writeln!(stdout, "{line}\x1b[0m")
+                print_line(format_args!("{line}\x1b[0m"))
             } else {
-                writeln!(stdout, "{line}")
+                print_line(format_args!("{line}"))
             };
         }
     }
@@ -3605,8 +3607,7 @@ impl<'a> CmdLineRunner<'a> {
                     pr.set_process_output(line);
                 }
             } else {
-                let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{line}");
+                let _ = print_line(format_args!("{line}"));
             }
             return;
         }
@@ -3620,11 +3621,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
             }
             None => {
-                let mut stderr = std::io::stderr().lock();
                 let _ = if console::colors_enabled_stderr() {
-                    writeln!(stderr, "{line}\x1b[0m")
+                    eprint_line(format_args!("{line}\x1b[0m"))
                 } else {
-                    writeln!(stderr, "{line}")
+                    eprint_line(format_args!("{line}"))
                 };
             }
         }
@@ -3837,23 +3837,6 @@ impl Debug for CmdLineRunner<'_> {
 enum OutputSource {
     Stdout,
     Stderr,
-}
-
-/// Whether two descriptors lead to the same terminal, pipe or file, and write
-/// to it alike: with `>log 2>>log` only one of them appends.
-#[cfg(unix)]
-fn same_destination(a: impl AsFd, b: impl AsFd) -> bool {
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    let appends = |fd| {
-        fcntl(fd, FcntlArg::F_GETFL).map(|f| OFlag::from_bits_retain(f).contains(OFlag::O_APPEND))
-    };
-    if appends(a.as_fd()) != appends(b.as_fd()) {
-        return false;
-    }
-    match (nix::sys::stat::fstat(a), nix::sys::stat::fstat(b)) {
-        (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
-        _ => false,
-    }
 }
 
 /// The last thing the child said on stderr, for the error that ends the run.

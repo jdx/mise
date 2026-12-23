@@ -73,6 +73,7 @@ pub mod jobs;
 pub mod lock_file;
 pub mod netrc;
 pub mod network;
+pub mod output;
 pub mod packslip_pins;
 pub mod packslip_requirements;
 pub mod parallel;

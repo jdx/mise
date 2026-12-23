@@ -4,11 +4,12 @@ use std::sync::Mutex;
 
 /// Like `eprintln!`, but ignores write failures instead of panicking when
 /// stderr is unwritable (e.g. the process that spawned mise closed its end
-/// of the pipe).
+/// of the pipe). No line of stdout ends up inside it; see
+/// [`mise_util::output::eprint_line`].
 #[macro_export]
 macro_rules! safe_eprintln {
     ($($arg:tt)*) => {{
-        let _ = calm_io::stderrln!($($arg)*);
+        let _ = mise_util::output::eprint_line(format_args!($($arg)*));
     }};
 }
 
@@ -16,7 +17,7 @@ macro_rules! safe_eprintln {
 macro_rules! prefix_println {
     ($prefix:expr, $($arg:tt)*) => {{
         let msg = format!($($arg)*);
-        let _ = calm_io::stdoutln!("{} {}", $prefix, msg);
+        let _ = mise_util::output::print_line(format_args!("{} {}", $prefix, msg));
     }};
 }
 #[macro_export]
