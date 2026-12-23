@@ -160,8 +160,8 @@ pub async fn develop(
 fn signed_transport(
     closure: &jdix_nix_build::FlakeClosure,
     build_local: bool,
-) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + '_ {
-    let mut transport = runtime::transport();
+) -> impl Fn(&str) -> io::Result<Box<dyn Read>> + Sync + '_ {
+    let transport = runtime::transport();
     move |key: &str| {
         transport(key).map_err(|err| {
             if build_local {
@@ -216,7 +216,7 @@ impl Session<'_> {
         args: &[String],
         client: &Client,
         offline: bool,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<ExitStatus> {
         let relative = self
             .cwd
@@ -319,7 +319,7 @@ impl Session<'_> {
         &self,
         client: &Client,
         offline: bool,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
         let closure = &self.resolved.closure;
         let key = format!("shell:{}", closure.drv_path);
@@ -384,10 +384,12 @@ impl Session<'_> {
                 // Substitute first, as Nix does: a fully signed shell needs
                 // no local pin. Fall back to local builds only after the
                 // signed cache definitely lacks an input.
-                let mut fetch = fetch;
-                let signed =
-                    self.snapshot
-                        .dev_shell_recorded(closure, client, &cache.store, &mut fetch);
+                let signed = self.snapshot.dev_shell_recorded_concurrent(
+                    closure,
+                    client,
+                    &cache.store,
+                    &fetch,
+                );
                 match signed {
                     Ok((plan, receipt)) => {
                         cache.publish(&receipt)?;
@@ -511,7 +513,7 @@ impl Session<'_> {
         client: &Client,
         offline: bool,
         lease: &runtime::Lease,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<jdix_nix_build::DevShellPlan> {
         use super::generation::Entry;
         use jdix_nix_build::SandboxCheck;
@@ -535,7 +537,7 @@ impl Session<'_> {
         let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
-            .plan_dev_shell_recorded(
+            .plan_dev_shell_recorded_concurrent(
                 closure,
                 client,
                 BuildDirs::new(&store, &builds),

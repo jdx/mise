@@ -6,12 +6,14 @@ use jdix_lib::nix::{
     Client, Object,
     gc::{LeasedInstall, Registry},
 };
+use jdix_store::DEFAULT_CONCURRENCY;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const RECORD: &str = ".mise-gc.json";
 const MAX_RECORD: u64 = 64 << 20;
@@ -150,35 +152,57 @@ pub(super) fn registry_with(
 }
 
 // Bind the cache pass to the selected output and retain only narinfos.
-// Archive bodies stream through the store verifier once.
-pub(crate) fn install<'a, 'r, R: Read + 'r>(
+// Archive bodies stream through the store verifier once. The store's workers
+// call fetch concurrently.
+pub(crate) fn install<'a, R: Read>(
     registry: &'a Registry,
     client: &Client,
     root: &str,
     pin: Option<&jdix_lib::nix::catalog::InstallRecord>,
     infos: &mut Infos,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<LeasedInstall<'a>> {
     let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
-    registry
-        .install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
-            if !key.ends_with(".narinfo") {
-                return Ok(Box::new(fetch(key)?));
-            }
-            if !infos.contains_key(key) {
+    let known = Mutex::new(std::mem::take(infos));
+    let install = registry.install_concurrent(client, root, DEFAULT_CONCURRENCY, |key| {
+        if !key.ends_with(".narinfo") {
+            return Ok(Body::Archive(fetch(key)?));
+        }
+        let lock = || known.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = lock().get(key).cloned();
+        // Never hold the lock across a request.
+        let text = match saved {
+            Some(text) => text,
+            None => {
                 let mut text = String::new();
                 fetch(key)?.take(65537).read_to_string(&mut text)?;
-                infos.insert(key.to_owned(), text);
+                lock().insert(key.to_owned(), text.clone());
+                text
             }
-            if key == root_key && pin.is_some_and(|pin| !pin.matches_narinfo(infos[key].as_bytes()))
-            {
-                return Err(io::Error::other(
-                    "root narinfo does not match the signed catalog",
-                ));
-            }
-            Ok(Box::new(io::Cursor::new(infos[key].clone())))
-        })
-        .map_err(name_repair)
+        };
+        if key == root_key && pin.is_some_and(|pin| !pin.matches_narinfo(text.as_bytes())) {
+            return Err(io::Error::other(
+                "root narinfo does not match the signed catalog",
+            ));
+        }
+        Ok(Body::Info(io::Cursor::new(text.into_bytes())))
+    });
+    *infos = known.into_inner().unwrap_or_else(|e| e.into_inner());
+    install.map_err(name_repair)
+}
+
+enum Body<R> {
+    Info(io::Cursor<Vec<u8>>),
+    Archive(R),
+}
+
+impl<R: Read> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Info(body) => body.read(buf),
+            Self::Archive(body) => body.read(buf),
+        }
+    }
 }
 
 /// mise-pkg names its own API when an edit through a prefix link damaged a
@@ -757,6 +781,8 @@ impl GroupJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn unreadable_narinfos_load_as_empty() -> Result<()> {
@@ -767,6 +793,58 @@ mod tests {
         assert_eq!(load_infos(&path)?, infos);
         fs::write(&path, b"{\"k.nar")?;
         assert!(load_infos(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn installs_check_the_pin_and_keep_each_narinfo() -> Result<()> {
+        use crate::backend::nix_backend::install::tests::signed_fixture;
+        use jdix_lib::nix::catalog::InstallRecord;
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let registry = registry(&tmp.path().canonicalize()?.join("store"))?;
+        let (client, path, info, nar) = signed_fixture()?;
+        let key = jdix_lib::narinfo_path(path).unwrap();
+        let requests = Mutex::new(Vec::new());
+        let fetch = |key: &str| {
+            requests.lock().unwrap().push(key.to_owned());
+            Ok(if key.ends_with(".narinfo") {
+                info.as_bytes()
+            } else {
+                nar.as_slice()
+            })
+        };
+        let mut pin: InstallRecord = serde_json::from_value(serde_json::json!({
+            "resolution": {
+                "tool": "example", "version": "1", "system": "x86_64-linux",
+                "flake": { "type": "github", "owner": "fixture", "repo": "tools", "rev": "a".repeat(40) },
+                "attr": "example", "output": "out", "store_path": path,
+            },
+            "narinfo_sha256": "0".repeat(64),
+            "max_prefix_bytes": 32,
+        }))?;
+        // A narinfo with a valid signature is still not the pinned one.
+        let mut infos = Infos::new();
+        let error = install(&registry, &client, path, Some(&pin), &mut infos, fetch)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("does not match the signed catalog"));
+        assert_eq!(*requests.lock().unwrap(), std::slice::from_ref(&key));
+
+        pin.narinfo_sha256 = hex::encode(Sha256::digest(info.as_bytes()));
+        drop(install(
+            &registry,
+            &client,
+            path,
+            Some(&pin),
+            &mut infos,
+            fetch,
+        )?);
+        assert_eq!(infos, Infos::from([(key.clone(), info.clone())]));
+        // The narinfo of the first attempt was saved, so this one only
+        // needed the archive.
+        assert_eq!(requests.lock().unwrap().len(), 2);
         Ok(())
     }
 

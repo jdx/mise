@@ -219,7 +219,7 @@ fn stage<R: Read>(
     client: &Client,
     offline: bool,
     local: Option<build::Local<'_>>,
-    fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<Staged> {
     let app = AppProgram::new(resolved)?;
     let (dir, program) = build::stage(
