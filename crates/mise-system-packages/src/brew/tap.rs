@@ -550,6 +550,8 @@ async fn sandbox_can_run(ruby: &Path) -> Result<bool> {
         debug!("brew: not using {}: {err:#}", ruby.display());
         return Ok(false);
     }
+    // The shims load none of these, but a tap's Ruby may, so a Ruby that cannot
+    // read its standard library is refused here, not midway through a tap.
     let mut runner = CmdLineRunner::new(ruby)
         .arg("--disable-gems")
         .arg("-e")
