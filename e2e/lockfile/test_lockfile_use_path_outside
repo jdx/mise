@@ -104,3 +104,22 @@ assert_succeed "mise use --path ../staged/mise.prod.toml tiny@1.0.0"
 assert_contains "cat ../staged/mise.prod.lock" 'version = "1.0.0"'
 assert_succeed "mise use --path ../staged/mise.test.toml tiny@1.0.0"
 assert_not_contains "cat ../staged/mise.test.lock" 'version = "1.0.0"'
+
+# Working out that warning can fail, here on a monorepo package that does not
+# parse, and the edit is saved by then.
+cd .. || exit 1
+mkdir -p broken/packages/a
+cat <<EOF >broken/mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+lockfile = true
+
+[settings]
+lockfile = false
+EOF
+printf '[tools\n' >broken/packages/a/mise.toml
+cd broken || exit 1
+assert_succeed "mise use --path ../plain/mise.toml tiny@3.0.0"
+assert_succeed "mise unuse --no-prune --path ../plain/mise.toml tiny"

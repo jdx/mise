@@ -89,8 +89,12 @@ pub async fn generate_lockfiles_after_changes(
             lockfile_update_mode,
         ))
         .await?;
-    } else if Settings::get().generate_lockfiles() && !Settings::get().lockfile_enabled() {
-        warn_lockfiles_left_elsewhere(config).await?;
+    } else if Settings::get().generate_lockfiles()
+        && !Settings::get().lockfile_enabled()
+        // The edit is saved by now, so a warning mise cannot work out must not fail it.
+        && let Err(err) = warn_lockfiles_left_elsewhere(config).await
+    {
+        warn!("could not check for lockfiles left alone: {err:#}");
     }
     Ok(())
 }
