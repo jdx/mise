@@ -1,21 +1,14 @@
 //! Printing whole lines to stdout and stderr.
 
 use std::fmt;
-#[cfg(windows)]
-use std::io::IsTerminal;
 use std::io::{Result, Write};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
-#[cfg(windows)]
-use std::sync::LazyLock;
 
 /// Print a line to stdout, so that no line of [`eprint_line`] lands inside it.
 pub fn print_line(line: fmt::Arguments<'_>) -> Result<()> {
-    // Asked before the write below can block; see `same_destination`.
-    #[cfg(windows)]
-    same_destination();
     write_line(&mut std::io::stdout(), line)
 }
 
@@ -65,22 +58,15 @@ pub(crate) fn same_destination() -> bool {
 
 /// Whether stdout and stderr lead to the same terminal, pipe or file.
 ///
-/// Asked once, by the first line printed: on Windows a question about a pipe
-/// waits for a write to it that is blocked, which is what this is to avoid.
-/// Comparing handles does not wait, and stdout is only asked if stderr is a
-/// terminal.
+/// This only compares the handles. Asking about the stream behind one, as
+/// `is_terminal` does, waits for a blocked write to it, so stderr would stall
+/// with stdout.
 #[cfg(windows)]
 fn same_destination() -> bool {
-    static SAME: LazyLock<bool> = LazyLock::new(|| {
-        let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-        same_object(stdout.as_handle(), stderr.as_handle())
-            // Two handles to one console need not be the same object.
-            || (stderr.is_terminal() && stdout.is_terminal())
-    });
-    *SAME
+    same_object(std::io::stdout().as_handle(), std::io::stderr().as_handle())
 }
 
-/// Whether one handle duplicates the other, as `2>&1` makes them.
+/// Whether one handle duplicates the other, as `2>&1` and a console make them.
 #[cfg(windows)]
 fn same_object(a: BorrowedHandle<'_>, b: BorrowedHandle<'_>) -> bool {
     use windows_sys::Win32::Foundation::CompareObjectHandles;
