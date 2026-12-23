@@ -118,24 +118,22 @@ impl DepsInstall {
             }
         };
 
-        // Neither installs tools, but a real run does before asking `skip_if`.
-        if (self.explain || self.dry_run)
-            && engine.list_providers().iter().any(|p| {
-                p.skip_if().is_some()
-                    && !skip.iter().any(|id| id == p.id())
-                    && only
-                        .as_ref()
-                        .is_none_or(|only| only.iter().any(|id| id == p.id()))
-            })
-            && !ts.list_missing_versions(&install_config).await.is_empty()
-        {
-            warn!(
-                "some tools are not installed, so a skip_if check may answer differently once \
-                 `mise deps` has installed them"
-            );
+        if self.explain || self.dry_run {
+            engine
+                .warn_if_skip_if_lacks_tools(&install_config, &ts, |p| {
+                    !skip.iter().any(|id| id == p.id())
+                        && only
+                            .as_ref()
+                            .is_none_or(|only| only.iter().any(|id| id == p.id()))
+                })
+                .await;
         }
 
         if self.explain {
+            // Explaining runs the provider's `skip_if`, so an exclusion must stop it.
+            if let Some(id) = self.provider.as_ref().filter(|id| skip.contains(id)) {
+                bail!("cannot explain provider '{id}': it is excluded by --skip");
+            }
             let (env, env_remove) = ts.env_with_path_and_removals(&install_config).await?;
             return Self::explain_provider(
                 &engine,

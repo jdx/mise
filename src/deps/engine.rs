@@ -12,6 +12,7 @@ use crate::config::config_file::ConfigFile;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::errors::ProcessError;
 use crate::task::monorepo_scope;
+use crate::toolset::Toolset;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
@@ -543,6 +544,27 @@ impl DepsEngine {
     /// List all discovered providers, including inactive providers.
     pub fn list_providers(&self) -> Vec<&dyn DepsProvider> {
         self.providers.iter().map(|p| p.as_ref()).collect()
+    }
+
+    /// Dry runs and `--explain` install no tools, but a real run does before it
+    /// asks `skip_if`. Warns when that could change a selected check's answer.
+    pub async fn warn_if_skip_if_lacks_tools(
+        &self,
+        config: &Arc<Config>,
+        ts: &Toolset,
+        selected: impl Fn(&dyn DepsProvider) -> bool,
+    ) {
+        if self
+            .list_providers()
+            .into_iter()
+            .any(|p| p.skip_if().is_some() && selected(p))
+            && !ts.list_missing_versions(config).await.is_empty()
+        {
+            warn!(
+                "some tools are not installed, so a skip_if check may answer differently in a \
+                 real run, which installs them first"
+            );
+        }
     }
 
     /// Find a specific provider by ID

@@ -340,10 +340,15 @@ With `auto = true` the check runs before every `mise run` and `mise exec`, so
 keep it fast. `--explain` and `--dry-run` run it too, so it should only look and
 not change anything.
 
-A provider with `depends` runs its check after the providers it depends on, so the
-check can rely on what they install. An interrupted check (Ctrl-C, or exit status 130) stops with an error instead of running `run`. `--explain` and `--dry-run`
-install no tools: if some are missing, mise warns that the check may answer
-differently in a real run.
+In a real run, a provider with `depends` runs its check after the providers it
+depends on, so the check can rely on what they install. Previews run none of them:
+`--dry-run` leaves the check until then if any of them would run, and `--explain`
+checks against the files as they are now. Previews install no tools either, and
+mise warns if some are missing, since the check may then answer differently in a
+real run.
+
+An interrupted check (Ctrl-C, or an exit status of 130) stops with an error
+instead of running `run`.
 
 ## Monorepos
 

@@ -128,3 +128,15 @@ skip_if = "true"
 run = "touch ran"
 EOF
 assert_contains "mise deps install gems --explain 2>&1" "some tools are not installed"
+
+# A task dry run asks the same checks, so it warns too.
+cat >>mise.toml <<'EOF'
+auto = true
+
+[tasks.noop]
+run = "true"
+EOF
+assert_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+
+# An excluded provider is not explained, so its check does not run.
+assert_fail_contains "mise deps install gems --explain --skip gems" "excluded by --skip"

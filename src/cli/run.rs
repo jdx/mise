@@ -1957,6 +1957,10 @@ impl Run {
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {
+            if self.dry_run {
+                // Boxed: this future is close to the stack limit.
+                Box::pin(engine.warn_if_skip_if_lacks_tools(&config, &ts, |p| p.is_auto())).await;
+            }
             let (env, env_remove) = ts.env_with_path_and_removals(&config).await?;
             let result = otel::TaskRunTelemetry::phase(
                 telemetry.as_ref(),
