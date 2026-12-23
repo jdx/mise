@@ -59,3 +59,15 @@ TOML
 
 mise run --output prefix binary ::: b >out 2>&1
 assert_contains "cat out" "[binary] after"
+
+# The task log scrubs URL credentials, which needs the URL on one line.
+cat <<'TOML' >mise.toml
+[tasks.url]
+run = 'printf https://user:; echo between >&2; sleep 0.2; printf "hunter3@example.com\\n"'
+
+[tasks.b]
+run = "true"
+TOML
+
+MISE_TASK_LOGS=1 mise run --output prefix url ::: b >out 2>&1
+assert_contains "mise tasks log url" "https://[redacted]@example.com"

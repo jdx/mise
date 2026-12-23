@@ -860,9 +860,9 @@ impl TaskExecutor {
         }
         // Keep the task's lines in the order it wrote them. Only for the styles that
         // print both streams alike, and not where stdout and stderr are kept apart
-        // (the artifact cache and exported logs). Nor under redaction: a secret
-        // written in two pieces has to stay on one line to be found, which a write
-        // to the other stream in between would break.
+        // (the artifact cache and exported logs). Nor where a line is scrubbed of
+        // secrets or URL credentials (redaction and the task log), which a write to
+        // the other stream in the middle of one would break.
         #[cfg(unix)]
         if matches!(
             output,
@@ -872,6 +872,7 @@ impl TaskExecutor {
             && !task.silent.suppresses_stderr()
             && output_capture.is_none()
             && !forwards_output
+            && !logs_output
         {
             cmd = cmd.share_output_pipe();
         }

@@ -2022,8 +2022,11 @@ impl<'a> CmdLineRunner<'a> {
     ///
     /// Every line then arrives as stdout, so this is only for callers that
     /// pipe both streams and treat their lines alike. It changes nothing when
-    /// mise's streams are redirected apart. A failure's error then has no
-    /// "last stderr" to quote: any line it picked might have been stdout.
+    /// mise's streams are redirected apart, or when there is anything to redact:
+    /// a secret written in two pieces has to stay on one line to be found, which
+    /// a write to the other stream in between would break. A failure's error
+    /// then has no "last stderr" to quote: any line it picked might have been
+    /// stdout.
     #[cfg(unix)]
     pub fn share_output_pipe(mut self) -> Self {
         self.share_output_pipe = true;
@@ -2768,7 +2771,12 @@ impl<'a> CmdLineRunner<'a> {
     /// spawn, so that a failure here leaves no child behind.
     #[cfg(unix)]
     fn open_shared_output(&mut self) -> std::io::Result<Option<tokio::process::ChildStdout>> {
-        if !self.share_output_pipe || !same_file(std::io::stdout(), std::io::stderr()) {
+        // Asked of the runner, which also knows the secrets registered for the
+        // whole process, such as another task's.
+        if !self.share_output_pipe
+            || !self.line_redactor().patterns_arc().is_empty()
+            || !same_destination(std::io::stdout(), std::io::stderr())
+        {
             return Ok(None);
         }
         let (reader, writer) = std::io::pipe()?;
@@ -3826,9 +3834,17 @@ enum OutputSource {
     Stderr,
 }
 
-/// Whether two descriptors lead to the same terminal, pipe or file.
+/// Whether two descriptors lead to the same terminal, pipe or file, and write
+/// to it alike: with `>log 2>>log` only one of them appends.
 #[cfg(unix)]
-fn same_file(a: impl AsFd, b: impl AsFd) -> bool {
+fn same_destination(a: impl AsFd, b: impl AsFd) -> bool {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let appends = |fd| {
+        fcntl(fd, FcntlArg::F_GETFL).map(|f| OFlag::from_bits_retain(f).contains(OFlag::O_APPEND))
+    };
+    if appends(a.as_fd()) != appends(b.as_fd()) {
+        return false;
+    }
     match (nix::sys::stat::fstat(a), nix::sys::stat::fstat(b)) {
         (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
         _ => false,
