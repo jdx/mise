@@ -256,7 +256,8 @@ the graph. A version-only install from a tool's own
 
 uv exempts a package whichever index it comes from. So without
 `registry_index = "priority"`, the cutoff also stays when `UV_INDEX` or
-`UV_EXTRA_INDEX_URL` adds an index, which uv searches before the registry.
+`UV_EXTRA_INDEX_URL` adds an index, which uv searches before the registry. mise
+does not read `uv.toml`, so an index added there does not keep the cutoff.
 
 The exemption relies on the version list, which for a tool configured with
 several versions comes from the first entry's registry. A later entry with a
@@ -395,8 +396,10 @@ the package name. This overrides the
 When a tool is configured with several versions, the first entry's registry is
 the one they are listed from. Each version is locked and installed from its own
 entry's `registry_url`, or from the first entry's when it sets none. An entry that
-takes the first entry's registry still uses its own `registry_index` if it sets
-one.
+takes the first entry's registry also takes its `registry_index`, unless it sets
+its own. So under a first entry with `priority`, a later entry that sets neither
+option can get dependencies from PyPI; give it `registry_index = "default"` to
+prevent that.
 
 ```toml
 [tools]
@@ -408,6 +411,12 @@ index replaces PyPI: every dependency of the tool has to come from the registry,
 as it does on a full PyPI mirror. A registry that hosts only its own packages
 cannot satisfy that, so set [`registry_index`](#registry-index) to let the rest
 come from PyPI.
+
+"Replaces PyPI" means the default index only. uv still searches the indexes in
+`UV_INDEX` and `UV_EXTRA_INDEX_URL`, from the environment or `install_env`, ahead
+of the registry, and during installs also those in your user-level `uv.toml`. pip
+likewise still uses `PIP_EXTRA_INDEX_URL` and `extra-index-url` in `pip.conf`.
+Remove those if every package has to come from the registry.
 
 A version-only install uses the registry only when `uvx_args` (`pipx_args` with
 pipx) is empty. When the tool has installer arguments, mise leaves the registry
@@ -451,8 +460,9 @@ it, no longer keeps that package out of the lock, so use `priority` only with a
 registry that is not meant to be the sole source. The index searched second is
 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url), which is
 PyPI unless you changed it. In this mode mise ignores `UV_EXTRA_INDEX_URL` and
-`UV_INDEX_URL` from the environment and `install_env`, so no other index is
-searched in between. pip cannot rank one index above another, so a pipx install
+`UV_INDEX_URL` from the environment and `install_env`, so neither adds an index
+in between. An index in your user-level `uv.toml` is still searched between the
+two during installs (`mise lock` ignores `uv.toml`). pip cannot rank one index above another, so a pipx install
 of a tool with `priority` fails unless `pipx_args` is set, or the registry and
 `pypi.registry_url` are the same index. Before installing from a tool's own
 registry, mise runs `pipx upgrade-shared` to get pipx's shared pip from
