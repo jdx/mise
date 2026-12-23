@@ -3,7 +3,10 @@
 /// of the pipe).
 macro_rules! safe_eprintln {
     ($($arg:tt)*) => {{
-        let _ = calm_io::stderrln!($($arg)*);
+        // One write for the whole line. Stderr is unbuffered, so formatting into it
+        // writes each piece by itself, and another task's stdout can land between.
+        let line = format!("{}\n", format_args!($($arg)*));
+        let _ = calm_io::stderr!("{line}");
     }};
 }
 
