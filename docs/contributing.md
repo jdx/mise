@@ -15,6 +15,9 @@ into while using mise. Say what you were trying to do, what you ran, the relevan
 config, and what happened. Reports found by reading the source or by having an
 agent search the code will be closed.
 
+Comment on someone else's report only if you hit it too and have something new.
+Otherwise, 👍 it.
+
 For security issues, including ones you find by reviewing the source, follow
 [Reporting a vulnerability](https://mise.jdx.dev/security.html#reporting-a-vulnerability) instead.
 
