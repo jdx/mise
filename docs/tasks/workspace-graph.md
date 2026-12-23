@@ -649,6 +649,10 @@ entries before it:
 sources = ["src/**", "^src/**", "!^src/**/*_test.go"]
 ```
 
+A task's project is the one whose config defines it, not the one its `dir` points
+to. Define the task in the project's own `mise.toml`: in the root config, a task with
+`dir = "packages/api"` does not get the upstream projects of `packages/api`.
+
 A task whose project has no upstream projects drops its `^` entries, so a task
 template or root task default can use them for every project. If nothing is left
 in `sources`, the task runs every time. A change in which projects are upstream

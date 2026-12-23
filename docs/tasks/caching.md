@@ -59,6 +59,11 @@ mise adds the config file that defines the task to its sources, and the script
 its `file` names. Editing that config file, even to change a different task,
 makes the task stale.
 
+A config file that only provides an inherited `[env]` value is not added. In a
+monorepo, changing `[env]` in the root `mise.toml` leaves a task defined in
+`packages/api/mise.toml` fresh. If the task depends on such a value, add
+`"../../mise.toml"` to its `sources`; any edit to that file then makes it stale.
+
 A failed run records nothing, so the task stays stale until it succeeds.
 
 ### Outputs
@@ -433,11 +438,20 @@ its environment:
   `members` and `exclude`.
 
 ```mise-toml
+# packages/api/mise.toml
 [tasks.test]
-dir = "packages/api"
-run = "uv run pytest"
-sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 ```
+
+`uv.lock` does not change when the code of another member does, so
+[`^src/**`](/tasks/workspace-graph.html#upstream-sources) adds the sources of the
+members this one depends on. It requires `monorepo_root = true` in the root config.
+
+List the root `pyproject.toml` only in tasks that read settings from it, such as a
+Ruff task when `[tool.ruff]` is there, or this one when `[tool.pytest]` or
+`[tool.pytest.ini_options]` is. In any other task, a change to an unrelated `[tool.*]`
+table makes it run again for nothing.
 
 A task that runs at the workspace root, or whose project the lockfile does not list or
 the workspace's `members` and `exclude` do not currently select, hashes both files whole, as does a file that does not parse. Without
