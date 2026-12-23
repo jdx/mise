@@ -15,6 +15,18 @@ macro_rules! safe_eprintln {
     }};
 }
 
+/// Holds off stdout while a line is written to stderr, when the two lead to the
+/// same place: a pipe takes a long stdout line in parts, and a stderr line could
+/// land between them. Streams that are apart are left alone, so that a stalled
+/// stdout does not hold back stderr.
+pub(crate) fn lock_shared_stdout() -> Option<std::io::StdoutLock<'static>> {
+    #[cfg(unix)]
+    if mise_util::cmd::same_destination(std::io::stdout(), std::io::stderr()) {
+        return Some(std::io::stdout().lock());
+    }
+    None
+}
+
 #[macro_export]
 macro_rules! prefix_println {
     ($prefix:expr, $($arg:tt)*) => {{
@@ -26,6 +38,7 @@ macro_rules! prefix_println {
 macro_rules! prefix_eprintln {
     ($prefix:expr, $($arg:tt)*) => {{
         let msg = format!($($arg)*);
+        let _stdout = $crate::output::lock_shared_stdout();
         $crate::safe_eprintln!("{} {}", $prefix, msg);
     }};
 }

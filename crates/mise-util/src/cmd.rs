@@ -3842,7 +3842,7 @@ enum OutputSource {
 /// Whether two descriptors lead to the same terminal, pipe or file, and write
 /// to it alike: with `>log 2>>log` only one of them appends.
 #[cfg(unix)]
-fn same_destination(a: impl AsFd, b: impl AsFd) -> bool {
+pub fn same_destination(a: impl AsFd, b: impl AsFd) -> bool {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     let appends = |fd| {
         fcntl(fd, FcntlArg::F_GETFL).map(|f| OFlag::from_bits_retain(f).contains(OFlag::O_APPEND))
