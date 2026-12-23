@@ -530,6 +530,21 @@ pub(super) fn formula_package_name(formula: &api::Formula) -> String {
     }
 }
 
+/// The short names of the runtime dependencies a keg's receipt records, as
+/// Homebrew reads them for an installed formula. `None` when the keg has no
+/// readable receipt, or one without the list.
+pub(super) fn receipt_dependency_names(keg: &Path) -> Option<HashSet<String>> {
+    let receipt = read_receipt(keg).ok()??;
+    Some(
+        receipt
+            .runtime_dependencies?
+            .into_iter()
+            .filter_map(|dep| dep.full_name)
+            .map(|name| name.rsplit('/').next().unwrap_or_default().to_string())
+            .collect(),
+    )
+}
+
 fn read_receipt(keg: &Path) -> Result<Option<InstallReceipt>> {
     let path = keg.join("INSTALL_RECEIPT.json");
     if !path.exists() {

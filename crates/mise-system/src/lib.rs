@@ -147,11 +147,19 @@ pub mod unapply;
 pub mod user_services;
 
 pub fn plugins_from_config(config: &Config) -> IndexMap<String, String> {
+    plugin_declarations_from_config(config)
+        .into_iter()
+        .map(|(name, (url, _))| (name, url))
+        .collect()
+}
+
+/// `[bootstrap.plugins]`, each with the config file its entry comes from.
+pub fn plugin_declarations_from_config(config: &Config) -> IndexMap<String, (String, PathBuf)> {
     let mut plugins = IndexMap::new();
     for cf in config.config_files().values().rev() {
         if let Some(bootstrap) = cf.bootstrap_config() {
             for (name, url) in bootstrap.plugins {
-                plugins.insert(name, url);
+                plugins.insert(name, (url, cf.get_path().to_path_buf()));
             }
         }
     }

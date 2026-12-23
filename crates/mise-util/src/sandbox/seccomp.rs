@@ -45,7 +45,12 @@ pub(super) enum NetworkPolicy {
     TcpOnly,
 }
 
-/// Apply the sandbox's seccomp-bpf filter.
+/// Build the sandbox's seccomp-bpf filters and install them on this thread.
+pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -> Result<()> {
+    install_filters(&build_filters(network, deny_process)?)
+}
+
+/// Build the sandbox's seccomp-bpf filters, for `install_filters`.
 ///
 /// Always refuses the ioctls that push input into a terminal (TIOCSTI) or
 /// paste a console selection into it (TIOCLINUX): `/dev/tty` stays writable in
@@ -61,24 +66,15 @@ pub(super) enum NetworkPolicy {
 /// The filter kills a process that makes a system call through another
 /// architecture's ABI, such as a 32-bit program on x86_64, because its numbers
 /// would mean other calls.
-pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -> Result<()> {
+pub(super) fn build_filters(network: NetworkPolicy, deny_process: bool) -> Result<Vec<BpfProgram>> {
     let arch = std::env::consts::ARCH;
     let target_arch = match arch {
         "x86_64" => TargetArch::x86_64,
         "aarch64" => TargetArch::aarch64,
         // the terminal rule alone is not worth refusing to run over
-        _ if network == NetworkPolicy::Unrestricted && !deny_process => return Ok(()),
+        _ if network == NetworkPolicy::Unrestricted && !deny_process => return Ok(Vec::new()),
         _ => return Err(eyre!("unsupported architecture for seccomp: {arch}")),
     };
-
-    // Must set PR_SET_NO_NEW_PRIVS before installing seccomp filter
-    let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    if ret != 0 {
-        return Err(eyre!(
-            "failed to set PR_SET_NO_NEW_PRIVS: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
 
@@ -134,8 +130,6 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         let deny = Vec::<SeccompRule>::new();
         // Linux generic syscall ABI has no fork/vfork; aarch64 implements fork via clone.
         for syscall in [
-            syscall_number(libc::SYS_clone),
-            syscall_number(libc::SYS_clone3),
             #[cfg(not(any(
                 target_arch = "aarch64",
                 target_arch = "riscv64",
@@ -151,6 +145,8 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
             syscall_number(libc::SYS_kill),
             syscall_number(libc::SYS_tkill),
             syscall_number(libc::SYS_tgkill),
+            // The other ways to send a signal.
+            syscall_number(libc::SYS_pidfd_send_signal),
             syscall_number(libc::SYS_ptrace),
         ]
         .into_iter()
@@ -158,9 +154,47 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         {
             rules.insert(syscall, deny.clone());
         }
-        // ptrace is not shared with x32, which has its own number for it.
+        // clone makes threads as well as processes, and a runtime needs its
+        // threads: Ruby hangs on exit when it cannot start one. Refuse only the
+        // calls that would make a process. The flags are the first argument on
+        // both supported architectures.
+        let makes_a_process = vec![SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+            0,
+        )?])?];
+        for syscall in native_and_x32(syscall_number(libc::SYS_clone)) {
+            rules.insert(syscall, makes_a_process.clone());
+        }
+        // A service on a Unix socket, such as a container daemon, can do for
+        // the command what the sandbox refuses it. Landlock can only say
+        // which socket from Linux 7.1, so refuse to make one at all. Rules
+        // for one syscall are alternatives, so this adds to the network ones.
+        let is_unix = SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            libc::AF_UNIX as u64,
+        )?])?;
+        for syscall in [
+            syscall_number(libc::SYS_socket),
+            syscall_number(libc::SYS_socketpair),
+        ]
+        .into_iter()
+        .flat_map(native_and_x32)
+        {
+            rules.entry(syscall).or_default().push(is_unix.clone());
+        }
+        // These are not shared with x32, which has its own numbers for them.
+        for syscall in [libc::SYS_rt_sigqueueinfo, libc::SYS_rt_tgsigqueueinfo] {
+            rules.insert(syscall_number(syscall), deny.clone());
+        }
         #[cfg(target_arch = "x86_64")]
-        rules.insert(521 | X32_SYSCALL_BIT, deny.clone());
+        for syscall in [521, 524, 536] {
+            // ptrace, rt_sigqueueinfo, rt_tgsigqueueinfo
+            rules.insert(syscall | X32_SYSCALL_BIT, deny.clone());
+        }
     }
 
     let filter: BpfProgram = SeccompFilter::new(
@@ -171,9 +205,51 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
     )?
     .try_into()?;
 
-    seccompiler::apply_filter(&filter).map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
+    let mut filters = vec![filter];
+    if deny_process {
+        filters.push(refuse_clone3(target_arch)?);
+    }
+    Ok(filters)
+}
 
+/// Install built filters on this thread. It allocates only to report an error,
+/// so `pre_exec` can call it after fork.
+pub(super) fn install_filters(filters: &[BpfProgram]) -> Result<()> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    // Must set PR_SET_NO_NEW_PRIVS before installing seccomp filter
+    let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if ret != 0 {
+        return Err(eyre!(
+            "failed to set PR_SET_NO_NEW_PRIVS: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    for filter in filters {
+        seccompiler::apply_filter(filter)
+            .map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
+    }
     Ok(())
+}
+
+/// Answer clone3 as a kernel without it would. Its flags are behind a pointer
+/// the filter cannot read, so it cannot tell a thread from a process; on
+/// ENOSYS the C library falls back to clone, whose flags it can. A separate
+/// filter, because one filter has a single error to answer with.
+fn refuse_clone3(target_arch: TargetArch) -> Result<BpfProgram> {
+    let rules = native_and_x32(syscall_number(libc::SYS_clone3))
+        .into_iter()
+        .map(|syscall| (syscall, Vec::new()))
+        .collect();
+    let filter: BpfProgram = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch,
+    )?
+    .try_into()?;
+    Ok(filter)
 }
 
 fn socket_arg_ne(arg: u8, value: libc::c_int) -> Result<SeccompCondition> {
@@ -376,5 +452,60 @@ mod tests {
         .join()
         .unwrap();
         drop(null);
+    }
+
+    /// `deny_process` refuses new processes and still lets the program start
+    /// threads, which the standard library does through clone3 and then clone.
+    #[test]
+    fn test_deny_process_allows_threads_but_not_processes() {
+        std::thread::spawn(|| {
+            apply_seccomp_filter(NetworkPolicy::Unrestricted, true).unwrap();
+            std::thread::spawn(|| {}).join().unwrap();
+            assert!(std::process::Command::new("/bin/true").status().is_err());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A process descriptor or a queued signal reaches another process as
+    /// well as `kill` does.
+    #[test]
+    fn test_deny_process_refuses_every_way_to_signal() {
+        std::thread::spawn(|| {
+            apply_seccomp_filter(NetworkPolicy::Unrestricted, true).unwrap();
+            let null = std::ptr::null::<libc::siginfo_t>();
+            // Arguments the kernel would reject, so an unfiltered call fails
+            // with something other than EPERM.
+            let refused = |result: libc::c_long| {
+                result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            };
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, -1, 0, null, 0)
+            }));
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_rt_sigqueueinfo, -1, -1, null)
+            }));
+            assert!(refused(unsafe {
+                libc::syscall(libc::SYS_rt_tgsigqueueinfo, -1, -1, -1, null)
+            }));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_deny_process_refuses_unix_sockets() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        for network in [NetworkPolicy::Unrestricted, NetworkPolicy::Blocked] {
+            std::thread::spawn(move || {
+                apply_seccomp_filter(network, true).unwrap();
+                // socket() and socketpair() respectively
+                assert!(UnixDatagram::unbound().is_err());
+                assert!(UnixStream::pair().is_err());
+            })
+            .join()
+            .unwrap();
+        }
     }
 }
