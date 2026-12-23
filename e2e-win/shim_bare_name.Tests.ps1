@@ -26,7 +26,9 @@ node = "e2e-barename"
 '@ | Out-File -FilePath (Join-Path $script:TestRoot 'mise.toml') -Encoding ascii
         mise reshim --force | Out-Null
 
-        $script:ShimDir = Join-Path $env:MISE_DATA_DIR 'shims'
+        # CI sets MISE_DATA_DIR to a `~` path. PowerShell expands that and CreateProcess does not,
+        # so put the resolved directory on PATH.
+        $script:ShimDir = (Resolve-Path (Join-Path $env:MISE_DATA_DIR 'shims')).ProviderPath
     }
 
     AfterAll {
