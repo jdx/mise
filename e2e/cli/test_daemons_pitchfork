@@ -28,9 +28,11 @@ run = "exec sleep 600"
 ready_delay = 0
 auto = ["start", "stop"]
 TOML
-assert "test ! -f '$PITCHFORK_CONFIG_DIR/config.toml'"
+# Listing must not register the project. Ask pitchfork: the file that holds
+# registrations differs between releases.
+assert "test $(pitchfork config list --json | jq length) -eq 0"
 assert_contains "mise daemons ls --json" '"status": "available"'
-assert "test ! -f '$PITCHFORK_CONFIG_DIR/config.toml'"
+assert "test $(pitchfork config list --json | jq length) -eq 0"
 mise daemons start api
 assert_contains "mise daemons ls --json" '"status": "running"'
 # A second profile cannot overwrite a running project.

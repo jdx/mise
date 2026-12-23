@@ -77,4 +77,5 @@ for checkout in "$PWD" "$PWD/../feature"; do
     assert_contains "curl --noproxy '*' -fsS --max-time 30 --resolve '$hostport:127.0.0.1' '$url/proof'" "$name"
   )
 done
-assert_contains "cat '$PITCHFORK_CONFIG_DIR/config.toml'" 'label = "shop"'
+# pitchfork 2.39.0 moved registrations from config.toml to registry.toml.
+assert_contains "cat '$PITCHFORK_CONFIG_DIR'/*.toml" 'label = "shop"'
