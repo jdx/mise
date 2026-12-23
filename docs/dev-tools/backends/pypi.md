@@ -385,7 +385,9 @@ the package name. This overrides the
 
 When a tool is configured with several versions, the first entry's registry is
 the one they are listed from. Each version is locked and installed from its own
-entry's `registry_url`, or from the first entry's when it sets none.
+entry's `registry_url`, or from the first entry's when it sets none. An entry that
+takes the first entry's registry still uses its own `registry_index` if it sets
+one.
 
 ```toml
 [tools]

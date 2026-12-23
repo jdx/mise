@@ -102,6 +102,21 @@ pub struct PIPXBackend {
     ba: Arc<BackendArg>,
 }
 
+/// Gives an entry that names no registry the tool's `registry_url`, along with
+/// its `registry_index` unless the entry sets its own.
+fn inherit_registry(entry: &mut ToolVersionOptions, tool: &ToolVersionOptions) {
+    let Some(url) = tool.opts.get("registry_url") else {
+        return;
+    };
+    entry.opts.insert("registry_url".to_string(), url.clone());
+    if let Some(mode) = tool.opts.get("registry_index") {
+        entry
+            .opts
+            .entry("registry_index".to_string())
+            .or_insert_with(|| mode.clone());
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PipxOptions<'a> {
     values: BackendOptions<'a>,
@@ -1813,7 +1828,8 @@ impl PIPXBackend {
     /// `registry_index` is `priority`: those of the version's config entry, under
     /// the ones the request itself carries, which a task tool declares nowhere
     /// else. An entry that names no registry takes the one from the tool's first
-    /// entry, which is where its versions are listed.
+    /// entry, which is where its versions are listed, under its own
+    /// `registry_index` if it sets one.
     async fn get_request_registry(
         &self,
         config: &Arc<Config>,
@@ -1823,13 +1839,8 @@ impl PIPXBackend {
         own.apply_overrides(&request.options());
         let mut raw_options = own.literal();
         if PipxOptions::new(&raw_options).registry_url().is_none() {
-            let tool = config
-                .get_tool_opts_with_overrides(&self.ba)
-                .await?
-                .literal();
-            if PipxOptions::new(&tool).registry_url().is_some() {
-                raw_options = tool;
-            }
+            let tool = config.get_tool_opts_with_overrides(&self.ba).await?;
+            inherit_registry(&mut raw_options, &tool.literal());
         }
         let options = PipxOptions::new(&raw_options);
         let registry_url = options.registry_url().map(str::to_owned);
@@ -2680,7 +2691,8 @@ fn stamp_pep440_prerelease(mut version: VersionInfo) -> VersionInfo {
 mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
-        UV_EXCLUDE_NEWER_VERSION, is_pypi_index, uv_args_select_python, validate_pypi_version,
+        UV_EXCLUDE_NEWER_VERSION, inherit_registry, is_pypi_index, uv_args_select_python,
+        validate_pypi_version,
     };
 
     #[test]
@@ -3793,6 +3805,36 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 .collect::<Vec<_>>(),
             vec!["uv", "python"]
         );
+    }
+
+    #[test]
+    fn an_entry_inherits_the_registry_but_keeps_its_own_index_mode() {
+        let options = |pairs: &[(&str, &str)]| {
+            let mut options = ToolVersionOptions::default();
+            for (key, value) in pairs {
+                options
+                    .opts
+                    .insert(key.to_string(), toml::Value::String(value.to_string()));
+            }
+            options
+        };
+        let url = "https://packages.example.com/simple/{}/";
+        let tool = options(&[("registry_url", url), ("registry_index", "priority")]);
+
+        let mut entry = options(&[]);
+        inherit_registry(&mut entry, &tool);
+        assert_eq!(PipxOptions::new(&entry).registry_url(), Some(url));
+        assert!(PipxOptions::new(&entry).registry_index_priority().unwrap());
+
+        let mut entry = options(&[("registry_index", "default")]);
+        inherit_registry(&mut entry, &tool);
+        assert_eq!(PipxOptions::new(&entry).registry_url(), Some(url));
+        assert!(!PipxOptions::new(&entry).registry_index_priority().unwrap());
+
+        let mut entry = options(&[("registry_index", "priority")]);
+        inherit_registry(&mut entry, &options(&[]));
+        assert_eq!(PipxOptions::new(&entry).registry_url(), None);
+        assert!(PipxOptions::new(&entry).registry_index_priority().unwrap());
     }
 
     #[test]
