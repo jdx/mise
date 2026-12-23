@@ -1,4 +1,4 @@
-//! Completion for the dotted keys `config get`, `config set` and `config explain` take, and
+//! Completion for the dotted keys `config get`, `config set`, `config unset` and `config explain` take, and
 //! how those keys are written: TOML's dotted keys, where a key with a dot in its name is
 //! quoted (`tasks."build.sh"`).
 //!
@@ -251,7 +251,7 @@ fn file_keys(file: Option<&Path>, path: &[String]) -> Vec<String> {
     }
 }
 
-/// The completer `config get` and `config set` both declare, given the flags they were typed
+/// The completer `config get`, `config set` and `config unset` declare, given the flags they were typed
 /// with so far.
 pub(super) fn complete(
     ctx: &CompleteCtx<'_>,

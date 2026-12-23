@@ -243,6 +243,17 @@ mise run --no-deps build
 mise exec --no-deps -- npm test
 ```
 
+To skip them for every invocation, set
+[`deps.auto`](/configuration/settings.html#deps.auto) to `false`, or
+`MISE_DEPS_AUTO=false` in an environment where you cannot change the command,
+such as a CI job that calls `mise run` for you:
+
+```sh
+MISE_DEPS_AUTO=false mise run build
+```
+
+`mise deps` still runs providers when the setting is off.
+
 ### Staleness warnings
 
 In an [activated shell](/shell-setup.html), mise warns when an `auto = true`

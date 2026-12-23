@@ -525,6 +525,9 @@ export const commands: { [key: string]: Command } = {
       set: {
         hide: false,
       },
+      unset: {
+        hide: false,
+      },
     },
   },
   current: {

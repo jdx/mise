@@ -32,6 +32,7 @@ With no subcommand, lists the config files mise loads, from lowest to highest pr
 - [`mise config get [FLAGS] [KEY]`](/cli/config/get.html)
 - [`mise config ls [FLAGS]`](/cli/config/ls.html)
 - [`mise config set [FLAGS] <KEY> [VALUE]`](/cli/config/set.html)
+- [`mise config unset [FLAGS] <KEY>`](/cli/config/unset.html)
 
 <!-- generated reference navigation -->
 

@@ -26,6 +26,11 @@ The dry run lists each formula it would install, dependencies first, and any
 sudo command needed to create the prefix. mise installs each formula's runtime
 dependencies with it.
 
+Homebrew can change what a formula depends on without releasing a new version.
+For a core formula that is already installed, mise follows the dependencies its
+install receipt records, as Homebrew does, so a newly added one is installed when
+the formula itself is next upgraded.
+
 ## Supported platforms
 
 | Platform               | Prefix                       |

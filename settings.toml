@@ -535,6 +535,20 @@ env = "MISE_DEFAULT_TOOL_VERSIONS_FILENAME"
 env_only = true
 type = "String"
 
+[deps.auto]
+default = true
+description = "Run stale `[deps]` providers that have `auto = true` before `mise run` and `mise exec`."
+docs = """
+Set to `false` to skip them, the same as passing `--no-deps` to every
+`mise run` and `mise exec`. This suits a command line you do not control, such as
+one inside a reusable CI step. `mise deps` still runs providers, and the
+[staleness warning](/dev-tools/deps.html#staleness-warnings) has its own
+setting. See
+[Run providers automatically](/dev-tools/deps.html#auto-install).
+"""
+env = "MISE_DEPS_AUTO"
+type = "Bool"
+
 [disable_backends]
 default = []
 description = "Backends mise ignores when resolving and installing tools, such as `asdf` or `pypi`."
@@ -2107,9 +2121,15 @@ mise settings add idiomatic_version_file_enable_tools node
 mise settings add idiomatic_version_file_enable_tools python
 ```
 
+Lists from several config files are combined, so a project can enable one more
+tool without repeating the ones its parent or global config enables. An empty
+list in a config file drops the tools from every lower-precedence file.
+`MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS` replaces the combined list.
+
 See [Idiomatic version files](/dev-tools/versions.html#idiomatic-version-files).
 """
 env = "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS"
+merge = "union"
 parse_env = "set_by_comma"
 rust_type = "BTreeSet<String>"
 type = "SetString"
