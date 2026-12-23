@@ -1350,6 +1350,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
                 long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -1372,8 +1374,9 @@ How to sync with the repository: sync, fetch-only, or manual
                 }
                 flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
                 flag "-h --help" help="Print help" action=help builtin=#true
-                arg <URL> help="The repository URL (any Git URL; use a private repository)"
+                arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
                 example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+                example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
                 example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
             }
             example "mise dot origin" help="Show the connected repository"
@@ -4189,6 +4192,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
             long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -4211,8 +4216,9 @@ How to sync with the repository: sync, fetch-only, or manual
             }
             flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg <URL> help="The repository URL (any Git URL; use a private repository)"
+            arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
             example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+            example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
             example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
         }
         example "mise dot origin" help="Show the connected repository"

@@ -6235,11 +6235,13 @@ mise dot origin \-\-remove
 .SH "MISE DOTFILES ORIGIN SET"
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap \-\-adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch\-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked\-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`\-\-branch`) of the one you adopt as global config with `mise bootstrap \-\-adopt`.
 .PP
-\fBUsage:\fR mise dotfiles origin set [OPTIONS] <URL>
+\fBUsage:\fR mise dotfiles origin set [OPTIONS] <GIT_URL|OWNER/REPO>
 .PP
 \fBOptions:\fR
 .PP
@@ -6262,14 +6264,20 @@ Print help
 \fBArguments:\fR
 .PP
 .TP
-\fB<URL>\fR
-The repository URL (any Git URL; use a private repository)
+\fB<GIT_URL|OWNER/REPO>\fR
+The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)
 \fBExamples:\fR
 .PP
 Connect and choose a sync mode at the prompt
 .PP
 .RS 4
 mise dot origin set https://github.com/you/dotfiles.git
+.RE
+.PP
+Name a GitHub repository by `OWNER/REPO`
+.PP
+.RS 4
+mise dot origin set you/dotfiles \-\-sync fetch\-only
 .RE
 .PP
 Connect, then sync only when you run `mise dot sync`
