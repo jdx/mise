@@ -1,4 +1,4 @@
-use crate::file;
+use crate::{file, hash};
 use eyre::Result;
 use eyre::{bail, eyre};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey};
@@ -9,10 +9,93 @@ use std::cell::Cell;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
+/// A Node.js release key whose owner revoked it because malware ran on the machine that held it on
+/// 2026-12-09 (<https://github.com/nodejs/release-keys/pull/60>).
+///
+/// It is named here because `node.asc` is refreshed from nodejs/release-keys, which still lists the
+/// key and whose copy of it lacks the revocation.
+const REVOKED_NODE_KEY: &str = "CC68F5A3106FF448322E48ED27F5E38D5B0A215F";
+
+/// The SHA-256 of the `SHASUMS256.txt` of every release signed with [`REVOKED_NODE_KEY`], the only
+/// files its signature is still accepted for. The date in a signature cannot tell these releases
+/// from a forgery, since whoever holds the key chooses it. The key signs no more releases, so this
+/// list is complete.
+const REVOKED_NODE_KEY_SHASUMS: &[&str] = &[
+    // v20.13.0
+    "a5d654503be93f33da0f0877c59d21262cf59365f7fa066ac258a74aaa11bc0e",
+    // v20.13.1
+    "e25d7bced722d7b0d1f589b6768733eacf6f9a1bc21f6f03bc643e1791253c16",
+    // v20.14.0
+    "46d37b49b64fa74a5e7d1dbae104c7ee6dd25529e72ba22f111f9c0071a5eea7",
+    // v20.15.0
+    "cdf1f59c645bd36d5d77197673887db10f4a5bc41182feb3b08e65951f03a46f",
+    // v20.16.0
+    "5358218ef19083960f5373b88e1a85f44bccf902ad16ff50eee13e3b8c9cf668",
+    // v20.17.0
+    "c949f1775eb9eb7cd8c2ab4172fbce5437069c4f4fcd6360f8f90cf278849dc5",
+    // v20.18.1
+    "74f47c6be3c28525ee7c04d785314e82c80c08696db15b8bf7e978b3eba7080f",
+    // v20.18.3
+    "72dc51933b18d36c2e2be5cae0bf0741e61118ad3d97568b817882de1ef65337",
+    // v20.19.0
+    "5af768d268e09e75c7a4a5cbd6e1c1ae93d211a71a9100f8d46666ecd1a3e61d",
+    // v20.19.3
+    "0f51e2f7af51a5224bff57045aa47ae14d148932a37f3150c71071314cbf7de7",
+    // v20.19.5
+    "c3173406d6a3b75dca2480fe763a5a8427643d5bf381dc26e2749909b6a8a71d",
+    // v20.19.6
+    "c023030edf75df654b4d2bdbf33e99bbe71d6e35cf0558f05521b0189f544032",
+    // v20.20.0
+    "7fde9276fbbd072cc4589c2dfe0c559536903ff18a03b8d8d07aae77b9b9f349",
+    // v20.20.1
+    "5016bb93cf8663a5409d6fffd04272fa72cc75043bc56ab77dbbdfce7beb7760",
+    // v20.20.2
+    "c6f74825d6ddf350ef06600c67fec6ea2f7996cf438a78c3cb2a89b29d4320ed",
+    // v22.22.0
+    "782c13291346fa7b5ac3ce3d6f0a466a1c9c317a30471a3f65f9ab7f6f7156c0",
+    // v22.22.1
+    "b4e0a68b3fd205e27a000f5722d7932cf31c1e0b6b3d9101bcb153abfd5d8023",
+    // v22.22.3
+    "b99296390cb403042da79c14d81e681076a9ac03af062d13f840dadc4ec751b3",
+    // v22.23.2
+    "778ac5b2fcdbd68d9c0ae9f4310674faa3af0910bd0d18e7f6597787c40a3e39",
+    // v23.6.0
+    "4b024d007e6cf2c83498df036c5f08b82ea31019589d3de4b165335be3b8c994",
+    // v24.13.0
+    "10002931019dcfc77706da05664dc133bdffba06c3bf3571102a7b37cb58f15c",
+];
+
 /// Verify a detached signature over `shasums` using the bundled Node.js release signing keys.
+///
+/// [`REVOKED_NODE_KEY`] counts only for the files in [`REVOKED_NODE_KEY_SHASUMS`].
 pub fn verify_node(shasums: &[u8], signature: &[u8]) -> Result<()> {
-    verify_detached(include_str!("assets/gpg/node.asc"), signature, || {
-        Ok(Cursor::new(shasums))
+    let mut keys = parse_public_keys(include_str!("assets/gpg/node.asc"))?;
+    let signed_before_revocation = std::str::from_utf8(shasums)
+        .is_ok_and(|s| REVOKED_NODE_KEY_SHASUMS.contains(&hash::hash_sha256_to_str(s).as_str()));
+    if !signed_before_revocation {
+        keys.retain(|key| format!("{:X}", key.fingerprint()) != REVOKED_NODE_KEY);
+    }
+    verify_with_keys(&keys, signature, || Ok(Cursor::new(shasums))).map_err(|err| {
+        if !signed_before_revocation && names_revoked_node_key(signature) {
+            err.wrap_err(format!(
+                "signed with the Node.js release key {REVOKED_NODE_KEY}, which was revoked on \
+                 2026-12-09 as possibly stolen, and not a release known to predate that"
+            ))
+        } else {
+            err
+        }
+    })
+}
+
+/// Whether a signature in `signature` names [`REVOKED_NODE_KEY`] as its issuer.
+fn names_revoked_node_key(signature: &[u8]) -> bool {
+    parse_signatures(signature).is_ok_and(|signatures| {
+        signatures.iter().any(|sig| {
+            let fingerprints = sig.signature.issuer_fingerprint();
+            fingerprints
+                .iter()
+                .any(|fingerprint| format!("{fingerprint:X}") == REVOKED_NODE_KEY)
+        })
     })
 }
 
@@ -80,7 +163,15 @@ where
     R: Read,
     F: Fn() -> Result<R>,
 {
-    let keys = parse_public_keys(public_keys_asc)?;
+    verify_with_keys(&parse_public_keys(public_keys_asc)?, signature, open_data)
+}
+
+/// [`verify_detached`] against keys that are already parsed.
+fn verify_with_keys<R, F>(keys: &[SignedPublicKey], signature: &[u8], open_data: F) -> Result<()>
+where
+    R: Read,
+    F: Fn() -> Result<R>,
+{
     if keys.is_empty() {
         bail!("no trusted public keys available for verification");
     }
@@ -94,7 +185,7 @@ where
     // number of signature packets, each naming any number of issuers. Cap the total at one
     // attempt per trusted key and subkey, which is all a single signature without an issuer hint
     // needs, so the work is bounded by the bundled keyring rather than by the downloaded file.
-    let trusted = trusted_keys(&keys);
+    let trusted = trusted_keys(keys);
     let attempts_left = Cell::new(trusted.len());
     let open_data = || match attempts_left.get().checked_sub(1) {
         Some(left) => {
@@ -688,6 +779,28 @@ mod tests {
             verify_node(&tampered, NODE_SIG).is_err(),
             "tampered content must not verify"
         );
+    }
+
+    // The same for v24.13.0, which was signed with `REVOKED_NODE_KEY` before it was compromised.
+    const REVOKED_KEY_SHASUMS: &[u8] = include_bytes!("gpg_testdata/node_v24.13.0_SHASUMS256.txt");
+    const REVOKED_KEY_SIG: &[u8] = include_bytes!("gpg_testdata/node_v24.13.0_SHASUMS256.txt.sig");
+
+    #[test]
+    fn accepts_a_known_release_signed_with_the_revoked_node_key() {
+        verify_node(REVOKED_KEY_SHASUMS, REVOKED_KEY_SIG)
+            .expect("a release that predates the revocation must verify");
+    }
+
+    #[test]
+    fn rejects_other_content_signed_with_the_revoked_node_key() {
+        // The v24.13.0 git tag: content that key really signed and that is no known
+        // `SHASUMS256.txt`, as one made by whoever took the key would be.
+        let err = verify_node(
+            include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt"),
+            include_bytes!("gpg_testdata/node_v24.13.0_git_tag.txt.asc"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(REVOKED_NODE_KEY), "{err}");
     }
 
     #[test]
