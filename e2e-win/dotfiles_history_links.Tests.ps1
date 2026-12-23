@@ -14,17 +14,16 @@ Describe 'dotfiles-history-links' {
 
         # Whether this runner may create symbolic links (Developer Mode or elevation).
         $probeLink = Join-Path $script:TestRoot 'probe-link'
-        try {
-            New-Item -ItemType SymbolicLink -Path $probeLink -Target 'missing' -ErrorAction Stop | Out-Null
-            $script:CanSymlink = $true
-        } catch {
-            $script:CanSymlink = $false
-        }
+        # mklink honors Developer Mode; New-Item in Windows PowerShell 5.1 does not
+        cmd /c mklink "$probeLink" missing 2>&1 | Out-Null
+        $script:CanSymlink = $LASTEXITCODE -eq 0
         Remove-Item -LiteralPath $probeLink -Force -ErrorAction Ignore
     }
 
     AfterAll {
         Set-Location $script:OriginalDir
+        $dirLink = Join-Path $script:Probe 'a-dir-link'
+        if (Test-Path -LiteralPath $dirLink) { [System.IO.Directory]::Delete($dirLink) }
         Remove-Item -Path $script:TestRoot, $script:Probe -Recurse -Force -ErrorAction Ignore
         foreach ($name in $script:Saved.Keys) {
             if ($null -eq $script:Saved[$name]) {
@@ -46,8 +45,8 @@ Describe 'dotfiles-history-links' {
         Set-Content -LiteralPath "$probe\agent\AGENTS.md" -Value 'rules'
         Set-Content -LiteralPath "$probe\agent\skills\one.md" -Value 'skill'
         # the links sort before what they point at, so adoption writes them first
-        New-Item -ItemType SymbolicLink -Path "$probe\a-file-link.md" -Target 'agent\AGENTS.md' | Out-Null
-        New-Item -ItemType SymbolicLink -Path "$probe\a-dir-link" -Target 'agent\skills' | Out-Null
+        cmd /c mklink "$probe\a-file-link.md" agent\AGENTS.md | Out-Null
+        cmd /c mklink /D "$probe\a-dir-link" agent\skills | Out-Null
         git init --quiet --bare $origin
 
         # the current directory must not matter to where the links point
@@ -57,11 +56,13 @@ Describe 'dotfiles-history-links' {
         $env:MISE_STATE_DIR = Join-Path $script:TestRoot 'state-a'
         New-Item -ItemType Directory -Force -Path $env:MISE_CONFIG_DIR | Out-Null
         mise dot track "$probe\agent\AGENTS.md" "$probe\agent\skills\one.md" "$probe\a-file-link.md" "$probe\a-dir-link"
-        mise dot origin set $originUrl
+        mise dot origin set $originUrl --sync sync
         mise dot sync
 
         # machine B: same config, fresh state, nothing on disk
-        Remove-Item -LiteralPath "$probe\a-file-link.md", "$probe\a-dir-link" -Force
+        # Remove-Item in Windows PowerShell 5.1 fails on a directory link
+        [System.IO.File]::Delete("$probe\a-file-link.md")
+        [System.IO.Directory]::Delete("$probe\a-dir-link")
         Remove-Item -LiteralPath "$probe\agent" -Recurse -Force
         $configA = Join-Path $env:MISE_CONFIG_DIR 'config.toml'
         $env:MISE_CONFIG_DIR = Join-Path $script:TestRoot 'config-b'
