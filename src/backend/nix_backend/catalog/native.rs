@@ -7,7 +7,7 @@ use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{LargeSource, Tool, select_tool};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 pub(super) const PREFIX: &str = "nixpkgs-v1-sha256:";
 
@@ -98,15 +98,19 @@ struct State {
     /// The newest results first, at most [MAX_TOOLS].
     results: VecDeque<(Key, Arc<Tool>)>,
     /// What lookups are evaluating now, each key once.
-    running: Vec<Key>,
+    running: Vec<(Key, Pending)>,
 }
+
+/// Set when the evaluation succeeds. Waiting lookups hold it too, so they get
+/// a result that is not retained.
+type Pending = Arc<OnceLock<Arc<Tool>>>;
 
 /// An evaluation that others wait for, until dropped.
 struct Running<'a>(&'a Tools, &'a Key);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.state().running.retain(|key| key != self.1);
+        self.0.state().running.retain(|(key, _)| key != self.1);
         self.0.ended.notify_all();
     }
 }
@@ -146,15 +150,21 @@ impl Tools {
             if let Some((_, tool)) = state.results.iter().find(|(k, _)| k == key) {
                 return Ok(Arc::clone(tool));
             }
-            if !state.running.contains(key) {
+            let Some((_, pending)) = state.running.iter().find(|(k, _)| k == key) else {
                 break;
-            }
+            };
+            let pending = Arc::clone(pending);
             state = self.ended.wait(state).unwrap_or_else(|e| e.into_inner());
+            if let Some(tool) = pending.get() {
+                return Ok(Arc::clone(tool));
+            }
         }
-        state.running.push(key.clone());
+        let pending = Pending::default();
+        state.running.push((key.clone(), Arc::clone(&pending)));
         drop(state);
         let _running = Running(self, key);
         let tool = Arc::new(evaluate()?);
+        let _ = pending.set(Arc::clone(&tool));
         // Unlike store paths and program names, versions are arbitrary strings.
         // Still accept unusually large values, but don't retain them.
         if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES {
@@ -226,7 +236,7 @@ mod tests {
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn archive(version: &str) -> Vec<u8> {
         let mut nar = Vec::new();
@@ -320,6 +330,36 @@ mod tests {
         // A failure is not kept, so it can be tried again.
         assert_eq!(tools.state().results.len(), 2);
         assert!(tools.state().running.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_lookup_gets_a_result_that_is_not_retained() -> Result<()> {
+        let bytes = archive(&"x".repeat(MAX_RETAINED_VERSION_BYTES + 1));
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
+        let source = LargeSource::verify(&bytes, &hash)?;
+        let key = Key {
+            source: hash.clone(),
+            system: "x86_64-linux".into(),
+            attr: "d".into(),
+        };
+        let tools = Tools::new();
+        let (first, second) = std::thread::scope(|scope| -> Result<_> {
+            let mut second = None;
+            let first = tools.share(&key, || {
+                second = Some(scope.spawn(|| tools.share(&key, || Err(eyre!("evaluated again")))));
+                // The state, this lookup and the waiting one hold it.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Arc::strong_count(&tools.state().running[0].1) < 3 {
+                    ensure!(Instant::now() < deadline, "the second lookup did not wait");
+                    std::thread::yield_now();
+                }
+                Ok(select_tool(&source, "x86_64-linux", "d")?)
+            })?;
+            Ok((first, second.unwrap().join().unwrap()?))
+        })?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(tools.state().results.is_empty());
         Ok(())
     }
 
