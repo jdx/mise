@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mise_util::redactions::{redact_json, redact_output, redact_url_credentials_in_arg};
 
+use crate::config::config_file::config_root::config_root;
 use crate::config::config_file::trust_check;
 use crate::config::{Config, ConfigMap, SettingsExt};
 use crate::file::display_path;
@@ -1126,27 +1127,40 @@ impl Lock {
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
         for path in crate::config::saved_configs_elsewhere(&config).await? {
-            let view = match config.seen_from_config(&path).await {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(err) => {
-                    warn!(
-                        "not updating the lockfile of {}: {err:#}",
-                        display_path(&path)
-                    );
-                    continue;
-                }
-            };
-            if view.lockfile_setting() == Some(false) {
+            if crate::config::leave_inactive_env_lockfile(&path) {
                 continue;
             }
-            let (lockfile_path, _) =
-                lockfile::lockfile_path_for_config(&path, view.monorepo_lockfile_root().as_deref());
-            Self::after_install(Some(BTreeSet::from([lockfile_path])))
-                .run_with_installed(Some(installed), mode, view)
-                .await?;
+            // The edit is saved by now, and repeating the command may find nothing
+            // to do, so a failure says how to finish instead.
+            if let Err(err) = Self::generate_for_config(&config, &path, installed, mode).await {
+                warn!(
+                    "not updating the lockfile of {}: {err:#}, run `mise -C {} lock`",
+                    display_path(&path),
+                    display_path(config_root(&path))
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Generate the lockfile of `path` as seen from its own directory.
+    async fn generate_for_config(
+        config: &Arc<Config>,
+        path: &Path,
+        installed: &[crate::toolset::ToolVersion],
+        mode: LockfileUpdateMode,
+    ) -> Result<()> {
+        let Some(view) = config.seen_from_config(path).await? else {
+            return Ok(());
+        };
+        if view.lockfile_setting() == Some(false) {
+            return Ok(());
+        }
+        let (lockfile_path, _) =
+            lockfile::lockfile_path_for_config(path, view.monorepo_lockfile_root().as_deref());
+        Self::after_install(Some(BTreeSet::from([lockfile_path])))
+            .run_with_installed(Some(installed), mode, view)
+            .await
     }
 
     /// The run that follows an install or a config edit, over `lockfiles` or all

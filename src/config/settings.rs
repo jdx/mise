@@ -19,10 +19,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::{
-    TOML_CONFIG_FILENAMES, load_config_paths, load_config_paths_from,
-    toml_config_filenames_with_env,
-};
+use super::{TOML_CONFIG_FILENAMES, load_config_paths, load_config_paths_from};
 use url::Url;
 
 #[derive(Clone, Copy)]
@@ -68,23 +65,6 @@ impl SettingsLoadPolicy {
         source: SettingsSourcePolicy::Hierarchy,
         trust: SettingsTrustPolicy::GlobalOnly,
     };
-}
-
-/// The `lockfile` setting of `dir` with `env` active too, which is when
-/// `mise.<env>.lock` is read there.
-pub(crate) fn lockfile_setting_with_env(dir: &Path, env: &str) -> Result<Option<bool>> {
-    let above_files = Settings::cli_settings_layer()
-        .lockfile
-        .or(env_settings_layer()?.lockfile);
-    if above_files.is_some() {
-        return Ok(above_files);
-    }
-    let paths = load_config_paths_from(dir, &toml_config_filenames_with_env(env), false);
-    Ok(
-        Settings::settings_layers_of(paths, SettingsTrustPolicy::TrustedOnly)
-            .into_iter()
-            .find_map(|layer| layer.lockfile),
-    )
 }
 
 /// What loading env depends on the directory mise runs in: `cwd` in templates,
@@ -1890,12 +1870,6 @@ trait SettingsInternal: Sized {
         trust_policy: SettingsTrustPolicy,
     ) -> Vec<SettingsPartial>;
 
-    /// The settings layers of `paths`, config files from the highest precedence down.
-    fn settings_layers_of(
-        paths: Vec<PathBuf>,
-        trust_policy: SettingsTrustPolicy,
-    ) -> Vec<SettingsPartial>;
-
     fn flush_pending_warnings_now();
 
     fn normalize_pypi_aliases(&mut self) -> Result<()>;
@@ -1994,23 +1968,16 @@ impl SettingsInternal for Settings {
         root: Option<&Path>,
         trust_policy: SettingsTrustPolicy,
     ) -> Vec<SettingsPartial> {
-        let paths = match root {
-            Some(root) => load_config_paths_from(root, &TOML_CONFIG_FILENAMES, false),
-            None => load_config_paths(&TOML_CONFIG_FILENAMES, false),
-        };
-        Self::settings_layers_of(paths, trust_policy)
-    }
-
-    fn settings_layers_of(
-        paths: Vec<PathBuf>,
-        trust_policy: SettingsTrustPolicy,
-    ) -> Vec<SettingsPartial> {
         // In safe mode, project (non-global) config contributes only what
         // [`safe_mode_project_layer`] takes from it, so an untrusted repo cannot
         // change mise's behavior during resolution (e.g. disable verification,
         // redirect a backend/registry). Global and system config is
         // operator-owned and applies in full.
         let safe_mode = Settings::safe_mode();
+        let paths = match root {
+            Some(root) => load_config_paths_from(root, &TOML_CONFIG_FILENAMES, false),
+            None => load_config_paths(&TOML_CONFIG_FILENAMES, false),
+        };
         let release_age_floor = safe_mode.then(|| global_minimum_release_age(&paths));
         let mut layers = paths
             .into_iter()

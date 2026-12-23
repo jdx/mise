@@ -1,4 +1,5 @@
 use super::config_file::{config_root::config_root, saved_configs};
+use super::monorepo::monorepo_lockfile_root_from_dir;
 use super::settings::{Settings, SettingsExt};
 use crate::file::display_path;
 use crate::toolset::{ToolVersion, Toolset};
@@ -117,11 +118,36 @@ pub async fn saved_configs_elsewhere(config: &Arc<Config>) -> Result<Vec<PathBuf
     Ok(saved.into_iter().unique().collect())
 }
 
+/// Whether `path` belongs to an environment that is not active. Only a run with
+/// it active sees everything its lockfile holds, so that lockfile is left alone,
+/// with a warning when there is one to go stale.
+pub fn leave_inactive_env_lockfile(path: &Path) -> bool {
+    let Some(env) = lockfile::extract_env_from_config_path(path)
+        .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
+    else {
+        return false;
+    };
+    let root = config_root(path);
+    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
+    let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
+    if lockfile_path.exists() {
+        warn!(
+            "not updating {}: the {env} environment is not active, run `mise -C {} -E {env} lock`",
+            display_path(&lockfile_path),
+            display_path(&root)
+        );
+    }
+    true
+}
+
 /// `lockfile = false` here turns off reading lockfiles for the whole run, so
 /// generating another project's would drop what it has locked. Say which ones
 /// were left alone, unless that project turns lockfiles off too.
 async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
     for path in saved_configs_elsewhere(config).await? {
+        if leave_inactive_env_lockfile(&path) {
+            continue;
+        }
         let view = match config.seen_from_config(&path).await {
             Ok(Some(view)) => view,
             Ok(None) => continue,

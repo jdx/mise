@@ -77,10 +77,7 @@ pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     has_own_config_filename, trust_config_filenames,
 };
-use filenames::{
-    TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled,
-    toml_config_filenames_with_env,
-};
+use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
     GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, global_folder_fragment,
 };
@@ -100,9 +97,10 @@ use monorepo::{
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
 pub use rebuild::{
-    generate_lockfiles_after_changes, rebuild_shims_and_runtime_symlinks,
-    rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
-    rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
+    generate_lockfiles_after_changes, leave_inactive_env_lockfile,
+    rebuild_shims_and_runtime_symlinks, rebuild_shims_and_runtime_symlinks_after_removal,
+    rebuild_shims_and_runtime_symlinks_for_scope, rebuild_shims_and_runtime_symlinks_targeting,
+    saved_configs_elsewhere,
 };
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
@@ -984,22 +982,19 @@ impl Config {
     }
 
     /// The config as seen from the directory of `path`, a config file that need
-    /// not be loaded here. `None` when mise would never load `path` from there,
-    /// such as `other.toml`.
+    /// not be loaded here. `None` when mise would not load `path` from there,
+    /// such as `other.toml` or the config of an environment that is not active.
     pub async fn seen_from_config(&self, path: &Path) -> Result<Option<Arc<Self>>> {
         let path = path.absolutize()?;
         let root = config_file::config_root::config_root(&path);
-        // A `mise.test.toml` loads with its `MISE_ENV`, which need not be set now.
-        if crate::lockfile::extract_env_from_config_path(&path).is_none() {
-            let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
-            if !paths
-                .iter()
-                .any(|loaded| crate::lockfile::same_file_path(loaded, &path))
-            {
-                return Ok(None);
-            }
+        let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
+        if !paths
+            .iter()
+            .any(|loaded| crate::lockfile::same_file_path(loaded, &path))
+        {
+            return Ok(None);
         }
-        self.seen_from_root(&root, Some(&path)).await.map(Some)
+        self.seen_from_root(&root, None).await.map(Some)
     }
 
     /// The config as mise sees it from `root`, loading `extra` too when the
@@ -1035,13 +1030,9 @@ impl Config {
             // Other untrusted files only pick versions, so they can be left out.
         }
         let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
-        let mut view = settings::DirView::resolve_from(root)?;
-        // An inactive environment's lockfile is only read with that environment
-        // active, so its setting is the one in effect then.
-        if let Some(env) = extra.and_then(crate::lockfile::extract_env_from_config_path) {
-            view.lockfile = settings::lockfile_setting_with_env(root, &env)?;
-        }
-        self.seen_with(root, view, files, true).await
+        // Cleanup and lockfiles matter more than a complete env: what does not
+        // resolve is left out.
+        self.seen_from(root, files, true).await
     }
 
     /// The `lockfile` setting of the directory this config is seen from.
@@ -1061,17 +1052,7 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
-        let view = settings::DirView::resolve_from(dir)?;
-        self.seen_with(dir, view, config_files, best_effort).await
-    }
-
-    async fn seen_with(
-        &self,
-        dir: &Path,
-        mut view: settings::DirView,
-        config_files: ConfigMap,
-        best_effort: bool,
-    ) -> Result<Arc<Self>> {
+        let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
         let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,

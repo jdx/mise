@@ -45,9 +45,17 @@ assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
 assert_succeed "mise -C ../project install --locked"
 assert_fail "test -e mise.lock"
 
-# A config of an environment that is not active.
+# The lockfile of an environment that is not active is left alone, and mise says
+# how to update it.
 assert_succeed "mise use --path ../project/mise.prod.toml tiny@3.0.0"
+assert_fail "test -e ../project/mise.prod.lock"
+assert_succeed "mise -C ../project -E prod lock"
 assert_contains "cat ../project/mise.prod.lock" 'version = "3.0.0"'
+assert_contains "mise use --path ../project/mise.prod.toml tiny@3.0.1 2>&1" "the prod environment is not active"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.0.0"'
+# With it active, it is updated.
+assert_succeed "mise -E prod use --path ../project/mise.prod.toml tiny@3.1.0"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.1.0"'
 assert_contains "cat ../project/mise.lock" 'version = "2.0.0"'
 
 assert_succeed "mise unuse --path ../project/mise.toml tiny"
@@ -81,6 +89,9 @@ assert_succeed "mise use --path ../mono/packages/a/mise.toml tiny@1.1.0"
 assert_contains "cat ../mono/mise.lock" 'version = "1.1.0"'
 assert_contains "cat ../mono/mise.lock" "[[tools.dummy]]"
 assert_fail "test -e ../mono/packages/a/mise.lock"
+# So is the root lockfile of an environment that is not active.
+printf '# version: 1\n' >../mono/mise.prod.lock
+assert_contains "mise use --path ../mono/packages/a/mise.prod.toml tiny@1.0.0 2>&1" "mono/mise.prod.lock: the prod environment is not active"
 
 # `lockfile = false` where you run turns off reading lockfiles, so the other one
 # is left as it is, and mise says so.
@@ -92,18 +103,6 @@ assert_contains "mise use --path ../plain/mise.toml tiny@2.0.0 2>&1" "lockfiles 
 assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
 # Nothing to say about a project that turns them off too.
 assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
-
-# An environment's own config decides for its lockfile, active or not.
-cd .. || exit 1
-mkdir staged
-printf '[settings]\nlockfile = true\n' >staged/mise.prod.toml
-printf '[settings]\nlockfile = false\n' >staged/mise.test.toml
-printf '# version: 1\n' >staged/mise.test.lock
-cd elsewhere || exit 1
-assert_succeed "mise use --path ../staged/mise.prod.toml tiny@1.0.0"
-assert_contains "cat ../staged/mise.prod.lock" 'version = "1.0.0"'
-assert_succeed "mise use --path ../staged/mise.test.toml tiny@1.0.0"
-assert_not_contains "cat ../staged/mise.test.lock" 'version = "1.0.0"'
 
 # Working out that warning can fail, here on a monorepo package that does not
 # parse, and the edit is saved by then.
@@ -124,12 +123,12 @@ cd broken || exit 1
 assert_succeed "mise use --path ../plain/mise.toml tiny@3.0.0"
 assert_succeed "mise unuse --no-prune --path ../plain/mise.toml tiny"
 
-# That setting ranks as it would with the environment active: below the
-# directory's mise.local.toml.
+# A lockfile that cannot be updated does not fail the edit that is already saved.
 cd .. || exit 1
-mkdir ranked
-printf '[settings]\nlockfile = false\n' >ranked/mise.local.toml
-printf '[settings]\nlockfile = true\n' >ranked/mise.prod.toml
+mkdir taskinc
+printf '[tools]\ntiny = "1.0.0"\n\n[task_config]\nincludes = ["tasks.toml"]\n' >taskinc/mise.toml
+printf '[broken\n' >taskinc/tasks.toml
+touch taskinc/mise.lock
 cd elsewhere || exit 1
-assert_succeed "mise use --path ../ranked/mise.prod.toml tiny@1.0.0"
-assert_fail "test -e ../ranked/mise.prod.lock"
+assert_contains "mise use --path ../taskinc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
+assert_contains "cat ../taskinc/mise.toml" 'tiny = "1.1.0"'
