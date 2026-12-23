@@ -1947,6 +1947,20 @@ pub(crate) fn is_ignored_via_setting(path: &Path) -> bool {
     }
 }
 
+/// Tells whether `ignored_config_paths` hides a project's config file, found in
+/// `config_dir`, from this run and from a run in `dir`, in that order.
+pub(crate) fn ignored_here_and_in(dir: &Path) -> impl Fn(&Path, &Path) -> (bool, bool) {
+    let there = IgnoredConfigPathMatcher::new(&env::ignored_config_paths_in(dir));
+    move |config_dir, path| {
+        let root = config_trust_root(path);
+        let paths = [config_dir, root.as_path(), path];
+        (
+            paths.iter().any(|p| is_ignored_via_setting(p)),
+            paths.iter().any(|p| there.is_match(p)),
+        )
+    }
+}
+
 /// Whether the config file at `path`, or its trust root, is ignored by the
 /// `ignored_config_paths` setting.
 ///

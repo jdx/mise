@@ -125,6 +125,26 @@ MISE_IGNORED_CONFIG_PATHS="$(cd ../differs && pwd)/.config/mise/conf.d/foo.prod.
 assert_contains "cat ../differs/.config/mise/mise.lock" 'version = "3.0.0"'
 cd ../elsewhere || exit 1
 
+# An ignore rule of the directory you run in does not apply there, and one of
+# that project does not apply here: the lockfile is left alone either way.
+mkdir -p ../kept ../selfignore ../ignorer
+for d in kept selfignore; do
+  printf '[tools]\ntiny = "1.0.0"\n' >"../$d/mise.toml"
+  printf '[tools]\ndummy = "1.0.0"\n' >"../$d/.mise.toml"
+done
+assert_succeed "mise -C ../kept lock"
+printf 'ignored_config_paths = ["../kept/.mise.toml"]\n' >../ignorer/.miserc.toml
+cd ../ignorer || exit 1
+out="$(mise use --path ../kept/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is ignored here but not there"
+assert_contains "cat ../kept/mise.lock" "[[tools.dummy]]"
+cd ../elsewhere || exit 1
+printf 'ignored_config_paths = [".mise.toml"]\n' >../selfignore/.miserc.toml
+touch ../selfignore/mise.lock
+out="$(mise use --path ../selfignore/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is ignored there but not here"
+assert_not_contains "cat ../selfignore/mise.lock" "version"
+
 # A task's tool with options needs trust. An edit from outside neither asks for it
 # nor takes it for the user, though `yes` is set.
 mkdir ../tasktrust

@@ -260,7 +260,7 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
 });
 
 pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| miserc::get_ignored_config_paths().map(|paths| paths.iter().cloned().collect()))
         .unwrap_or_default()
 });
@@ -268,21 +268,30 @@ pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
 /// over every tracked config whose result must not depend on the working directory,
 /// and for global and system config, which a project must not be able to hide.
 pub(crate) static MISE_GLOBAL_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| {
             miserc::get_global_ignored_config_paths().map(|paths| paths.iter().cloned().collect())
         })
         .unwrap_or_default()
 });
-fn env_ignored_config_paths() -> Option<Vec<PathBuf>> {
-    let invocation_cwd = miserc::invocation_cwd()
+/// `ignored_config_paths` as a run from `dir` would see it.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Vec<PathBuf> {
+    env_ignored_config_paths(dir)
+        .or_else(|| miserc::ignored_config_paths_in(dir).map(|paths| paths.into_iter().collect()))
+        .unwrap_or_default()
+}
+fn invocation_dir() -> PathBuf {
+    miserc::invocation_cwd()
         .map(Path::to_path_buf)
         .or_else(|| current_dir().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+/// The env var's entries, relative ones resolved against `cwd`.
+fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
     var_os("MISE_IGNORED_CONFIG_PATHS").map(|v| {
         split_paths(&v)
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| miserc::resolve_ignored_config_path(p, &invocation_cwd))
+            .map(|p| miserc::resolve_ignored_config_path(p, cwd))
             .collect()
     })
 }

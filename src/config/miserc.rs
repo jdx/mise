@@ -144,6 +144,15 @@ pub(crate) fn get_env_conf_d() -> Option<bool> {
 /// The env_conf_d value a run from `dir` would read from miserc files, which
 /// may differ from this run's.
 pub(crate) fn env_conf_d_in(dir: &Path) -> Option<bool> {
+    settings_in(dir)?.env_conf_d
+}
+
+/// The ignored_config_paths a run from `dir` would read from miserc files.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
+    settings_in(dir)?.ignored_config_paths
+}
+
+fn settings_in(dir: &Path) -> Option<MisercSettings> {
     if super::Settings::no_config() {
         return None;
     }
@@ -152,7 +161,7 @@ pub(crate) fn env_conf_d_in(dir: &Path) -> Option<bool> {
     let settings =
         load_miserc_files_from(find_miserc_files(Some(&dir)), Some(&dir)).unwrap_or_default();
     let _ = take_tera_accessed_files();
-    settings.env_conf_d
+    Some(settings)
 }
 
 /// Get the ceiling_paths value from miserc, if set.

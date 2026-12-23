@@ -204,6 +204,9 @@ fn loading_ignores(dir: &Path, file: &Path) -> bool {
 /// loads anyway still shares its lockfile with the environment's own config,
 /// whose tools a run without the environment would drop.
 pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
+    if leave_differently_ignored_lockfile(path).await {
+        return Ok(true);
+    }
     let Some(env) = lockfile::extract_env_from_config_path(path)
         .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
     else {
@@ -254,6 +257,54 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
         );
     }
     Ok(true)
+}
+
+/// Whether `ignored_config_paths` treats a config sharing the lockfile of `path`
+/// differently in its project than here, where the invoking directory's
+/// `.miserc.toml` applies and the project's does not. Seen from here, that
+/// config would be missing or extra, so the lockfile is left alone, with a
+/// warning.
+async fn leave_differently_ignored_lockfile(path: &Path) -> bool {
+    let root = config_root(path);
+    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
+    let lockfile_of =
+        |file: &Path| lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0;
+    let lockfile_path = lockfile_of(path);
+    let idiomatic = super::filenames::load_idiomatic_filenames()
+        .await
+        .into_keys()
+        .collect_vec();
+    let ignored = super::config_file::ignored_here_and_in(&root);
+    let differs = std::iter::once(root.clone())
+        .chain(monorepo_lockfile_sharing_dirs(&root))
+        .flat_map(|dir| {
+            let files = super::discovery::project_config_files(&dir, &idiomatic);
+            files.into_iter().map(move |file| (dir.clone(), file))
+        })
+        .filter(|(_, file)| {
+            !is_global_config(file) && lockfile::same_file_path(&lockfile_of(file), &lockfile_path)
+        })
+        .find_map(|(dir, file)| {
+            let (here, there) = ignored(&dir, &file);
+            (here != there).then_some((file, here))
+        });
+    let Some((file, here)) = differs else {
+        return false;
+    };
+    if lockfile_path.exists() {
+        let (ignoring, loading) = if here {
+            ("here", "there")
+        } else {
+            ("there", "here")
+        };
+        warn!(
+            "not updating {}: {} is ignored {ignoring} but not {loading}, run `mise lock` in {}",
+            display_path(&lockfile_path),
+            display_path(&file),
+            display_path(&root)
+        );
+    }
+    true
 }
 
 /// Whether the project of `path` reads its dotted `conf.d` fragments differently
