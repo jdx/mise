@@ -219,8 +219,11 @@ pub(crate) async fn select_for_task_ungated(
     let hierarchy = ctx_builder
         .task_config_files(config, task, task.cf.as_ref())
         .await?;
-    match &hierarchy {
-        Some(files) => select(&config_inputs(files.iter())),
+    if let Some(files) = &hierarchy {
+        return select(&config_inputs(files.iter()));
+    }
+    match TaskContextBuilder::redirected_env(config, task).await? {
+        Some((_, view)) => select(&config_inputs(view.config_files.iter())),
         None => select(&config_inputs(config.config_files.iter())),
     }
 }

@@ -13343,6 +13343,11 @@
             "type": "string"
           }
         },
+        "automerge": {
+          "type": "boolean",
+          "description": "turn on GitHub auto-merge for the pull request of every group that does not set its own automerge",
+          "default": false
+        },
         "groups": {
           "type": "object",
           "description": "the groups, each opening its own pull request on the branch named after it",
@@ -13436,8 +13441,7 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review",
-                "default": false
+                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review; overrides upgrade_prs.automerge"
               }
             },
             "additionalProperties": {

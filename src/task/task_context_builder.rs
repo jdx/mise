@@ -178,6 +178,9 @@ impl TaskContextBuilder {
                 canonicalize_path(&task_dir),
                 task.mise_env().map(String::from),
             );
+            // Such a view depends on where the task runs, which the cache key does not hold.
+            let left_out = Self::left_out_view(config, task).await?;
+            let cacheable = left_out.is_none() && tools.is_empty() && task.tools.is_empty();
 
             trace!(
                 "task {} using monorepo config file context from {}",
@@ -186,7 +189,7 @@ impl TaskContextBuilder {
             );
 
             // Check cache first if no task-specific tools or CLI args
-            if tools.is_empty() && task.tools.is_empty() {
+            if cacheable {
                 let cache = self
                     .toolset_cache
                     .read()
@@ -220,12 +223,18 @@ impl TaskContextBuilder {
                 builder =
                     builder.with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?);
             }
+            builder = match left_out {
+                Some(left_out) => builder.with_daemons_from(left_out),
+                // A task staying in a nested worktree takes no tools from the daemons
+                // left out of it, though its hierarchy still declares them.
+                None => builder.without_daemons(config.daemons()?.skipped.clone()),
+            };
             let task_ts = builder.build(view.as_ref().unwrap_or(config)).await?;
 
             trace!("task {} final toolset: {:?}", task.name, task_ts);
 
             // Cache the toolset if no task-specific tools or CLI args
-            if tools.is_empty() && task.tools.is_empty() {
+            if cacheable {
                 let mut cache = self
                     .toolset_cache
                     .write()
@@ -242,12 +251,80 @@ impl TaskContextBuilder {
         } else {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
-            ToolsetBuilder::new()
-                .with_args(tools)
-                .with_task_tool_args()
-                .build(config)
-                .await
+            let mut builder = ToolsetBuilder::new().with_args(tools).with_task_tool_args();
+            if let Some(view) = Self::left_out_view(config, task).await? {
+                builder = builder.with_daemons_from(view);
+            }
+            builder.build(config).await
         }
+    }
+
+    /// The config root of a task that uses daemons the current config left out: one declared
+    /// by the main checkout of a nested worktree, and running there.
+    async fn main_checkout_root(config: &Arc<Config>, task: &Task) -> Result<Option<PathBuf>> {
+        Ok(crate::daemons::tasks::left_out_for(config, task)
+            .await?
+            .filter(|(_, dir)| !mise_util::git::in_linked_worktree(dir))
+            .map(|(root, _)| root))
+    }
+
+    /// The directory whose daemons a task uses in place of the ones left out here.
+    async fn left_out_owner(config: &Arc<Config>, task: &Task) -> Result<Option<PathBuf>> {
+        let Some((root, dir)) = crate::daemons::tasks::left_out_for(config, task).await? else {
+            return Ok(None);
+        };
+        Ok(Some(if mise_util::git::in_linked_worktree(&dir) {
+            dir
+        } else {
+            root
+        }))
+    }
+
+    /// For a task that uses daemons the current config left out, the view of daemons it is
+    /// started from: its own project's when it runs in the main checkout, and the
+    /// worktree's when it runs there. Its env and daemon tools come from the same view.
+    async fn left_out_view(config: &Arc<Config>, task: &Task) -> Result<Option<Arc<Config>>> {
+        match Self::left_out_owner(config, task).await? {
+            Some(owner) => Ok(Some(
+                crate::daemons::glue::config_for_root(config, &owner).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Where a task's env comes from when the task has no hierarchy of its own and the
+    /// current config will not do: the task uses daemons it left out and runs anywhere but
+    /// the current worktree's own directory. Returns the directory its daemons come from
+    /// and that directory's config files.
+    pub(crate) async fn redirected_env(
+        config: &Arc<Config>,
+        task: &Task,
+    ) -> Result<Option<(PathBuf, Arc<Config>)>> {
+        let Some(owner) = Self::left_out_owner(config, task).await? else {
+            return Ok(None);
+        };
+        let dir = task.dir(config).await?;
+        let runs_here = dir == config.project_root
+            && dir
+                .as_deref()
+                .is_some_and(mise_util::git::in_linked_worktree);
+        if runs_here {
+            return Ok(None);
+        }
+        let view = crate::daemons::glue::config_for_root(config, &owner).await?;
+        Ok(Some((owner, view)))
+    }
+
+    /// The config a task's env is resolved from when the task has no hierarchy of its own.
+    /// One from [`Self::redirected_env`] is seen from its own directory, with that
+    /// directory's vars, templates, `[env]` and daemon variables.
+    pub(crate) async fn env_config(config: &Arc<Config>, task: &Task) -> Result<Arc<Config>> {
+        let Some((owner, view)) = Self::redirected_env(config, task).await? else {
+            return Ok(config.clone());
+        };
+        config
+            .seen_from(&owner, view.config_files.clone(), false)
+            .await
     }
 
     /// The config file and directory whose config hierarchy a task's toolset is built from, or
@@ -383,6 +460,16 @@ impl TaskContextBuilder {
         Ok(aliases)
     }
 
+    /// The directory [`Self::task_config_files`] is the hierarchy of.
+    fn files_dir(config: &Config, task: &Task, task_cf: Option<&Arc<dyn ConfigFile>>) -> PathBuf {
+        match task_cf {
+            Some(task_cf) if task.mise_env().is_none() => {
+                Self::hierarchy_dir(task, task_cf).to_path_buf()
+            }
+            _ => Self::environment_dir(config, task).unwrap_or_default(),
+        }
+    }
+
     /// The directory a monorepo task's own config hierarchy is loaded from: its config's
     /// directory or, for an imported workspace script, its package. That package may have no
     /// config of its own and run with the config of a directory above; its hierarchy still
@@ -398,9 +485,14 @@ impl TaskContextBuilder {
     /// `Config::load_env` orders them for the current project.
     pub(super) fn hierarchy_env_entries(
         files: &crate::config::ConfigMap,
+        dir: &Path,
+        view: Option<&Config>,
     ) -> Result<Vec<(EnvDirective, PathBuf)>> {
         use crate::daemons::glue::DaemonSetExt;
-        let mut entries = crate::daemons::glue::load(files)?.env_entries();
+        let mut entries = match view {
+            Some(view) => view.daemons()?.env_entries(),
+            None => crate::daemons::glue::load_for_dir(files, dir)?.env_entries(),
+        };
         entries.extend(
             files
                 .iter()
@@ -439,7 +531,12 @@ impl TaskContextBuilder {
             .await?
             .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
             .unwrap_or(false);
-        if !is_monorepo_task || task_runs_in_cwd {
+        // In a linked worktree nested inside its main checkout, the current config leaves out
+        // that checkout's daemons. A task that runs in the main checkout still uses them, and
+        // one that runs elsewhere takes its daemons from there, so neither can take its env
+        // from the current config.
+        let runs_on_left_out_daemons = Self::main_checkout_root(config, task).await?.is_some();
+        if !runs_on_left_out_daemons && (!is_monorepo_task || task_runs_in_cwd) {
             return Ok(None);
         }
         let task_dir = Self::hierarchy_dir(task, task_cf);
@@ -468,12 +565,15 @@ impl TaskContextBuilder {
         let Some(files) = self.task_config_files(config, task, task_cf).await? else {
             return Ok(None);
         };
-        let entries: Vec<(EnvDirective, PathBuf)> = Self::hierarchy_env_entries(&files)?
-            .into_iter()
-            // A static preflight must not run `_.source` scripts or modules: the keys they
-            // could set are then simply unknown, and the spawn-time check decides.
-            .filter(|(d, _)| !skip_scripts || !runs_script(d))
-            .collect();
+        let left_out = Self::left_out_view(config, task).await?;
+        let dir = Self::files_dir(config, task, task_cf);
+        let entries: Vec<(EnvDirective, PathBuf)> =
+            Self::hierarchy_env_entries(&files, &dir, left_out.as_deref())?
+                .into_iter()
+                // A static preflight must not run `_.source` scripts or modules: the keys they
+                // could set are then simply unknown, and the spawn-time check decides.
+                .filter(|(d, _)| !skip_scripts || !runs_script(d))
+                .collect();
         let skipped_scripts = skip_scripts
             && files.values().any(|cf| {
                 cf.env_entries()
@@ -502,21 +602,20 @@ impl TaskContextBuilder {
             false => Self::selected_view(config, task).await?,
         };
         if let Some(view) = view {
-            let (full, unset, _) = ts.full_env_with_removals_and_keys(&view).await?;
-            let paths = view.env_results().await?.env_paths.clone();
-            base.env.insert(
-                env::PATH_KEY.to_string(),
-                base.path(ts, &[], &view.env_results().await?.env_paths_append),
-            );
-            let values = full
+            // split, so a `tools = true` `_.path` reaches the source like any other
+            let split = ts.env_with_path_and_split(&view).await?;
+            base.env
+                .insert(env::PATH_KEY.to_string(), ts.child_path(split.tool_paths));
+            let values = split
+                .env
                 .into_iter()
                 .filter(|(k, v)| k != env::PATH_KEY.as_str() && base.env.get(k) != Some(v))
                 .collect();
             return Ok(Some(SourceConfigEnv {
                 base: Some(base.env),
                 values,
-                unset,
-                paths,
+                unset: split.env_remove,
+                paths: split.user_paths,
                 skipped_scripts,
             }));
         }
@@ -567,11 +666,19 @@ impl TaskContextBuilder {
         let task_config_files = self.task_config_files(config, task, task_cf).await?;
         let view = Self::selected_view(config, task).await?;
 
+        let left_out = Self::left_out_view(config, task).await?;
+        let env_config = match task_config_files {
+            Some(_) => config.clone(),
+            None => Self::env_config(config, task).await?,
+        };
+        let config = &env_config;
+
         // Get env entries - load the FULL config hierarchy for monorepo tasks
         let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
             if let Some(ref task_config_files) = task_config_files {
                 // Extract env entries from all config files in the task's hierarchy
-                Self::hierarchy_env_entries(task_config_files)?
+                let dir = Self::files_dir(config, task, task_cf);
+                Self::hierarchy_env_entries(task_config_files, &dir, left_out.as_deref())?
             } else {
                 // For regular tasks OR monorepo tasks that run in cwd:
                 // Use ALL config files from the current project (including MISE_ENV-specific ones)
@@ -592,6 +699,7 @@ impl TaskContextBuilder {
         // Early return if no special context needed
         // Check using task_cf entries for compatibility with existing logic
         if task.mise_env().is_none()
+            && task_config_files.is_none()
             && let Some(task_cf) = task_cf
         {
             let entries = task_cf.env_entries()?;
@@ -602,12 +710,7 @@ impl TaskContextBuilder {
         }
 
         let config_path = canonicalize_path(Self::config_path(task, task_cf));
-        let hierarchy_dir = match task_cf {
-            Some(task_cf) if task.mise_env().is_none() => {
-                Self::hierarchy_dir(task, task_cf).to_path_buf()
-            }
-            _ => Self::environment_dir(config, task).unwrap_or_default(),
-        };
+        let hierarchy_dir = Self::files_dir(config, task, task_cf);
         let cache_key = (
             config_path.clone(),
             canonicalize_path(&hierarchy_dir),
@@ -616,7 +719,8 @@ impl TaskContextBuilder {
         );
 
         // Check cache first if task has no task-specific env directives or tools
-        if task.env.0.is_empty()
+        if left_out.is_none()
+            && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
@@ -820,7 +924,8 @@ impl TaskContextBuilder {
         config.add_redactions_excluding(task_redact_keys, &env, &redaction_exclusions);
 
         // Cache the result if no task-specific env directives or tools
-        if task.env.0.is_empty()
+        if left_out.is_none()
+            && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()

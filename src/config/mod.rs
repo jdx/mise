@@ -266,6 +266,12 @@ pub struct Config {
     workspace_project_graph_cache:
         Mutex<Option<Arc<crate::task::workspace::WorkspaceProjectGraph>>>,
     daemons: once_cell::sync::OnceCell<crate::daemons::DaemonSet>,
+    /// The directory `config_files` is the hierarchy of, when it is not the
+    /// current one.
+    daemons_dir: Option<PathBuf>,
+    /// The directory of a [`Self::with_daemons_dir`] view of another than the current
+    /// project, whose tool templates have yet to see it.
+    unseen_dir: Option<PathBuf>,
     tool_request_set: OnceCell<ToolRequestSet>,
     toolset: OnceCell<Toolset>,
     vars_results: OnceCell<EnvResults>,
@@ -435,6 +441,8 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: self.daemons_dir.clone(),
+            unseen_dir: None,
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: self.all_aliases.clone(),
@@ -499,6 +507,8 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: None,
+            unseen_dir: None,
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: Default::default(),
@@ -526,6 +536,8 @@ impl Config {
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
             daemons: Default::default(),
+            daemons_dir: None,
+            unseen_dir: None,
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: config.all_aliases.clone(),
@@ -642,8 +654,87 @@ impl Config {
         config
     }
     pub fn daemons(&self) -> Result<&crate::daemons::DaemonSet> {
-        self.daemons
-            .get_or_try_init(|| crate::daemons::glue::load(&self.config_files))
+        self.daemons.get_or_try_init(|| {
+            match self.daemons_dir.as_deref().or(dirs::CWD.as_deref()) {
+                Some(dir) => crate::daemons::glue::load_for_dir(&self.config_files, dir),
+                None => crate::daemons::glue::load(&self.config_files),
+            }
+        })
+    }
+
+    /// [`Self::with_config_files`] for the hierarchy of `dir`, which decides what
+    /// [`Self::daemons`] inherits, with the `[vars]` that hierarchy declares: its `[env]`
+    /// refers to those, not to the current directory's.
+    pub(crate) async fn with_daemons_dir(&self, config_files: ConfigMap, dir: &Path) -> Arc<Self> {
+        let elsewhere = self.unseen_dir.is_some() || self.project_root.as_deref() != Some(dir);
+        let vars = async {
+            let mut view = settings::DirView::resolve_from(dir)?;
+            view.tolerate_missing_required = true;
+            self.vars_of(dir, config_files.clone(), view).await
+        }
+        .await;
+        let mut config = self.with_config_files(config_files);
+        let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        own.daemons_dir = Some(dir.to_path_buf());
+        own.unseen_dir = elsewhere.then(|| dir.to_path_buf());
+        match vars {
+            Ok(results) => config.set_own_vars(results),
+            // The current directory's vars stay, and whatever needs others says so.
+            Err(err) => debug!("failed to resolve vars of {}: {err:#}", display_path(dir)),
+        }
+        config
+    }
+
+    /// Gives the tool templates of a [`Self::with_daemons_dir`] view the vars and env of
+    /// its own directory. Call before asking it for its tools: this runs that
+    /// hierarchy's env scripts, which reading its daemons must not.
+    pub(crate) async fn prepare_tool_templates(&self) {
+        let Some(dir) = &self.unseen_dir else {
+            return;
+        };
+        if let Err(err) = self.seen_from(dir, self.config_files.clone(), true).await {
+            debug!("failed to see from {}: {err:#}", display_path(dir));
+        }
+    }
+
+    /// The `[vars]` of `config_files`, the hierarchy of `dir`, resolved without those of
+    /// the current directory.
+    async fn vars_of(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        view: settings::DirView,
+    ) -> Result<EnvResults> {
+        let mut config = self.with_config_files(config_files);
+        let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        own.tera_ctx.remove("vars");
+        own.vars.clear();
+        if let Some(envs) = &view.environments {
+            envs.apply_to(&mut own.tera_ctx);
+        }
+        own.dir_view = Some(view);
+        own.daemons_dir = Some(dir.to_path_buf());
+        load_vars(&config).await
+    }
+
+    /// Takes on the vars resolved by [`Self::vars_of`], keeping their redactions.
+    fn set_own_vars(self: &mut Arc<Self>, results: EnvResults) {
+        let redactions = results.redactions;
+        let redaction_exclusions = results.redaction_exclusions;
+        let vars: IndexMap<String, String> = results
+            .vars
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect();
+        let own = Arc::get_mut(self).expect("a new config is not shared");
+        own.tera_ctx.insert("vars", &vars);
+        own.vars = vars;
+        // As when a config loads: what is redacted here stays out of output.
+        self.add_redactions_excluding(
+            self.redaction_keys().into_iter().chain(redactions),
+            &self.vars.clone().into_iter().collect(),
+            &redaction_exclusions,
+        );
     }
 
     /// Config files of the projects this config references with `project =`.
@@ -907,6 +998,15 @@ impl Config {
         self.view_from(dir, config_files, best_effort, None).await
     }
 
+    /// The process env that templates and commands of this config start from: in a
+    /// view with a task's `mise_env`, the one naming those environments.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.dir_view {
+            Some(view) => view.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
     /// The environments a task's `mise_env` selected for this view, `None` where
     /// the invocation's apply.
     pub(crate) fn environment_names(&self) -> Option<&[String]> {
@@ -936,19 +1036,10 @@ impl Config {
         best_effort: bool,
         envs: Option<&env::TaskEnvironments>,
     ) -> Result<Arc<Self>> {
-        // The directory's vars, resolved without those of the current one.
-        let mut vars_config = self.with_config_files(config_files.clone());
-        let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
-        own.tera_ctx.remove("vars");
-        own.vars.clear();
-        if let Some(envs) = envs {
-            envs.apply_to(&mut own.tera_ctx);
-        }
         let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
         view.environments = envs.cloned();
-        own.dir_view = Some(view.clone());
-        let vars_results = match load_vars(&vars_config).await {
+        let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,
             Err(err) if best_effort => {
                 warn!("failed to resolve vars of {}: {err:#}", display_path(dir));
@@ -956,32 +1047,20 @@ impl Config {
             }
             Err(err) => return Err(err),
         };
-        let redactions = vars_results.redactions;
-        let redaction_exclusions = vars_results.redaction_exclusions;
-        let vars: IndexMap<String, String> = vars_results
-            .vars
-            .into_iter()
-            .map(|(key, (value, _))| (key, value))
-            .collect();
-        for cf in config_files.values() {
-            cf.set_template_view(dir, &vars, envs);
-        }
         let mut config = self.with_config_files(config_files);
+        config.set_own_vars(vars);
+        // Before the aliases, which render as they load.
+        for cf in config.config_files.values() {
+            cf.set_template_view(dir, &config.vars, envs);
+        }
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
-        own.tera_ctx.insert("vars", &vars);
         if let Some(envs) = envs {
             envs.apply_to(&mut own.tera_ctx);
         }
-        own.vars = vars;
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
-        // As when a config loads: what is redacted here stays out of output.
-        config.add_redactions_excluding(
-            config.redaction_keys().into_iter().chain(redactions),
-            &config.vars.clone().into_iter().collect(),
-            &redaction_exclusions,
-        );
+        own.daemons_dir = Some(dir.to_path_buf());
         // Not from the env cache, whose key does not tell directories apart.
         match config.load_env(false).await {
             Ok(env) => {

@@ -147,7 +147,7 @@ impl Toolset {
         path_env
     }
 
-    fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
+    pub(crate) fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
         self.child_path_env(paths).to_string()
     }
 
@@ -187,7 +187,7 @@ impl Toolset {
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
         let (mise_env, env_remove) = self.env_with_path_and_removals(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
-        let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut env = config.base_env();
         for key in &env_remove {
             env.remove(key);
         }
@@ -816,7 +816,7 @@ impl Toolset {
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
         let (mut env, add_paths) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
-        let mut tera_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut tera_env = config.base_env();
         for key in &non_tool_env.env_remove {
             tera_env.remove(key);
         }

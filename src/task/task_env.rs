@@ -216,7 +216,8 @@ impl Task {
             _ => {
                 let task_config_files =
                     TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
-                let entries = TaskContextBuilder::hierarchy_env_entries(&task_config_files)?;
+                let entries =
+                    TaskContextBuilder::hierarchy_env_entries(&task_config_files, &task_dir, None)?;
                 let env: EnvMap = env::PRISTINE_ENV.clone();
                 let mut resolve_ctx = tera_ctx.clone();
                 if let Some(root) = self

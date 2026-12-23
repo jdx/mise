@@ -289,3 +289,18 @@ assert_contains "mise ls --installed tiny" "1.0.0"
 mise uninstall --all tiny
 MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v1.0.0"
 cd ../.. || exit 1
+
+# a `tools = true` template sees the task's `MISE_ENV`, not the caller's
+mkdir -p saw
+cat <<'TOML' >saw/mise.toml
+[tasks.saw]
+mise_env = "sel"
+run = 'echo "saw=$SAW env=$MISE_ENV"'
+TOML
+cat <<'TOML' >saw/mise.sel.toml
+[env]
+SAW = { value = "{{ env.MISE_ENV }}", tools = true }
+TOML
+cd saw || exit 1
+assert_contains "mise run saw" "saw=sel env=sel"
+assert_contains "MISE_ENV=ci mise run saw" "saw=sel env=sel"

@@ -136,7 +136,8 @@ type Opened = std::result::Result<Arc<dyn SecretSource>, Arc<str>>;
 struct OpenKey {
     root: PathBuf,
     profile: Option<String>,
-    /// the config file whose hierarchy built a monorepo task's toolset
+    /// what the source's env comes from: the config file whose hierarchy built a monorepo
+    /// task's toolset, or the directory a redirected task's env is seen from
     toolset: Option<PathBuf>,
     /// the task's `mise_env`, which selects that hierarchy's files
     mise_env: Option<String>,
@@ -620,12 +621,18 @@ impl SecretBroker {
     ) -> Result<Arc<SourceMemo>> {
         // a monorepo task and one with `mise_env` read other config than the current one
         let own_config = (task.cf.is_some() && !task.is_remote()) || task.mise_env().is_some();
+        let redirected = if own_config {
+            None
+        } else {
+            TaskContextBuilder::redirected_env(config, task).await?
+        };
         let key = OpenKey {
             root: selected.root.clone(),
             profile: selected.profile.clone(),
             toolset: own_config
                 .then(|| task.cf.as_ref().map(|cf| cf.get_path().to_path_buf()))
-                .flatten(),
+                .flatten()
+                .or_else(|| redirected.as_ref().map(|(dir, _)| dir.clone())),
             mise_env: task.mise_env().map(String::from),
         };
         let cell = self.opened.entry(key).or_default().clone();
@@ -633,6 +640,13 @@ impl SecretBroker {
             .get_or_init(|| async {
                 let owned: Toolset;
                 let mut config_env = None;
+                // A redirected task's source sees the env its source selection came from.
+                let source_config = match &redirected {
+                    Some(_) => TaskContextBuilder::env_config(config, task)
+                        .await
+                        .map_err(|e| Arc::<str>::from(format!("{e:#}")))?,
+                    None => config.clone(),
+                };
                 let ts: &Toolset = if own_config {
                     let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
                     owned = ctx
@@ -645,12 +659,12 @@ impl SecretBroker {
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     &owned
                 } else {
-                    config
+                    source_config
                         .get_toolset()
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?
                 };
-                super::open_source(config, selected, ts, config_env)
+                super::open_source(&source_config, selected, ts, config_env)
                     .await
                     .map_err(|e| Arc::<str>::from(format!("{e:#}")))
             })
