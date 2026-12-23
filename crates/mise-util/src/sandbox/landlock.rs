@@ -244,7 +244,7 @@ pub(super) fn check_kernel_support(config: &SandboxConfig) -> Result<()> {
 /// Apply Landlock filesystem and executable restrictions.
 pub(super) fn apply_landlock(
     config: &SandboxConfig,
-    initial_program: Option<&std::path::Path>,
+    executables: &[std::path::PathBuf],
 ) -> Result<()> {
     let abi = ABI::V5;
 
@@ -350,13 +350,14 @@ pub(super) fn apply_landlock(
         ruleset = add_path_rule(ruleset, path, AccessFs::ResolveUnix.into())?;
     }
 
-    // The ruleset is installed before the target's initial exec. Permit that
-    // exact executable while denying later execve/execveat calls for every
-    // other file (including Kernel.exec from evaluated tap Ruby).
-    if config.deny_process
-        && let Some(program) = initial_program
-    {
-        ruleset = add_path_rule(ruleset, program, execute_access)?;
+    // The ruleset is installed before the target's initial exec. Permit what
+    // that exec opens (see launch_executables) while denying later
+    // execve/execveat calls for every other file (including Kernel.exec from
+    // evaluated tap Ruby).
+    if config.deny_process {
+        for path in executables {
+            ruleset = add_path_rule(ruleset, path, execute_access)?;
+        }
     }
 
     let status = ruleset
@@ -455,7 +456,7 @@ mod tests {
                     deny_net: true,
                     ..Default::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
             std::fs::File::open(&mem).map(drop)
@@ -495,7 +496,7 @@ mod tests {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let result = std::thread::spawn(move || {
-            apply_landlock(&config, None).unwrap();
+            apply_landlock(&config, &[]).unwrap();
             std::net::TcpStream::connect(addr).map(drop)
         })
         .join()
@@ -542,7 +543,7 @@ mod tests {
                     deny_net: true,
                     ..Default::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
             std::fs::rename(b.join("f"), a.join("f"))
@@ -590,7 +591,7 @@ mod tests {
         // The ruleset binds to the calling thread, so a scratch thread keeps
         // it away from the rest of the test run.
         std::thread::spawn(move || {
-            let applied = apply_landlock(&config, None);
+            let applied = apply_landlock(&config, &[]);
             assert_eq!(applied.is_ok(), supported, "{applied:?}");
             if applied.is_ok() {
                 let ret = unsafe { nix::libc::truncate(path.as_ptr(), 0) };

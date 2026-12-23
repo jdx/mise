@@ -595,6 +595,16 @@ impl Runtime {
         root: &Path,
         args: &[String],
     ) -> Result<std::process::Output> {
+        self.raw_output_within(root, args, Duration::from_secs(15))
+            .await
+    }
+
+    async fn raw_output_within(
+        &self,
+        root: &Path,
+        args: &[String],
+        limit: Duration,
+    ) -> Result<std::process::Output> {
         let mut command = Command::new(&self.bin);
         command
             .args(args)
@@ -604,7 +614,7 @@ impl Runtime {
             .current_dir(root)
             .kill_on_drop(true);
         strip_inherited_secrets(&mut command, &mise_util::env::INHERITED_SECRET_KEYS);
-        Ok(tokio::time::timeout(Duration::from_secs(15), command.output()).await??)
+        Ok(tokio::time::timeout(limit, command.output()).await??)
     }
 
     /// Whether this pitchfork registers external configuration, and if so
@@ -652,6 +662,41 @@ impl Runtime {
             .output(root, &["status".into(), id.into(), "--json".into()])
             .await?;
         Ok(serde_json::from_str(&out)?)
+    }
+
+    /// Whether pitchfork has `id` up. None when it cannot say, so that a
+    /// caller never takes a failed probe for a stopped daemon.
+    pub async fn is_up(&self, root: &Path, id: &str) -> Option<bool> {
+        let args = ["status".into(), id.into(), "--json".into()];
+        let output = self.raw_output(root, &args).await.ok()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return super::prune::names_this_as_unknown(&stderr, id).then_some(false);
+        }
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        Some(matches!(
+            status["status"].as_str()?,
+            "running" | "waiting" | "stopping"
+        ))
+    }
+
+    /// Stop `ids`. Unlike [`Self::exec`] the command is not tracked, so it
+    /// still runs once mise has terminated everything a timed out run started.
+    /// pitchfork gives each daemon its `stop_signal` timeout, so the limit here
+    /// is only for a pitchfork that has hung.
+    pub async fn stop(&self, root: &Path, ids: &[String]) -> Result<()> {
+        let args = [vec!["stop".to_string()], ids.to_vec()].concat();
+        let output = self
+            .raw_output_within(root, &args, Duration::from_secs(300))
+            .await?;
+        if !output.status.success() {
+            bail!(
+                "pitchfork {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 
     /// Drops the ids, and their port claims, of daemons that are no longer
