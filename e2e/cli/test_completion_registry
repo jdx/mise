@@ -372,6 +372,68 @@ assert_contains 'cat zsh-autoload.out' 'before:_kubectl'
 assert_contains 'cat zsh-autoload.out' 'loader-registered'
 assert 'grep -c "^autoloaded-candidate$" zsh-autoload.out' '2'
 
+# A script may call functions zsh has not loaded yet, as _arguments on the first
+# Tab of a session. zsh loads them then, and they are not the script's own.
+mkdir -p eager-1.0.0/bin eager-project
+cat >eager-1.0.0/bin/eager <<'EOF'
+#!/bin/sh
+cat <<'SCRIPT'
+_eager() { print -r -- completed; }
+core_helper
+source "$FIXTURE_ROOT/eager-vendor/sourced_helper"
+sourced_helper
+fpath=("$FIXTURE_ROOT/eager-vendor" $fpath)
+autoload -Uz added_helper
+added_helper
+print -r -- $'kept_helper\tprinted'
+kept_helper
+compdef _eager eager
+SCRIPT
+EOF
+chmod +x eager-1.0.0/bin/eager
+mise link "http:eager@1.0.0" "$PWD/eager-1.0.0"
+cat >eager-project/mise.toml <<'EOF'
+[tools]
+"http:eager" = "1.0.0"
+
+[completions]
+eager = { run = "eager completion {shell}", shells = ["zsh"] }
+EOF
+echo 'print -r -- helped' >zsh-functions/core_helper
+# The script's own helpers win over ones the shell already has, though each
+# comes from a file of its name.
+mkdir eager-vendor
+echo '(( $+functions[sourced_helper] )) || sourced_helper() { print -r -- sourced; }' >eager-vendor/sourced_helper
+echo 'print -r -- added' >eager-vendor/added_helper
+zsh -f <<'ZSH' >zsh-eager.out
+set -eu
+cd "$FIXTURE_ROOT/eager-project"
+fpath=("$FIXTURE_ROOT/zsh-functions" $fpath)
+autoload -Uz compinit core_helper
+sourced_helper() { print -r -- stale; }
+added_helper() { print -r -- stale; }
+kept_helper() { print -r -- kept; }
+compinit -i -D
+typeset -A compstate
+compstate[nmatches]=0
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+_eager
+_eager
+ZSH
+assert "cat zsh-eager.out" "helped
+sourced
+added
+kept_helper	printed
+kept
+completed
+helped
+sourced
+added
+kept_helper	printed
+kept
+completed"
+
 if command -v fish >/dev/null; then
   fish --no-config <<'FISH' >fish-fallback.out
 cd "$FIXTURE_ROOT/registry-old"

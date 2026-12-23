@@ -1091,6 +1091,9 @@ mod tests {
     /// retry inside a flight step — must not resume it early either.
     #[test]
     fn pause_progress_for_child_suspends_until_every_guard_drops() {
+        let _serial = crate::multi_progress_report::PAUSE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let report = MultiProgressReport::get();
         let baseline = report.progress_suspension_depth();
 
