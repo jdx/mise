@@ -163,7 +163,8 @@ cd ../mono
 git init -q
 mkdir -p apps/api
 echo 'primary_label = "old"' >apps/api/pitchfork.toml
-sed 's/base = 43200/base = 43300/' ../shop/mise.toml >apps/api/mise.toml
+# Clear of the ports the shop worktrees can take: 43200 plus a slot below 512.
+sed 's/base = 43200/base = 44300/' ../shop/mise.toml >apps/api/mise.toml
 git add apps
 git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
 cd apps/api
