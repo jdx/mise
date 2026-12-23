@@ -170,7 +170,7 @@ mise-util = { path = "crates/mise-util", version = "2026", default-features = fa
 fslock = "0.2"
 gix = { version = ">=0.91, <1", default-features = false, features = [
   "max-performance",
-  # keep every `working-tree-encoding` that checkouts supported before 0.91
+  # optional since 0.91: the legacy `working-tree-encoding` tables
   "encoding-western",
   "encoding-legacy",
   "encoding-asian",
