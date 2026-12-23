@@ -1297,13 +1297,16 @@ pub fn recover_operation(
         for (_, record) in &mut pending {
             record.recovery = store::RecoveryState::Finished;
             if let Some(operation) = &mut record.checkpoint.operation {
-                super::recovery::discard_link_traces(&operation.journal);
                 operation.status = OperationStatus::Failed;
                 operation.finished_at = Some(store::now_rfc3339());
                 operation.error =
                     Some("current live files explicitly accepted during recovery".into());
             }
             store::write_pending_in(store.state_dir(), record)?;
+            // only once the decision is on disk: until then recovery needs them
+            if let Some(operation) = &record.checkpoint.operation {
+                super::recovery::discard_link_traces(&operation.journal);
+            }
         }
     }
     recover_records(store, tracked, pending)
@@ -1429,7 +1432,11 @@ fn recover_pending(state_dir: &Path, pending: &mut Pending) -> Result<()> {
             store::RecoveryState::UnfinishedWrites => {
                 super::recovery::recover_unfinished(state_dir, &operation.journal)?
             }
-            store::RecoveryState::Finished => return Ok(()),
+            store::RecoveryState::Finished => {
+                // accepting the live files may have stopped before this
+                super::recovery::discard_link_traces(&operation.journal);
+                return Ok(());
+            }
         }
     }
     pending.recovery = store::RecoveryState::Finished;

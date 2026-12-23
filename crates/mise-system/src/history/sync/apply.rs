@@ -1128,13 +1128,16 @@ impl Applying<'_> {
         } = self;
         let repo = pull.repo;
         let mut recovery_errors = vec![];
+        let mut restored = vec![];
         for step in ready
             .iter()
             .rev()
             .filter(|step| touched.contains(&step.path))
         {
-            if let Err(err) = recover_step(repo, step) {
-                recovery_errors.push(format!("{err:#}"));
+            match recover_step(repo, step) {
+                Ok(true) => restored.push(step.path.clone()),
+                Ok(false) => {}
+                Err(err) => recovery_errors.push(format!("{err:#}")),
             }
         }
         for directory in directories.iter().rev() {
@@ -1143,7 +1146,7 @@ impl Applying<'_> {
             }
         }
         // a link put back before what it points at was given the wrong kind
-        if let Err(err) = replay::retype_links(&touched) {
+        if let Err(err) = replay::retype_links(&restored) {
             recovery_errors.push(format!("{err:#}"));
         }
         status.application_failure = Some(format!(
@@ -1522,11 +1525,11 @@ fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str
     super::files::audit_history(repo, head, &Default::default())
 }
 
-fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<()> {
+fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<bool> {
     let current = live_object(repo, &step.path)?;
     if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
         mise_util::file::remove_staged_symlinks(&step.path);
-        return Ok(());
+        return Ok(false);
     }
     // replacing a link may stop with the path empty, which is not a deletion
     let lost_link = current.is_none() && mise_util::file::symlink_was_interrupted(&step.path);
@@ -1558,7 +1561,7 @@ fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Resu
     {
         std::fs::set_permissions(&step.path, permissions.clone())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why a step must wait: unsaved local edits, git changes in a user

@@ -818,8 +818,13 @@ pub(crate) fn retype_links(paths: &[PathBuf]) -> Result<()> {
                 // write, so recovery can put it back
                 let pending =
                     journal::begin_changes("history", &display_path(path), [path.to_path_buf()])?;
-                file::retype_symlink(path)?;
-                journal::commit_changes(pending);
+                let retyped = file::retype_symlink(path);
+                // a link still there is a finished write, kept or put back; a lost one is
+                // left for recovery
+                if std::fs::symlink_metadata(path).is_ok() {
+                    journal::commit_changes(pending);
+                }
+                retyped?;
                 changed = true;
             }
         }
@@ -1975,6 +1980,11 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     }
     let bytes = repo.cat_object(oid)?;
     if path.is_dir() && !path.is_symlink() {
+        if mode == "120000" {
+            // Windows may refuse the link: find out while the directory is still there
+            let target = String::from_utf8_lossy(&bytes);
+            file::check_symlink_creation(Path::new(target.as_ref()), path)?;
+        }
         std::fs::remove_dir_all(path)?;
     } else if path.is_symlink() && mode != "120000" {
         remove_file_or_link(path)?;

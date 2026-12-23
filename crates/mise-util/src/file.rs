@@ -1768,6 +1768,15 @@ fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Fails when a link to `target` cannot be made at `link`, by making one beside it. For a
+/// caller that has to clear the way first.
+pub fn check_symlink_creation(target: &Path, link: &Path) -> Result<()> {
+    let probe = unused_staged_symlink_path(link);
+    restore_symlink(target, &probe)?;
+    remove_symlink_or_junction(&probe)?;
+    Ok(())
+}
+
 /// Whether [`replace_symlink`] stopped partway through replacing `link`, which tells a path it
 /// left empty from one that was deleted.
 pub fn symlink_was_interrupted(link: &Path) -> bool {

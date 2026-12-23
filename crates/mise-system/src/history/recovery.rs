@@ -117,6 +117,9 @@ fn recover_path(
     after: Option<&PathState>,
 ) -> Result<()> {
     validate_destination(path)?;
+    if let PathSnapshot::Dir { links, .. } = prior {
+        put_back_lost_links(path, links)?;
+    }
     let comparison = tempfile::tempdir()?;
     let depth = if matches!(prior, PathSnapshot::Directory { .. }) {
         Capture::Shallow
@@ -163,6 +166,23 @@ fn recover_path(
         bail!("changed while preparing recovery; left untouched");
     }
     restore(state_dir, path, prior)
+}
+
+/// Puts back the links inside `dir` that stopped partway through being replaced, so the
+/// directory can be compared with what was recorded.
+fn put_back_lost_links(dir: &Path, links: &[super::journal::DirLinkSnapshot]) -> Result<()> {
+    for link in links {
+        let nested = dir.join(&link.rel);
+        if !mise_util::file::symlink_was_interrupted(&nested) {
+            continue;
+        }
+        validate_destination(&nested)?;
+        if PathState::observe(&nested) == PathState::Missing {
+            mise_util::file::restore_symlink(&link.dest, &nested)?;
+        }
+        mise_util::file::remove_staged_symlinks(&nested);
+    }
+    Ok(())
 }
 
 fn validate_destination(path: &Path) -> Result<()> {
@@ -291,6 +311,8 @@ fn restore(state_dir: &Path, path: &Path, snapshot: &PathSnapshot) -> Result<()>
         }
         PathSnapshot::Symlink { dest } => {
             if path.is_dir() && !path.is_symlink() {
+                // Windows may refuse the link: find out while the directory is still there
+                mise_util::file::check_symlink_creation(dest, path)?;
                 std::fs::remove_dir(path)?;
             }
             mise_util::file::replace_symlink(dest, path)?;
@@ -613,6 +635,28 @@ mod tests {
         recover(&root, &journal)?;
         assert_eq!(std::fs::read_link(&link)?, dest);
         assert!(std::fs::symlink_metadata(&staged).is_err());
+        Ok(())
+    }
+    #[test]
+    fn a_link_lost_inside_a_directory_is_put_back() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(temp.path())?;
+        let dir = root.join("dir");
+        let link = dir.join("link");
+        let dest = std::path::PathBuf::from("target");
+        std::fs::create_dir(&dir)?;
+        // Windows needs Developer Mode or elevation for this one
+        if mise_util::file::restore_symlink(&dest, &link).is_err() && cfg!(windows) {
+            return Ok(());
+        }
+        let prior = PathSnapshot::capture_with(&root.join("state"), &dir, Capture::Full);
+        let mut journal = change(&dir, prior);
+        journal.truncate(1);
+        mise_util::file::remove_symlink_or_junction(&link)?;
+        mise_util::file::restore_symlink(&dest, &mise_util::file::staged_symlink_path(&link))?;
+        recover(&root, &journal)?;
+        assert_eq!(std::fs::read_link(&link)?, dest);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
         Ok(())
     }
 }
