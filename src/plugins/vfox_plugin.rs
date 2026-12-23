@@ -376,7 +376,13 @@ impl Plugin for VfoxPlugin {
         if !dry_run {
             // Forced reinstalls wait too: they replace the same destination.
             let plugin_lock = lock_plugin(&self.plugin_path).await?;
-            self.install(config, pr.as_ref()).await?;
+            // Another process may have installed the plugin while this one waited
+            // for the lock, and be using it by now, so only --force replaces it.
+            if force || !self.is_installed() {
+                self.install(config, pr.as_ref()).await?;
+            } else {
+                pr.finish_with_message("already installed".into());
+            }
             let discovered_type =
                 PluginType::from_plugin_path(&self.plugin_path).unwrap_or(PluginType::Vfox);
             // Only unprefixed declarations let the clone choose the backend.

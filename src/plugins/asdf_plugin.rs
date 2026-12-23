@@ -315,7 +315,13 @@ impl Plugin for AsdfPlugin {
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
             let _lock = lock_plugin(&self.plugin_path).await?;
-            self.install(config, pr.as_ref()).await?;
+            // Another process may have installed the plugin while this one waited
+            // for the lock, and be using it by now, so only --force replaces it.
+            if force || !self.is_installed() {
+                self.install(config, pr.as_ref()).await?;
+            } else {
+                pr.finish_with_message("already installed".into());
+            }
             let Some(plugin_type) = PluginType::from_plugin_path(&self.plugin_path) else {
                 // Not a plugin at all (e.g. a plain tool repo): drop the clone
                 // instead of leaving the whole repo in the plugins dir.

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+# A process that waited for another to install a plugin uses that plugin. It
+# used to delete and clone it again, while the first process was loading it.
+
+create_plugin() {
+  local repo="$PWD/sources/$1"
+  mkdir -p "$repo"
+  cat >"$repo/metadata.lua"
+  git -C "$repo" -c init.defaultBranch=main init -q
+}
+
+create_plugin vfox-shared <<'EOS'
+PLUGIN = {
+  name = "vfox-shared",
+  version = "1.0.0",
+  description = "Concurrent install test",
+}
+EOS
+mkdir -p "$PWD/sources/vfox-shared/hooks"
+cat >"$PWD/sources/vfox-shared/hooks/available.lua" <<'EOS'
+function PLUGIN:Available(ctx)
+  return { { version = "1.0.0" } }
+end
+EOS
+
+mkdir -p "$PWD/sources/asdf-shared/bin"
+cat >"$PWD/sources/asdf-shared/bin/list-all" <<'EOS'
+#!/usr/bin/env bash
+echo 1.0.0
+EOS
+chmod +x "$PWD/sources/asdf-shared/bin/list-all"
+git -C "$PWD/sources/asdf-shared" -c init.defaultBranch=main init -q
+
+# Clones are slow enough that every process looks for the plugin before the
+# first one has installed it.
+real_git="$(command -v git)"
+mkdir -p "$PWD/bin"
+cat >"$PWD/bin/git" <<EOS
+#!/usr/bin/env bash
+if [[ " \$* " == *" clone "* ]]; then
+  echo clone >>"$PWD/clones"
+  sleep 3
+fi
+exec "$real_git" "\$@"
+EOS
+chmod +x "$PWD/bin/git"
+export PATH="$PWD/bin:$PATH" MISE_GIX=0 MISE_LIBGIT2=0
+
+for kind in vfox asdf; do
+  repo="$PWD/sources/$kind-shared"
+  git -C "$repo" add .
+  git -C "$repo" commit -qm "initial plugin"
+  cat >mise.toml <<EOS
+[plugins]
+"$kind:$kind-shared" = "file://$repo"
+EOS
+  : >clones
+
+  pids=()
+  for i in 1 2 3; do
+    mise ls-remote "$kind-shared" >"out-$i" 2>"err-$i" &
+    pids+=("$!")
+  done
+  for i in 1 2 3; do
+    wait "${pids[$((i - 1))]}" || fail "$kind: process $i failed: $(cat "err-$i")"
+    assert "cat out-$i" "1.0.0"
+  done
+  assert "grep -c clone clones" "1"
+
+  # --force still replaces the installed plugin.
+  assert_succeed "mise plugins install --force $kind-shared"
+  assert "grep -c clone clones" "2"
+done
