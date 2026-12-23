@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mise_util::redactions::{redact_json, redact_output, redact_url_credentials_in_arg};
 
-use crate::config::config_file::config_root::config_root;
 use crate::config::config_file::trust_check;
 use crate::config::{Config, ConfigMap, SettingsExt};
 use crate::file::display_path;
@@ -1127,16 +1126,13 @@ impl Lock {
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
         for path in crate::config::saved_configs_elsewhere(&config).await? {
-            if crate::config::leave_inactive_env_lockfile(&path) {
-                continue;
-            }
             // The edit is saved by now, and repeating the command may find nothing
             // to do, so a failure says how to finish instead.
             if let Err(err) = Self::generate_for_config(&config, &path, installed, mode).await {
                 warn!(
-                    "not updating the lockfile of {}: {err:#}, run `mise -C {} lock`",
+                    "not updating the lockfile of {}: {err:#}, run `{}`",
                     display_path(&path),
-                    display_path(config_root(&path))
+                    crate::config::lock_command(&path)
                 );
             }
         }
@@ -1150,6 +1146,9 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
     ) -> Result<()> {
+        if crate::config::leave_inactive_env_lockfile(path).await? {
+            return Ok(());
+        }
         let Some(view) = config.seen_from_config(path).await? else {
             return Ok(());
         };
@@ -1158,6 +1157,10 @@ impl Lock {
         }
         let (lockfile_path, _) =
             lockfile::lockfile_path_for_config(path, view.monorepo_lockfile_root().as_deref());
+        if crate::config::leave_other_backends_lockfile(config, &view, path, &lockfile_path).await?
+        {
+            return Ok(());
+        }
         Self::after_install(Some(BTreeSet::from([lockfile_path])))
             .run_with_installed(Some(installed), mode, view)
             .await

@@ -62,6 +62,30 @@ assert_succeed "mise unuse --path ../project/mise.toml tiny"
 assert_not_contains "cat ../project/mise.lock" "[[tools.tiny]]"
 assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
 
+# A `conf.d` file loads whatever it is called, unless `env_conf_d` is on.
+cd .. || exit 1
+mkdir -p frag/.mise/conf.d
+printf '[tools]\ntiny = "1.0.0"\n' >frag/.mise/conf.d/mise.prod.toml
+touch frag/.mise/mise.prod.lock
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+assert_contains "MISE_ENV_CONF_D=1 mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1" "the prod environment is not active"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+
+# A short name that means another backend here than there is not guessed at.
+mkdir -p ../backends ../aliased
+printf '[tools]\ndummy = "1.0.0"\ntiny = "1.0.0"\n' >../backends/mise.toml
+touch ../backends/mise.lock
+assert_succeed "mise use --path ../backends/mise.toml tiny@1.1.0"
+assert_contains "cat ../backends/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../backends/mise.lock" "[[tools.dummy]]"
+printf '[tool_alias]\ndummy = "asdf:mise-plugins/mise-tiny"\n' >../aliased/mise.toml
+cd ../aliased || exit 1
+assert_contains "mise use --path ../backends/mise.toml tiny@1.0.0 2>&1" "resolve to other backends here"
+assert_contains "cat ../backends/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+
 # A config below the current directory.
 cd ../project || exit 1
 mkdir sub
@@ -101,6 +125,9 @@ printf '[settings]\nlockfile = false\n' >off/mise.toml
 cd off || exit 1
 assert_contains "mise use --path ../plain/mise.toml tiny@2.0.0 2>&1" "lockfiles are disabled here"
 assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
+# The command names the environment of the file, which `-E` set for this run only.
+touch ../plain/mise.prod.lock
+assert_contains "mise -E prod use --path ../plain/mise.prod.toml tiny@2.0.0 2>&1" "plain -E prod lock"
 # Nothing to say about a project that turns them off too.
 assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
 
@@ -132,3 +159,5 @@ touch taskinc/mise.lock
 cd elsewhere || exit 1
 assert_contains "mise use --path ../taskinc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
 assert_contains "cat ../taskinc/mise.toml" 'tiny = "1.1.0"'
+touch ../taskinc/mise.prod.lock
+assert_contains "mise -E prod use --path ../taskinc/mise.prod.toml tiny@1.1.0 2>&1" "taskinc -E prod lock"

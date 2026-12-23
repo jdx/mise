@@ -97,10 +97,10 @@ use monorepo::{
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
 pub use rebuild::{
-    generate_lockfiles_after_changes, leave_inactive_env_lockfile,
-    rebuild_shims_and_runtime_symlinks, rebuild_shims_and_runtime_symlinks_after_removal,
-    rebuild_shims_and_runtime_symlinks_for_scope, rebuild_shims_and_runtime_symlinks_targeting,
-    saved_configs_elsewhere,
+    generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
+    lock_command, rebuild_shims_and_runtime_symlinks,
+    rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
+    rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
@@ -308,6 +308,16 @@ pub(crate) fn has_config_redactions() -> bool {
 
 pub(crate) fn is_loaded() -> bool {
     _CONFIG.read().unwrap().is_some()
+}
+
+/// Whether mise loads `path` when run from its own config root.
+async fn loads_from_own_root(path: &Path) -> Result<bool> {
+    let path = path.absolutize()?;
+    let root = config_file::config_root::config_root(&path);
+    let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
+    Ok(paths
+        .iter()
+        .any(|loaded| crate::lockfile::same_file_path(loaded, &path)))
 }
 
 impl Config {
@@ -985,15 +995,10 @@ impl Config {
     /// not be loaded here. `None` when mise would not load `path` from there,
     /// such as `other.toml` or the config of an environment that is not active.
     pub async fn seen_from_config(&self, path: &Path) -> Result<Option<Arc<Self>>> {
-        let path = path.absolutize()?;
-        let root = config_file::config_root::config_root(&path);
-        let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
-        if !paths
-            .iter()
-            .any(|loaded| crate::lockfile::same_file_path(loaded, &path))
-        {
+        if !loads_from_own_root(path).await? {
             return Ok(None);
         }
+        let root = config_file::config_root::config_root(&path.absolutize()?);
         self.seen_from_root(&root, None).await.map(Some)
     }
 

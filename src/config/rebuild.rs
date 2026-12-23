@@ -118,26 +118,81 @@ pub async fn saved_configs_elsewhere(config: &Arc<Config>) -> Result<Vec<PathBuf
     Ok(saved.into_iter().unique().collect())
 }
 
+/// The command that updates the lockfile of the config at `path`. It names the
+/// environment of the file, which `-E` may have activated for this run only.
+pub fn lock_command(path: &Path) -> String {
+    let env = lockfile::extract_env_from_config_path(path)
+        .map(|env| format!(" -E {env}"))
+        .unwrap_or_default();
+    format!("mise -C {}{env} lock", display_path(config_root(path)))
+}
+
+/// Whether a tool of `view`, the config as seen from the directory of `path`,
+/// would get another backend here than there. A short name resolves against the
+/// config this command loaded, so a lockfile generated here would record the
+/// wrong one. It is left alone, with a warning.
+pub async fn leave_other_backends_lockfile(
+    config: &Config,
+    view: &Arc<Config>,
+    path: &Path,
+    lockfile_path: &Path,
+) -> Result<bool> {
+    let lockfile = lockfile::Lockfile::read(lockfile_path)?;
+    let requests = view.get_tool_request_set().await?;
+    let differs = requests.tools.iter().any(|(ba, requests)| {
+        let alias = |config: &Config| {
+            (
+                config
+                    .all_aliases
+                    .get(&ba.short)
+                    .and_then(|alias| alias.backend.clone()),
+                config.repo_urls.get(&ba.short).cloned(),
+            )
+        };
+        alias(config) != alias(view)
+            // Such as a backend the registry has since moved the tool from.
+            || requests.iter().any(|request| {
+                lockfile
+                    .locked_backend(&ba.short, Some(&request.version()))
+                    .is_some_and(|locked| locked != request.ba().stored_full())
+            })
+    });
+    if differs {
+        warn!(
+            "not updating {}: its tools resolve to other backends here, run `{}`",
+            display_path(lockfile_path),
+            lock_command(path)
+        );
+    }
+    Ok(differs)
+}
+
 /// Whether `path` belongs to an environment that is not active. Only a run with
 /// it active sees everything its lockfile holds, so that lockfile is left alone,
 /// with a warning when there is one to go stale.
-pub fn leave_inactive_env_lockfile(path: &Path) -> bool {
+///
+/// The name alone does not say: a `conf.d` file loads whatever it is called
+/// unless `env_conf_d` is on.
+pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let Some(env) = lockfile::extract_env_from_config_path(path)
         .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
     else {
-        return false;
+        return Ok(false);
     };
+    if super::loads_from_own_root(path).await? {
+        return Ok(false);
+    }
     let root = config_root(path);
     let monorepo_root = monorepo_lockfile_root_from_dir(&root);
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
     if lockfile_path.exists() {
         warn!(
-            "not updating {}: the {env} environment is not active, run `mise -C {} -E {env} lock`",
+            "not updating {}: the {env} environment is not active, run `{}`",
             display_path(&lockfile_path),
-            display_path(&root)
+            lock_command(path)
         );
     }
-    true
+    Ok(true)
 }
 
 /// `lockfile = false` here turns off reading lockfiles for the whole run, so
@@ -145,10 +200,12 @@ pub fn leave_inactive_env_lockfile(path: &Path) -> bool {
 /// were left alone, unless that project turns lockfiles off too.
 async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
     for path in saved_configs_elsewhere(config).await? {
-        if leave_inactive_env_lockfile(&path) {
-            continue;
-        }
-        let view = match config.seen_from_config(&path).await {
+        let view = match leave_inactive_env_lockfile(&path).await {
+            Ok(true) => continue,
+            Ok(false) => config.seen_from_config(&path).await,
+            Err(err) => Err(err),
+        };
+        let view = match view {
             Ok(Some(view)) => view,
             Ok(None) => continue,
             Err(err) => {
@@ -163,11 +220,10 @@ async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
             None => lockfile_path.exists(),
         };
         if wanted {
-            let root = config_root(&path);
             warn!(
-                "not updating {}: lockfiles are disabled here, run `mise -C {} lock`",
+                "not updating {}: lockfiles are disabled here, run `{}`",
                 display_path(&lockfile_path),
-                display_path(&root)
+                lock_command(&path)
             );
         }
     }
