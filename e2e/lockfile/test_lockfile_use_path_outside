@@ -247,6 +247,14 @@ rm ../ownceil/mise.toml
 assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0"
 assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.1.0"'
 
+# A ceiling on the project's own folder hides its configs from a run there.
+mkdir -p ../selfceil/app
+printf '[tools]\ntiny = "1.0.0"\n' >../selfceil/app/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../selfceil/app && pwd)" >../selfceil/app/.miserc.toml
+touch ../selfceil/app/mise.lock
+assert_contains "mise use --path ../selfceil/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../selfceil/app/mise.lock" "version"
+
 # An inactive environment's config that a project's ceiling hides loads in neither run.
 printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.prod.toml
 assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.0.0"

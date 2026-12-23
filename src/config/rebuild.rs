@@ -204,14 +204,12 @@ fn lockfile_start_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `starts` and the directories above them, as far as `ceilings` lets discovery walk.
+/// The directories discovery walks from each of `starts`: it and those above it,
+/// up to but not including one of `ceilings`, which may be the start itself.
 fn walked_dirs(starts: &[PathBuf], ceilings: &HashSet<PathBuf>) -> IndexSet<PathBuf> {
     starts
         .iter()
-        .flat_map(|dir| {
-            let walked = file::all_dirs(dir, ceilings).unwrap_or_default();
-            std::iter::once(dir.clone()).chain(walked)
-        })
+        .flat_map(|dir| file::all_dirs(dir, ceilings).unwrap_or_default())
         .collect()
 }
 
