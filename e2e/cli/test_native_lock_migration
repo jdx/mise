@@ -42,6 +42,19 @@ cp repo/web/held.lock repo/web/mise.local.lock
 printf '\n[[tools.node]]\nversion = "22.0.0"\n' >>repo/web/mise.local.lock
 assert_fail_contains "mise --cd repo lock" "cannot migrate native packages from untrusted lockfile"
 mv repo/web/held.lock repo/web/mise.local.lock
+# Nor can a link choose the commits of bootstrap plugins.
+mv repo/web/mise.local.lock repo/web/held.lock
+cat >repo/web/plugins.lock <<'TOML' # schema: skip
+lockfile_version = 8
+
+[[bootstrap-plugins.example]]
+url = "https://example.com/plugin.git"
+commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+TOML
+ln -s plugins.lock repo/web/mise.local.lock
+assert_fail_contains "mise --cd repo lock" "cannot migrate bootstrap plugins from untrusted lockfile"
+unlink repo/web/mise.local.lock
+mv repo/web/held.lock repo/web/mise.local.lock
 assert_succeed "mise --cd repo lock"
 assert_contains "cat repo/mise.lock" "app/project"
 assert_not_contains "cat repo/mise.lock" "app/.config/project"

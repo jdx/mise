@@ -7819,7 +7819,6 @@ dependencies = [
  "calm_io",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "clx",
  "color-eyre",
  "color-print",
  "comfy-table",

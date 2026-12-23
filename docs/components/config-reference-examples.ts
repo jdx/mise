@@ -646,6 +646,28 @@ postgres = "18"
 daemons = "postgres"
 run = "npm run dev"
 `,
+  "tasks.<name>.daemons.name": toml`
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+`,
+  "tasks.<name>.daemons.stop": toml`
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+`,
   "tasks.<name>.secrets": toml`
 [tasks.deploy]
 secrets = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]

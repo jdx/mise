@@ -3467,19 +3467,24 @@ impl<'a> CmdLineRunner<'a> {
             // Use pre_exec to apply Landlock/seccomp in the child process
             // before it execs the target program. This avoids restricting the mise process.
             let sandbox = sandbox.clone();
+            // Read here rather than after fork: it opens and reads the program.
+            let executables =
+                sandbox.launch_executables(&initial_program, self.cmd.as_std().get_current_dir());
+            // the filter also refuses terminal input injection, which every
+            // sandbox needs
+            let filters = if sandbox.restricts_more_than_env() {
+                crate::sandbox::seccomp_build(&sandbox)?
+            } else {
+                Vec::new()
+            };
             unsafe {
                 self.cmd.as_std_mut().pre_exec(move || {
                     if sandbox.needs_landlock() {
-                        crate::sandbox::landlock_apply(&sandbox, &initial_program)
+                        crate::sandbox::landlock_apply(&sandbox, &executables)
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
-                    // the filter also refuses terminal input injection, which every
-                    // sandbox needs
-                    if sandbox.restricts_more_than_env() {
-                        crate::sandbox::seccomp_apply(&sandbox)
-                            .map_err(|e| std::io::Error::other(e.to_string()))?;
-                    }
-                    Ok(())
+                    crate::sandbox::seccomp_install(&filters)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
                 });
             }
         }
