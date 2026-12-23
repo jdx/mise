@@ -607,7 +607,12 @@ async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> 
     if let Some(ruby) = find_metadata_ruby(&mut refused).await? {
         return Ok(ruby);
     }
-    let mut provisioned_refused = false;
+    // A lookup that may not provision, such as a status query, can follow one
+    // that did, so it also asks whether the Ruby mise has is one refused above.
+    let mut provisioned_refused = matches!(
+        crate::host::installed_ruby().await,
+        Ok(Some(ruby)) if refused.contains(&ruby)
+    );
     if provision_ruby {
         // It can be a Ruby already refused above, or one the config points
         // somewhere the sandbox cannot read.
