@@ -372,13 +372,16 @@ fn anchor_include(prefix: &str, body: &str, normalized: String) -> String {
 
 /// Whether an include written as `body` names one place, not a name to match at
 /// any depth: it has a directory part. The `./` that [`expand_upstream_sources`]
-/// puts before a leading `!` or `#` does not count.
+/// puts before a leading `!`, `#`, `\\!` or `\\#` does not count.
 ///
 /// [`expand_upstream_sources`]: crate::task::upstream_sources
 pub(crate) fn names_one_place(body: &str) -> bool {
-    Path::new(body).components().nth(1).is_some()
-        && !body.starts_with("./!")
-        && !body.starts_with("./#")
+    let marked_file = body.strip_prefix("./").is_some_and(|name| {
+        name.strip_prefix('\\')
+            .unwrap_or(name)
+            .starts_with(['!', '#'])
+    });
+    Path::new(body).components().nth(1).is_some() && !marked_file
 }
 
 /// [`normalize_pattern`] for an entry already split into its negation

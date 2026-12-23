@@ -701,10 +701,13 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
 }
 
 /// [`resolve_pattern`] for one brace alternative. `prefix` is the entry's own negation: an
-/// alternative that begins with `!` or `#` names a file.
+/// alternative that begins with `!` or `#` names a file, as does `@gitignore` in an exclusion.
 fn resolve_alternative(task_cwd: &Path, prefix: &str, body: &str) -> Vec<String> {
     let as_is = || {
-        let literal = prefix.is_empty() && (body.starts_with('!') || body.starts_with('#'));
+        // `./` keeps a file's name from reading as a negation, a comment or `!@gitignore`.
+        let literal = (prefix.is_empty()
+            && ["!", "#", "\\!", "\\#"].iter().any(|p| body.starts_with(p)))
+            || is_gitignore_entry(&format!("{prefix}{body}"));
         let dot = if literal { "./" } else { "" };
         format!("{prefix}{dot}{body}")
     };
@@ -815,6 +818,32 @@ mod tests {
             matches("/repo", &selected, &["a/go.mod", "a/src/x", "src/x"]),
             ["a/go.mod", "src/x"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluded_brace_alternative_named_gitignore_is_a_file() {
+        let mut selected = vec!["**".to_string()];
+        selected.extend(resolve_pattern(Path::new("/repo"), "!{@gitignore,other}"));
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(!selected.iter().any(|source| is_gitignore_entry(source)));
+        assert_eq!(
+            matches("/repo", &selected, &["@gitignore", "kept", "other"]),
+            ["kept"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_brace_alternative_stays_in_the_task_directory() {
+        let selected = resolve_pattern(Path::new("/repo/a"), r"{\!x,other}");
+        let matcher = build_source_matcher(Path::new("/repo"), Path::new("/repo/a"), &selected);
+        assert!(is_source(&matcher, Path::new("/repo/a/!x")));
+        assert!(!is_source(&matcher, Path::new("/repo/b/!x")));
+
+        let selected = resolve_pattern(Path::new("/repo"), r"{\!x,other}");
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(matches("/repo", &selected, &["a/!x"]), ["a/!x"]);
     }
 
     #[test]
