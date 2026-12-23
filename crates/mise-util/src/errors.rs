@@ -13,6 +13,12 @@ pub enum ProcessError {
     TaskInterrupted,
 }
 
+/// A command the stopping run kept from starting while it was still waiting for
+/// its busy executable. Carried inside the spawn's [`std::io::Error`].
+#[derive(Debug, Error)]
+#[error("not started: the run is stopping")]
+pub struct StoppedBeforeStart;
+
 fn render_exit_status(exit_status: &Option<ExitStatus>) -> String {
     if let Some(code) = exit_status.and_then(|s| s.code()) {
         return format!("exit code {code}");
@@ -116,6 +122,14 @@ impl ProcessError {
     #[cfg(not(any(unix, windows)))]
     pub fn is_sigint(_err: &Report) -> bool {
         false
+    }
+
+    /// Whether `err` is a [`StoppedBeforeStart`]. Such a task was cancelled, not
+    /// at fault, like one the run signalled once it was running.
+    pub fn is_stopped_before_start(err: &Report) -> bool {
+        err.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<StoppedBeforeStart>())
     }
 
     pub fn is_task_interrupted_before_start(err: &Report) -> bool {

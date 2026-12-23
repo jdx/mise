@@ -1676,6 +1676,10 @@ async fn a_stopped_wait_for_a_busy_executable_says_so() {
         .execute_async()
         .await
         .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
     let err = format!("{err:?}");
     assert!(err.contains("the run is stopping"), "{err}");
     assert!(!err.contains("Text file busy"), "{err}");

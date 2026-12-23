@@ -2485,11 +2485,12 @@ impl Run {
                 // depending on which process happened to receive the signal
                 // (discussion #9482).
                 //
-                // `TaskInterrupted` still needs it: that variant means mise
-                // abandoned the task before starting it, which only happens
-                // when mise itself was cancelled.
+                // A task mise abandoned before starting it still needs it:
+                // that is only an interruption when mise itself was cancelled.
                 Error::is_sigint(err)
-                    || (ctrlc::is_cancelled() && Error::is_task_interrupted_before_start(err))
+                    || (ctrlc::is_cancelled()
+                        && (Error::is_task_interrupted_before_start(err)
+                            || Error::is_stopped_before_start(err)))
             });
             // Whether this task's failure is collateral damage — a ctrl-c, or
             // an earlier task failing and SIGTERMing its siblings — rather
@@ -2514,12 +2515,14 @@ impl Run {
                     let was_stopping =
                         this.add_failed_task(task.clone(), status) || this.is_interrupted();
                     // A task that exited on its own, or panicked, failed even
-                    // if another failure came first; only one mise killed, or a
-                    // parent whose nested tasks mise stopped, is cancelled.
+                    // if another failure came first; only one mise killed or
+                    // kept from starting, or a parent whose nested tasks mise
+                    // stopped, is cancelled.
                     cancelled |= was_stopping
                         && !this.continue_on_error
                         && !panicked
                         && (Error::is_killed_by_signal(err)
+                            || Error::is_stopped_before_start(err)
                             || Error::is_task_sequence_aborted(err));
                     was_stopping
                 };

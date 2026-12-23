@@ -3366,7 +3366,7 @@ impl<'a> CmdLineRunner<'a> {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
-                "not started: the run is stopping",
+                crate::errors::StoppedBeforeStart,
             ));
         }
         Ok(())

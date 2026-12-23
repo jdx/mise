@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A task still waiting to start, because its file is open for writing, does not
-# start once another task has failed.
+# start once another task has failed, and counts as cancelled rather than failed.
 
 # Only Linux refuses to run a file that is open for writing.
 [[ $(uname -s) == Linux ]] || exit 0
@@ -20,6 +20,8 @@ TOML
 sleep 4 9>>mise-tasks/busy &
 writer=$!
 
-assert_fail "mise run --jobs 2 busy ::: fail" "task failed"
+assert_fail "mise run --report-file report.json --jobs 2 busy ::: fail" "task failed"
 assert_fail "test -e busy-ran"
+assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
+  $'busy cancelled\nfail failed'
 wait "$writer"
