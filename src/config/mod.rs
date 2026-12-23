@@ -1040,6 +1040,11 @@ impl Config {
         self.seen_from(root, files, true).await
     }
 
+    /// Whether this is another directory's config, not the current one's.
+    pub fn is_seen_from_elsewhere(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
     /// The `lockfile` setting of the directory this config is seen from.
     pub fn lockfile_setting(&self) -> Option<bool> {
         match &self.dir_view {

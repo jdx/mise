@@ -96,6 +96,38 @@ out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1)"
 assert_contains "echo '$out'" "the prod environment is not active"
 assert_contains "echo '$out'" "-E prod lock"
 assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Its template sees the project as `cwd`, as a run there would.
+printf 'env_conf_d = {%% if cwd == config_root %%}false{%% else %%}true{%% endif %%}\n' >../frag/.miserc.toml
+assert_succeed "mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "2.0.0"'
+# `env_conf_d` on here but not there: a fragment that loads there is not seen from
+# here, so the lockfile it shares is left alone, whichever config was edited.
+mkdir -p ../differs/.config/mise/conf.d ../confon
+printf '[tools]\ntiny = "1.0.0"\n' >../differs/.config/mise/config.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../differs/.config/mise/conf.d/foo.prod.toml
+touch ../differs/.config/mise/mise.lock
+printf 'env_conf_d = true\n' >../confon/.miserc.toml
+cd ../confon || exit 1
+out="$(mise use --path ../differs/.config/mise/config.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is set differently there"
+assert_not_contains "cat ../differs/.config/mise/mise.lock" "version"
+cd ../elsewhere || exit 1
+assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@2.0.0"
+assert_contains "cat ../differs/.config/mise/mise.lock" "[[tools.dummy]]"
+
+# A task's tool with options needs trust. An edit from outside neither asks for it
+# nor takes it for the user, though `yes` is set.
+mkdir ../tasktrust
+printf '[tools]\ntiny = "1.0.0"\n' >../tasktrust/mise.toml
+printf '[tasks.t]\nrun = "true"\ntools = { dummy = { version = "1.0.0", foo = "bar" } }\n' >../tasktrust/.mise.toml
+touch ../tasktrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  assert_contains "mise use --path ../tasktrust/mise.toml tiny@1.1.0 2>&1" ".mise.toml is not trusted"
+  assert_contains "mise -C ../tasktrust trust --show" "tasktrust: untrusted"
+)
+assert_not_contains "cat ../tasktrust/mise.lock" "version"
 
 # A short name that means another backend here than there is not guessed at.
 mkdir -p ../backends ../aliased
@@ -157,6 +189,28 @@ assert_fail "test -e ../mono/packages/a/mise.lock"
 # So is the root lockfile of an environment that is not active.
 printf '# version: 1\n' >../mono/mise.prod.lock
 assert_contains "mise use --path ../mono/packages/a/mise.prod.toml tiny@1.0.0 2>&1" "mono/mise.prod.lock: the prod environment is not active"
+
+# In a monorepo the environment's own config may be another package's, and it
+# shares the root lockfile with a fragment all the same.
+cd .. || exit 1
+mkdir -p monoenv/packages/a/.mise/conf.d monoenv/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >monoenv/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >monoenv/packages/a/.mise/conf.d/mise.prod.toml
+printf '[tools]\ndummy = "1.0.0"\n' >monoenv/packages/b/mise.prod.toml
+printf '# version: 1\n' >monoenv/mise.prod.lock
+assert_succeed "mise -C monoenv/packages/b -E prod install"
+assert_succeed "mise -C monoenv/packages/a -E prod install"
+assert_contains "cat monoenv/mise.prod.lock" "[[tools.dummy]]"
+cd elsewhere || exit 1
+out="$(mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "monoenv/packages/a -E prod lock"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
+# The command named there updates it and keeps the other package's tools.
+assert_succeed "mise -C ../monoenv/packages/a -E prod lock"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
 
 # `lockfile = false` where you run turns off reading lockfiles, so the other one
 # is left as it is, and mise says so.

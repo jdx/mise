@@ -1,5 +1,5 @@
 use super::config_file::{config_root::config_root, saved_configs};
-use super::monorepo::monorepo_lockfile_root_from_dir;
+use super::monorepo::{monorepo_lockfile_root_from_dir, monorepo_lockfile_sharing_dirs};
 use super::settings::{Settings, SettingsExt};
 use crate::args::BackendArg;
 use crate::file::display_path;
@@ -201,7 +201,7 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let Some(env) = lockfile::extract_env_from_config_path(path)
         .filter(|env| !crate::env::MISE_ENV_WITH_AUTO.contains(env))
     else {
-        return Ok(false);
+        return Ok(leave_differing_conf_d_lockfile(path));
     };
     let root = config_root(path);
     let conf_d = super::discovery::is_conf_d_file(path);
@@ -209,37 +209,75 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let loads_here = super::loads_from_own_root(path).await?;
     let monorepo_root = monorepo_lockfile_root_from_dir(&root);
     let (lockfile_path, _) = lockfile::lockfile_path_for_config(path, monorepo_root.as_deref());
-    let env_config = conf_d
-        .then(|| {
-            super::discovery::config_files_in_dir_for_any_env(&root)
-                .into_iter()
-                .find(|file| {
-                    !super::discovery::is_conf_d_file(file)
-                        && lockfile::extract_env_from_config_path(file).as_ref() == Some(&env)
-                        && lockfile::same_file_path(
-                            &lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0,
-                            &lockfile_path,
-                        )
-                })
-        })
-        .flatten();
-    if loads_here && !on_there && env_config.is_none() {
-        return Ok(false);
+    // In a monorepo that config may belong to the root or to another package.
+    let shared_with_env = conf_d
+        && std::iter::once(root.clone())
+            .chain(monorepo_lockfile_sharing_dirs(&root))
+            .flat_map(|dir| super::discovery::config_files_in_dir_for_any_env(&dir))
+            .any(|file| {
+                !super::discovery::is_conf_d_file(&file)
+                    && lockfile::extract_env_from_config_path(&file).as_ref() == Some(&env)
+                    && lockfile::same_file_path(
+                        &lockfile::lockfile_path_for_config(&file, monorepo_root.as_deref()).0,
+                        &lockfile_path,
+                    )
+            });
+    if loads_here && !on_there && !shared_with_env {
+        return Ok(leave_differing_conf_d_lockfile(path));
     }
     if lockfile_path.exists() {
-        let reason = if conf_d && !on_there && env_config.is_none() {
+        let reason = if conf_d && !on_there && !shared_with_env {
             "`env_conf_d` is on here but not there".to_string()
         } else {
             format!("the {env} environment is not active")
         };
+        // The environment's own config needs it named, whatever `path` does.
+        let command = if shared_with_env {
+            format!("mise -C {} -E {env} lock", display_path(&root))
+        } else {
+            lock_command(path)
+        };
         warn!(
-            "not updating {}: {reason}, run `{}`",
-            display_path(&lockfile_path),
-            // The environment's own config needs it named, whatever `path` does.
-            lock_command(env_config.as_deref().unwrap_or(path))
+            "not updating {}: {reason}, run `{command}`",
+            display_path(&lockfile_path)
         );
     }
     Ok(true)
+}
+
+/// Whether the project of `path` reads its dotted `conf.d` fragments differently
+/// from this run, because `env_conf_d` is set differently there. Seen from here,
+/// a fragment sharing the lockfile would then be missing or extra, whichever
+/// config was edited, so the lockfile is left alone, with a warning.
+fn leave_differing_conf_d_lockfile(path: &Path) -> bool {
+    let root = config_root(path);
+    if crate::env::env_conf_d_in(&root) == crate::env::env_conf_d() {
+        return false;
+    }
+    let monorepo_root = monorepo_lockfile_root_from_dir(&root);
+    let lockfile_of =
+        |file: &Path| lockfile::lockfile_path_for_config(file, monorepo_root.as_deref()).0;
+    let lockfile_path = lockfile_of(path);
+    let differs = std::iter::once(root.clone())
+        .chain(monorepo_lockfile_sharing_dirs(&root))
+        .cartesian_product([".config/mise", "mise", ".mise"])
+        .flat_map(|(dir, config_dir)| {
+            super::discovery::config_glob(&dir, &format!("{config_dir}/conf.d/*.toml"))
+        })
+        .any(|file| {
+            // A fragment of an active environment loads either way.
+            super::discovery::conf_d_file_environment(&file)
+                .is_some_and(|(env, _)| !crate::env::MISE_ENV_WITH_AUTO.iter().any(|e| e == env))
+                && lockfile::same_file_path(&lockfile_of(&file), &lockfile_path)
+        });
+    if differs && lockfile_path.exists() {
+        warn!(
+            "not updating {}: `env_conf_d` is set differently there, run `mise lock` in {}",
+            display_path(&lockfile_path),
+            display_path(&root)
+        );
+    }
+    differs
 }
 
 /// `lockfile = false` here turns off reading lockfiles for the whole run, so

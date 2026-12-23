@@ -338,7 +338,7 @@ impl Lock {
         }
         // Tool stubs that read their entries from this lockfile, as `mise
         // lock` locks them: no config file declares them.
-        for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths, None)? {
+        for (path, stub) in super::live_tool_stubs(config, lockfile_path, config_paths, None)? {
             let skip = |err: eyre::Report| {
                 warn!(
                     "skipping tool stub {}: not a valid tool stub",
