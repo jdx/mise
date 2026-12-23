@@ -33,13 +33,21 @@ struct Files {
     used: &'static str,
     /// The line of `memory.stat` with the page cache that the kernel can drop.
     cache: &'static str,
+    /// A file that tells the root of all groups from the others, and whether it
+    /// is the root that has it.
+    root: (&'static str, bool),
 }
+
+/// Version 1 writes no limit as the largest number of whole pages. Nothing has
+/// this much memory.
+const UNLIMITED: u64 = 1 << 60;
 
 const V1: Files = Files {
     always: "memory.limit_in_bytes",
     limit: "memory.limit_in_bytes",
     used: "memory.usage_in_bytes",
     cache: "total_inactive_file ",
+    root: ("release_agent", true),
 };
 
 const V2: Files = Files {
@@ -47,6 +55,7 @@ const V2: Files = Files {
     limit: "memory.max",
     used: "memory.current",
     cache: "inactive_file ",
+    root: ("cgroup.type", false),
 };
 
 /// How much of `system` the cgroups in `groups`, from `/proc/self/cgroup`,
@@ -78,8 +87,18 @@ fn within(
     let (point, group) = locate(mounts, path, v1.is_some())?;
     // Without this, a group that is not there would seem to have no limit.
     read(&group.join(files.always)).ok()?;
-    let left = left(files, &point, &group, read).ok()?;
-    Some(left.map_or(system, |left| left.min(system)))
+    match left(files, &point, &group, &read).ok()? {
+        Some(left) => Some(left.min(system)),
+        // A container may hide a parent group, whose limit still applies.
+        None => is_root(files, &point, &read).then_some(system),
+    }
+}
+
+/// Whether `point` shows the root of all groups, which has no parents. The
+/// mount's own root does not tell, as a cgroup namespace shows it as `/`.
+fn is_root(files: &Files, point: &Path, read: impl Fn(&Path) -> io::Result<String>) -> bool {
+    let (name, on_root) = files.root;
+    present(read(&point.join(name))).is_ok_and(|file| file.is_some() == on_root)
 }
 
 /// The visible mount point of the hierarchy that limits memory, and the
@@ -125,17 +144,18 @@ fn left(
     let mut least = None;
     for dir in group.ancestors().take_while(|dir| dir.starts_with(point)) {
         let file = |name: &str| read(&dir.join(name));
-        // Version 2 writes no limit as `max`, version 1 as a huge number.
-        if let Some(limit) = present(file(files.limit))?
-            && limit.trim() != "max"
-        {
+        let limit = match present(file(files.limit))? {
+            Some(limit) if limit.trim() != "max" => number(&limit)?,
+            _ => continue,
+        };
+        if limit < UNLIMITED {
             let used = number(&file(files.used)?)?;
             // Without this, less counts as available.
             let cache = file("memory.stat").ok().and_then(|stat| {
                 let line = stat.lines().find_map(|l| l.strip_prefix(files.cache))?;
                 number(line).ok()
             });
-            let left = number(&limit)?.saturating_sub(used.saturating_sub(cache.unwrap_or(0)));
+            let left = limit.saturating_sub(used.saturating_sub(cache.unwrap_or(0)));
             least = Some(least.map_or(left, |least: u64| least.min(left)));
         }
     }
@@ -205,6 +225,7 @@ mod tests {
         let unlimited = files(&[
             ("memory/memory.limit_in_bytes", "9223372036854771712"),
             ("memory/memory.usage_in_bytes", "700"),
+            ("memory/release_agent", ""),
         ]);
         assert_eq!(within(9000, groups, V1_MOUNT, &unlimited), Some(9000));
         // There is a limit, but nothing says what it is.
@@ -240,6 +261,42 @@ mod tests {
             within(9000, "4:memory:/docker/id/child\n", V1_MOUNT, files(&v1)),
             None
         );
+    }
+
+    #[test]
+    fn a_hidden_parent_may_have_a_limit() {
+        // The root of all groups has no `cgroup.type`.
+        let group = [
+            ("cgroup.controllers", "memory"),
+            ("cgroup.type", "domain"),
+            ("memory.max", "max"),
+            ("a/cgroup.controllers", "memory"),
+            ("a/memory.max", "max"),
+        ];
+        let own = br"30 20 0:26 /docker/id /sys/fs/cgroup ro - cgroup2 cgroup2 rw";
+        for (path, mount) in [
+            // In a cgroup namespace, a container's group looks like the root.
+            ("0::/", V2_MOUNT),
+            ("0::/a", V2_MOUNT),
+            ("0::/docker/id", &own[..]),
+        ] {
+            assert_eq!(within(9000, path, mount, files(&group)), None, "{path}");
+            // A limit that shows is the container's share.
+            let mut limited = group.to_vec();
+            limited[2].1 = "1000";
+            limited.push(("memory.current", "300"));
+            assert_eq!(within(9000, path, mount, files(&limited)), Some(700));
+        }
+        let denied = [("cgroup.controllers", "memory"), ("cgroup.type", DENIED)];
+        assert_eq!(within(9000, "0::/", V2_MOUNT, files(&denied)), None);
+
+        // In version 1, only the root of all groups has `release_agent`.
+        let v1 = [
+            ("memory/memory.limit_in_bytes", "9223372036854771712"),
+            ("memory/memory.usage_in_bytes", "700"),
+        ];
+        let groups = "4:memory:/docker/id\n";
+        assert_eq!(within(9000, groups, V1_MOUNT, files(&v1)), None);
     }
 
     #[test]
