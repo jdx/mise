@@ -408,11 +408,13 @@ impl Use {
         // version alone. Its alias options were for installing it: copying them
         // could put one file's settings or credentials into another.
         // The loaded request set also holds the arguments, so ask the files.
-        let mut listed = std::collections::HashSet::new();
-        for file in config.config_files.values().chain([&cf]) {
-            let tools = file.to_tool_request_set()?.tools;
-            listed.extend(tools.into_keys().map(|ba| ba.short.clone()));
-        }
+        // Declared names render no templates.
+        let listed: std::collections::HashSet<_> = config
+            .config_files
+            .values()
+            .chain([&cf])
+            .flat_map(|file| file.declared_tool_names())
+            .collect();
         let version_only: std::collections::HashSet<_> = self
             .tools
             .iter()
