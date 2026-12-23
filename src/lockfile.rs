@@ -5778,9 +5778,15 @@ fn merge_legacy_lockfile_if_present(
     lockfile_path: &Path,
     legacy_path: &Path,
     primary_exists: bool,
+    trusted: &impl Fn(&Path) -> bool,
 ) -> Result<()> {
     match read_parsed_lockfile(legacy_path) {
-        Ok(legacy) => {
+        Ok(mut legacy) => {
+            // A trusted shared lockfile must not lend its trust to the commits
+            // a legacy one pins plugins to.
+            if !legacy.bootstrap_plugins.is_empty() && !trusted(legacy_path) {
+                Arc::make_mut(&mut legacy).bootstrap_plugins.clear();
+            }
             // Stub references are relative to their lockfile, so rebase them.
             let stubs = live_tool_stub_paths(&legacy, legacy_path);
             // The parsed files are shared with the cache; only a lockfile
@@ -8512,6 +8518,7 @@ impl Lockfile {
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
         self.native_packages.clear();
+        self.bootstrap_plugins.clear();
     }
 }
 
@@ -8962,11 +8969,12 @@ pub(crate) fn read_lockfile_with_task_view(
 /// lockfile. Unless `trusted` says so, it is reduced to what a lockfile may
 /// decide before its config is trusted ([`Lockfile::drop_what_needs_trust`]).
 /// `trusted` is only asked on a cache miss: it costs a scan of the config
-/// paths, and lookups ask for the same lockfile once per tool.
+/// paths, and lookups ask for the same lockfile once per tool. A legacy file's
+/// plugin pins need it to be trusted itself.
 fn read_lockfile_at(
     lockfile_path: PathBuf,
     legacy_path: Option<PathBuf>,
-    trusted: impl FnOnce(&Path) -> bool,
+    trusted: impl Fn(&Path) -> bool,
 ) -> Arc<Lockfile> {
     let cache_key: Vec<PathBuf> = std::iter::once(lockfile_path.clone())
         .chain(legacy_path.iter().cloned())
@@ -8989,6 +8997,7 @@ fn read_lockfile_at(
             &lockfile_path,
             legacy_path,
             primary_exists,
+            &trusted,
         )
     {
         warn!(
@@ -10638,5 +10647,36 @@ mod migration_cleanup_tests {
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&first).unwrap(), "original");
         assert_eq!(fs::read_to_string(&second).unwrap(), "other");
+    }
+}
+
+#[cfg(test)]
+mod legacy_plugin_pin_tests {
+    use super::*;
+
+    #[test]
+    fn an_untrusted_legacy_lockfile_pins_no_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        for (subdir, legacy_trusted) in [("trusted", true), ("untrusted", false)] {
+            let dir = dir.path().join(subdir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let primary = dir.join("primary.lock");
+            let legacy = dir.join("legacy.lock");
+            std::fs::write(&primary, "").unwrap();
+            let pin = r#"
+[[bootstrap-plugins.pinned]]
+url = "https://example.com/p.git#v1"
+commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
+"#;
+            let text = format!("lockfile_version = {BOOTSTRAP_PLUGINS_LOCKFILE_VERSION}\n{pin}");
+            std::fs::write(&legacy, text).unwrap();
+            let lockfile = read_lockfile_at(primary, Some(legacy), |path| {
+                legacy_trusted || path.ends_with("primary.lock")
+            });
+            let pinned = lockfile
+                .locked_plugin("pinned", "https://example.com/p.git#v1")
+                .is_some();
+            assert_eq!(pinned, legacy_trusted);
+        }
     }
 }

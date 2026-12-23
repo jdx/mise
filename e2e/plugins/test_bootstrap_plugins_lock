@@ -103,6 +103,8 @@ rm -rf "$plugin"
 echo 'not toml [' >mise.lock
 assert_fail "mise bootstrap plugins apply" "failed to read"
 assert_fail "test -e '$plugin'"
+# Status says why it can't compare against a locked commit.
+assert_contains "mise bootstrap plugins status 2>&1" "failed to read"
 
 # A linked local plugin says nothing about the configured repository.
 rm mise.lock

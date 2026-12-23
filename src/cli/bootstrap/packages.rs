@@ -11,6 +11,7 @@ use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
+use crate::lockfile;
 use crate::plugins::bootstrap_lock::PluginPin;
 use crate::plugins::{
     PluginDrift, PluginTable, PluginType, SetAsidePlugin, check_manifest, lock_plugin,
@@ -173,6 +174,7 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
         let full = format!("package:{name}");
         let pin = PluginPin::new(config, &name, &url, &path)?;
         // A locked entry installs its commit, not wherever its tag is now.
+        let pin_url = url.clone();
         let source = match &pin {
             Some(pin) => pin.install_source()?,
             None => url,
@@ -190,8 +192,13 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
         }
         if let Some(pin) = pin
             && !dry_run
+            && pin.record(config).await?
         {
-            pin.record(config).await?;
+            // Another process wrote the pin after this one read the lockfile.
+            lockfile::invalidate_caches();
+            if let Some(pin) = PluginPin::new(config, &name, &pin_url, &path)? {
+                reinstall_bootstrap_plugin(config, &name, pin.install_source()?).await?;
+            }
         }
     }
     Ok(())

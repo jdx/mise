@@ -101,14 +101,16 @@ impl PluginPin {
 
     /// Locks the commit of an installed tag that has none yet. Writes what
     /// `[skills]` would: an existing lockfile, or a project's that
-    /// `lockfile = true` asks for, and nothing under `--locked`.
-    pub async fn record(&self, config: &Config) -> Result<()> {
+    /// `lockfile = true` asks for, and nothing under `--locked`. True when
+    /// another process locked a different commit first, so the checkout has
+    /// to be replaced with that one.
+    pub async fn record(&self, config: &Config) -> Result<bool> {
         if self.locked.is_some()
             || Settings::get().locked
             || !(self.lockfile.exists()
                 || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
         {
-            return Ok(());
+            return Ok(false);
         }
         // Projects share a plugin of the same name, so another `apply` may
         // have replaced the checkout since it was installed. Hold the lock the
@@ -123,10 +125,10 @@ impl PluginPin {
         )?
         .is_some()
         {
-            return Ok(());
+            return Ok(false);
         }
         let Some(commit) = self.tagged_commit()? else {
-            return Ok(());
+            return Ok(false);
         };
         // The subprojects of a monorepo share one lockfile, so one of them
         // cannot say which of a name's other entries are stale.
@@ -135,9 +137,11 @@ impl PluginPin {
             url: without_credentials(&self.source),
             commit,
         };
+        let mut superseded = false;
         update_plugins(&self.lockfile, |lockfile| {
             // Another process locked this entry first.
-            if lockfile.locked_plugin(&self.name, &entry.url).is_some() {
+            if let Some(locked) = lockfile.locked_plugin(&self.name, &entry.url) {
+                superseded = !locked.commit.eq_ignore_ascii_case(&entry.commit);
                 return;
             }
             if !shared {
@@ -145,7 +149,7 @@ impl PluginPin {
             }
             lockfile.lock_plugin(&self.name, entry);
         })?;
-        Ok(())
+        Ok(superseded)
     }
 
     /// The installed commit, if it is checked out from the tag the entry names.
