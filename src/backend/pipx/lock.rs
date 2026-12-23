@@ -1253,7 +1253,7 @@ impl std::error::Error for InconsistentPythonMetadata {}
 
 /// The `pypi.registry_url` setting, PyPI unless set: the index every tool without its own
 /// `registry_url` uses.
-fn global_registry_url() -> String {
+pub(super) fn global_registry_url() -> String {
     Settings::get()
         .pypi
         .registry_url
