@@ -36,7 +36,9 @@ if [ -n "${ALPINE_GITLAB_SSH_KEY:-}" ]; then
 	echo "$ALPINE_GITLAB_SSH_KEY" >/home/packager/.ssh/gitlab_alpine
 	set -x
 	chmod 600 /home/packager/.ssh/gitlab_alpine
-	echo "gitlab.alpinelinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA3AxnPM+Cquq/2QXWWmuHdgmfMIU+v/7kV/k3p+KpBd" >/home/packager/.ssh/known_hosts
+	# Published with its fingerprint at
+	# https://alpinelinux.org/posts/gitlab-reopened-after-security-incident/
+	echo "gitlab.alpinelinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK4/XEEdwtUWR6lvyC9XfefskSmWuvxeUK6byjxSAzsa" >/home/packager/.ssh/known_hosts
 	export GIT_SSH_COMMAND="ssh -i /home/packager/.ssh/gitlab_alpine -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/packager/.ssh/known_hosts -o StrictHostKeyChecking=yes"
 	git remote add jdxcode "git@gitlab.alpinelinux.org:jdxcode/aports.git"
 else
