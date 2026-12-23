@@ -3,7 +3,7 @@ use crate::config::{Config, Settings};
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_helpers::canonicalize_path;
 use crate::task::{Deps, Task};
-use crate::toolset::{InstallOptions, ToolSource, ToolVersion, Toolset};
+use crate::toolset::{InstallOptions, ToolRequest, ToolSource, ToolVersion, Toolset, lock_query};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::HashSet;
@@ -128,7 +128,7 @@ impl<'a> TaskToolInstaller<'a> {
         &self,
         config: &Arc<Config>,
         tasks: impl IntoIterator<Item = &'t Task>,
-    ) -> Result<Vec<crate::toolset::ToolRequest>> {
+    ) -> Result<Vec<ToolRequest>> {
         let tasks = tasks.into_iter().collect::<Vec<_>>();
         let mut requests = vec![];
         let mut seen_config_roots = HashSet::new();
@@ -145,8 +145,9 @@ impl<'a> TaskToolInstaller<'a> {
                 && let Some(view) =
                     Box::pin(TaskContextBuilder::environment_view(config, task, &dir)).await?
             {
-                expand_environment_aliases(config, &view, &mut task_requests)?;
+                // pin first: an entry may be recorded for the alias itself
                 pin_to_environment_lockfiles(&view, &mut task_requests)?;
+                expand_environment_aliases(config, &view, &mut task_requests)?;
             }
             requests.extend(task_requests);
 
@@ -197,11 +198,11 @@ impl<'a> TaskToolInstaller<'a> {
         config: &Arc<Config>,
         dir: &Path,
         task: &Task,
-    ) -> Result<Vec<crate::toolset::ToolRequest>> {
+    ) -> Result<Vec<ToolRequest>> {
         let task_name = &task.name;
         let task_config_files = TaskContextBuilder::load_hierarchy(config, task, dir).await?;
 
-        let mut tool_requests: Vec<crate::toolset::ToolRequest> = vec![];
+        let mut tool_requests: Vec<ToolRequest> = vec![];
         let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for (source, cf) in task_config_files.iter() {
@@ -284,7 +285,7 @@ impl<'a> TaskToolInstaller<'a> {
         &self,
         config: &Arc<Config>,
         all_tools: Vec<ToolArg>,
-        all_tool_requests: Vec<crate::toolset::ToolRequest>,
+        all_tool_requests: Vec<ToolRequest>,
     ) -> Result<Toolset> {
         let source = ToolSource::Argument;
         let mut ts = Toolset::new(source.clone());
@@ -348,10 +349,10 @@ impl<'a> TaskToolInstaller<'a> {
 fn expand_environment_aliases(
     config: &Config,
     view: &Config,
-    requests: &mut [crate::toolset::ToolRequest],
+    requests: &mut [ToolRequest],
 ) -> Result<()> {
     for request in requests {
-        if let crate::toolset::ToolRequest::Version {
+        if let ToolRequest::Version {
             backend, version, ..
         } = request
         {
@@ -368,15 +369,49 @@ fn expand_environment_aliases(
 
 /// A task's own `tools` name no config file, so they would be locked by the lockfiles of the
 /// config installing them. Take the version the lockfiles of the task's `mise_env` pin.
-fn pin_to_environment_lockfiles(
-    view: &Config,
-    requests: &mut [crate::toolset::ToolRequest],
-) -> Result<()> {
+fn pin_to_environment_lockfiles(view: &Config, requests: &mut [ToolRequest]) -> Result<()> {
     for request in requests {
-        if let Some(locked) = request.lockfile_resolve(view)?
-            && let crate::toolset::ToolRequest::Version { version, .. } = request
+        let mut locked = request.lockfile_resolve(view)?;
+        // as resolution does, look again for what an alias means
+        if locked.is_none()
+            && let ToolRequest::Version {
+                backend, version, ..
+            } = request
+            && let Some(alias) = view.resolve_static_alias(&backend.backend()?, version)?
         {
-            *version = locked.version;
+            let (query, prefix_boundary) = lock_query(&alias);
+            locked = request.lockfile_resolve_with_prefix(view, query, prefix_boundary, false)?;
+        }
+        let Some(locked) = locked else {
+            continue;
+        };
+        match request {
+            ToolRequest::Version { version, .. } => *version = locked.version,
+            // a selector names no version itself, so the pin replaces it
+            ToolRequest::Prefix {
+                backend,
+                options,
+                source,
+                lockfile_scope,
+                ..
+            }
+            | ToolRequest::Sub {
+                backend,
+                options,
+                source,
+                lockfile_scope,
+                ..
+            } => {
+                *request = ToolRequest::Version {
+                    backend: backend.clone(),
+                    version: locked.version,
+                    options: options.clone(),
+                    source: source.clone(),
+                    lockfile_scope: lockfile_scope.clone(),
+                };
+            }
+            // a ref, a path and `system` are locked as written
+            ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => {}
         }
     }
     Ok(())

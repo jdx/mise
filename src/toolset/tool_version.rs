@@ -2073,7 +2073,7 @@ impl ResolveOptions {
 /// The lockfile query for what an alias expanded to: a `prefix:` selector
 /// matches the bare prefix on a separator boundary, since the lockfile
 /// stores concrete versions (#5781).
-fn lock_query(version: &str) -> (&str, bool) {
+pub(crate) fn lock_query(version: &str) -> (&str, bool) {
     match version.strip_prefix("prefix:") {
         Some(prefix) => (prefix, true),
         None => (version, false),

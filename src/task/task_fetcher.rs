@@ -336,6 +336,12 @@ impl TaskFetcher {
                 remote.name.clone_from(&original.name);
                 remote.display_name.clone_from(&original.display_name);
 
+                // Rendering evaluates the environment `mise_env` selects, so the TOML
+                // task's selection has to be in place before it, not only after the merge.
+                if original.mise_env.is_some() {
+                    remote.mise_env.clone_from(&original.mise_env);
+                }
+
                 // Before rendering, matching where the local file-task loader resolves it: a
                 // template can contribute `env`, `vars`, and `dir`, which the render reads.
                 crate::config::resolve_template_for_late_task(config, &mut remote)?;
