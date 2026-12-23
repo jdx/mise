@@ -506,7 +506,15 @@ impl Toolset {
             });
         }
 
-        // Compute fresh
+        Ok(self.env_split_with_tool_assignments(config).await?.0)
+    }
+
+    /// `env_with_path_and_split` computed fresh, which can also name what the `tools = true`
+    /// directives assigned, whatever the values. The env cache does not keep those names.
+    pub(crate) async fn env_split_with_tool_assignments(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(SplitEnv, BTreeSet<String>)> {
         let (mut env, env_results) = self.final_env(config).await?;
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
@@ -538,14 +546,16 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok(SplitEnv {
+        let assigned = env_results.env.keys().cloned().collect();
+        let split = SplitEnv {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
             watch_files: env_results.watch_files,
-        })
+        };
+        Ok((split, assigned))
     }
 
     /// Try to load environment from cache (returns full CachedEnv)
