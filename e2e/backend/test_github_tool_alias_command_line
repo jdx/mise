@@ -44,3 +44,12 @@ cat <<'EOF' >mise.toml
 tiny = "{{ env.UNSET_VERSION }}"
 EOF
 assert_succeed "mise use -g --dry-run --remove kz"
+
+# Nor does an entry that does not apply here.
+alias_only
+cat <<EOF >>mise.toml
+[tools]
+kz = { version = "2.0.0", os = ["windows"] }
+EOF
+assert_succeed "mise use -e test kz@1.0.0"
+assert_contains "cat mise.test.toml" 'kz = "1.0.0"'
