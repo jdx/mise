@@ -119,21 +119,23 @@ impl DepsInstall {
             }
         };
 
-        if self.explain || self.dry_run {
-            engine
-                .warn_if_skip_if_lacks_tools(&install_config, &ts, |p| {
-                    !skip.iter().any(|id| id == p.id())
-                        && only
-                            .as_ref()
-                            .is_none_or(|only| only.iter().any(|id| id == p.id()))
-                })
-                .await;
-        }
-
         if self.explain {
             // Explaining runs the provider's `skip_if`, so an exclusion must stop it.
             if let Some(id) = self.provider.as_ref().filter(|id| skip.contains(id)) {
                 bail!("cannot explain provider '{id}': it is excluded by --skip");
+            }
+            let asks_skip_if = self
+                .provider
+                .as_deref()
+                .and_then(|id| engine.find_provider(id))
+                .is_some_and(|p| {
+                    p.skip_if().is_some()
+                        && p.applicability() == DepsProviderApplicability::Applicable
+                });
+            if asks_skip_if {
+                engine
+                    .warn_if_skip_if_lacks_tools(&install_config, &ts)
+                    .await;
             }
             let (env, env_remove) = ts.env_with_path_and_removals(&install_config).await?;
             return Self::explain_provider(
@@ -167,6 +169,11 @@ impl DepsInstall {
         };
 
         let result = engine.run(opts).await?;
+        if self.dry_run && result.asked_skip_if {
+            engine
+                .warn_if_skip_if_lacks_tools(&install_config, &ts)
+                .await;
+        }
 
         // Report results
         for step in &result.steps {

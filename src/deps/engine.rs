@@ -186,6 +186,8 @@ pub enum DepsStepResult {
 #[derive(Debug)]
 pub struct DepsResult {
     pub steps: Vec<DepsStepResult>,
+    /// Whether any provider's `skip_if` was run
+    pub asked_skip_if: bool,
 }
 
 /// A deps job ready to be executed
@@ -547,36 +549,9 @@ impl DepsEngine {
     }
 
     /// Dry runs and `--explain` install no tools, but a real run may before it
-    /// asks `skip_if`. Warns when that could change a selected check's answer.
-    pub async fn warn_if_skip_if_lacks_tools(
-        &self,
-        config: &Arc<Config>,
-        ts: &Toolset,
-        selected: impl Fn(&dyn DepsProvider) -> bool,
-    ) {
-        // Inactive providers, and those depending on one, are never asked.
-        let providers = self.list_providers();
-        let mut blocked: HashSet<&str> = providers
-            .iter()
-            .filter(|p| p.applicability() != Applicable)
-            .map(|p| p.id())
-            .collect();
-        loop {
-            let previous_len = blocked.len();
-            for p in &providers {
-                if p.depends().iter().any(|id| blocked.contains(id.as_str())) {
-                    blocked.insert(p.id());
-                }
-            }
-            if blocked.len() == previous_len {
-                break;
-            }
-        }
-        if providers
-            .iter()
-            .any(|p| p.skip_if().is_some() && !blocked.contains(p.id()) && selected(*p))
-            && !ts.list_missing_versions(config).await.is_empty()
-        {
+    /// asks `skip_if`. Call this when a preview asked one.
+    pub async fn warn_if_skip_if_lacks_tools(&self, config: &Arc<Config>, ts: &Toolset) {
+        if !ts.list_missing_versions(config).await.is_empty() {
             warn!(
                 "some tools are not installed, so a skip_if check may answer differently once \
                  they are"
@@ -911,6 +886,7 @@ impl DepsEngine {
 
         // Ask every `skip_if` that is not waiting on a dependency. A fresh answer
         // can free the providers depending on that one to be asked too.
+        let mut asked_skip_if = false;
         loop {
             let pending_ids: HashSet<&str> =
                 pending.iter().map(|(job, _)| job.id.as_str()).collect();
@@ -925,6 +901,7 @@ impl DepsEngine {
             };
             let job = &mut pending[index].0;
             if let Some(check) = job.check.take() {
+                asked_skip_if = true;
                 // Boxed to keep `mise run`, which awaits this, within its stack.
                 let freshness = Box::pin(Self::check_skip_if(
                     &job.id,
@@ -1033,7 +1010,10 @@ impl DepsEngine {
             }
         }
 
-        Ok(DepsResult { steps: results })
+        Ok(DepsResult {
+            steps: results,
+            asked_skip_if,
+        })
     }
 
     /// Simple parallel execution (no dependency ordering)
