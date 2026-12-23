@@ -19,8 +19,8 @@ use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
-use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
+use crate::toolset::outdated_info::{OutdatedInfo, drop_replaced_inactive};
 use crate::toolset::{
     ConfigScope, InstallOptions, NeededVersions, ResolveOptions, ToolRequest, ToolSource,
     ToolVersion, Toolset, ToolsetBuilder, get_versions_needed_by_tracked_configs_excluding_locks,
@@ -959,6 +959,10 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
+        // `--prune` still takes these, since it removes them right away.
+        if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
+        }
         let pin = self.pin || Settings::get().pin;
         // Groups claim tools by the name the config gives them, so two aliases
         // of one backend are two tools here too.
@@ -1205,7 +1209,7 @@ impl Upgrade {
             } else {
                 // The note only reports, and installs nothing, so a missing lazy tool
                 // is left out even when a reported tool depends on it.
-                let bumps = ts
+                let mut bumps = ts
                     .list_outdated_versions_selecting(
                         &config,
                         true,
@@ -1221,6 +1225,9 @@ impl Upgrade {
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
+                if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+                    drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
+                }
                 // With `python = ["3.15", "3.14"]`, 3.15.2 is not news for the
                 // 3.14 entry: another entry of the same tool already uses it.
                 let current = ts.list_current_versions();
