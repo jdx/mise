@@ -12,7 +12,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
 - [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (5 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
-- [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (21 keys). Guide: [Upgrade pull request groups](https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups)
+- [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (22 keys). Guide: [Upgrade pull request groups](https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups)
 
 ## Environment
 
