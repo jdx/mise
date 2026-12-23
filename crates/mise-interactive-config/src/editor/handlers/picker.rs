@@ -105,7 +105,7 @@ impl InteractiveConfig {
 
         // Try to use version selector if we have version info
         if let Some(latest) = self.version_provider.latest_version(tool_name).await {
-            let variants = version_variants(&latest);
+            let variants = self.version_provider.version_choices(tool_name, &latest);
             let mut vs = VersionSelectState::new(
                 tool_name.to_string(),
                 variants.clone(),

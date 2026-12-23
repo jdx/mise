@@ -7,7 +7,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use indoc::formatdoc;
 use mise_interactive_config::{
     BackendInfo, BackendProvider, ConfigResult, InteractiveConfig, ToolInfo, ToolProvider,
-    VERSION_CUSTOM_MARKER, VersionProvider, version_variants,
+    VersionProvider,
 };
 
 use strum::IntoEnumIterator;
@@ -87,6 +87,10 @@ impl VersionProvider for MiseVersionProvider {
         let latest = backend.latest_version(&config, None, None).await.ok()??;
         offerable_version(&ba, latest)
     }
+
+    fn offers(&self, tool: &str, choice: &str) -> bool {
+        is_offerable_choice(&Arc::new(BackendArg::from(tool)), choice)
+    }
 }
 
 /// Keeps a version a backend reported only if the editor can save it into `[tools]` as written.
@@ -108,14 +112,14 @@ fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
         return None;
     }
     validate_installable_version(&version).ok()?;
-    version_variants(&version)
-        .iter()
-        .filter(|choice| *choice != VERSION_CUSTOM_MARKER)
-        .all(|choice| {
-            !config_file::tool_version_requires_trust(&ba.short, choice)
-                && ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok()
-        })
-        .then_some(version)
+    is_offerable_choice(ba, &version).then_some(version)
+}
+
+/// Whether the editor may offer `choice`, a version or a prefix it cuts from one. A prefix can
+/// need trust where the version does not: `20260901.1` is a tag, `20260901` may be a commit id.
+fn is_offerable_choice(ba: &Arc<BackendArg>, choice: &str) -> bool {
+    !config_file::tool_version_requires_trust(&ba.short, choice)
+        && ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok()
 }
 
 /// Keeps a version read from a file such as `.nvmrc` only if it holds no template syntax or
@@ -594,6 +598,7 @@ fn extract_version(tool: &str, path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mise_interactive_config::VERSION_CUSTOM_MARKER;
 
     #[cfg(unix)]
     #[test]
@@ -666,6 +671,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_version_that_needs_trust_is_left_out_of_the_choices() {
+        let provider = MiseVersionProvider {
+            path: PathBuf::from("mise.toml"),
+        };
+        let git = "npm:github:o/r";
+        let ba = Arc::new(BackendArg::from(git));
+        assert!(offerable_version(&ba, "20260901.1".to_string()).is_some());
+        assert_eq!(
+            provider.version_choices(git, "20260901.1"),
+            ["latest", "20260901.1", VERSION_CUSTOM_MARKER]
+        );
+        assert_eq!(
+            provider.version_choices("dummy", "20260901.1"),
+            ["latest", "20260901", "20260901.1", VERSION_CUSTOM_MARKER]
+        );
+    }
+
+    #[test]
     fn offerable_version_keeps_a_plain_version() {
         let ba = Arc::new(BackendArg::from("dummy"));
         for v in [
@@ -712,8 +735,6 @@ mod tests {
         }
         let ba = Arc::new(BackendArg::from("npm:github:o/r"));
         assert_eq!(offerable_version(&ba, "5a457dc2a9".to_string()), None);
-        // the editor offers `20260901` as well, which can be a commit id
-        assert_eq!(offerable_version(&ba, "20260901.1".to_string()), None);
         assert!(offerable_version(&ba, "v1.2.0".to_string()).is_some());
     }
 

@@ -20,8 +20,7 @@ const MIN_COMMIT_ID_LEN: usize = 4;
 /// [`ToolRequest::ensure_trusted_git_ref`]: crate::toolset::ToolRequest::ensure_trusted_git_ref
 pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
     // The version first: it needs no lookup, and few versions pass.
-    may_be_unpublished_commit(version)
-        && (is_git_source(tool) || sources_named(tool).iter().any(|full| is_git_source(full)))
+    may_be_unpublished_commit(version) && sources_named(tool).iter().any(|full| is_git_source(full))
 }
 
 /// Whether the tool key itself holds such a ref, which is installed for the version `latest`:
@@ -48,8 +47,8 @@ pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
         })
 }
 
-/// The backends that the name `tool` may lead to: the one the user's environment selects, which
-/// hides the others, or those that aliases and installs give it.
+/// The backends that `tool` may lead to: the one the user's environment selects, which hides the
+/// others, or the one it spells out and those that aliases and installs give it.
 fn sources_named(tool: &str) -> Vec<String> {
     let short = crate::backend::unalias_backend(tool.trim());
     if let Some(selected) = crate::args::env_backend_override(&short) {
@@ -58,9 +57,10 @@ fn sources_named(tool: &str) -> Vec<String> {
     let alias = crate::config::is_loaded()
         .then(crate::config::Config::get_)
         .and_then(|config| config.aliased_backend(&short).map(str::to_string));
-    [alias, crate::toolset::install_state::get_tool_full(&short)]
-        .into_iter()
-        .flatten()
+    let installed = crate::toolset::install_state::get_tool_full(&short);
+    std::iter::once(short.into_owned())
+        .chain(alias)
+        .chain(installed)
         .collect()
 }
 
@@ -178,6 +178,19 @@ mod tests {
         ] {
             assert!(!names_unpublished_commit(tool, COMMIT), "{tool}");
         }
+    }
+
+    #[test]
+    fn a_backend_from_the_environment_replaces_the_one_the_key_names() {
+        let tool = "npm:github:o/git-refs-override";
+        assert!(names_unpublished_commit(tool, COMMIT));
+        crate::env::set_var(
+            "MISE_BACKENDS_NPM_GITHUB_O_GIT_REFS_OVERRIDE",
+            "npm:prettier",
+        );
+        assert!(!names_unpublished_commit(tool, COMMIT));
+        crate::env::remove_var("MISE_BACKENDS_NPM_GITHUB_O_GIT_REFS_OVERRIDE");
+        assert!(names_unpublished_commit(tool, COMMIT));
     }
 
     #[test]
