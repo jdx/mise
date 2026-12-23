@@ -1,8 +1,9 @@
 //! Transfer a pinned repository without copying its configuration or credentials.
 use eyre::{Context, Result, bail};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 #[derive(Debug)]
@@ -26,12 +27,79 @@ pub struct InstallOptions {
     pub require_branch: bool,
 }
 
+/// What git said about a failed command, for the end of an error message.
+/// `validate_origin` keeps credentials out of the origin itself, but
+/// `url.<base>.insteadOf` can put them back into the URL git prints. Git prints
+/// that URL raw, so a space or a quote does not end it: each line is redacted
+/// as one URL, which drops the rest of a line that has a credential in a query.
+/// Control characters are escaped because a remote can send its own messages.
+fn git_failure(output: &Output) -> String {
+    git_failure_in_env(output, std::env::vars_os())
+}
+
+fn git_failure_in_env(
+    output: &Output,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> String {
+    match broken_git_config_var(vars) {
+        // git refuses to run and prints the key, which can be a URL whose
+        // credential the line break splits, so no line of it is a whole URL.
+        Some(name) => format!(
+            "{}\ngit's message is hidden because {name} contains a line break",
+            output.status
+        ),
+        None => git_failure_message(output),
+    }
+}
+
+/// The name of a variable that gives git a config key and holds a line break.
+/// git reads `GIT_CONFIG_KEY_<n>` only for an `n` below `GIT_CONFIG_COUNT`.
+/// `GIT_CONFIG_PARAMETERS`, which `git -c` sets, holds values too. A line break
+/// in one of those is valid, but telling them apart takes git's own parser.
+fn broken_git_config_var(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Option<String> {
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?.to_ascii_uppercase();
+            Some((name, value.to_string_lossy().into_owned()))
+        })
+        .collect();
+    let count = vars
+        .iter()
+        .find(|(name, _)| name == "GIT_CONFIG_COUNT")
+        .and_then(|(_, count)| count.trim_start().parse::<u32>().ok())
+        .unwrap_or(0);
+    vars.into_iter().find_map(|(name, value)| {
+        let holds_key = name == "GIT_CONFIG_PARAMETERS"
+            || name
+                .strip_prefix("GIT_CONFIG_KEY_")
+                .and_then(|index| index.parse::<u32>().ok())
+                .is_some_and(|index| index < count);
+        (holds_key && value.contains(['\n', '\r'])).then_some(name)
+    })
+}
+
+fn git_failure_message(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = mise_util::redactions::redact_output_by_line(stderr.trim())
+        .split(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .map(mise_util::style::escape_controls)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if stderr.is_empty() {
+        output.status.to_string()
+    } else {
+        format!("{}\n{stderr}", output.status)
+    }
+}
+
 fn git(path: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     mise_util::git::sanitize_git_command(&mut command);
     let output = command.arg("-C").arg(path).args(args).output()?;
     if !output.status.success() {
-        bail!("repository operation failed ({})", output.status);
+        bail!("repository operation failed: {}", git_failure(&output));
     }
     Ok(String::from_utf8(output.stdout)?
         .trim_end_matches('\n')
@@ -47,7 +115,7 @@ async fn git_async(path: &Path, args: &[&str]) -> Result<String> {
         .output()
         .await?;
     if !output.status.success() {
-        bail!("repository operation failed ({})", output.status);
+        bail!("repository operation failed: {}", git_failure(&output));
     }
     Ok(String::from_utf8(output.stdout)?
         .trim_end_matches('\n')
@@ -116,7 +184,10 @@ impl Source {
             .output()
             .await?;
         if !output.status.success() {
-            bail!("could not fetch setup repository using local Git authentication");
+            bail!(
+                "could not fetch setup repository using local Git authentication: {}",
+                git_failure(&output)
+            );
         }
         if let Some(branch) = &branch {
             // the clone has every branch of origin; without a checkout, HEAD
@@ -180,7 +251,10 @@ pub fn history_branch(bundle: &Path, revision: &str) -> Result<Option<String>> {
         .arg(&checkout)
         .output()?;
     if !output.status.success() {
-        bail!("invalid transferred repository bundle");
+        bail!(
+            "invalid transferred repository bundle: {}",
+            git_failure(&output)
+        );
     }
     let marker = format!("{revision}:.mise-history/format.toml");
     if git(&checkout, &["cat-file", "-e", &marker]).is_err() {
@@ -245,7 +319,10 @@ fn install_at(
         .arg(&checkout)
         .output()?;
     if !output.status.success() {
-        bail!("invalid transferred repository bundle");
+        bail!(
+            "invalid transferred repository bundle: {}",
+            git_failure(&output)
+        );
     }
     if git(&checkout, &["rev-parse", "HEAD"])? != revision {
         bail!("transferred revision mismatch");
@@ -476,6 +553,97 @@ mod tests {
             },
             dest,
         )
+    }
+    #[test]
+    fn git_failures_hide_a_config_key_split_by_a_line_break() {
+        let failure = |count: &str, name: &str, value: &str| {
+            // what git prints for a key that holds a line break
+            let output = Output {
+                status: Default::default(),
+                stdout: vec![],
+                stderr: format!("error: invalid key (newline): {value}\nfatal: bye\n").into(),
+            };
+            let vars = [("GIT_CONFIG_COUNT", count), (name, value)];
+            git_failure_in_env(&output, vars.map(|(k, v)| (k.into(), v.into())))
+        };
+        for newline in ["\n", "\r", "\r\n"] {
+            let key = format!("url.https://u:TOP{newline}SECRET@host/.insteadOf");
+            for (count, name, value) in [
+                ("1", "GIT_CONFIG_KEY_0", key.clone()),
+                ("13", "GIT_CONFIG_KEY_12", key.clone()),
+                ("", "GIT_CONFIG_PARAMETERS", format!("'{key}'='https://x/'")),
+            ] {
+                let message = failure(count, name, &value);
+                assert!(message.contains(name), "{message}");
+                assert!(!message.contains("TOP"), "{message}");
+                assert!(!message.contains("SECRET"), "{message}");
+            }
+        }
+        // Any other variable leaves git's message in place, as does a key that
+        // git does not read.
+        for (count, name, value) in [
+            ("1", "GIT_CONFIG_KEY_0", "url.https://host/.insteadOf"),
+            ("1", "GIT_CONFIG_KEY_1", "two\nlines"),
+            ("", "GIT_CONFIG_KEY_0", "two\nlines"),
+            ("1", "GIT_CONFIG_PARAMETERS", "'a.b'='c'"),
+            ("1", "GIT_CONFIG_VALUE_0", "two\nlines"),
+            ("1", "OTHER", "two\nlines"),
+        ] {
+            let message = failure(count, name, value);
+            assert!(message.ends_with("\nfatal: bye"), "{message}");
+        }
+    }
+
+    #[test]
+    fn git_failures_say_why_without_url_credentials() {
+        let failure = |stderr: &str| {
+            git_failure_message(&Output {
+                status: Default::default(),
+                stdout: vec![],
+                stderr: stderr.into(),
+            })
+        };
+        // a URL rewritten by `url.<base>.insteadOf` carries the user's token
+        let message = failure(
+            "fatal: unable to access 'https://user:hunter2@example.invalid/r.git': timed out\n",
+        );
+        assert!(message.contains("unable to access"), "{message}");
+        assert!(message.contains("example.invalid/r.git"), "{message}");
+        assert!(message.ends_with("timed out"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
+        for url in [
+            "https://example.invalid/r.git?private_token=hunter2",
+            "https://example.invalid/my\"r.git?private_token=hunter2",
+            "https://example.invalid/my r.git?private_token=hunter2",
+            "https://example.invalid/r.git?private_token=a\"hunter2",
+        ] {
+            let message = failure(&format!(
+                "fatal: repository '{url}' not found\nfatal: bye\n"
+            ));
+            assert!(message.contains("example.invalid"), "{message}");
+            assert!(message.ends_with("\nfatal: bye"), "{message}");
+            assert!(!message.contains("hunter"), "{message}");
+        }
+        // A token can hold a space or a URL, so a second URL on the line is
+        // dropped with the first one's token rather than taken as its end.
+        let message = failure(
+            "fatal: https://one.invalid/a?private_token=hunter2 https://two.invalid/b?private_token=hunter3\nfatal: bye\n",
+        );
+        assert!(message.contains("one.invalid/a"), "{message}");
+        assert!(message.ends_with("\nfatal: bye"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
+        // without a credential in the first query, both URLs stay
+        let message =
+            failure("fatal: https://one.invalid/a https://two.invalid/b?private_token=hunter3\n");
+        assert!(message.contains("one.invalid/a"), "{message}");
+        assert!(message.contains("two.invalid/b"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
+        // a remote's own messages reach stderr
+        let message = failure("remote: \u{1b}[2Jgone\r\nfatal: denied\n");
+        assert!(!message.contains(['\u{1b}', '\r']), "{message:?}");
+        assert!(message.ends_with("\nfatal: denied"), "{message:?}");
+        // git may be killed before it says anything
+        assert_eq!(failure(""), std::process::ExitStatus::default().to_string());
     }
     #[tokio::test]
     async fn fetches_the_requested_branch_only_when_it_is_a_branch() {
