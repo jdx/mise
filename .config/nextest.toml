@@ -214,6 +214,17 @@ slow-timeout = { period = "2s", terminate-after = 5 }
 filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
 slow-timeout = { period = "1s", terminate-after = 4 }
 
+# The Nix backend tests create stores, receipts and prefixes with every write
+# made durable (a full F_FULLFSYNC flush on macOS), so they slow down together
+# when the Mac's disk is busy. Most take under 0.5s, but in run 51352254874 they
+# ran up to 12x slower for half a minute: five timed out at 2s, two of them on
+# all three attempts, others that take 0.15s took 1.5-2s, and one interrupt test
+# passed the 10s the default profile gives that module. This rule also wins over
+# the budgets these tests inherit, so it must not be shorter than any of them.
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(/^backend::nix_backend::/)'
+slow-timeout = { period = "2s", terminate-after = 10 }
+
 # unit-macos runs on two very different machines: a dedicated Namespace runner
 # for trusted pushes and PRs, and a shared GitHub-hosted `macos-14` for everyone
 # else. The same suite takes 121s on the former and 263s on the latter, so the
