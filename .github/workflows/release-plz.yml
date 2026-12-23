@@ -37,7 +37,7 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.MISE_GH_TOKEN }}
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
