@@ -170,6 +170,16 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
 slow-timeout = { period = "1s", terminate-after = 4 }
 
+# These tests install signed Nix package groups, or build and run a flake, with
+# every write made durable (a full F_FULLFSYNC flush on macOS), and many then
+# interrupt, repair or reinstall what they installed. How long that takes depends
+# on the disk and on what else is flushing to it. The slowest take 1.5-2.5s on a
+# shared Mac mini. The Namespace runner has the faster CPU but slower flushes:
+# in run 51342009850 tests that take 0.3s on a mini did not finish in 1s there.
+[[profile.ci.overrides]]
+filter = 'test(/^packages::nix::tests::/) | test(/^backend::nix_backend::flake::run::tests::(build_then_run_rechecks_program_and_ignores_modified_destination|replay_keeps_store_leased_until_command_or_build_finishes|signed_app_replays_offline_and_rejects_tampering)$/)'
+slow-timeout = { period = "2s", terminate-after = 10 }
+
 # Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
 # jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable
 # before its first run, and tests that write and run their own scripts or
@@ -191,21 +201,6 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 # a second one. A test whose own work is over budget still fails every attempt,
 # and a test that passes only on retry is still listed as FLAKY.
 retries = { backoff = "fixed", count = 2, delay = "3s" }
-
-# Configuring CMake after replaying signed package groups exceeded all
-# three 2s attempts on a shared Mac mini in run 50201243333.
-[[profile.ci-self-hosted-mac.overrides]]
-filter = 'test(=packages::nix::tests::private_discovery_checks_every_output_and_task_paths)'
-slow-timeout = { period = "2s", terminate-after = 5 }
-
-# Each Nix package recovery case installs the signed fixture group, then
-# interrupts, repairs or reinstalls it, with every write made durable (a full
-# F_FULLFSYNC flush on macOS). They take 1.5-2s on a shared Mac mini, and three
-# exceeded all three 2s attempts in run 50549002374. The cases named here do the
-# same outside that module, and three of them did so in run 51337755699.
-[[profile.ci-self-hosted-mac.overrides]]
-filter = 'test(/^packages::nix::tests::(recovery::|(damaged_group_preserves_evidence_and_repairs_in_a_fresh_prefix|foreign_receipts_are_not_overwritten|lost_marker_never_authorizes_removal|missing_package_file_needs_a_fresh_prefix|missing_published_directory_can_be_repaired)$)/)'
-slow-timeout = { period = "2s", terminate-after = 5 }
 
 # These two are pure CPU work (one reads every Rust source file, the other
 # parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.
