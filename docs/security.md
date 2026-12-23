@@ -256,12 +256,15 @@ worktree, or in the flake's own directory outside Git. That covers every flake
 in the worktree except one under a directory you ignored, with
 `mise trust --ignore` outside paranoid mode or with
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths).
-A repository cloned into an ignored directory, or any flake there outside Git, is
-a project of its own. A CI or a trusted monorepo root around it does not trust
-its flake, but `mise trust` there does, and so can a `mise exec` you run there,
-which [trusts the config it loads](#implicit-trust). Trust
-a worktree inherits counts here too, so a linked worktree with somebody else's
-branch is trusted when the main checkout is.
+Where the setting matches, only changing it helps.
+
+A repository cloned into a directory ignored with `mise trust --ignore`, or any
+flake there outside Git, is a project of its own. A CI or a trusted monorepo root
+around it does not trust its flake, but `mise trust` there does, and so can a
+`mise exec` you run there, which [trusts the config it loads](#implicit-trust).
+
+Trust a worktree inherits counts here too, so a linked worktree with somebody
+else's branch is trusted when the main checkout is.
 
 A trusted flake's `shellHook` runs only when you pass `--hook`, as in
 `mise exec --flake --hook -- <command>`. It runs on your machine with your

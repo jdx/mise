@@ -154,13 +154,38 @@ git worktree add -q ../linked
 assert_fail_contains "mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "vendored is ignored"
 git clone -q . ../linked/vendored/clone
 assert_fail_contains "env CI=1 mise x --flake=../linked/vendored/clone --hook -- true </dev/null" "vendored, which is ignored"
+assert_fail_contains "env CI=1 MISE_IGNORED_CONFIG_PATHS=$PWD/vendored mise x --flake=../linked/vendored/clone --hook -- true </dev/null" "ignored_config_paths"
 rm -rf ../linked/vendored/clone
 # Also while the main checkout is on a branch without that directory.
 mv vendored ../kept
 assert_fail_contains "mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "vendored is ignored"
+assert_succeed "env MISE_TRUSTED_CONFIG_PATHS=$PWD mise x --flake=../linked/vendored/sub -- true </dev/null"
+cp ../linked/vendored/sub/flake.* ../linked/vendored
+assert_fail_contains "env MISE_IGNORED_CONFIG_PATHS=$PWD/ven* mise x --flake=../linked/vendored --hook -- true </dev/null" "ignored_config_paths"
+rm ../linked/vendored/flake.*
+# The setting matches the name also while it is a symlink there.
+ln -s ../kept vendored
+assert_fail_contains "env MISE_IGNORED_CONFIG_PATHS=$PWD/vendored mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "ignored_config_paths"
+assert_fail_contains "mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "vendored is ignored"
+rm vendored
 mv ../kept vendored
 mise trust --untrust vendored
 assert_fail_contains "env MISE_IGNORED_CONFIG_PATHS=$PWD/vendored mise x --flake=../linked/vendored/sub --hook -- true </dev/null" "ignored_config_paths"
+# A monorepo root trusts the repositories below it, but not a worktree of one
+# in an ignored directory.
+mkdir ../mono ../blocked
+echo 'monorepo_root = true' >../mono/mise.toml
+git clone -q . ../mono/repo
+mise trust ../mono
+# Loading its config marks it as a monorepo root.
+mise --cd ../mono env >/dev/null
+assert_succeed "mise x --flake=../mono/repo -- true </dev/null"
+git -C ../mono/repo worktree add -q ../../blocked/wt
+assert_succeed "mise x --flake=../blocked/wt -- true </dev/null"
+mise trust --ignore ../blocked
+assert_fail_contains "mise x --flake=../blocked/wt --hook -- true </dev/null" "blocked, which is ignored"
+mise trust ../blocked/wt
+assert_succeed "mise x --flake=../blocked/wt -- true </dev/null"
 # A worktree can be trusted by itself while the main checkout is ignored.
 mise trust --ignore .
 assert_fail_contains "mise x --flake=../linked -- true </dev/null" "is ignored"

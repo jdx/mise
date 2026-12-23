@@ -210,10 +210,12 @@ fn refuse_ignored_flake(named: &Path, root: &Path, flake_dir: &Path) -> Result<(
         .ancestors()
         .find(|dir| dir.join(".git").exists())
         .unwrap_or(root);
-    let main = crate::git::main_checkout_equivalent;
-    let main_flake = main(flake_dir);
-    let by_setting = [Some(flake_dir), main_flake.as_deref(), named.as_deref()];
-    for dir in by_setting.into_iter().flatten().flat_map(Path::ancestors) {
+    // Every directory is mapped, for a repository cloned inside a worktree.
+    let places: Vec<PathBuf> = std::iter::once(flake_dir.to_path_buf())
+        .chain(named)
+        .chain(flake_dir.ancestors().filter_map(in_main_checkout))
+        .collect();
+    for dir in places.iter().flat_map(|place| place.ancestors()) {
         ensure!(
             !config_file::is_ignored_via_setting(dir),
             "untrusted flake in {}: {} is ignored by the ignored_config_paths setting",
@@ -232,7 +234,7 @@ fn refuse_ignored_flake(named: &Path, root: &Path, flake_dir: &Path) -> Result<(
         if !here && config_file::is_canonical_path_persisted_ignored(dir) {
             return Some(dir.to_path_buf());
         }
-        main(dir)
+        in_main_checkout(dir)
             .filter(|_| !in_main)
             .filter(|_| dir != project || !config_file::has_own_trust_record(project))
             .filter(|main| config_file::is_canonical_path_persisted_ignored(main))
@@ -250,9 +252,10 @@ fn refuse_ignored_flake(named: &Path, root: &Path, flake_dir: &Path) -> Result<(
 
 /// Refuse a trusted `root` below an ignored directory when nothing trusts it
 /// but a CI or a monorepo root on the other side of that directory. An ignored
-/// home directory therefore does not stop a project trusted in it. A linked
-/// worktree gets its trust from where the main checkout lies, so that place
-/// counts too. Paranoid mode has no such trust.
+/// home directory therefore does not stop a project trusted in it. For a linked
+/// worktree, neither it nor its main checkout may lie below such a directory:
+/// a monorepo root above one does not undo an ignore above the other. Paranoid
+/// mode has no such trust.
 fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
     let main = crate::git::main_checkout_equivalent;
     let trusted_itself = |dir: &Path| {
@@ -273,16 +276,16 @@ fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
                 break;
             }
             if monorepo && config_file::has_own_trust_record(dir) {
-                return Ok(());
+                break;
             }
-            if let Some(main) =
-                main(dir).filter(|main| config_file::is_canonical_path_persisted_ignored(main))
+            if let Some(main) = in_main_checkout(dir)
+                .filter(|main| config_file::is_canonical_path_persisted_ignored(main))
             {
                 ignored.get_or_insert(main);
                 break;
             }
             if monorepo && trusted_itself(dir) {
-                return Ok(());
+                break;
             }
         }
     }
@@ -298,16 +301,45 @@ fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
     }
 }
 
+/// The path of `dir` in the main checkout of the linked worktree it is in, to
+/// look up ignores by. [crate::git::main_checkout_equivalent] has no answer
+/// where the main checkout has a symlink, so that no trust is borrowed through
+/// it; an ignore still counts there, so the rest is joined by name.
+fn in_main_checkout(dir: &Path) -> Option<PathBuf> {
+    for above in dir.ancestors() {
+        if let Some(main) = crate::git::main_checkout_equivalent(above) {
+            // Collected again, since joining an empty rest adds a slash.
+            return Some(
+                main.join(dir.strip_prefix(above).ok()?)
+                    .components()
+                    .collect(),
+            );
+        }
+        // A repository of its own, as main_checkout_equivalent has it.
+        if above.join(".git").is_dir() {
+            break;
+        }
+    }
+    None
+}
+
 /// Whether `trusted_config_paths` covers `dir`, or the same directory in the
-/// main checkout of a linked worktree, which lends the worktree its trust.
+/// main checkout of a linked worktree, which lends the worktree its trust. If
+/// the main checkout lacks the directory, the nearest one above it counts.
 fn trusted_by_setting(dir: &Path) -> bool {
-    std::iter::once(dir.to_path_buf())
-        .chain(crate::git::main_checkout_equivalent(dir))
-        .any(|dir| config_file::is_trusted_via_config_paths(&dir))
+    let main = crate::git::main_checkout_equivalent(dir);
+    let main = main
+        .iter()
+        .flat_map(|main| main.ancestors())
+        .find(|dir| dir.exists());
+    std::iter::once(dir)
+        .chain(main)
+        .any(config_file::is_trusted_via_config_paths)
 }
 
 /// The absolute path the user named, with symlinks kept and `..` taken out.
-/// None where leaving out `..` that way leads somewhere else.
+/// Where leaving out `..` that way leads somewhere else, only the last name is
+/// kept as given, below the directory that really holds it.
 fn as_named(path: &Path) -> Option<PathBuf> {
     let mut named = PathBuf::new();
     for part in std::path::absolute(path).ok()?.components() {
@@ -317,7 +349,11 @@ fn as_named(path: &Path) -> Option<PathBuf> {
             named.push(part);
         }
     }
-    (named.canonicalize().ok()? == path.canonicalize().ok()?).then_some(named)
+    let real = path.canonicalize().ok()?;
+    if named.canonicalize().is_ok_and(|named| named == real) {
+        return Some(named);
+    }
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
