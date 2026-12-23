@@ -24,6 +24,8 @@ use mise_util::sandbox::SandboxConfig;
 const METADATA_SHIM_RB: &str = include_str!("tap_formula_metadata.rb");
 const CASK_METADATA_SHIM_RB: &str = include_str!("tap_cask_metadata.rb");
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a `ruby` has to report its version before the next one is tried.
+const RUBY_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -445,57 +447,128 @@ pub(super) fn remember_no_published_metadata(
     }
 }
 
-async fn usable_system_ruby() -> Option<PathBuf> {
-    let ruby = mise_util::file::which_no_shims("ruby")?;
-    ruby_is_compatible(&ruby).await.then_some(ruby)
-}
-
 pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
-    tokio::process::Command::new(ruby)
+    ruby_is_compatible_within(ruby, RUBY_VERSION_TIMEOUT).await
+}
+
+async fn ruby_is_compatible_within(ruby: &Path, timeout: Duration) -> bool {
+    // With no pipes to read, only the process itself is waited for, not
+    // whatever a wrapper left running.
+    let status = tokio::process::Command::new(ruby)
         .args(["-e", "exit RUBY_VERSION.split('.').first.to_i >= 3 ? 0 : 1"])
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(timeout, status).await {
+        Ok(status) => status.is_ok_and(|status| status.success()),
+        Err(_) => {
+            debug!(
+                "brew: not using {}, which did not report its version in time",
+                ruby.display()
+            );
+            false
+        }
+    }
 }
 
-/// A Ruby 3 or newer that is already on this machine: the one on `PATH`
-/// (never a mise shim), else mise's own, else one in the Homebrew prefix.
-/// Homebrew's `ruby` is keg-only, so a Mac that has it often has no Ruby 3 on
-/// `PATH`, and a dry run, which installs nothing, would otherwise stop at the
-/// first tap definition.
+/// A Ruby 3 or newer that is already on this machine and that the metadata
+/// sandbox can run: one on `PATH` (never a mise shim), else mise's own, else
+/// one in the Homebrew prefix. Homebrew's `ruby` is keg-only, so a Mac that has
+/// it often has no Ruby 3 on `PATH`, and a dry run, which installs nothing,
+/// would otherwise stop at the first tap definition.
 pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
-    if let Some(ruby) = usable_system_ruby().await {
-        return Ok(Some(ruby));
-    }
-    if let Some(ruby) = crate::host::installed_ruby().await?
-        && ruby_is_compatible(&ruby).await
-    {
-        return Ok(Some(ruby));
-    }
-    let Some(ruby) = homebrew_ruby(&super::prefix::prefix()).await else {
-        return Ok(None);
-    };
-    Ok(sandbox_can_read(&ruby).then_some(ruby))
+    find_metadata_ruby(&mut vec![]).await
 }
 
-/// Whether the metadata sandbox accepts what a prefix Ruby needs to read. It
-/// refuses, for one, a path reached through a link in the working directory
-/// that leads out of it; a Ruby it would refuse is no Ruby at all, so a
-/// lookup that may provision one still does.
-fn sandbox_can_read(ruby: &Path) -> bool {
+/// [`available_metadata_ruby`], adding to `refused` every Ruby 3 or newer that
+/// was passed over because the sandbox cannot run it.
+async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(ruby) = first_usable_ruby(rubies_on_path(), refused).await? {
+        return Ok(Some(ruby));
+    }
+    // Each of these is looked up only if the ones before it will not do.
+    if let Some(ruby) = first_usable_ruby(crate::host::installed_ruby().await?, refused).await? {
+        return Ok(Some(ruby));
+    }
+    first_usable_ruby(homebrew_rubies(&super::prefix::prefix()), refused).await
+}
+
+/// Every `ruby` on `PATH` that is not a mise shim. A relative `PATH` entry is
+/// made absolute, as evaluation may run from a tap checkout instead.
+fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
+    mise_util::file::which_all_no_shims("ruby")
+        .map(|ruby| std::path::absolute(&ruby).unwrap_or(ruby))
+        .enumerate()
+        .filter(|(position, ruby)| may_try_path_ruby(*position, ruby))
+        .map(|(_, ruby)| ruby)
+}
+
+/// The first `ruby` on `PATH` is the one the user's shell runs. Going past it
+/// must not run a program that another account could have replaced, wherever it
+/// is or leads (see [`super::prefix::may_run`]).
+fn may_try_path_ruby(position: usize, ruby: &Path) -> bool {
+    position == 0 || super::prefix::may_run(ruby)
+}
+
+async fn first_usable_ruby(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    refused: &mut Vec<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    for ruby in candidates {
+        if !ruby_is_compatible(&ruby).await {
+            continue;
+        }
+        if sandbox_can_run(&ruby).await? {
+            return Ok(Some(ruby));
+        }
+        if !refused.contains(&ruby) {
+            refused.push(ruby);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `ruby` starts and loads its standard library inside the metadata
+/// sandbox. A version manager's shim does not, as it starts other programs, and
+/// neither does a Ruby installed somewhere the sandbox cannot read, such as
+/// under the home directory. A sandbox that cannot be set up at all is an
+/// error, not a fault of this Ruby.
+async fn sandbox_can_run(ruby: &Path) -> Result<bool> {
     let Ok(mut sandbox) = metadata_sandbox() else {
-        return true;
+        return Ok(true);
     };
     sandbox
         .allow_read
         .extend(ruby_read_paths(ruby, &super::prefix::prefix()));
-    match sandbox.resolve_paths(&[]) {
-        Ok(()) => true,
+    // It refuses, for one, a path reached through a link in the working
+    // directory that leads out of it.
+    if !sandbox.allow_read.is_empty()
+        && let Err(err) = sandbox.resolve_paths(&[])
+    {
+        debug!("brew: not using {}: {err:#}", ruby.display());
+        return Ok(false);
+    }
+    // The shims load none of these, but a tap's Ruby may, so a Ruby that cannot
+    // read its standard library is refused here, not midway through a tap.
+    let mut runner = CmdLineRunner::new(ruby)
+        .arg("--disable-gems")
+        .arg("-e")
+        .arg(r#"require "digest/sha2"; require "fileutils"; require "pathname""#)
+        .with_timeout(METADATA_TIMEOUT)
+        // A refused Ruby is not the user's error, so its complaint is not shown.
+        .with_on_stderr(|line| debug!("brew: {line}"))
+        .with_sandbox(sandbox);
+    runner.apply_sandbox().await?;
+    match runner.read_bounded(METADATA_MAX_OUTPUT_BYTES).await {
+        Ok(_) => Ok(true),
         Err(err) => {
-            debug!("brew: not using {}: {err:#}", ruby.display());
-            false
+            debug!(
+                "brew: not using {}, which the tap sandbox cannot run: {err:#}",
+                ruby.display()
+            );
+            Ok(false)
         }
     }
 }
@@ -530,35 +603,66 @@ fn ruby_read_paths(ruby: &Path, prefix: &Path) -> Vec<PathBuf> {
 }
 
 async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
-    if let Some(ruby) = available_metadata_ruby().await? {
+    let mut refused = vec![];
+    if let Some(ruby) = find_metadata_ruby(&mut refused).await? {
         return Ok(ruby);
     }
+    // A lookup that may not provision, such as a status query, can follow one
+    // that did, so it also asks whether the Ruby mise has is one refused above.
+    let mut provisioned_refused = matches!(
+        crate::host::installed_ruby().await,
+        Ok(Some(ruby)) if refused.contains(&ruby)
+    );
     if provision_ruby {
+        // It can be a Ruby already refused above, or one the config points
+        // somewhere the sandbox cannot read.
         let ruby = crate::host::provision_ruby().await?;
-        if ruby_is_compatible(&ruby).await {
+        if let Some(ruby) = first_usable_ruby([ruby.clone()], &mut refused).await? {
             return Ok(ruby);
         }
+        provisioned_refused = refused.contains(&ruby);
     }
     Err(RubyRequired {
         name: name.to_string(),
+        refused,
+        provisioned_refused,
     }
     .into())
 }
 
-/// A tap definition could not be evaluated because no Ruby 3 or newer was
-/// available and this lookup was not allowed to provision one.
+/// A tap definition could not be evaluated because no Ruby 3 or newer that the
+/// sandbox can run was available, either because this lookup was not allowed to
+/// provision one or because the provisioned one would not do.
 #[derive(Debug)]
 pub(super) struct RubyRequired {
     pub(super) name: String,
+    /// Rubies that are new enough but that the tap sandbox cannot run.
+    pub(super) refused: Vec<PathBuf>,
+    /// The Ruby mise provisioned is one of `refused`.
+    pub(super) provisioned_refused: bool,
 }
 
 impl std::fmt::Display for RubyRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remedy = if self.provisioned_refused {
+            "the one mise provides does not run in the tap sandbox, so install a compatible Ruby yourself"
+        } else {
+            "mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself"
+        };
         write!(
             f,
-            "evaluating the tap definition for {} requires Ruby 3 or newer; mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself",
+            "evaluating the tap definition for {} requires Ruby 3 or newer; {remedy}",
             self.name
-        )
+        )?;
+        if !self.refused.is_empty() {
+            let refused = self.refused.iter().map(|ruby| ruby.display().to_string());
+            write!(
+                f,
+                " (the tap sandbox cannot run {})",
+                refused.collect::<Vec<_>>().join(", ")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -681,14 +785,11 @@ fn parse_tap_migration(text: &str, name: &str) -> Result<Option<TapMigration>> {
 /// A Ruby 3 or newer that Homebrew keeps in its prefix but not on `PATH`: the
 /// keg-only `ruby` formula (or a versioned `ruby@N`), or the portable Ruby
 /// `brew` itself runs on. Checking its version runs it, so only a Ruby that no
-/// other account can replace is tried (see [`super::prefix::may_run`]).
-async fn homebrew_ruby(prefix: &Path) -> Option<PathBuf> {
-    for ruby in homebrew_ruby_candidates(prefix) {
-        if ruby.is_file() && super::prefix::may_run(&ruby) && ruby_is_compatible(&ruby).await {
-            return Some(ruby);
-        }
-    }
-    None
+/// other account can replace is listed (see [`super::prefix::may_run`]).
+fn homebrew_rubies(prefix: &Path) -> impl Iterator<Item = PathBuf> {
+    homebrew_ruby_candidates(prefix)
+        .into_iter()
+        .filter(|ruby| ruby.is_file() && super::prefix::may_run(ruby))
 }
 
 /// Every candidate is checked for a compatible version, so the order only
@@ -1115,12 +1216,9 @@ fn validate_name(name: &str) -> Result<()> {
 /// as CI does so that they cannot pass without running.
 #[cfg(test)]
 pub(super) async fn test_ruby() -> Result<Option<PathBuf>> {
-    let ruby = match usable_system_ruby().await {
-        Some(ruby) => Some(ruby),
-        None => crate::host::installed_ruby().await?,
-    };
+    let ruby = available_metadata_ruby().await?;
     if ruby.is_none() && std::env::var_os("MISE_TEST_REQUIRE_RUBY").is_some() {
-        bail!("MISE_TEST_REQUIRE_RUBY is set, but there is no Ruby 3 or newer");
+        bail!("MISE_TEST_REQUIRE_RUBY is set, but the metadata sandbox can run no Ruby 3 or newer");
     }
     Ok(ruby)
 }
@@ -1135,6 +1233,8 @@ mod tests {
     fn ruby_required_is_found_through_wrapped_errors() {
         let err = eyre::Report::from(RubyRequired {
             name: "otel-desktop-viewer".to_string(),
+            refused: vec![],
+            provisioned_refused: false,
         })
         .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
         assert!(RubyRequired::caused(&err));
@@ -1149,14 +1249,17 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             let expected = PathBuf::from(std::env::var_os(EXPECTED_RUBY_ENV).unwrap());
-            assert_eq!(usable_system_ruby().await, Some(expected));
+            let found: Vec<_> = rubies_on_path().collect();
+            assert_eq!(found, [expected]);
             return Ok(());
         }
 
         let temp = tempfile::tempdir()?;
-        let data_dir = temp.path().join("data");
+        // Resolved, as the working directory a relative entry is joined to is.
+        let root = temp.path().canonicalize()?;
+        let data_dir = root.join("data");
         let shims_dir = data_dir.join("shims");
-        let bin_dir = temp.path().join("bin");
+        let bin_dir = root.join("bin");
         mise_util::file::create_dir_all(&shims_dir)?;
         mise_util::file::create_dir_all(&bin_dir)?;
 
@@ -1167,12 +1270,13 @@ mod tests {
             mise_util::file::make_executable(ruby)?;
         }
 
-        let path = std::env::join_paths([&shims_dir, &bin_dir])?;
+        let path = std::env::join_paths([shims_dir.as_path(), Path::new("bin")])?;
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "brew::tap::tests::ignores_mise_shim_when_selecting_system_ruby",
             ])
+            .current_dir(&root)
             .env(CHILD_ENV, "1")
             .env(EXPECTED_RUBY_ENV, &system_ruby)
             .env("MISE_DATA_DIR", &data_dir)
@@ -1191,6 +1295,88 @@ mod tests {
             "child test did not run:\nstdout:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
+        Ok(())
+    }
+
+    /// A version manager's shim is a script that starts other programs, which
+    /// the sandbox refuses, so the next Ruby is used instead.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn skips_a_ruby_the_sandbox_cannot_run() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let temp = tempfile::tempdir()?;
+        let shim = temp.path().join("ruby");
+        mise_util::file::write(
+            &shim,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", ruby.display()),
+        )?;
+        mise_util::file::make_executable(&shim)?;
+        assert!(ruby_is_compatible(&shim).await);
+
+        let mut refused = vec![];
+        let found = first_usable_ruby([shim.clone(), ruby.clone()], &mut refused).await?;
+        assert_eq!(found, Some(ruby));
+        assert_eq!(refused, std::slice::from_ref(&shim));
+        let mut err = RubyRequired {
+            name: "tool".to_string(),
+            refused,
+            provisioned_refused: false,
+        };
+        let message = err.to_string();
+        assert!(
+            message.ends_with(&format!("(the tap sandbox cannot run {})", shim.display())),
+            "{message}"
+        );
+        assert!(message.contains("mise installs one"), "{message}");
+        err.provisioned_refused = true;
+        let message = err.to_string();
+        assert!(!message.contains("mise installs one"), "{message}");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn gives_up_on_a_ruby_that_does_not_answer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ruby = temp.path().join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\nexec sleep 30\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        let started = std::time::Instant::now();
+        assert!(!ruby_is_compatible_within(&ruby, Duration::from_millis(100)).await);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_over_a_later_ruby_others_can_replace() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mode =
+            |dir: &Path, mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+        let [safe, open] = ["safe", "open"].map(|dir| root.join(dir));
+        for dir in [&safe, &open] {
+            mise_util::file::create_dir_all(dir)?;
+            mode(dir, 0o755)?;
+        }
+        mode(&root, 0o755)?;
+        let ruby = safe.join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        assert!(may_try_path_ruby(1, &ruby));
+
+        // a link out of a safe directory, through one anyone can write to
+        // and back again
+        let hop = open.join("ruby");
+        std::os::unix::fs::symlink(&ruby, &hop)?;
+        let alias = safe.join("ruby-alias");
+        std::os::unix::fs::symlink(&hop, &alias)?;
+        mode(&open, 0o777)?;
+        assert!(may_try_path_ruby(0, &alias));
+        assert!(!may_try_path_ruby(1, &alias));
         Ok(())
     }
 
@@ -3337,6 +3523,16 @@ end
         Ok(())
     }
 
+    #[cfg(unix)]
+    async fn first_compatible(prefix: &Path) -> Option<PathBuf> {
+        for ruby in homebrew_rubies(prefix) {
+            if ruby_is_compatible(&ruby).await {
+                return Some(ruby);
+            }
+        }
+        None
+    }
+
     /// Homebrew's `ruby` is keg-only, so it is found in the prefix rather
     /// than on `PATH`, and only a Ruby 3 or newer is taken.
     #[cfg(unix)]
@@ -3353,27 +3549,27 @@ end
             mise_util::file::make_executable(&path)?;
             Ok(path)
         };
-        assert_eq!(homebrew_ruby(prefix).await, None);
+        assert_eq!(first_compatible(prefix).await, None);
 
         ruby("opt/ruby/bin/ruby", false)?;
         ruby("opt/ruby@2.7/bin/ruby", false)?;
-        assert_eq!(homebrew_ruby(prefix).await, None);
+        assert_eq!(first_compatible(prefix).await, None);
         let portable = ruby(
             "Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby",
             true,
         )?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(portable));
+        assert_eq!(first_compatible(prefix).await, Some(portable));
         let versioned = ruby("opt/ruby@3.4/bin/ruby", true)?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(versioned.clone()));
+        assert_eq!(first_compatible(prefix).await, Some(versioned.clone()));
         let keg = ruby("opt/ruby/bin/ruby", true)?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(keg.clone()));
+        assert_eq!(first_compatible(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
         // a Ruby any account could replace is not run
         {
             use std::os::unix::fs::PermissionsExt;
             let bin = prefix.join("opt/ruby/bin");
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
-            assert_eq!(homebrew_ruby(prefix).await, Some(versioned));
+            assert_eq!(first_compatible(prefix).await, Some(versioned));
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         }
         Ok(())
