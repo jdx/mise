@@ -160,8 +160,9 @@ impl Task {
                 .await?;
         // No view of left-out daemons: finding one renders the task's `dir`, which needs this
         // context. The hierarchy's own daemons give the variables.
-        let dir = TaskContextBuilder::hierarchy_dir(self, task_cf);
-        let entries = TaskContextBuilder::hierarchy_env_entries(&task_config_files, dir, None)?;
+        // Daemons are looked up from the directory the files above were loaded from.
+        let entries =
+            TaskContextBuilder::hierarchy_env_entries(&task_config_files, task_dir, None)?;
         let mut env: EnvMap = env::PRISTINE_ENV.clone();
         let mut resolve_ctx = tera_ctx.clone();
         resolve_ctx.insert("config_root", &task_project_root.to_string_lossy());

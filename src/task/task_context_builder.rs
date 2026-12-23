@@ -370,7 +370,7 @@ impl TaskContextBuilder {
     /// directory or, for an imported workspace script, its package. That package may have no
     /// config of its own and run with the config of a directory above; its hierarchy still
     /// starts at the package, so the package's idiomatic version files select its tools.
-    pub(super) fn hierarchy_dir<'a>(task: &'a Task, task_cf: &'a Arc<dyn ConfigFile>) -> &'a Path {
+    fn hierarchy_dir<'a>(task: &'a Task, task_cf: &'a Arc<dyn ConfigFile>) -> &'a Path {
         task.package_root
             .as_deref()
             .unwrap_or_else(|| task_cf.get_path().parent().unwrap_or(task_cf.get_path()))
