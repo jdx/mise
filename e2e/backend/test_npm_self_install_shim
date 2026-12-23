@@ -30,6 +30,7 @@ if [ "$1" = --version ]; then
 	"$MISE_DATA_DIR"/installs/*) ;;
 	*) exit 1 ;;
 	esac
+	pwd >"$HOME/probe-dir"
 	echo "${OUTSIDE_PNPM_VERSION:-10.0.0}"
 	exit
 fi
@@ -37,20 +38,29 @@ case "$*" in
 *--global-dir*) dirs=flags ;;
 *) dirs=env ;;
 esac
-echo "outside-mise pnpm ran: $1, global dirs from $dirs" >&2
+[ "$(pwd)" = "$(cat "$HOME/probe-dir")" ] && cwd=same || cwd=other
+case ":$PATH:" in
+*":$MISE_DATA_DIR/shims:"*) shims=on ;;
+*) shims=off ;;
+esac
+echo "outside-mise pnpm ran: $1, global dirs from $dirs, $cwd directory as --version, shims $shims" >&2
 exit 1
 EOF
 chmod +x "$HOME/outside-mise/pnpm"
 cat >mise.toml <<EOF
 [env]
 _.path = ["$HOME/outside-mise"]
+
+# A PATH from install_env does not put the shims back.
+[tools]
+"npm:pnpm" = { version = "12.0.0", install_env = { PATH = "$MISE_DATA_DIR/shims:$HOME/outside-mise:/usr/bin:/bin" } }
 EOF
 
 status=0
 output="$(run_with_timeout 180 mise install -f npm:pnpm@12.0.0 2>&1)" || status=$?
 [[ $status -ne 0 && $status -ne 124 ]] || fail "expected the outside pnpm to fail the install, got $status: $output"
 export output
-assert_contains 'echo "$output"' "outside-mise pnpm ran: add, global dirs from flags"
+assert_contains 'echo "$output"' "outside-mise pnpm ran: add, global dirs from flags, same directory as --version, shims off"
 
 # pnpm 11 and newer refuse to add pnpm, so npm installs it then.
 export OUTSIDE_PNPM_VERSION=11.0.0

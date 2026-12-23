@@ -28,8 +28,8 @@ fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathB
     })
 }
 
-/// The first `bin` on `dirs`, in directory order, that does not re-enter mise and is not in
-/// `destination`, the directory an install is writing.
+/// The first `bin` on `dirs`, in directory order, that does not re-enter mise and is not in,
+/// or a link into, `destination`, the directory an install is writing.
 ///
 /// Unlike [`which_non_pristine_executable_in`], a shim is told by the file as well as by its
 /// directory: shims can be in a shared directory, and can be scripts or copies.
@@ -45,7 +45,9 @@ pub(super) fn which_outside_mise(
         .filter_map(|dir| std::path::absolute(dir).ok())
         .find_map(|dir| {
             which_in_dirs([dir], bin, true).filter(|candidate| {
-                !is_mise_binary(candidate) && !crate::shims::is_shim_file(candidate)
+                !is_mise_binary(candidate)
+                    && !crate::shims::is_shim_file(candidate)
+                    && !file::canonicalize_or_self(candidate).starts_with(&destination)
             })
         })
 }
@@ -214,10 +216,14 @@ mod tests {
         };
         // A shim script outside a directory named `shims`.
         let (shared, _) = program("shared", "#!/bin/sh\n# mise generated shim\n");
-        let (destination, _) = program("installs/pnpm/1/bin", "#!/bin/sh\n");
+        let (destination, installed) = program("installs/pnpm/1/bin", "#!/bin/sh\n");
+        // A link into the destination from elsewhere.
+        let linked = root.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(installed, linked.join("pnpm")).unwrap();
         let (first, expected) = program("first", "#!/bin/sh\n");
         let (second, _) = program("second", "#!/bin/sh\n");
-        let dirs = vec![shared, destination, first, second];
+        let dirs = vec![shared, destination, linked, first, second];
         assert_eq!(
             which_outside_mise("pnpm", &dirs, &root.path().join("installs/pnpm/1")),
             Some(expected)

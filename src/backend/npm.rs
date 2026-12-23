@@ -1948,6 +1948,7 @@ impl Backend for NPMBackend {
                         .prepend_path(tool_paths.clone())?
                         .prepend_path(dependency_paths.clone())
                         .map(|cmd| cmd.current_dir(tv.install_path()))
+                        .and_then(|cmd| self.without_own_shims(cmd))
                 };
                 let mut cmd = bun_command()?
                     .arg("install")
@@ -2025,7 +2026,11 @@ impl Backend for NPMBackend {
                     cmd = cmd.args(shell_words::split(args)?);
                 }
                 cmd = cmd.args(options.allow_build_args()?);
-                cmd.execute()?;
+                if self.is_own_installer(NpmPackageManager::Pnpm) {
+                    // Where its version, and so the flags above, came from.
+                    cmd = cmd.current_dir(Self::self_install_dir(&tv));
+                }
+                self.without_own_shims(cmd)?.execute()?;
             }
             _ => {
                 let npm_args = options.npm_args().map(shell_words::split).transpose()?;
@@ -2067,6 +2072,7 @@ impl Backend for NPMBackend {
                             .list_paths(&ctx.config)
                             .await,
                     )?;
+                cmd = self.without_own_shims(cmd)?;
                 cmd = cmd.args(lifecycle_script_args);
                 if let Some(args) = &npm_args {
                     cmd = cmd.args(args);
@@ -3018,27 +3024,23 @@ impl NPMBackend {
         if !self.is_own_installer(package_manager) {
             return None;
         }
-        let env = ctx.ts.env_with_path_without_tools(&ctx.config).await.ok()?;
-        let search_path = self.installer_path(ctx, &env).await.ok()??;
+        let env = self.installer_env(ctx).await.ok()?;
+        let path = self.installer_path(ctx, tv, &env).await.ok()??;
         let program = super::which::which_outside_mise(
             &self.tool_name(),
-            &std::env::split_paths(&search_path).collect::<Vec<_>>(),
+            &std::env::split_paths(&path).collect::<Vec<_>>(),
             &tv.install_path(),
         )?;
-        // Ask the program itself: the toolset holds the version being installed. Ask from the
-        // filesystem root, where no project's `packageManager` makes pnpm switch versions.
-        let mut env = self.installer_env(ctx).await.ok()?;
-        // With the tools on PATH: an npm-installed pnpm or bun needs `node` to run.
-        let path = self.installer_path(ctx, &env).await.ok()??;
-        env.insert(crate::env::PATH_KEY.clone(), path.into_string().ok()?);
-        let root = tv.install_path().ancestors().last()?.to_path_buf();
-        // Layer the install's variables over the inherited ones, as the install command does.
-        let probe = env.iter().fold(
-            cmd!(&program, "--version").dir(root),
-            |probe, (key, value)| probe.env(key, value),
-        );
-        let version = probe
+        // Ask the program itself: the toolset holds the version being installed.
+        let version = CmdLineRunner::new(&program)
+            .arg("--version")
+            .envs(&env)
+            .env_values(tv.install_env())
+            // With the tools on PATH: an npm-installed pnpm or bun needs `node` to run.
+            .env(&*crate::env::PATH_KEY, path)
+            .current_dir(Self::self_install_dir(tv))
             .read()
+            .await
             .ok()
             .and_then(|output| crate::backend::parse_cli_version_output(&output));
         if package_manager == NpmPackageManager::Pnpm
@@ -3055,10 +3057,35 @@ impl NPMBackend {
         Some((program, version))
     }
 
+    /// Where a package manager installing itself runs, both when asked its version and when
+    /// installing. No project's `packageManager` applies there, so pnpm and Corepack give
+    /// both runs the same version.
+    fn self_install_dir(tv: &ToolVersion) -> PathBuf {
+        let install_path = tv.install_path();
+        let root = install_path.ancestors().last().unwrap_or(&install_path);
+        root.to_path_buf()
+    }
+
+    /// Takes mise's shims off the PATH of a package manager installing itself, also when
+    /// `install_env` set that PATH.
+    fn without_own_shims<'a>(&self, cmd: CmdLineRunner<'a>) -> Result<CmdLineRunner<'a>> {
+        if !self.is_own_installer(Self::resolved_package_manager()) {
+            return Ok(cmd);
+        }
+        let Some(path) = cmd.get_env(&crate::env::PATH_KEY) else {
+            return Ok(cmd);
+        };
+        let path = std::env::join_paths(
+            std::env::split_paths(path).filter(|dir| !crate::file::is_mise_dispatch_dir(dir)),
+        )?;
+        Ok(cmd.env(&*crate::env::PATH_KEY, path))
+    }
+
     /// The PATH an external package manager's install runs with, over the PATH in `env`.
     async fn installer_path(
         &self,
         ctx: &InstallContext,
+        tv: &ToolVersion,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<OsString>> {
         let dependency_paths = self
@@ -3069,8 +3096,10 @@ impl NPMBackend {
         // Composed as the install commands compose it, and never run.
         let cmd = CmdLineRunner::new("")
             .envs(env)
+            .env_values(tv.install_env())
             .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
             .prepend_path(dependency_paths)?;
+        let cmd = self.without_own_shims(cmd)?;
         Ok(cmd.get_env(&crate::env::PATH_KEY).map(OsString::from))
     }
 
