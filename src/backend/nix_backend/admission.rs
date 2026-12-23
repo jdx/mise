@@ -1,5 +1,7 @@
 //! How many nixpkgs evaluations may run at once. Each one has its own heap,
 //! so memory limits them as well as processors.
+#[cfg(target_os = "linux")]
+mod cgroup;
 mod memory;
 
 use std::sync::{Condvar, Mutex, MutexGuard};
