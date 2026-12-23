@@ -189,6 +189,12 @@ pub async fn leave_other_backends_lockfile(
     Ok(differs)
 }
 
+/// Whether loading the configs of `dir` skips `file` as ignored.
+fn loading_ignores(dir: &Path, file: &Path) -> bool {
+    super::discovery::config_dir_is_ignored(dir, false)
+        || super::discovery::config_path_is_ignored(file, false)
+}
+
 /// Whether `path` belongs to an environment that is not active. Only a run with
 /// it active sees everything its lockfile holds, so that lockfile is left alone,
 /// with a warning when there is one to go stale.
@@ -213,7 +219,12 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     let shared_with_env = conf_d
         && std::iter::once(root.clone())
             .chain(monorepo_lockfile_sharing_dirs(&root))
-            .flat_map(|dir| super::discovery::config_files_in_dir_for_any_env(&dir))
+            .flat_map(|dir| {
+                let files = super::discovery::config_files_in_dir_for_any_env(&dir);
+                files
+                    .into_iter()
+                    .filter(move |file| !loading_ignores(&dir, file))
+            })
             .any(|file| {
                 !super::discovery::is_conf_d_file(&file)
                     && lockfile::extract_env_from_config_path(&file).as_ref() == Some(&env)
@@ -262,7 +273,10 @@ fn leave_differing_conf_d_lockfile(path: &Path) -> bool {
         .chain(monorepo_lockfile_sharing_dirs(&root))
         .cartesian_product([".config/mise", "mise", ".mise"])
         .flat_map(|(dir, config_dir)| {
-            super::discovery::config_glob(&dir, &format!("{config_dir}/conf.d/*.toml"))
+            let files = super::discovery::config_glob(&dir, &format!("{config_dir}/conf.d/*.toml"));
+            files
+                .into_iter()
+                .filter(move |file| !loading_ignores(&dir, file))
         })
         .any(|file| {
             // A fragment of an active environment loads either way.

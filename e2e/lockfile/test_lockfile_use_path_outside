@@ -90,6 +90,10 @@ out="$(mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
 assert_contains "echo '$out'" "the prod environment is not active"
 assert_contains "echo '$out'" "-E prod lock"
 assert_not_contains "cat ../shared/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Unless loading ignores that config.
+MISE_IGNORED_CONFIG_PATHS="$(cd ../shared && pwd)/.mise/config.prod.toml" \
+  assert_succeed "mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@2.1.0"
+assert_contains "cat ../shared/.mise/mise.prod.lock" 'version = "2.1.0"'
 # The project's own `.miserc.toml` turns it on, which only a run there reads.
 printf 'env_conf_d = true\n' >../frag/.miserc.toml
 out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1)"
@@ -114,6 +118,12 @@ assert_not_contains "cat ../differs/.config/mise/mise.lock" "version"
 cd ../elsewhere || exit 1
 assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@2.0.0"
 assert_contains "cat ../differs/.config/mise/mise.lock" "[[tools.dummy]]"
+# A fragment that loading ignores does not hold the lockfile back.
+cd ../confon || exit 1
+MISE_IGNORED_CONFIG_PATHS="$(cd ../differs && pwd)/.config/mise/conf.d/foo.prod.toml" \
+  assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@3.0.0"
+assert_contains "cat ../differs/.config/mise/mise.lock" 'version = "3.0.0"'
+cd ../elsewhere || exit 1
 
 # A task's tool with options needs trust. An edit from outside neither asks for it
 # nor takes it for the user, though `yes` is set.
