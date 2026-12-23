@@ -3921,6 +3921,10 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 "https://packages.example.com/simple/",
             ),
             (
+                "https://packages.example.com/pypi/{}/json?token=x",
+                "https://packages.example.com/simple/",
+            ),
+            (
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/pypi/{}/json",
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/simple/",
             ),

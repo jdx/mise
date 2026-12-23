@@ -1291,9 +1291,11 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
     Ok(url.into())
 }
 
-/// Whether a registry URL names the JSON API, with or without a trailing slash.
+/// Whether a registry URL names the JSON API: its path ends in `/json`, whatever trailing
+/// slash, query or fragment follows.
 fn is_json_api(registry: &str) -> bool {
-    registry.trim_end_matches('/').ends_with("/json")
+    let path = registry.split(['?', '#']).next().unwrap_or(registry);
+    path.trim_end_matches('/').ends_with("/json")
 }
 
 /// Whether two paths name one directory: the same path, or the same place once links
