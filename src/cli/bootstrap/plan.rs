@@ -79,7 +79,7 @@ pub(super) struct BootstrapPlan {
 ///
 /// It asks before removing anything unless `--yes`, `MISE_YES`, or the `yes`
 /// setting is set, and fails when there is no terminal to ask. mise turns on
-/// the `yes` setting when `CI` is set.
+/// the `yes` setting when `CI` is `1` or `true`.
 ///
 /// Packages, repositories, and Compose projects are not removed; the output
 /// says how to clean them up. Accounts, system services, the firewall, and
