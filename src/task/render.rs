@@ -341,6 +341,7 @@ impl Task {
             && contains_template_syntax(dir)
             && let Ok(rendered) = render_str(&mut tera, dir, &tera_ctx)
         {
+            self.raw_dir = Some(dir.as_str().into());
             *dir = rendered;
             self.dir_rendered = true;
         }

@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::config::miserc;
+use crate::env_diff::EnvMap;
 use crate::file;
 use crate::shell::ShellType;
 use crate::{args::ToolArg, file::display_path};
@@ -255,7 +256,7 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
 /// The environments a task's `mise_env` selects, which stand in for the invocation's
 /// while mise builds that task's environment, as `-E` would.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct TaskEnvironments {
+pub struct TaskEnvironments {
     /// The names as written in `mise_env`.
     selected: Vec<String>,
     /// `selected` with env sets expanded: what `MISE_ENV` holds.
@@ -289,7 +290,25 @@ impl TaskEnvironments {
 
     /// Set the `mise_env` template variable to these environments.
     pub(crate) fn apply_to(&self, tera_ctx: &mut tera::Context) {
-        tera_ctx.insert("mise_env", &self.names);
+        if self.names.is_empty() {
+            // as with `-E`, the variable is only defined when something is selected
+            tera_ctx.remove("mise_env");
+        } else {
+            tera_ctx.insert("mise_env", &self.names);
+        }
+    }
+
+    /// The process env as a command run with these environments would inherit it.
+    pub(crate) fn base_env(&self) -> EnvMap {
+        let mut env = PRISTINE_ENV.clone();
+        self.insert_child_vars(&mut env);
+        env
+    }
+
+    pub(crate) fn insert_child_vars(&self, env: &mut EnvMap) {
+        for (key, value) in self.env_for_child() {
+            env.insert(key.to_string(), value);
+        }
     }
 
     /// [`mise_env_for_child`] for a command that runs with these environments.

@@ -904,13 +904,38 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, best_effort, None).await
+    }
+
+    /// [`Self::seen_from`] for a task's `mise_env`: `config_files` is the hierarchy of
+    /// `dir` with `envs` selected, and what it renders and runs sees them.
+    pub(crate) async fn seen_with_environments(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        envs: &env::TaskEnvironments,
+    ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, false, Some(envs)).await
+    }
+
+    async fn view_from(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        best_effort: bool,
+        envs: Option<&env::TaskEnvironments>,
+    ) -> Result<Arc<Self>> {
         // The directory's vars, resolved without those of the current one.
         let mut vars_config = self.with_config_files(config_files.clone());
         let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
         own.tera_ctx.remove("vars");
         own.vars.clear();
+        if let Some(envs) = envs {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
+        view.environments = envs.cloned();
         own.dir_view = Some(view.clone());
         let vars_results = match load_vars(&vars_config).await {
             Ok(results) => results,
@@ -928,11 +953,14 @@ impl Config {
             .map(|(key, (value, _))| (key, value))
             .collect();
         for cf in config_files.values() {
-            cf.set_template_view(dir, &vars);
+            cf.set_template_view(dir, &vars, envs);
         }
         let mut config = self.with_config_files(config_files);
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.tera_ctx.insert("vars", &vars);
+        if let Some(envs) = envs {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         own.vars = vars;
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();

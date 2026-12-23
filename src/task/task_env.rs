@@ -30,6 +30,7 @@ static TASK_TOOLSET_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, Arc<Toolset>
 
 pub(crate) fn reset() {
     TASK_TOOLSET_CACHE.lock().unwrap().clear();
+    crate::task::task_context_builder::reset_environment_views();
     TASK_VARS_CACHE.lock().unwrap().clear();
     TASK_ENV_CACHE.lock().unwrap().clear();
 }
@@ -115,7 +116,7 @@ impl Task {
         if let Some(ts) = TASK_TOOLSET_CACHE.lock().unwrap().get(&key) {
             return Ok(Some(ts.clone()));
         }
-        let files = TaskContextBuilder::load_hierarchy(self, &task_dir).await?;
+        let files = TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
         let ts = Arc::new(
             ToolsetBuilder::new()
                 .with_config_files(files)
@@ -134,7 +135,14 @@ impl Task {
             return Ok(vars.clone());
         }
 
-        let task_config_files = TaskContextBuilder::load_hierarchy(self, &task_dir).await?;
+        if let Some(view) = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
+        .await?
+        {
+            return Ok(view.vars.clone());
+        }
+        let task_config_files = TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
         let vars_results =
             crate::config::resolve_vars_from_config_files(config, &task_config_files).await?;
         let vars: IndexMap<String, String> = vars_results
@@ -187,39 +195,51 @@ impl Task {
             return Ok(());
         }
 
-        let task_config_files = TaskContextBuilder::load_hierarchy(self, &task_dir).await?;
-        let entries: Vec<(EnvDirective, PathBuf)> = task_config_files
-            .iter()
-            .rev()
-            .map(|(source, cf)| {
-                cf.env_entries()
-                    .map(|ee| ee.into_iter().map(|e| (e, source.clone())))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut env: EnvMap = env::PRISTINE_ENV.clone();
-        let mut resolve_ctx = tera_ctx.clone();
-        if let Some(root) = self
-            .cf(config)
-            .and_then(|cf| cf.project_root())
-            .or_else(|| self.config_root.clone())
-        {
-            resolve_ctx.insert("config_root", &root.to_string_lossy());
-        }
-        let results = EnvResults::resolve(
-            config,
-            resolve_ctx,
-            &env,
-            entries,
-            EnvResolveOptions {
-                vars: false,
-                tools: ToolsFilter::NonToolsOnly,
-                warn_on_missing_required: false,
-            },
-        )
+        let view = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
         .await?;
+        let (mut env, results) = match (view, self.environments()) {
+            // the view already resolved it
+            (Some(view), Some(envs)) => (envs.base_env(), view.env_results().await?.clone()),
+            _ => {
+                let task_config_files =
+                    TaskContextBuilder::load_hierarchy(config, self, &task_dir).await?;
+                let entries: Vec<(EnvDirective, PathBuf)> = task_config_files
+                    .iter()
+                    .rev()
+                    .map(|(source, cf)| {
+                        cf.env_entries()
+                            .map(|ee| ee.into_iter().map(|e| (e, source.clone())))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let env: EnvMap = env::PRISTINE_ENV.clone();
+                let mut resolve_ctx = tera_ctx.clone();
+                if let Some(root) = self
+                    .cf(config)
+                    .and_then(|cf| cf.project_root())
+                    .or_else(|| self.config_root.clone())
+                {
+                    resolve_ctx.insert("config_root", &root.to_string_lossy());
+                }
+                let results = EnvResults::resolve(
+                    config,
+                    resolve_ctx,
+                    &env,
+                    entries,
+                    EnvResolveOptions {
+                        vars: false,
+                        tools: ToolsFilter::NonToolsOnly,
+                        warn_on_missing_required: false,
+                    },
+                )
+                .await?;
+                (env, results)
+            }
+        };
         for (k, (v, _)) in results.env {
             env.insert(k, v);
         }

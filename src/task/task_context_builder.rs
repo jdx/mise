@@ -10,6 +10,7 @@ use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock as Lazy;
 use std::sync::{Arc, RwLock};
 
 type EnvResolutionResult = (
@@ -50,6 +51,16 @@ type DirKey = (PathBuf, Option<String>);
 type HierarchyKey = (PathBuf, PathBuf, Option<String>);
 /// A [`HierarchyKey`] with whether the hierarchy's own files are read.
 type EnvKey = (PathBuf, PathBuf, bool, Option<String>);
+
+type ViewCache = IndexMap<(PathBuf, Option<String>), Arc<tokio::sync::OnceCell<Arc<Config>>>>;
+
+/// One view per directory and `mise_env`, so its env scripts run once.
+static ENVIRONMENT_VIEWS: Lazy<std::sync::Mutex<ViewCache>> =
+    Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
+
+pub(crate) fn reset_environment_views() {
+    ENVIRONMENT_VIEWS.lock().unwrap().clear();
+}
 
 /// Builds toolset and environment context for task execution
 ///
@@ -189,7 +200,7 @@ impl TaskContextBuilder {
                 task_dir.display()
             );
 
-            let task_config_files = Self::load_hierarchy(task, &task_dir).await?;
+            let task_config_files = Self::load_hierarchy(config, task, &task_dir).await?;
 
             let mut builder = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
@@ -273,9 +284,43 @@ impl TaskContextBuilder {
 
     /// The config files in the hierarchy of `dir`, with the task's `mise_env` selected.
     pub(crate) async fn load_hierarchy(
+        config: &Arc<Config>,
         task: &Task,
         dir: &Path,
     ) -> Result<crate::config::ConfigMap> {
+        match Box::pin(Self::environment_view(config, task, dir)).await? {
+            Some(view) => Ok(view.config_files.clone()),
+            None => Self::parse_hierarchy(task, dir).await,
+        }
+    }
+
+    /// The config of a task with `mise_env`: the hierarchy of `dir` with its vars, env and
+    /// tool templates resolved as `-E` would resolve them.
+    pub(crate) async fn environment_view(
+        config: &Arc<Config>,
+        task: &Task,
+        dir: &Path,
+    ) -> Result<Option<Arc<Config>>> {
+        let Some(envs) = task.environments() else {
+            return Ok(None);
+        };
+        let key = (dir.to_path_buf(), task.mise_env().map(String::from));
+        let cell = ENVIRONMENT_VIEWS
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        let view = cell
+            .get_or_try_init(|| async {
+                let files = Self::parse_hierarchy(task, dir).await?;
+                config.seen_with_environments(dir, files, &envs).await
+            })
+            .await?;
+        Ok(Some(view.clone()))
+    }
+
+    async fn parse_hierarchy(task: &Task, dir: &Path) -> Result<crate::config::ConfigMap> {
         let envs = task.environments();
         let (config_paths, idiomatic_filenames) =
             crate::config::load_config_hierarchy(dir, envs.as_ref()).await?;
@@ -303,7 +348,7 @@ impl TaskContextBuilder {
         if let Some(aliases) = self.backend_aliases_cache.read().unwrap().get(&key) {
             return Ok(Arc::clone(aliases));
         }
-        let files = Self::load_hierarchy(task, &task_dir).await?;
+        let files = Self::load_hierarchy(config, task, &task_dir).await?;
         // Lowest precedence first, so a closer config's alias wins.
         let mut aliases = IndexMap::new();
         for (_, cf) in files.iter().rev() {
@@ -360,7 +405,7 @@ impl TaskContextBuilder {
     ) -> Result<Option<crate::config::ConfigMap>> {
         if task.mise_env().is_some() {
             return Ok(match Self::environment_dir(config, task) {
-                Some(dir) => Some(Self::load_hierarchy(task, &dir).await?),
+                Some(dir) => Some(Self::load_hierarchy(config, task, &dir).await?),
                 None => None,
             });
         }
@@ -384,7 +429,7 @@ impl TaskContextBuilder {
             task_dir.display()
         );
 
-        Ok(Some(Self::load_hierarchy(task, task_dir).await?))
+        Ok(Some(Self::load_hierarchy(config, task, task_dir).await?))
     }
 
     /// The config-level `[env]` of a monorepo task's own hierarchy, for a secrets source that
@@ -428,7 +473,10 @@ impl TaskContextBuilder {
         let config_path = Self::config_path(task, task_cf);
         let task_dir = config_path.parent().unwrap_or(config_path);
         let mut base = ts.task_base_env(config, &files, task_dir).await?;
-        let env = base.env.clone();
+        let mut env = base.env.clone();
+        if let Some(envs) = task.environments() {
+            envs.insert_child_vars(&mut env);
+        }
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
@@ -566,6 +614,10 @@ impl TaskContextBuilder {
             Some(ref base) => (base.env.clone(), BTreeSet::new(), base.keys.clone()),
             None => ts.full_env_with_removals_and_keys(config).await?,
         };
+        // env directives run with the task's environments, as its command does
+        if let Some(envs) = task.environments() {
+            envs.insert_child_vars(&mut env);
+        }
         let (tera_ctx, resolved_vars) = self
             .build_tera_context(task, task_cf, ts, config, task_config_files.as_ref())
             .await?;
@@ -800,14 +852,14 @@ impl TaskContextBuilder {
         {
             tera_ctx.insert("config_root", &root.to_string_lossy());
         }
-        let envs = task.environments();
         let mut resolved_vars = None;
-        // With `mise_env` the invocation's vars may come from another environment, so only
-        // the hierarchy's own apply.
-        if let Some(envs) = &envs {
+        if let Some(envs) = task.environments()
+            && let Some(dir) = Self::environment_dir(config, task)
+            && let Some(view) = Box::pin(Self::environment_view(config, task, &dir)).await?
+        {
             envs.apply_to(&mut tera_ctx);
-            tera_ctx.insert("vars", &IndexMap::<String, String>::new());
-            resolved_vars = Some(IndexMap::new());
+            tera_ctx.insert("vars", &view.vars);
+            return Ok((tera_ctx, Some(view.vars.clone())));
         }
         // If we have task-specific config files, resolve vars from them
         if let Some(task_config_files) = task_config_files {
@@ -837,10 +889,7 @@ impl TaskContextBuilder {
                 )
                 .await?;
                 // Merge task vars with existing global vars
-                let mut vars = match envs {
-                    Some(_) => IndexMap::new(),
-                    None => config.vars.clone(),
-                };
+                let mut vars: IndexMap<String, String> = config.vars.clone();
                 for (k, (v, _)) in &vars_results.vars {
                     vars.insert(k.clone(), v.clone());
                 }

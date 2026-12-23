@@ -203,7 +203,7 @@ impl Config {
         let mut env_results = EnvResults::resolve(
             self,
             self.tera_ctx.clone(),
-            &env::PRISTINE_ENV,
+            &dotenv.base_env(),
             entries,
             EnvResolveOptions {
                 vars: false,
@@ -354,10 +354,14 @@ pub(crate) async fn resolve_vars_from_config_files(
         .flatten()
         .collect();
 
+    let base_env = match &config.dir_view {
+        Some(view) => view.base_env(),
+        None => env::PRISTINE_ENV.clone(),
+    };
     EnvResults::resolve(
         config,
         config.tera_ctx.clone(),
-        &env::PRISTINE_ENV,
+        &base_env,
         entries,
         EnvResolveOptions {
             vars: true,

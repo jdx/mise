@@ -641,6 +641,10 @@ so tasks and `[settings]` in `mise.test.toml` are not applied.
 Setting `MISE_ENV` in a task's [`env`](#env) is different: the config files are
 already chosen by then, so it only reaches the command and any `mise` it starts.
 
+For a file task, set it in the script's `#MISE` header. When a `[tasks.<name>]` block adds it
+to a file task instead, `run`, `skip_if` and `dir` use it, but fields rendered as the script
+loads, such as `description` and `sources`, keep the invocation's values.
+
 ### `env`
 
 - **Type**: `{ [key]: string | int | bool | directive }`, the same value forms

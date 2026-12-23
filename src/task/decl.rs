@@ -261,6 +261,13 @@ impl Task {
         if other.dir.is_some() {
             self.dir = other.dir;
             self.dir_rendered = other.dir_rendered;
+            self.raw_dir = other.raw_dir;
+        } else if other.mise_env.is_some()
+            && let Some(raw) = self.raw_dir.take()
+        {
+            // rendered before this block chose the environments it reads
+            self.dir = Some(raw.into());
+            self.dir_rendered = false;
         }
         merge_bool(&mut self.hide, other.hide, other.toml_bool_presence.hide);
         merge_bool(&mut self.raw, other.raw, other.toml_bool_presence.raw);
@@ -424,6 +431,7 @@ impl Task {
             vars: decl.vars,
             dir: decl.dir,
             dir_rendered: false,
+            raw_dir: None,
             hide: decl.hide.unwrap_or(false),
             // Where the task was loaded from decides this, never the declaration: a
             // project task that says `global = true` would otherwise pass for a global

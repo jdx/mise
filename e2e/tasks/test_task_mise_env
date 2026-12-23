@@ -103,3 +103,45 @@ skip_if = 'test "{{ tools.tiny.version }}" = 2.0.1'
 run = 'echo should-not-run'
 TOML
 assert_not_contains "mise run skip_tools 2>&1" "should-not-run"
+
+# vars, tool templates and env scripts all see the task's environments, not the caller's
+cat <<'TOML' >mise.ci.toml
+[vars]
+who = "ci-var"
+TOML
+cat <<'TOML' >mise.picked.toml
+[vars]
+selected = "{{ mise_env | join(sep=',') }}"
+tiny_version = "1.0.1"
+[env]
+SCRIPT_SAW = "{{ exec(command='echo $MISE_ENV') }}"
+[tools]
+tiny = "{{ vars.tiny_version }}"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.picked]
+mise_env = "picked"
+run = 'echo "selected={{ vars.selected }} script=$SCRIPT_SAW"; rtx-tiny'
+TOML
+assert_contains "MISE_ENV=ci mise run picked" "selected=picked script=picked"
+assert_contains "MISE_ENV=ci mise run picked" "v1.0.1"
+
+# a block that adds `mise_env` to a file task re-renders its `dir`
+mkdir -p sub-picked
+cat <<'TOML' >mise.sub.toml
+[vars]
+workdir = "sub-picked"
+TOML
+cat <<'EOS' >mise-tasks/where
+#!/usr/bin/env bash
+#MISE dir="{{ vars.workdir | default(value='.') }}"
+basename "$PWD"
+EOS
+chmod +x mise-tasks/where
+cat <<'TOML' >>mise.toml
+
+[tasks.where]
+mise_env = "sub"
+TOML
+assert_contains "mise run where" "sub-picked"

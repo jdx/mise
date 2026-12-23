@@ -102,7 +102,10 @@ impl<'a> TaskToolInstaller<'a> {
             if let Some(config_root) = config_root {
                 let config_root = canonicalize_path(&config_root);
                 if seen_config_roots.insert((config_root.clone(), task.mise_env())) {
-                    requests.extend(self.collect_tools_from_dir(&config_root, task).await?);
+                    requests.extend(
+                        self.collect_tools_from_dir(config, &config_root, task)
+                            .await?,
+                    );
                 }
             }
         }
@@ -113,11 +116,12 @@ impl<'a> TaskToolInstaller<'a> {
     /// Collect tools from config files found in a directory hierarchy
     async fn collect_tools_from_dir(
         &self,
+        config: &Arc<Config>,
         dir: &Path,
         task: &Task,
     ) -> Result<Vec<crate::toolset::ToolRequest>> {
         let task_name = &task.name;
-        let task_config_files = TaskContextBuilder::load_hierarchy(task, dir).await?;
+        let task_config_files = TaskContextBuilder::load_hierarchy(config, task, dir).await?;
 
         let mut tool_requests: Vec<crate::toolset::ToolRequest> = vec![];
         let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();

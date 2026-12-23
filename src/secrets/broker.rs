@@ -138,6 +138,8 @@ struct OpenKey {
     profile: Option<String>,
     /// the config file whose hierarchy built a monorepo task's toolset
     toolset: Option<PathBuf>,
+    /// the task's `mise_env`, which selects that hierarchy's files
+    mise_env: Option<String>,
 }
 
 pub(crate) struct SourceMemo {
@@ -616,23 +618,25 @@ impl SecretBroker {
         task: &Task,
         selected: &super::config::SelectedSource,
     ) -> Result<Arc<SourceMemo>> {
-        let monorepo = task.cf.is_some() && !task.is_remote();
+        // a monorepo task and one with `mise_env` read other config than the current one
+        let own_config = (task.cf.is_some() && !task.is_remote()) || task.mise_env().is_some();
         let key = OpenKey {
             root: selected.root.clone(),
             profile: selected.profile.clone(),
-            toolset: monorepo
+            toolset: own_config
                 .then(|| task.cf.as_ref().map(|cf| cf.get_path().to_path_buf()))
                 .flatten(),
+            mise_env: task.mise_env().map(String::from),
         };
         let cell = self.opened.entry(key).or_default().clone();
         let opened = cell
             .get_or_init(|| async {
                 let owned: Toolset;
                 let mut config_env = None;
-                let ts: &Toolset = if monorepo {
-                    let task_cf = task.cf.as_ref().expect("monorepo task has a config file");
+                let ts: &Toolset = if own_config {
+                    let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
                     owned = ctx
-                        .build_toolset_for_task(config, task, Some(task_cf), &[])
+                        .build_toolset_for_task(config, task, task_cf, &[])
                         .await
                         .map_err(|e| Arc::<str>::from(format!("{e:#}")))?;
                     config_env = ctx

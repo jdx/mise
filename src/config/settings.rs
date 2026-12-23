@@ -81,9 +81,19 @@ pub(crate) struct DirView {
     /// Warn about a missing required variable instead of failing, so that the rest
     /// of the env still resolves.
     pub(crate) tolerate_missing_required: bool,
+    /// The environments of the task whose `mise_env` this view is for.
+    pub(crate) environments: Option<crate::env::TaskEnvironments>,
 }
 
 impl DirView {
+    /// The env that config is resolved on top of.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.environments {
+            Some(envs) => envs.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
     fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
         Self {
             cwd,
@@ -91,6 +101,7 @@ impl DirView {
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
             tolerate_missing_required: false,
+            environments: None,
         }
     }
 

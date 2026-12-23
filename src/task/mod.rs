@@ -265,6 +265,8 @@ pub struct Task {
     /// rendering it again would run an `exec()` that came in as a directory name. Unset while
     /// `dir` is as written, which includes a template that failed to render.
     pub(crate) dir_rendered: bool,
+    /// `dir` as written, when rendering replaced it
+    pub(crate) raw_dir: Option<Box<str>>,
     pub hide: bool,
     pub global: bool,
     pub raw: bool,
@@ -787,6 +789,7 @@ impl Default for Task {
             toml_bool_presence: Default::default(),
             dir: None,
             dir_rendered: false,
+            raw_dir: None,
             hide: false,
             global: false,
             raw: false,
