@@ -154,3 +154,47 @@ serves main.shop.localhost shop
 # The project's address is now free for pitchfork's project page.
 assert_contains "mise daemons urls" "project: http://shop.localhost:$PITCHFORK_PROXY_PORT"
 assert_not_contains "mise daemons urls" "stack:"
+
+# For a nested project, pitchfork may or may not count a worktree with no
+# pitchfork file of its own. When that decides `primary_label`, mise exports no
+# URL. The daemon starts before the worktree exists, so it is still routed.
+mkdir ../mono
+cd ../mono
+git init -q
+mkdir -p apps/api
+echo 'primary_label = "old"' >apps/api/pitchfork.toml
+sed 's/base = 43200/base = 43300/' ../shop/mise.toml >apps/api/mise.toml
+git add apps
+git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
+cd apps/api
+echo mono >proof
+mise daemons start web
+serves old.mono.localhost mono
+
+git worktree add -qb without ../../../old
+git -C ../../../old rm -rq apps
+git -C ../../../old -c user.name=test -c user.email=test@example.invalid commit -qm "no project"
+# Pitchfork caches the list of worktrees for two seconds.
+sleep 3
+# Without the project, the worktree is not counted: the primary keeps the label.
+serves old.mono.localhost mono
+assert "mise env --json | jq -r .WEB_URL" "null"
+assert_contains "mise daemons urls 2>&1" "cannot tell whether pitchfork counts"
+
+# With the project's mise.toml registered, the same worktree takes the address,
+# and the primary moves to the project's own.
+mkdir -p ../../../old/apps/api
+cp mise.toml ../../../old/apps/api/mise.toml
+(
+  cd ../../../old/apps/api
+  echo sibling >proof
+  mise daemons start web
+)
+for _ in $(seq 20); do
+  body=$(curl --noproxy '*' -s --max-time 30 --resolve "old.mono.localhost:$PITCHFORK_PROXY_PORT:127.0.0.1" "http://old.mono.localhost:$PITCHFORK_PROXY_PORT/proof") || body=
+  [[ $body == sibling ]] && break
+  sleep 1
+done
+assert "echo $body" "sibling"
+serves mono.localhost mono
+assert "mise env --json | jq -r .WEB_URL" "null"
