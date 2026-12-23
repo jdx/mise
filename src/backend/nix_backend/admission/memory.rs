@@ -1,7 +1,7 @@
 //! How much memory this process can still use without swapping, to bound
 //! concurrent nixpkgs evaluations.
 #[cfg(any(target_os = "linux", test))]
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, path::Path};
 
 /// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "linux")]
@@ -125,17 +125,37 @@ fn locate(mounts: &str, path: &str, v1: bool) -> Option<(String, String)> {
         } else {
             kind == "cgroup2"
         };
-        // Backslashes are escaped, and systemd uses them in group names.
-        let mut mount = mount.split(' ').skip(3).map(|s| s.replace("\\134", "\\"));
+        let mut mount = mount.split(' ').skip(3).map(unescape);
         let (root, point) = (mount.next()?, mount.next()?);
         points.insert(point, wanted.then_some(root));
     }
-    let shown = points.into_iter().filter_map(|(point, root)| {
-        let below = path.strip_prefix(root?.trim_end_matches('/'))?;
+    let shown = points.iter().filter_map(|(point, root)| {
+        let below = path.strip_prefix(root.as_ref()?.trim_end_matches('/'))?;
         let below = below.trim_end_matches('/');
-        (below.is_empty() || below.starts_with('/')).then(|| (point, below.to_owned()))
+        (below.is_empty() || below.starts_with('/')).then_some((point, below))
     });
-    shown.max_by_key(|(_, below)| below.len())
+    let (point, below) = shown.max_by_key(|(_, below)| below.len())?;
+    // Another mount on the way to the group would show other groups' limits.
+    let group = format!("{point}{below}");
+    let mut others = points.keys().filter(|other| other.len() > point.len());
+    let crossed = others.any(|other| Path::new(&group).starts_with(other));
+    (!crossed).then(|| (point.clone(), below.to_owned()))
+}
+
+/// Decode a path from `/proc/self/mountinfo`. Backslashes, which systemd uses
+/// in group names, come last so that nothing is decoded twice.
+#[cfg(any(target_os = "linux", test))]
+fn unescape(path: &str) -> String {
+    let escapes = [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\043", "#"),
+        ("\\134", "\\"),
+    ];
+    escapes
+        .iter()
+        .fold(path.to_owned(), |path, (from, to)| path.replace(from, to))
 }
 
 /// What the tightest limit on `path` and its parents up to `point` leaves,
@@ -366,6 +386,29 @@ mod tests {
         assert_eq!(within(&[all, covering]), Some(50));
         assert_eq!(within(&[all, hiding, part]), Some(400));
         assert_eq!(within(&[all, hiding]), None);
+        // Another mount on the way to the group hides it and its parents.
+        let other = "0:26 /x /sys/fs/cgroup/a rw - cgroup2 cgroup2 rw";
+        let on_group = "0:26 /x /sys/fs/cgroup/a/b rw - cgroup2 cgroup2 rw";
+        let beside = "0:26 /x /sys/fs/cgroup/a/bc rw - cgroup2 cgroup2 rw";
+        assert_eq!(within(&[all, other]), None);
+        assert_eq!(within(&[all, other, part]), None);
+        assert_eq!(within(&[all, on_group]), None);
+        assert_eq!(within(&[all, beside]), Some(200));
+    }
+
+    #[test]
+    fn mount_paths_are_unescaped_once() {
+        assert_eq!(unescape(r"/a\040b\011c\012d\043e"), "/a b\tc\nd#e");
+        assert_eq!(unescape(r"/a\134x2db"), r"/a\x2db");
+        assert_eq!(unescape(r"/a\134040b"), r"/a\040b");
+
+        let files = files(&[
+            ("my group/child/cgroup.controllers", "memory"),
+            ("my group/child/memory.max", "500"),
+            ("my group/child/memory.current", "100"),
+        ]);
+        let mount = r"30 20 0:26 /a\040b /sys/fs/cgroup/my\040group rw - cgroup2 cgroup2 rw";
+        assert_eq!(within(9000, "0::/a b/child\n", mount, &files), Some(400));
     }
 
     #[test]
