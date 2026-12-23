@@ -8469,8 +8469,9 @@ impl Lockfile {
                 // A version that needs trust in the config needs it here too, or the lockfile
                 // would turn a `latest` request into it. Safe mode loads such a config without
                 // trust, so it keeps the pin as well.
+                let tool = entry.backend.as_deref().unwrap_or(short);
                 if !Settings::safe_mode()
-                    && crate::config::config_file::version_requires_trust(&entry.version)
+                    && crate::config::config_file::tool_version_requires_trust(tool, &entry.version)
                 {
                     warn_once!(
                         "{} locks {short} to {}, which needs its config to be trusted; ignoring the entry. Run `mise trust` to use it",

@@ -52,7 +52,7 @@ const PNPM_GLOBAL_DIR_ENV_VERSION: &str = "12.0.0";
 
 /// Whether the tool name is a git source (`git+https://…`, `github:o/r`, …)
 /// rather than a registry package.
-fn is_git_spec(name: &str) -> bool {
+pub(super) fn is_git_spec(name: &str) -> bool {
     ["git+", "git://", "github:", "gitlab:", "bitbucket:"]
         .iter()
         .any(|prefix| name.starts_with(prefix))

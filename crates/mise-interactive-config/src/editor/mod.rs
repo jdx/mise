@@ -139,6 +139,16 @@ impl InteractiveConfig {
         }
     }
 
+    /// The position of the choice to select for the preferred specificity: the first that is at
+    /// least that specific, or else the full version. The last choice is the custom entry.
+    fn preferred_choice(&self, choices: &[String]) -> usize {
+        let versions = &choices[..choices.len().saturating_sub(1)];
+        versions
+            .iter()
+            .position(|v| Self::version_to_specificity(v) >= self.preferred_specificity)
+            .unwrap_or(versions.len().saturating_sub(1))
+    }
+
     /// Compute the display path for rendering
     fn compute_path_display(path: &std::path::Path) -> String {
         let abs_path = if path.is_relative() {
