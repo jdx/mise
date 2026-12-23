@@ -1653,7 +1653,10 @@ async fn cancellation_ends_the_wait_for_a_busy_executable() {
 
     let (_dir, program, _writer) = busy_script();
     let checks = AtomicUsize::new(0);
-    let err = super::CmdLineRunner::new(&program)
+    let mut runner = super::CmdLineRunner::new(&program);
+    // As if Ctrl-C had signalled the running commands since this one was made.
+    runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+    let err = runner
         // Not before the first attempt, then after the first wait.
         .execute_async_with_cancel_check(|| checks.fetch_add(1, Ordering::SeqCst) > 0)
         .await
@@ -1676,6 +1679,42 @@ async fn a_stopped_wait_for_a_busy_executable_says_so() {
     let err = format!("{err:?}");
     assert!(err.contains("the run is stopping"), "{err}");
     assert!(!err.contains("Text file busy"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {
+    let (_dir, program, _writer) = busy_script();
+    for spared in [false, true] {
+        let mut runner = super::CmdLineRunner::new(&program)
+            .spare_from_failure_kill(spared)
+            .with_timeout(std::time::Duration::from_millis(100));
+        runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+        let err = format!("{:?}", runner.execute_async().await.unwrap_err());
+        // Cleanup keeps waiting, here until its timeout.
+        assert_eq!(err.contains("Text file busy"), spared, "{err}");
+        assert_eq!(err.contains("the run is stopping"), !spared, "{err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_wait_for_a_busy_executable_counts_against_an_isolated_timeout() {
+    let (_dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nsleep 0.4\n").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+
+    // Long enough for the wait or the script, but not for both.
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(600))
+        .read_isolated(1024)
+        .await
+        .unwrap_err();
+    release.join().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err:?}");
 }
 
 #[cfg(unix)]

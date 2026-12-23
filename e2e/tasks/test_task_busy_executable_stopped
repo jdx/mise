@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# A task still waiting to start, because its file is open for writing, does not
+# start once another task has failed.
+
+# Only Linux refuses to run a file that is open for writing.
+[[ $(uname -s) == Linux ]] || exit 0
+
+mkdir -p mise-tasks
+cat <<'TASK' >mise-tasks/busy
+#!/usr/bin/env bash
+touch busy-ran
+TASK
+chmod +x mise-tasks/busy
+cat <<'TOML' >mise.toml
+[tasks.fail]
+run = "sleep 1; exit 1"
+TOML
+
+# Holds the task file open for writing for a while after `fail` has failed.
+sleep 4 9>>mise-tasks/busy &
+writer=$!
+
+assert_fail "mise run --jobs 2 busy ::: fail" "task failed"
+assert_fail "test -e busy-ran"
+wait "$writer"

@@ -405,6 +405,8 @@ pub struct CmdLineRunner<'a> {
     observe_stdout: Option<OutputObserver<'a>>,
     /// Called once, after the process started and before its output is read.
     on_spawn: Option<Box<dyn FnOnce() + Send + 'a>>,
+    /// [`SWEEPS`] when the runner was made, to notice one that ran since.
+    sweeps_before: usize,
     /// Asked once the process is registered, see [`Self::stop_once_registered_if`].
     stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
     observe_stderr: Option<OutputObserver<'a>>,
@@ -1159,11 +1161,10 @@ impl BusyRetry {
         }
         let mut delay = Duration::from_millis((50 << self.attempt.min(4)).min(500));
         if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if self.timed_out() {
                 return None;
             }
-            delay = delay.min(left);
+            delay = delay.min(deadline.saturating_duration_since(Instant::now()));
         }
         self.attempt += 1;
         trace!(
@@ -1171,6 +1172,12 @@ impl BusyRetry {
             self.attempt
         );
         Some(delay)
+    }
+
+    /// Whether the command's time is up, after which nothing is started.
+    fn timed_out(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -1389,6 +1396,9 @@ enum RunningPid {
 static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, RunningPid>>> = Lazy::new(Default::default);
 /// Set by [`CmdLineRunner::terminate_all`]; nothing started afterwards may keep running.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
+/// How often the running commands have been signalled to stop, by `kill_all` or
+/// `kill_unspared`.
+static SWEEPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
@@ -1785,6 +1795,7 @@ impl<'a> CmdLineRunner<'a> {
             observe_stdout: None,
             on_spawn: None,
             stop_check: None,
+            sweeps_before: SWEEPS.load(Ordering::SeqCst),
             observe_stderr: None,
             timeout: None,
             sandbox: None,
@@ -1849,6 +1860,7 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(unix)]
     fn kill_where(signal: nix::sys::signal::Signal, kill_spared: bool) {
+        SWEEPS.fetch_add(1, Ordering::SeqCst);
         let use_pgroup = should_use_pgroup();
         let own_pgid = nix::unistd::getpgrp();
         let mut pids = RUNNING_PIDS.lock().unwrap();
@@ -1934,6 +1946,7 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(windows)]
     fn kill_where(kill_spared: bool) {
+        SWEEPS.fetch_add(1, Ordering::SeqCst);
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
             pids.iter()
@@ -2588,10 +2601,10 @@ impl<'a> CmdLineRunner<'a> {
         let lossy_stdout = shared_output.is_some();
         #[cfg(not(unix))]
         let lossy_stdout = false;
-        let mut cp = match self.spawn_waitable(&is_cancelled).await {
+        let mut cp = match self.spawn_waitable().await {
             Ok(cp) => cp,
             // Cancelled while waiting for a busy executable: it never started.
-            Err(err) if is_etxtbsy(&err) && is_cancelled() => {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && is_cancelled() => {
                 return Err(crate::errors::ProcessError::TaskInterrupted.into());
             }
             Err(err) => {
@@ -2893,7 +2906,7 @@ impl<'a> CmdLineRunner<'a> {
         }
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry(&|| false)
+            .spawn_async_with_etxtbsy_retry()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3096,7 +3109,7 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry(&|| false)
+            .spawn_async_with_etxtbsy_retry()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3155,7 +3168,7 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry(&|| false)
+            .spawn_async_with_etxtbsy_retry()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
@@ -3258,9 +3271,9 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stdout = Some(Stdio::inherit());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
-        let mut cp = match self.spawn_waitable(&is_cancelled).await {
+        let mut cp = match self.spawn_waitable().await {
             Ok(cp) => cp,
-            Err(err) if is_etxtbsy(&err) && is_cancelled() => {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && is_cancelled() => {
                 return Err(crate::errors::ProcessError::TaskInterrupted.into());
             }
             Err(err) => return Err(self.name_missing_program(err).into()),
@@ -3339,13 +3352,24 @@ impl<'a> CmdLineRunner<'a> {
         true
     }
 
-    /// Fails once [`Self::stop_once_registered_if`] says to stop, so that a wait
-    /// for a busy executable ends saying that rather than that the file is busy.
+    /// Fails once a command still waiting for its busy executable must not start
+    /// any more: what would have stopped it, had it been running, has happened.
+    /// A sweep by [`Self::kill_unspared`] or Ctrl-C reaches only commands that
+    /// have a process, and cleanup spared from them still gets to start.
     fn ensure_not_stopped(&self) -> std::io::Result<()> {
-        match &self.stop_check {
-            Some(stop) if stop() => Err(std::io::Error::other("not started: the run is stopping")),
-            _ => Ok(()),
+        let swept = !self.spared
+            && (SWEEPS.load(Ordering::SeqCst) != self.sweeps_before
+                || crate::cancel::is_cancelled());
+        if swept
+            || TERMINATING.load(Ordering::SeqCst)
+            || self.stop_check.as_ref().is_some_and(|stop| stop())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "not started: the run is stopping",
+            ));
         }
+        Ok(())
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
@@ -3387,12 +3411,17 @@ impl<'a> CmdLineRunner<'a> {
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
                 Err(err) => {
-                    if let Some(delay) = retry.delay(&err) {
-                        std::thread::sleep(delay);
-                        self.ensure_not_stopped()?;
-                        continue;
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(cmd.as_std(), err));
+                    };
+                    std::thread::sleep(delay);
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(
+                            leader.as_ref().unwrap_or(&self.cmd).as_std(),
+                            err,
+                        ));
                     }
-                    return Err(explain_spawn_error(cmd.as_std(), err));
                 }
             }
         }
@@ -3401,20 +3430,15 @@ impl<'a> CmdLineRunner<'a> {
     /// Spawns the command for the `execute_async` methods. With a usage
     /// recorder on Unix, mise reaps the process itself: tokio's reaper discards
     /// what `wait4` reports.
-    async fn spawn_waitable(
-        &mut self,
-        cancelled: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<WaitableChild> {
+    async fn spawn_waitable(&mut self) -> std::io::Result<WaitableChild> {
         #[cfg(unix)]
         if let Some(recorder) = self.usage.clone()
             && !self.kill_on_drop
         {
-            let child = self
-                .spawn_std_child_with_async_etxtbsy_retry(cancelled)
-                .await?;
+            let child = self.spawn_std_child_with_async_etxtbsy_retry().await?;
             return WaitableChild::measured(child, recorder);
         }
-        let child = self.spawn_async_with_etxtbsy_retry(cancelled).await?;
+        let child = self.spawn_async_with_etxtbsy_retry().await?;
         Ok(WaitableChild::from(child))
     }
 
@@ -3423,7 +3447,6 @@ impl<'a> CmdLineRunner<'a> {
     #[cfg(unix)]
     async fn spawn_std_child_with_async_etxtbsy_retry(
         &mut self,
-        cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> std::io::Result<std::process::Child> {
         self.prepare_spawn();
         let mut retry = BusyRetry::new(self.timeout);
@@ -3431,14 +3454,14 @@ impl<'a> CmdLineRunner<'a> {
             match self.cmd.as_std_mut().spawn() {
                 Ok(child) => break child,
                 Err(err) => {
-                    if let Some(delay) = retry.delay(&err) {
-                        tokio::time::sleep(delay).await;
-                        if !cancelled() {
-                            self.ensure_not_stopped()?;
-                            continue;
-                        }
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(self.cmd.as_std(), err));
+                    };
+                    tokio::time::sleep(delay).await;
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(self.cmd.as_std(), err));
                     }
-                    return Err(explain_spawn_error(self.cmd.as_std(), err));
                 }
             }
         };
@@ -3449,21 +3472,15 @@ impl<'a> CmdLineRunner<'a> {
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
-    async fn spawn_async_with_etxtbsy_retry(
-        &mut self,
-        cancelled: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<tokio::process::Child> {
-        let child = self.spawn_child_with_etxtbsy_retry(cancelled).await?;
+    async fn spawn_async_with_etxtbsy_retry(&mut self) -> std::io::Result<tokio::process::Child> {
+        let child = self.spawn_child_with_etxtbsy_retry().await?;
         if let Some(on_spawn) = self.on_spawn.take() {
             on_spawn();
         }
         Ok(child)
     }
 
-    async fn spawn_child_with_etxtbsy_retry(
-        &mut self,
-        cancelled: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<tokio::process::Child> {
+    async fn spawn_child_with_etxtbsy_retry(&mut self) -> std::io::Result<tokio::process::Child> {
         let mut leader = self.prepare_spawn();
         #[cfg(windows)]
         {
@@ -3491,14 +3508,17 @@ impl<'a> CmdLineRunner<'a> {
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
                 Err(err) => {
-                    if let Some(delay) = retry.delay(&err) {
-                        tokio::time::sleep(delay).await;
-                        if !cancelled() {
-                            self.ensure_not_stopped()?;
-                            continue;
-                        }
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(cmd.as_std(), err));
+                    };
+                    tokio::time::sleep(delay).await;
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(
+                            leader.as_ref().unwrap_or(&self.cmd).as_std(),
+                            err,
+                        ));
                     }
-                    return Err(explain_spawn_error(cmd.as_std(), err));
                 }
             }
         }

@@ -31,7 +31,9 @@ impl CmdLineRunner<'_> {
             self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
             self.cmd.process_group(0);
         }
-        let mut child = self.spawn_async_with_etxtbsy_retry(&|| false).await?;
+        // Time spent waiting to spawn is time the command does not get.
+        let started = Instant::now();
+        let mut child = self.spawn_async_with_etxtbsy_retry().await?;
         let _running = RunningPidGuard::new(child.id());
         let tree = ChildTree::new(&mut child)?;
         let stdout = child.stdout.take().expect("piped stdout");
@@ -40,7 +42,7 @@ impl CmdLineRunner<'_> {
         // would let each hold the whole limit first, so a command could
         // allocate twice what was asked before anyone objected.
         let budget = AtomicUsize::new(limit);
-        let result = tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
             tokio::try_join!(
                 child.wait(),
                 capture(stdout, &budget, limit),
