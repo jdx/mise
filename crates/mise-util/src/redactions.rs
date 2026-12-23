@@ -500,9 +500,6 @@ fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
     }
     for text in [text, &masked] {
         spans.extend(url_credential_spans(text, true));
-        // A line break does not end a password: the `/`, `?` or `#` after the
-        // host does. A query has no such end, so its values stop at the line's.
-        spans.extend(userinfo_spans(text, false));
         let mut offset = 0;
         for line in text.split(['\n', '\r']) {
             spans.extend(
@@ -1141,18 +1138,10 @@ mod tests {
                 assert!(out.ends_with("\nlast"), "{url}: {out}");
             }
         }
-        // An unregistered password that spans lines, and lines that only look
-        // like one.
+        // A line break ends a URL, so a later address does not hide the lines
+        // between. git refuses to run with a config key that holds one.
         let none = Redactor::default();
-        for newline in ["\n", "\r", "\r\n"] {
-            let out = redact_output_by_line_with(
-                &none,
-                &format!("bad https://u:pa{newline}TAIL@host/r\nlast"),
-            );
-            assert!(!out.contains("TAIL"), "{out}");
-            assert!(out.ends_with("@host/r\nlast"), "{out}");
-        }
-        let text = "bad https://host/r\nmail me@host";
+        let text = "no Username for 'https://host': prompts disabled\nfatal: me@host: denied";
         assert_eq!(redact_output_by_line_with(&none, text), text);
         // A credential that holds a URL is hidden whole, whatever its query.
         for value in [
