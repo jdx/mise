@@ -24,7 +24,9 @@ printf '%s\n' "cargo-$host" "rust-std-$host" "rustc-$host" \
   "clippy-preview-$host" rust-std-wasm32-unknown-unknown >"$rustlib/components"
 {
   echo 'config_version = "1"'
-  sed 's/.*/[[components]]\npkg = "&"/' "$rustlib/components"
+  while read -r component; do
+    printf '[[components]]\npkg = "%s"\n' "$component"
+  done <"$rustlib/components"
 } >"$rustlib/multirust-config.toml"
 
 cat >"$MISE_CARGO_HOME/bin/cargo" <<'EOF2'
