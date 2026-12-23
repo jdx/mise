@@ -661,6 +661,14 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         return Err(err);
     }
+    // A prune scheduled for an earlier copy at this path does not apply to this
+    // one, which can stay installed even when a step below fails.
+    if let Err(err) = crate::tool_purgatory::forget_path(&install_path) {
+        warn!(
+            "failed to clear the scheduled prune of {}: {err:#}",
+            tv.style()
+        );
+    }
 
     // A postinstall command may itself need the exclusive data lock.
     drop(publication);
@@ -708,13 +716,6 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         }
         return Err(err);
-    }
-    // A prune scheduled for an earlier copy at this path does not apply to this one.
-    if let Err(err) = crate::tool_purgatory::forget_path(&install_path) {
-        warn!(
-            "failed to clear the scheduled prune of {}: {err:#}",
-            tv.style()
-        );
     }
     // Only now: a failed install must not leave commands behind to run later.
     crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
