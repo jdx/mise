@@ -309,8 +309,10 @@ mise bootstrap packages prune --manager brew-cask --force
 Prune names the casks `--force` would remove when it skips them. A forced prune
 removes the app, binary, font, and completion files mise recorded installing,
 except a link that now points elsewhere, and the cask's Caskroom directory.
-Anything a cask's own install steps created, such as a privileged helper or a
-launch agent, stays in place. `--force` never removes a cask Homebrew installed,
+It does not run the cask's uninstall steps, so anything they would have stopped
+or removed, such as a background daemon, is left as it is. Anything a cask's own
+install steps created, such as a privileged helper or a launch agent, also stays
+in place. `--force` never removes a cask Homebrew installed,
 a cask with no mise receipt, an interrupted install, or files shared with
 another cask.
 
