@@ -467,8 +467,7 @@ pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
 /// [`available_metadata_ruby`], adding to `refused` every Ruby 3 or newer that
 /// was passed over because the sandbox cannot run it.
 async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf>> {
-    let on_path = mise_util::file::which_all_no_shims("ruby");
-    if let Some(ruby) = first_usable_ruby(on_path, refused).await? {
+    if let Some(ruby) = first_usable_ruby(rubies_on_path(), refused).await? {
         return Ok(Some(ruby));
     }
     // Each of these is looked up only if the ones before it will not do.
@@ -477,6 +476,13 @@ async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf
     }
     let homebrew = homebrew_ruby(&super::prefix::prefix()).await;
     first_usable_ruby(homebrew, refused).await
+}
+
+/// Every `ruby` on `PATH` that is not a mise shim. A relative `PATH` entry is
+/// made absolute, as evaluation may run from a tap checkout instead.
+fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
+    mise_util::file::which_all_no_shims("ruby")
+        .map(|ruby| std::path::absolute(&ruby).unwrap_or(ruby))
 }
 
 async fn first_usable_ruby(
@@ -572,33 +578,46 @@ async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> 
     if let Some(ruby) = find_metadata_ruby(&mut refused).await? {
         return Ok(ruby);
     }
+    let mut provisioned_refused = false;
     if provision_ruby {
+        // It can be a Ruby already refused above, or one the config points
+        // somewhere the sandbox cannot read.
         let ruby = crate::host::provision_ruby().await?;
-        if ruby_is_compatible(&ruby).await {
+        if let Some(ruby) = first_usable_ruby([ruby.clone()], &mut refused).await? {
             return Ok(ruby);
         }
+        provisioned_refused = refused.contains(&ruby);
     }
     Err(RubyRequired {
         name: name.to_string(),
         refused,
+        provisioned_refused,
     }
     .into())
 }
 
-/// A tap definition could not be evaluated because no Ruby 3 or newer was
-/// available and this lookup was not allowed to provision one.
+/// A tap definition could not be evaluated because no Ruby 3 or newer that the
+/// sandbox can run was available, either because this lookup was not allowed to
+/// provision one or because the provisioned one would not do.
 #[derive(Debug)]
 pub(super) struct RubyRequired {
     pub(super) name: String,
     /// Rubies that are new enough but that the tap sandbox cannot run.
     pub(super) refused: Vec<PathBuf>,
+    /// The Ruby mise provisioned is one of `refused`.
+    pub(super) provisioned_refused: bool,
 }
 
 impl std::fmt::Display for RubyRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remedy = if self.provisioned_refused {
+            "the one mise provides does not run in the tap sandbox, so install a compatible Ruby yourself"
+        } else {
+            "mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself"
+        };
         write!(
             f,
-            "evaluating the tap definition for {} requires Ruby 3 or newer; mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself",
+            "evaluating the tap definition for {} requires Ruby 3 or newer; {remedy}",
             self.name
         )?;
         if !self.refused.is_empty() {
@@ -1178,6 +1197,7 @@ mod tests {
         let err = eyre::Report::from(RubyRequired {
             name: "otel-desktop-viewer".to_string(),
             refused: vec![],
+            provisioned_refused: false,
         })
         .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
         assert!(RubyRequired::caused(&err));
@@ -1192,15 +1212,17 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             let expected = PathBuf::from(std::env::var_os(EXPECTED_RUBY_ENV).unwrap());
-            let found: Vec<_> = mise_util::file::which_all_no_shims("ruby").collect();
+            let found: Vec<_> = rubies_on_path().collect();
             assert_eq!(found, [expected]);
             return Ok(());
         }
 
         let temp = tempfile::tempdir()?;
-        let data_dir = temp.path().join("data");
+        // Resolved, as the working directory a relative entry is joined to is.
+        let root = temp.path().canonicalize()?;
+        let data_dir = root.join("data");
         let shims_dir = data_dir.join("shims");
-        let bin_dir = temp.path().join("bin");
+        let bin_dir = root.join("bin");
         mise_util::file::create_dir_all(&shims_dir)?;
         mise_util::file::create_dir_all(&bin_dir)?;
 
@@ -1211,12 +1233,13 @@ mod tests {
             mise_util::file::make_executable(ruby)?;
         }
 
-        let path = std::env::join_paths([&shims_dir, &bin_dir])?;
+        let path = std::env::join_paths([shims_dir.as_path(), Path::new("bin")])?;
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "brew::tap::tests::ignores_mise_shim_when_selecting_system_ruby",
             ])
+            .current_dir(&root)
             .env(CHILD_ENV, "1")
             .env(EXPECTED_RUBY_ENV, &system_ruby)
             .env("MISE_DATA_DIR", &data_dir)
@@ -1259,15 +1282,20 @@ mod tests {
         let found = first_usable_ruby([shim.clone(), ruby.clone()], &mut refused).await?;
         assert_eq!(found, Some(ruby));
         assert_eq!(refused, std::slice::from_ref(&shim));
-        let message = RubyRequired {
+        let mut err = RubyRequired {
             name: "tool".to_string(),
             refused,
-        }
-        .to_string();
+            provisioned_refused: false,
+        };
+        let message = err.to_string();
         assert!(
             message.ends_with(&format!("(the tap sandbox cannot run {})", shim.display())),
             "{message}"
         );
+        assert!(message.contains("mise installs one"), "{message}");
+        err.provisioned_refused = true;
+        let message = err.to_string();
+        assert!(!message.contains("mise installs one"), "{message}");
         Ok(())
     }
 

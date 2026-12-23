@@ -1653,6 +1653,7 @@ mod tests {
             Report::from(RubyRequired {
                 name: name.to_string(),
                 refused: vec![],
+                provisioned_refused: false,
             })
             .wrap_err(format!("failed to resolve Homebrew tap formula '{name}'"))
         };
@@ -1689,6 +1690,7 @@ mod tests {
             Report::from(RubyRequired {
                 name: "helper".to_string(),
                 refused: vec![],
+                provisioned_refused: false,
             })
         };
         let core = || eyre::eyre!("no core formula 'helper'");
