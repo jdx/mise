@@ -486,9 +486,8 @@ fn worktree_label(dir: &Path, nested: Option<&Path>) -> Option<String> {
     }
 }
 
-/// The linked worktrees of `repository` that go by `label`. Every one counts,
-/// including one without the nested project that pitchfork might leave out: that
-/// depends on things mise does not watch, and here the URL is only withheld.
+/// The linked worktrees of `repository` that go by `label`, including any that
+/// pitchfork might leave out of a nested project.
 fn claimants(repository: &Path, nested: Option<&Path>, label: &str) -> Vec<PathBuf> {
     mise_util::git::linked_worktrees(repository)
         .into_iter()
@@ -501,22 +500,49 @@ fn claimants(repository: &Path, nested: Option<&Path>, label: &str) -> Vec<PathB
 /// primary checkout then has none, as long as that worktree is the only one:
 /// pitchfork drops a label two worktrees claim. Without worktree discovery it
 /// counts no linked worktree, so none takes the label.
-fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<String> {
-    let template = declared_label(dir, nested, "primary_label")?;
-    let label = render_label("primary_label", &template, dir)?;
+///
+/// The inner `None` is a checkout with no label. The outer one is a checkout
+/// whose label cannot be told, so it has no URL: pitchfork may leave out a
+/// worktree with no pitchfork file for a nested project, and whether it counts
+/// decides the label.
+fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<Option<String>> {
+    let Some(label) = declared_label(dir, nested, "primary_label")
+        .and_then(|template| render_label("primary_label", &template, dir))
+    else {
+        return Some(None);
+    };
     let claimants = if discovery {
         claimants(dir, nested, &label)
     } else {
         Vec::new()
     };
+    // Without a nested project pitchfork counts them all, as far as mise knows.
+    let unsure: Vec<&PathBuf> = claimants
+        .iter()
+        .filter(|wt| {
+            nested.is_some()
+                && !label_dirs(wt, nested)
+                    .any(|dir| PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists()))
+        })
+        .collect();
+    // Only a single claimant takes the label, so two sure ones settle it.
+    if let Some(worktree) = unsure.first()
+        && claimants.len() - unsure.len() <= 1
+    {
+        warn_once!(
+            "[daemons] cannot tell whether pitchfork counts the worktree at {} as claiming `primary_label` '{label}', so the primary checkout has no URL. Set a different `primary_label`.",
+            mise_util::file::display_path(worktree)
+        );
+        return None;
+    }
     if let [claimant] = claimants.as_slice() {
         warn_once!(
             "[daemons] `primary_label` '{label}' is also the label of the worktree at {}, so the primary checkout has none. Set a different `primary_label`, or a different `worktree_label` for the worktree.",
             mise_util::file::display_path(claimant)
         );
-        return None;
+        return Some(None);
     }
-    Some(label)
+    Some(Some(label))
 }
 
 /// What [`labels`] reads for `root` besides mise's own configuration, so that a
@@ -679,15 +705,15 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
         );
     }
     // Added after the warning above, which is about linked worktrees only.
-    let worktree = worktree.or_else(|| {
-        linked
-            .is_none()
-            .then(|| {
-                let discovery = proxy_settings().worktree_discovery;
-                primary_label(dir, nested.as_deref(), discovery)
-            })
-            .flatten()
-    });
+    let worktree = if linked.is_some() {
+        worktree
+    } else {
+        let discovery = proxy_settings().worktree_discovery;
+        let Some(label) = primary_label(dir, nested.as_deref(), discovery) else {
+            return Ok(RootLabels::default());
+        };
+        label
+    };
     Ok(RootLabels { project, worktree })
 }
 
@@ -1710,9 +1736,9 @@ mod tests {
         let (primary, linked) = checkout_pair(tmp.path());
         std::fs::write(primary.join("pitchfork.toml"), "primary_label = 'main'\n").unwrap();
         std::fs::write(linked.join("pitchfork.toml"), "worktree_label = 'main'\n").unwrap();
-        assert_eq!(primary_label(&primary, None, true), None);
+        assert_eq!(primary_label(&primary, None, true), Some(None));
         assert_eq!(
-            primary_label(&primary, None, false).as_deref(),
+            primary_label(&primary, None, false).flatten().as_deref(),
             Some("main")
         );
 
@@ -1730,6 +1756,24 @@ mod tests {
             });
             assert!(!settings.worktree_discovery, "{key}");
         }
+    }
+
+    #[test]
+    fn a_claim_pitchfork_may_not_count_withholds_a_nested_primary_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let api = primary.join("apps").join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("pitchfork.toml"), "primary_label = 'shop-pr-42'\n").unwrap();
+        assert_eq!(
+            labels(&api, &settings(None)).unwrap(),
+            RootLabels::default()
+        );
+        // With a pitchfork file of its own the worktree surely claims the label.
+        std::fs::write(linked.join("pitchfork.toml"), "").unwrap();
+        let resolved = labels(&api, &settings(None)).unwrap();
+        assert!(resolved.project.is_some());
+        assert_eq!(resolved.worktree, None);
     }
 
     #[test]
