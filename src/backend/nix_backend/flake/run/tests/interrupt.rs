@@ -153,6 +153,10 @@ fn interrupt_cases(modes: &[&str]) -> Result<()> {
 // The intermediate shell exits before Ctrl-C. Keep the orphan's prefix
 // alive through its 300 ms of cleanup.
 fn orphan_grace(root: &Path) -> Result<()> {
+    // Those 300 ms outlast the normal 100 ms wait. The interrupt grace must
+    // also cover starting `sleep` and exiting, which a loaded runner can
+    // delay past the production 500 ms. mise then rightly keeps the prefix.
+    TEST_INTERRUPT_GRACE.set(Duration::from_secs(5)).unwrap();
     let cache = runtime::Runtime::open(root, "test")?;
     let mut dir = Prefix::new(root, &cache.lease)?;
     let path = dir.path.clone();
