@@ -361,6 +361,9 @@ trusted and records nothing. Configs on the ignore list or under
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) still
 do not load. `CI` also turns on [`yes`](/configuration/settings.html#yes).
 
+An empty `CI`, `CI=0` and `CI=false` do not count as CI. The variable of a CI
+service, such as `GITHUB_ACTIONS`, still does when it is set beside one of them.
+
 Outside CI, `--yes` or `MISE_YES=1` answers the trust prompt with yes, which
 records trust. That applies to a command you entered: shell activation, shell
 completion and the shell's command-not-found handler run mise unasked, so they
