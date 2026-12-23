@@ -431,6 +431,23 @@ impl<'a> RustOptions<'a> {
     }
 }
 
+/// Rewrites `components` and `targets` as sorted lists, so that a comma-separated
+/// string and an array naming the same items compare equal.
+pub(crate) fn canonicalize_list_options(options: &mut ToolVersionOptions) {
+    for name in ["components", "targets"] {
+        let Some(mut items) = RustOptions::new(options).comma_list(name) else {
+            continue;
+        };
+        items.sort();
+        items.dedup();
+        if items.is_empty() {
+            options.opts.shift_remove(name);
+        } else {
+            options.opts.insert(name.into(), string_array(&items));
+        }
+    }
+}
+
 impl RustPlugin {
     /// The part of the satisfaction check that asks rustup.
     async fn rustup_state_satisfied(

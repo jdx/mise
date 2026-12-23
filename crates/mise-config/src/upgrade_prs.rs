@@ -33,6 +33,9 @@ pub struct UpgradePrsConfig {
     /// author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it
     #[serde(default)]
     pub fixup_authors: Vec<String>,
+    /// turn on GitHub auto-merge for the pull request of every group that does not set its own automerge
+    #[serde(default)]
+    pub automerge: bool,
     /// the groups, each opening its own pull request on the branch named after it
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]
@@ -54,6 +57,11 @@ impl UpgradePrsConfig {
             .as_deref()
             .or(self.commit_message.as_deref())
             .unwrap_or(DEFAULT_COMMIT_MESSAGE)
+    }
+
+    /// Whether `group`'s pull request merges once its required checks pass.
+    pub fn automerge(&self, group: &UpgradePrGroup) -> bool {
+        group.automerge.unwrap_or(self.automerge)
     }
 }
 
@@ -96,9 +104,8 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
-    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review
-    #[serde(default)]
-    pub automerge: bool,
+    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review; overrides upgrade_prs.automerge
+    pub automerge: Option<bool>,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
     pub providers: IndexMap<String, Vec<String>>,
@@ -143,6 +150,33 @@ mod tests {
         assert!(aube.bump);
         assert!(!aube.providers.contains_key("bump"));
         assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_group_overrides_automerge() {
+        let config = |toml: &str| -> Vec<bool> {
+            let config: UpgradePrsConfig = toml::from_str(toml).unwrap();
+            config
+                .groups
+                .values()
+                .map(|group| config.automerge(group))
+                .collect()
+        };
+        let groups = r#"
+            [groups.unset]
+            cargo = ["a"]
+            [groups.on]
+            cargo = ["b"]
+            automerge = true
+            [groups.off]
+            cargo = ["c"]
+            automerge = false
+            "#;
+        assert_eq!(config(groups), [false, true, false]);
+        assert_eq!(
+            config(&format!("automerge = true\n{groups}")),
+            [true, true, false]
+        );
     }
 
     #[test]

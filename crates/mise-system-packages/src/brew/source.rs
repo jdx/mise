@@ -643,6 +643,9 @@ fn build_env(
     if !ldflags.is_empty() {
         env.insert("LDFLAGS".into(), ldflags.join(" "));
     }
+    if let Some(node) = super::resolve::node_keg(&by_name, rf, &rf_tag) {
+        env.insert("MISE_BREW_NODE".into(), node.to_string());
+    }
     env
 }
 
@@ -1088,6 +1091,77 @@ end
             )?,
             "completions fish\n"
         );
+        Ok(())
+    }
+
+    /// `require "language/node"` loads, `setup_npm_environment` puts the
+    /// named node keg's npm on PATH once, and a helper mise lacks is named.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_supports_requiring_language_node() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"require "language/node"
+
+class Example < Formula
+  def install
+    2.times { Language::Node.setup_npm_environment }
+    (share/"path").write(ENV["PATH"])
+    Language::Node.std_npm_install_args(libexec)
+  end
+end
+"#,
+        )?;
+
+        let build_path = |node: Option<&str>| -> Result<Vec<PathBuf>> {
+            let mut command = std::process::Command::new(&ruby);
+            command
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("MISE_BREW_NODE");
+            if let Some(node) = node {
+                command.env("MISE_BREW_NODE", node);
+            }
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("formula uses `Language::Node.std_npm_install_args`"),
+                "{stderr}"
+            );
+            let path = mise_util::file::read_to_string(cellar.join("example/1.0.0/share/path"))?;
+            Ok(std::env::split_paths(&path).collect())
+        };
+
+        let npm_bin = tmp.path().join("opt/node@24/libexec/bin");
+        let entries = build_path(Some("node@24"))?;
+        assert_eq!(entries.first(), Some(&npm_bin), "{entries:?}");
+        assert_eq!(
+            entries.iter().filter(|e| **e == npm_bin).count(),
+            1,
+            "{entries:?}"
+        );
+        let entries = build_path(None)?;
+        assert_eq!(entries, [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         Ok(())
     }
 

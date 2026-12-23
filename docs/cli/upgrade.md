@@ -99,7 +99,7 @@ because later commands never prompt for a password; pass `--prune` or run
 - **`--pr-branch <BRANCH>`** — Branch to push the upgrade to [default: mise/upgrade]
 - **`--pr-rebase <NUMBER>`** — With --pr, redo this pull request from the latest commit of its base branch
 
-  This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
+  This is what ticking the rebase box mise comments on an upgrade pull request asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after upgrading, and open no pull request if it fails
 

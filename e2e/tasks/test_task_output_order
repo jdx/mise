@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+# mise reads two pipes independently, so a task whose stdout and stderr end up in
+# the same place gets one pipe, which keeps the order it wrote its lines in.
+
+cat <<'TOML' >mise.toml
+[tasks.a]
+run = "for i in $(seq 1 100); do echo progress $i; done; echo ERROR >&2; for i in $(seq 101 120); do echo progress $i; done"
+
+[tasks.b]
+run = "true"
+TOML
+
+expected=$({
+  seq -f '[a] progress %.0f' 1 100
+  echo '[a] ERROR'
+  seq -f '[a] progress %.0f' 101 120
+})
+
+for style in prefix keep-order; do
+  for _ in $(seq 1 5); do
+    mise run --output "$style" a ::: b >out 2>&1
+    assert "grep -E '^\[a\] (progress|ERROR)' out" "$expected"
+  done
+done
+
+# Redirected apart, the streams stay apart.
+mise run --output prefix a ::: b >out 2>err
+assert_contains "cat err" "[a] ERROR"
+assert_not_contains "cat out" "[a] ERROR"
+
+# A secret written in two pieces is still redacted when the other stream is
+# written to in between.
+cat <<'TOML' >mise.toml
+redactions = ["SECRET"]
+
+[env]
+SECRET = "hunter2"
+
+[tasks.split]
+run = 'printf hun; echo between >&2; sleep 0.2; printf "ter2\\n"'
+
+[tasks.b]
+run = "true"
+TOML
+
+mise run --output prefix split ::: b >out 2>&1
+assert_contains "cat out" "[split] [redacted]"
+assert_not_contains "cat out" "[split] ter2"
+
+# Bytes that are not UTF-8 do not end the shared pipe.
+cat <<'TOML' >mise.toml
+[tasks.binary]
+run = 'printf "\\377\\n" >&2; sleep 0.2; echo after'
+
+[tasks.b]
+run = "true"
+TOML
+
+mise run --output prefix binary ::: b >out 2>&1
+assert_contains "cat out" "[binary] after"
+
+# The task log scrubs URL credentials, which needs the URL on one line.
+cat <<'TOML' >mise.toml
+[tasks.url]
+run = 'printf https://user:; echo between >&2; sleep 0.2; printf "hunter3@example.com\\n"'
+
+[tasks.b]
+run = "true"
+TOML
+
+MISE_TASK_LOGS=1 mise run --output prefix url ::: b >out 2>&1
+assert_contains "mise tasks log url" "https://[redacted]@example.com"

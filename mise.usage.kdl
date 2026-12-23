@@ -3531,6 +3531,51 @@ Quote a key with a dot in its name as TOML does, inside shell quotes: `'tasks."b
         complete file type=path
         complete key run="mise __complete_word__ --candidates key --line={{ words | shell_join | shell_quote }}"
     }
+    cmd unset help="Remove a key from one mise TOML file" effect=write {
+        long_help #"""
+Remove a key from one mise TOML file
+
+Edits the highest-precedence loaded TOML file by default, like `mise config set`.
+Use `--file` to select an existing project file, or `--global`/`--system` to edit
+those config files.
+
+The key may name a value or a whole table. Tables left empty by the removal are
+removed too. Comments directly above, or on the same line as, what is removed go
+with it; the rest of the file is left as it is. It is an error if the file does
+not have the key.
+
+To remove one item from a list, use `mise config set --remove`. This edits
+configuration without uninstalling tools; see `mise unuse` for that.
+"""#
+        flag "-f --file --path" help="Config file to edit, or a directory whose config file to edit" {
+            long_help #"""
+Config file to edit, or a directory whose config file to edit
+
+For a directory, mise edits the TOML config file already there, such as `.mise.toml`, or `mise.toml` when there is none. Defaults to the highest-precedence loaded TOML file other than the global override files.
+"""#
+            arg <FILE>
+        }
+        flag "-g --global" help="Edit the global config file" {
+            conflicts "--file" "--system"
+        }
+        flag --override help="Edit the global override file, `config.override.toml`" {
+            conflicts "--file" "--global" "--system"
+        }
+        flag --system help="Edit the system config file" {
+            conflicts "--file" "--global"
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Dotted key path to remove, such as `tools.python`" help_long=#"""
+Dotted key path to remove, such as `tools.python`
+
+Quote a key with a dot in its name as TOML does, inside shell quotes: `'tasks."build.sh"'`. Unquoted, `tasks.build.sh` still finds the task `build.sh` when there is no key `build` in the way.
+"""#
+        example "mise config unset tools.python" help="Stop requesting python"
+        example "mise config unset -f mise.staging.toml env.NODE_ENV" help="Remove a variable from one file"
+        example "mise config unset -g settings.jobs" help="Remove a setting from the global config"
+        complete file type=path
+        complete key run="mise __complete_word__ --candidates key --line={{ words | shell_join | shell_quote }}"
+    }
 }
 cmd current hide=#true help="Show the active tool versions" effect=read {
     long_help #"""
@@ -4931,8 +4976,8 @@ newest versions of the project's tools; --task then names a task that must
 pass before the pull request is opened or updated. When mise.toml has
 `[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
 request per group, and --daily-group runs some groups on the other days too.
-It also runs when someone ticks the rebase box in one of the pull requests,
-and redoes that pull request from the latest base branch. See
+It also runs when someone ticks the rebase box mise comments on one of the
+pull requests, and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
 """#
         flag "-t --task" help="The task to run when the workflow is triggered [default: ci]" {
@@ -10195,7 +10240,7 @@ Lists each pull request's group, branch, directory, tools and packages.
         long_help #"""
 With --pr, redo this pull request from the latest commit of its base branch
 
-This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
+This is what ticking the rebase box mise comments on an upgrade pull request asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
 """#
         conflicts "--group" "--pr-base" "--dry-run"
         arg <NUMBER>
