@@ -771,6 +771,10 @@ The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-
 `mise lock --bump` without one. `mise upgrade` without a tool argument, and
 `mise skills upgrade`, move them.
 
+It also records the commit of each
+[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags),
+which `mise bootstrap plugins apply` writes.
+
 ### Switching to a new registry backend {#registry-backend-changes}
 
 The registry sometimes moves a tool to a different backend, for example from

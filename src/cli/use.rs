@@ -355,6 +355,9 @@ impl Use {
                             resolve_options.use_locked_version = false;
                         }
                         let mut tvr = tvr;
+                        // Before the source changes: it marks the request as one
+                        // from the command line.
+                        tvr.reapply_alias_options();
                         if Settings::get().generate_lockfiles() {
                             tvr.set_source(cf.source());
                         }
@@ -401,6 +404,15 @@ impl Use {
             Some(lock)
         };
 
+        // Tools named with a version and no options of their own.
+        let versioned: std::collections::HashSet<_> = self
+            .tools
+            .iter()
+            .filter(|target| !target.has_options())
+            .filter_map(|target| target.tool.tvr.as_ref())
+            .map(|tvr| &tvr.ba().short)
+            .collect();
+
         for (ba, tvl) in &versions.iter().chunk_by(|tv| tv.ba()) {
             let versions: Vec<_> = tvl
                 .into_iter()
@@ -422,6 +434,12 @@ impl Use {
                             options,
                             backend,
                         };
+                    }
+                    // Alias options were for installing: copying them could put
+                    // one file's settings or credentials into another. Those of
+                    // a `[tools]` entry that applies are config options and stay.
+                    if versioned.contains(&ba.short) {
+                        request.remove_alias_options();
                     }
                     request
                 })

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# A version that `upgrade --inactive` already replaced waits out its prune delay.
+# Later runs must leave it alone rather than upgrade it again and restart the delay.
+
+mise install dummy@1.0.0
+state="$MISE_STATE_DIR/tool-purgatory.json"
+
+assert_contains "mise upgrade dummy --inactive 2>&1" "1.0.0"
+assert_contains "cat $state" "1.0.0"
+first=$(cat "$state")
+
+sleep 1
+assert_not_contains "mise outdated dummy --inactive" "1.0.0"
+assert_not_contains "mise upgrade dummy --inactive --dry-run 2>&1" "1.0.0"
+mise upgrade dummy --inactive
+assert "cat $state" "$first"
+assert_contains "mise ls --installed dummy" "1.0.0"
+
+# A reinstalled copy does not inherit the old one's prune deadline.
+mise install --force dummy@1.0.0
+assert_not_contains "cat $state 2>/dev/null || true" "1.0.0"
+mise upgrade dummy --inactive
+assert_contains "cat $state" "1.0.0"
+
+# `--prune` still removes it right away.
+mise upgrade dummy --inactive --prune
+assert_not_contains "mise ls --installed dummy" "1.0.0"
+
+# With its replacement gone, a version waiting to be pruned is upgraded again.
+mise uninstall dummy --all
+mise install dummy@1.0.0
+mise upgrade dummy --inactive
+mise uninstall dummy@"$(mise latest dummy)"
+assert_contains "mise upgrade dummy --inactive --dry-run 2>&1" "1.0.0"
+
+# A link that leads nowhere does not stand in for the replacement.
+mkdir linked
+mise link dummy@local "$PWD/linked"
+rmdir linked
+assert_contains "mise upgrade dummy --inactive --dry-run 2>&1" "1.0.0"

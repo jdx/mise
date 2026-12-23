@@ -1,5 +1,4 @@
 use crate::config::{Settings, SettingsExt};
-use clx::progress;
 use eyre::Result;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, create_dir_all};
@@ -10,6 +9,7 @@ use std::{io::Write, sync::OnceLock};
 
 use crate::{env, ui};
 use log::{Level, LevelFilter, Metadata, Record};
+use mise_ui::multi_progress_report::print_above_progress;
 
 #[derive(Debug)]
 struct Logger {
@@ -92,10 +92,9 @@ impl log::Log for Logger {
         if will_log_term {
             let out = self.render(record, term_level, &args);
             if !out.is_empty() {
-                // Use clx pause/resume for clean logging during progress display
-                progress::pause();
-                safe_eprintln!("{out}");
-                progress::resume();
+                // Not a bare clx pause/resume: that would restart progress over a
+                // sudo or confirmation prompt that had paused it.
+                print_above_progress(|| safe_eprintln!("{out}"));
             }
         }
     }
