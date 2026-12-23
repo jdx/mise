@@ -410,10 +410,11 @@ impl Plugin for VfoxPlugin {
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
             // Forced reinstalls wait too: they replace the same destination.
-            let plugin_lock = lock_plugin(&self.plugin_path).await?;
+            let _lock = lock_plugin(&self.plugin_path).await?;
             // Another process may have installed the plugin while this one waited
             // for the lock, and be using it by now, so only --force replaces it.
-            if force || !self.is_installed() {
+            let install = force || !self.is_installed();
+            if install {
                 self.install(config, pr.as_ref()).await?;
             } else {
                 pr.finish_with_message("already installed".into());
@@ -429,8 +430,11 @@ impl Plugin for VfoxPlugin {
             if (plugin_type == PluginType::Package || discovered_type == PluginType::Package)
                 && crate::system::packages::is_builtin_manager_name(&self.name)
             {
-                drop(plugin_lock);
-                file::remove_all(&self.plugin_path)?;
+                // Leave a checkout this process didn't make: its owner may have
+                // configured the plugin differently and be using it.
+                if install {
+                    file::remove_all(&self.plugin_path)?;
+                }
                 bail!(
                     "package plugin '{}' collides with a built-in package manager",
                     self.name

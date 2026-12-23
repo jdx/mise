@@ -40,7 +40,7 @@ cat >"$PWD/bin/git" <<EOS
 #!/usr/bin/env bash
 if [[ " \$* " == *" clone "* ]]; then
   echo clone >>"$PWD/clones"
-  sleep 3
+  sleep "\${CLONE_SECONDS:-2}"
 fi
 exec "$real_git" "\$@"
 EOS
@@ -76,7 +76,7 @@ done
 # A failed install leaves nothing behind for a waiting process to use: here the
 # hook fails the first time, and the process that waited installs the plugin.
 repo="$PWD/sources/asdf-failed-hook"
-cp -r "$PWD/sources/asdf-shared" "$repo"
+cp -R "$PWD/sources/asdf-shared" "$repo"
 cat >"$repo/bin/post-plugin-add" <<EOS
 #!/usr/bin/env bash
 mkdir "$PWD/hook-failed" 2>/dev/null && exit 1
@@ -104,3 +104,26 @@ assert "echo $failed" "1"
 assert "grep -c clone clones" "2"
 assert_succeed "test -e hook-succeeded"
 assert "mise ls-remote asdf-failed-hook" "1.0.0"
+
+# A waiting process that can't use the plugin leaves it for the one that
+# installed it: "apt" is only reserved when it is a package plugin.
+repo="$PWD/sources/vfox-shared"
+mkdir -p as-tool as-package
+cat >as-tool/mise.toml <<EOS
+[plugins]
+"vfox:apt" = "file://$repo"
+EOS
+cat >as-package/mise.toml <<EOS
+[plugins]
+"package:apt" = "file://$repo"
+EOS
+: >clones
+
+CLONE_SECONDS=5 mise -C as-tool plugins install vfox:apt >out-1 2>err-1 &
+tool_pid="$!"
+while ! grep -q clone clones; do sleep 0.1; done
+assert_fail "mise -C as-package plugins install vfox:apt" "collides with a built-in package manager"
+wait "$tool_pid" || fail "tool plugin install failed: $(cat err-1)"
+assert_succeed "test -e $MISE_DATA_DIR/plugins/apt/metadata.lua"
+assert "mise -C as-tool ls-remote apt" "1.0.0"
+assert "grep -c clone clones" "1"
