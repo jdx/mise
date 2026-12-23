@@ -123,3 +123,13 @@ printf '[tools\n' >broken/packages/a/mise.toml
 cd broken || exit 1
 assert_succeed "mise use --path ../plain/mise.toml tiny@3.0.0"
 assert_succeed "mise unuse --no-prune --path ../plain/mise.toml tiny"
+
+# That setting ranks as it would with the environment active: below the
+# directory's mise.local.toml.
+cd .. || exit 1
+mkdir ranked
+printf '[settings]\nlockfile = false\n' >ranked/mise.local.toml
+printf '[settings]\nlockfile = true\n' >ranked/mise.prod.toml
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../ranked/mise.prod.toml tiny@1.0.0"
+assert_fail "test -e ../ranked/mise.prod.lock"

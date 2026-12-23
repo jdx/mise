@@ -77,7 +77,10 @@ pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     has_own_config_filename, trust_config_filenames,
 };
-use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
+use filenames::{
+    TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled,
+    toml_config_filenames_with_env,
+};
 use global_config::{
     GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, global_folder_fragment,
 };
@@ -1033,14 +1036,10 @@ impl Config {
         }
         let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
         let mut view = settings::DirView::resolve_from(root)?;
-        // An inactive environment's config is not among the settings of `root`,
-        // and its lockfile is only read where its own setting applies.
-        if let Some(extra) = extra
-            && crate::lockfile::extract_env_from_config_path(extra).is_some()
-            && config_file::is_path_trusted(extra)
-            && let Some(lockfile) = settings::lockfile_setting_added_by(extra)?
-        {
-            view.lockfile = Some(lockfile);
+        // An inactive environment's lockfile is only read with that environment
+        // active, so its setting is the one in effect then.
+        if let Some(env) = extra.and_then(crate::lockfile::extract_env_from_config_path) {
+            view.lockfile = settings::lockfile_setting_with_env(root, &env)?;
         }
         self.seen_with(root, view, files, true).await
     }

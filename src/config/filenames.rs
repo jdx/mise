@@ -470,6 +470,20 @@ pub(super) static TOML_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
         .collect()
 });
 
+/// [`TOML_CONFIG_FILENAMES`] as they would be with `env` active too.
+pub(super) fn toml_config_filenames_with_env(env: &str) -> Vec<String> {
+    let mut envs = env::MISE_ENV_WITH_AUTO.to_vec();
+    envs.push(env.to_string());
+    layer_config_filenames(
+        SHARED_CONFIG_FILENAMES.iter().map(String::as_str),
+        LOCAL_OVERRIDE_CONFIG_FILENAMES.iter().copied(),
+        &envs,
+    )
+    .into_iter()
+    .filter(|s| s.ends_with(".toml"))
+    .collect()
+}
+
 pub(super) static TOML_CONFIG_MATCHERS: Lazy<Vec<globset::GlobSet>> = Lazy::new(|| {
     TOML_CONFIG_FILENAMES
         .iter()
