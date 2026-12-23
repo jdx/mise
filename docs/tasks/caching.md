@@ -59,6 +59,11 @@ mise adds the config file that defines the task to its sources, and the script
 its `file` names. Editing that config file, even to change a different task,
 makes the task stale.
 
+A config file that only provides an inherited `[env]` value is not added. In a
+monorepo, changing `[env]` in the root `mise.toml` leaves a task defined in
+`packages/api/mise.toml` fresh. If the task depends on such a value, add
+`"../../mise.toml"` to its `sources`; any edit to that file then makes it stale.
+
 A failed run records nothing, so the task stays stale until it succeeds.
 
 ### Outputs
