@@ -6,7 +6,7 @@ use super::fingerprint::{Verification, digest, digest_until};
 use super::provider::NixGroup;
 use crate::backend::{
     NixCache, NixRoot,
-    nix_backend::{nixpkgs as inputs, private},
+    nix_backend::{admission::admit, nixpkgs as inputs, private},
 };
 use crate::{file, hash};
 use eyre::{Result, WrapErr, ensure, eyre};
@@ -78,6 +78,7 @@ fn select(
     let mut outputs = Vec::new();
     for request in requests {
         let attr = &request.name;
+        let permit = admit();
         let library = match &mut remaining {
             Some(records) => {
                 // The lock supplies only the expected identities. The evaluator
@@ -90,6 +91,7 @@ fn select(
             None => nixpkgs::select_library(source, system, attr),
         }
         .wrap_err_with(|| format!("cannot select nix:{attr} library outputs"))?;
+        drop(permit);
         for selected in library {
             let record = selected.record();
             ensure!(

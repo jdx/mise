@@ -1,13 +1,13 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{hosted, nixpkgs};
+use super::super::{admission::admit, hosted, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{LargeSource, Tool, select_tool};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(super) const PREFIX: &str = "nixpkgs-v1-sha256:";
 
@@ -74,32 +74,72 @@ pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersio
     })
 }
 
-// Only memoize the evaluator result. Source::with_source authenticates and
-// indexes the current bytes before every lookup, including a cache hit.
+// Only memoize the evaluator result. Source::with_source returns verified
+// bytes for every lookup, including a cache hit.
 // Rebuild the origin, version check and lock identity outside the memo.
 const MAX_TOOLS: usize = 32;
 const MAX_RETAINED_VERSION_BYTES: usize = 4096;
 
-fn select(
-    tools: &mut VecDeque<Arc<Tool>>,
-    source: &LargeSource<'_>,
-    system: &str,
-    attr: &str,
-) -> Result<Arc<Tool>> {
-    if let Some(tool) = tools.iter().find(|tool| {
-        let row = tool.output().record();
-        row.source_nar_hash == source.nar_hash() && row.system == system && row.attr == attr
-    }) {
-        return Ok(Arc::clone(tool));
+#[derive(Clone, PartialEq, Eq)]
+struct Key {
+    source: String,
+    system: String,
+    attr: String,
+}
+
+/// The result for one key, locked while a lookup evaluates it.
+type Slot = Arc<Mutex<Option<Arc<Tool>>>>;
+
+/// Lookups of different tools run at the same time. Lookups of the same tool
+/// wait for one evaluation and share it.
+struct Tools(Mutex<VecDeque<(Key, Slot)>>);
+
+impl Tools {
+    const fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
     }
-    let tool = Arc::new(select_tool(source, system, attr)?);
-    // Unlike store paths and program names, versions are arbitrary strings.
-    // Still accept unusually large values, but don't retain them.
-    if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES {
-        tools.push_front(Arc::clone(&tool));
-        tools.truncate(MAX_TOOLS);
+
+    fn slots(&self) -> MutexGuard<'_, VecDeque<(Key, Slot)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    Ok(tool)
+
+    fn slot(&self, key: &Key) -> Slot {
+        let mut slots = self.slots();
+        if let Some((_, slot)) = slots.iter().find(|(k, _)| k == key) {
+            return Arc::clone(slot);
+        }
+        let slot = Slot::default();
+        slots.push_front((key.clone(), Arc::clone(&slot)));
+        slots.truncate(MAX_TOOLS);
+        slot
+    }
+
+    fn select(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Tool>> {
+        let slot = self.slot(&Key {
+            source: source.nar_hash().into(),
+            system: system.into(),
+            attr: attr.into(),
+        });
+        let mut selected = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tool) = &*selected {
+            return Ok(Arc::clone(tool));
+        }
+        let result = {
+            let _permit = admit();
+            select_tool(source, system, attr)
+        };
+        // Unlike store paths and program names, versions are arbitrary strings.
+        // Still accept unusually large values, but don't retain them.
+        match result {
+            Ok(tool) if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES => {
+                Ok(Arc::clone(selected.insert(Arc::new(tool))))
+            }
+            result => {
+                self.slots().retain(|(_, other)| !Arc::ptr_eq(other, &slot));
+                Ok(Arc::new(result?))
+            }
+        }
+    }
 }
 
 pub(super) async fn evaluate(
@@ -113,9 +153,8 @@ pub(super) async fn evaluate(
     let source = locked.map(locked_source).transpose()?;
     let (tool, url) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
-            static TOOLS: Mutex<VecDeque<Arc<Tool>>> = Mutex::new(VecDeque::new());
-            let mut tools = TOOLS.lock().unwrap_or_else(|e| e.into_inner());
-            select(&mut tools, source, system, &attr)
+            static TOOLS: Tools = Tools::new();
+            TOOLS.select(source, system, &attr)
         };
         if let Some(source) = source {
             Ok((source.with_source(lookup)?, source.url()))
@@ -196,38 +235,62 @@ mod tests {
 
     #[test]
     fn memo_reuses_only_verified_selections_and_evicts_old_entries() -> Result<()> {
-        let mut tools = VecDeque::new();
+        let tools = Tools::new();
         let bytes = archive("rolling");
         let pin =
             |bytes: &[u8]| format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)));
         let hash = pin(&bytes);
         let source = LargeSource::verify(&bytes, &hash)?;
-        let first = select(&mut tools, &source, "x86_64-linux", "d")?;
-        let hit = select(
-            &mut tools,
-            &LargeSource::verify(&bytes, &hash)?,
-            "x86_64-linux",
-            "d",
-        )?;
+        let first = tools.select(&source, "x86_64-linux", "d")?;
+        let hit = tools.select(&LargeSource::verify(&bytes, &hash)?, "x86_64-linux", "d")?;
         assert!(Arc::ptr_eq(&first, &hit));
-        assert!(select(&mut tools, &source, "x86_64-linux", "absent").is_err());
+        assert!(tools.select(&source, "x86_64-linux", "absent").is_err());
         let long = archive(&"x".repeat(MAX_RETAINED_VERSION_BYTES + 1));
         assert!(LargeSource::verify(&long, &hash).is_err());
         let oversized = LargeSource::verify(&long, &pin(&long))?;
-        select(&mut tools, &oversized, "x86_64-linux", "d")?;
-        assert_eq!(tools.len(), 1);
+        tools.select(&oversized, "x86_64-linux", "d")?;
+        assert_eq!(tools.slots().len(), 1);
 
         for i in 0..MAX_TOOLS {
             let version = i.to_string();
             let other = archive(&version);
             let source = LargeSource::verify(&other, &pin(&other))?;
-            let next = select(&mut tools, &source, "x86_64-linux", "d")?;
+            let next = tools.select(&source, "x86_64-linux", "d")?;
             assert_eq!(next.output().record().version, version);
         }
-        assert_eq!(tools.len(), MAX_TOOLS);
-        let again = select(&mut tools, &source, "x86_64-linux", "d")?;
+        assert_eq!(tools.slots().len(), MAX_TOOLS);
+        let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_lookups_of_one_tool_share_an_evaluation() -> Result<()> {
+        let bytes = archive("rolling");
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
+        let source = LargeSource::verify(&bytes, &hash)?;
+        let tools = Tools::new();
+        let select = |attr| tools.select(&source, "x86_64-linux", attr);
+        let found = std::thread::scope(|scope| {
+            let lookups: Vec<_> = (0..4)
+                .flat_map(|_| ["d", "alias", "absent"])
+                .map(|attr| (attr, scope.spawn(move || select(attr))))
+                .collect();
+            lookups
+                .into_iter()
+                .map(|(attr, lookup)| (attr, lookup.join().unwrap()))
+                .collect::<Vec<_>>()
+        });
+        for (attr, tool) in found {
+            if attr == "absent" {
+                assert!(tool.is_err());
+            } else {
+                assert!(Arc::ptr_eq(&tool?, &select(attr)?));
+            }
+        }
+        // A failure is not kept, so it can be tried again.
+        assert_eq!(tools.slots().len(), 2);
         Ok(())
     }
 
@@ -236,10 +299,10 @@ mod tests {
         let bytes = archive("rolling");
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
         let source = LargeSource::verify(&bytes, &hash)?;
-        let mut tools = VecDeque::new();
-        let mut resolve = |name, version, url| {
+        let tools = Tools::new();
+        let resolve = |name, version, url| {
             from_tool(
-                select(&mut tools, &source, "x86_64-linux", name)?,
+                tools.select(&source, "x86_64-linux", name)?,
                 "linux-x64",
                 version,
                 url,
@@ -261,7 +324,7 @@ mod tests {
         let changed = resolve("d", None, Some("https://example.invalid/source".into()))?;
         assert!(changed.check_lock(Some(&lock)).is_err());
         let other = from_tool(
-            select(&mut tools, &source, "aarch64-darwin", "d")?,
+            tools.select(&source, "aarch64-darwin", "d")?,
             "macos-arm64",
             None,
             None,
