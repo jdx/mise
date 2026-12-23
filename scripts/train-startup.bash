@@ -109,7 +109,7 @@ echo "  train: nix evaluation"
 train_nix trust "$nix_dir" >/dev/null 2>&1
 for package in all system; do
 	# path: keeps mise from taking a Git checkout around TMPDIR as the flake.
-	if ! train_nix nix eval "path:$nix_dir#$package" >/dev/null 2>"$train_dir/nix.log"; then
+	if ! train_nix nix eval "path:.#$package" >/dev/null 2>"$train_dir/nix.log"; then
 		# Every build has the command, so only its error tells that support is missing.
 		if grep -q "requires mise's Nix backend" "$train_dir/nix.log"; then
 			echo "  train: skipped, this binary has no Nix support"
