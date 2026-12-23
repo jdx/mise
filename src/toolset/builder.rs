@@ -56,6 +56,7 @@ pub struct ToolsetBuilder {
     warn_overridden_lockfiles: bool,
     skip_runtime_env: bool,
     args_are_task_tools: bool,
+    enclosing_task_tools: bool,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
     daemons_config: Option<Arc<Config>>,
     left_out_daemons: BTreeSet<(PathBuf, String)>,
@@ -93,6 +94,14 @@ impl ToolsetBuilder {
     /// lock and running did not, and the two named different install dirs.
     pub fn with_task_tool_args(mut self) -> Self {
         self.args_are_task_tools = true;
+        self
+    }
+
+    /// For `mise x` and `mise env`: when a project-only task runs them, they also take the
+    /// tools that task declares. Without this, a tool the task declares that global config
+    /// lists too would be left out with the rest of global config.
+    pub fn with_enclosing_task_tools(mut self) -> Self {
+        self.enclosing_task_tools = true;
         self
     }
 
@@ -178,12 +187,25 @@ impl ToolsetBuilder {
         Ok(toolset)
     }
 
-    pub async fn build(self, config: &Arc<Config>) -> Result<Toolset> {
+    fn add_enclosing_task_tools(&mut self) -> Result<()> {
+        let mut tools = crate::shims::task_tool_args_from_env()?;
+        tools.retain(|tool| !self.args.iter().any(|arg| arg.ba == tool.ba));
+        if !tools.is_empty() {
+            self.args_are_task_tools |= self.args.is_empty();
+            self.args.extend(tools);
+        }
+        Ok(())
+    }
+
+    pub async fn build(mut self, config: &Arc<Config>) -> Result<Toolset> {
         let mut toolset = Toolset {
             ..Default::default()
         };
         let runtime_env: EnvMap = env::vars_safe().collect();
         toolset.project_tools_only = self.only_project_tools(config);
+        if self.enclosing_task_tools && toolset.project_tools_only {
+            self.add_enclosing_task_tools()?;
+        }
         measure!("toolset_builder::build::load_config_files", {
             self.load_config_files(config, &mut toolset)?;
         });

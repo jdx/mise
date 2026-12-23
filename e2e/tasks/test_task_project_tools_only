@@ -30,6 +30,14 @@ run = "mise x -- rtx-tiny"
 
 [tasks.nested]
 run = "mise run global-tiny"
+
+[tasks.own-exec]
+tools = { tiny = "2.0.0" }
+run = "mise x -- rtx-tiny"
+
+[tasks.own-env]
+tools = { tiny = "2.0.0" }
+run = 'eval "\$(mise env -s bash)" && rtx-tiny'
 TOML
 assert "mise install"
 assert "mise install tiny@2.0.0"
@@ -49,6 +57,9 @@ assert_contains "mise run own" "rtx-tiny: v2.0.0"
 assert_fail "MISE_TINY_VERSION=1.0.0 mise run undeclared" "rtx-tiny"
 # `mise x` inside a task follows the task
 assert_fail "mise run exec" "rtx-tiny"
+# and keeps the task's own tools, which global config lists too
+assert_contains "mise run own-exec" "rtx-tiny: v2.0.0"
+assert_contains "mise run own-env" "rtx-tiny: v2.0.0"
 # global tasks keep global tools, even when a project task starts them
 assert_contains "mise run global-tiny" "rtx-tiny: v1.0.0"
 assert_contains "mise run nested" "rtx-tiny: v1.0.0"

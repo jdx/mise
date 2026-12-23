@@ -1479,7 +1479,8 @@ project_tools_only = true
 run = "./build.sh" # can't use a `cargo` that only your global config declares
 ```
 
-Shims, `mise x` and `mise env` inside such a task leave out the same tools. Your shell is unaffected,
+Shims, `mise x` and `mise env` inside such a task leave out the same tools and keep the ones the
+task declares. Your shell is unaffected,
 and so are tasks defined in global or system config. Daemons are not
 limited either, whether a task lists them in `daemons` or runs `mise daemons`. Local config files
 such as `mise.local.toml` count as project config, so the tools they declare stay available. An installed tool the project doesn't declare
