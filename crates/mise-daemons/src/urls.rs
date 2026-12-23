@@ -102,12 +102,6 @@ impl ProxySettings {
         }
     }
 
-    /// The URL of the checkout's own address, which a `proxy = "@"` daemon is
-    /// served at in place of pitchfork's page.
-    pub fn checkout_url(&self, labels: &RootLabels) -> Option<String> {
-        self.page_url(&labels.suffix(&self.tld)?)
-    }
-
     /// Where this checkout's own page lives, for `mise daemons urls`. A primary
     /// checkout without a `primary_label` has no page of its own; its stack is
     /// the project.
@@ -381,8 +375,11 @@ fn render_label(key: &str, template: &str, dir: &Path) -> Option<String> {
             ("path", dir.to_string_lossy().into_owned()),
         ]),
     );
-    let mut renderer = mise_util::tera::get_tera(None);
-    match mise_util::tera::render_str(&mut renderer, template, &ctx) {
+    let mut renderer = label_renderer();
+    let rendered = renderer
+        .add_raw_template(key, template)
+        .and_then(|()| renderer.render(key, &ctx));
+    match rendered {
         Ok(label) => sanitize_label(&label),
         Err(err) => {
             warn_once!(
@@ -392,6 +389,30 @@ fn render_label(key: &str, template: &str, dir: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// Pitchfork's engine for label templates: Tera's built-ins and its own
+/// `default` filter. Not mise's, whose `exec`, `read_file` and `get_env` would
+/// let an unreviewed pitchfork config run commands or name a host pitchfork
+/// does not serve.
+fn label_renderer() -> tera::Tera {
+    let mut tera = tera::Tera::default();
+    tera.register_filter(
+        "default",
+        |value: &tera::Value,
+         kwargs: tera::Kwargs,
+         _: &tera::State|
+         -> tera::TeraResult<tera::Value> {
+            let fallback = kwargs.must_get::<tera::Value>("value")?;
+            let boolean = kwargs.get::<bool>("boolean")?.unwrap_or_default();
+            if value.is_undefined() || value.is_none() || (boolean && !value.is_truthy()) {
+                Ok(fallback)
+            } else {
+                Ok(value.clone())
+            }
+        },
+    );
+    tera
 }
 
 /// The label naming one linked worktree: what its own configuration declares,
@@ -407,14 +428,6 @@ fn worktree_label(dir: &Path) -> Option<String> {
 /// asks for one.
 fn primary_label(dir: &Path) -> Option<String> {
     render_label("primary_label", &declared_label(dir, "primary_label")?, dir)
-}
-
-/// Whether the primary checkout of `root`'s repository sets a `primary_label`,
-/// which leaves the project's address to pitchfork's project page.
-pub fn has_primary_label(root: &Path) -> bool {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let checkout = mise_util::git::checkout_of(&root);
-    primary_label(checkout.repository.as_deref().unwrap_or(&root)).is_some()
 }
 
 /// The hostname components for a project root, derived the way pitchfork
@@ -1398,5 +1411,18 @@ mod tests {
         assert_eq!(resolved.worktree.as_deref(), Some("shop-main"));
         let resolved = labels(&linked, &settings(None)).unwrap();
         assert_eq!(resolved.worktree.as_deref(), Some("wt-shop-pr-42"));
+    }
+
+    #[test]
+    fn label_templates_get_only_pitchforks_functions() {
+        let dir = Path::new("/src/shop");
+        let render = |template| render_label("primary_label", template, dir);
+        assert_eq!(render("{{ exec(command='echo ran') }}"), None);
+        assert_eq!(render("{{ get_env(name='HOME') }}"), None);
+        assert_eq!(render("{{ read_file(path='/etc/hostname') }}"), None);
+        assert_eq!(
+            render("{{ worktree.missing | default(value=worktree.name) }}").as_deref(),
+            Some("shop")
+        );
     }
 }

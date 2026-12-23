@@ -39,6 +39,13 @@ git add mise.toml
 git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
 git worktree add -qb feature ../feature
 
+# A label template gets pitchfork's functions, not mise's, so it cannot run
+# commands.
+echo "primary_label = \"{{ exec(command='touch $TMPDIR/label-ran') }}\"" >pitchfork.local.toml
+assert_contains "mise daemons urls 2>&1" "cannot render primary_label"
+assert_fail "test -e '$TMPDIR/label-ran'"
+rm pitchfork.local.toml
+
 serves() {
   local host=$1 body=$2 status=000
   local hostport="$host:$PITCHFORK_PROXY_PORT"
@@ -64,7 +71,13 @@ for checkout in "$PWD" "$PWD/../feature"; do
     assert "mise env --json | jq -r .WEB_URL" "$url"
     assert "mise daemons urls --json | jq -r '.[] | select(.name == \"web\") | .url'" "$url"
     # The daemon stands where the checkout's page would be.
-    assert_not_contains "mise daemons urls" "project:"
+    assert_not_contains "mise daemons urls" "stack:"
+    if [[ $name == feature ]]; then
+      # The project's address is not this worktree's, so it stays listed.
+      assert_contains "mise daemons urls" "project: http://shop.localhost:$PITCHFORK_PROXY_PORT"
+    else
+      assert_not_contains "mise daemons urls" "project:"
+    fi
     serves "$host" "$name"
     # Names under the address reach it too.
     serves "acme.$host" "$name"

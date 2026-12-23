@@ -530,7 +530,7 @@ proxy = "@"
 `WEB_URL` is that address. With pitchfork's `proxy.wildcard` (on by default),
 names under it that no other daemon claims reach this daemon too, such as
 `acme.shop.localhost`. The daemon replaces pitchfork's page at that address, so
-`mise daemons urls` leaves that page out. One daemon per checkout can take the
+`mise daemons urls` leaves the page out when it lists a daemon there. One daemon per checkout can take the
 address; if two ask for it, neither gets a URL. It needs pitchfork 2.39.0 or
 later.
 
@@ -609,7 +609,9 @@ it sets `primary_label`, which mise reads too (pitchfork 2.39.0 or later). With
 `primary_label = "main"`, its `api` daemon is at
 `https://api.main.shop.localhost` and a `proxy = "@"` daemon is at
 `https://main.shop.localhost`. Both keys can be
-[templates](https://pitchfork.jdx.dev/guides/port-management.html).
+[templates](https://pitchfork.jdx.dev/guides/port-management.html). They get
+pitchfork's template functions, not mise's, so they cannot run commands or read
+files.
 
 Unless `worktree_label` is a template, set it in `pitchfork.local.toml` and
 gitignore it: a tracked file is shared by every checkout, and each worktree
