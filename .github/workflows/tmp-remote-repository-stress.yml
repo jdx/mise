@@ -9,7 +9,7 @@ concurrency:
 permissions: {}
 jobs:
   stress:
-    if: github.actor == 'jdx' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.actor == 'jdx' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'jdx' && vars.WINDOWS_SELF_HOSTED == 'true'
     runs-on: ["self-hosted", "jdx-win-trusted-v1"]
     timeout-minutes: 40
     permissions:
@@ -36,7 +36,7 @@ jobs:
           while ((Get-Date) -lt $end) {
             $n++
             # every fourth run is the whole suite, as in windows-unit
-            $filter = if ($n % 4) { @('remote_repository') } else { @() }
+            $filter = @(if ($n % 4) { 'remote_repository' })
             $out = & $exe @filter --test-threads=1 2>&1 | Out-String
             if ($LASTEXITCODE) {
               $failed++

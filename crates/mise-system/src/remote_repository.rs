@@ -28,10 +28,21 @@ pub struct InstallOptions {
 
 /// What git said about a failed command, for the end of an error message.
 /// `validate_origin` keeps credentials out of the origin itself, but
-/// `url.<base>.insteadOf` can put them back into the URL git prints.
+/// `url.<base>.insteadOf` can put them back into the URL git prints. Git prints
+/// that URL raw, so a space or a quote does not end it: each line is redacted
+/// as one URL, which drops the rest of a line that has a credential in a query.
+/// Control characters are escaped because a remote can send its own messages.
 fn git_failure(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = mise_util::redactions::redact_output(stderr.trim());
+    let stderr = mise_util::redactions::redact_output(stderr.trim())
+        .split(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let line = mise_util::redactions::redact_output_in_arg(line);
+            mise_util::style::escape_controls(&line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     if stderr.is_empty() {
         output.status.to_string()
     } else {
@@ -510,12 +521,29 @@ mod tests {
         };
         // a URL rewritten by `url.<base>.insteadOf` carries the user's token
         let message = failure(
-            "fatal: unable to access 'https://user:hunter2@example.invalid/r.git?private_token=hunter3': timed out\n",
+            "fatal: unable to access 'https://user:hunter2@example.invalid/r.git': timed out\n",
         );
         assert!(message.contains("unable to access"), "{message}");
         assert!(message.contains("example.invalid/r.git"), "{message}");
         assert!(message.ends_with("timed out"), "{message}");
         assert!(!message.contains("hunter"), "{message}");
+        for url in [
+            "https://example.invalid/r.git?private_token=hunter2",
+            "https://example.invalid/my\"r.git?private_token=hunter2",
+            "https://example.invalid/my r.git?private_token=hunter2",
+            "https://example.invalid/r.git?private_token=a\"hunter2",
+        ] {
+            let message = failure(&format!(
+                "fatal: repository '{url}' not found\nfatal: bye\n"
+            ));
+            assert!(message.contains("example.invalid"), "{message}");
+            assert!(message.ends_with("\nfatal: bye"), "{message}");
+            assert!(!message.contains("hunter"), "{message}");
+        }
+        // a remote's own messages reach stderr
+        let message = failure("remote: \u{1b}[2Jgone\r\nfatal: denied\n");
+        assert!(!message.contains(['\u{1b}', '\r']), "{message:?}");
+        assert!(message.ends_with("\nfatal: denied"), "{message:?}");
         // git may be killed before it says anything
         assert_eq!(failure(""), std::process::ExitStatus::default().to_string());
     }
