@@ -1356,6 +1356,10 @@ fn get_pristine_env(mise_diff: &EnvDiff, orig_env: EnvMap) -> EnvMap {
     env
 }
 
+/// Set in the environment of a task under `task_config.project_tools_only`, so shims and
+/// `mise x` or `mise env` inside it leave out global and system tools too.
+pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
+
 /// Names-only marker a parent mise sets in the environment of a child that was
 /// granted secrets: a comma-separated list of variable names, never values.
 pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";

@@ -29,9 +29,7 @@ pub enum ConfigScope {
     SystemOnly,
 }
 
-/// Set in the environment of a task under `task_config.project_tools_only`, so shims and
-/// `mise x` or `mise env` inside it leave out global and system tools too.
-pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
+pub use mise_util::env::PROJECT_TOOLS_ONLY_ENV;
 
 /// Whether to leave out tools that only global or system config declares.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

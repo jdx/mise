@@ -387,6 +387,7 @@ impl Runtime {
             .args(args)
             .envs(&self.env)
             .env_remove("PITCHFORK_CONFIG")
+            .env_remove(mise_util::env::PROJECT_TOOLS_ONLY_ENV)
             .current_dir(root)
             .kill_on_drop(true);
         strip_inherited_secrets(&mut command, &mise_util::env::INHERITED_SECRET_KEYS);
@@ -866,6 +867,7 @@ impl Runtime {
             .args(args)
             .envs(&self.env)
             .env_remove("PITCHFORK_CONFIG")
+            .env_remove(mise_util::env::PROJECT_TOOLS_ONLY_ENV)
             .current_dir(root)
             .raw(true);
         for k in inherited_secret_env_names() {

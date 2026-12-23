@@ -17,7 +17,9 @@ use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
 use crate::task::GetMatchingExt;
-use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
+use crate::toolset::{
+    ProjectToolsOnly, ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder,
+};
 
 pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Config>> {
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
@@ -104,7 +106,10 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
 /// no network round trip -- which matters when this runs on every `mise run`
 /// of a task that requires daemons.
 async fn build_offline(config: &Arc<Config>, args: &[ToolArg]) -> Result<Toolset> {
+    // Daemons are not a task's own commands: a task's `daemons` are started
+    // outside its restriction, so `mise daemons` inside one is too.
     ToolsetBuilder::new()
+        .with_project_tools_only(ProjectToolsOnly::Off)
         .with_args(args)
         .with_default_to_latest(true)
         .with_resolve_options(crate::toolset::ResolveOptions {

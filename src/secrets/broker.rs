@@ -138,6 +138,8 @@ struct OpenKey {
     profile: Option<String>,
     /// the config file whose hierarchy built a monorepo task's toolset
     toolset: Option<PathBuf>,
+    /// that task's own `tools`, which its source's environment can depend on
+    tools: Option<String>,
 }
 
 pub(crate) struct SourceMemo {
@@ -623,6 +625,7 @@ impl SecretBroker {
             toolset: monorepo
                 .then(|| task.cf.as_ref().map(|cf| cf.get_path().to_path_buf()))
                 .flatten(),
+            tools: monorepo.then(|| format!("{:?}", task.tools)),
         };
         let cell = self.opened.entry(key).or_default().clone();
         let opened = cell
