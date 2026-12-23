@@ -15,8 +15,8 @@ use crate::git::Git;
 use crate::task::Task;
 use crate::task::deps::Deps;
 use crate::task::task_source_checker::{
-    build_source_matcher, is_source, lexical_normalize, names_one_place, parent_dir_pops_glob,
-    task_cwd,
+    build_source_matcher, expand_glob_braces, is_source, lexical_normalize, names_one_place,
+    parent_dir_pops_glob, task_cwd,
 };
 use crate::task::task_source_gitignore::is_gitignore_entry;
 use crate::task::workspace::git::{WorkspaceChanges, WorkspaceGitRevisions};
@@ -677,6 +677,9 @@ fn resolve_parent(path: &Path) -> PathBuf {
 /// their symlinks resolved, so it selects files by the paths Git reports for them. A bare
 /// name or glob that no link redirects is returned as written.
 ///
+/// Braces are expanded first, as the source matcher does, so a bare alternative stays bare
+/// next to one with a directory (`{go.mod,src/**}`).
+///
 /// The part from the first glob component on stays as written. A pattern whose `..` would
 /// collapse a glob component is returned unchanged, as the source matcher does.
 fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
@@ -687,9 +690,27 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
     } else {
         ("", pattern)
     };
+    // The matcher warns about and skips a pattern that does not expand.
+    let Ok(alternatives) = expand_glob_braces(body) else {
+        return vec![pattern.to_string()];
+    };
+    alternatives
+        .iter()
+        .flat_map(|body| resolve_alternative(task_cwd, prefix, body))
+        .collect()
+}
+
+/// [`resolve_pattern`] for one brace alternative. `prefix` is the entry's own negation: an
+/// alternative that begins with `!` or `#` names a file.
+fn resolve_alternative(task_cwd: &Path, prefix: &str, body: &str) -> Vec<String> {
+    let as_is = || {
+        let literal = prefix.is_empty() && (body.starts_with('!') || body.starts_with('#'));
+        let dot = if literal { "./" } else { "" };
+        format!("{prefix}{dot}{body}")
+    };
     let body_path = Path::new(body);
     if parent_dir_pops_glob(body_path) {
-        return vec![pattern.to_string()];
+        return vec![as_is()];
     }
     let absolute = lexical_normalize(&task_cwd.join(body_path));
     let mut literal = PathBuf::new();
@@ -733,7 +754,7 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
         .into_iter()
         .map(|path| {
             if as_written.as_ref() == Some(&path) {
-                pattern.to_string()
+                as_is()
             } else {
                 format!("{prefix}{}{trailing_slash}", path.to_string_lossy())
             }
@@ -782,6 +803,17 @@ mod tests {
         assert_eq!(
             matches("/repo", &selected, &changes),
             ["a/#x", "a/go.mod", "a/main.go"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_brace_alternatives_still_match_nested_files() {
+        let selected = resolve_pattern(Path::new("/repo"), "{go.mod,src/**}");
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            matches("/repo", &selected, &["a/go.mod", "a/src/x", "src/x"]),
+            ["a/go.mod", "src/x"]
         );
     }
 
