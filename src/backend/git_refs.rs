@@ -23,6 +23,13 @@ pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
     may_be_unpublished_commit(version) && sources_named(tool).iter().any(|full| is_git_source(full))
 }
 
+/// [`names_unpublished_commit`] for the backend an install is about to use. It is what aliases
+/// and the environment led to, so nothing is looked up again: a `MISE_BACKENDS_*` variable
+/// named after it would replace a tool the config calls that, not this one.
+pub(crate) fn installs_unpublished_commit(backend: &str, version: &str) -> bool {
+    may_be_unpublished_commit(version) && is_git_source(backend)
+}
+
 /// Whether the tool key itself holds such a ref, which is installed for the version `latest`:
 /// `npm:github:o/r#<commit>`, or `pypi:git+https://host/o/r@<commit>`. What follows the `#` of a
 /// `pypi:` or `pipx:` source is no ref.
@@ -189,6 +196,9 @@ mod tests {
             "npm:prettier",
         );
         assert!(!names_unpublished_commit(tool, COMMIT));
+        // an alias that led to this backend still installs from it
+        assert!(installs_unpublished_commit(tool, COMMIT));
+        assert!(!installs_unpublished_commit(tool, "v1.0.0"));
         crate::env::remove_var("MISE_BACKENDS_NPM_GITHUB_O_GIT_REFS_OVERRIDE");
         assert!(names_unpublished_commit(tool, COMMIT));
     }

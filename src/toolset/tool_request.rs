@@ -677,7 +677,7 @@ impl ToolRequest {
             | ToolSource::MiseTomlDaemon(path)
             | ToolSource::IdiomaticVersionFile(path)
                 if !crate::config::is_global_config(path)
-                    && crate::backend::git_refs::names_unpublished_commit(
+                    && crate::backend::git_refs::installs_unpublished_commit(
                         &self.ba().full(),
                         &self.version(),
                     ) =>

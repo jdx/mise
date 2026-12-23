@@ -94,6 +94,10 @@ assert_not_contains "cat $MISE_DATA_DIR/installs/.mise-installs.toml" "npm:git+"
 mkdir repointed
 printf '[tools]\nmytool = "%s"\n' "$commit" >repointed/mise.toml
 assert_fail_contains "cd repointed && gitpkg 2>&1 </dev/null" "not trusted"
+# a variable named after what the alias leads to does not change what is installed
+assert_fail_contains "cd repointed && MISE_BACKENDS_NPM_GIT_HTTPS_GITLAB_COM_MISE_E2E_GROUP_GITPKG_GIT=npm:gitpkg gitpkg 2>&1 </dev/null" "not trusted"
+# refused before the install, not only before the tool runs
+assert_not_contains "ls $MISE_DATA_DIR/installs/mytool" "$commit"
 printf '[tools]\nmytool = "latest"\n' >repointed/mise.toml
 printf '[[tools.mytool]]\nversion = "%s"\n' "$commit" >repointed/mise.lock
 assert_contains "cd repointed && gitpkg 2>&1 </dev/null" "needs its config to be trusted"
