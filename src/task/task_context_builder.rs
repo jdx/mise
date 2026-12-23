@@ -440,6 +440,8 @@ impl TaskContextBuilder {
         } else {
             base.env.clone()
         };
+        let task_path = env.get(&*env::PATH_KEY).cloned();
+        let all_path = base.env.get(&*env::PATH_KEY).cloned();
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
@@ -448,11 +450,18 @@ impl TaskContextBuilder {
             self.hierarchy_env_results(config, task_cf, &tera_ctx, &env, entries)
                 .await?
         };
-        let values = results
+        let mut values: BTreeMap<String, String> = results
             .env
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
+        // an `[env]` PATH that extends `{{env.PATH}}` extended the task's; the source keeps
+        // every tool in reach
+        if let (Some(task_path), Some(all_path)) = (task_path, all_path)
+            && let Some(path) = values.get_mut(&*env::PATH_KEY)
+        {
+            *path = path.replacen(&task_path, &all_path, 1);
+        }
         // the source starts from the task's base env too, never the current project's; the
         // hierarchy's `_.path` entries go in front of it when the source env is built
         let path = base.path(ts, &[], &results.env_paths_append);
