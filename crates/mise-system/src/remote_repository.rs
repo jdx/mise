@@ -34,13 +34,10 @@ pub struct InstallOptions {
 /// Control characters are escaped because a remote can send its own messages.
 fn git_failure(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = mise_util::redactions::redact_output(stderr.trim())
+    let stderr = mise_util::redactions::redact_output_by_line(stderr.trim())
         .split(['\n', '\r'])
         .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let line = mise_util::redactions::redact_output_in_arg(line);
-            mise_util::style::escape_controls(&line)
-        })
+        .map(mise_util::style::escape_controls)
         .collect::<Vec<_>>()
         .join("\n");
     if stderr.is_empty() {
