@@ -959,10 +959,6 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
-        // `--prune` still takes these, since it removes them right away.
-        if self.inactive && self.prune_mode()? != PruneMode::Immediate {
-            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
-        }
         let pin = self.pin || Settings::get().pin;
         // Groups claim tools by the name the config gives them, so two aliases
         // of one backend are two tools here too.
@@ -1107,6 +1103,12 @@ impl Upgrade {
                 checked.warn_unchecked();
                 return Ok(());
             }
+        }
+        // After the `--vulnerable` audit, which would otherwise report no newer
+        // version for one of these. `--prune` still takes them, since it removes
+        // them right away.
+        if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
         }
         if self.for_auto_update {
             // Another version of the same tool can opt out: `auto_update` upgrades

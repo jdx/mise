@@ -42,8 +42,11 @@ pub async fn drop_replaced_inactive(
     outdated.retain(|o| {
         o.source != ToolSource::Unknown
             || !scheduled.contains_key(&o.tool_version.install_path())
-            || !installed.iter().any(|(_, tv)| {
-                tv.ba() == o.tool_version.ba() && !scheduled.contains_key(&tv.install_path())
+            || !installed.iter().any(|(backend, tv)| {
+                tv.ba() == o.tool_version.ba()
+                    && !scheduled.contains_key(&tv.install_path())
+                    // The listing keeps `mise link`s whose target is gone.
+                    && backend.is_version_installed(config, tv, true)
             })
     });
     Ok(())

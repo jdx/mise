@@ -27,3 +27,9 @@ mise install dummy@1.0.0
 mise upgrade dummy --inactive
 mise uninstall dummy@"$(mise latest dummy)"
 assert_contains "mise upgrade dummy --inactive --dry-run 2>&1" "1.0.0"
+
+# A link that leads nowhere does not stand in for the replacement.
+mkdir linked
+mise link dummy@local "$PWD/linked"
+rmdir linked
+assert_contains "mise upgrade dummy --inactive --dry-run 2>&1" "1.0.0"
