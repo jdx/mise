@@ -322,7 +322,7 @@ zipsign-api = { version = "0.3", optional = true }
 # Not on 32-bit Arm, where mimalloc needs libatomic from the C toolchain. no_thp,
 # because asking the kernel for huge pages costs more than a short command takes.
 [target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
-mimalloc = { version = "0.1.52", features = ["no_thp"] }
+mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 jdix-index = { version = "1", optional = true }
