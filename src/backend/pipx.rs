@@ -1735,13 +1735,18 @@ impl PIPXBackend {
                 url = format!("{}/simple", base_url.trim_end_matches('/'));
             }
         } else {
-            // For custom registries, ensure they end with /simple
+            // For custom registries, convert a JSON API URL to its simple index
             if url.ends_with("/json") {
                 // Replace /json with /simple
                 url = url.replace("/json", "/simple");
             } else if !url.ends_with("/simple") {
-                // If it doesn't end with /simple, append it
-                url = format!("{url}/simple");
+                if registry_url.contains("{}") {
+                    // A simple-index template such as devpi's `<root>/+simple/{}/` names
+                    // the index itself, whatever its path is called
+                    url.push('/');
+                } else {
+                    url = format!("{url}/simple");
+                }
             }
         }
 
@@ -3929,6 +3934,48 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             internal,
             identity(Some("https://pypi.other.example/simple/{}/"))
         );
+        Settings::reset(None);
+    }
+
+    #[test]
+    fn install_index_url_keeps_the_path_of_a_simple_index() {
+        use crate::config::settings::SettingsPartial;
+        use crate::config::{Settings, SettingsExt};
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        for (registry, index) in [
+            // JSON templates and PyPI
+            ("https://pypi.org/pypi/{}/json", "https://pypi.org/simple"),
+            ("https://pypi.org/simple/{}/", "https://pypi.org/simple"),
+            (
+                "https://packages.example.com/pypi/{}/json",
+                "https://packages.example.com/pypi//simple",
+            ),
+            // simple-index templates
+            (
+                "https://packages.example.com/simple/{}/",
+                "https://packages.example.com/simple",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
+            ),
+            // not a template: still read as the root above `simple`
+            (
+                "https://packages.example.com/root",
+                "https://packages.example.com/root/simple",
+            ),
+        ] {
+            let mut partial = SettingsPartial::empty();
+            partial.pypi.registry_url = Some(registry.to_string());
+            Settings::reset(Some(partial));
+            assert_eq!(PIPXBackend::get_index_url().unwrap(), index, "{registry}");
+        }
         Settings::reset(None);
     }
 
