@@ -1,5 +1,5 @@
 ---
-description: Start a daemon defined in another repository, or share one PostgreSQL, CockroachDB, or NATS server across checkouts.
+description: Reuse a daemon declaration across projects, start a daemon defined in another repository, or share one PostgreSQL, CockroachDB, or NATS server across checkouts.
 socialDescription: "Use another repository's daemon, or share one database server."
 ---
 
@@ -25,6 +25,46 @@ Daemons are experimental. Enable them with `experimental = true` under
 To share one daemon across the Git worktrees of one repository, use
 [`main_checkout = true`](/daemons/worktrees.html#share-one-daemon-across-worktrees)
 instead.
+
+## Reuse a declaration across projects
+
+When several projects run the same daemon, declare it once as a template and
+have each project extend it. For example, in `~/.config/mise/config.toml`:
+
+```toml
+[daemon_templates.redis]
+image = "redis:7"
+command = ["redis-server", "--appendonly", "yes"]
+port = { auto = true, base = 6379 }
+container_port = 6379
+data_mount = "/data"
+proxy = false
+url = "redis://127.0.0.1:{{ port }}"
+ready_cmd = "{{ runtime }} exec {{ container }} redis-cli ping"
+```
+
+A project takes it with `extends`, and can set any key again:
+
+```toml
+[daemons.redis]
+extends = "redis"
+port = { auto = true, base = 26379 }
+```
+
+The daemon belongs to the project that declares it, as if the whole block were
+written there. Each project, and each checkout, gets its own process, ports and
+data directory, and relative paths resolve against that project. `auto` offsets
+the port of a [linked worktree](./worktrees.md), not of separate
+repositories. Give projects that run at the same time port ranges that do not
+overlap, counting the slots their worktrees use: each slot adds `stride` (1 by
+default) to `port.base`. Two linked worktrees can also land on the same slot and
+ask for the same port; give one of them another port in its `mise.local.toml`.
+
+A key on the daemon replaces the template's, and `env`, `options` and `ports`
+are merged by name. A template in global config serves every project, but anyone
+else who runs the project needs it too, so commit it to the repository if it is
+not yours alone. [Daemon templates](/daemons.html#daemon-templates) covers what a
+template can set and which one applies when several have the same name.
 
 ## Use a daemon from another project
 
