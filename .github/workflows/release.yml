@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bolt-19
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
           MISE_BOLT: ${{ matrix.bolt || '' }}
@@ -225,7 +225,7 @@ jobs:
         if: matrix.pgo
         run: rustup component add --toolchain stable llvm-tools
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
         with:
@@ -466,7 +466,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -493,7 +493,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -594,7 +594,7 @@ jobs:
             echo "No release found for $VERSION"
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
@@ -814,7 +814,7 @@ jobs:
       # writing it under packslip/, and an artifact holding files at two
       # depths keeps the directory, which the flat `sha256sum ./*` below
       # would then choke on.
-      - uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -1016,7 +1016,7 @@ jobs:
             files+=(mise.skill.tar.gz)
           fi
           gh release upload "$TAG" "${files[@]}" --clobber
-      - uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
         with:
           artifacts: release-assets/mise-*
           bin: mise
