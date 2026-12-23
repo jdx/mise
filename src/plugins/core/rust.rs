@@ -22,6 +22,7 @@ use indexmap::IndexMap;
 use xx::regex;
 
 mod nightly_channel;
+mod on_disk;
 
 #[derive(Debug)]
 pub(super) struct RustPlugin {
@@ -449,7 +450,41 @@ pub(crate) fn canonicalize_list_options(options: &mut ToolVersionOptions) {
 }
 
 impl RustPlugin {
-    /// The part of the satisfaction check that asks rustup.
+    /// Whether rustup's files show the toolchain with everything requested.
+    /// `false` also covers anything those files do not settle, which is for
+    /// rustup to answer.
+    fn satisfied_on_disk(
+        &self,
+        tv: &ToolVersion,
+        runtime: &RustRuntime,
+        profile: Option<&str>,
+        components: &[String],
+        targets: &[String],
+    ) -> bool {
+        // Without rustup the toolchain cannot run, whatever is on disk.
+        if !file::is_executable(&runtime.bin_dir.join(RUSTUP_BIN)) {
+            return false;
+        }
+        // These override the host rustup picks, over anything its files say.
+        if ["RUSTUP_OVERRIDE_HOST_TRIPLE", "RUSTUP_OVERRIDE_HOST_TUPLE"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+        {
+            return false;
+        }
+        let Some(toolchain) = on_disk::read(&runtime.homes.rustup, &tv.version, TARGET) else {
+            return false;
+        };
+        let Ok(profile) = normalize_rustup_profile(profile.unwrap_or(&toolchain.profile)) else {
+            return false;
+        };
+        let required = required_components(profile, components);
+        self.missing_components(&required, &toolchain.components)
+            .is_empty()
+            && self.missing_targets(targets, &toolchain.targets).is_empty()
+    }
+
+    /// The part of the satisfaction check that looks at rustup's state.
     async fn rustup_state_satisfied(
         &self,
         tv: &ToolVersion,
@@ -457,6 +492,14 @@ impl RustPlugin {
     ) -> Result<bool> {
         let raw_opts = tv.request.options().literal();
         let (profile, components, targets) = RustOptions::new(&raw_opts).install_args();
+        let components = components.unwrap_or_default();
+        let targets = targets.unwrap_or_default();
+        // Starting rustup is slow enough to matter to a shell prompt, so it is
+        // only asked when its files do not already answer.
+        if self.satisfied_on_disk(tv, runtime, profile.as_deref(), &components, &targets) {
+            return Ok(true);
+        }
+
         let effective_profile = match profile {
             Some(profile) => profile,
             None => self.rustup_default_profile(tv, runtime)?,
@@ -471,10 +514,7 @@ impl RustPlugin {
             return Ok(false);
         };
 
-        let mut required_components = components.unwrap_or_default();
-        required_components.extend(profile_components(effective_profile));
-        required_components.sort();
-        required_components.dedup();
+        let required_components = required_components(effective_profile, &components);
 
         if !required_components.is_empty() {
             let missing = self.missing_components(&required_components, &installed_components);
@@ -488,9 +528,7 @@ impl RustPlugin {
             }
         }
 
-        if let Some(targets) = targets
-            && !targets.is_empty()
-        {
+        if !targets.is_empty() {
             let Some(installed) = self.rustup_installed_items(tv, "target", runtime)? else {
                 return Ok(false);
             };
@@ -765,7 +803,11 @@ impl RustPlugin {
         let host = rustup_installed_host(installed);
         requested
             .iter()
-            .filter(|component| !rustup_component_installed(installed, component, host))
+            .filter(|component| {
+                !rustup_component_installed(installed, component, host)
+                    && !rustup_listed_name(component)
+                        .is_some_and(|listed| rustup_component_installed(installed, &listed, host))
+            })
             .cloned()
             .collect()
     }
@@ -1236,11 +1278,19 @@ impl Backend for RustPlugin {
                 .contains(&tv.version)
     }
 
-    /// Confirm the compiler of a restored install still runs, which
-    /// `is_install_satisfied` (rustup's component state) does not.
+    /// Confirm the compiler of a restored install still runs and that rustup can
+    /// report on it. `is_install_satisfied` does not run the compiler, and may
+    /// have answered from rustup's files without asking rustup.
     async fn verify_repaired_install(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
         let runtime = RustRuntime::resolve_for_tool_version(&ctx.config, tv).await?;
-        self.test_rust(ctx, tv, &runtime).await
+        self.test_rust(ctx, tv, &runtime).await?;
+        if self
+            .rustup_installed_items(tv, "component", &runtime)?
+            .is_none()
+        {
+            bail!("rustup cannot list the components of {}", tv.style());
+        }
+        Ok(())
     }
 
     /// `rustup toolchain install stable` updates the installed toolchain in place.
@@ -2013,6 +2063,44 @@ fn profile_components(profile: &str) -> Vec<String> {
         .collect()
 }
 
+/// The requested components plus those the profile restores.
+fn required_components(profile: &str, requested: &[String]) -> Vec<String> {
+    let mut components = requested.to_vec();
+    components.extend(profile_components(profile));
+    components.sort();
+    components.dedup();
+    components
+}
+
+/// Components rustup installs as `<name>-preview` and lists as `<name>`, from
+/// the `renames` of its channel manifest. `gcc-<triple>` is renamed likewise.
+const RUSTUP_PREVIEW_COMPONENTS: &[&str] = &[
+    "clippy",
+    "enzyme",
+    "llvm-bitcode-linker",
+    "llvm-tools",
+    "miri",
+    "offload",
+    "rls",
+    "rust-analyzer",
+    "rust-docs-json",
+    "rustc-codegen-cranelift",
+    "rustc-codegen-gcc",
+    "rustfmt",
+];
+
+/// The name rustup lists a `-preview` component under, whether or not it was
+/// requested with a host suffix.
+fn rustup_listed_name(component: &str) -> Option<String> {
+    let (name, suffix) = component.split_once("-preview")?;
+    let renamed = RUSTUP_PREVIEW_COMPONENTS.contains(&name) || name.starts_with("gcc-");
+    let host_suffix = suffix.is_empty()
+        || suffix
+            .strip_prefix('-')
+            .is_some_and(rustup_component_suffix_is_host_triple);
+    (renamed && host_suffix).then(|| format!("{name}{suffix}"))
+}
+
 /// The toolchain's host triple, read from its `rustc-<triple>` component;
 /// `rustc` only ever exists for the host.
 fn rustup_installed_host(installed: &BTreeSet<String>) -> Option<&str> {
@@ -2101,6 +2189,26 @@ const RUST_TARGET_ARCHES: &[&str] = &[
 mod tests {
     use super::*;
     use confique::Layer;
+
+    #[test]
+    fn only_renamed_components_are_listed_without_preview() {
+        for (component, listed) in [
+            ("clippy-preview", Some("clippy")),
+            (
+                "llvm-tools-preview-x86_64-unknown-linux-gnu",
+                Some("llvm-tools-x86_64-unknown-linux-gnu"),
+            ),
+            (
+                "gcc-x86_64-unknown-linux-gnu-preview",
+                Some("gcc-x86_64-unknown-linux-gnu"),
+            ),
+            ("rustc-preview", None),
+            ("clippy-preview-nonsense", None),
+            ("clippy", None),
+        ] {
+            assert_eq!(rustup_listed_name(component).as_deref(), listed);
+        }
+    }
 
     #[tokio::test]
     async fn check_once_repeats_a_passed_check_only_once() {
