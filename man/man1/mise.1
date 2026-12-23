@@ -10552,7 +10552,7 @@ Show why a provider is fresh or stale, and exit non\-zero unless it is fresh (re
 Run providers even when their outputs are up to date
 .TP
 \fB\-n, \-\-dry\-run\fR
-Show which providers would run, without running them
+Show which providers would run, without running them; `skip_if` checks still run
 .TP
 \fB\-\-list\fR
 List configured providers with their status, sources, and outputs
@@ -10643,7 +10643,8 @@ Install project dependencies
 Runs each provider whose inputs changed or whose outputs are missing. Pass
 PROVIDER to run only that one, \-\-force to run regardless, or
 `\-\-explain PROVIDER` to see why it would or would not run. With \-\-explain,
-mise runs nothing and exits non\-zero unless the provider is fresh.
+the only thing mise runs is the provider's `skip_if` check, if it has one, and
+it exits non\-zero unless the provider is fresh.
 .PP
 \fBUsage:\fR mise deps install [OPTIONS] [<PROVIDER>]
 .PP
@@ -10657,7 +10658,7 @@ Show why a provider is fresh or stale, and exit non\-zero unless it is fresh (re
 Run providers even when their outputs are up to date
 .TP
 \fB\-n, \-\-dry\-run\fR
-Show which providers would run, without running them
+Show which providers would run, without running them; `skip_if` checks still run
 .TP
 \fB\-\-list\fR
 List configured providers with their status, sources, and outputs
@@ -11123,7 +11124,7 @@ Values below 1 are treated as 1.
 .RE
 .TP
 \fB\-n, \-\-dry\-run\fR
-Print the tasks in the order they would run, without running them
+Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
 .TP
 \fB\-\-on\fR \fI<HOST>\fR
 [experimental] Run the tasks' commands on another machine over SSH

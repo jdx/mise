@@ -265,7 +265,7 @@ pub(crate) struct Run {
     #[usage(long, short, env = "MISE_JOBS")]
     pub jobs: Option<usize>,
 
-    /// Print the tasks in the order they would run, without running them
+    /// Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
     #[usage(long, short = 'n')]
     pub dry_run: bool,
 
@@ -1983,6 +1983,7 @@ impl Run {
             // `mise x` or shim in a deps command.
             env.remove(PROJECT_TOOLS_ONLY_ENV);
             env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
+            let asked_skip_if = Arc::<AtomicBool>::default();
             let result = otel::TaskRunTelemetry::phase(
                 telemetry.as_ref(),
                 "deps",
@@ -1991,11 +1992,17 @@ impl Run {
                     dry_run: self.dry_run,
                     env,
                     env_remove,
+                    asked_skip_if: asked_skip_if.clone(),
                     ..Default::default()
                 }),
             )
-            .await?;
-            for step in result.steps {
+            .await;
+            // Before the `?`: a check that fails still needs the warning.
+            if self.dry_run && asked_skip_if.load(Ordering::Relaxed) {
+                // Boxed: this future is close to the stack limit.
+                Box::pin(engine.warn_if_skip_if_lacks_tools(&config, &ts)).await;
+            }
+            for step in result?.steps {
                 if let DepsStepResult::WouldRun(id, reason) = step {
                     info!("[dry-run] Would install dependency: {id} ({reason})");
                 }
