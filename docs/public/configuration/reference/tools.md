@@ -255,8 +255,8 @@ dev tools to use.
 - `tools.<pypi:…>.pipx_args` (`string`): extra arguments for pipx install (shell-split).
 - `tools.<pypi:…>.uvx` (`boolean | string | integer`): set to false to install with pipx instead of uv. Choices: `0`, `1`.
 - `tools.<pypi:…>.uvx_args` (`string`): extra arguments for uv tool install (shell-split).
-- `tools.<pypi:…>.registry_url` (`string`): version-listing url containing a {} placeholder for the package name.
-- `tools.<pypi:…>.registry_index` (`string`): how dependency locking uses registry_url: default replaces PyPI, priority searches it before PyPI. Choices: `"default"`, `"priority"`.
+- `tools.<pypi:…>.registry_url` (`string`): url the tool is listed, locked and installed from, with a {} placeholder for the package name.
+- `tools.<pypi:…>.registry_index` (`string`): how locking and installs use registry_url: default replaces PyPI, priority searches it before PyPI. Choices: `"default"`, `"priority"`.
 - `tools.<pipx:…>` (`(string | table)[] | string | table`): a tool installed with the pypi backend. Same keys as `tools.<pypi:…>`.
 - `tools.<gem:…>` (`(string | table)[] | string | table`): a tool installed with the gem backend.
 - `tools.<gem:…>.source` (`string`): gem registry http(s) url used to resolve and install this gem.

@@ -30,6 +30,7 @@ use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
+use lock::ToolIndex;
 use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -1164,6 +1165,27 @@ impl Backend for PIPXBackend {
             }
         }
 
+        let installer_args = if uv_program.is_some() {
+            options.uvx_args()
+        } else {
+            options.pipx_args()
+        };
+        let tool_index = self
+            .version_only_tool_index(&ctx.config, &tv, installer_args)
+            .await?;
+        // pip has no notion of a first index: given two, it takes the newest
+        // version either one has, which is not what `priority` promises.
+        if uv_program.is_none()
+            && tool_index
+                .as_ref()
+                .is_some_and(|index| index.fallback.is_some())
+        {
+            bail!(
+                "{} sets registry_index = \"priority\", which pipx cannot apply; install it with uv, or name the indexes in pipx_args",
+                self.ba.short
+            );
+        }
+
         let request = self.tool_name().parse::<PipxRequest>()?;
         if let PipxRequest::Pypi(package) = &request {
             validate_pypi_version(package, &tv.version)?;
@@ -1186,6 +1208,16 @@ impl Backend for PIPXBackend {
             )
             .await?;
             cmd = cmd.args(Self::uv_exclude_newer_args(ctx.before_date));
+            if let Some(index) = &tool_index {
+                cmd = index.configure_uv(cmd);
+                // As when locking, a release the tool's registry does not date is
+                // not held back by the cutoff that already let mise select it.
+                if ctx.before_date.is_some() {
+                    cmd = cmd.args(self.uv_exempt_undated_release(&ctx.config, &tv).await);
+                }
+            } else {
+                cmd = cmd.env("UV_INDEX", index_with_login(&Self::get_index_url()?));
+            }
             cmd = cmd.args(options.uv_install_args()?);
             let user_args = match options.uvx_args() {
                 Some(args) => shell_words::split(args)?,
@@ -1216,7 +1248,7 @@ impl Backend for PIPXBackend {
             if ctx.before_date.is_some() {
                 ctx.pr.set_message("pipx upgrade-shared".to_string());
                 if let Err(err) = async {
-                    Self::pipx_cmd(
+                    let mut cmd = Self::pipx_cmd(
                         &ctx.config,
                         &["upgrade-shared"],
                         self,
@@ -1224,8 +1256,11 @@ impl Backend for PIPXBackend {
                         &ctx.ts,
                         ctx.pr.as_ref(),
                     )
-                    .await?
-                    .execute()
+                    .await?;
+                    if let Some(index) = &tool_index {
+                        cmd = cmd.env("PIP_INDEX_URL", &index.url);
+                    }
+                    cmd.execute()
                 }
                 .await
                 {
@@ -1245,6 +1280,9 @@ impl Backend for PIPXBackend {
                 ctx.pr.as_ref(),
             )
             .await?;
+            if let Some(index) = &tool_index {
+                cmd = cmd.env("PIP_INDEX_URL", &index.url);
+            }
             cmd = cmd.args(Self::pip_uploaded_prior_to_args(ctx.before_date));
             if let Some((python, _)) = &tv.uv_python {
                 cmd = cmd.arg("--python").arg(python);
@@ -1341,6 +1379,16 @@ pub(crate) fn normalize_package_name(name: &str) -> String {
         }
     }
     normalized
+}
+
+fn validate_registry_url(registry_url: &str) -> Result<()> {
+    let re = Regex::new(r"^(http|https)://.*\{\}.*$").unwrap();
+    if !re.is_match(registry_url) {
+        return Err(eyre!(
+            "Registry URL must be a valid URL and contain a {{}} placeholder"
+        ));
+    }
+    Ok(())
 }
 
 /// The `pypi.registry_url` default: PyPI itself.
@@ -1767,16 +1815,34 @@ impl PIPXBackend {
             });
 
         debug!("Pipx registry URL: {}", registry_url);
-
-        let re = Regex::new(r"^(http|https)://.*\{\}.*$").unwrap();
-
-        if !re.is_match(&registry_url) {
-            return Err(eyre!(
-                "Registry URL must be a valid URL and contain a {{}} placeholder"
-            ));
-        }
+        validate_registry_url(&registry_url)?;
 
         Ok(registry_url)
+    }
+
+    /// The indexes a version-only install takes from the tool's own `registry_url`,
+    /// or `None` to install from `pypi.registry_url`. A tool that sets `uvx_args`
+    /// (`pipx_args` for pipx) names its indexes there, and adding the registry as
+    /// the default index would take PyPI away from those that only add to it.
+    async fn version_only_tool_index(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        installer_args: Option<&str>,
+    ) -> Result<Option<ToolIndex>> {
+        if installer_args.is_some_and(|args| !args.trim().is_empty()) {
+            return Ok(None);
+        }
+        let raw_options = config
+            .get_tool_opts_for_request(&self.ba, &tv.request)
+            .await?
+            .literal();
+        let options = PipxOptions::new(&raw_options);
+        let Some(registry_url) = options.registry_url() else {
+            return Ok(None);
+        };
+        validate_registry_url(registry_url)?;
+        ToolIndex::new(registry_url, options.registry_index_priority()?).map(Some)
     }
 
     /// Bring `pipx:`/`pypi:` environments up to date after a Python upgrade.
@@ -1878,7 +1944,6 @@ impl PIPXBackend {
             .env_values(tv.install_env())
             .env("UV_TOOL_DIR", tv.install_path())
             .env("UV_TOOL_BIN_DIR", tv.install_path().join("bin"))
-            .env("UV_INDEX", index_with_login(&Self::get_index_url()?))
             // `uv tool install` takes a path as well as a requirement and resolves it from its
             // working directory, and a shim can start this install inside an untrusted project.
             .current_dir(tv.install_path())

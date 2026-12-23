@@ -510,10 +510,11 @@ impl PIPXBackend {
             ))?;
         }
         let registry = self.get_registry_url(config).await?;
-        let index = uv_index_url(&registry)?;
+        let raw = tv.request.options().literal();
+        let index = ToolIndex::new(&registry, PipxOptions::new(&raw).registry_index_priority()?)?;
         let config_env = config.env().await?;
         let install_env = tv.install_env();
-        let mut cmd = CmdLineRunner::new(uv)
+        let cmd = CmdLineRunner::new(uv)
             .current_dir(project)
             .envs(&config_env)
             .env_values(install_env.clone())
@@ -521,26 +522,7 @@ impl PIPXBackend {
             .env_remove("UV_WORKING_DIR")
             .env_remove("UV_PROJECT_ENVIRONMENT")
             .env_remove("VIRTUAL_ENV");
-        let raw = tv.request.options().literal();
-        let default_index = uv_index_url(&global_registry_url())?;
-        cmd = if PipxOptions::new(&raw).registry_index_priority()? && index != default_index {
-            // The registry is searched first and the global index (PyPI unless
-            // `pypi.registry_url` says otherwise) only for projects the registry does
-            // not host. `first-index` takes each project from the first index that has
-            // it, so a project on the registry never comes from anywhere else, and it
-            // is pinned because `install_env` could otherwise pick `unsafe-best-match`.
-            // Extra indexes would be searched before the default index, so they and the
-            // deprecated spelling of the default index are dropped to keep that order.
-            cmd.env("UV_INDEX", index_with_login(&index))
-                .env("UV_DEFAULT_INDEX", index_with_login(&default_index))
-                .env("UV_INDEX_STRATEGY", "first-index")
-                .env_remove("UV_EXTRA_INDEX_URL")
-                .env_remove("UV_INDEX_URL")
-        } else {
-            // The registry replaces the default index, so every dependency has to
-            // come from it.
-            cmd.env("UV_DEFAULT_INDEX", index_with_login(&index))
-        };
+        let mut cmd = index.configure_uv(cmd);
         // An index of the tool's `indexes` option has a name and a URL without a login, so
         // uv takes its credential from variables named for it.
         let indexes = PipxOptions::new(&raw).indexes()?;
@@ -606,7 +588,7 @@ impl PIPXBackend {
     /// for the version mise picked, or `mise lock` would choose a release its own
     /// graph lock then rejects. Only that package is exempt: a dated release, or
     /// a dependency, keeps the cutoff, and an undated dependency stays held back.
-    async fn uv_exempt_undated_release(
+    pub(super) async fn uv_exempt_undated_release(
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
@@ -1250,6 +1232,45 @@ impl std::fmt::Display for InconsistentPythonMetadata {
 }
 
 impl std::error::Error for InconsistentPythonMetadata {}
+
+/// The indexes uv searches for a tool: the one its registry URL names, and with
+/// `registry_index = "priority"` the global one after it. Locking and version-only
+/// installs both point uv at them through here, so the two cannot disagree.
+pub(super) struct ToolIndex {
+    pub(super) url: String,
+    /// The index searched second. `None` when `url` replaces the default index.
+    pub(super) fallback: Option<String>,
+}
+
+impl ToolIndex {
+    pub(super) fn new(registry: &str, priority: bool) -> Result<Self> {
+        let url = uv_index_url(registry)?;
+        let default_index = uv_index_url(&global_registry_url())?;
+        let fallback = (priority && url != default_index).then_some(default_index);
+        Ok(Self { url, fallback })
+    }
+
+    pub(super) fn configure_uv<'a>(&self, cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
+        match &self.fallback {
+            // The registry is searched first and the global index (PyPI unless
+            // `pypi.registry_url` says otherwise) only for projects the registry does
+            // not host. `first-index` takes each project from the first index that has
+            // it, so a project on the registry never comes from anywhere else, and it
+            // is pinned because `install_env` could otherwise pick `unsafe-best-match`.
+            // Extra indexes would be searched before the default index, so they and the
+            // deprecated spelling of the default index are dropped to keep that order.
+            Some(fallback) => cmd
+                .env("UV_INDEX", index_with_login(&self.url))
+                .env("UV_DEFAULT_INDEX", index_with_login(fallback))
+                .env("UV_INDEX_STRATEGY", "first-index")
+                .env_remove("UV_EXTRA_INDEX_URL")
+                .env_remove("UV_INDEX_URL"),
+            // The registry replaces the default index, so every dependency has to
+            // come from it.
+            None => cmd.env("UV_DEFAULT_INDEX", index_with_login(&self.url)),
+        }
+    }
+}
 
 /// The `pypi.registry_url` setting, PyPI unless set: the index every tool without its own
 /// `registry_url` uses.

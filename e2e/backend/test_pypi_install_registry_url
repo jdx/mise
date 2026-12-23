@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# An install without a lockfile takes a tool from its own `registry_url`.
+mise install uv@0.12.10 python@3.12.11
+python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
+server_pid=$!
+trap 'kill "$server_pid"' EXIT
+for _ in {1..100}; do
+  [[ -s index/port ]] && break
+  sleep 0.1
+done
+port=$(cat index/port)
+registry="http://127.0.0.1:$port/simple/{}/"
+private="http://127.0.0.1:$port/private/simple/{}/"
+# The global registry hosts nothing, so only the tool's own registry can supply it.
+empty="http://127.0.0.1:$port/empty/{}/json"
+write_config() {
+  cat >mise.toml <<EOF_CONFIG
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:$1" = { $2 }
+[settings]
+lockfile = false
+pypi.registry_url = "$3"
+EOF_CONFIG
+  mise trust
+  mise uninstall -a "pypi:$1" >/dev/null 2>&1 || true
+}
+
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$registry\"" "$empty"
+mise install
+assert_contains 'mise x -- lock-cli' 'dependency=1.0.0'
+
+# `latest` is selected under the default release-age cutoff although the
+# registry publishes no upload times, and uv installs what was selected.
+write_config mise-exposed "version = \"latest\", registry_url = \"$registry\"" "$empty"
+mise install
+assert_contains 'mise x -- exposed-cli' 'exposed'
+
+# The registry replaces the global index: dependencies it lacks are not fetched
+# from there.
+global="http://127.0.0.1:$port/pypi/{}/json"
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\"" "$global"
+assert_fail 'mise install' 'mise-lock-dep'
+
+# With `priority` the global index supplies them, while a project the registry
+# hosts still comes from it, although the global index has a newer version.
+touch index/publish index/private-dep
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\"" "$global"
+mise install
+assert_contains 'mise x -- lock-cli' 'dependency=1.0.0'
+
+# `uvx_args` that name the index keep deciding where packages come from.
+write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", uvx_args = \"--index http://127.0.0.1:$port/simple/\"" "$global"
+mise install
+assert_succeed 'mise x -- lock-cli'
+
+# pipx gets the same index. A stand-in reports what it was given.
+cat >"$HOME/bin/pipx" <<'EOF_PIPX'
+#!/usr/bin/env bash
+echo "PIP_INDEX_URL=$PIP_INDEX_URL" >&2
+exit 1
+EOF_PIPX
+chmod +x "$HOME/bin/pipx"
+export PATH="$HOME/bin:$PATH"
+write_config mise-exposed "version = \"1.0.0\", registry_url = \"$registry\", uvx = false" "$empty"
+assert_fail 'mise install' "PIP_INDEX_URL=http://127.0.0.1:$port/simple/"
+
+# pip cannot put one index ahead of another, so `priority` is refused.
+write_config mise-exposed "version = \"1.0.0\", registry_url = \"$private\", registry_index = \"priority\", uvx = false" "$global"
+assert_fail 'mise install' 'which pipx cannot apply'

@@ -380,9 +380,9 @@ pub struct ToolPypiOptions {
     pub uvx: Option<bool>,
     /// extra arguments for uv tool install (shell-split)
     pub uvx_args: Option<String>,
-    /// version-listing url containing a {} placeholder for the package name
+    /// url the tool is listed, locked and installed from, with a {} placeholder for the package name
     pub registry_url: Option<String>,
-    /// how dependency locking uses registry_url: default replaces PyPI, priority searches it before PyPI
+    /// how locking and installs use registry_url: default replaces PyPI, priority searches it before PyPI
     #[schemars(extend("enum" = ["default", "priority"]))]
     pub registry_index: Option<String>,
 }

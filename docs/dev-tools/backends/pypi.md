@@ -191,9 +191,8 @@ interpreters get separate installs; `mise ls` still shows the package version.
 To use another index for every tool, set
 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url): mise lists versions from it and
 passes its simple index to uv and pip for installs. The per-tool
-[`registry_url`](#registry-url) option changes version listing and dependency
-locking for one tool; its version-only installs also need the index in
-`uvx_args` or `pipx_args`. Simple-only indexes must provide
+[`registry_url`](#registry-url) option does the same for one tool: version
+listing, dependency locking and installs. Simple-only indexes must provide
 `data-requires-python` metadata on the selected release's wheel links. Keep
 registry credentials in the installer's environment or credential provider: a
 URL containing credentials or a query string cannot be recorded in the
@@ -246,7 +245,8 @@ passes to uv (`--exclude-newer-package <name>=false`). A dated release and the
 tool's dependencies keep the cutoff, and uv holds back a dependency without an
 upload time. When the graph cannot be locked for that reason, mise warns and
 keeps a version-only entry; set `minimum_release_age = "0s"` for the tool to lock
-the graph.
+the graph. A version-only install from a tool's own
+[`registry_url`](#registry-url) exempts an undated release the same way.
 
 ## Choosing Python
 
@@ -357,7 +357,7 @@ described under [tool options](/dev-tools/tool-options.html).
 | Option                   | Installer                 |
 | ------------------------ | ------------------------- |
 | `registry_url`           | uv and pipx               |
-| `registry_index`         | dependency locking        |
+| `registry_index`         | locking and uv installs   |
 | `install_env`            | uv and pipx               |
 | `extras`                 | uv and pipx               |
 | `package_name`           | uv and pipx               |
@@ -373,33 +373,42 @@ described under [tool options](/dev-tools/tool-options.html).
 
 ### `registry_url` {#registry-url}
 
-Set the registry URL used to list this tool's versions. Include a `{}`
-placeholder for the package name. This overrides the
+Set the registry URL this tool comes from: mise lists its versions there, locks
+its dependencies against it and installs from it. Include a `{}` placeholder for
+the package name. This overrides the
 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url) setting for this tool.
 
 ```toml
 [tools]
-"pypi:my-tool" = { version = "latest", registry_url = "https://packages.example.com/pypi/{}/json" }
+"pypi:my-tool" = { version = "latest", registry_url = "https://packages.example.com/simple/{}/" }
 ```
 
-Dependency locking also derives the index uv resolves from this URL, and by
-default that index replaces PyPI: every dependency of the tool has to come from
-the registry, as it does on a full PyPI mirror. A registry that hosts only its
-own packages cannot satisfy that, so set [`registry_index`](#registry-index) to
-let the rest come from PyPI. For version-only installs, set the install index
-separately in `uvx_args` or `pipx_args`. For example, with pipx:
+mise derives the index uv and pip resolve from this URL, and by default that
+index replaces PyPI: every dependency of the tool has to come from the registry,
+as it does on a full PyPI mirror. A registry that hosts only its own packages
+cannot satisfy that, so set [`registry_index`](#registry-index) to let the rest
+come from PyPI.
+
+A version-only install uses the registry only when `uvx_args` (`pipx_args` with
+pipx) is empty. When the tool has installer arguments, mise leaves the registry
+to them and passes the `pypi.registry_url` index as it does for other tools, so
+name the registry in the arguments, for uv with `--index`:
 
 ```toml
 [tools."pypi:my-tool"]
 version = "latest"
-uvx = false
-registry_url = "https://packages.example.com/pypi/{}/json"
-pipx_args = "--pip-args='--index-url https://packages.example.com/pypi/simple'"
+registry_url = "https://packages.example.com/simple/{}/"
+uvx_args = "--index https://packages.example.com/simple/"
 ```
+
+A tool with `uvx_args` or `pipx_args` cannot be
+[locked with a dependency graph](#dependency-locking), so leave them out unless
+the tool needs them for something else.
 
 ### `registry_index` {#registry-index}
 
-Choose how dependency locking uses this tool's [`registry_url`](#registry-url).
+Choose how dependency locking and uv installs use this tool's
+[`registry_url`](#registry-url).
 
 - `default` (the default): the registry replaces PyPI, so the tool and all of its
   dependencies must come from it. This is right for full PyPI mirrors and for
@@ -421,10 +430,11 @@ also means a registry that hides a package on purpose, say a mirror that blocks
 it, no longer keeps that package out of the lock, so use `priority` only with a
 registry that is not meant to be the sole source. The index searched second is
 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url), which is
-PyPI unless you changed it. While locking in this mode, mise ignores
-`UV_EXTRA_INDEX_URL` and `UV_INDEX_URL` from the environment and `install_env`, so
-no other index is searched in between. The option affects locking only; it is not recorded
-in the lockfile, which pins every package to the index it came from.
+PyPI unless you changed it. In this mode mise ignores `UV_EXTRA_INDEX_URL` and
+`UV_INDEX_URL` from the environment and `install_env`, so no other index is
+searched in between. pip cannot rank one index above another, so a pipx install
+of a tool with `priority` fails unless `pipx_args` is set. The option is not
+recorded in the lockfile, which pins every package to the index it came from.
 
 ### `install_env`
 
