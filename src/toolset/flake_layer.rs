@@ -38,7 +38,8 @@ const MISE_DIRS: &[&str] = &[
 ];
 
 /// The variables `ci_info` detects a CI by, where mise trusts every project.
-/// Of the ones that count only together, one is enough here.
+/// Of the ones that count only together, each is here: the user's own
+/// environment may have the other.
 const CI_MARKERS: &[&str] = &[
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
@@ -50,6 +51,7 @@ const CI_MARKERS: &[&str] = &[
     "BUDDY_WORKSPACE_ID",
     "BUILDER_OUTPUT",
     "BUILDKITE",
+    "BUILD_ID",
     "BUILD_NUMBER",
     "CF_BUILD_ID",
     "CI",
@@ -87,6 +89,7 @@ const CI_MARKERS: &[&str] = &[
     "SCREWDRIVER",
     "SEMAPHORE",
     "STRIDER",
+    "TASK_ID",
     "TEAMCITY_VERSION",
     "TF_BUILD",
     "TRAVIS",
@@ -101,7 +104,9 @@ const CI_MARKERS: &[&str] = &[
 const SHELL_OWNED: &[&str] = &[
     "BASH",
     "BASHPID",
+    "BAUD",
     "COLUMNS",
+    "DIRSTACKSIZE",
     "EGID",
     "ERRNO",
     "EUID",
@@ -110,11 +115,14 @@ const SHELL_OWNED: &[&str] = &[
     "HISTCMD",
     "HISTSIZE",
     "KEYTIMEOUT",
+    "LINENO",
     "LINES",
     "LISTMAX",
     "LOGCHECK",
     "MAILCHECK",
+    "MENUSCROLL",
     "OPTIND",
+    "PERIOD",
     "PPID",
     "RANDOM",
     "REPORTMEMORY",
@@ -124,6 +132,7 @@ const SHELL_OWNED: &[&str] = &[
     "SHELL",
     "SHLVL",
     "SRANDOM",
+    "TMOUT",
     "TRY_BLOCK_ERROR",
     "TRY_BLOCK_INTERRUPT",
     "UID",
@@ -133,17 +142,19 @@ const SHELL_OWNED: &[&str] = &[
 /// Whether the layer applies a variable of this name only when the command
 /// runs the shell's hook: one that carries code, or one that a mise or jdix
 /// started in the shell decides trust by. Such a mise would take
-/// `MISE_PARANOID`, `XDG_STATE_HOME` or `CI` for the user's own environment.
+/// `MISE_PARANOID`, `XDG_STATE_HOME` or `CI` for the user's own environment, or
+/// an AI agent for a person if the shell clears the variable that tells.
 ///
 /// This is no boundary against the flake's programs: they come first on
 /// `PATH`, and whoever runs one runs the flake's code.
 pub(crate) fn needs_hook(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    ["MISE_", "__MISE_", "JDIX_"]
+    ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
         || MISE_DIRS.contains(&upper.as_str())
         || CI_MARKERS.contains(&upper.as_str())
+        || mise_util::env::is_agent_signal(&upper)
         || jdix_core::is_code_bearing(name)
 }
 
@@ -308,12 +319,20 @@ mod tests {
         let settings = [
             "MISE_PARANOID",
             "__MISE_DIFF",
+            "__USAGE",
             "JDIX_TRUST_DIR",
             "HOME",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "CI",
             "GITHUB_ACTIONS",
+            // Each half of a pair that marks a CI.
+            "JENKINS_URL",
+            "BUILD_ID",
+            "TASK_ID",
+            "RUN_ID",
+            "CLAUDECODE",
+            "REPL_ID",
         ];
         for name in settings {
             layer.variables.insert(name.into(), "x".into());

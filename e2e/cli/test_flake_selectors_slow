@@ -33,7 +33,7 @@ cd project
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 # The default shell also sets a variable that runs code (PAGER), and its
 # hook calls a stdenv function and exports over the shell's MIXED.
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0"; CI = "true"; XDG_STATE_HOME = "\/nonexistent"; LISTMAX = "7";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          MISE_PARANOID = "0"; CI = "true"; XDG_STATE_HOME = "\/nonexistent"; LISTMAX = "7"; BUILD_ID = "1"; CLAUDECODE = "0";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
 grep -q flake-pager flake.nix
 git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
@@ -114,6 +114,8 @@ assert_not_contains "mise env --flake -s bash" "export SHELL="
 assert_fail "mise x --flake -- printenv MISE_PARANOID"
 assert_contains "mise x --flake -- true 2>&1" "MISE_PARANOID"
 assert_fail "mise x --flake -- env | grep -E '^XDG_STATE_HOME=/nonexistent$'"
+# Nor can the shell hide an AI agent from it.
+assert "CLAUDECODE=1 mise x --flake -- printenv CLAUDECODE" "1"
 # A mise in the shell still asks before it loads somebody else's config.
 mkdir ../other
 cat >../other/mise.toml <<'TOML'
@@ -121,6 +123,8 @@ cat >../other/mise.toml <<'TOML'
 OTHER = "loaded"
 TOML
 assert_fail_contains "$attended env MISE_YES=0 mise x --flake -- mise --cd ../other env </dev/null" "not trusted"
+# Nor does the flake complete a pair that marks a CI, half of it the user's.
+assert_fail_contains "$attended env MISE_YES=0 JENKINS_URL=http://jenkins.invalid mise x --flake -- mise --cd ../other env </dev/null" "not trusted"
 
 # The hook never runs without --hook, nor in a project that is not trusted.
 assert_fail "test -e hook-ran"
