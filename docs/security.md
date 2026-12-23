@@ -171,7 +171,10 @@ needs trust when the version of such a tool is:
 - hexadecimal digits only, four or more, which can be a commit ID (`5a457dc`)
 - a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
   `pull/1/head` or `merge-requests/1/head`
-- a Git revision expression, such as `5a457dc^0`
+- anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
+  and `@`, which can be a Git revision expression (`5a457dc^0`) or a selector
+  the package manager reads (`commit=5a457dc`). `semver:` ranges and
+  `&path:<directory>` are fine
 
 This holds after a `tag:` or `branch:` prefix as well, and for a ref in the tool
 name (`"npm:github:owner/repo#5a457dc"`). Other tag and branch

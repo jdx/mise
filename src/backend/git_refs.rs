@@ -24,14 +24,26 @@ pub(crate) fn names_unpublished_commit(tool: &str, version: &str) -> bool {
         && (is_git_source(tool) || sources_named(tool).iter().any(|full| is_git_source(full)))
 }
 
-/// Whether the tool key itself holds such a ref: `npm:github:o/r#<commit>`, which npm installs
-/// for the version `latest`. What follows the `#` of a `pypi:` or `pipx:` source is no ref.
+/// Whether the tool key itself holds such a ref, which is installed for the version `latest`:
+/// `npm:github:o/r#<commit>`, or `pypi:git+https://host/o/r@<commit>`. What follows the `#` of a
+/// `pypi:` or `pipx:` source is no ref.
 pub(crate) fn key_names_unpublished_commit(tool: &str) -> bool {
-    tool.strip_prefix("npm:")
-        .filter(|name| super::npm::is_git_spec(name))
-        .and_then(|name| name.split_once('#'))
-        // `<ref>&path:<dir>` selects a directory as well
-        .is_some_and(|(_, fragment)| fragment.split('&').any(may_be_unpublished_commit))
+    let git_ref = if let Some(name) = tool.strip_prefix("npm:") {
+        super::npm::is_git_spec(name)
+            .then(|| name.split_once('#'))
+            .flatten()
+            .map(|(_, fragment)| fragment.to_string())
+    } else {
+        tool.strip_prefix("pypi:")
+            .or_else(|| tool.strip_prefix("pipx:"))
+            .and_then(super::pipx::fetched_url)
+            .and_then(|url| {
+                let (_, repo) = url.rsplit_once('/')?;
+                let (_, git_ref) = repo.split_once('@')?;
+                Some(git_ref.trim_end_matches(".git").to_string())
+            })
+    };
+    git_ref.is_some_and(|git_ref| may_be_unpublished_commit(&git_ref))
 }
 
 /// The backends that the user's environment, aliases and installs give the name `tool`.
@@ -71,6 +83,11 @@ fn is_git_source(tool: &str) -> bool {
 /// commit whose id starts with the digits they want.
 fn may_be_unpublished_commit(version: &str) -> bool {
     let version = version.trim();
+    // npm reads `<ref>&path:<dir>` as a ref and the directory of the package.
+    let version = match version.split_once("&path:") {
+        Some((version, dir)) if is_plain_name(dir) => version,
+        _ => version,
+    };
     // `tag:` and `branch:` do not limit what git looks up here: the npm backend drops them.
     // `prefix:` and `sub-<n>:` fall back to the version they name. `ToolRequest` reads only the
     // first four with a dash as well: `prefix-1` is a tag's name.
@@ -78,32 +95,37 @@ fn may_be_unpublished_commit(version: &str) -> bool {
         Some(("ref" | "rev" | "tag" | "branch", git_ref)) => git_ref,
         _ => match version.split_once(':') {
             // npm picks among the repository's tags
-            Some(("semver" | "path", _)) => return false,
+            Some(("semver", range)) => return !range.chars().all(is_range_char),
             Some(("prefix", version)) => version,
             Some((sub, version)) if sub.starts_with("sub-") => version,
             _ => version,
         },
     };
+    // Any other character may belong to an expression that leads to a commit, such as
+    // `<commit>^0`, or to a selector the package manager reads, such as `commit=<commit>`.
+    if !is_plain_name(git_ref) {
+        return true;
+    }
     // GitHub's API reads `pull/1/head` as `refs/pull/1/head`.
     let name = git_ref.strip_prefix("refs/").unwrap_or(git_ref);
     if name.starts_with("heads/") || name.starts_with("tags/") {
-        return is_revision_expression(name);
+        return false;
     }
     name != git_ref
         || ["pull/", "pull-requests/", "merge-requests/", "changes/"]
             .iter()
             .any(|namespace| name.starts_with(namespace))
         || (name.len() >= MIN_COMMIT_ID_LEN && name.chars().all(|c| c.is_ascii_hexdigit()))
-        || is_revision_expression(name)
 }
 
-/// Whether `name` holds a character git allows in no branch or tag name, so that it can only
-/// be an expression that leads to a commit, such as `<commit>^0`. A leading `^` or `~` is a
-/// semver range, which names no commit.
-fn is_revision_expression(name: &str) -> bool {
-    name.trim_start_matches(['^', '~'])
-        .contains(['^', '~', ':'])
-        || name.contains("@{")
+/// Whether `name` holds only what the names of branches, tags and directories are made of.
+fn is_plain_name(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_alphanumeric() || "._-+/@".contains(c))
+}
+
+fn is_range_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " .-+*^~<>=|".contains(c)
 }
 
 #[cfg(test)]
@@ -152,6 +174,9 @@ mod tests {
             "npm:github:o/r#5a457dc2a9",
             "npm:git+https://github.com/o/r.git#refs/pull/1/head",
             "npm:github:o/r#path:/cli&5a457dc2a9",
+            "npm:github:o/r#commit=5a457dc2a9",
+            "pypi:git+https://github.com/o/r@5a457dc2a9",
+            "pipx:git+https://github.com/o/r@5a457dc2a9.git#egg=r",
         ] {
             assert!(key_names_unpublished_commit(tool), "{tool}");
         }
@@ -161,6 +186,8 @@ mod tests {
             "npm:github:o/r#v1.0.0&path:/cli",
             "npm:github:o/r#semver:^1.0.0",
             "pypi:git+https://github.com/o/r#subdirectory=cli",
+            "pypi:git+https://github.com/o/r@v1.0.0",
+            "pypi:git+ssh://git@github.com/o/r.git",
             "pipx:o/r#egg=deadbeef",
         ] {
             assert!(!key_names_unpublished_commit(tool), "{tool}");
@@ -190,6 +217,19 @@ mod tests {
             "branch:refs/pull/1/head",
             "prefix:5a457dc2a9",
             "sub-0:5a457dc2a9",
+            // selectors aube and npm read in what follows the `#`
+            "commit=5a457dc2a9",
+            "v1&commit=5a457dc2a9",
+            "tag=5a457dc2a9",
+            "head:5a457dc2a9",
+            "tag:commit=5a457dc2a9",
+            "tag:path:/cli&commit=5a457dc2a9",
+            "v1&path:/cli&commit=5a457dc2a9",
+            "5a457dc2a9&path:/cli",
+            "path:cli::5a457dc2a9",
+            "semver:^1&commit=5a457dc2a9",
+            "semver:^1::5a457dc2a9",
+            "%35a457dc2a9",
         ] {
             assert!(may_be_unpublished_commit(version), "{version}");
         }
@@ -212,8 +252,10 @@ mod tests {
             "sub-1:latest",
             "sub-deadbeef",
             "semver:^1.2.0",
-            "^1.2",
-            "~1.2",
+            "semver:>=1.2 <2 || 3.x",
+            "v1.0.0&path:/packages/cli",
+            "pkg@1.0.0",
+            "v1.0.0+build",
         ] {
             assert!(!may_be_unpublished_commit(version), "{version}");
         }

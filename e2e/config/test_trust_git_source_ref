@@ -54,7 +54,7 @@ for name in "$tool" mytool; do
   mise install
   assert "gitpkg" "published"
 
-  for version in "$commit" "tag:$commit" refs/pull/1/head pull/1/head; do
+  for version in "$commit" "tag:$commit" "commit=$commit" "tag:commit=$commit" refs/pull/1/head pull/1/head; do
     printf '[tools]\n"%s" = "%s"\n' "$name" "$version" >project/mise.toml
     assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
     rm project/mise.toml
