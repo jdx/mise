@@ -179,16 +179,19 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
             Some(pin) => pin.install_source()?,
             None => url,
         };
-        if let Some(drift) = drift.get(&name) {
-            if dry_run {
+        let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
+        match drift.get(&name) {
+            Some(drift) if dry_run => {
                 info!("would reinstall plugin {name}, which {}", drift.reason);
                 continue;
             }
-            reinstall_bootstrap_plugin(config, &name, source).await?;
-        } else if dirs::PLUGINS.join(name.to_kebab_case()).exists() {
-            debug!("bootstrap: plugin {name} is already installed");
-        } else {
-            install_plugin(config, &full, Some(source), false, dry_run).await?;
+            None if !installed => {
+                install_plugin(config, &full, Some(source), false, dry_run).await?;
+            }
+            None if dry_run => debug!("bootstrap: plugin {name} is already installed"),
+            // Another apply may have replaced the checkout since `drift` was
+            // read, so this reads it again under the plugin's lock.
+            _ => reinstall_bootstrap_plugin(config, &name, source).await?,
         }
         if let Some(pin) = pin
             && !dry_run
