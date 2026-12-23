@@ -10,9 +10,10 @@ use heck::ToKebabCase;
 
 use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
+use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
 use crate::dirs;
-use crate::file::{self, display_path};
+use crate::file::display_path;
 use crate::lockfile;
 use crate::plugins::bootstrap_lock::PluginPin;
 use crate::plugins::versioned::{self, Release};
@@ -181,7 +182,7 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
     let drift = bootstrap_plugin_drift(config);
     for (name, declared) in plugins {
         if declared.version.is_some() {
-            Settings::get().ensure_experimental(PLUGIN_VERSIONS.what)?;
+            Settings::get().ensure_experimental(mise_config::experimental::PLUGIN_VERSIONS.what)?;
         }
         if dry_run {
             // Read for every plugin: a real apply fails on a lockfile it
@@ -190,7 +191,12 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
             let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
             match drift.get(&name) {
                 Some(drift) => info!("would reinstall plugin {name}, which {}", drift.reason),
-                None if installed => debug!("bootstrap: plugin {name} is already installed"),
+                None if installed => {
+                    if declared.version.is_some() {
+                        check_versioned(config, &name, &declared, pin.as_ref())?;
+                    }
+                    debug!("bootstrap: plugin {name} is already installed");
+                }
                 None => {
                     let (source, release) =
                         install_target(config, &name, &declared, pin.as_ref()).await?;
@@ -232,16 +238,13 @@ async fn install_target(
         };
         return Ok((source, None));
     };
+    check_versioned(config, name, declared, pin)?;
     let release = match pin.and_then(|pin| pin.locked.clone()) {
         Some(release) => Some(release),
         None => {
             let installed = dirs::PLUGINS.join(name.to_kebab_case()).exists();
             if installed && versioned::drift(name, &declared.url, spec, None)?.is_none() {
                 versioned::installed_release(name, spec)?
-            } else if held_by_locked_mode(config, declared) {
-                bail!(
-                    "plugin {name} is not locked in mise.lock; run `mise bootstrap plugins apply` without locked mode"
-                );
             } else {
                 Some(versioned::resolve(&declared.url, spec).await?)
             }
@@ -252,6 +255,22 @@ async fn install_target(
         None => declared.url.clone(),
     };
     Ok((source, release))
+}
+
+/// What has to hold for an entry with a `version`, installed or not.
+fn check_versioned(
+    config: &Config,
+    name: &str,
+    declared: &DeclaredPlugin,
+    pin: Option<&PluginPin>,
+) -> Result<()> {
+    versioned::check_source(&declared.url)?;
+    if pin.is_none_or(|pin| pin.locked.is_none()) && held_by_locked_mode(config, declared) {
+        bail!(
+            "plugin {name} is not locked in mise.lock; run `mise bootstrap plugins apply` without locked mode"
+        );
+    }
+    Ok(())
 }
 
 fn held_by_locked_mode(config: &Config, declared: &DeclaredPlugin) -> bool {
@@ -303,6 +322,9 @@ async fn converge_bootstrap_plugin(
         if !plugin_path.exists() {
             install().await?;
         }
+        if let Some(release) = &release {
+            versioned::tag_installed(name, release)?;
+        }
         return Ok((pin, release));
     };
     info!("reinstalling plugin {name}, which {reason}");
@@ -331,6 +353,9 @@ async fn converge_bootstrap_plugin(
     match installed {
         Ok(()) => {
             old.discard();
+            if let Some(release) = &release {
+                versioned::tag_installed(name, release)?;
+            }
             Ok((pin, release))
         }
         Err(err) => Err(match old.restore() {
@@ -379,11 +404,23 @@ pub(in crate::cli) async fn plugin_updates(
         {
             continue;
         }
-        let Some(installed) = versioned::installed_commit(&name)? else {
-            continue;
+        let checked = async {
+            let Some(installed) = versioned::installed_commit(&name)? else {
+                return Ok(None);
+            };
+            // Nothing is written under `locked`, so the next apply would put
+            // back the commit the lockfile has.
+            if Settings::get().locked
+                && PluginPin::new(config, &name, &declared)?.is_some_and(|pin| pin.locked.is_some())
+            {
+                return Ok(None);
+            }
+            let tags = versioned::remote_tags(&declared.url).await?;
+            eyre::Ok(Some((installed, tags)))
         };
-        let tags = match versioned::remote_tags(&declared.url).await {
-            Ok(tags) => tags,
+        let (installed, tags) = match checked.await {
+            Ok(Some(checked)) => checked,
+            Ok(None) => continue,
             Err(err) => {
                 warn!("could not check plugin {name} for updates: {err:#}");
                 result.unchecked.push(format!("plugin:{name}"));
@@ -433,16 +470,15 @@ pub(in crate::cli) async fn upgrade_plugin(
 ) -> Result<()> {
     let name = &update.name;
     let mut declared = update.declared.clone();
-    // Read before installing, so a config that can't be edited changes nothing.
-    let edited = match &update.bump {
-        Some(version) => Some(bumped_config(&declared.config, name, version)?),
-        None => None,
-    };
-    converge_bootstrap_plugin(config, name, &declared, Some(&update.latest)).await?;
-    if let Some(content) = edited {
-        file::write(&declared.config, content)?;
+    // Checked before installing, so a config that can't be edited changes nothing.
+    if let Some(version) = &update.bump {
+        bumped_config(&declared.config, name, &update.requested, version)?;
     }
+    converge_bootstrap_plugin(config, name, &declared, Some(&update.latest)).await?;
     if let (Some(version), Some(spec)) = (&update.bump, declared.version.as_mut()) {
+        // Read again under the lock: the file may have been edited meanwhile.
+        let (_lock, _) = config_file::lock_and_parse_or_init(&declared.config).await?;
+        bumped_config(&declared.config, name, &update.requested, version)?.save()?;
         spec.version = version.clone();
     }
     if let Some(pin) = PluginPin::new(config, name, &declared)? {
@@ -451,26 +487,17 @@ pub(in crate::cli) async fn upgrade_plugin(
     Ok(())
 }
 
-/// The config file at `path` with `version` as the version of plugin `name`.
-fn bumped_config(path: &Path, name: &str, version: &str) -> Result<String> {
-    let mut doc: toml_edit::DocumentMut = file::read_to_string(path)?.parse()?;
-    let entry = doc
-        .get_mut("bootstrap")
-        .and_then(|bootstrap| bootstrap.get_mut("plugins"))
-        .and_then(|plugins| plugins.get_mut(name))
-        .and_then(|plugin| plugin.as_table_like_mut())
-        .and_then(|plugin| plugin.get_mut("version"))
-        .and_then(|item| item.as_value_mut());
-    let Some(value) = entry else {
+/// The config file at `path` with `version` in place of `old` as the version of
+/// plugin `name`, not yet saved.
+fn bumped_config(path: &Path, name: &str, old: &str, version: &str) -> Result<MiseToml> {
+    let mut config = MiseToml::from_file(path)?;
+    if !config.set_bootstrap_plugin_version(name, old, version)? {
         bail!(
-            "could not find the version of plugin {name} in {}; edit it by hand",
+            "could not find version {old} of plugin {name} in {}; edit it by hand",
             display_path(path)
         );
-    };
-    let decor = value.decor().clone();
-    *value = version.into();
-    *value.decor_mut() = decor;
-    Ok(doc.to_string())
+    }
+    Ok(config)
 }
 
 /// Declared plugins whose installed checkout differs from the config, by name.

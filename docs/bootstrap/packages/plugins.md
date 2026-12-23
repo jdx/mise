@@ -145,6 +145,8 @@ locked mode, `apply` refuses a plugin that has no lock entry.
 `plugin:<name>`, and `mise upgrade` moves them and updates `mise.lock`. With
 `--bump`, `mise upgrade` also raises `version` in the config, at the precision
 it was written: `0.3` becomes `0.4`.
+Runs that open a pull request (`mise upgrade --pr`) leave plugins alone, and a
+`version` is not raised to a tag with fewer numbers than it has.
 
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) does
 not apply to plugin tags. `mise lock` does not add or remove plugin entries.

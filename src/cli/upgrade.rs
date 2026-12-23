@@ -287,6 +287,10 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     skip_skills: bool,
 
+    /// Leave `[bootstrap.plugins]` alone, as an `[upgrade_prs]` group does.
+    #[usage(skip)]
+    skip_plugins: bool,
+
     /// Fail when a tool could not be checked for updates, as an `[upgrade_prs]`
     /// group does: its pull request would otherwise look up to date.
     #[usage(skip)]
@@ -546,7 +550,8 @@ impl Upgrade {
     }
 
     /// Move the installed `[bootstrap.plugins]` entries that have a `version`,
-    /// on the runs that move skills. Returns how many moved, or would have,
+    /// on the runs that move skills, except those that open a pull request: the
+    /// installed plugin is shared, and could not be put back. Returns how many moved, or would have,
     /// and the ones that failed.
     async fn upgrade_plugins(&self, config: &Arc<Config>) -> Result<(usize, Vec<String>)> {
         let mut upgraded = 0;
@@ -556,6 +561,8 @@ impl Upgrade {
             || self.vulnerable
             || self.for_auto_update
             || self.skip_skills
+            || self.skip_plugins
+            || self.pr
         {
             return Ok((upgraded, failed));
         }
@@ -609,6 +616,7 @@ impl Upgrade {
             pin: group.pin,
             requirement_only: group.requirement_only,
             skip_skills: !group.skills,
+            skip_plugins: true,
             jobs: group.jobs,
             raw: group.raw,
             fail_unchecked: true,

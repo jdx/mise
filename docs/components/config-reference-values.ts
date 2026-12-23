@@ -51,6 +51,7 @@ export const values: Record<string, string> = {
     '"sha256:3b7a5e1f0c7d4a8e9f2b6c1d0e5a4f8b7c3d2e1a0f9b8c7d6e5f4a3b2c1d0e9f"',
   "tools.<*:…>.url": '"https://example.com/tool-1.2.3-linux-amd64.tar.gz"',
   "tools.<*:…>.api_url": '"https://git.example.com/api/v1"',
+  "bootstrap.plugins.<name>.version_prefix": '"ps5-config-v"',
   "tools.<*:…>.version_prefix": '"v"',
   "tools.<*:…>.provider": '"github"',
   "tools.<*:…>.version_list_url": '"https://example.com/tool/versions.json"',

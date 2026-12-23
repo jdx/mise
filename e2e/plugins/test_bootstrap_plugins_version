@@ -84,3 +84,18 @@ assert "$head_sha" "$(sha_of 0.4.0)"
 # Locked mode refuses a plugin without a lock entry.
 rm -rf "$plugin" mise.lock
 assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply 2>&1" "is not locked in mise.lock"
+
+# Without a lockfile, the installed release stays until `upgrade` moves it.
+rm mise.lock 2>/dev/null || true
+sed -i.bak 's/^lockfile = true/lockfile = false/' mise.toml
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.1)"
+release 0.4.2
+assert_succeed "mise bootstrap plugins status --missing"
+mise bootstrap plugins apply
+assert "$head_sha" "$(sha_of 0.4.1)"
+# Locked mode refuses it even though it is installed.
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply 2>&1" "is not locked in mise.lock"
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap plugins apply --dry-run 2>&1" "is not locked in mise.lock"
+mise upgrade
+assert "$head_sha" "$(sha_of 0.4.2)"

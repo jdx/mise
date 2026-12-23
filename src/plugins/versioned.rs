@@ -32,7 +32,15 @@ fn bare(version: &str) -> &str {
 }
 
 fn numbers(version: &str) -> Option<Vec<u64>> {
-    bare(version).split('.').map(|n| n.parse().ok()).collect()
+    bare(version)
+        .split('.')
+        // `parse` alone would also take a sign
+        .map(|n| {
+            n.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| n.parse().ok())?
+        })
+        .collect()
 }
 
 /// The release among `tags` that `spec` selects.
@@ -61,7 +69,9 @@ pub fn bumped_version(old: &str, tag: &str, version_prefix: Option<&str>) -> Opt
     let tag = tag.strip_prefix(version_prefix.unwrap_or_default())?;
     let mut new = numbers(tag)?;
     new.truncate(old_numbers.len());
-    if new <= old_numbers {
+    // a tag with fewer numbers can't be written at the old precision, and a
+    // shorter `version` would follow more releases than the old one
+    if new.len() < old_numbers.len() || new <= old_numbers {
         return None;
     }
     // as the tag spells them, so a date keeps its leading zeros
@@ -100,6 +110,11 @@ fn repository(url: &str) -> Result<String> {
         } => bail!("a plugin with a `version` cannot also name a ref in its url"),
         _ => bail!("`version` needs a git repository as the plugin's url"),
     }
+}
+
+/// Fails on a source that a `version` cannot be resolved against.
+pub fn check_source(url: &str) -> Result<()> {
+    repository(url).map(|_| ())
 }
 
 /// Every tag of the repository `url` names.
@@ -170,6 +185,18 @@ pub fn installed_commit(name: &str) -> Result<Option<String>> {
     installed_clone(name)?
         .map(|git| git.current_sha())
         .transpose()
+}
+
+/// Names the installed checkout of `release` with its tag. A plugin is installed
+/// from the commit alone, and without a lockfile the tag is what says that
+/// `version` accepts it.
+pub fn tag_installed(name: &str, release: &Release) -> Result<()> {
+    if let Some(git) = installed_clone(name)?
+        && git.current_sha()?.eq_ignore_ascii_case(&release.commit)
+    {
+        git.tag_head(&release.tag)?;
+    }
+    Ok(())
 }
 
 /// The release the installed plugin is checked out at, if `spec` accepts one of
@@ -266,6 +293,10 @@ mod tests {
             Some("v1.0.0-rc1")
         );
         assert_eq!(selected(&names, "2", None), None);
+        assert_eq!(
+            selected(&["v+9.0.0", "v1.0.0"], "latest", None).as_deref(),
+            Some("v1.0.0")
+        );
     }
 
     #[test]
@@ -287,6 +318,7 @@ mod tests {
         assert_eq!(bumped_version("v1", "v2.0.0", None).as_deref(), Some("v2"));
         assert_eq!(bumped_version("0.3", "v0.3.5", None), None);
         assert_eq!(bumped_version("latest", "v2.0.0", None), None);
+        assert_eq!(bumped_version("1.2.3", "v2", None), None);
         assert_eq!(
             bumped_version("2024.01", "2024.02.15", None).as_deref(),
             Some("2024.02")

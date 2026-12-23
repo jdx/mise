@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 
 use super::versioned::{self, Release};
 use super::{PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path, lock_plugin};
@@ -117,13 +117,18 @@ impl PluginPin {
         if self.locked.is_some() {
             return Ok(false);
         }
-        self.write(config, release, false).await
+        Ok(self.write(config, release, false).await? == Written::Superseded)
     }
 
     /// Locks `release` in place of what the entry is locked to, once an upgrade
     /// has installed it.
     pub async fn replace(&self, config: &Config, release: &Release) -> Result<()> {
-        self.write(config, Some(release), true).await?;
+        if self.write(config, Some(release), true).await? == Written::Changed {
+            bail!(
+                "plugin {} was replaced while it was upgraded, so mise.lock was not updated",
+                self.name
+            );
+        }
         Ok(())
     }
 
@@ -134,12 +139,12 @@ impl PluginPin {
         config: &Config,
         release: Option<&Release>,
         replace: bool,
-    ) -> Result<bool> {
+    ) -> Result<Written> {
         if Settings::get().locked
             || !(self.lockfile.exists()
                 || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
         {
-            return Ok(false);
+            return Ok(Written::NotKept);
         }
         // Projects share a plugin of the same name, so another `apply` may
         // have replaced the checkout since it was installed. Hold the lock the
@@ -154,21 +159,21 @@ impl PluginPin {
         )?
         .is_some()
         {
-            return Ok(false);
+            return Ok(Written::Changed);
         }
         let (commit, tag) = match &self.follows {
             Follows::Ref(git_ref) => match self.tagged_commit(git_ref)? {
                 Some(commit) => (commit, None),
-                None => return Ok(false),
+                None => return Ok(Written::Changed),
             },
             Follows::Version(_) => {
                 let Some(release) = release else {
-                    return Ok(false);
+                    return Ok(Written::Changed);
                 };
                 if versioned::installed_commit(&self.name)?.as_deref()
                     != Some(release.commit.as_str())
                 {
-                    return Ok(false);
+                    return Ok(Written::Changed);
                 }
                 (release.commit.clone(), Some(release.tag.clone()))
             }
@@ -199,7 +204,11 @@ impl PluginPin {
             }
             lockfile.lock_plugin(&self.name, entry);
         })?;
-        Ok(superseded)
+        Ok(if superseded {
+            Written::Superseded
+        } else {
+            Written::Done
+        })
     }
 
     /// The installed commit, if it is checked out from the tag the entry names.
@@ -217,6 +226,18 @@ impl PluginPin {
         let tagged = git.resolve_commit(&format!("refs/tags/{tag}"))?;
         Ok((tagged.as_deref() == Some(head.as_str())).then_some(head))
     }
+}
+
+/// What became of a write to the lockfile.
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    Done,
+    /// Another process had locked a different commit.
+    Superseded,
+    /// No lockfile is maintained for this entry, or `locked` forbids writing.
+    NotKept,
+    /// The checkout is no longer what was to be recorded.
+    Changed,
 }
 
 /// The `version` and `version_prefix` that identify a lock entry.
