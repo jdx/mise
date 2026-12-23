@@ -908,6 +908,12 @@ pub trait Backend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// What else the cached remote-version list depends on. Unlike
+    /// [`Self::remote_version_cache_context`], it leaves the versions host in use.
+    fn remote_version_cache_key(&self) -> Option<String> {
+        None
+    }
+
     /// dependencies which wait for install but do not warn, like cargo-binstall
     fn get_optional_dependencies(&self) -> Result<Vec<&str>> {
         Ok(vec![])
@@ -4437,6 +4443,9 @@ pub trait Backend: Debug + Send + Sync {
                 .with_fresh_duration(Settings::get().fetch_remote_versions_cache());
                 if let Some(context) = context {
                     cm = cm.with_cache_key(context.to_string());
+                }
+                if let Some(key) = self.remote_version_cache_key() {
+                    cm = cm.with_cache_key(key);
                 }
                 if let Some(plugin_path) = self.plugin().map(|p| p.path()) {
                     cm = cm

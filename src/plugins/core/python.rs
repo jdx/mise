@@ -1286,10 +1286,16 @@ impl Backend for PythonPlugin {
                         (Settings::get().python_compile(CompilePurpose::Inspect) == Some(false))
                             .to_string(),
                     )
+                    .with_cache_key(python_precompiled_platform())
                     .build(),
                 ))
             })
             .clone()
+    }
+
+    fn remote_version_cache_key(&self) -> Option<String> {
+        // The precompiled list holds only the builds for this platform.
+        Some(python_precompiled_platform())
     }
 
     /// mise used to record the build for the OS it ran on under the platform the `os`
