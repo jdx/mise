@@ -1664,6 +1664,20 @@ async fn cancellation_ends_the_wait_for_a_busy_executable() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_wait_for_a_busy_executable_says_so() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_once_registered_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    let err = format!("{err:?}");
+    assert!(err.contains("the run is stopping"), "{err}");
+    assert!(!err.contains("Text file busy"), "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {

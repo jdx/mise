@@ -3339,6 +3339,15 @@ impl<'a> CmdLineRunner<'a> {
         true
     }
 
+    /// Fails once [`Self::stop_once_registered_if`] says to stop, so that a wait
+    /// for a busy executable ends saying that rather than that the file is busy.
+    fn ensure_not_stopped(&self) -> std::io::Result<()> {
+        match &self.stop_check {
+            Some(stop) if stop() => Err(std::io::Error::other("not started: the run is stopping")),
+            _ => Ok(()),
+        }
+    }
+
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
     fn spawn_with_etxtbsy_retry(&mut self) -> std::io::Result<std::process::Child> {
         let child = self.spawn_std_child_with_etxtbsy_retry()?;
@@ -3380,9 +3389,8 @@ impl<'a> CmdLineRunner<'a> {
                 Err(err) => {
                     if let Some(delay) = retry.delay(&err) {
                         std::thread::sleep(delay);
-                        if !self.stop_check.as_ref().is_some_and(|stop| stop()) {
-                            continue;
-                        }
+                        self.ensure_not_stopped()?;
+                        continue;
                     }
                     return Err(explain_spawn_error(cmd.as_std(), err));
                 }
@@ -3425,7 +3433,8 @@ impl<'a> CmdLineRunner<'a> {
                 Err(err) => {
                     if let Some(delay) = retry.delay(&err) {
                         tokio::time::sleep(delay).await;
-                        if !cancelled() && !self.stop_check.as_ref().is_some_and(|stop| stop()) {
+                        if !cancelled() {
+                            self.ensure_not_stopped()?;
                             continue;
                         }
                     }
@@ -3484,7 +3493,8 @@ impl<'a> CmdLineRunner<'a> {
                 Err(err) => {
                     if let Some(delay) = retry.delay(&err) {
                         tokio::time::sleep(delay).await;
-                        if !cancelled() && !self.stop_check.as_ref().is_some_and(|stop| stop()) {
+                        if !cancelled() {
+                            self.ensure_not_stopped()?;
                             continue;
                         }
                     }
