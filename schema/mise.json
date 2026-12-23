@@ -1999,6 +1999,17 @@
           "description": "Extra filename mise reads as a `.tool-versions` file.",
           "type": "string"
         },
+        "deps": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "auto": {
+              "default": true,
+              "description": "Run stale `[deps]` providers that have `auto = true` before `mise run` and `mise exec`.",
+              "type": "boolean"
+            }
+          }
+        },
         "disable_backends": {
           "default": [],
           "description": "Backends mise ignores when resolving and installing tools, such as `asdf` or `pypi`.",
@@ -4439,14 +4450,67 @@
               "description": "true requires every daemon declared in [daemons]"
             },
             {
-              "type": "string",
-              "description": "name of a daemon declared in [daemons]"
+              "description": "a daemon declared in [daemons]",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "description": "A daemon entry with options.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "name of a daemon declared in [daemons]"
+                    },
+                    "stop": {
+                      "description": "stop the daemon when the run ends, if this run started it",
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "description": "when the run ends, if this run started it",
+                          "const": "after"
+                        }
+                      ]
+                    }
+                  },
+                  "required": ["name"]
+                }
+              ]
             },
             {
               "type": "array",
-              "description": "names of daemons declared in [daemons]",
+              "description": "daemons declared in [daemons]",
               "items": {
-                "type": "string"
+                "description": "One daemon a task requires: its name, or its name with options.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "description": "A daemon entry with options.",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "name of a daemon declared in [daemons]"
+                      },
+                      "stop": {
+                        "description": "stop the daemon when the run ends, if this run started it",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "description": "when the run ends, if this run started it",
+                            "const": "after"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": ["name"]
+                  }
+                ]
               }
             }
           ]
@@ -13332,6 +13396,11 @@
             "type": "string"
           }
         },
+        "automerge": {
+          "type": "boolean",
+          "description": "turn on GitHub auto-merge for the pull request of every group that does not set its own automerge",
+          "default": false
+        },
         "groups": {
           "type": "object",
           "description": "the groups, each opening its own pull request on the branch named after it",
@@ -13425,8 +13494,7 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review",
-                "default": false
+                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review; overrides upgrade_prs.automerge"
               }
             },
             "additionalProperties": {

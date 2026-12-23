@@ -141,3 +141,11 @@ assert_contains "mise upgrade --vulnerable --bump --pin --dry-run 2>&1" "Would b
 rm mise.lock
 mise install aqua:jqlang/jq@1.8
 assert_contains "mise upgrade --vulnerable --bump aqua:jqlang/jq@1.8 --dry-run 2>&1" "Would bump aqua:jqlang/jq@1.8 in"
+
+# A version an earlier `--inactive` upgrade replaced still has a newer version,
+# even though it now only waits to be pruned.
+rm mise.toml
+mise install aqua:jqlang/jq@1.7
+mise upgrade aqua:jqlang/jq --inactive
+assert_contains "cat $MISE_STATE_DIR/tool-purgatory.json" "1.7"
+assert_not_contains "mise upgrade --vulnerable --inactive --dry-run aqua:jqlang/jq 2>&1" "no newer version"

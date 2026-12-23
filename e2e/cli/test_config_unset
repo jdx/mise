@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# schema: skip
+cat <<EOF >mise.toml
+# header
+
+[env]
+KEEP = "1" # about KEEP
+# about DROP
+DROP = "2"
+
+[tools]
+dummy = { version = "latest", postinstall = "true" }
+
+[tasks."build.sh"]
+run = "true"
+EOF
+
+assert_succeed "mise config unset env.DROP"
+assert "cat mise.toml" '# header
+
+[env]
+KEEP = "1" # about KEEP
+
+[tools]
+dummy = { version = "latest", postinstall = "true" }
+
+[tasks."build.sh"]
+run = "true"'
+
+assert_succeed "mise config unset tools.dummy.postinstall"
+assert_contains "cat mise.toml" 'dummy = { version = "latest" }'
+
+# the last key takes its tables with it, and an unquoted dotted name still finds the task
+assert_succeed "mise config unset tasks.build.sh.run"
+assert_not_contains "cat mise.toml" "tasks"
+
+assert_succeed "mise config unset -f mise.toml env"
+assert "cat mise.toml" '# header
+
+[tools]
+dummy = { version = "latest" }'
+
+assert_fail "mise config unset env.KEEP" "Key not found: env.KEEP"
+assert_fail "mise config unset -f missing.toml env.KEEP" "config file not found"

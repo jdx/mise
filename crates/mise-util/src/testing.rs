@@ -220,3 +220,27 @@ fn register_default_settings() {
     crate::env::set_mise_env(|| &[]);
     crate::shells::set_implicit_inline_shell(|| true);
 }
+
+/// A minimal ELF64 little-endian file whose only program header is `PT_INTERP`,
+/// or no program headers at all when `interpreter` is `None`.
+pub fn elf64(interpreter: Option<&str>) -> Vec<u8> {
+    const HEADER: usize = 64;
+    const PHDR: usize = 56;
+    let interp_offset = HEADER + PHDR;
+    let mut bytes = vec![0u8; interp_offset + interpreter.map_or(0, |i| i.len() + 1)];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = 2; // ELFCLASS64
+    bytes[5] = 1; // ELFDATA2LSB
+    bytes[0x20..0x28].copy_from_slice(&(HEADER as u64).to_le_bytes());
+    bytes[0x36..0x38].copy_from_slice(&(PHDR as u16).to_le_bytes());
+    bytes[0x38..0x3a].copy_from_slice(&u16::from(interpreter.is_some()).to_le_bytes());
+    let Some(interpreter) = interpreter else {
+        return bytes;
+    };
+    bytes[HEADER..HEADER + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+    bytes[HEADER + 8..HEADER + 16].copy_from_slice(&(interp_offset as u64).to_le_bytes());
+    bytes[HEADER + 32..HEADER + 40]
+        .copy_from_slice(&((interpreter.len() + 1) as u64).to_le_bytes());
+    bytes[interp_offset..interp_offset + interpreter.len()].copy_from_slice(interpreter.as_bytes());
+    bytes
+}

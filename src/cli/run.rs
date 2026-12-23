@@ -573,6 +573,10 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub task_history: Option<Arc<crate::task::task_history::TaskHistory>>,
 
+    /// Daemons to stop once the run ends
+    #[usage(skip)]
+    pub stop_after: Arc<crate::daemons::tasks::StopAfter>,
+
     /// Set by launchers that start tasks without a person asking for them.
     #[usage(skip)]
     pub secrets_denied: Option<crate::secrets::SecretsDenied>,
@@ -1651,6 +1655,12 @@ impl Run {
         if !self.skip_deps {
             self.skip_deps = Settings::get().task.skip_depends;
         }
+        // Set here, not where providers run, so `--on` passes it to the host. There
+        // this machine's decision stands: it sends `--no-deps` or wants providers run,
+        // and the host does not see a `MISE_DEPS_AUTO` that was set here.
+        if !self.no_deps && !self.remote_worker {
+            self.no_deps = !Settings::get().deps.auto;
+        }
 
         // Before tools are installed or anything starts: `--on` either runs every task
         // of this run on the host or fails here.
@@ -1828,15 +1838,11 @@ impl Run {
             .filter_map(|task| task.cf.clone())
             .collect();
 
-        // Validate deps configuration before toolset construction can install
-        // anything, then retain the engine for execution below.
+        // The toolset needs every config file of the selected subprojects,
+        // whether or not `[deps]` providers run.
         let mut layered_subdir_configs = vec![];
-        let deps_engine = if self.no_deps {
-            None
-        } else if subdir_configs.is_empty() {
-            Some(DepsEngine::new(&config)?)
-        } else {
-            let mut deps_config_files = config.config_files.clone();
+        let mut deps_config_files = config.config_files.clone();
+        if !subdir_configs.is_empty() {
             let selected_config_roots: HashSet<_> =
                 subdir_configs.iter().map(|cf| cf.config_root()).collect();
             for config_root in subdir_configs.iter().map(|cf| cf.config_root()).unique() {
@@ -1857,6 +1863,15 @@ impl Run {
                     && config.project_root.as_ref() != Some(&config_root)
             });
             layered_subdir_configs.extend(deps_config_files.values().cloned());
+        }
+
+        // Validate deps configuration before toolset construction can install
+        // anything, then retain the engine for execution below.
+        let deps_engine = if self.no_deps {
+            None
+        } else if subdir_configs.is_empty() {
+            Some(DepsEngine::new(&config)?)
+        } else {
             Some(DepsEngine::new_task_monorepo(
                 &config,
                 deps_config_files.into_values(),
@@ -2019,6 +2034,8 @@ impl Run {
             exec: Arc::new(std::sync::OnceLock::new()),
         });
         let remote_exec = on_host.as_ref().map(|on_host| on_host.exec.clone());
+        // Likewise for the daemons to stop.
+        let stop_after = self.stop_after.clone();
         let result = if let Some(timeout) = timeout {
             let run = self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host);
             tokio::pin!(run);
@@ -2059,6 +2076,7 @@ impl Run {
         if let Some(remote) = remote_exec.as_ref().and_then(|exec| exec.get()) {
             remote.close().await;
         }
+        stop_after.stop().await;
         if let Some(t) = telemetry {
             t.finish();
         }
@@ -2130,6 +2148,7 @@ impl Run {
                     self.silent
                         || self.quiet
                         || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                    &self.stop_after,
                 ),
             )
             .await?;
@@ -2171,6 +2190,12 @@ impl Run {
                 .wrap_err_with(|| format!("failed to validate task {}", task.name))?;
         }
         executor.preflight_secrets(&config, tasks.all()).await?;
+
+        // An interrupt during installs is only recorded while daemons wait to be
+        // stopped, and the reset below would forget it.
+        if !self.stop_after.is_empty() && ctrlc::is_cancelled() {
+            return Err(crate::request_exit(130));
+        }
 
         // Disable exit-on-ctrl-c so tasks can handle SIGINT gracefully
         ctrlc::exit_on_ctrl_c(false);

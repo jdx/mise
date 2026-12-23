@@ -1516,12 +1516,12 @@ fn legacy_lockfiles_remain_unversioned_when_rewritten() {
 fn future_lockfile_versions_are_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("mise.lock");
-    file::write(&path, "lockfile_version = 8\n[tools]\n").unwrap();
+    file::write(&path, "lockfile_version = 9\n[tools]\n").unwrap();
 
     let err = Lockfile::read(&path).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported lockfile version 8; this mise supports up to version 7")
+            .contains("unsupported lockfile version 9; this mise supports up to version 8")
     );
 }
 

@@ -307,6 +307,8 @@ class CaskContext
 
   def preflight_steps(*) nil end
   def postflight_steps(*) nil end
+  def uninstall_preflight_steps(*) nil end
+  def uninstall_postflight_steps(*) nil end
 
   def preflight(&block) @hooks[:preflight] = block end
   def postflight(&block) @hooks[:postflight] = block end

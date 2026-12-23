@@ -403,8 +403,9 @@ directory; in your home directory, it writes the global config instead. Use
 
 Other commands choose differently:
 
-- [`mise config get`](/cli/config/get.html) and
-  [`mise config set`](/cli/config/set.html) use the highest-precedence loaded
+- [`mise config get`](/cli/config/get.html),
+  [`mise config set`](/cli/config/set.html) and
+  [`mise config unset`](/cli/config/unset.html) use the highest-precedence loaded
   TOML file, which can be `mise.local.toml`. They skip the
   [override files](#override-file) unless you pass `--override`. Use `--file`
   to choose another project file.

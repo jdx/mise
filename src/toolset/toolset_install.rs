@@ -346,6 +346,7 @@ impl Toolset {
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
+            tr.reapply_alias_options();
             if let Some(tvl) = self.versions.get(tr.ba()) {
                 // Requests cloned from this toolset already carry their own
                 // per-entry options, including platform filters. Do not

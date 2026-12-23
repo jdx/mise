@@ -526,8 +526,8 @@ impl Exec {
                 env.insert(crate::shims::TASK_TOOL_ARGS_ENV.into(), value);
             }
         }
-        // Run auto-enabled deps steps (unless --no-deps)
-        if !self.no_deps {
+        // Run auto-enabled deps steps (unless --no-deps or deps.auto = false)
+        if !self.no_deps && Settings::get().deps.auto {
             let engine = DepsEngine::new(&config)?;
             engine
                 .run(DepsOptions {
