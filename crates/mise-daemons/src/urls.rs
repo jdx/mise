@@ -521,8 +521,11 @@ fn primary_label(dir: &Path, nested: Option<&Path>, discovery: bool) -> Option<O
         .iter()
         .filter(|wt| {
             nested.is_some()
-                && !label_dirs(wt, nested)
-                    .any(|dir| PITCHFORK_CONFIGS.iter().any(|name| dir.join(name).exists()))
+                && !label_dirs(wt, nested).any(|dir| {
+                    PITCHFORK_CONFIGS
+                        .iter()
+                        .any(|name| dir.join(name).is_file())
+                })
         })
         .collect();
     // Only a single claimant takes the label, so two sure ones settle it.
@@ -1769,7 +1772,14 @@ mod tests {
             labels(&api, &settings(None)).unwrap(),
             RootLabels::default()
         );
+        // A directory by that name is not a file pitchfork can load.
+        std::fs::create_dir(linked.join("pitchfork.toml")).unwrap();
+        assert_eq!(
+            labels(&api, &settings(None)).unwrap(),
+            RootLabels::default()
+        );
         // With a pitchfork file of its own the worktree surely claims the label.
+        std::fs::remove_dir(linked.join("pitchfork.toml")).unwrap();
         std::fs::write(linked.join("pitchfork.toml"), "").unwrap();
         let resolved = labels(&api, &settings(None)).unwrap();
         assert!(resolved.project.is_some());
