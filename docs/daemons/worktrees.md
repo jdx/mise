@@ -613,6 +613,10 @@ it sets `primary_label`, which mise reads too (pitchfork 2.39.0 or later). With
 pitchfork's template functions, not mise's, so they cannot run commands or read
 files.
 
+mise reads both keys from the checkout root, then from the project's own
+directory when the project is below the root. If a linked worktree already has
+the `primary_label` name, it keeps it and the primary checkout has no label.
+
 Unless `worktree_label` is a template, set it in `pitchfork.local.toml` and
 gitignore it: a tracked file is shared by every checkout, and each worktree
 needs a different label.

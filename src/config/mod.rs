@@ -743,6 +743,21 @@ impl Config {
             .collect()
     }
 
+    /// pitchfork's own files that the hostnames of this config's daemons are
+    /// read from. Exported URLs name those hosts, so they are inputs too.
+    pub fn daemon_label_paths(&self) -> Vec<PathBuf> {
+        let Ok(set) = self.daemons() else {
+            return vec![];
+        };
+        set.daemons
+            .values()
+            .map(|daemon| daemon.root.as_path())
+            .unique()
+            .flat_map(crate::daemons::urls::label_inputs)
+            .unique()
+            .collect()
+    }
+
     /// Use `set` as this config's daemons instead of loading them from its files.
     /// A configuration reloaded for one project root still sees a daemon name a
     /// nearer project has taken over, so a caller that already resolved ownership
@@ -1235,6 +1250,7 @@ impl Config {
             .chain(
                 self.referenced_config_paths()
                     .into_iter()
+                    .chain(self.daemon_label_paths())
                     .map(WatchFilePattern::from),
             )
             .collect())

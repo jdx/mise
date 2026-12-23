@@ -1311,6 +1311,23 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
         .is_some()
 }
 
+/// The directories of the linked worktrees registered in an ordinary checkout,
+/// without running git. An entry whose directory is gone is left out.
+pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(repository.join(".git").join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pointer = read_pointer_file(&entry.path().join("gitdir"))?;
+            // Relative under `worktree.useRelativePaths`, to the entry itself.
+            let dotgit = entry.path().join(pointer.trim());
+            let dotgit = dotgit.canonicalize().ok()?;
+            dotgit.parent().map(Path::to_path_buf)
+        })
+        .collect()
+}
+
 /// Resolves a linked worktree's `.git` file to the root of the main checkout.
 ///
 /// Two questions share this answer: which working copy may share trust
