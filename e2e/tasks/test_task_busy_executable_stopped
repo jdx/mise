@@ -42,3 +42,36 @@ assert_fail "test -e busy-ran"
 assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
   $'busy cancelled\nfail failed'
 wait "$writer"
+
+# Ctrl-C while a cache command input waits for its busy shell: the task never started.
+cat <<'SH' >myshell
+#!/usr/bin/env bash
+exec bash "$@"
+SH
+chmod +x myshell
+cat <<TOML >mise.toml
+[settings]
+experimental = true
+
+[tasks.guarded]
+shell = "$PWD/myshell -c"
+sources = ["mise.toml"]
+outputs = []
+cache = { enabled = true, command_inputs = ["true"] }
+run = "touch guarded-ran"
+TOML
+rm report.json
+
+sleep 30 9>>myshell &
+writer=$!
+
+mise run --report-file report.json guarded >/dev/null 2>&1 &
+mise_pid=$!
+sleep 2
+kill -INT "$mise_pid"
+wait "$mise_pid" || true
+kill "$writer"
+
+assert_fail "test -e guarded-ran"
+assert "jq -r '.tasks[] | .name + \" \" + .status' report.json" "guarded not_run"
+assert "mise tasks history guarded --json" "[]"
