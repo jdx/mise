@@ -6,10 +6,10 @@
 pub(super) fn available() -> Option<u64> {
     let read = |path: &str| std::fs::read_to_string(path).ok();
     let system = meminfo(&read("/proc/meminfo")?)?;
-    let group = read("/proc/self/cgroup")
-        .and_then(|text| cgroup(&text).map(str::to_owned))
-        .and_then(|path| cgroup_available(&path, read));
-    Some(group.map_or(system, |group| group.min(system)))
+    match read("/proc/self/cgroup") {
+        Some(groups) => within(system, &groups, read),
+        None => Some(system),
+    }
 }
 
 /// Bytes available now, or `None` when the system does not say.
@@ -30,32 +30,73 @@ fn meminfo(text: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// This process's cgroup v2 path.
+/// The files of one cgroup version.
 #[cfg(any(target_os = "linux", test))]
-fn cgroup(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| line.strip_prefix("0::"))
+struct Files {
+    root: &'static str,
+    limit: &'static str,
+    used: &'static str,
+    /// The line of `memory.stat` with the page cache that the kernel can drop.
+    cache: &'static str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const V1: Files = Files {
+    root: "/sys/fs/cgroup/memory",
+    limit: "memory.limit_in_bytes",
+    used: "memory.usage_in_bytes",
+    cache: "total_inactive_file ",
+};
+
+#[cfg(any(target_os = "linux", test))]
+const V2: Files = Files {
+    root: "/sys/fs/cgroup",
+    limit: "memory.max",
+    used: "memory.current",
+    cache: "inactive_file ",
+};
+
+/// How much of `system` the cgroups in `groups`, from `/proc/self/cgroup`,
+/// leave this process.
+#[cfg(any(target_os = "linux", test))]
+fn within(system: u64, groups: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    // Version 1 has one line for each hierarchy. If it controls memory,
+    // version 2 does not.
+    let v1 = groups.lines().find_map(|line| {
+        let (controllers, path) = line.split_once(':')?.1.split_once(':')?;
+        controllers
+            .split(',')
+            .any(|c| c == "memory")
+            .then_some(path)
+    });
+    if let Some(path) = v1 {
+        // Even its root has a limit, so without one the limit is unknown.
+        return left(&V1, path, read).map(|left| left.min(system));
+    }
+    let v2 = groups.lines().find_map(|line| line.strip_prefix("0::"));
+    let left = v2.and_then(|path| left(&V2, path, read));
+    Some(left.map_or(system, |left| left.min(system)))
 }
 
 /// What the tightest limit on `path` and its parents leaves. The page cache
-/// that the kernel can drop counts as available, as in `MemAvailable`.
+/// that the kernel can drop counts as available, as in `MemAvailable`. A
+/// container may see its own group as the root, and `path` from outside.
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_available(path: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+fn left(files: &Files, path: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     let mut path = path.trim_end_matches('/');
     let mut least = None;
     loop {
-        let file = |name: &str| read(&format!("/sys/fs/cgroup{path}/{name}"));
+        let file = |name: &str| read(&format!("{}{path}/{name}", files.root));
         let number = |name: &str| file(name)?.trim().parse::<u64>().ok();
-        // No limit reads as `max`, which is not a number.
-        if let (Some(max), Some(current)) = (number("memory.max"), number("memory.current")) {
+        // Version 2 writes no limit as `max`, version 1 as a huge number.
+        if let (Some(limit), Some(used)) = (number(files.limit), number(files.used)) {
             let cache = file("memory.stat")
                 .and_then(|stat| {
-                    let line = stat
-                        .lines()
-                        .find_map(|l| l.strip_prefix("inactive_file "))?;
+                    let line = stat.lines().find_map(|l| l.strip_prefix(files.cache))?;
                     line.trim().parse::<u64>().ok()
                 })
                 .unwrap_or(0);
-            let left = max.saturating_sub(current.saturating_sub(cache));
+            let left = limit.saturating_sub(used.saturating_sub(cache));
             least = Some(least.map_or(left, |least: u64| least.min(left)));
         }
         let Some((parent, _)) = path.rsplit_once('/') else {
@@ -101,26 +142,54 @@ mod tests {
         assert_eq!(meminfo("MemTotal: 100 kB\n"), None);
     }
 
+    /// Reads from pairs of a path below `/sys/fs/cgroup/` and its content.
+    fn files<'a>(files: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |path| {
+            let path = path.strip_prefix("/sys/fs/cgroup/")?;
+            let (_, text) = files.iter().find(|(name, _)| *name == path)?;
+            Some(format!("{text}\n"))
+        }
+    }
+
     #[test]
     fn the_tightest_cgroup_limit_counts() {
-        assert_eq!(cgroup("1:cpu:/x\n0::/a/b\n"), Some("/a/b"));
-        let files = |path: &str| {
-            Some(
-                match path {
-                    "/sys/fs/cgroup/a/b/memory.max" => "max\n",
-                    "/sys/fs/cgroup/a/memory.max" => "1000\n",
-                    "/sys/fs/cgroup/a/memory.current" => "700\n",
-                    "/sys/fs/cgroup/a/memory.stat" => "anon 1\ninactive_file 200\n",
-                    "/sys/fs/cgroup/memory.max" => "5000\n",
-                    "/sys/fs/cgroup/memory.current" => "100\n",
-                    _ => return None,
-                }
-                .to_owned(),
-            )
-        };
-        assert_eq!(cgroup_available("/a/b", files), Some(500));
-        assert_eq!(cgroup_available("/", files), Some(4900));
-        assert_eq!(cgroup_available("/a/b", |_| None), None);
+        let files = files(&[
+            ("a/b/memory.max", "max"),
+            ("a/memory.max", "1000"),
+            ("a/memory.current", "700"),
+            ("a/memory.stat", "anon 1\ninactive_file 200"),
+            ("memory.max", "5000"),
+            ("memory.current", "100"),
+        ]);
+        assert_eq!(within(9000, "1:cpu:/x\n0::/a/b\n", &files), Some(500));
+        assert_eq!(within(9000, "0::/\n", &files), Some(4900));
+        assert_eq!(within(300, "0::/a/b\n", &files), Some(300));
+        assert_eq!(within(9000, "0::/a/b\n", |_| None), Some(9000));
+        assert_eq!(within(9000, "1:cpu:/x\n", &files), Some(9000));
+    }
+
+    #[test]
+    fn cgroup_v1_limits_count() {
+        // As in a container: its own group is the root of the mount.
+        let limited = files(&[
+            ("memory/memory.limit_in_bytes", "1000"),
+            ("memory/memory.usage_in_bytes", "700"),
+            (
+                "memory/memory.stat",
+                "inactive_file 1\ntotal_inactive_file 200",
+            ),
+            ("memory.max", "10"),
+            ("memory.current", "0"),
+        ]);
+        let groups = "5:cpu,cpuacct:/docker/id\n4:hugetlb,memory:/docker/id\n0::/docker/id\n";
+        assert_eq!(within(9000, groups, &limited), Some(500));
+        let unlimited = files(&[
+            ("memory/memory.limit_in_bytes", "9223372036854771712"),
+            ("memory/memory.usage_in_bytes", "700"),
+        ]);
+        assert_eq!(within(9000, groups, &unlimited), Some(9000));
+        // There is a limit, but nothing says what it is.
+        assert_eq!(within(9000, groups, |_| None), None);
     }
 
     #[test]

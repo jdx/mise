@@ -7,7 +7,7 @@ use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{LargeSource, Tool, select_tool};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 pub(super) const PREFIX: &str = "nixpkgs-v1-sha256:";
 
@@ -87,58 +87,82 @@ struct Key {
     attr: String,
 }
 
-/// The result for one key, locked while a lookup evaluates it.
-type Slot = Arc<Mutex<Option<Arc<Tool>>>>;
-
 /// Lookups of different tools run at the same time. Lookups of the same tool
 /// wait for one evaluation and share it.
-struct Tools(Mutex<VecDeque<(Key, Slot)>>);
+struct Tools {
+    state: Mutex<State>,
+    ended: Condvar,
+}
+
+struct State {
+    /// The newest results first, at most [MAX_TOOLS].
+    results: VecDeque<(Key, Arc<Tool>)>,
+    /// What lookups are evaluating now, each key once.
+    running: Vec<Key>,
+}
+
+/// An evaluation that others wait for, until dropped.
+struct Running<'a>(&'a Tools, &'a Key);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.state().running.retain(|key| key != self.1);
+        self.0.ended.notify_all();
+    }
+}
 
 impl Tools {
     const fn new() -> Self {
-        Self(Mutex::new(VecDeque::new()))
-    }
-
-    fn slots(&self) -> MutexGuard<'_, VecDeque<(Key, Slot)>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn slot(&self, key: &Key) -> Slot {
-        let mut slots = self.slots();
-        if let Some((_, slot)) = slots.iter().find(|(k, _)| k == key) {
-            return Arc::clone(slot);
+        Self {
+            state: Mutex::new(State {
+                results: VecDeque::new(),
+                running: Vec::new(),
+            }),
+            ended: Condvar::new(),
         }
-        let slot = Slot::default();
-        slots.push_front((key.clone(), Arc::clone(&slot)));
-        slots.truncate(MAX_TOOLS);
-        slot
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn select(&self, source: &LargeSource<'_>, system: &str, attr: &str) -> Result<Arc<Tool>> {
-        let slot = self.slot(&Key {
+        let key = Key {
             source: source.nar_hash().into(),
             system: system.into(),
             attr: attr.into(),
-        });
-        let mut selected = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tool) = &*selected {
-            return Ok(Arc::clone(tool));
-        }
-        let result = {
-            let _permit = admit();
-            select_tool(source, system, attr)
         };
+        self.share(&key, || {
+            let _permit = admit();
+            Ok(select_tool(source, system, attr)?)
+        })
+    }
+
+    /// The result for `key`, from `evaluate` if no other lookup has it. After
+    /// a failure the next waiting lookup evaluates, and the rest keep waiting.
+    fn share(&self, key: &Key, evaluate: impl FnOnce() -> Result<Tool>) -> Result<Arc<Tool>> {
+        let mut state = self.state();
+        loop {
+            if let Some((_, tool)) = state.results.iter().find(|(k, _)| k == key) {
+                return Ok(Arc::clone(tool));
+            }
+            if !state.running.contains(key) {
+                break;
+            }
+            state = self.ended.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.running.push(key.clone());
+        drop(state);
+        let _running = Running(self, key);
+        let tool = Arc::new(evaluate()?);
         // Unlike store paths and program names, versions are arbitrary strings.
         // Still accept unusually large values, but don't retain them.
-        match result {
-            Ok(tool) if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES => {
-                Ok(Arc::clone(selected.insert(Arc::new(tool))))
-            }
-            result => {
-                self.slots().retain(|(_, other)| !Arc::ptr_eq(other, &slot));
-                Ok(Arc::new(result?))
-            }
+        if tool.output().record().version.len() <= MAX_RETAINED_VERSION_BYTES {
+            let results = &mut self.state().results;
+            results.push_front((key.clone(), Arc::clone(&tool)));
+            results.truncate(MAX_TOOLS);
         }
+        Ok(tool)
     }
 }
 
@@ -199,6 +223,10 @@ fn from_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn archive(version: &str) -> Vec<u8> {
         let mut nar = Vec::new();
@@ -249,7 +277,7 @@ mod tests {
         assert!(LargeSource::verify(&long, &hash).is_err());
         let oversized = LargeSource::verify(&long, &pin(&long))?;
         tools.select(&oversized, "x86_64-linux", "d")?;
-        assert_eq!(tools.slots().len(), 1);
+        assert_eq!(tools.state().results.len(), 1);
 
         for i in 0..MAX_TOOLS {
             let version = i.to_string();
@@ -258,7 +286,7 @@ mod tests {
             let next = tools.select(&source, "x86_64-linux", "d")?;
             assert_eq!(next.output().record().version, version);
         }
-        assert_eq!(tools.slots().len(), MAX_TOOLS);
+        assert_eq!(tools.state().results.len(), MAX_TOOLS);
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
@@ -290,8 +318,82 @@ mod tests {
             }
         }
         // A failure is not kept, so it can be tried again.
-        assert_eq!(tools.slots().len(), 2);
+        assert_eq!(tools.state().results.len(), 2);
+        assert!(tools.state().running.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_running_lookup_is_shared_however_many_others_end() -> Result<()> {
+        let bytes = archive("rolling");
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
+        let source = LargeSource::verify(&bytes, &hash)?;
+        let evaluate = || Ok(select_tool(&source, "x86_64-linux", "d")?);
+        let key = |attr: &str| Key {
+            source: hash.clone(),
+            system: "x86_64-linux".into(),
+            attr: attr.into(),
+        };
+        let slow = key("slow");
+        let tools = Tools::new();
+        let (first, second) = std::thread::scope(|scope| -> Result<_> {
+            let (started, start) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (tools, slow, evaluate) = (&tools, &slow, &evaluate);
+            let first = scope.spawn(move || {
+                tools.share(slow, || {
+                    started.send(()).unwrap();
+                    // Also ends if this test fails and drops the sender.
+                    let _ = released.recv();
+                    evaluate()
+                })
+            });
+            start.recv()?;
+            for i in 0..=MAX_TOOLS {
+                tools.share(&key(&i.to_string()), evaluate)?;
+            }
+            let second = scope.spawn(|| tools.share(slow, || Err(eyre!("evaluated again"))));
+            // If it does not wait, let it get ahead.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(release);
+            Ok((first.join().unwrap()?, second.join().unwrap()?))
+        })?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(tools.state().results.len(), MAX_TOOLS);
+        Ok(())
+    }
+
+    #[test]
+    fn lookups_that_waited_for_a_failure_evaluate_one_at_a_time() {
+        let key = Key {
+            source: String::new(),
+            system: String::new(),
+            attr: "absent".into(),
+        };
+        let tools = Tools::new();
+        let (running, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        let result = tools.share(&key, || {
+                            assert_eq!(running.fetch_add(1, SeqCst), 0);
+                            std::thread::sleep(Duration::from_millis(1));
+                            running.fetch_sub(1, SeqCst);
+                            total.fetch_add(1, SeqCst);
+                            Err(eyre!("absent"))
+                        });
+                        assert!(result.is_err());
+                    }
+                });
+            }
+        });
+        assert_eq!(total.into_inner(), 20);
+        let ended = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            tools.share(&key, || panic!("the evaluator panicked"))
+        }));
+        assert!(ended.is_err());
+        assert!(tools.state().running.is_empty());
     }
 
     #[test]
