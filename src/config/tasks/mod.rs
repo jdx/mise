@@ -1685,7 +1685,7 @@ async fn load_task_sources_from_configs(
                 let reason = if Settings::get().task.remote_no_cache.unwrap_or(false) {
                     "`task.remote_no_cache` is set and this command does not fetch a fresh copy, so it does not see the tasks it defines"
                 } else {
-                    "it has no cached copy and this command does not fetch one, so it does not see the tasks it defines. `mise tasks ls` in this project fetches and caches it"
+                    "it has no cached copy and this command does not fetch one, so it does not see the tasks it defines. `mise tasks ls --all` in this project fetches and caches it"
                 };
                 warn_once!("skipping remote task include `{include}`: {reason}");
             }

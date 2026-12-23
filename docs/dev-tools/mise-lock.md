@@ -998,7 +998,9 @@ Remote [task includes](/tasks/task-discovery.html#remote-git-includes)
 covers the tools their tasks declare. One that was never fetched is skipped
 with a warning, because fetching it is a network request, and so are all of
 them with [`task.remote_no_cache`](/configuration/settings.html#task.remote_no_cache).
-On a fresh checkout such as CI, run `mise tasks ls` first to cache them.
+On a fresh checkout such as CI, run `mise tasks ls --all` first to cache them. In a
+[monorepo](/tasks/monorepo.html) with `[monorepo] lockfile = true`, `--all` also fetches the includes of sibling
+projects, which the check reads too.
 A remote config [include](/configuration.html#include) is read from its
 cached copy too, and the check fails when it was never fetched. Naming a tool that
 is not configured fails, as it does for `mise lock`.
