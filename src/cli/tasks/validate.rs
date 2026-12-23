@@ -527,7 +527,6 @@ impl TasksValidate {
         };
         daemons
             .names()
-            .iter()
             .filter(|name| {
                 !crate::tera::contains_template_syntax(name) && !set.daemons.contains_key(*name)
             })
