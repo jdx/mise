@@ -13,6 +13,20 @@ pub(crate) struct MountLine<'a> {
     parent: &'a [u8],
     pub(crate) mount_point: PathBuf,
     pub(crate) fstype: &'a OsStr,
+    super_options: &'a [u8],
+}
+
+impl MountLine<'_> {
+    /// The directory of the filesystem that is mounted.
+    pub(crate) fn root(&self) -> PathBuf {
+        unescape(self.root)
+    }
+
+    pub(crate) fn has_super_option(&self, name: &str) -> bool {
+        self.super_options
+            .split(|b| *b == b',')
+            .any(|option| option == name.as_bytes())
+    }
 }
 
 /// The mounts listed in `/proc/self/mountinfo` that paths still lead to.
@@ -27,7 +41,10 @@ pub(crate) fn visible(mountinfo: &[u8]) -> Vec<MountLine<'_>> {
             let root = fields.next()?;
             let mount_point = unescape(fields.next()?);
             // Optional fields end with a lone `-`, and the filesystem type follows it.
-            let fstype = fields.skip_while(|f| *f != b"-").nth(1)?;
+            let mut fields = fields.skip_while(|f| *f != b"-").skip(1);
+            let fstype = fields.next()?;
+            // The source comes between them.
+            let super_options = fields.nth(1).unwrap_or_default();
             Some(MountLine {
                 id,
                 parent,
@@ -35,6 +52,7 @@ pub(crate) fn visible(mountinfo: &[u8]) -> Vec<MountLine<'_>> {
                 root,
                 mount_point,
                 fstype: OsStr::from_bytes(fstype),
+                super_options,
             })
         })
         .collect();
@@ -114,7 +132,7 @@ fn contains_in(mounts: &[MountLine<'_>], directory: &Path, path: &Path) -> std::
         let suffix = p
             .strip_prefix(&mount.mount_point)
             .expect("matching mount point");
-        Ok::<_, std::io::Error>((mount.device, unescape(mount.root).join(suffix)))
+        Ok::<_, std::io::Error>((mount.device, mount.root().join(suffix)))
     };
     let (device, root) = locate(directory)?;
     let (target_device, target) = locate(path)?;
@@ -126,7 +144,7 @@ fn contains_in(mounts: &[MountLine<'_>], directory: &Path, path: &Path) -> std::
         if !m.mount_point.starts_with(directory) || m.device != target_device {
             return false;
         }
-        let bound = unescape(m.root);
+        let bound = m.root();
         target.starts_with(&bound) || bound.starts_with(&target)
     }))
 }

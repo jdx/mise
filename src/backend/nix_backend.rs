@@ -14,6 +14,8 @@ use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
 
+#[cfg(nix_store)]
+pub(crate) mod admission;
 mod catalog;
 #[cfg(nix_store)]
 pub mod flake;
