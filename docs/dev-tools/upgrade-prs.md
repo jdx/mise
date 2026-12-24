@@ -46,6 +46,11 @@ generated workflow can change between releases.
   run when the project has one (for Go, a `go.mod` and `go.sum`); to keep an
   age for everything else, put it in a group of its own. Cargo holds back
   releases only from version 1.97.
+- **Security fixes do not wait.** When [OSV.dev](https://osv.dev) lists an
+  advisory for a version in `Cargo.lock` or a JavaScript lockfile, the release
+  that fixes it is taken at any age. Later releases still wait. The description
+  lists the advisories an update fixes. mise sends OSV.dev the names and versions
+  of the locked packages that come from public registries, and no others.
 
 ## Quick start
 
@@ -296,6 +301,7 @@ pushed to its branch, also while it has merge conflicts. See
 | `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions and images                                   |
 | `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                          |
 | `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                   |
+| `vulnerabilityAlerts`                    | On by default for Cargo and npm: a release that fixes an advisory skips `minimum_release_age`, on the workflow's schedule              |
 | Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                     |
 | `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                                                   |
 | `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                               |

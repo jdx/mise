@@ -485,7 +485,7 @@ fn locked_gems(lockfile: &str) -> BTreeSet<String> {
 
 /// The environment a provider's own commands plan in: the project's tools and
 /// [env], without the token that publishes the pull request.
-async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+pub(super) async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     let config = Config::get().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;

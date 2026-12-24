@@ -182,6 +182,18 @@ pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Ve
     Ok(versions(&fetch_packument(config, name).await?))
 }
 
+/// Whether the project at `root` gets the package `name` from the public
+/// registry. The name of any other package is nobody else's to know.
+pub async fn is_public(
+    env: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+    root: &Path,
+    name: &str,
+) -> Result<bool> {
+    let context = context_in(registry_env(env.clone(), removed), root).await?;
+    Ok(context.config.is_public_npmjs(name))
+}
+
 /// Look up project requirements with the same .npmrc as embedded aube.
 /// Tool lookups keep using a neutral directory even during an upgrade.
 pub async fn project_versions(

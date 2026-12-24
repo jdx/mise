@@ -37,7 +37,7 @@ pub struct OsvPackage {
 }
 
 impl OsvPackage {
-    fn new(ecosystem: &str, name: impl Into<String>) -> Self {
+    pub fn new(ecosystem: &str, name: impl Into<String>) -> Self {
         Self {
             ecosystem: ecosystem.to_string(),
             name: name.into(),
@@ -655,6 +655,92 @@ async fn query(package: &OsvPackage, version: &str) -> Result<Vec<OsvVuln>> {
     }
 }
 
+/// An advisory, as a pull request that fixes it lists it.
+#[derive(Debug, Clone)]
+pub struct Advisory {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub summary: String,
+    pub url: String,
+    vuln: Arc<OsvVuln>,
+}
+
+impl Advisory {
+    /// Versions of `package` that fix it. Empty when it names none.
+    pub fn fixed_versions(&self, package: &OsvPackage) -> Vec<String> {
+        self.vuln.fixed_versions(package)
+    }
+
+    /// Whether `other` is about the same vulnerability, under any id.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let names = |advisory: &Self| {
+            let aliases = advisory.aliases.iter().cloned();
+            aliases.chain([advisory.id.clone()]).collect::<HashSet<_>>()
+        };
+        !names(self).is_disjoint(&names(other))
+    }
+}
+
+/// The ids of the advisories for each version of a package in `packages`, in
+/// their order. Many versions take one request.
+pub async fn advisory_ids(packages: &[(OsvPackage, String)]) -> Result<Vec<Vec<String>>> {
+    let mut ids = vec![vec![]; packages.len()];
+    let mut pending = (0..packages.len()).map(|i| (i, None)).collect_vec();
+    while !pending.is_empty() {
+        let mut next = vec![];
+        for chunk in pending.chunks(OSV_BATCH_LIMIT) {
+            let queries = chunk
+                .iter()
+                .map(|(i, page_token): &(usize, Option<String>)| QueryRequest {
+                    package: &packages[*i].0,
+                    version: Some(&packages[*i].1),
+                    page_token: page_token.clone(),
+                })
+                .collect();
+            let res: BatchResponse = post("querybatch", &BatchRequest { queries })
+                .await
+                .wrap_err("looking up packages on OSV.dev")?;
+            ensure!(
+                res.results.len() == chunk.len(),
+                "OSV.dev answered {} of {} package lookups",
+                res.results.len(),
+                chunk.len()
+            );
+            for ((i, _), result) in chunk.iter().zip(res.results) {
+                let found = result.vulns.iter().filter_map(|v| v["id"].as_str());
+                ids[*i].extend(found.map(str::to_string));
+                if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
+                    next.push((*i, Some(token)));
+                }
+            }
+        }
+        pending = next;
+    }
+    Ok(ids)
+}
+
+/// The advisories with these ids.
+pub async fn advisories(ids: Vec<String>) -> Result<Vec<Advisory>> {
+    crate::parallel::parallel(ids, |id| async move {
+        let mut url = Url::parse(OSV_API)?;
+        url.path_segments_mut()
+            .expect("an https URL has a path")
+            .extend(["vulns", &id]);
+        let vuln: OsvVuln = crate::http::HTTP
+            .json(url)
+            .await
+            .wrap_err_with(|| format!("reading {id} on OSV.dev"))?;
+        Ok(Advisory {
+            url: format!("https://osv.dev/vulnerability/{}", vuln.id),
+            summary: vuln.summary(),
+            aliases: vuln.aliases.clone(),
+            id: vuln.id.clone(),
+            vuln: Arc::new(vuln),
+        })
+    })
+    .await
+}
+
 /// Which of `packages` OSV has any advisory for, in any version.
 async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>> {
     let mut known = HashSet::new();
@@ -698,7 +784,8 @@ async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>
 }
 
 async fn post<T: DeserializeOwned, B: Serialize>(path: &str, body: &B) -> Result<T> {
-    let url = Url::parse(&format!("{OSV_API}/{path}"))?;
+    let mut url = Url::parse(&format!("{OSV_API}/{path}"))?;
+    crate::http::apply_url_replacements(&mut url);
     let client = crate::http::HTTP.reqwest()?;
     crate::http::retry_async("POST", &url, || async {
         Ok(client

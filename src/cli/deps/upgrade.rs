@@ -1,3 +1,4 @@
+pub(in crate::cli) mod advisories;
 mod age;
 mod bump;
 mod cargo_lock;
@@ -341,6 +342,8 @@ pub(in crate::cli) struct ProjectLock {
     manifest: PathBuf,
     pub lockfile: PathBuf,
     age_exclude: BTreeSet<String>,
+    /// The releases that need not be older than `cutoff`.
+    fixes: std::sync::Arc<advisories::Fixes>,
     cutoff: Option<jiff::Timestamp>,
     command: DepsCommand,
 }
@@ -449,6 +452,25 @@ impl ProjectLock {
     ) -> Result<DepsCommand> {
         let root = self.manifest.parent().expect("absolute manifest path");
         let mut cmd = self.command.clone();
+        if self.provider == "npm" && self.cutoff.is_some() && !self.fixes.is_empty() {
+            // The variable takes the place of the project's own exceptions.
+            let own = probe(
+                &cmd,
+                env,
+                remove,
+                root,
+                &[
+                    aube::embed::CLI_TRAMPOLINE_ARG,
+                    "config",
+                    "get",
+                    "minimumReleaseAgeExclude",
+                ],
+            )?;
+            let own = String::from_utf8_lossy(&own.stdout);
+            let exceptions = self.aube_exceptions(own.trim());
+            cmd.env
+                .insert("AUBE_MINIMUM_RELEASE_AGE_EXCLUDE".into(), exceptions);
+        }
         let query = |dir: &Path, args: &[&str]| -> Result<String> {
             let output = probe(&cmd, env, remove, dir, args)?;
             if !output.status.success() {
@@ -991,6 +1013,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         };
         let mut lock = ProjectLock {
             age_exclude: BTreeSet::new(),
+            fixes: Default::default(),
             cutoff,
             provider,
             manifest,
@@ -1031,6 +1054,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
                     .iter()
                     .any(|provider| provider.owns_javascript_project(lock))
         });
+    }
+    if enforced.is_some() {
+        for lock in &mut locks {
+            lock.find_fixes().await;
+        }
     }
     let mut owned = BTreeSet::new();
     for path in locks

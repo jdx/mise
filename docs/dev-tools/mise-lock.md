@@ -296,7 +296,8 @@ remote, and opens a pull request against the current branch. The description
 has a table of each tool's old and new version, with a link to the release notes
 when the backend knows where they are, and lists the advisories
 [`mise audit`](/cli/audit.html) reports for an old version but not for the new
-one. The checkout is left as it was, whether or not a pull request was opened:
+one, and the ones that affect only the old version of a package in a dependency
+lockfile. The checkout is left as it was, whether or not a pull request was opened:
 the upgrade lives on the branch, and the versions upgraded from stay installed.
 
 - **One pull request for everything.** Every tool goes into the same pull

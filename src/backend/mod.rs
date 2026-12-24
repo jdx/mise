@@ -78,6 +78,7 @@ pub use nix_backend::{NixRoot, flake as nix_flake};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
+pub use npm_registry::is_public as npm_package_is_public;
 pub use npm_registry::project_versions as npm_package_versions;
 mod option_spec;
 pub(crate) mod options;

@@ -35,7 +35,7 @@ use super::deps::upgrade as deps_upgrade;
 
 mod closed;
 pub(super) mod links;
-mod lock_changes;
+pub(super) mod lock_changes;
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -1365,7 +1365,9 @@ where
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
     }
-    let advisories = fixed_advisories(before, &after, &tools).await;
+    let mut advisories = fixed_advisories(before, &after, &tools).await;
+    let locks = &start.project.locks;
+    advisories.extend(fixed_package_advisories(git, &start.head.commit, &files, locks).await);
 
     let title = opts.title.clone().unwrap_or_else(|| {
         let locks = files
@@ -2391,28 +2393,10 @@ fn lockfile_changes(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<lock_changes::LockChange> {
-    files
-        .iter()
-        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
-        .flat_map(|file| {
-            let read = || -> Result<_> {
-                // A path in a tree is written with `/` on every platform.
-                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
-                let blob = git
-                    .cmd()
-                    .args(["cat-file", "blob", &format!("{base}:{path}")])
-                    .output()?;
-                // A lockfile the update created has nothing to compare with.
-                if !blob.status.success() {
-                    return Ok(vec![]);
-                }
-                lock_changes::changes(
-                    file,
-                    std::str::from_utf8(&blob.stdout)?,
-                    &std::fs::read_to_string(git.root.join(file))?,
-                )
-            };
-            read().unwrap_or_else(|err| {
+    changed_lockfiles(git, base, files, locks)
+        .into_iter()
+        .flat_map(|(file, before, after)| {
+            lock_changes::changes(&file, &before, &after).unwrap_or_else(|err| {
                 warn!(
                     "could not list the versions changed in {}: {err:#}",
                     file.display()
@@ -2421,6 +2405,67 @@ fn lockfile_changes(
             })
         })
         .collect()
+}
+
+/// Each lockfile mise can read that changed since `base`, as it was and as it
+/// is. One the update created has nothing to compare with.
+fn changed_lockfiles(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, String, String)> {
+    files
+        .iter()
+        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .filter_map(|file| {
+            let read = || -> Result<Option<(String, String)>> {
+                // A path in a tree is written with `/` on every platform.
+                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+                let blob = git
+                    .cmd()
+                    .args(["cat-file", "blob", &format!("{base}:{path}")])
+                    .output()?;
+                if !blob.status.success() {
+                    return Ok(None);
+                }
+                let after = std::fs::read_to_string(git.root.join(file))?;
+                Ok(Some((String::from_utf8(blob.stdout)?, after)))
+            };
+            let (before, after) = read().unwrap_or_else(|err| {
+                warn!("could not read {}: {err:#}", file.display());
+                None
+            })?;
+            Some((file.clone(), before, after))
+        })
+        .collect()
+}
+
+/// The advisories for packages in the changed lockfiles that the update fixes.
+/// A failed lookup leaves them out rather than the pull request.
+async fn fixed_package_advisories(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<FixedAdvisory> {
+    let mut fixed = vec![];
+    for (file, before, after) in changed_lockfiles(git, base, files, locks) {
+        match deps_upgrade::advisories::fixed(&git.root.join(&file), &before, &after).await {
+            Ok(found) => fixed.extend(found.into_iter().map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })),
+            Err(err) => warn!(
+                "could not look up advisories for {}: {err:#}",
+                file.display()
+            ),
+        }
+    }
+    fixed
 }
 
 /// Whether `body` has its rebase box ticked.

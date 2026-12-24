@@ -175,6 +175,24 @@ fn shown(version: &str) -> String {
     }
 }
 
+/// The versions the lockfile at `path` holds of packages that came from a
+/// public registry, with that registry.
+pub(in crate::cli) fn public_packages(path: &Path, contents: &str) -> Result<Vec<PublicPackage>> {
+    if !is_supported(path) {
+        return Ok(vec![]);
+    }
+    let packages = packages(file_name(path), contents)?.into_iter();
+    Ok(packages
+        .flat_map(|(name, versions)| {
+            let versions = versions.into_iter();
+            versions.filter_map(move |(version, source)| Some((name.clone(), version, source?)))
+        })
+        .collect())
+}
+
+/// A package's name, a version of it and the registry it came from.
+type PublicPackage = (String, String, Source);
+
 fn packages(file: &str, contents: &str) -> Result<Packages> {
     let locked = match file {
         "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
