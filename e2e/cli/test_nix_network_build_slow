@@ -52,7 +52,7 @@ cat >flake.nix <<NIX
       app = hash: pkgs.runCommand "mise-e2e-npm-app" { } ''
         mkdir -p \$out/bin
         test -d \${deps hash}/_cacache
-        printf '#!/bin/sh\necho built\n' >\$out/bin/npm-app
+        printf '#!\${pkgs.runtimeShell}\necho built\n' >\$out/bin/npm-app
         chmod +x \$out/bin/npm-app
       '';
       good = app "sha256-NAWezRCn0/Xr0DPL2+vmirbLla3v06L8Q3eStMvWGCE=";
