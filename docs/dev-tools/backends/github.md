@@ -819,7 +819,8 @@ run, listing fails and names them, so make the pattern more specific.
 file, and extracts it if it is an archive. A zip of several files is extracted
 as it is. The upload drops executable permissions, so mise restores them on the
 scripts and binaries in it. An artifact that holds several archives to choose
-from is not supported.
+from is not supported. [`format`](#format) names the format of the file that is
+installed, so `format = "zip"` always unpacks the zip itself.
 
 The download is checked against the digest GitHub records for the artifact.
 [Artifact attestations](#github-attestations) are checked when the build has

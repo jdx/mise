@@ -225,6 +225,18 @@ impl<'a> GitBackendOptions<'a> {
         self.workflow().is_some() && self.direct_url_for_target(target).is_none()
     }
 
+    /// How the main download is unpacked when it is a workflow artifact.
+    fn artifact_unwrap(&self) -> workflow::Unwrap {
+        let format = lookup_with_fallback(&self.raw().literal(), "format");
+        workflow::Unwrap {
+            // An unknown one is installed as the file it is, as for a release asset.
+            format: format.map(|format| {
+                file::ExtractionFormat::from_ext(&format).unwrap_or(file::ExtractionFormat::Raw)
+            }),
+            archives_only: false,
+        }
+    }
+
     /// The release tags this tool lists. An invalid `version_regex` is an
     /// error rather than a filter that lists nothing.
     fn tag_filter(&self) -> Result<TagFilter<'a>> {
@@ -935,8 +947,14 @@ impl ConfiguredLogins {
         } else {
             self.api.as_ref()
         };
+        // A workflow artifact has only an API URL.
+        let web = if workflow::is_artifact_url(url) && self.direct.is_none() {
+            self.api.as_ref()
+        } else {
+            self.direct.as_ref()
+        };
         (
-            with_configured_login(url, self.direct.as_ref()),
+            with_configured_login(url, web),
             with_configured_login(url_api, api),
         )
     }
@@ -965,7 +983,11 @@ impl ConfiguredLogins {
     fn locked_additional(&self, url: &str, url_api: &str) -> ReleaseAsset {
         ReleaseAsset {
             name: get_filename_from_url(url),
-            url: url.to_string(),
+            url: if workflow::is_artifact_url(url) {
+                self.additional_api(url)
+            } else {
+                url.to_string()
+            },
             url_api: self.additional_api(url_api),
             digest: None,
             release_tag: None,
@@ -1053,7 +1075,7 @@ fn attested_files(
 ) -> Result<Vec<PathBuf>> {
     let mut files = vec![path.to_path_buf()];
     if opts.installs_workflow_artifact(target) {
-        let content = workflow::unwrap_artifact(path)?;
+        let content = workflow::Unwrap::default().artifact(path)?;
         if content.is_inner_file {
             files.push(content.path);
         }
@@ -3206,9 +3228,8 @@ impl UnifiedGitBackend {
         if !opts.installs_workflow_artifact(target) {
             return install_artifact(tv, file_path, opts.raw(), ArchiveLayout::Guessed, pr);
         }
-        let content = workflow::unwrap_artifact(file_path)?;
-        install_artifact(tv, &content.path, opts.raw(), ArchiveLayout::Guessed, pr)?;
-        content.restore_executables(&tv.install_path())
+        let content = opts.artifact_unwrap().artifact(file_path)?;
+        install_artifact(tv, &content.path, opts.raw(), ArchiveLayout::Guessed, pr)
     }
 
     /// Unpacks an additional download over what is installed.
@@ -3222,9 +3243,13 @@ impl UnifiedGitBackend {
         if opts.workflow().is_none() {
             return self.install_additional_archive(install_path, file_path, pr);
         }
-        let content = workflow::unwrap_artifact(file_path)?;
-        self.install_additional_archive(install_path, &content.path, pr)?;
-        content.restore_executables(install_path)
+        // The `format` option is about the main download.
+        let unwrap = workflow::Unwrap {
+            archives_only: true,
+            ..Default::default()
+        };
+        let content = unwrap.artifact(file_path)?;
+        self.install_additional_archive(install_path, &content.path, pr)
     }
 
     fn install_additional_archive(

@@ -11,6 +11,7 @@ import io
 import json
 import tarfile
 import zipfile
+from urllib.parse import parse_qs, urlparse
 
 SCRIPT = b"#!/bin/sh\necho tool "
 
@@ -42,7 +43,7 @@ ARTIFACTS = {
         "tool-1.1-two.tar.gz": tar_of(b"two"),
         "docs": zip_of({"index.html": b"docs"}),
     },
-    103: {"tool-1.2-three-linux-x64": zip_of({"tool": SCRIPT + b"three", "README": b"readme"})},
+    103: {"tool-1.2-three-linux-x64": zip_of({"cli": SCRIPT + b"three", "README": b"readme"})},
 }
 IDS = {}
 for run_id, artifacts in ARTIFACTS.items():
@@ -97,7 +98,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "":
             self.reply({"default_branch": "main"})
         elif path == "/actions/workflows/build.yml/runs":
-            self.reply({"workflow_runs": RUNS})
+            # A busy repository: the first page is all pull requests.
+            busy = [run(9, id=1000 + n, event="pull_request") for n in range(100)]
+            page = parse_qs(urlparse(self.path).query)["page"][0]
+            self.reply({"workflow_runs": {"1": busy, "2": RUNS}.get(page, [])})
         elif parts[:2] == ["actions", "runs"] and parts[3:] == ["artifacts"]:
             self.reply(
                 {
@@ -139,7 +143,7 @@ EOF2
 }
 
 touch mise.lock
-config latest ""
+config latest 'rename_exe = "tool"'
 MISE_EXPERIMENTAL=0 assert_fail_contains "mise ls-remote github:acme/tool" "experimental"
 export MISE_EXPERIMENTAL=1
 
@@ -153,7 +157,8 @@ assert "mise latest github:acme/tool" "3-3333333"
 assert_fail_contains "mise install" "only with a token"
 export MISE_GITHUB_ENTERPRISE_TOKEN=token
 
-# A zip of several files, which has lost their executable bits.
+# A zip of several files, which has lost their executable bits. The program is
+# only found, and renamed, with them.
 mise install
 assert "mise x -- tool" "tool three"
 

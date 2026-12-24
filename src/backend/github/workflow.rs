@@ -3,7 +3,7 @@
 //!
 //! Each successful run of the workflow on `branch` is a version. The run's artifacts stand in for
 //! a release's assets: they are picked, checked and unpacked by the code that does so for
-//! releases, apart from [`unwrap_artifact`], which undoes the zip GitHub puts around most of them.
+//! releases, apart from [`Unwrap`], which undoes the zip GitHub puts around most of them.
 
 use super::{GitBackendOptions, ReleaseAsset, UnifiedGitBackend, template_string_for_target};
 use crate::backend::VersionInfo;
@@ -197,10 +197,10 @@ impl WorkflowSource {
 
     async fn find_run(&self, version: &str) -> Result<WorkflowRun> {
         let branch = self.branch().await?;
-        // Reading the names of a run's artifacts takes a request, so only one page of runs is
-        // searched for a version that comes from them.
+        // Every listed version has to be found. Reading the names of a run's artifacts takes a
+        // request, so a version that comes from them is not searched for any further back.
         let pages = if self.version_regex.is_some() {
-            1
+            LISTED_PAGES
         } else {
             SEARCHED_PAGES
         };
@@ -384,14 +384,21 @@ pub(super) fn explain_download_error(err: eyre::Report, name: &str, api_url: &st
     }
 }
 
-/// What a downloaded artifact holds.
+/// The file to install for a downloaded artifact.
 pub(super) struct ArtifactContent {
-    /// The file to install.
     pub(super) path: PathBuf,
     /// Whether `path` was taken out of the zip GitHub put around it.
     pub(super) is_inner_file: bool,
-    /// Whether `path` is a zip that lost its files' executable bits.
-    restore_executables: bool,
+}
+
+/// How a downloaded artifact is unpacked.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Unwrap {
+    /// The `format` option. It says what the installed file is, so a zip that is not of that
+    /// format is not unpacked as one.
+    pub(super) format: Option<ExtractionFormat>,
+    /// Only archives can be installed, so a zip around any other file is unpacked itself.
+    pub(super) archives_only: bool,
 }
 
 /// Formats that are zips themselves, and are installed as the file they are.
@@ -399,106 +406,145 @@ const ZIP_BASED: &[&str] = &[
     "aab", "apk", "appx", "ipa", "jar", "msix", "nupkg", "war", "whl", "xpi",
 ];
 
-/// Undoes the zip that `actions/upload-artifact` puts around what it uploads, unless it is told
-/// not to with `archive: false`. The API does not say which was used, so the file does:
-///
-/// - One that is not a zip, or is a zip-based format such as a `.jar`, was uploaded as it is.
-/// - A zip of one file is that file, except when the artifact is itself named as a zip and
-///   the file is no archive: then it is an ordinary release zip of one executable.
-/// - Any other zip is unpacked as one, whatever the artifact is called.
-pub(super) fn unwrap_artifact(path: &Path) -> Result<ArtifactContent> {
-    let as_is = || ArtifactContent {
-        path: path.to_path_buf(),
-        is_inner_file: false,
-        restore_executables: false,
-    };
-    let mut magic = vec![];
-    File::open(path)?.take(4).read_to_end(&mut magic)?;
-    if magic != b"PK\x03\x04" {
-        return Ok(as_is());
-    }
-    let mut zip = zip::ZipArchive::new(File::open(path)?)
-        .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
-    let mut files = vec![];
-    let mut has_executable = false;
-    for index in 0..zip.len() {
-        let entry = zip.by_index(index)?;
-        if !entry.is_dir() {
-            has_executable |= entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
-            files.push((index, entry.name()?.into_owned()));
+impl Unwrap {
+    /// Undoes the zip that `actions/upload-artifact` puts around what it uploads, unless it is
+    /// told not to with `archive: false`. The API does not say which was used, so the file does:
+    ///
+    /// - One that is not a zip, or is a zip-based format such as a `.jar`, was uploaded as it is.
+    /// - A zip of one file is that file, except when the artifact is itself named as a zip and
+    ///   the file is no archive: then it is an ordinary release zip of one executable.
+    /// - Any other zip is unpacked as one, whatever the artifact is called.
+    pub(super) fn artifact(&self, path: &Path) -> Result<ArtifactContent> {
+        let as_is = |path: PathBuf| {
+            Ok(ArtifactContent {
+                path,
+                is_inner_file: false,
+            })
+        };
+        if read_magic(File::open(path)?)? != b"PK\x03\x04" {
+            return as_is(path.to_path_buf());
         }
-    }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let named_zip = ExtractionFormat::from_file_name(&name) == ExtractionFormat::Zip;
-    let zip_based = Path::new(name.as_ref())
-        .extension()
-        .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
-    let dir = path.with_file_name("unwrapped");
-
-    if let [(index, inner)] = files.as_slice()
-        && let Some(inner) = inner.rsplit(['/', '\\']).next()
-        && crate::backend::static_helpers::ensure_plain_asset_name(inner).is_ok()
-        && (!named_zip || ExtractionFormat::from_file_name(inner) != ExtractionFormat::Raw)
-        && (!zip_based || inner == name)
-    {
-        file::create_dir_all(&dir)?;
-        let path = dir.join(inner);
-        std::io::copy(&mut zip.by_index(*index)?, &mut File::create(&path)?)?;
-        return Ok(ArtifactContent {
-            path,
-            is_inner_file: true,
-            restore_executables: false,
-        });
-    }
-    if zip_based {
-        return Ok(as_is());
-    }
-    let path = if named_zip {
-        path.to_path_buf()
-    } else {
-        // The name decides how a file is unpacked.
-        file::create_dir_all(&dir)?;
-        let renamed = dir.join(format!("{name}.zip"));
-        file::remove_all(&renamed)?;
-        file::hard_link_or_copy(path, &renamed)?;
-        renamed
-    };
-    Ok(ArtifactContent {
-        path,
-        is_inner_file: false,
-        restore_executables: !has_executable,
-    })
-}
-
-impl ArtifactContent {
-    /// Makes the programs unpacked into `dir` executable again. `actions/upload-artifact` does not
-    /// record permissions, so none of the files of a zipped artifact can be run.
-    pub(super) fn restore_executables(&self, dir: &Path) -> Result<()> {
-        if !self.restore_executables || cfg!(windows) {
-            return Ok(());
-        }
-        for entry in walkdir::WalkDir::new(dir) {
-            let entry = entry?;
-            if entry.file_type().is_file() && is_program(entry.path())? {
-                file::make_executable(entry.path())?;
+        let mut zip = zip::ZipArchive::new(File::open(path)?)
+            .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
+        let mut files = vec![];
+        for index in 0..zip.len() {
+            let entry = zip.by_index(index)?;
+            if !entry.is_dir() {
+                files.push((index, entry.name()?.into_owned()));
             }
         }
-        Ok(())
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let named_zip = ExtractionFormat::from_file_name(&name) == ExtractionFormat::Zip;
+        let zip_based = Path::new(name.as_ref())
+            .extension()
+            .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
+        let dir = path.with_file_name("unwrapped");
+
+        if let [(index, inner)] = files.as_slice()
+            && let Some(inner) = inner.rsplit(['/', '\\']).next()
+            && crate::backend::static_helpers::ensure_plain_asset_name(inner).is_ok()
+            && self.takes_out(inner, named_zip)
+            && (!zip_based || inner == name)
+        {
+            file::create_dir_all(&dir)?;
+            let path = dir.join(inner);
+            std::io::copy(&mut zip.by_index(*index)?, &mut File::create(&path)?)?;
+            return Ok(ArtifactContent {
+                path,
+                is_inner_file: true,
+            });
+        }
+        if zip_based || self.format.is_some_and(|f| f != ExtractionFormat::Zip) {
+            return as_is(path.to_path_buf());
+        }
+        let programs = lost_programs(&mut zip)?;
+        if named_zip && programs.is_empty() {
+            return as_is(path.to_path_buf());
+        }
+        // The name decides how a file is unpacked.
+        let renamed = if named_zip {
+            dir.join(name.as_ref())
+        } else {
+            dir.join(format!("{name}.zip"))
+        };
+        file::create_dir_all(&dir)?;
+        file::remove_all(&renamed)?;
+        if programs.is_empty() {
+            file::hard_link_or_copy(path, &renamed)?;
+        } else {
+            copy_with_programs(&mut zip, &programs, &renamed)?;
+        }
+        as_is(renamed)
+    }
+
+    /// Whether the only file of a zip is installed in place of the zip.
+    fn takes_out(&self, inner: &str, named_zip: bool) -> bool {
+        let format = ExtractionFormat::from_file_name(inner);
+        // `format = "zip"` is about this zip, unless the file is one too.
+        if self.format == Some(ExtractionFormat::Zip) && format != ExtractionFormat::Zip {
+            return false;
+        }
+        if self.archives_only {
+            return format.is_archive();
+        }
+        !named_zip || format != ExtractionFormat::Raw
     }
 }
 
-/// Whether a file starts as a script, an ELF file or a Mach-O file does.
-fn is_program(path: &Path) -> Result<bool> {
+type Zip = zip::ZipArchive<File>;
+
+/// The entries of `zip` that are programs, when none of its files is executable.
+/// `actions/upload-artifact` does not record permissions, so nothing it zips could be run.
+fn lost_programs(zip: &mut Zip) -> Result<HashSet<usize>> {
+    let mut programs = HashSet::new();
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index)?;
+        if !entry.is_file() {
+            continue;
+        }
+        if entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+            return Ok(HashSet::new());
+        }
+        if is_program(&read_magic(entry)?) {
+            programs.insert(index);
+        }
+    }
+    Ok(programs)
+}
+
+/// Writes `zip` to `dest` with `programs` executable, without compressing anything again. This is
+/// done before the zip is unpacked, because the options that name executables look for the bit.
+fn copy_with_programs(zip: &mut Zip, programs: &HashSet<usize>, dest: &Path) -> Result<()> {
+    let mut copy = zip::ZipWriter::new(File::create(dest)?);
+    for index in 0..zip.len() {
+        let entry = zip.by_index_raw(index)?;
+        if programs.contains(&index) {
+            let modified = entry.last_modified().unwrap_or_default();
+            copy.raw_copy_file_touch(entry, modified, Some(0o755))?;
+        } else {
+            copy.raw_copy_file(entry)?;
+        }
+    }
+    copy.finish()?;
+    Ok(())
+}
+
+fn read_magic(file: impl Read) -> Result<Vec<u8>> {
     let mut magic = vec![];
-    File::open(path)?.take(4).read_to_end(&mut magic)?;
-    Ok(magic.starts_with(b"#!")
+    file.take(4).read_to_end(&mut magic)?;
+    Ok(magic)
+}
+
+/// Whether a file that starts with `magic` is a script, an ELF file or a Mach-O file.
+fn is_program(magic: &[u8]) -> bool {
+    magic.starts_with(b"#!")
         || matches!(
-            magic.as_slice(),
+            magic,
             b"\x7fELF"
                 | [0xcf | 0xce, 0xfa, 0xed, 0xfe]
                 | [0xfe, 0xed, 0xfa, 0xcf | 0xce]
                 | [0xca, 0xfe, 0xba, 0xbe]
-        ))
+        )
 }
 
 #[cfg(test)]
@@ -522,7 +568,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         zip_at(&path, files);
-        let content = unwrap_artifact(&path).unwrap();
+        let content = Unwrap::default().artifact(&path).unwrap();
         assert!(content.path.is_file());
         content
             .path
@@ -562,23 +608,70 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
         std::fs::write(&path, "PK").unwrap();
-        assert_eq!(unwrap_artifact(&path).unwrap().path, path);
+        assert_eq!(Unwrap::default().artifact(&path).unwrap().path, path);
     }
 
-    #[cfg(unix)]
     #[test]
     fn programs_of_a_zipped_artifact_are_made_executable() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tool-linux");
-        zip_at(&path, &[("tool", b"\x7fELF.."), ("README", b"text")]);
-        let content = unwrap_artifact(&path).unwrap();
-        let install = dir.path().join("install");
-        file::create_dir_all(&install).unwrap();
-        file::write(install.join("tool"), "\x7fELF..").unwrap();
-        file::write(install.join("README"), "text").unwrap();
-        content.restore_executables(&install).unwrap();
-        assert!(file::is_executable(&install.join("tool")));
-        assert!(!file::is_executable(&install.join("README")));
+        let path = dir.path().join("tool.zip");
+        zip_at(
+            &path,
+            &[
+                ("bin/tool", b"\x7fELF.."),
+                ("run", b"#!/bin/sh"),
+                ("README", b"text"),
+            ],
+        );
+        let content = Unwrap::default().artifact(&path).unwrap();
+        assert_eq!(content.path.file_name().unwrap(), "tool.zip");
+        let mut zip = zip::ZipArchive::new(File::open(&content.path).unwrap()).unwrap();
+        let mut executable = |name: &str| {
+            let mut entry = zip.by_name(name).unwrap();
+            let mut body = String::new();
+            entry.read_to_string(&mut body).unwrap();
+            (entry.unix_mode().unwrap() & 0o111 != 0, body)
+        };
+        assert_eq!(executable("bin/tool"), (true, "\x7fELF..".to_string()));
+        assert_eq!(executable("run"), (true, "#!/bin/sh".to_string()));
+        assert_eq!(executable("README"), (false, "text".to_string()));
+    }
+
+    #[test]
+    fn a_format_describes_the_installed_file() {
+        let name = |format: &str, name: &str, files: &[(&str, &[u8])]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            zip_at(&path, files);
+            let format = ExtractionFormat::from_ext(format);
+            let unwrap = Unwrap {
+                format,
+                ..Default::default()
+            };
+            let path = unwrap.artifact(&path).unwrap().path;
+            path.file_name().unwrap().to_string_lossy().to_string()
+        };
+        let two: &[(&str, &[u8])] = &[("tool", b"x"), ("README", b"x")];
+        assert_eq!(name("zip", "linux", &[("tool.tar.gz", b"x")]), "linux.zip");
+        assert_eq!(name("zip", "linux", two), "linux.zip");
+        assert_eq!(name("tar.gz", "linux", &[("tool.bin", b"x")]), "tool.bin");
+        assert_eq!(name("raw", "bundle", two), "bundle");
+    }
+
+    #[test]
+    fn a_loose_file_is_no_additional_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extras");
+        let unwrap = Unwrap {
+            archives_only: true,
+            ..Default::default()
+        };
+        zip_at(&path, &[("tool", b"x")]);
+        let content = unwrap.artifact(&path).unwrap();
+        assert_eq!(content.path.file_name().unwrap(), "extras.zip");
+        zip_at(&path, &[("extras.tar.gz", b"x")]);
+        let content = unwrap.artifact(&path).unwrap();
+        assert_eq!(content.path.file_name().unwrap(), "extras.tar.gz");
     }
 
     #[test]
@@ -593,6 +686,19 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn a_locked_artifact_gets_the_login_of_api_url_back() {
+        let logins = super::super::ConfiguredLogins {
+            direct: None,
+            api: Some(url::Url::parse("https://me:secret@ghe.example/api/v3").unwrap()),
+        };
+        let path = "ghe.example/api/v3/repos/o/r/actions/artifacts/1/zip#tool.zip";
+        let expected = format!("https://me:secret@{path}");
+        let locked = format!("https://{path}");
+        assert_eq!(logins.locked_primary(&locked, "").url, expected);
+        assert_eq!(logins.locked_additional(&locked, "").url, expected);
     }
 
     #[test]
