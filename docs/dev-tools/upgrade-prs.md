@@ -60,15 +60,15 @@ This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
 every Monday. No other configuration is needed. It opens a pull request for each
 of these the project has:
 
-| Pull request                         | What it updates                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html)                     |
-| `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
-| `mise/upgrade-go`                    | The dependencies, in `go.mod` and `go.sum`, within their major version                                             |
-| `mise/upgrade-bundler`, `-uv`        | The lockfile, within the versions the manifest allows                                                              |
-| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions`        | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
-| `mise/upgrade-docker`                | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
+| Pull request                  | What it updates                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html)                     |
+| `mise/upgrade-cargo`, `-npm`  | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
+| `mise/upgrade-go`             | The dependencies, in `go.mod` and `go.sum`, within their major version                                             |
+| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
+| `mise/upgrade-github-actions` | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
+| `mise/upgrade-docker`         | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
 
 - A breaking package update, such as a new major version, gets a pull request of
   its own, so the others can merge without it.
