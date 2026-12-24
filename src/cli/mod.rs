@@ -1060,6 +1060,60 @@ fn preprocess_args_for_naked_run(cmd: &usage_rs::Command<'_>, args: &[String]) -
     result
 }
 
+/// Load `.miserc.toml` for the directory this run works in.
+fn init_miserc(args: &[String]) -> Result<()> {
+    // A shim's or a tool stub's arguments are the tool's, not mise's.
+    let args =
+        if crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME) && !*crate::env::MISE_TOOL_STUB {
+            args
+        } else {
+            &[]
+        };
+    // Taken as written, like the later change of directory: no `~` expansion.
+    let cd = cd_flag(args).or_else(|| {
+        std::env::var_os("MISE_CD")
+            .filter(|cd| !cd.is_empty())
+            .map(PathBuf::from)
+    });
+    crate::config::miserc::init(cd.as_deref())
+}
+
+/// The `--cd`/`-C` directory in `args`, read ahead of argument parsing: what
+/// `.miserc.toml` sets is needed before arguments can be parsed in full.
+fn cd_flag(args: &[String]) -> Option<PathBuf> {
+    // Most command lines have no such flag, and need no parsing for it.
+    let may_cd = args.iter().skip(1).any(|arg| {
+        arg.starts_with("--cd")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('C'))
+    });
+    if !may_cd {
+        return None;
+    }
+    // Rewritten as for the real parse, so a task's own `-C` stays the task's.
+    let cmd = Cli::command();
+    let args = escape_task_args(cmd, &preprocess_args_for_naked_run(cmd, args));
+    let argv = args
+        .iter()
+        .skip(1)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let mut parser = usage_rs::Parser::new(cmd, &argv);
+    let mut cd = None;
+    // An error is left for the real parse to report.
+    while let Some(Ok(event)) = parser.next_event() {
+        if let usage_rs::Event::Flag {
+            flag,
+            value: Some(value),
+            ..
+        } = event
+            && flag.longs.contains(&"cd")
+        {
+            cd = std::str::from_utf8(value).ok().map(PathBuf::from);
+        }
+    }
+    cd
+}
+
 /// Recognize the query path before configuration loading, even when query arguments are invalid.
 /// Parser events distinguish command names from flag values and task or exec payloads.
 fn is_packages_where_query(args: &[String]) -> bool {
@@ -1186,7 +1240,7 @@ impl Cli {
             return false;
         }
         *crate::env::ARGS.write().unwrap() = args.to_vec();
-        if crate::config::miserc::init().is_err() {
+        if init_miserc(args).is_err() {
             return false;
         }
         if !hook_env_module::should_exit_early_fast() {
@@ -1271,7 +1325,7 @@ impl Cli {
         let original_cwd = std::env::current_dir().ok();
         // Load .miserc.toml early, before MISE_ENV and other early settings are accessed.
         // This allows setting MISE_ENV in a config file instead of only via env vars.
-        crate::config::miserc::init()?;
+        init_miserc(args)?;
         if *crate::env::MISE_TOOL_STUB && args.len() >= 2 {
             tool_stub::short_circuit_stub(&args[2..]).await?;
         }

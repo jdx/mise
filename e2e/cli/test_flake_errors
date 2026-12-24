@@ -22,8 +22,15 @@ assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix
 assert_fail_contains "mise nix run 'github:NixOS/nixpkgs/master#hello'" "mise use nix:hello"
 assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "Clone the repository"
 assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:hello; echo extra'"
+# A nix: tool has no output set, system or selected outputs.
+assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
+assert_fail_contains "mise nix build 'nixpkgs#hello^*'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#packages.$system.default'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#default'" 'mise use nix:hello`'
 assert_fail_contains "mise nix build path:nixpkgs" "no directory at nixpkgs"
 assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
+assert_fail_contains "mise nix build './absent:dir#cli'" "no directory at ./absent:dir"
+assert_fail_contains "mise nix build '$PWD/a:b'" "no directory at $PWD/a:b"
 # An error other than a missing directory is reported as it is.
 touch file
 assert_fail_contains "mise nix build ./file/flake" "Not a directory"
@@ -58,6 +65,13 @@ assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
 write_flake path:./other
 assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# A lock may give the project's own node any name.
+sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
+assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
+assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# Outside the Git index, the lock and its names are not used.
+git rm -qf --cached flake.lock
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'

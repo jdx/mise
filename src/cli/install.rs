@@ -722,6 +722,7 @@ impl Install {
             dry_run: self.is_dry_run(),
             locked: Settings::get().locked,
             install_dir,
+            monorepo: self.monorepo,
             yes: self.yes || Settings::get().yes,
             explicit_yes: self.yes,
             ..Default::default()
@@ -953,7 +954,9 @@ impl Install {
         let settings = Settings::get();
         let prunes = settings.skills.auto_sync && settings.skills.prune;
         if !has_work && !self.is_dry_run() {
-            if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
+            if self.monorepo {
+                Box::pin(crate::skills::auto_sync_monorepo_skills(&config)).await;
+            } else if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
                 crate::skills::auto_sync_skills(&install_config).await;
             } else {
                 crate::skills::refresh_builtin();
@@ -1034,13 +1037,13 @@ impl Install {
             // Every project of a monorepo, whether or not a tool was installed
             let config = self.effective_config(&install_config, None).await?;
             let usable = skills.settle_local(&config, self.monorepo)?;
-            if !usable.is_empty() {
-                // The sync takes the toolset cached here. One that cannot be
-                // resolved is for the sync to report.
-                let quiet = ResolveOptions::without_lockfile_warnings();
-                let _ = config.get_toolset_with_opts(&quiet).await;
-            }
-            crate::skills::auto_sync_local_skills(&config, &usable).await;
+            // Boxed: each project's config and toolset may be resolved in there.
+            Box::pin(crate::skills::auto_sync_local_skills(
+                &config,
+                &usable,
+                self.monorepo,
+            ))
+            .await;
             Ok(())
         }
         .await;

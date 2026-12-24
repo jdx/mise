@@ -165,7 +165,7 @@ impl DirPruner {
             && self
                 .gitignored
                 .as_ref()
-                .is_some_and(|gitignored| gitignored.is_ignored(&dir, true))
+                .is_some_and(|gitignored| gitignored.can_skip_dir(&dir))
         {
             return true;
         }

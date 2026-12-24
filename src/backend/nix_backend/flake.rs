@@ -540,7 +540,11 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         .strip_prefix("github:nixos/nixpkgs")
         .or_else(|| lower.strip_prefix("nixpkgs"));
     if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-        let tool = if output.is_empty() { "hello" } else { output };
+        let tool = match nixpkgs_attribute(output) {
+            // The default package of the nixpkgs flake.
+            "" | "default" => "hello",
+            tool => tool,
+        };
         let tool = quoted(&format!("nix:{tool}"));
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
@@ -548,12 +552,26 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         );
     }
     let registry_name = !path.contains('/') && reference.contains('#');
+    // A colon after a slash is part of a directory name.
+    let url = path
+        .split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains('/'));
     ensure!(
-        !path.contains(':') && !registry_name,
+        !url && !registry_name,
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
          pass its directory"
     );
     bail!("no directory at {path}")
+}
+
+/// The nixpkgs package that a flake output names, without the output set, the
+/// system and the selected outputs that only a flake reference has.
+fn nixpkgs_attribute(output: &str) -> &str {
+    let name = output.split_once('^').map_or(output, |(name, _)| name);
+    ["legacyPackages.", "packages."]
+        .iter()
+        .find_map(|set| name.strip_prefix(set)?.split_once('.'))
+        .map_or(name, |(_system, name)| name)
 }
 
 /// Quote a word in a command to copy into a shell.
@@ -566,6 +584,16 @@ fn quoted(word: &str) -> String {
     }
 }
 
+/// The name that a lock gives the project's own flake. Nix writes `root`, but
+/// the format allows any name.
+fn root_node(lock: &Path) -> String {
+    std::fs::read(lock)
+        .ok()
+        .and_then(|lock| serde_json::from_slice::<serde_json::Value>(&lock).ok())
+        .and_then(|lock| Some(lock.get("root")?.as_str()?.to_string()))
+        .unwrap_or_else(|| "root".to_string())
+}
+
 /// Add what the user can do about a flake of `project` that failed. jdix
 /// reports a lock that lacks inputs and exceeded limits only as text.
 fn explain(
@@ -576,19 +604,25 @@ fn explain(
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
     let text = format!("{error:#}");
+    let lock = dir.join("flake.lock");
+    // The snapshot has no lock that is missing from the Git index.
+    let lock_is_used = project.includes(&project.flake_dir.join("flake.lock"));
+    let root = if lock_is_used {
+        root_node(&lock)
+    } else {
+        "root".to_string()
+    };
     // An input's own flake is not the user's to change.
-    let lacks_input = text.contains("flake node \"root\"")
+    let lacks_input = text.contains(&format!("flake node {root:?}"))
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
-        let lock = dir.join("flake.lock");
         let shell_dir = quoted(&dir.to_string_lossy());
         let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
-        // The snapshot has no lock that is missing from the Git index.
         return error.wrap_err(if !lock.exists() {
             format!("{lock_name} is missing. Run {write} to create it")
-        } else if !project.includes(&project.flake_dir.join("flake.lock")) {
+        } else if !lock_is_used {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
                  `git -C {shell_dir} add flake.lock`"
