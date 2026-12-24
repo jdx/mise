@@ -21,7 +21,7 @@ use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 pub use declared::{
     AddRequest, DeclaredBump, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets,
     OutdatedSkill, SkillBump, SkillLocks, add_declared, bump_declared, check_declared,
-    fetch_declared, lock_declared, outdated_declared, project_declares_skills, upgrade_bumped,
+    fetch_declared, lock_declared, outdated_declared, project_skill_dirs, upgrade_bumped,
     upgrade_declared,
 };
 

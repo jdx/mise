@@ -125,6 +125,38 @@ assert_contains "mise upgrade --pr --dry-run || true" "mise/upgrade-mix (group m
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "missing.lock"
 mv mise.toml.bak mise.toml
 
+# The other providers' files are still theirs, also when a template names them,
+# so mise adds no group for a lockfile one of them updates. One named like a
+# provider of mise's own is left out.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+
+[deps.crates.upgrade]
+files = ["{{ env.CRATES }}"]
+run = "true"
+
+[deps.go.upgrade]
+files = ["go.sum"]
+run = "true"
+TOML
+assert "CRATES=Cargo.lock ${plan/--pr/--pr --group tools,crates,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *
+mise/upgrade-crates *"
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+assert_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run 2>&1 || true" "[deps.go.upgrade] is left out"
+mv mise.toml.bak mise.toml
+
+# Nor does a workflow mise cannot read stop the others.
+cp .github/workflows/ci.yml ci.yml.bak
+printf 'jobs:\n  test:\n    container: [\n' >.github/workflows/ci.yml
+assert "${plan/--pr/--pr --group tools,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *"
+mv ci.yml.bak .github/workflows/ci.yml
+
 # It waits 7 days, and an action that names a tag stays on a tag.
 cat >bin/arbitre <<'SH'
 #!/bin/sh

@@ -92,31 +92,7 @@ pub(in crate::cli) struct Found {
 /// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
-    // Each of the project's own providers: its name, its files, and whether it
-    // plans its updates.
-    let custom: Vec<(String, Vec<PathBuf>, bool)> =
-        match custom::discover(&config, root, None, None).await {
-            Ok(custom) => custom
-                .iter()
-                .map(|provider| {
-                    let plans = provider.refresh().is_none();
-                    (provider.name().to_string(), provider.files.clone(), plans)
-                })
-                .collect(),
-            // One that is set up wrong still gets its group, which reports the
-            // error and leaves the other groups to run.
-            Err(err) => {
-                debug!("reading the project's upgrade providers one by one: {err:#}");
-                let root = dunce::canonicalize(root)?;
-                custom::declared(&config, &root)?
-                    .into_iter()
-                    .map(|(name, files, plans)| {
-                        let files = files.iter().map(|file| root.join(file)).collect();
-                        (name, files, plans)
-                    })
-                    .collect()
-            }
-        };
+    let custom = custom::found(&config, root).await?;
     let mut found = vec![];
     for (provider, manifest, lockfiles) in super::BUILT_IN {
         let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());

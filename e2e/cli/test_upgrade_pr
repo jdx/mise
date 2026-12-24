@@ -952,6 +952,23 @@ git commit -qm init
 git push -q origin with-skills
 assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .tools, .skills]'" '["mise/upgrade-tools",[],true]'
 assert_contains "mise upgrade --pr --dry-run" "  skills"
+# With groups in several directories, one of them takes the project's skills.
+cp mise.toml ../skills.toml
+mkdir a b
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.a]
+dir = "a"
+tools = ["*"]
+
+[upgrade_prs.groups.b]
+dir = "b"
+tools = ["*"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",null]'
+rmdir a b
+mv ../skills.toml mise.toml
 skill two
 git -C "$skills" push -q "$HOME/skills.git" main
 : >"$API_LOG"

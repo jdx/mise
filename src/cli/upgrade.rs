@@ -263,7 +263,8 @@ pub(crate) struct Upgrade {
     ///
     /// With tool names, `--bump`, `--deps` or another flag that says what to
     /// upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all
-    /// upgrades go into one pull request instead. A later run
+    /// upgrades go into one pull request instead, which only works while
+    /// mise.toml has no `[upgrade_prs]` groups. A later run
     /// force-pushes the same branch and rewrites the open pull request instead
     /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once

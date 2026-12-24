@@ -74,21 +74,48 @@ fn definitions(
     Ok(definitions)
 }
 
-/// Each of the project's providers by name: the files it declares, before
-/// templates in them are expanded, and whether it plans its updates. For when
-/// [`discover`] fails: it does not look at what is wrong with one.
-pub(super) fn declared(config: &Config, root: &Path) -> Result<Vec<(String, Vec<String>, bool)>> {
-    Ok(definitions(config, root, None)?
-        .into_iter()
-        .filter_map(|(name, provider)| {
-            let upgrade = provider.upgrade?;
-            let plans = !matches!(upgrade, DepsUpgradeDecl::Run { .. });
-            let (DepsUpgradeDecl::Run { files, .. }
-            | DepsUpgradeDecl::Plugin { files, .. }
-            | DepsUpgradeDecl::Scripts { files, .. }) = upgrade;
-            Some((name, files, plans))
-        })
-        .collect())
+/// Names of mise's own providers, which a project cannot override.
+fn is_built_in(name: &str) -> bool {
+    matches!(
+        name,
+        "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
+    )
+}
+
+/// Each of the project's providers by name, with its files and whether it plans
+/// its updates. One that is set up wrong is in it with the files its config
+/// names: its own group reports what is wrong and leaves the others to run.
+pub(super) async fn found(
+    config: &std::sync::Arc<Config>,
+    root: &Path,
+) -> Result<Vec<(String, Vec<PathBuf>, bool)>> {
+    let root = dunce::canonicalize(root)?;
+    let mut found = vec![];
+    for (name, provider) in definitions(config, &root, None)? {
+        match discover(config, &root, Some(&name), None).await {
+            Ok(providers) => found.extend(providers.into_iter().map(|provider| {
+                let plans = provider.refresh().is_none();
+                (provider.name, provider.files, plans)
+            })),
+            // No group can report this: the one of its name is mise's own.
+            Err(err) if is_built_in(&name) => {
+                warn!("[deps.{name}.upgrade] is left out: {err:#}");
+            }
+            Err(err) => {
+                debug!("reading [deps.{name}.upgrade]: {err:#}");
+                let Some(upgrade) = provider.upgrade else {
+                    continue;
+                };
+                let plans = !matches!(upgrade, DepsUpgradeDecl::Run { .. });
+                let (DepsUpgradeDecl::Run { files, .. }
+                | DepsUpgradeDecl::Plugin { files, .. }
+                | DepsUpgradeDecl::Scripts { files, .. }) = upgrade;
+                let files = files.iter().map(|file| root.join(file)).collect();
+                found.push((name, files, plans));
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub(super) async fn discover(
@@ -112,10 +139,7 @@ pub(super) async fn discover(
         let Some(decl) = provider.rendered_upgrade(&env, &removed)? else {
             continue;
         };
-        if matches!(
-            name.as_str(),
-            "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
-        ) {
+        if is_built_in(&name) {
             bail!("cannot override the built-in {name} upgrade provider");
         }
         let command = |script: &str| DepsCommand::upgrade(script, &root);

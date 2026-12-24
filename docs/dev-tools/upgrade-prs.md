@@ -118,6 +118,10 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 covers what the command commits, how it treats your commits, and the
 permissions the workflow needs.
 
+If you had an upgrade workflow before, replacing it with this one leaves its
+pull request on the `mise/upgrade` branch open, and nothing updates it any more.
+Keep the commits you need from it, then close it.
+
 To run a task before a pull request is opened, pass `--task test`. The workflow
 then keeps a single pull request, on the `mise/upgrade` branch, with every tool,
 and with `--deps` the project's lockfiles too. With groups, each can name a task

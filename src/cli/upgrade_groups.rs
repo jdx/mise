@@ -847,7 +847,21 @@ async fn run_groups(
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
-        if crate::skills::project_declares_skills(&*Config::get().await?)? {
+        let skill_dirs = crate::skills::project_skill_dirs(&*Config::get().await?);
+        // Groups in several directories see the skills of a config above them,
+        // so those go to the project's root, or else to the first directory
+        // with a group for tools.
+        let tool_dirs = config
+            .groups
+            .values()
+            .filter(|group| !group.tools.is_empty());
+        let tool_dirs = tool_dirs.map(dir_of).collect_vec();
+        let inherits = match tool_dirs.contains(&root) {
+            true => cwd == root,
+            false => tool_dirs.first() == Some(&cwd),
+        };
+        let declares = skill_dirs.iter().any(|dir| canonical(dir) == cwd);
+        if declares || (inherits && !skill_dirs.is_empty()) {
             let able = here
                 .iter()
                 .zip(&claims)

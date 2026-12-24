@@ -1214,9 +1214,17 @@ fn entries(
     group::expand(config, declarations, by_project, strict)
 }
 
-/// Whether the project's own config declares any `[skills]`.
-pub fn project_declares_skills(config: &Config) -> Result<bool> {
-    Ok(!declarations(config, SkillsScope::Project)?.is_empty())
+/// The directories of the project's own config that declare any `[skills]`. It
+/// does not look at what they declare.
+pub fn project_skill_dirs(config: &Config) -> BTreeSet<PathBuf> {
+    if !Settings::get().experimental_enabled(&mise_config::experimental::SKILLS) {
+        return BTreeSet::new();
+    }
+    let files = config.config_files.iter();
+    files
+        .filter(|(path, cf)| !is_global_config(path) && !cf.skills_config().is_empty())
+        .map(|(path, _)| config_root(path))
+        .collect()
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
