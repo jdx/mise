@@ -1224,7 +1224,11 @@ pub fn project_skill_names(config: &Config) -> BTreeMap<PathBuf, BTreeSet<String
     for (path, cf) in &config.config_files {
         let skills = cf.skills_config();
         if !is_global_config(path) && !skills.is_empty() {
-            let declared = names.entry(spelled_project(path)).or_default();
+            let dir = match crate::config::is_conf_d_folder_file(path) {
+                true => spelled_project(path),
+                false => config_root(path),
+            };
+            let declared = names.entry(dir).or_default();
             declared.extend(skills.into_keys());
         }
     }
