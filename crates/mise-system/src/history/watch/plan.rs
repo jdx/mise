@@ -99,6 +99,14 @@ impl WatchPlan {
             pending,
         }
     }
+
+    /// Whether an anchor reports changes to the entries of `dir`.
+    pub(crate) fn watches(&self, dir: &Path) -> bool {
+        self.anchors.iter().any(|anchor| match anchor.mode {
+            Mode::Recursive => dir.starts_with(&anchor.path),
+            Mode::Flat => dir == anchor.path,
+        })
+    }
 }
 
 impl PartialOrd for Mode {
