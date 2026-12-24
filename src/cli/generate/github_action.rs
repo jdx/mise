@@ -29,9 +29,10 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
 /// and on manual dispatch. That opens pull requests for the project's tools, each
 /// package manager's dependencies, GitHub Actions and Docker images, or for the
 /// `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-/// groups on the other days too. With --task, it keeps one pull request open
-/// with the newest versions of the tools instead, and of the dependencies with
-/// --deps, which the task must pass before it is opened or updated.
+/// groups on the other days too. With --task, for a mise.toml without groups,
+/// it keeps one pull request open with the newest versions of the tools
+/// instead, and of the dependencies with --deps, which the task must pass
+/// before it is opened or updated.
 /// It also runs when someone ticks the rebase box mise comments on one of the
 /// pull requests, and redoes that pull request from the latest base branch. See
 /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
@@ -126,11 +127,18 @@ impl GithubAction {
         Ok(())
     }
 
+    /// The secret with a token of the user's own, not the workflow's, which can
+    /// be named too.
+    fn own_secret(&self) -> Option<&str> {
+        let secret = self.token_secret.as_deref();
+        secret.filter(|secret| !secret.eq_ignore_ascii_case("GITHUB_TOKEN"))
+    }
+
     /// Says what the workflow's token has to be able to do, while the reader
     /// is setting it up rather than once the first run falls short.
     fn explain_token(&self) {
         let access = "read and write access to Contents, Pull requests and Workflows";
-        if let Some(secret) = &self.token_secret {
+        if let Some(secret) = self.own_secret() {
             info!("the {secret} secret needs a token with {access} for this repository");
             return;
         }
@@ -216,7 +224,7 @@ jobs:
         // Another token publishes, so the job's own only reads. mise keeps the
         // publishing one from the tools it runs, and arbitre and gh-actions-lock
         // ask gh for one: without any, GitHub answers 60 requests an hour.
-        let own_token = self.token_secret.is_some() && prefix.is_some();
+        let own_token = self.own_secret().is_some() && prefix.is_some();
         let access = if own_token { "read" } else { "write" };
         let read_token = if own_token {
             r#"

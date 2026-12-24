@@ -75,9 +75,84 @@ mise/upgrade-mix *"
 assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
 assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
 
+# Cargo before 1.97 cannot hold a release back, so its group does not wait.
+sed -i.bak 's/cargo 1.97.0/cargo 1.90.0/' bin/cargo
+cargo="${plan/--pr/--pr --group cargo}"
+assert "$cargo" "mise/upgrade-cargo serde
+mise/upgrade-cargo--cargo/itoa itoa@1"
+assert_contains "mise upgrade --pr --dry-run --group cargo 2>&1" "cargo 1.90.0 cannot hold back new releases"
+# A wait someone asked for is not dropped.
+assert_fail_contains "MISE_MINIMUM_RELEASE_AGE=3d mise upgrade --pr --dry-run --group cargo 2>&1" "requires Cargo 1.97"
+sed -i.bak 's/cargo 1.90.0/cargo 1.97.0/' bin/cargo
+
+# A provider whose name no group can have gets one made from it, and two whose
+# names come to the same thing do not share it.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.foo__bar.upgrade]
+files = ["mix.lock"]
+run = "true"
+
+[deps.MIX.upgrade]
+files = ["mix.lock"]
+run = "true"
+TOML
+short() { printf %s "$1" | sha256sum | cut -c1-8; }
+assert "$plan | grep -iE 'upgrade-(foo|mix)'" "mise/upgrade-MIX *
+mise/upgrade-foo-bar-$(short foo__bar) *
+mise/upgrade-mix-$(short mix) *"
+mv mise.toml.bak mise.toml
+
+# One that is set up wrong fails by itself, and the others are still updated.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+TOML
+assert "${plan/--pr/--pr --group tools}" "mise/upgrade-tools dummy"
+assert_contains "mise upgrade --pr --dry-run || true" "mise/upgrade-mix (group mix, in .)"
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "missing.lock"
+mv mise.toml.bak mise.toml
+
+# The other providers' files are still theirs, also when a template names them,
+# so mise adds no group for a lockfile one of them updates. One named like a
+# provider of mise's own is left out.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+
+[deps.crates.upgrade]
+files = ["{{ env.CRATES }}"]
+run = "true"
+
+[deps.go.upgrade]
+files = ["go.mod"]
+run = "true"
+TOML
+assert "CRATES=Cargo.lock ${plan/--pr/--pr --group tools,crates,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *
+mise/upgrade-crates *"
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+assert_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run 2>&1 || true" "[deps.go.upgrade] is left out"
+# Also while something else is wrong with that provider.
+sed -i.tmp 's/"{{ env.CRATES }}"/"{{ env.CRATES }}", "none.lock"/' mise.toml
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+mv mise.toml.bak mise.toml
+
+# Nor does a workflow mise cannot read stop the others.
+mkdir -p .github/workflows
+printf 'jobs:\n  test:\n    container: [\n' >.github/workflows/ci.yml
+assert "${plan/--pr/--pr --group tools,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *"
+
 # Actions wait 7 days too, and one that names a tag stays on a tag. mise
-# installs arbitre itself, since the project has none.
-mkdir -p .github/workflows ../served
+# installs arbitre itself, since the project has none, and nothing else.
 cat >.github/workflows/ci.yml <<'YAML'
 jobs:
   test:
@@ -85,31 +160,63 @@ jobs:
       - uses: actions/checkout@v5
       - uses: owner/test@v1.2
 YAML
-cat >../served/arbitre <<'SH'
+mkdir ../served
+arbitre() {
+  cat <<SH
 #!/bin/sh
-case "$*" in
+[ -z "\$GITHUB_TOKEN" ] || exit 4
+case "\$*" in
   *--freeze*) exit 2 ;;
-  *--min-age=7*) ;;
+  *--min-age=$1*) ;;
   *) exit 3 ;;
 esac
-sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yml >tmp
+sed 's/@v5\$/@v6/; s/@v1.2\$/@$2/' .github/workflows/ci.yml >tmp
 mv tmp .github/workflows/ci.yml
 echo '[]'
 SH
-echo 3.0.0 >../served/versions.txt
+}
+arbitre 7 v1.3 >../served/arbitre-3.0.0
+arbitre 7 v1.2.9 >../served/arbitre-2.0.0
+printf '2.0.0\n3.0.0\n' >../served/versions.txt
 start_http_server --dir "$PWD/../served"
+cp mise.toml mise.toml.bak
 cat >>mise.toml <<TOML
 
 [tool_alias]
-arbitre = "http:arbitre[url=http://127.0.0.1:$HTTP_PORT/arbitre,version_list_url=http://127.0.0.1:$HTTP_PORT/versions.txt,bin=arbitre]"
+arbitre = "http:arbitre[url=http://127.0.0.1:$HTTP_PORT/arbitre-{{ version }},version_list_url=http://127.0.0.1:$HTTP_PORT/versions.txt,bin=arbitre]"
+
+[hooks]
+preinstall = "touch ../hook-ran"
+postinstall = "touch ../hook-ran"
 TOML
 actions="${plan/--pr/--pr --group github-actions}"
 assert "$actions" "mise/upgrade-github-actions owner/test@v1.3
 mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/checkout' | sha256sum | cut -c1-8) actions/checkout@v6"
+assert_fail "test -e ../hook-ran"
+assert_fail "test -e $MISE_DATA_DIR/installs/dummy"
+# One the project names comes in its version, also when it is lazy.
+sed -i.tmp 's/^dummy = .*/&\narbitre = { version = "2.0.0", lazy = true }/' mise.toml
+assert_contains "$actions" "mise/upgrade-github-actions owner/test@v1.2.9"
+mv mise.toml.bak mise.toml
+arbitre 7 v1.3 >bin/arbitre
+chmod +x bin/arbitre
 
 # From a subdirectory, it is still the project's groups that run.
 mkdir sub
 assert_contains "cd sub && mise upgrade --pr --dry-run --group tools" "mise/upgrade-tools"
+# Where the project's config sets [upgrade_prs], its Cargo is the one that counts,
+# not one that a config in the subdirectory chooses.
+cp mise.toml mise.toml.bak
+printf '\n[upgrade_prs]\nbranch_prefix = "deps/"\n' >>mise.toml
+mkdir sub/bin
+sed 's/cargo 1.97.0/cargo 1.90.0/' bin/cargo >sub/bin/cargo
+chmod +x sub/bin/cargo
+printf '[env]\n_.path = ["./bin"]\n' >sub/mise.toml
+mise trust -q sub/mise.toml
+assert "cd sub && mise x -- cargo --version" "cargo 1.90.0"
+assert_not_contains "cd sub && mise upgrade --pr --dry-run --group cargo 2>&1" "cannot hold back new releases"
+rm -r sub/bin sub/mise.toml
+mv mise.toml.bak mise.toml
 
 # Nor does it matter where in the project its config is.
 mkdir -p .config/mise
@@ -125,8 +232,7 @@ cat >>mise.toml <<'TOML'
 branch_prefix = "deps/"
 minimum_release_age = "3d"
 TOML
-sed 's/--min-age=7/--min-age=3/' ../served/arbitre >bin/arbitre
-chmod +x bin/arbitre
+sed -i.bak 's/--min-age=7/--min-age=3/' bin/arbitre
 assert_contains "$actions" "deps/github-actions owner/test@v1.3"
 
 # A run that says what to upgrade opens one pull request, which has no plan.

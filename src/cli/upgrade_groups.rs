@@ -88,9 +88,10 @@ impl Declared {
             return Ok(self);
         }
         self.built_in = true;
+        // The operator's setting covers only tools by itself.
+        let setting = Settings::get().minimum_release_age.clone();
+        let default_age = setting.is_none() && self.config.minimum_release_age.is_none();
         if self.config.minimum_release_age.is_none() {
-            // The operator's setting covers only tools by itself.
-            let setting = Settings::get().minimum_release_age.clone();
             self.config.minimum_release_age = Some(setting.unwrap_or_else(|| RELEASE_AGE.into()));
         }
         let every = || vec!["*".to_string()];
@@ -103,7 +104,17 @@ impl Declared {
                 ..Default::default()
             },
         );
-        for found in found {
+        for mut found in found {
+            // Nobody asked for mise's own wait, so it does not stop the update.
+            if default_age
+                && found.provider == "cargo"
+                && let Some(version) = deps_upgrade::group::cargo_without_age(&self.root).await?
+            {
+                warn!(
+                    "{version} cannot hold back new releases, so the cargo group updates to ones less than {RELEASE_AGE} old; Cargo 1.97 or newer can"
+                );
+                found.release_age = false;
+            }
             let group = UpgradePrGroup {
                 providers: [(found.provider.clone(), every())].into_iter().collect(),
                 bump: found.bump,
@@ -123,8 +134,7 @@ impl Declared {
                 );
                 continue;
             }
-            // A provider's name can have a slash, which a group's cannot.
-            let name = branch_key(&found.provider);
+            let name = group_name(&found.provider, &self.config.groups);
             self.config.groups.insert(name, group);
         }
         Ok(self)
@@ -554,6 +564,29 @@ fn branch_key(name: &str) -> String {
     }
 }
 
+/// The name of the group that updates `provider`: its own where a group can
+/// have it, and otherwise one no other provider makes.
+fn group_name(provider: &str, taken: &IndexMap<String, UpgradePrGroup>) -> String {
+    let name = branch_key(provider);
+    // A group's name has a single separator between its parts.
+    let single = !name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair.iter().all(|b| matches!(b, b'.' | b'_' | b'-')))
+        && !name.starts_with('_')
+        && !name.ends_with('_');
+    // Branches that differ only in case are one file on some systems.
+    if single && !taken.keys().any(|other| other.eq_ignore_ascii_case(&name)) {
+        return name;
+    }
+    let hash = &mise_util::hash::hash_sha256_to_str(provider)[..8];
+    provider
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .chain([hash])
+        .join("-")
+}
+
 /// The updates of `packages` that plan ahead, as a group's commit names
 /// them, and whether each is breaking.
 fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
@@ -650,6 +683,8 @@ struct Job {
     tools: Vec<String>,
     /// The tools it upgrades only when it changes their requirement.
     requirement_only: Vec<String>,
+    /// Whether it also moves the project's `[skills]`.
+    skills: bool,
     packages: Vec<Package>,
     upgrades: deps_upgrade::Upgrades,
 }
@@ -661,6 +696,9 @@ struct Report {
     branch: String,
     dir: String,
     tools: Vec<String>,
+    /// Whether it also moves the project's `[skills]` that have an update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skills: bool,
     packages: Vec<Package>,
 }
 
@@ -672,8 +710,11 @@ struct Context<'a> {
     /// Every tool the config here resolves, which a group that does not take
     /// one leaves out.
     all_tools: Vec<String>,
-    /// The first group to take a tool, which also moves `[skills]`.
+    /// The group that also moves the project's `[skills]`, if it has any: the
+    /// first to take a tool, or else the first that would take one.
     skills_group: Option<String>,
+    /// The only skills that group moves, or all without any.
+    skill_names: Vec<String>,
     /// With `--pr-rebase`, the pull request to redo: its branch is the only
     /// one this run updates.
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
@@ -746,7 +787,7 @@ async fn run_groups(
     mise_util::sandbox::hide_environment_from_children()?;
     let Declared {
         root,
-        config,
+        mut config,
         built_in,
         inherited,
     } = declared.or_built_in().await?;
@@ -769,18 +810,33 @@ async fn run_groups(
         None => select(config.groups.keys(), &args.groups)?,
     };
     // GitHub refuses a push that changes a workflow with the token it gives a
-    // workflow, whatever that is allowed. mise's own group for them would fail
-    // on each run; a group the project wrote says so itself.
-    let actions = |name: &String| config.groups[name].providers.contains_key("github-actions");
+    // workflow, whatever that is allowed. mise's own groups would fail on each
+    // run, so they leave workflows out; a group the project wrote says so itself.
+    let takes = |config: &UpgradePrsConfig, name: &String, provider: &str| {
+        config.groups[name].providers.contains_key(provider)
+    };
+    let edits_workflows =
+        |name: &String| takes(&config, name, "github-actions") || takes(&config, name, "docker");
     if built_in
         && !args.dry_run
-        && selected.iter().any(actions)
+        && selected.iter().any(edits_workflows)
         && super::upgrade_pr::uses_workflow_token().await
     {
-        warn!(
-            "GitHub Actions were not updated: the workflow's own GITHUB_TOKEN cannot change workflow files. Generate the workflow again with `mise generate github-action --upgrade-pr --token-secret <SECRET> --write`"
-        );
-        selected.retain(|name| !actions(name));
+        let why = "the workflow's own GITHUB_TOKEN cannot change workflow files. Generate the workflow again with `mise generate github-action --upgrade-pr --token-secret <SECRET> --write`";
+        if selected
+            .iter()
+            .any(|name| takes(&config, name, "github-actions"))
+        {
+            warn!("GitHub Actions and images in workflows were not updated: {why}");
+        } else {
+            info!("images in workflows, if there are any, are not updated: {why}");
+        }
+        selected.retain(|name| !takes(&config, name, "github-actions"));
+        for group in config.groups.values_mut() {
+            if group.providers.contains_key("docker") {
+                group.exclude_paths.push(".github/workflows".into());
+            }
+        }
     }
     // A selected group's commit_message template that can't render, with or
     // without `breaking`, fails before any group runs, in any directory.
@@ -810,6 +866,7 @@ async fn run_groups(
         dir: display_dir(&root, &cwd),
         all_tools: vec![],
         skills_group: None,
+        skill_names: vec![],
         rebase: request,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
@@ -822,11 +879,36 @@ async fn run_groups(
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
-        ctx.skills_group = here
-            .iter()
-            .zip(&claims)
-            .find(|(_, claims)| !claims.tools.is_empty() && claims.error.is_none())
-            .map(|((name, _), _)| name.to_string());
+        let skills = crate::skills::project_skill_names(&*Config::get().await?);
+        // Groups in several directories see the skills of a config above them,
+        // so those go to the project's root, or else to the first directory
+        // with a group for tools.
+        let tool_dirs = config
+            .groups
+            .values()
+            .filter(|group| !group.tools.is_empty());
+        let tool_dirs = tool_dirs.map(dir_of).collect_vec();
+        let inherits = match tool_dirs.contains(&root) {
+            true => cwd == root,
+            false => tool_dirs.first() == Some(&cwd),
+        };
+        // Another directory only moves the skills its own config declares.
+        let own = skills.iter().find(|(dir, _)| canonical(dir) == cwd);
+        if own.is_some() || (inherits && !skills.is_empty()) {
+            if let Some((_, own)) = own.filter(|_| !inherits) {
+                ctx.skill_names = own.iter().cloned().collect();
+            }
+            let able = here
+                .iter()
+                .zip(&claims)
+                .filter(|(_, claims)| claims.error.is_none())
+                .collect_vec();
+            ctx.skills_group = able
+                .iter()
+                .find(|(_, claims)| !claims.tools.is_empty())
+                .or_else(|| able.iter().find(|((_, group), _)| !group.tools.is_empty()))
+                .map(|((name, _), _)| name.to_string());
+        }
         here.iter()
             .map(|(name, _)| name.to_string())
             .zip(claims)
@@ -1096,13 +1178,18 @@ async fn run_group(
             .into_iter()
             .enumerate()
             .filter(|(i, job)| {
-                !(*i == 0 && several && job.tools.is_empty() && job.packages.is_empty())
+                !(*i == 0
+                    && several
+                    && !job.skills
+                    && job.tools.is_empty()
+                    && job.packages.is_empty())
             })
             .map(|(_, job)| Report {
                 group: name.to_string(),
                 branch: job.branch,
                 dir: ctx.dir.clone(),
                 tools: job.tools,
+                skills: job.skills,
                 packages: job.packages,
             })
             .collect());
@@ -1154,6 +1241,7 @@ async fn run_group(
             breaking: false,
             tools: vec![],
             requirement_only: vec![],
+            skills: false,
             packages: vec![],
             upgrades: Default::default(),
         };
@@ -1216,6 +1304,7 @@ async fn plan_group(
         breaking: false,
         tools: claims.tools.clone(),
         requirement_only: claims.requirement_only.clone(),
+        skills: ctx.skills_group.as_deref() == Some(name),
         packages: vec![],
         upgrades: Default::default(),
     };
@@ -1255,6 +1344,7 @@ async fn plan_group(
                 breaking: true,
                 tools: vec![],
                 requirement_only: vec![],
+                skills: false,
                 packages: vec![],
                 upgrades: Default::default(),
             });
@@ -1273,6 +1363,7 @@ async fn plan_group(
     main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
         (false, _) if main.packages.is_empty() => None,
+        (true, None) if main.skills && main.packages.is_empty() => Some("Upgrade skills".into()),
         (true, Some(package)) => Some(package_title(package)),
         (true, None) => Some(format!("Update {name} dependencies")),
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
@@ -1385,7 +1476,7 @@ async fn publish_job(
     retire: bool,
     carries: Vec<String>,
 ) -> Result<Outcome> {
-    let tools = !job.tools.is_empty();
+    let tools = !job.tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
     let rebase = ctx
         .rebase
@@ -1455,7 +1546,8 @@ async fn publish_job(
         bump: group.bump || group.pin,
         pin: group.pin,
         requirement_only,
-        skills: ctx.skills_group.as_deref() == Some(name),
+        skills: job.skills,
+        skill_names: ctx.skill_names.clone(),
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
@@ -1614,6 +1706,9 @@ fn print_report(report: &Report) -> Result<()> {
     for tool in &report.tools {
         miseprintln!("  tool {tool}");
     }
+    if report.skills {
+        miseprintln!("  skills");
+    }
     for package in &report.packages {
         let breaking = if package.breaking { " (breaking)" } else { "" };
         let shown = package.shown.as_ref();
@@ -1628,7 +1723,7 @@ fn print_report(report: &Report) -> Result<()> {
             _ => miseprintln!("  {} {}", package.provider, package.name),
         }
     }
-    if report.tools.is_empty() && report.packages.is_empty() {
+    if report.tools.is_empty() && !report.skills && report.packages.is_empty() {
         miseprintln!("  nothing to update");
     }
     Ok(())
@@ -2208,6 +2303,39 @@ mod tests {
         let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe());
         assert_eq!(claims[0].providers["cargo"], Selection::All);
         assert_eq!(claims[1].providers["cargo"], only(&["aube-lock"]));
+    }
+
+    #[test]
+    fn a_built_in_group_has_a_name_a_group_can_have() {
+        let pattern = regex::Regex::new(GROUP_NAME_PATTERN).unwrap();
+        let mut taken = IndexMap::new();
+        taken.insert("tools".to_string(), UpgradePrGroup::default());
+        let providers = [
+            "cargo",
+            "github-actions",
+            "foo__bar",
+            "foo_bar",
+            "foo/bar",
+            "foo-bar",
+            "_x_",
+            "a._b",
+            "Cargo",
+            "Tools",
+            "...",
+            "__",
+        ];
+        for provider in providers {
+            let name = group_name(provider, &taken);
+            assert!(pattern.is_match(&name), "{provider}: {name}");
+            assert!(
+                !taken.keys().any(|other| other.eq_ignore_ascii_case(&name)),
+                "{provider}: {name}"
+            );
+            taken.insert(name, UpgradePrGroup::default());
+        }
+        assert!(taken.contains_key("cargo"));
+        assert!(taken.contains_key("github-actions"));
+        assert!(taken.contains_key("foo_bar"));
     }
 
     #[test]

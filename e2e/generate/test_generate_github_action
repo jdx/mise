@@ -94,6 +94,10 @@ assert_contains "mise generate github-action --upgrade-pr 2>&1 >/dev/null" "CI d
 assert_contains "mise generate github-action --upgrade-pr 2>&1 >/dev/null" "gh secret set UPGRADE_TOKEN"
 assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN 2>&1 >/dev/null" "Contents, Pull requests and Workflows"
 assert_empty "mise generate github-action 2>&1 >/dev/null"
+# Naming the workflow's own token is the same as naming none.
+assert "mise generate github-action --upgrade-pr --token-secret GITHUB_TOKEN 2>&1 | grep -c 'contents: write'" "1"
+assert_not_contains "mise generate github-action --upgrade-pr --token-secret GITHUB_TOKEN" "READ_TOKEN"
+assert_contains "mise generate github-action --upgrade-pr --token-secret GITHUB_TOKEN 2>&1 >/dev/null" "CI does not run on the pull requests it opens"
 assert_fail_contains "mise generate github-action --upgrade-pr --token-secret 'A B'" "secret name"
 assert_fail "mise generate github-action --token-secret UPGRADE_TOKEN"
 assert_contains "mise generate github-action --upgrade-pr --daily-group cargo" "set -- --group cargo"

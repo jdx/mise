@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
 use regex::Regex;
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
 use crate::args::ToolArg;
 use crate::cli::upgrade_pr::links;
 use crate::config::Config;
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{Toolset, ToolsetBuilder};
 
 const LOCK: &str = ".github/workflows/actions.lock";
 
@@ -134,46 +134,83 @@ async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
     let tools = ToolsetBuilder::new().build(config).await?;
     let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
     let paths = tool_paths(paths);
-    let has = |name: &str| crate::file::which_spawnable_in(name, &paths).is_some();
-    let mut missing: Vec<ToolArg> = vec![];
+    let missing = |names: &[&'static str]| {
+        let found = |name: &&str| crate::file::which_spawnable_in(name, &paths).is_some();
+        (!names.iter().any(found)).then(|| {
+            // One the project names but has not installed, such as a lazy one,
+            // comes in the version it names.
+            let named = tools.versions.keys().find(|tool| {
+                let name = tool.short.rsplit(['/', ':']).next().unwrap_or_default();
+                names.contains(&name)
+            });
+            match named {
+                Some(tool) => (names[0], tool.short.clone(), false),
+                None => (names[0], format!("{}@latest", names[0]), true),
+            }
+        })
+    };
     // jactionlint is arbitre under its old name.
-    if !has("arbitre") && !has("jactionlint") {
-        missing.push("arbitre".parse()?);
-    }
-    if lock && !has("gh-actions-lock") {
-        missing.push("gh-actions-lock".parse()?);
-    }
+    let missing = [
+        missing(&["arbitre", "jactionlint"]),
+        missing(&["gh-actions-lock"]).filter(|_| lock),
+    ];
+    let missing = missing.into_iter().flatten().collect_vec();
     if missing.is_empty() {
         return Ok(tools);
     }
     info!(
-        "installing {} to update GitHub Actions; add it to the project's tools to pick the version",
-        missing.iter().map(|tool| &tool.short).join(" and ")
+        "installing {} to update GitHub Actions",
+        missing.iter().map(|(_, tool, _)| tool).join(" and ")
     );
-    let mut tools = ToolsetBuilder::new()
-        .with_args(&missing)
-        .with_default_to_latest(true)
+    install(missing.iter().map(|(_, tool, _)| tool.as_str()))?;
+    *config = Config::reset().await?;
+    let latest = missing.iter().filter(|(_, _, latest)| *latest);
+    let latest = latest
+        .map(|(_, tool, _)| tool.parse())
+        .collect::<Result<Vec<ToolArg>>>()?;
+    let tools = ToolsetBuilder::new()
+        .with_args(&latest)
         .build(config)
         .await?;
-    let installed = tools
-        .install_missing_versions(config, &InstallOptions::default())
-        .await;
     let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
     let paths = tool_paths(paths);
-    // A version that does not resolve is only warned about.
     let absent = missing
         .iter()
-        .map(|tool| &tool.short)
-        .filter(|name| crate::file::which_spawnable_in(name, &paths).is_none())
+        .map(|(name, _, _)| *name)
+        // The project can still have it under its old name.
+        .filter(|name| {
+            let old = if *name == "arbitre" {
+                "jactionlint"
+            } else {
+                name
+            };
+            [*name, old]
+                .iter()
+                .all(|name| crate::file::which_spawnable_in(name, &paths).is_none())
+        })
         .join(" ");
     if !absent.is_empty() {
-        let hint = format!("could not install {absent}; add it with `mise use {absent}`");
-        return Err(match installed {
-            Err(err) => err.wrap_err(hint),
-            Ok(_) => eyre!(hint),
-        });
+        bail!("could not install {absent}; add it with `mise use {absent}`");
     }
     Ok(tools)
+}
+
+/// Installs `tools` and nothing else, in a process that has no GitHub token to
+/// give to what an install runs, and without the project's hooks: this can be
+/// for a preview.
+fn install<'a>(tools: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut cmd = Command::new(&*crate::env::MISE_BIN);
+    cmd.args(["--no-hooks", "install"])
+        .args(tools)
+        .envs(crate::env::mise_env_for_child())
+        .stdout(Stdio::null());
+    for key in super::super::github_token_vars() {
+        cmd.env_remove(key);
+    }
+    // One that fails is reported there, and is missing afterwards.
+    let status = cmd.status().wrap_err("running mise install")?;
+    debug!("mise install: {status}");
+    Ok(())
 }
 
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {

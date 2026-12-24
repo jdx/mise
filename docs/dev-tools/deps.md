@@ -645,8 +645,10 @@ the upgrade stops if it changes before mise writes the new pins. If the reposito
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it while preserving SHA pins.
 
-mise installs the latest release of both tools for the run when neither the
-project nor `PATH` has them. Add them to the project with
+mise installs both tools when neither the project nor `PATH` has them, also for
+`--dry-run`, which needs them to see what would change. It takes the version the
+project names, or else the latest release. That install runs no project hooks and
+has no GitHub token. Add them to the project with
 `mise use arbitre gh-actions-lock` to choose their versions.
 
 ```sh

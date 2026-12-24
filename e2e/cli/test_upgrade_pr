@@ -501,6 +501,13 @@ mkdir -p .github/workflows
 printf 'jobs:\n  test:\n    steps:\n      - uses: owner/test@v1\n' >.github/workflows/ci.yml
 touch "$API_LOG.workflow-token"
 assert_contains "GITHUB_ACTIONS=true mise upgrade --pr --group github-actions 2>&1" "cannot change workflow files"
+# Neither can its group for images, which still looks at Dockerfiles.
+printf 'jobs:\n  test:\n    container: a/b:1.0\n' >.github/workflows/ci.yml
+images="GITHUB_ACTIONS=true MISE_HTTP_RETRIES=0 MISE_URL_REPLACEMENTS='{\"https://hub.docker.com\": \"http://127.0.0.1:1\"}' mise upgrade --pr --group docker"
+printf 'FROM c/d:1.0\n' >Dockerfile
+assert_fail_contains "$images 2>&1" "c/d"
+assert_not_contains "$images 2>&1 || true" "a/b"
+rm Dockerfile
 rm -r .github "$API_LOG.workflow-token"
 
 # The rest of this test has no main on the remote.
@@ -927,3 +934,65 @@ done
 for dep in nested resolution pnpm portal catalog; do
   assert_fail_contains "mise --cd overrides upgrade --deps --pr" "overrides/$dep/package.json"
 done
+
+# A project with [skills] and no tools gets a pull request for them, of its own.
+cat >"$HOME/fake-ssh" <<'SSH'
+#!/usr/bin/env bash
+# the last argument is the command for the server
+eval "${!#}"
+SSH
+chmod +x "$HOME/fake-ssh"
+export GIT_SSH_COMMAND="$HOME/fake-ssh" GIT_SSH_VARIANT=simple MISE_EXPERIMENTAL=1
+skills="$HOME/skills-work"
+git init -q -b main "$skills"
+skill() {
+  mkdir -p "$skills/skills/pdf"
+  printf -- '---\nname: pdf\n---\n%s\n' "$1" >"$skills/skills/pdf/SKILL.md"
+  git -C "$skills" add -A
+  GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+    git -C "$skills" -c user.name=t -c user.email=t@example.com commit -qm "$1"
+}
+skill one
+git clone -q --bare "$skills" "$HOME/skills.git"
+mkdir ../with-skills
+cd ../with-skills || exit 1
+git init -q -b with-skills
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$ORIGIN"
+printf '%s\n' '[skills.pdf]' "source = \"git::ssh://git@git.example.com$HOME/skills.git\"" 'ref = "main"' >mise.toml
+printf '.agents\n.claude\n' >.gitignore
+assert_succeed "mise lock"
+git add -A
+git commit -qm init
+git push -q origin with-skills
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .tools, .skills]'" '["mise/upgrade-tools",[],true]'
+assert_contains "mise upgrade --pr --dry-run" "  skills"
+# With groups in several directories, one of them takes the project's skills.
+cp mise.toml ../skills.toml
+mkdir a b
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.a]
+dir = "a"
+tools = ["*"]
+
+[upgrade_prs.groups.b]
+dir = "b"
+tools = ["*"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",null]'
+# One in a directory whose own config declares skills moves only those.
+sed 's/skills.pdf/skills.own/' ../skills.toml >b/mise.toml
+mise trust -q b/mise.toml
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",true]'
+rm -r a b
+mv ../skills.toml mise.toml
+skill two
+git -C "$skills" push -q "$HOME/skills.git" main
+: >"$API_LOG"
+assert_contains "mise upgrade --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/upgrade-tools:mise.lock" "$(git -C "$skills" rev-parse HEAD)"
+assert "jq -r 'select(.method == \"POST\") | .body.title' <$API_LOG" "chore(deps): upgrade skills"

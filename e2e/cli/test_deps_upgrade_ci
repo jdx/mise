@@ -148,7 +148,7 @@ cat >>mise.toml <<'TOML'
 [tool_alias]
 arbitre = "http:arbitre[url=http://127.0.0.1:1/arbitre,version_list_url=http://127.0.0.1:1/versions.txt]"
 TOML
-assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" "could not install arbitre; add it with \`mise use arbitre\`"
+assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" 'could not install arbitre; add it with `mise use arbitre`'
 
 ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored

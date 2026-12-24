@@ -488,8 +488,8 @@ Actions → General → Workflow permissions). GitHub does not start workflows f
 pushes and pull requests made with the workflow's own `GITHUB_TOKEN`, so CI
 does not run on the pull request until someone pushes to it or closes and
 reopens it. That token cannot change workflow files either, so a run without
-groups leaves GitHub Actions out, with a warning, and a group that takes them
-fails. For both, store a GitHub App token or a
+groups leaves GitHub Actions and the images in workflows out, with a warning, and
+a group that updates them fails. For both, store a GitHub App token or a
 [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write)
 with write access to contents, pull requests and workflows as a repository
 secret, and name it with `--token-secret`:
@@ -734,10 +734,11 @@ github.com.
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has
-groups. `[skills]` move with the first group that takes a tool. The
-closest project config file with an `[upgrade_prs]` table is the one used,
-including for a group's `dir`, even when that directory has a table of its
-own; global config cannot declare groups.
+groups. `[skills]` move with the first group that takes a tool, or the first
+that lists `tools` when none does. The closest project config
+file with an `[upgrade_prs]` table is the one used, including for a group's
+`dir`, even when that directory has a table of its own; global config cannot
+declare groups.
 
 `mise generate github-action --upgrade-pr` writes a workflow that runs
 `mise upgrade --pr` every Monday, with no `--bump`, `--deps` or `--task`, since
