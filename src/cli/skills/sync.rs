@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use eyre::{Result, bail};
@@ -145,6 +145,7 @@ impl SkillsSync {
         // some skill was there to link, and `dirs` kept it out of a directory
         let mut left_out = false;
         for sync in syncs {
+            let seen = crate::skills::recorded_links(&sync.target.dir);
             let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
             for missing in &skills.missing {
                 let missing = missing.to_string();
@@ -160,9 +161,9 @@ impl SkillsSync {
                 None => crate::skills::skills_for(&sync.target, skills.found),
             };
             left_out |= found.len() < all;
-            collected.push((sync.target, found, skills.unread));
+            collected.push((sync.target, found, skills.unread, seen));
         }
-        if !prune && collected.iter().all(|(_, skills, _)| skills.is_empty()) {
+        if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
             if left_out {
                 miseprintln!("no skills for these directories, going by `dirs`; nothing to link");
             } else if warned.is_empty() {
@@ -175,7 +176,7 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
-        for (target, skills, unread) in collected {
+        for (target, skills, unread, seen) in collected {
             if prune && unread {
                 warn!(
                     "not pruning {}: the skills of some tools could not be read",
@@ -192,7 +193,7 @@ impl SkillsSync {
             {
                 continue;
             }
-            match sync_one(&target, &skills, prune) {
+            match seen.and_then(|seen| sync_one(&target, &skills, prune, &seen)) {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -211,9 +212,15 @@ impl SkillsSync {
 }
 
 /// Link `skills` into one directory and say what changed.
-fn sync_one(target: &SkillsTarget, skills: &[Skill], prune: bool) -> Result<()> {
+fn sync_one(
+    target: &SkillsTarget,
+    skills: &[Skill],
+    prune: bool,
+    seen: &BTreeMap<String, String>,
+) -> Result<()> {
     let dir = &target.dir;
-    let report = crate::skills::sync_skills(dir, skills, &crate::skills::link_roots(), prune)?;
+    let roots = crate::skills::link_roots();
+    let report = crate::skills::sync_listed_skills(dir, skills, &roots, prune, seen)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

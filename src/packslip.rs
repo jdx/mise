@@ -83,7 +83,7 @@ fn repo_path(resource: &Resource) -> Option<&str> {
 }
 
 /// The name of a skill, if it is a plain file name and not the file
-/// `sync_skills` keeps its own state in.
+/// `sync_listed_skills` keeps its own state in.
 fn skill_name(resource: &Resource) -> Option<&str> {
     resource
         .name

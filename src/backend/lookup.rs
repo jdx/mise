@@ -335,6 +335,28 @@ pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
     }
 }
 
+/// The map [`load_tools`] made and what is known about it, taken out of use.
+/// The default one has it made anew.
+#[derive(Default)]
+pub(crate) struct LoadedTools {
+    tools: Option<Arc<BackendMap>>,
+    seeded: Option<Arc<BackendMap>>,
+    include_installed: bool,
+}
+
+/// Use `with` in place of the loaded tools, and return those. The map leaves out
+/// the tools and backends the settings disable, so other settings need another.
+pub(crate) fn swap_loaded_tools(with: LoadedTools) -> LoadedTools {
+    let mut tools = TOOLS.lock().unwrap();
+    let mut seeded = TOOLS_SEEDED.lock().unwrap();
+    LoadedTools {
+        tools: std::mem::replace(&mut *tools, with.tools),
+        seeded: std::mem::replace(&mut *seeded, with.seeded),
+        include_installed: TOOLS_INCLUDE_INSTALLED
+            .swap(with.include_installed, std::sync::atomic::Ordering::SeqCst),
+    }
+}
+
 pub async fn reset() -> Result<()> {
     install_state::reset();
     invalidate_postinstall_env();

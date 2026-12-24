@@ -4,7 +4,7 @@ use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
 use crate::toolset::{ToolRequestSet, ToolRequestSetBuilder};
-use crate::{dirs, file, lockfile, version};
+use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -452,6 +452,7 @@ impl Config {
     /// choice. A var or env that does not resolve is left out. Which tools are
     /// left out goes by the current settings: see `settings::ActingSettings`.
     pub(crate) async fn monorepo_project(&self, dir: &Path) -> Result<Arc<Self>> {
+        backend::load_tools().await?;
         let idiomatic_filenames = load_idiomatic_filenames().await;
         let config_files = load_config_hierarchy(dir, &idiomatic_filenames).await?;
         let config = self.seen_from(dir, config_files, true).await?;

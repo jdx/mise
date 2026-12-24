@@ -122,7 +122,7 @@ impl DeclaredSkills {
     }
 }
 
-/// Where `sync_skills` records which links in a directory it made, so
+/// Where `sync_listed_skills` records which links in a directory it made, so
 /// only those are ever replaced or pruned. A link's target alone would not
 /// tell a link mise made from one a person pointed into mise's installs.
 pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
@@ -723,6 +723,7 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
 async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: bool) -> bool {
     let dir = &target.dir;
     let result = async {
+        let seen = recorded_links(dir)?;
         let mut found: Vec<Skill> = vec![];
         let mut prune = may_prune;
         let mut failed = vec![];
@@ -758,7 +759,7 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
         if found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &found, &link_roots(), prune)
+        sync_listed_skills(dir, &found, &link_roots(), prune, &seen)
     }
     .await;
     match result {
@@ -795,6 +796,7 @@ async fn planned_skills(plan: &Plan) -> Result<(Vec<Skill>, bool)> {
     let _acting = ActingSettings::new(&plan.settings);
     let Plan { config, sync, .. } = plan;
     let PlannedSync { target, scope } = sync;
+    crate::backend::load_tools().await?;
     let (skills, complete) = match scoped_skills(config, *scope).await {
         Ok(mut skills) => {
             // As below: the tool that could not be read may be the one whose
@@ -868,7 +870,7 @@ pub fn link_roots() -> Vec<PathBuf> {
     ]
 }
 
-/// What [`sync_skills`] did.
+/// What [`sync_listed_skills`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub linked: Vec<String>,
@@ -954,6 +956,18 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
     (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
 }
 
+/// The links in `dir` that mise recorded as its own, with their targets. Read
+/// before the skills are listed, for [`sync_listed_skills`].
+pub fn recorded_links(dir: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(read_sync_state(dir)?.links)
+}
+
+/// [`sync_listed_skills`] with nothing having changed since `skills` were listed.
+#[cfg(test)]
+fn sync_skills(dir: &Path, skills: &[Skill], roots: &[PathBuf], prune: bool) -> Result<SyncReport> {
+    sync_listed_skills(dir, skills, roots, prune, &recorded_links(dir)?)
+}
+
 /// Link each skill into `dir` under its name. Only links mise made, which
 /// it records in [`SYNC_STATE`] beside them and which point into one of
 /// `roots` (see [`link_roots`]), are ever
@@ -961,12 +975,16 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// left alone.
 ///
 /// One sync at a time writes `dir`: two that each read the record before the
-/// other wrote it would leave a link no record holds.
-pub fn sync_skills(
+/// other wrote it would leave a link no record holds. `seen` is what
+/// [`recorded_links`] was when the listing of `skills` began. A link recorded
+/// otherwise since then is another sync's, which knew more than this one, and is
+/// neither replaced nor removed.
+pub fn sync_listed_skills(
     dir: &Path,
     skills: &[Skill],
     roots: &[PathBuf],
     prune: bool,
+    seen: &BTreeMap<String, String>,
 ) -> Result<SyncReport> {
     // Without the lock, as where the cache cannot be written, it syncs all the same.
     let _lock = LockFile::new(&resolved(dir, 0))
@@ -1004,6 +1022,7 @@ pub fn sync_skills(
                 && (before_local.contains(name) || leads_into(link, roots))
         })
     };
+    let newer = |name: &str| before.contains_key(name) && before.get(name) != seen.get(name);
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
@@ -1043,7 +1062,7 @@ pub fn sync_skills(
                 file::is_symlink_to(&link, &skill.path)
             }
         };
-        if ours(name, &link) && right() {
+        if ours(name, &link) && (right() || newer(name)) {
             report.unchanged.push(name.to_string());
             continue;
         }
@@ -1079,7 +1098,7 @@ pub fn sync_skills(
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !wanted.contains_key(name) && ours(name, &entry) {
+            if !wanted.contains_key(name) && ours(name, &entry) && !newer(name) {
                 file::remove_all(&entry)?;
                 current.remove(name);
                 persist(&current, &local)?;
@@ -1213,6 +1232,37 @@ mod tests {
             unread: false,
         });
         assert_eq!(skills.found, vec![skill("other")]);
+    }
+
+    #[test]
+    fn a_link_another_sync_made_since_the_listing_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let target = dir.path().join("project/skills");
+        let roots = std::slice::from_ref(&installs);
+        let skill = |name: &str, version: &str| {
+            let path = installs.join(version).join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Skill {
+                name: name.into(),
+                tool: "tool".into(),
+                version: version.into(),
+                path,
+                local: false,
+                dirs: vec![],
+                excluded: vec![],
+            }
+        };
+        sync_skills(&target, &[skill("a", "1"), skill("gone", "1")], roots, true).unwrap();
+        let seen = recorded_links(&target).unwrap();
+        // another sync, after this one listed `a` 1 and nothing else
+        let newer = [skill("a", "2"), skill("b", "2"), skill("gone", "1")];
+        sync_skills(&target, &newer, roots, true).unwrap();
+        let report = sync_listed_skills(&target, &[skill("a", "1")], roots, true, &seen).unwrap();
+        assert_eq!(report.linked, Vec::<String>::new());
+        assert_eq!(report.pruned, ["gone"]);
+        assert!(file::is_symlink_to(&target.join("a"), &newer[0].path));
+        assert!(file::is_symlink_to(&target.join("b"), &newer[1].path));
     }
 
     #[test]

@@ -25,7 +25,8 @@ cat >"$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
 {"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"skilled.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/skilled","version":"$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"skilled.tar.gz","size":1,"format":"tar.gz","bin":["bin/skilled"]}],"resources":[{"kind":"skill","name":"skilled","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/skilled/.github/workflows/release.yml@refs/tags/v$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
 JSON
 SH
-chmod +x plugin/bin/list-all plugin/bin/install
+printf '#!/bin/sh\necho .skilled-version\n' >plugin/bin/list-legacy-filenames
+chmod +x plugin/bin/list-all plugin/bin/install plugin/bin/list-legacy-filenames
 mise plugins link skilled "$PWD/plugin"
 
 skill() {
@@ -235,11 +236,39 @@ assert_fail "test -e packages/c/.agents/skills/mermaid"
 echo "=== a shared directory is pruned only when every project prunes ==="
 assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 mise unuse -g skilled
-assert_succeed "mise install --monorepo"
+rm a-skills/mise # comes back, so the sync ran
+assert_contains "mise install --monorepo 2>&1" "linked skill mise into"
 assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 sed -i.bak 's/^prune = false/auto_sync = false/' packages/c/mise.toml
-assert_succeed "mise install --monorepo"
+rm a-skills/mise # comes back, so the sync ran
+assert_contains "mise install --monorepo 2>&1" "linked skill mise into"
 assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 sed -i.bak '/auto_sync = false/d' packages/c/mise.toml
 assert_contains "mise install --monorepo 2>&1" "removed skill link skilled from"
 assert_fail "test -e $HOME/.agents/skills/skilled"
+
+echo "=== a project can use a tool the root disables, from a version file ==="
+mkdir -p ../files/packages/a
+cd ../files || exit 1
+git init -q .
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings]
+disable_tools = ["skilled"]
+
+[settings.skills]
+auto_sync = true
+EOF
+cat >packages/a/mise.toml <<'EOF'
+[settings]
+disable_tools = []
+idiomatic_version_file_enable_tools = ["skilled"]
+EOF
+echo "2.0.0" >packages/a/.skilled-version
+assert_succeed "mise install --monorepo"
+assert "cat packages/a/.agents/skills/skilled/SKILL.md" "# skilled 2.0.0"
+assert_contains "cd packages/a && mise skills sync --prune" "already linked"

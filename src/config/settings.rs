@@ -1,3 +1,4 @@
+use crate::backend::{LoadedTools, swap_loaded_tools};
 use crate::duration;
 use crate::file::FindUp;
 use crate::platform::Platform;
@@ -147,22 +148,32 @@ pub(crate) fn of_project(dir: &Path) -> Result<Arc<Settings>> {
 
 /// Has [`Settings::get`] return other settings until it is dropped, for work on
 /// another project once nothing else of this run is under way: every thread
-/// sees them.
+/// sees them. Where they allow other tools or backends, the loaded tools are set
+/// aside too, and `backend::load_tools` loads the ones they allow.
 pub(crate) struct ActingSettings {
     previous: Arc<Settings>,
+    tools: Option<LoadedTools>,
 }
 
 impl ActingSettings {
     pub(crate) fn new(settings: &Arc<Settings>) -> Self {
         let previous = Settings::get();
+        let same_tools = previous.enable_tools == settings.enable_tools
+            && previous.disable_tools == settings.disable_tools
+            && previous.enable_backends == settings.enable_backends
+            && previous.disable_backends == settings.disable_backends;
         mise_settings::store(settings.clone());
-        Self { previous }
+        let tools = (!same_tools).then(|| swap_loaded_tools(LoadedTools::default()));
+        Self { previous, tools }
     }
 }
 
 impl Drop for ActingSettings {
     fn drop(&mut self) {
         mise_settings::store(self.previous.clone());
+        if let Some(tools) = self.tools.take() {
+            swap_loaded_tools(tools);
+        }
     }
 }
 
