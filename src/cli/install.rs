@@ -634,7 +634,7 @@ impl Install {
                 let ts = if self.monorepo {
                     ts_owned = Self::resolved_toolset_from_trs(
                         &rebuild_config,
-                        recorded(&monorepo_union, &base_trs),
+                        recorded(&rebuild_config, &monorepo_union, &base_trs),
                     )
                     .await?;
                     &ts_owned
@@ -1051,7 +1051,7 @@ impl Install {
                     let ts = if self.monorepo {
                         ts_owned = Self::resolved_toolset_from_trs(
                             &rebuild_config,
-                            recorded(&monorepo_union, &base_trs),
+                            recorded(&rebuild_config, &monorepo_union, &base_trs),
                         )
                         .await?;
                         &ts_owned
@@ -1217,10 +1217,14 @@ fn tool_request_identity(request: &ToolRequest) -> ToolRequestIdentity {
 }
 
 /// The requests of a monorepo install as the lockfiles record them.
-fn recorded(union: &Option<config::MonorepoUnion>, installed: &ToolRequestSet) -> ToolRequestSet {
+fn recorded(
+    config: &Config,
+    union: &Option<config::MonorepoUnion>,
+    installed: &ToolRequestSet,
+) -> ToolRequestSet {
     let installed = installed.clone();
     match union {
-        Some(union) => union.recorded_requests(installed),
+        Some(union) => union.recorded_requests(config, installed),
         None => installed,
     }
 }

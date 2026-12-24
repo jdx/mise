@@ -384,16 +384,23 @@ impl MonorepoUnion {
 
     /// `installed`, the requests to install, as their lockfiles record them. Projects whose
     /// tool comes from one install have one set of options there and their own here.
-    pub fn recorded_requests(&self, mut installed: ToolRequestSet) -> ToolRequestSet {
+    pub fn recorded_requests(
+        &self,
+        config: &Config,
+        mut installed: ToolRequestSet,
+    ) -> ToolRequestSet {
         for own in self.settled.recorded.iter().filter(|r| !r.beside_original) {
             let own = &own.request;
             if let Some(requests) = installed.tools.get_mut(own.ba()) {
                 requests.retain(|r| r.source() != own.source() || r.version() != own.version());
             }
         }
+        let mut unique = UniqueRequests::by_lockfile(config);
         for own in &self.settled.recorded {
-            if let Some(requests) = installed.tools.get_mut(own.request.ba()) {
-                push_unique(requests, vec![own.request.clone()]);
+            if let Some(requests) = installed.tools.get_mut(own.request.ba())
+                && unique.is_new(requests, &own.request)
+            {
+                requests.push(own.request.clone());
             }
         }
         installed
