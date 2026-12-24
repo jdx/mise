@@ -70,6 +70,9 @@ dev tools to use.
 - `tools.<github:…>.bin_path` (`string`): directory inside the install that contains binaries (tera templated).
 - `tools.<github:…>.libc` (`string`): force strict glibc or musl asset selection on linux. Choices: `"glibc"`, `"gnu"`, `"musl"`.
 - `tools.<github:…>.api_url` (`string`): api base url, for github enterprise or self-hosted instances.
+- `tools.<github:…>.workflow` (`string`, experimental): file name of a github actions workflow: install the artifacts of its successful runs instead of releases.
+- `tools.<github:…>.branch` (`string`, experimental): branch whose runs of workflow are versions; the repository's default branch when unset.
+- `tools.<github:…>.artifact_version_regex` (`string`, experimental): regex reading a run's version from its artifact names (first capture group or whole match); without it a version is the run number and commit.
 - `tools.<github:…>.github_attestations` (`boolean | string | integer`): verify github artifact attestations when available. Choices: `0`, `1`.
 - `tools.<github:…>.attestations_since` (`string`): first version that must have a verified github artifact attestation, a complete semantic version.
 - `tools.<github:…>.slsa_signer_identity` (`string`): expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set.

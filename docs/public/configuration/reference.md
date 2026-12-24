@@ -7,7 +7,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tools
 
-- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (305 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
+- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (308 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
 - [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md): Tool version aliases (5 keys). Guide: [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.html)
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
