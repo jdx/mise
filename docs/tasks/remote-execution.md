@@ -146,7 +146,9 @@ List it in `sources`, or share it through
 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task).
 
 Nothing in `.git` is sent, even when a source, a symlink or an output leads into
-it. A symlink that points there is sent as a link, without the file it points to.
+it. The same goes for the directory a `.git` file names, as with
+`git init --separate-git-dir`. A symlink that points there is sent as a link,
+without the file it points to.
 
 The files go to a directory that `mktemp` creates under the host's `/tmp`,
 readable by the SSH user alone. mise removes it when the run ends, whether the

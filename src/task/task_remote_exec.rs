@@ -721,21 +721,46 @@ async fn sources(
 /// What no run sends to a host: everything in a `.git` of the project.
 struct GitMetadata {
     real_root: PathBuf,
-    /// Where `.git` of the project really is, which may be a link to a directory of
-    /// another name.
-    real_git: Option<PathBuf>,
+    /// Where the Git directories of the project really are, which may have other names:
+    /// `.git` can be a link to one, or a file that names it.
+    git_dirs: Vec<PathBuf>,
 }
 
 impl GitMetadata {
     fn of(root: &Path) -> Result<Self> {
+        let real_root = fs::canonicalize(root)?;
+        // the path that `file` holds, which is relative to `base` unless it is absolute
+        let named = |file: &Path, prefix: &str, base: &Path| {
+            let text = fs::read_to_string(file).ok()?;
+            let path = text.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
+            Some(base.join(path))
+        };
+        let dot_git = root.join(".git");
+        let git_dir = if dot_git.is_file() {
+            named(&dot_git, "gitdir: ", root)
+        } else {
+            Some(dot_git)
+        };
+        // a worktree's Git directory names the one it shares, with the config in it
+        let common_dir = git_dir
+            .as_ref()
+            .and_then(|dir| named(&dir.join("commondir"), "", dir));
+        let git_dirs = [git_dir, common_dir]
+            .into_iter()
+            .flatten()
+            .filter_map(|dir| fs::canonicalize(dir).ok())
+            // one that the project is in would take all of the project with it
+            .filter(|dir| !real_root.starts_with(dir))
+            .collect();
         Ok(Self {
-            real_root: fs::canonicalize(root)?,
-            real_git: fs::canonicalize(root.join(".git")).ok(),
+            real_root,
+            git_dirs,
         })
     }
 
-    /// Whether `file`, at `path` in the host's workspace, is in `.git`: by that path, or
-    /// by where it really is, through linked directories. A link is not followed: it is
+    /// Whether `file`, at `path` in the host's workspace, is Git metadata: in `.git` by
+    /// that path, or in a Git directory by where it really is, through linked
+    /// directories. A link is not followed: it is
     /// sent as a link, which holds nothing of what it leads to.
     fn holds(&self, path: &str, file: &Path) -> bool {
         // in any case: `.GIT` is the same directory on macOS and Windows
@@ -750,9 +775,7 @@ impl GitMetadata {
             return false;
         };
         let real = directory.join(name);
-        self.real_git
-            .as_ref()
-            .is_some_and(|git| real.starts_with(git))
+        self.git_dirs.iter().any(|git| real.starts_with(git))
             || real.strip_prefix(&self.real_root).is_ok_and(named)
     }
 }
@@ -1598,6 +1621,60 @@ mod tests {
             // `data/config` and `nested/config` are files of `.git` directories
             assert_eq!(paths, expected, "{git}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_git_directory_that_dot_git_names_is_not_among_the_inputs() {
+        use std::os::unix::fs::symlink;
+
+        let config = Config::get().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // as `--separate-git-dir` makes it, and as a worktree of such a repository does,
+        // whose config is in the directory that `commondir` names
+        for (gitdir, commondir) in [
+            ("git-data", None),
+            ("git-data/worktrees/main", Some("../..")),
+        ] {
+            let root = dir.path().join(gitdir.replace('/', "-"));
+            fs::create_dir_all(root.join(gitdir)).unwrap();
+            fs::write(root.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+            if let Some(commondir) = commondir {
+                fs::write(root.join(gitdir).join("commondir"), commondir).unwrap();
+            }
+            fs::write(root.join("git-data/config"), "secret").unwrap();
+            fs::write(root.join("real.txt"), "").unwrap();
+            symlink("git-data/config", root.join("link")).unwrap();
+            let task = Task {
+                dir: Some(root.to_string_lossy().into_owned()),
+                sources: ["link", "git-data/config", ".git", "real.txt"]
+                    .map(String::from)
+                    .to_vec(),
+                ..task("test")
+            };
+
+            let files = remote(&root).inputs(&config, &task, &[]).await.unwrap();
+
+            let paths = files.keys().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(paths, ["link", "real.txt"], "{gitdir}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_inside_its_git_directory_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo.git");
+        let root = repo.join("main");
+        fs::create_dir_all(repo.join("worktrees/main")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(repo.join("worktrees/main/commondir"), "../..\n").unwrap();
+        fs::write(root.join(".git"), "gitdir: ../worktrees/main\n").unwrap();
+        fs::write(root.join("real.txt"), "").unwrap();
+
+        let git = GitMetadata::of(&root).unwrap();
+
+        assert!(!git.holds("real.txt", &root.join("real.txt")));
+        assert!(git.holds(".git", &root.join(".git")));
     }
 
     fn write_lockfile(path: &Path, sidecars: &[(&str, &str)]) {
