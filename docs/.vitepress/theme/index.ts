@@ -1,7 +1,8 @@
-import type { Theme } from "vitepress";
+import type { EnhanceAppContext, Theme } from "vitepress";
 import DefaultTheme from "vitepress/theme";
 import { enhanceAppWithTabs } from "vitepress-plugin-tabs/client";
 import { initBanner } from "./banner";
+import { rankedSearchClient } from "./search.mjs";
 import "virtual:group-icons.css";
 import "./custom.css";
 import "./landing.css";
@@ -32,11 +33,28 @@ async function followMovedSection() {
   if (target) window.location.replace(target);
 }
 
+// DocSearch takes the function that wraps its client as an option, and the site
+// data that carries the other options is JSON, so it is added here.
+function rankSearchResults(siteData: EnhanceAppContext["siteData"]) {
+  const { themeConfig } = siteData.value;
+  const { search } = themeConfig;
+  if (search?.provider !== "algolia") return;
+  const options = {
+    ...search.options,
+    transformSearchClient: rankedSearchClient,
+  };
+  siteData.value = {
+    ...siteData.value,
+    themeConfig: { ...themeConfig, search: { ...search, options } },
+  };
+}
+
 export default {
   extends: DefaultTheme,
   Layout,
-  enhanceApp({ app, router }) {
+  enhanceApp({ app, router, siteData }) {
     enhanceAppWithTabs(app);
+    rankSearchResults(siteData);
     app.component("MiseTomlEditor", MiseTomlEditor);
     initBanner();
 

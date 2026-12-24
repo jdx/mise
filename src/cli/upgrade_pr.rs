@@ -34,6 +34,7 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 use super::deps::upgrade as deps_upgrade;
 
 mod closed;
+pub(super) mod links;
 mod lock_changes;
 
 impl PrOptions {
@@ -2165,6 +2166,7 @@ pub(super) fn commit_message(
     let mut message = format!("{title}\n");
     if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
+        let mut written = HashSet::new();
         for tool in tools {
             let _ = writeln!(
                 message,
@@ -2175,11 +2177,11 @@ pub(super) fn commit_message(
             );
         }
         for change in changes {
-            let _ = writeln!(
-                message,
-                "- {}: {} -> {}",
-                change.name, change.from, change.to
-            );
+            // One line for a change the same in several files.
+            if written.insert((&change.name, change.shown())) {
+                let (from, to) = change.shown();
+                let _ = writeln!(message, "- {}: {from} -> {to}", change.name);
+            }
         }
     }
     message
@@ -2226,16 +2228,22 @@ fn pr_body(
         if !tools.is_empty() {
             body.push('\n');
         }
-        body.push_str("| Dependency | From | To | File |\n| --- | --- | --- | --- |\n");
-        for change in changes {
-            let _ = writeln!(
-                body,
-                "| {} | {} | {} | `{}` |",
-                cell(&change.name),
-                cell(&change.from),
-                cell(&change.to),
-                cell(&change.path.display().to_string())
-            );
+        body.push_str(
+            "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
+        );
+        let rows = dependency_rows(changes, lock_changes);
+        // Half the description at most, so the rest of it fits.
+        let limit = body.len() + BODY_LIMIT / 2;
+        let mut written = 0;
+        for row in &rows {
+            if body.len() + row.len() > limit {
+                break;
+            }
+            body.push_str(row);
+            written += 1;
+        }
+        if rows.len() > written {
+            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
         }
     }
     // The lockfile section goes here, sized to what the rest leaves over.
@@ -2275,6 +2283,61 @@ fn pr_body(
         body.insert_str(lock_at, &format!("{gap}{locked}"));
     }
     body
+}
+
+/// How many files a row of the dependency table names.
+const ROW_FILES: usize = 3;
+
+/// A row for each dependency and the versions it moves between, whichever files
+/// name it. A requirement is no version, so its release is the one a lockfile
+/// moved to.
+fn dependency_rows(
+    changes: &[deps_upgrade::PlannedChange],
+    lock_changes: &[lock_changes::LockChange],
+) -> Vec<String> {
+    let mut rows: IndexMap<_, IndexSet<&Path>> = IndexMap::new();
+    for change in changes {
+        let (from, to) = change.shown();
+        rows.entry((change.name.as_str(), from, to, change.release.as_ref()))
+            .or_default()
+            .insert(&change.path);
+    }
+    rows.into_iter()
+        .map(|((name, from, to, release), files)| {
+            let releases = lock_changes
+                .iter()
+                .filter(|change| {
+                    change.name() == name
+                        && files
+                            .iter()
+                            .any(|file| lock_changes::locks(change.path(), file))
+                })
+                .flat_map(|change| change.to().iter().map(move |v| (v, change.page(v))))
+                // Another release line of the package can move next to it.
+                .filter(|(version, _)| {
+                    let version = semver::Version::parse(version);
+                    let requirement = semver::VersionReq::parse(to);
+                    matches!((requirement, version), (Ok(r), Ok(v)) if r.matches(&v))
+                })
+                .filter_map(|(version, page)| Some(format!("[{}]({})", cell(version), page?)))
+                .chain(release.map(|url| format!("[{}]({url})", cell(to))))
+                .unique()
+                .join(", ");
+            let named = files.iter().take(ROW_FILES);
+            let named = named.map(|file| format!("`{}`", cell(&file.display().to_string())));
+            let more = match files.len().saturating_sub(ROW_FILES) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "| {} | {} | {} | {releases} | {}{more} |\n",
+                cell(name),
+                cell(from),
+                cell(to),
+                { named }.join(", "),
+            )
+        })
+        .collect()
 }
 
 /// The comment that holds a pull request's rebase box. It is a comment rather
@@ -3174,17 +3237,8 @@ impl GithubRepo {
     /// before `close`, unless someone changed it since.
     async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
-        // Opening it again matters more than its description.
-        let ours = before != after
-            && match self.request::<PullRequest>(Method::GET, url, None).await {
-                Ok(pull) => pull.body.as_ref() == Some(after),
-                Err(err) => {
-                    warn!(
-                        "could not read the description of #{number}, leaving it as it is: {err:#}"
-                    );
-                    false
-                }
-            };
+        let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        let ours = before != after && pull.body.as_ref() == Some(after);
         self.set_state(number, "open", ours.then_some(before.as_str()))
             .await
     }
@@ -4339,6 +4393,8 @@ mod tests {
             name: name.into(),
             from: from.into(),
             to: to.into(),
+            shown: None,
+            release: None,
         }
     }
 
@@ -4354,13 +4410,68 @@ mod tests {
             "`mise deps upgrade --pr`",
             &closed::Updates::default(),
         );
-        assert!(body.starts_with("| Dependency | From | To | File |"));
-        assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
+        assert!(body.starts_with("| Dependency | From | To | Release | Files |"));
+        assert!(body.contains("| actions/checkout | abc | def |  | `.github/workflows/ci.yml` |"));
         assert!(body.contains("Opened by `mise deps upgrade --pr`."));
         assert!(!body.contains(REBASE_MARKER));
         assert_eq!(
             commit_message("Update GitHub Actions", &[], &changes),
             "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"
+        );
+    }
+
+    #[test]
+    fn a_dependency_has_one_row_for_all_its_files() {
+        let commit = |c: char| c.to_string().repeat(40);
+        let changes = ["a", "b", "c", "d"].map(|file| deps_upgrade::PlannedChange {
+            path: format!(".github/workflows/{file}.yml").into(),
+            shown: Some(("v5.0.0".into(), "v6.0.0".into())),
+            release: links::page(links::Source::GitHub, "actions/cache/save", "v6.0.0"),
+            ..planned("actions/cache/save", &commit('1'), &commit('2'))
+        });
+        let rows = dependency_rows(&changes, &[]);
+        assert_eq!(
+            rows,
+            [
+                "| actions/cache/save | v5.0.0 | v6.0.0 | [v6.0.0](https://github.com/actions/cache/releases/tag/v6.0.0) | `.github/workflows/a.yml`, `.github/workflows/b.yml`, `.github/workflows/c.yml` and 1 more |\n"
+            ]
+        );
+        let message = commit_message("Update GitHub Actions", &[], &changes);
+        assert_eq!(
+            message,
+            "Update GitHub Actions\n\n- actions/cache/save: v5.0.0 -> v6.0.0\n"
+        );
+        // A requirement links the release its lockfile moved to.
+        let lock = |version: &str| {
+            format!(
+                "[[package]]\nname = \"toml\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        let path = Path::new("Cargo.lock");
+        let locked = lock_changes::changes(path, &lock("0.8.23"), &lock("1.1.2")).unwrap();
+        let toml = deps_upgrade::PlannedChange {
+            path: "Cargo.toml".into(),
+            ..planned("toml", "0.8", "1")
+        };
+        // Another release line, or a package manager with a package of the
+        // same name, has its own.
+        let locked = [
+            locked,
+            lock_changes::changes(path, &lock("0.9.1"), &lock("0.9.2")).unwrap(),
+            lock_changes::changes(
+                Path::new("package-lock.json"),
+                r#"{"lockfileVersion":3,"packages":{}}"#,
+                r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"toml":"1"}},"node_modules/toml":{"version":"1.5.0"}}}"#,
+            )
+            .unwrap(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect_vec();
+        assert_eq!(locked.len(), 3);
+        assert_eq!(
+            dependency_rows(&[toml], &locked),
+            ["| toml | 0.8 | 1 | [1.1.2](https://crates.io/crates/toml/1.1.2) | `Cargo.toml` |\n"]
         );
     }
 }

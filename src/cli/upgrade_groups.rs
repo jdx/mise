@@ -1339,8 +1339,18 @@ fn single_package(packages: &[Package]) -> Option<&Package> {
 
 /// The title of a pull request that updates `package` alone.
 fn package_title(package: &Package) -> String {
+    // The version of an action, or an image's tag without its digest.
+    if let Some((from, to)) = &package.shown {
+        let version = |shown: &str| shown.split(' ').next().unwrap_or_default().to_string();
+        let to = version(to);
+        return match version(from) == to {
+            true => format!("Update {}", package.name),
+            false => format!("Update {} to {to}", package.name),
+        };
+    }
     match (&package.to, package.provider.as_str()) {
-        // A requirement reads well in a title; a pinned digest does not.
+        // A requirement reads well in a title; what another provider moves to
+        // may be a digest.
         (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
         _ => format!("Update {}", package.name),
     }
@@ -1650,7 +1660,10 @@ fn print_report(report: &Report) -> Result<()> {
     }
     for package in &report.packages {
         let breaking = if package.breaking { " (breaking)" } else { "" };
-        match (&package.from, &package.to) {
+        let shown = package.shown.as_ref();
+        let from = shown.map(|(from, _)| from).or(package.from.as_ref());
+        let to = shown.map(|(_, to)| to).or(package.to.as_ref());
+        match (from, to) {
             (Some(from), Some(to)) => miseprintln!(
                 "  {} {} {from} -> {to}{breaking}",
                 package.provider,
@@ -2124,6 +2137,20 @@ mod tests {
         assert_eq!(claims[1].providers["docker"], only(&["postgres"]));
     }
 
+    #[test]
+    fn a_title_names_the_version_of_an_action_or_image() {
+        let title = |from: &str, to: &str| {
+            package_title(&Package {
+                shown: Some((from.into(), to.into())),
+                ..package("docker", "python", false)
+            })
+        };
+        assert_eq!(title("v5.0.0", "v6.0.0"), "Update python to v6.0.0");
+        assert_eq!(title("3.12", "3.14 (0123456)"), "Update python to 3.14");
+        // Only the digest moved.
+        assert_eq!(title("3.12 (abcdef0)", "3.12 (0123456)"), "Update python");
+    }
+
     fn package(provider: &str, name: &str, breaking: bool) -> Package {
         Package {
             provider: provider.into(),
@@ -2132,6 +2159,7 @@ mod tests {
             from: Some("1".into()),
             to: Some("2".into()),
             breaking,
+            shown: None,
         }
     }
 
@@ -2395,6 +2423,7 @@ mod tests {
             from: None,
             to: to.map(str::to_string),
             breaking: false,
+            shown: None,
         };
         let same = [
             pkg("cargo", "serde", Some("1.0.200")),

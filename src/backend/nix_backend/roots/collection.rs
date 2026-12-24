@@ -72,8 +72,8 @@ fn present(path: &Path) -> io::Result<bool> {
 
 fn exclusive(path: &Path) -> Result<File> {
     let file = open_directory(path)?;
-    file.try_lock()
-        .wrap_err_with(|| format!("cannot lock {} for Nix cleanup", path.display()))?;
+    // Installs and running flake shells hold this lock shared.
+    super::removal::try_lock_exclusive(&file, path)?;
     check_locked_directory(&file, path)?;
     Ok(file)
 }

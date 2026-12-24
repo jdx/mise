@@ -209,6 +209,21 @@ impl Reference {
     }
 }
 
+/// `image`, a reference to `name`, as a description shows it next to the name:
+/// its tag, and the start of its digest.
+fn shown(name: &str, image: &str) -> String {
+    let rest = image.strip_prefix(name).unwrap_or(image);
+    let (tag, digest) = match rest.split_once("@sha256:") {
+        Some((tag, digest)) => (tag, digest.get(..7)),
+        None => (rest, None),
+    };
+    let tag = tag.strip_prefix(':').unwrap_or("latest");
+    match digest {
+        Some(digest) => format!("{tag} ({digest})"),
+        None => tag.to_string(),
+    }
+}
+
 struct Image<'a> {
     text: &'a str,
     span: std::ops::Range<usize>,
@@ -497,6 +512,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             } else {
                 (image.text.to_owned(), false, true)
             };
+            let shown = (shown(&r.name, image.text), shown(&r.name, &to));
             plan.changes.push(Change {
                 path: path.clone(),
                 name: r.name,
@@ -504,6 +520,8 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 to,
                 breaking,
                 deferred,
+                shown: Some(shown),
+                release: None,
             });
         }
         plan.edit(root, &path, text, next);
@@ -526,6 +544,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["docker/dockerfile:1", "alpine:3.19"]
         );
+    }
+
+    #[test]
+    fn descriptions_show_the_tag_and_the_start_of_the_digest() {
+        let digest = "0123456789abcdef".repeat(4);
+        let image = |tag: &str| format!("ghcr.io/org/app{tag}@sha256:{digest}");
+        assert_eq!(shown("python", "python:3.14"), "3.14");
+        assert_eq!(shown("ghcr.io/org/app", &image(":v1")), "v1 (0123456)");
+        assert_eq!(shown("ghcr.io/org/app", &image("")), "latest (0123456)");
     }
 
     #[test]

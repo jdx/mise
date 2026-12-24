@@ -2,10 +2,10 @@
 //! listing them beside the ones tools ship, and the commits `mise.lock` pins
 //! them to.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
@@ -17,11 +17,14 @@ mod add;
 mod frontmatter;
 mod git;
 mod group;
+mod node_modules;
 mod patch;
 
 pub use add::{AddRequest, add_declared};
 
-use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_obstacle};
+use super::{
+    DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills, source_obstacle,
+};
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::config_root;
@@ -84,7 +87,7 @@ pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
 
-/// What a `path:` skill shows where a fetched one shows its commit.
+/// What a skill linked where it is shows where a fetched one shows its commit.
 const LOCAL_VERSION: &str = "local";
 
 /// One entry of `[skills]`, by the name it is linked under.
@@ -107,6 +110,11 @@ struct Declaration {
     member: Option<group::Member>,
     /// The skills a group has just been listed with.
     settled: Option<group::Listed>,
+    /// The skills found in the directory of an npm package that the entry
+    /// declares every skill of, or why there are none.
+    packaged: Option<std::result::Result<Vec<String>, Unusable>>,
+    /// Where the npm package was found, once it has been looked for.
+    package: OnceLock<std::result::Result<Option<PathBuf>, Unusable>>,
     /// Where it stood before this run rewrote or resolved anything.
     was: Option<Was>,
 }
@@ -167,8 +175,8 @@ struct Fetched {
 
 impl Declaration {
     fn new(config: &Config, path: &Path, name: String, decl: SkillDecl) -> Self {
-        // a `path:` skill is linked where it is, with nothing to pin
-        let lockfile = (decl.local_dir().is_none() && Settings::get().lockfile_enabled())
+        // a local skill is linked where it is, with nothing to pin
+        let lockfile = (!decl.is_local() && Settings::get().lockfile_enabled())
             .then(|| {
                 lockfile::lockfile_path_for_tool_source(
                     config,
@@ -199,6 +207,8 @@ impl Declaration {
             in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
             member: None,
             settled: None,
+            packaged: None,
+            package: OnceLock::new(),
             was: None,
         }
     }
@@ -264,13 +274,26 @@ impl Declaration {
     /// Whether mise fetches the skill, which is what there is to lock and
     /// upgrade.
     fn is_remote(&self) -> bool {
-        self.decl.local_dir().is_none()
+        !self.decl.is_local()
+    }
+
+    /// The directory to link for a skill that is not [remote](Self::is_remote),
+    /// or why there is none.
+    fn local_skill(&self) -> std::result::Result<PathBuf, Unusable> {
+        let dir = match self.local_dir() {
+            Some(dir) => dir,
+            None => self.packaged_dir()?,
+        };
+        match local_problem(&dir) {
+            None => Ok(dir),
+            Some(problem) => Err(problem),
+        }
     }
 
     /// Whether the skill is declared on its own, neither a group nor one of a
     /// group's skills, so that it takes its name from the project's groups.
     fn is_standalone(&self) -> bool {
-        self.member.is_none() && !self.is_group()
+        self.member.is_none() && !self.is_group() && !self.is_package_group()
     }
 
     /// Why safe mode keeps `mise lock` from fetching this skill, which it
@@ -396,7 +419,7 @@ impl Declaration {
     /// without asking.
     fn resolved(&self) -> Option<Pin> {
         if let Some(member) = &self.member {
-            return Some(member.pin.clone());
+            return member.pin.clone();
         }
         if let Some(git_ref) = &self.decl.git_ref
             && github::is_full_commit_sha(git_ref)
@@ -418,7 +441,7 @@ impl Declaration {
             .settled
             .as_ref()
             .map(|listed| &listed.pin)
-            .or(self.member.as_ref().map(|m| &m.pin))
+            .or(self.member.as_ref().and_then(|m| m.pin.as_ref()))
         {
             return Some(pin.clone());
         }
@@ -1238,26 +1261,80 @@ fn every_declaration(
 /// fetched.
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
-    for declaration in declarations(config, scope)? {
+    let declarations = declarations(config, scope)?;
+    // The names that come before any group's, and then those of the groups so
+    // far, with the file that gives each.
+    let mut names: BTreeMap<String, PathBuf> = declarations
+        .iter()
+        .filter(|d| d.is_standalone())
+        .map(|d| (d.name.clone(), d.config.clone()))
+        .collect();
+    for declaration in declarations {
         let dirs = declaration.link_dirs(config);
-        if let Some(dir) = declaration.local_dir() {
-            match local_problem(&dir) {
-                None => skills.found.push(Skill {
+        // whether no entry before this one has the name
+        let mut first = declaration.is_standalone();
+        if declaration.member.is_some() {
+            match names.get(&declaration.name) {
+                None => {
+                    names.insert(declaration.name.clone(), declaration.config.clone());
+                    first = true;
+                }
+                // One that does keeps it, whether or not its skill can be
+                // linked. Where it can and is of the same file, both are listed,
+                // for a sync to say so.
+                Some(giver) => {
+                    if *giver != declaration.config
+                        || !skills.found.iter().any(|s| s.name == declaration.name)
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+        if !declaration.is_remote() {
+            // as below, an entry whose skills are known is only them
+            if declaration.package_members().is_some() {
+                continue;
+            }
+            // a package that is not installed has no version to name
+            let version = match declaration.decl.node_package() {
+                Some(_) => declaration.package_version(),
+                None => Some(LOCAL_VERSION.to_string()),
+            };
+            match declaration.local_skill() {
+                Ok(path) => skills.found.push(Skill {
                     name: declaration.name,
                     tool: declaration.decl.source,
-                    version: LOCAL_VERSION.to_string(),
-                    path: dir,
+                    version: version.unwrap_or_else(|| LOCAL_VERSION.to_string()),
+                    path,
                     local: true,
                     dirs,
                     excluded: vec![],
                 }),
-                Some(why) => skills.missing.push(MissingSkill {
-                    name: declaration.name,
-                    tool: declaration.decl.source,
-                    version: LOCAL_VERSION.to_string(),
-                    why,
-                    from_config: true,
-                }),
+                Err(problem) => {
+                    if problem.unknown {
+                        let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
+                        if first {
+                            outranked.remove(&declaration.name);
+                        }
+                        let name =
+                            (!declaration.is_package_group()).then(|| declaration.name.clone());
+                        let paths = declaration.package_paths().into_iter();
+                        skills.unknown.extend(paths.map(|path| UnknownSkills {
+                            path,
+                            name: name.clone(),
+                            dirs: dirs.clone(),
+                            outranked: outranked.clone(),
+                        }));
+                    }
+                    skills.missing.push(MissingSkill {
+                        name: declaration.name,
+                        tool: declaration.decl.source,
+                        version: version.unwrap_or_default(),
+                        why: problem.why,
+                        from_config: true,
+                    });
+                }
             }
             continue;
         }
@@ -1303,11 +1380,51 @@ pub struct DeclaredFetch {
     pub failed: Vec<String>,
 }
 
+impl DeclaredFetch {
+    /// Look at the local skills `config` declares once the tools are installed
+    /// and their runtime symlinks rebuilt, since a hook may write one, perhaps
+    /// into the install that such a link leads to. Each that cannot be linked is
+    /// reported. One of a `path:` source fails the install as a skill that cannot
+    /// be fetched does. One of a `node_modules:` source does not: what is in there
+    /// is up to the package manager, which often runs after mise has installed it.
+    ///
+    /// Returns the directories of the ones that can be linked.
+    pub fn settle_local(&mut self, config: &Config, monorepo: bool) -> Result<Vec<PathBuf>> {
+        let mut usable = vec![];
+        for declaration in every_declaration(config, SkillsScope::Active, monorepo)? {
+            if declaration.is_remote() || declaration.package_members().is_some() {
+                continue;
+            }
+            let why = match declaration.local_skill() {
+                Ok(dir) => {
+                    usable.push(dir);
+                    continue;
+                }
+                Err(problem) => problem.why,
+            };
+            let problem = format!(
+                "could not use skill {} from {}: {why}",
+                declaration.name, declaration.decl.source
+            );
+            if declaration.decl.node_package().is_none() {
+                warn!("{problem}");
+                self.failed.push(declaration.name);
+            } else if matches!(declaration.package_dir(), Ok(None)) {
+                debug!("{problem}");
+            } else {
+                warn!("{problem}");
+            }
+        }
+        Ok(usable)
+    }
+}
+
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and listed in [`DeclaredFetch::failed`] so the others are still
 /// fetched; one that is not what a lockfile says is an error. With `monorepo`,
-/// `config` covers every project of one.
+/// `config` covers every project of one. The local skills are only judged by
+/// [`DeclaredFetch::settle_local`], after the tools are installed.
 pub async fn fetch_declared(
     config: &Arc<Config>,
     cutoff: Option<Timestamp>,
@@ -1319,9 +1436,6 @@ pub async fn fetch_declared(
         declared: !declarations.is_empty(),
         ..Default::default()
     };
-    if !dry_run {
-        outcome.failed = absent_local_skills(&declarations);
-    }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
     }
@@ -1448,37 +1562,65 @@ fn ensure_locked(declarations: &[Declaration]) -> Result<()> {
     Ok(())
 }
 
-/// Why the directory a `path:` source names cannot be linked, if it cannot.
-fn local_problem(dir: &Path) -> Option<String> {
-    match source_obstacle(dir) {
-        Some(Obstacle::MiseLink(link)) => Some(format!(
-            "{} goes through {}, a link mise made; name the directory it leads to",
-            display_path(dir),
-            display_path(&link)
-        )),
-        Some(Obstacle::TooManyLinks) => Some(format!(
-            "{} goes through too many links; name the directory they lead to",
-            display_path(dir)
-        )),
-        None => (!dir.join("SKILL.md").is_file())
-            .then(|| format!("{} holds no SKILL.md", display_path(dir))),
+/// Why a local skill cannot be linked.
+#[derive(Clone, Debug)]
+struct Unusable {
+    why: String,
+    /// Whether the skill may be there all the same: its package is not
+    /// installed now, or something could not be read.
+    unknown: bool,
+}
+
+impl Unusable {
+    fn absent(why: String) -> Self {
+        Self {
+            why,
+            unknown: false,
+        }
+    }
+
+    fn unknown(why: String) -> Self {
+        Self { why, unknown: true }
+    }
+
+    fn unreadable(path: &Path, err: &std::io::Error) -> Self {
+        Self::unknown(format!("could not read {}: {err}", display_path(path)))
     }
 }
 
-/// The `path:` skills with nothing to link, each reported. They fail an install
-/// as a skill that cannot be fetched does.
-fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
-    let mut absent = vec![];
-    for declaration in declarations {
-        if let Some(why) = declaration.local_dir().and_then(|dir| local_problem(&dir)) {
-            warn!(
-                "could not use skill {} from {}: {why}",
-                declaration.name, declaration.decl.source
-            );
-            absent.push(declaration.name.clone());
+/// Whether nothing is at a path, as opposed to something that cannot be read.
+fn is_absent(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory)
+}
+
+/// Why the directory of a local skill cannot be linked, if it cannot.
+fn local_problem(dir: &Path) -> Option<Unusable> {
+    match source_obstacle(dir) {
+        Some(Obstacle::MiseLink(link)) => {
+            return Some(Unusable::absent(format!(
+                "{} goes through {}, a link mise made; name the directory it leads to",
+                display_path(dir),
+                display_path(&link)
+            )));
         }
+        Some(Obstacle::TooManyLinks) => {
+            return Some(Unusable::unknown(format!(
+                "{} goes through too many links; name the directory they lead to",
+                display_path(dir)
+            )));
+        }
+        None => {}
     }
-    absent
+    let skill_md = dir.join("SKILL.md");
+    match std::fs::metadata(&skill_md) {
+        Ok(found) if found.is_file() => None,
+        Err(err) if !is_absent(&err) => Some(Unusable::unreadable(&skill_md, &err)),
+        _ => Some(Unusable::absent(format!(
+            "{} holds no SKILL.md",
+            display_path(dir)
+        ))),
+    }
 }
 
 /// Add the fetched skills that have no lock entry to the lockfiles an install
@@ -2582,10 +2724,10 @@ async fn upgrade_group(
         return Ok(true);
     }
     let pr = MultiProgressReport::get().add(&format!("skills {label}"));
-    // the group's skills, and those of another group that now take the place of
-    // one it dropped
+    // the group's skills, and those of another repository's group that now take
+    // the place of one it dropped
     let effective = group::expand_scopes(config, all.to_vec(), false)?;
-    let needed = proposed.iter().filter(|d| {
+    let needed = proposed.iter().filter(|d| d.is_remote()).filter(|d| {
         d.member.as_ref().is_some_and(|member| {
             (d.config == group.config && member.group == *label)
                 || !effective.iter().any(|e| {

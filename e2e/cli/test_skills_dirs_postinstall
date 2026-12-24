@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+
+# A `path:` skill that a postinstall hook writes is linked by the install that
+# runs the hook. https://github.com/jdx/mise/discussions/17477
+
+export MISE_SKILLS_AUTO_SYNC=1
+mkdir project
+cd project || exit 1
+
+# In the install itself, reached through a runtime symlink that mise makes only
+# after the hook has run.
+cat >mise.toml <<EOF
+[tools.dummy]
+version = "latest"
+postinstall = 'mkdir -p "\$MISE_TOOL_INSTALL_PATH/share/demo" && echo "# demo" >"\$MISE_TOOL_INSTALL_PATH/share/demo/SKILL.md"'
+
+[skills.demo]
+source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/demo"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/demo/SKILL.md" "# demo"
+assert_succeed "mise install"
+
+# A bootstrap installs the tools the same way.
+rm -rf .agents
+mise uninstall dummy --all
+assert_fail "test -e $MISE_DATA_DIR/installs/dummy/latest/share/demo"
+assert_succeed "mise bootstrap --yes"
+assert "cat .agents/skills/demo/SKILL.md" "# demo"
+
+# Outside the install, from the tool's hook and from the project's.
+rm -rf .agents
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "latest"
+postinstall = 'mkdir -p "$MISE_PROJECT_ROOT/generated/tool" && echo "# tool" >"$MISE_PROJECT_ROOT/generated/tool/SKILL.md"'
+
+[hooks]
+postinstall = 'mkdir -p generated/project && echo "# project" >generated/project/SKILL.md'
+
+[skills.tool]
+source = "path:generated/tool"
+
+[skills.project]
+source = "path:generated/project"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/tool/SKILL.md" "# tool"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+
+# One that nothing wrote still fails the install, with the others linked.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >>mise.toml <<'EOF'
+
+[skills.absent]
+source = "path:generated/absent"
+EOF
+assert_fail "mise install" "could not fetch skills: absent"
+assert "cat .agents/skills/tool/SKILL.md" "# tool"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+assert_fail "test -e .agents/skills/absent"
+
+# With automatic syncing off, the skill counts as there but is not linked.
+rm -rf .agents generated
+mise uninstall dummy --all
+sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
+MISE_SKILLS_AUTO_SYNC=0 assert_succeed "mise install"
+assert_fail "test -e .agents/skills/tool"
+
+# With pruning on, a reinstall that has the skill's directory gone when the
+# install's own sync runs does not cost the skill its link.
+export MISE_SKILLS_PRUNE=1
+mise uninstall dummy --all
+cat >mise.toml <<EOF
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p "$MISE_DATA_DIR/installs/dummy/1.0.0/share/late" && echo "# late" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/late/SKILL.md"'
+
+[skills.late]
+source = "path:$MISE_DATA_DIR/installs/dummy/1.0.0/share/late"
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/late/SKILL.md" "# late"
+assert_succeed "mise install --force"
+assert "cat .agents/skills/late/SKILL.md" "# late"
+
+# Nor, without pruning, does a skill that was there before the reinstall but not
+# linked yet go without one.
+rm -rf .agents
+assert_succeed "MISE_SKILLS_PRUNE=0 mise install --force"
+assert "cat .agents/skills/late/SKILL.md" "# late"
+
+# What keeps a skill from being linked is reported once.
+rm -rf .agents
+mkdir -p .agents/skills/late
+assert "mise install --force 2>&1 | grep -c 'skipped skill late'" "1"
+assert "mise install 2>&1 | grep -c 'skipped skill late'" "1"
+
+# Linking a skill that appeared late prunes no other declared skill, even one
+# whose directory is gone for now.
+rm -rf .agents generated
+mise uninstall dummy --all
+mkdir -p generated/away
+echo "# away" >generated/away/SKILL.md
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'rm -rf generated/away && mkdir -p generated/project && echo "# project" >generated/project/SKILL.md'
+
+[skills.away]
+source = "path:generated/away"
+
+[skills.project]
+source = "path:generated/project"
+EOF
+assert_fail "mise install" "could not fetch skills: away"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+assert_succeed "test -L .agents/skills/away"
+
+# The sources are read again after the install, as a hook may change them.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'cd "$MISE_PROJECT_ROOT" && mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|generated/old|generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+
+# So may the project's own hook, which runs later, whether or not a tool was
+# installed. The old directory is still there, to be linked first.
+moved_by_project_hook() {
+  rm -rf .agents generated
+  mkdir -p generated/old
+  echo "# old" >generated/old/SKILL.md
+  cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|path:generated/old|path:generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+}
+mise uninstall dummy --all
+moved_by_project_hook
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+moved_by_project_hook
+assert_contains "mise install 2>&1" "all tools are installed"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+moved_by_project_hook
+rm -r generated/old
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+
+# And where a tool's hook has taken the project's out of the config, which still
+# runs.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'cd "$MISE_PROJECT_ROOT" && sed -i.bak "/^\[hooks\]/,/^$/d" mise.toml'
+
+[hooks]
+postinstall = 'mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|path:generated/old|path:generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+assert_succeed "mise install"
+assert_not_contains "cat mise.toml" "[hooks]"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+
+# And where the project's hook adds the first skill.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p generated/first && echo "# first" >generated/first/SKILL.md && printf "\n[skills.first]\nsource = \"path:generated/first\"\n" >>mise.toml'
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/first/SKILL.md" "# first"
+
+# One that leaves a config mise cannot read does not fail the install.
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'echo "not toml [" >>mise.toml'
+EOF
+assert_contains "mise install 2>&1" "could not read the config again after the postinstall hook"
+assert_succeed "test -d $MISE_DATA_DIR/installs/dummy/1.0.0"
+rm mise.toml
+
+# A package that a hook installs has its skills linked too. One that is still not
+# installed afterwards fails nothing.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p node_modules/kit/skills/one node_modules/kit/skills/two && echo "# one" >node_modules/kit/skills/one/SKILL.md && echo "# two" >node_modules/kit/skills/two/SKILL.md'
+
+[skills.kit]
+source = "node_modules:kit"
+path = "skills/*"
+
+[skills.later]
+source = "node_modules:later"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/one/SKILL.md" "# one"
+assert "cat .agents/skills/two/SKILL.md" "# two"
+assert_fail "test -e .agents/skills/later"
+
+# In a monorepo, so has a skill of another project that is reached through a
+# runtime symlink made again at the end, with nothing to install and with a tool.
+mkdir -p monorepo/packages/a
+rm "$MISE_DATA_DIR/installs/dummy/latest"
+cat >monorepo/mise.toml <<EOF
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p "$MISE_DATA_DIR/installs/dummy/1.0.0/share/child" && echo "# child" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/child/SKILL.md"'
+EOF
+cat >monorepo/packages/a/mise.toml <<EOF
+[skills.child]
+source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/child"
+EOF
+child="find monorepo -path '*/.agents/skills/child' -exec cat {}/SKILL.md ';'"
+assert_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
+assert "$child" "# child"
+find monorepo -name .agents -prune -exec rm -r {} +
+mise uninstall dummy --all
+assert_not_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
+assert "$child" "# child"

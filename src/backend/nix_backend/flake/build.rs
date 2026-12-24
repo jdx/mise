@@ -246,7 +246,7 @@ pub(super) fn realize<R: Read>(
     client: &Client,
     offline: bool,
     local: Option<Local<'_>>,
-    fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<PathBuf> {
     let (_, path) = stage(
         resolved,
@@ -269,7 +269,7 @@ pub(super) fn stage<R: Read>(
     client: &Client,
     offline: bool,
     local: Option<Local<'_>>,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<(output::Prefix, PathBuf)> {
     let name = match purpose {
         output::Purpose::Build(name) => name,
@@ -290,7 +290,7 @@ pub(super) fn stage<R: Read>(
         } else {
             output::Lookup::signed(offline)
         },
-        &mut fetch,
+        &fetch,
     )
     .map_err(|err| super::super::roots::hint_short_root(err, root))?;
     if let Some(path) = path {

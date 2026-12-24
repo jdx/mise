@@ -752,6 +752,22 @@ pub(in crate::cli) struct PlannedChange {
     pub name: String,
     pub from: String,
     pub to: String,
+    /// `from` and `to` as a reader names them, where those are commits or
+    /// digests: the version a comment gives, or the first characters.
+    pub shown: Option<(String, String)>,
+    /// The page of the release it moves to, where the name and version alone
+    /// tell its address.
+    pub release: Option<String>,
+}
+
+impl PlannedChange {
+    /// What a description says it moves from and to.
+    pub(in crate::cli) fn shown(&self) -> (&str, &str) {
+        match &self.shown {
+            Some((from, to)) => (from, to),
+            None => (&self.from, &self.to),
+        }
+    }
 }
 
 /// An update whose edits are known before it runs, so a pull request knows
