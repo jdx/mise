@@ -1780,15 +1780,9 @@ fn test_tree_extract_limit_counts_files_outside_the_skipped_entries() {
     assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
 }
 
-/// A package holding one file, `Payload/tool`, built with `pkgbuild`.
+/// Packs `root` into the installer package `pkg`.
 #[cfg(target_os = "macos")]
-fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
-    let root = dir.join("root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("tool"), "tool").unwrap();
-    let epoch = std::time::UNIX_EPOCH;
-    set_times(&root.join("tool"), Some(epoch), Some(epoch)).unwrap();
-    let pkg = dir.join("tool.pkg");
+fn pkgbuild(root: &Path, pkg: &Path) {
     let status = std::process::Command::new("pkgbuild")
         .args([
             "--quiet",
@@ -1798,11 +1792,23 @@ fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
             "1",
         ])
         .arg("--root")
-        .arg(&root)
-        .arg(&pkg)
+        .arg(root)
+        .arg(pkg)
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// A package holding one file, `Payload/tool`, built with `pkgbuild`.
+#[cfg(target_os = "macos")]
+fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("tool"), "tool").unwrap();
+    let epoch = std::time::UNIX_EPOCH;
+    set_times(&root.join("tool"), Some(epoch), Some(epoch)).unwrap();
+    let pkg = dir.join("tool.pkg");
+    pkgbuild(&root, &pkg);
     pkg
 }
 
@@ -1872,4 +1878,21 @@ fn test_contained_copy_does_not_write_through_links() {
     let err = copy().unwrap_err();
     assert!(err.to_string().contains("refusing to write"), "{err:#}");
     assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_over_the_size_limit_fails() {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    // Zeroes pack to almost nothing, so the limit stays near its minimum.
+    fs::write(root.join("big"), vec![0; 16 * 1024 * 1024]).unwrap();
+    let pkg = dir.path().join("big.pkg");
+    pkgbuild(&root, &pkg);
+    let opts = ExtractOptions::default();
+    let err =
+        extract_archive(&pkg, &dir.path().join("out"), ExtractionFormat::Pkg, &opts).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
 }

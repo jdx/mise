@@ -3694,6 +3694,9 @@ fn un_pkg_within_limit(archive: &Path, dest: &Path) -> Result<()> {
             // left for the check of the finished tree.
             if regular_file_bytes(WalkDir::new(dest).into_iter()) > limit {
                 pkgutil.kill()?;
+                // Nothing may still be writing when the caller cleans up. The
+                // wait reports the kill as a failure, which the limit explains.
+                let _ = pkgutil.wait();
                 return Err(extract_limit_error(limit).into());
             }
             // A big tree takes a while to walk: do not spend the time on that.
