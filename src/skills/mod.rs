@@ -61,6 +61,8 @@ pub struct MissingSkill {
     pub why: String,
     /// Declared by `[skills]` rather than shipped by a tool.
     pub from_config: bool,
+    /// The only directories it goes in, as for a [`Skill`]. Empty for all.
+    pub dirs: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for MissingSkill {
@@ -243,6 +245,12 @@ impl SkillsTarget {
         }
     }
 
+    /// Whether a skill that goes in `dirs` alone, or anywhere if there are
+    /// none, goes in this target.
+    fn takes(&self, dirs: &[PathBuf]) -> bool {
+        dirs.is_empty() || dirs.iter().any(|dir| self.writes(dir))
+    }
+
     /// Whether a sync of this target writes what `dir` names: its directory,
     /// or the alias it has yet to make to it. Until that alias exists nothing
     /// on disk says the two are one.
@@ -376,10 +384,7 @@ pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
     skills
         .into_iter()
         .filter(|skill| {
-            if named.insert(skill.name.clone())
-                && !skill.dirs.is_empty()
-                && !skill.dirs.iter().any(|dir| target.writes(dir))
-            {
+            if named.insert(skill.name.clone()) && !target.takes(&skill.dirs) {
                 left_out.insert(skill.name.clone());
             }
             !left_out.contains(&skill.name)
@@ -734,6 +739,9 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
         let mut found: Vec<Skill> = vec![];
         let mut own: Vec<Skill> = vec![];
         let mut unread: Vec<PathBuf> = vec![];
+        // the names of declared skills that are missing: as within one
+        // project, no skill that comes later is what the config asked for
+        let mut reserved: Vec<String> = vec![];
         let mut prune = may_prune;
         let mut failed = vec![];
         for plan in sharing {
@@ -745,12 +753,23 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
                     for skill in skills.found {
                         if builtin::is_builtin(&skill) {
                             own.push(skill);
+                        } else if reserved.contains(&skill.name) {
+                            debug!("skill {} is declared by another project", skill.name);
                         } else if !found.iter().any(|other| {
                             other.name == skill.name && (global || other.path == skill.path)
                         }) {
                             found.push(skill);
                         }
                     }
+                    reserved.extend(
+                        skills
+                            .missing
+                            .into_iter()
+                            .filter(|missing| {
+                                missing.from_config && plan.sync.target.takes(&missing.dirs)
+                            })
+                            .map(|missing| missing.name),
+                    );
                     unread.append(&mut skills.unread);
                     prune &= plan.settings.skills.prune;
                 }
@@ -762,7 +781,9 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
         }
         // mise's own skill comes after those of every project
         for skill in own {
-            if !found.iter().any(|other| other.name == skill.name) {
+            if !reserved.contains(&skill.name)
+                && !found.iter().any(|other| other.name == skill.name)
+            {
                 found.push(skill);
             }
         }
@@ -1252,6 +1273,7 @@ mod tests {
                 version: "main".into(),
                 why: "not fetched".into(),
                 from_config: true,
+                dirs: vec![],
             }],
             unread: vec![],
         };

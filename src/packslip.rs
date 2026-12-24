@@ -1303,6 +1303,7 @@ pub(crate) fn skills_of(
                 version: version.to_string(),
                 why: why_missing(&group),
                 from_config: false,
+                dirs: vec![],
             }),
         }
     }

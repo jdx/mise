@@ -281,3 +281,55 @@ echo "2.0.0" >packages/a/.skilled-version
 assert_succeed "mise install --monorepo"
 assert "cat packages/a/.agents/skills/skilled/SKILL.md" "# skilled 2.0.0"
 assert_contains "cd packages/a && mise skills sync --prune" "already linked"
+
+echo "=== a missing skill keeps its name in a directory that projects share ==="
+mkdir -p ../names/packages/{a,b}
+cd ../names || exit 1
+git init -q .
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings.skills]
+auto_sync = true
+prune = true
+EOF
+skill packages/a/skills/first first
+cat >packages/a/mise.toml <<'EOF'
+[skills.first]
+source = "path:skills/first"
+
+[skills.skilled]
+source = "path:skills/skilled"
+EOF
+skill packages/b/skills/second second
+cat >packages/b/mise.toml <<'EOF'
+[tools]
+skilled = "2.0.0"
+
+[skills.second]
+source = "path:skills/second"
+EOF
+export MISE_SKILLS_DIR="$PWD/all-skills"
+assert_fail "mise install --monorepo" "could not fetch skills: skilled"
+assert "ls all-skills" "first
+mise
+second"
+# one that goes in other directories only keeps no name here
+echo 'dirs = [".claude/skills"]' >>packages/a/mise.toml
+assert_fail "mise install --monorepo" "could not fetch skills: skilled"
+assert "cat all-skills/skilled/SKILL.md" "# skilled 2.0.0"
+sed -i.bak '/^dirs = /d' packages/a/mise.toml
+skill packages/a/skills/skilled "a's own"
+assert_succeed "mise install --monorepo"
+assert "cat all-skills/skilled/SKILL.md" "# a's own"
+
+echo "=== it gets back the links that a sync in one project pruned ==="
+assert_contains "cd packages/a && mise install 2>&1" "removed skill link second from"
+assert_contains "mise install --monorepo 2>&1" "linked skill second into"
+assert "ls all-skills" "first
+mise
+second
+skilled"

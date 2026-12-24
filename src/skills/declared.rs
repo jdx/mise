@@ -1252,6 +1252,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     version: LOCAL_VERSION.to_string(),
                     why,
                     from_config: true,
+                    dirs,
                 }),
             }
             continue;
@@ -1280,6 +1281,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     version,
                     why,
                     from_config: true,
+                    dirs,
                 });
             }
         }
