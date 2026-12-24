@@ -98,6 +98,7 @@ case "$*" in
   "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
   "update") sed "$UPDATE" Cargo.lock >new; cat new >"${CARGO_RESOLVER_LOCKFILE_PATH:-Cargo.lock}" ;;
   "update --workspace --locked")
+    [ "$CARGO_RESOLVER_LOCKFILE_PATH" -ef Cargo.lock ] || exit 1
     grep -q '"windows-sys 0.61.2"' Cargo.lock || exit 1
     [ -z "$STALE" ] || { echo "cannot update the lock file" >&2; exit 1; } ;;
   *) exit 1 ;;
@@ -132,6 +133,9 @@ export UPDATE='s/"windows-sys 0.61.2"/"windows-sys 0.52.0"/'
 assert_contains "mise --cd repoint deps upgrade cargo 2>&1" "cargo updated no package"
 assert_empty "cmp before.lock repoint/Cargo.lock"
 assert_contains "mise --cd repoint deps upgrade cargo --minimum-release-age 7d 2>&1" "cargo updated no package"
+assert_empty "cmp before.lock repoint/Cargo.lock"
+# Cargo is asked about the project's lockfile, wherever its config points.
+assert_contains "CARGO_RESOLVER_LOCKFILE_PATH=$PWD/elsewhere/Cargo.lock mise --cd repoint deps upgrade cargo --minimum-release-age 7d 2>&1" "cargo updated no package"
 assert_empty "cmp before.lock repoint/Cargo.lock"
 # Unless cargo says the project needs the new one.
 assert_not_contains "STALE=1 mise --cd repoint deps upgrade cargo 2>&1" "cannot update the lock file"
