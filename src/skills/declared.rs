@@ -1296,45 +1296,44 @@ pub struct DeclaredFetch {
     pub pending: bool,
     /// The skills that could not be fetched, each already reported.
     pub failed: Vec<String>,
-    /// The `path:` skills as they were before the install, for
-    /// [`DeclaredFetch::settle_local`].
-    local: Vec<LocalSkill>,
-}
-
-/// A declared `path:` skill, which an install may bring into being.
-#[derive(Debug)]
-struct LocalSkill {
-    name: String,
-    source: String,
-    dir: PathBuf,
-    /// It could not be linked before the install.
-    absent: bool,
+    /// The directories of the `path:` skills that could be linked before the
+    /// install, for [`DeclaredFetch::settle_local`].
+    local: HashSet<PathBuf>,
 }
 
 impl DeclaredFetch {
-    /// Look at the `path:` skills once the tools are installed and their
-    /// runtime symlinks rebuilt, since a hook may write one, perhaps into the
-    /// install that such a link leads to. One that still cannot be linked is
+    /// Look at the `path:` skills `config` declares once the tools are installed
+    /// and their runtime symlinks rebuilt, since a hook may write one, perhaps
+    /// into the install that such a link leads to. One that cannot be linked is
     /// reported and fails the install as a skill that cannot be fetched does.
-    /// The sync that ran with the install was too early for one that only
-    /// appeared since, so that is linked now.
-    pub async fn settle_local(&mut self, config: &Arc<Config>) {
-        let mut appeared = false;
-        for skill in &self.local {
-            match local_problem(&skill.dir) {
-                Some(why) => {
-                    warn!(
-                        "could not use skill {} from {}: {why}",
-                        skill.name, skill.source
-                    );
-                    self.failed.push(skill.name.clone());
-                }
-                None => appeared |= skill.absent,
+    ///
+    /// Returns the directories that the sync which ran with the install may have
+    /// been too early for: those that only appeared since, and with `replaced`,
+    /// after tools were installed, any whose link it may have pruned while a
+    /// reinstall had the directory gone.
+    pub fn settle_local(
+        &mut self,
+        config: &Config,
+        monorepo: bool,
+        replaced: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let all = replaced && Settings::get().skills.prune;
+        let mut unsynced = vec![];
+        for declaration in every_declaration(config, SkillsScope::Active, monorepo)? {
+            let Some(dir) = declaration.local_dir() else {
+                continue;
+            };
+            if let Some(why) = local_problem(&dir) {
+                warn!(
+                    "could not use skill {} from {}: {why}",
+                    declaration.name, declaration.decl.source
+                );
+                self.failed.push(declaration.name);
+            } else if all || !self.local.contains(&dir) {
+                unsynced.push(dir);
             }
         }
-        if appeared {
-            super::auto_sync_skills(config).await;
-        }
+        Ok(unsynced)
     }
 }
 
@@ -1356,7 +1355,11 @@ pub async fn fetch_declared(
         ..Default::default()
     };
     if !dry_run {
-        outcome.local = local_skills(&declarations);
+        outcome.local = declarations
+            .iter()
+            .filter_map(Declaration::local_dir)
+            .filter(|dir| local_problem(dir).is_none())
+            .collect();
     }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
@@ -1499,22 +1502,6 @@ fn local_problem(dir: &Path) -> Option<String> {
         None => (!dir.join("SKILL.md").is_file())
             .then(|| format!("{} holds no SKILL.md", display_path(dir))),
     }
-}
-
-/// The `path:` skills, and whether each can be linked yet.
-fn local_skills(declarations: &[Declaration]) -> Vec<LocalSkill> {
-    declarations
-        .iter()
-        .filter_map(|declaration| {
-            let dir = declaration.local_dir()?;
-            Some(LocalSkill {
-                name: declaration.name.clone(),
-                source: declaration.decl.source.clone(),
-                absent: local_problem(&dir).is_some(),
-                dir,
-            })
-        })
-        .collect()
 }
 
 /// Add the fetched skills that have no lock entry to the lockfiles an install

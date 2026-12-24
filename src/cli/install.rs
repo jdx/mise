@@ -1019,9 +1019,15 @@ impl Install {
         };
         // After the rebuild: a `path:` skill may be one that a postinstall hook
         // writes, reached through a runtime symlink
-        skills.settle_local(&install_config).await;
+        let settled = async {
+            let config = self.effective_config(&install_config, None).await?;
+            let unsynced = skills.settle_local(&config, self.monorepo, has_work)?;
+            crate::skills::auto_sync_local_skills(&install_config, &unsynced).await;
+            Ok(())
+        }
+        .await;
         combine_with_skills(
-            combine_install_and_rebuild(install_error, rebuild_result),
+            combine_install_and_rebuild(install_error, rebuild_result.and(settled)),
             &skills.failed,
         )
     }

@@ -68,3 +68,59 @@ mise uninstall dummy --all
 sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
 MISE_SKILLS_AUTO_SYNC=0 assert_succeed "mise install"
 assert_fail "test -e .agents/skills/tool"
+
+# With pruning on, a reinstall that has the skill's directory gone when the
+# install's own sync runs does not cost the skill its link.
+export MISE_SKILLS_PRUNE=1
+mise uninstall dummy --all
+cat >mise.toml <<EOF
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p "$MISE_DATA_DIR/installs/dummy/1.0.0/share/late" && echo "# late" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/late/SKILL.md"'
+
+[skills.late]
+source = "path:$MISE_DATA_DIR/installs/dummy/1.0.0/share/late"
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/late/SKILL.md" "# late"
+assert_succeed "mise install --force"
+assert "cat .agents/skills/late/SKILL.md" "# late"
+
+# Linking a skill that appeared late prunes no other declared skill, even one
+# whose directory is gone for now.
+rm -rf .agents generated
+mise uninstall dummy --all
+mkdir -p generated/away
+echo "# away" >generated/away/SKILL.md
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'rm -rf generated/away && mkdir -p generated/project && echo "# project" >generated/project/SKILL.md'
+
+[skills.away]
+source = "path:generated/away"
+
+[skills.project]
+source = "path:generated/project"
+EOF
+assert_fail "mise install" "could not fetch skills: away"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+assert_succeed "test -L .agents/skills/away"
+
+# The sources are read again after the install, as a hook may change them.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'cd "$MISE_PROJECT_ROOT" && mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|generated/old|generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
