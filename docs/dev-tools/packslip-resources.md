@@ -392,8 +392,8 @@ there:
   out with `auto_sync = false`.
 - Projects that share a directory, such as an absolute `skills.dir` or the one
   under your home directory, get the skills of all of them there. mise prunes it
-  only if each of them has `prune` and `auto_sync` on, and removes only links that
-  none of them wants. If two of them have different skills of one name, the first
+  only if it can read every project and each has `prune` and `auto_sync` on, and
+  removes only links that none of them wants. If two of them have different skills of one name, the first
   is linked and mise warns about the other. A skill in the first one's `[skills]`
   keeps its name even while it is missing. A project that stays out does not
   hold a name: another project's skill can replace the link it has there.

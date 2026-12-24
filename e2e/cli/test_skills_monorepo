@@ -333,3 +333,22 @@ assert "ls all-skills" "first
 mise
 second
 skilled"
+
+echo "=== nothing is pruned while some projects cannot be found ==="
+mkdir -p more/c
+skill more/c/skills/third third
+cat >more/c/mise.toml <<'EOF'
+[skills.third]
+source = "path:skills/third"
+EOF
+sed -i.bak 's|"packages/\*"|"packages/*", "more/*"|' mise.toml
+assert_succeed "mise install --monorepo"
+assert "cat all-skills/third/SKILL.md" "# third"
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 more
+  assert_contains "mise install --monorepo 2>&1" "not pruning skill links"
+  chmod 755 more
+  assert "cat all-skills/third/SKILL.md" "# third"
+fi
+sed -i.bak 's|, "more/\*"||' mise.toml
+assert_contains "mise install --monorepo 2>&1" "removed skill link third from"

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use eyre::{Result, bail};
@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, SyncState};
 
 /// Link skills where an agent looks for them
 ///
@@ -215,7 +215,7 @@ fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
     prune: bool,
-    seen: &BTreeMap<String, String>,
+    seen: &SyncState,
     unread: &[PathBuf],
 ) -> Result<()> {
     let dir = &target.dir;
