@@ -508,9 +508,15 @@ leave `namespace` unset. This needs pitchfork 2.41.0 or later.
 
 mise registers the project with `pitchfork config add --label billing --shared`.
 Every project under the label has to share it, so set `label` in each rather than
-registering one by hand. A daemon name that two of them use gets no hostname for
-either; `pitchfork proxy status` lists the conflict. Start a project's daemons
-once after you add or change its label to register it.
+registering one by hand. Start a project's daemons once after you add or change
+its label to register it.
+
+The projects share one set of hostnames. If two daemons take the same daemon
+component, from their names or their `proxy` keys, pitchfork routes neither.
+mise reads one project at a time, so it still prints the URL; `pitchfork proxy
+status` lists the conflict. Set a different `proxy` label on one of them. If any
+project sets [`primary_label`](#choose-hostname-labels), set the same one in all
+of them, or the URLs mise prints for some of them do not route.
 
 Projects that inherit one namespace from a parent config have one label: set
 `label` beside that `namespace`.
@@ -610,11 +616,12 @@ templates but exports no `<NAME>_URL`, and mise warns. `url` needs pitchfork
 
 ### Choose hostname labels
 
-The project label is the `[daemons_settings] namespace` without its worktree
-suffix, or the primary checkout's directory name if you set none. A namespace
-read from a pitchfork file is not used. mise passes the project label to
-pitchfork when it registers the project. If the installed pitchfork cannot take
-a label, set `namespace` explicitly, or the URLs mise prints do not route.
+The project label is `[daemons_settings] label` if set, otherwise the
+`namespace` without its worktree suffix, otherwise the primary checkout's
+directory name. A namespace read from a pitchfork file is not used. mise passes
+the project label to pitchfork when it registers the project. If the installed
+pitchfork cannot take a label, set `namespace` explicitly and leave `label`
+unset, or the URLs mise prints do not route.
 
 The worktree label is the linked worktree's directory name. To choose it
 yourself, set `worktree_label` in a pitchfork config file inside that worktree,

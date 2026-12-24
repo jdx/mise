@@ -34,6 +34,7 @@ port=43200
 for svc in api web; do
   mkdir "billing-$svc"
   git -C "billing-$svc" init -q
+  port_var="$(printf '%s' "$svc" | tr '[:lower:]' '[:upper:]')_PORT"
   cat >"billing-$svc/mise.toml" <<TOML
 [tools]
 pitchfork = "system"
@@ -41,9 +42,9 @@ pitchfork = "system"
 namespace = "billing-$svc"
 label = "billing"
 [daemons.$svc]
-run = "exec python3 -m http.server \$${svc^^}_PORT --bind 127.0.0.1"
+run = "exec python3 -m http.server \$$port_var --bind 127.0.0.1"
 port = { auto = true, base = $port }
-ready_cmd = "curl -fsS http://127.0.0.1:\$${svc^^}_PORT/proof"
+ready_cmd = "curl -fsS http://127.0.0.1:\$$port_var/proof"
 TOML
   echo "$svc" >"billing-$svc/proof"
   mise trust -q "billing-$svc/mise.toml"
