@@ -5,7 +5,10 @@
 //! a release's assets: they are picked, checked and unpacked by the code that does so for
 //! releases, apart from [`Unwrap`], which undoes the zip GitHub puts around most of them.
 
-use super::{GitBackendOptions, ReleaseAsset, UnifiedGitBackend, template_string_for_target};
+use super::{
+    GitBackendOptions, ReleaseAsset, UnifiedGitBackend, selection_cutoff,
+    template_string_for_target,
+};
 use crate::backend::VersionInfo;
 use crate::backend::asset_matcher;
 use crate::backend::platform_target::PlatformTarget;
@@ -43,11 +46,13 @@ pub(super) struct WorkflowSource {
 }
 
 type Artifacts = Arc<Vec<WorkflowArtifact>>;
+/// A source, a version, and the date its run may not be newer than.
+type ArtifactsKey = (WorkflowSource, String, Option<jiff::Timestamp>);
 type ArtifactsCell = Arc<tokio::sync::OnceCell<Artifacts>>;
 
 /// The artifacts of each version looked up by this process: `mise lock` asks for the same ones
 /// for every platform.
-static ARTIFACTS: LazyLock<Mutex<HashMap<(WorkflowSource, String), ArtifactsCell>>> =
+static ARTIFACTS: LazyLock<Mutex<HashMap<ArtifactsKey, ArtifactsCell>>> =
     LazyLock::new(Default::default);
 
 impl UnifiedGitBackend {
@@ -97,7 +102,7 @@ impl UnifiedGitBackend {
         target: &PlatformTarget,
         asset_pattern: Option<&str>,
     ) -> Result<ReleaseAsset> {
-        let artifacts = source.artifacts(&tv.version).await?;
+        let artifacts = source.artifacts(&tv.version, selection_cutoff(tv)).await?;
         let names: Vec<String> = artifacts.iter().map(|a| a.name.clone()).collect();
         let pattern = asset_pattern
             .map(str::to_string)
@@ -174,16 +179,16 @@ impl WorkflowSource {
             .collect())
     }
 
-    async fn artifacts(&self, version: &str) -> Result<Artifacts> {
+    async fn artifacts(&self, version: &str, cutoff: Option<jiff::Timestamp>) -> Result<Artifacts> {
         let cell = ARTIFACTS
             .lock()
             .unwrap()
-            .entry((self.clone(), version.to_string()))
+            .entry((self.clone(), version.to_string(), cutoff))
             .or_default()
             .clone();
         let artifacts = cell
             .get_or_try_init(|| async {
-                let run = self.find_run(version).await?;
+                let run = self.find_run(version, cutoff).await?;
                 let artifacts =
                     github::actions::list_run_artifacts(&self.api_url, &self.repo, run.id).await?;
                 if artifacts.is_empty() {
@@ -195,7 +200,13 @@ impl WorkflowSource {
         Ok(artifacts.clone())
     }
 
-    async fn find_run(&self, version: &str) -> Result<WorkflowRun> {
+    /// The newest run that is `version` and did not start after `cutoff`. The version was chosen
+    /// by the date in the listing, which can be older than a run that has built it again since.
+    async fn find_run(
+        &self,
+        version: &str,
+        cutoff: Option<jiff::Timestamp>,
+    ) -> Result<WorkflowRun> {
         let branch = self.branch().await?;
         // Every listed version has to be found. Reading the names of a run's artifacts takes a
         // request, so a version that comes from them is not searched for any further back.
@@ -208,6 +219,7 @@ impl WorkflowSource {
             .split_once('-')
             .and_then(|(number, _)| number.parse::<u64>().ok())
             .filter(|_| self.version_regex.is_none());
+        let mut hidden = None;
         for page in 1..=pages {
             let (runs, more) = self.runs_page(&branch, page).await?;
             // Runs are listed newest first, so the rest are older still.
@@ -216,13 +228,24 @@ impl WorkflowSource {
                 .is_some_and(|(wanted, oldest)| oldest.run_number < wanted);
             for runs in runs.chunks(LISTED_RUNS) {
                 let found = self.with_versions(runs.to_vec()).await?;
-                if let Some((run, _)) = found.into_iter().find(|(_, found)| found == version) {
-                    return Ok(run);
+                for (run, _) in found.into_iter().filter(|(_, found)| found == version) {
+                    if !cutoff.is_some_and(|before| started_after(&run, before)) {
+                        return Ok(run);
+                    }
+                    hidden.get_or_insert(run);
                 }
             }
             if !more || passed {
                 break;
             }
+        }
+        if let Some((run, before)) = hidden.zip(cutoff) {
+            bail!(
+                "version {version} was built again at {}, after {before}, the newest date \
+                 minimum_release_age allows: {}",
+                run.started_at(),
+                run.html_url
+            );
         }
         bail!(
             "no recent successful run of workflow {} on branch {branch} of {} has version {version}. \
@@ -302,6 +325,14 @@ impl WorkflowSource {
             urlencoding::encode(&artifact.name)
         )
     }
+}
+
+fn started_after(run: &WorkflowRun, before: jiff::Timestamp) -> bool {
+    let build = VersionInfo {
+        created_at: Some(run.started_at().to_string()),
+        ..Default::default()
+    };
+    build.hidden_by_date(before)
 }
 
 fn compile_version_regex(pattern: &str) -> Result<Regex> {
@@ -439,6 +470,7 @@ impl Unwrap {
             .extension()
             .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
         let dir = path.with_file_name("unwrapped");
+        let source = path;
 
         if let [(index, inner)] = files.as_slice()
             && let Some(inner) = inner.rsplit(['/', '\\']).next()
@@ -448,7 +480,10 @@ impl Unwrap {
         {
             file::create_dir_all(&dir)?;
             let path = dir.join(inner);
-            std::io::copy(&mut zip.by_index(*index)?, &mut File::create(&path)?)?;
+            // Whoever uploads the artifact chooses what it unpacks to.
+            let mut limit = file::ExtractLimit::for_inputs([source])?;
+            let mut reader = limit.reader(zip.by_index(*index)?);
+            std::io::copy(&mut reader, &mut File::create(&path)?)?;
             return Ok(ArtifactContent {
                 path,
                 is_inner_file: true,

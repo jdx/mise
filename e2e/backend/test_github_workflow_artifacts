@@ -4,11 +4,13 @@
 # Served from a local stand-in for the GitHub API, which like GitHub serves the
 # artifacts themselves only with a token.
 
+export RERUN="$PWD/rerun"
 start_http_server --handler - <<'PY'
 import hashlib
 import http.server
 import io
 import json
+import os
 import tarfile
 import zipfile
 from urllib.parse import parse_qs, urlparse
@@ -101,7 +103,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # A busy repository: the first page is all pull requests.
             busy = [run(9, id=1000 + n, event="pull_request") for n in range(100)]
             page = parse_qs(urlparse(self.path).query)["page"][0]
-            self.reply({"workflow_runs": {"1": busy, "2": RUNS}.get(page, [])})
+            runs = [dict(r) for r in RUNS]
+            if os.path.exists(os.environ["RERUN"]):
+                for r in runs:
+                    if r["run_number"] == 3:
+                        r.update(run_attempt=2, run_started_at="2099-01-01T00:00:00Z")
+            self.reply({"workflow_runs": {"1": busy, "2": runs}.get(page, [])})
         elif parts[:2] == ["actions", "runs"] and parts[3:] == ["artifacts"]:
             self.reply(
                 {
@@ -198,3 +205,14 @@ assert "mise x -- tool" "tool two"
 
 config latest "artifact_version_regex = '^(docs|tool)'"
 assert_fail_contains "mise ls-remote github:acme/tool" "finds more than one version in its artifact names: docs, tool"
+
+# A run that was started again after its version was listed is too new for
+# minimum_release_age, unless the version is pinned.
+: >mise.lock
+mise uninstall --all
+config latest 'minimum_release_age = "1d"'
+assert "mise latest github:acme/tool" "3-3333333"
+touch rerun
+assert_fail_contains "mise install" "version 3-3333333 was built again at 2099-01-01T00:00:00Z"
+config 3-3333333 'minimum_release_age = "1d"'
+mise install
