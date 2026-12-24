@@ -1214,17 +1214,21 @@ fn entries(
     group::expand(config, declarations, by_project, strict)
 }
 
-/// The directories of the project's own config that declare any `[skills]`. It
-/// does not look at what they declare.
-pub fn project_skill_dirs(config: &Config) -> BTreeSet<PathBuf> {
+/// The names in the `[skills]` of the project's own config, by the directory of
+/// the config that declares them. It does not look at what they declare.
+pub fn project_skill_names(config: &Config) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    let mut names: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     if !Settings::get().experimental_enabled(&mise_config::experimental::SKILLS) {
-        return BTreeSet::new();
+        return names;
     }
-    let files = config.config_files.iter();
-    files
-        .filter(|(path, cf)| !is_global_config(path) && !cf.skills_config().is_empty())
-        .map(|(path, _)| config_root(path))
-        .collect()
+    for (path, cf) in &config.config_files {
+        let skills = cf.skills_config();
+        if !is_global_config(path) && !skills.is_empty() {
+            let declared = names.entry(config_root(path)).or_default();
+            declared.extend(skills.into_keys());
+        }
+    }
+    names
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {

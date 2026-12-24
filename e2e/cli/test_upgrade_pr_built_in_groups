@@ -140,7 +140,7 @@ files = ["{{ env.CRATES }}"]
 run = "true"
 
 [deps.go.upgrade]
-files = ["go.sum"]
+files = ["go.mod"]
 run = "true"
 TOML
 assert "CRATES=Cargo.lock ${plan/--pr/--pr --group tools,crates,go}" "mise/upgrade-tools dummy
@@ -148,6 +148,9 @@ mise/upgrade-go *
 mise/upgrade-crates *"
 assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
 assert_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run 2>&1 || true" "[deps.go.upgrade] is left out"
+# Also while something else is wrong with that provider.
+sed -i.tmp 's/"{{ env.CRATES }}"/"{{ env.CRATES }}", "none.lock"/' mise.toml
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
 mv mise.toml.bak mise.toml
 
 # Nor does a workflow mise cannot read stop the others.
@@ -177,6 +180,19 @@ mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/c
 # From a subdirectory, it is still the project's groups that run.
 mkdir sub
 assert_contains "cd sub && mise upgrade --pr --dry-run --group tools" "mise/upgrade-tools"
+# Where the project's config sets [upgrade_prs], its Cargo is the one that counts,
+# not one that a config in the subdirectory chooses.
+cp mise.toml mise.toml.bak
+printf '\n[upgrade_prs]\nbranch_prefix = "deps/"\n' >>mise.toml
+mkdir sub/bin
+sed 's/cargo 1.97.0/cargo 1.90.0/' bin/cargo >sub/bin/cargo
+chmod +x sub/bin/cargo
+printf '[env]\n_.path = ["./bin"]\n' >sub/mise.toml
+mise trust -q sub/mise.toml
+assert "cd sub && mise x -- cargo --version" "cargo 1.90.0"
+assert_not_contains "cd sub && mise upgrade --pr --dry-run --group cargo 2>&1" "cannot hold back new releases"
+rm -r sub/bin sub/mise.toml
+mv mise.toml.bak mise.toml
 
 # Nor does it matter where in the project its config is.
 mkdir -p .config/mise

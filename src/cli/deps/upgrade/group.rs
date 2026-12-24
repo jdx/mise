@@ -132,16 +132,29 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
 /// resolve with a release age. None also when it does not run, which the
 /// update itself reports.
 pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<String>> {
-    let (env, remove) = planning_env().await?;
+    let (mut env, remove) = planning_env().await?;
+    let mut program = "cargo".to_string();
+    let mut args = vec!["--version"];
+    // The config of the directory this runs in can choose another Cargo than
+    // the project's, whose own config only a run there reads.
+    if dunce::canonicalize(".")? != dunce::canonicalize(root)? {
+        env = crate::env::mise_env_for_child()
+            .into_iter()
+            .chain([("MISE_EXEC_AUTO_INSTALL", "0".to_string())])
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        program = crate::env::MISE_BIN.to_string_lossy().into_owned();
+        args = vec!["exec", "--", "cargo", "--version"];
+    }
     let cargo = DepsCommand {
         inline: false,
-        program: "cargo".into(),
+        program,
         args: vec![],
         env: Default::default(),
         cwd: None,
         description: String::new(),
     };
-    Ok(super::probe(&cargo, &env, &remove, root, &["--version"])
+    Ok(super::probe(&cargo, &env, &remove, root, &args)
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())

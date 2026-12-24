@@ -318,6 +318,10 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     requirement_only: Vec<ToolArg>,
 
+    /// The only `[skills]` an `[upgrade_prs]` group moves, or all without any.
+    #[usage(skip)]
+    skill_names: Vec<String>,
+
     /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
     /// group's `dir`, so that run keeps the group as the parent read it
     #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
@@ -377,6 +381,8 @@ pub(super) struct GroupUpgrade {
     pub requirement_only: Vec<ToolArg>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
+    /// The only ones it moves, or all without any.
+    pub skill_names: Vec<String>,
     /// `--jobs` and `--raw` from the command line.
     pub jobs: Option<usize>,
     pub raw: bool,
@@ -559,7 +565,7 @@ impl Upgrade {
         let upgrade = crate::skills::upgrade_bumped(
             config,
             scope,
-            &[],
+            &self.skill_names,
             self.get_before_date()?,
             self.is_dry_run(),
             self.bump,
@@ -638,6 +644,7 @@ impl Upgrade {
             pin: group.pin,
             requirement_only: group.requirement_only,
             skip_skills: !group.skills,
+            skill_names: group.skill_names,
             skip_plugins: true,
             jobs: group.jobs,
             raw: group.raw,

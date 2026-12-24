@@ -83,15 +83,19 @@ fn is_built_in(name: &str) -> bool {
 }
 
 /// Each of the project's providers by name, with its files and whether it plans
-/// its updates. One that is set up wrong is in it with the files its config
-/// names: its own group reports what is wrong and leaves the others to run.
+/// its updates. One that is set up wrong is in it too: its own group reports what is wrong and leaves the others to run.
 pub(super) async fn found(
     config: &std::sync::Arc<Config>,
     root: &Path,
 ) -> Result<Vec<(String, Vec<PathBuf>, bool)>> {
     let root = dunce::canonicalize(root)?;
+    let definitions = definitions(config, &root, None)?;
     let mut found = vec![];
-    for (name, provider) in definitions(config, &root, None)? {
+    if definitions.is_empty() {
+        return Ok(found);
+    }
+    let (env, removed) = render_env(config).await?;
+    for (name, provider) in definitions {
         match discover(config, &root, Some(&name), None).await {
             Ok(providers) => found.extend(providers.into_iter().map(|provider| {
                 let plans = provider.refresh().is_none();
@@ -103,7 +107,8 @@ pub(super) async fn found(
             }
             Err(err) => {
                 debug!("reading [deps.{name}.upgrade]: {err:#}");
-                let Some(upgrade) = provider.upgrade else {
+                let rendered = provider.rendered_upgrade(&env, &removed).ok().flatten();
+                let Some(upgrade) = rendered.or(provider.upgrade) else {
                     continue;
                 };
                 let plans = !matches!(upgrade, DepsUpgradeDecl::Run { .. });
@@ -118,6 +123,18 @@ pub(super) async fn found(
     Ok(found)
 }
 
+/// What templates in a provider can read, and the names left out of it.
+async fn render_env(
+    config: &std::sync::Arc<Config>,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    let tools = super::ToolsetBuilder::new().build(config).await?;
+    let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
+    // Discovery can precede PR preparation. Never expand a GitHub
+    // credential into a command (including its printed dry run).
+    removed.extend(super::github_token_vars());
+    Ok((env, removed))
+}
+
 pub(super) async fn discover(
     config: &std::sync::Arc<Config>,
     cwd: &Path,
@@ -130,11 +147,7 @@ pub(super) async fn discover(
     if definitions.is_empty() {
         return Ok(providers);
     }
-    let tools = super::ToolsetBuilder::new().build(config).await?;
-    let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
-    // Discovery can precede PR preparation. Never expand a GitHub
-    // credential into a command (including its printed dry run).
-    removed.extend(super::github_token_vars());
+    let (env, removed) = render_env(config).await?;
     for (name, provider) in definitions {
         let Some(decl) = provider.rendered_upgrade(&env, &removed)? else {
             continue;

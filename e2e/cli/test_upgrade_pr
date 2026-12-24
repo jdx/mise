@@ -967,7 +967,12 @@ tools = ["*"]
 TOML
 assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
 ["mise/upgrade-b",null]'
-rmdir a b
+# One in a directory whose own config declares skills moves only those.
+sed 's/skills.pdf/skills.own/' ../skills.toml >b/mise.toml
+mise trust -q b/mise.toml
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",true]'
+rm -r a b
 mv ../skills.toml mise.toml
 skill two
 git -C "$skills" push -q "$HOME/skills.git" main

@@ -713,6 +713,8 @@ struct Context<'a> {
     /// The group that also moves the project's `[skills]`, if it has any: the
     /// first to take a tool, or else the first that would take one.
     skills_group: Option<String>,
+    /// The only skills that group moves, or all without any.
+    skill_names: Vec<String>,
     /// With `--pr-rebase`, the pull request to redo: its branch is the only
     /// one this run updates.
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
@@ -835,6 +837,7 @@ async fn run_groups(
         dir: display_dir(&root, &cwd),
         all_tools: vec![],
         skills_group: None,
+        skill_names: vec![],
         rebase: request,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
@@ -847,7 +850,7 @@ async fn run_groups(
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
-        let skill_dirs = crate::skills::project_skill_dirs(&*Config::get().await?);
+        let skills = crate::skills::project_skill_names(&*Config::get().await?);
         // Groups in several directories see the skills of a config above them,
         // so those go to the project's root, or else to the first directory
         // with a group for tools.
@@ -860,8 +863,12 @@ async fn run_groups(
             true => cwd == root,
             false => tool_dirs.first() == Some(&cwd),
         };
-        let declares = skill_dirs.iter().any(|dir| canonical(dir) == cwd);
-        if declares || (inherits && !skill_dirs.is_empty()) {
+        // Another directory only moves the skills its own config declares.
+        let own = skills.iter().find(|(dir, _)| canonical(dir) == cwd);
+        if own.is_some() || (inherits && !skills.is_empty()) {
+            if let Some((_, own)) = own.filter(|_| !inherits) {
+                ctx.skill_names = own.iter().cloned().collect();
+            }
             let able = here
                 .iter()
                 .zip(&claims)
@@ -1511,6 +1518,7 @@ async fn publish_job(
         pin: group.pin,
         requirement_only,
         skills: job.skills,
+        skill_names: ctx.skill_names.clone(),
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
