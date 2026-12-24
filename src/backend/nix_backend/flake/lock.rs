@@ -11,7 +11,7 @@ use jdix_nix_build::{
 };
 use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -141,14 +141,18 @@ fn resolve(
     });
     match result {
         Err(_) if refused.get() => Ok(None),
-        Err(error @ (BuildError::Unsupported(_) | BuildError::Invalid(_))) => {
-            // It calls everything it cannot use a derivation or build input.
-            // The rest of the text has any secret in a URL left out.
-            let text = error.to_string();
-            let reason = text.split_once(": ").map_or(&*text, |(_, reason)| reason);
-            Err(eyre!(printable_text(reason)))
+        Err(error) => {
+            let prefixed = matches!(error, BuildError::Unsupported(_) | BuildError::Invalid(_));
+            // With every cause, since a failed request names its URL there.
+            let text = format!("{:#}", eyre::Report::from(error));
+            // jdix calls whatever it cannot use a derivation or build input.
+            let reason = match text.split_once(": ") {
+                Some((_, reason)) if prefixed => reason,
+                _ => &text,
+            };
+            Err(eyre!(shown(reason)))
         }
-        result => Ok(Some(result?)),
+        Ok(outcome) => Ok(Some(outcome)),
     }
 }
 
@@ -212,12 +216,29 @@ fn flake_nix(project: &Project, source: &LocalFlake) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// Read the lock, which has to be a regular file: a link can lead out of the
+/// project, and opening or reading a pipe would wait for its other end.
 fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).wrap_err_with(|| format!("reading {}", display_path(path))),
-    }
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        io::Errno,
+    };
+    let context = || format!("reading {}", display_path(path));
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file = match open(path, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => bail!("{} is not a regular file", display_path(path)),
+        Err(error) => return Err(io::Error::from(error)).wrap_err_with(context),
+    };
+    ensure!(
+        file.metadata().wrap_err_with(context)?.is_file(),
+        "{} is not a regular file",
+        display_path(path)
+    );
+    let mut text = String::new();
+    file.read_to_string(&mut text).wrap_err_with(context)?;
+    Ok(Some(text))
 }
 
 /// Open `dir` and lock it against other updates until the file is dropped, as
@@ -319,6 +340,16 @@ mod tests {
         assert!(publish(&dir, &path, Some("two"), "three").is_err());
         assert_eq!(fs::read_to_string(&target)?, "two");
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+
+        // Nor does a pipe without a writer, or a link to one, block.
+        let pipe = temp.path().join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU)?;
+        fs::remove_file(&path)?;
+        symlink(&pipe, &path)?;
+        for path in [&pipe, &path] {
+            let error = read(path).unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
         Ok(())
     }
 }

@@ -104,6 +104,17 @@ assert_fail_contains "mise nix lock --check" "does not match"
 # A secret in a URL is not shown.
 write_flake 'https://fixture.invalid/dep.tar.gz?token=hunter2'
 assert_not_contains "MISE_OFFLINE=1 mise nix lock 2>&1 || true" "hunter2"
+# The name never resolves, so this request fails.
+assert_fail_contains "mise nix lock" "fixture.invalid"
+assert_not_contains "mise nix lock 2>&1 || true" "hunter2"
+
+# A lock that is not a regular file is refused without waiting for it.
+mv flake.lock ../saved
+mkfifo flake.lock
+assert_fail_contains "mise nix lock" "not a regular file"
+assert_fail_contains "mise nix lock --check" "not a regular file"
+rm flake.lock
+mv ../saved flake.lock
 
 # Neither lock file touches the other.
 assert "cat mise.lock" "# kept"
