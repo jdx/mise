@@ -1345,6 +1345,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                         version: version.unwrap_or_default(),
                         why: problem.why,
                         from_config: true,
+                        dirs,
                     });
                 }
             }
@@ -1374,6 +1375,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     version,
                     why,
                     from_config: true,
+                    dirs,
                 });
             }
         }

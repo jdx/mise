@@ -70,8 +70,41 @@ pub(super) fn is_supported(path: &Path) -> bool {
     )
 }
 
-/// Whether the lockfile at `lock` holds what the manifest at `manifest`, a
-/// Cargo or npm one, requires.
+/// The directory of the lockfile among `lockfiles`, those the update reads, that
+/// holds what the manifest at `manifest`, a Cargo or npm one, requires. That is
+/// the nearest at or above it, whether or not it changed. A workspace can also
+/// have members beside its directory, which only one lockfile leaves no doubt
+/// about. All name their files from the repository's root.
+pub(super) fn lock_dir<'a>(lockfiles: &'a BTreeSet<PathBuf>, manifest: &Path) -> Option<&'a Path> {
+    let dirs: BTreeSet<&Path> = lockfiles
+        .iter()
+        .filter(|lockfile| locks(lockfile, manifest))
+        .filter_map(|lockfile| lockfile.parent())
+        .collect();
+    dirs.iter()
+        .copied()
+        .filter(|dir| manifest.starts_with(dir))
+        .max_by_key(|dir| dir.components().count())
+        .or_else(|| dirs.iter().copied().exactly_one().ok())
+}
+
+/// Whether `requirement`, from the manifest at `manifest`, allows `version`.
+pub(super) fn allows(manifest: &Path, requirement: &str, version: &str) -> bool {
+    if file_name(manifest) == "package.json" {
+        matches!(
+            (nodejs_semver::Range::parse(requirement), nodejs_semver::Version::parse(version)),
+            (Ok(requirement), Ok(version)) if requirement.satisfies(&version)
+        )
+    } else {
+        matches!(
+            (semver::VersionReq::parse(requirement), semver::Version::parse(version)),
+            (Ok(requirement), Ok(version)) if requirement.matches(&version)
+        )
+    }
+}
+
+/// Whether a lockfile named like `lock` can hold what a manifest named like
+/// `manifest`, a Cargo or npm one, requires.
 pub(super) fn locks(lock: &Path, manifest: &Path) -> bool {
     match file_name(manifest) {
         "Cargo.toml" => file_name(lock) == "Cargo.lock",
@@ -125,9 +158,21 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
 }
 
 /// `version` of a package that came from Git at `commit`: it can move to
-/// another commit and keep its version.
+/// another commit and keep its version. [`shown`] shortens it.
 fn at_commit(version: &str, commit: &str) -> String {
-    format!("{version} ({})", commit.get(..7).unwrap_or(commit))
+    format!("{version} ({commit})")
+}
+
+/// `version` for a reader, with the commit [`at_commit`] gave it cut short.
+fn shown(version: &str) -> String {
+    let commit = version
+        .strip_suffix(')')
+        .and_then(|version| version.rsplit_once(" ("))
+        .filter(|(_, commit)| commit.len() > 7 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    match commit {
+        Some((version, commit)) => format!("{version} ({})", &commit[..7]),
+        None => version.to_string(),
+    }
 }
 
 fn packages(file: &str, contents: &str) -> Result<Packages> {
@@ -215,20 +260,34 @@ fn gem_packages(contents: &str) -> Vec<Locked> {
 }
 
 /// The modules a `go.mod` requires. `go.sum` also keeps versions no longer
-/// selected, so it is not read.
+/// selected, so it is not read. One that is replaced builds from elsewhere, so
+/// it has no page.
 fn go_packages(contents: &str) -> Vec<Locked> {
     let mut required = false;
-    let mut packages = vec![];
+    let mut packages: Vec<Locked> = vec![];
+    let mut replaced = BTreeSet::new();
     let locked = |name, version| (unquote(name), unquote(version), Some(Source::Go));
     for line in contents.lines() {
         let words = line.split("//").next().unwrap_or_default();
         let words = words.split_whitespace().collect_vec();
         match words.as_slice() {
+            // `replace` names the module on the line or opens a block of them.
+            ["replace", name, ..] if words.contains(&"=>") => {
+                replaced.insert(unquote(name));
+            }
+            [name, ..] if words.contains(&"=>") => {
+                replaced.insert(unquote(name));
+            }
             ["require", "("] => required = true,
             [")"] => required = false,
             ["require", name, version] => packages.push(locked(name, version)),
             [name, version] if required => packages.push(locked(name, version)),
             _ => {}
+        }
+    }
+    for (name, _, source) in &mut packages {
+        if replaced.contains(name) {
+            *source = None;
         }
     }
     packages
@@ -315,7 +374,7 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
     };
     let versions = |versions: &[String]| match versions.is_empty() {
         true => "-".to_string(),
-        false => versions.iter().map(|v| code(v)).join(", "),
+        false => versions.iter().map(|v| code(&shown(v))).join(", "),
     };
     let linked = |change: &LockChange| match change.pages.is_empty() {
         true => versions(&change.to),
@@ -324,7 +383,7 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
             .iter()
             .map(|v| match change.page(v) {
                 Some(page) => format!("[{}]({page})", code(v)),
-                None => code(v),
+                None => code(&shown(v)),
             })
             .join(", "),
     };
@@ -424,6 +483,10 @@ mod tests {
             );
             assert!(!table.contains("rack"));
         }
+        // What tells updates apart is the whole commit.
+        let near = format!("{}3", &new[..39]);
+        let change = &changes(Path::new("uv.lock"), &uv(&new), &uv(&near)).unwrap()[0];
+        assert_eq!(change.to, [format!("1.0.0 ({near})")]);
     }
 
     #[test]
@@ -476,6 +539,16 @@ mod tests {
         assert!(
             go.contains("| `x.dev/b` | `v1.0.0` | [`v1.1.0`](https://pkg.go.dev/x.dev/b@v1.1.0) |")
         );
+        // A replaced module builds from elsewhere than the page shows.
+        for replace in [
+            "replace x.dev/b => ../b",
+            "replace (\n\tx.dev/b v1.1.0 => y.dev/b v1.1.0\n)",
+        ] {
+            let lock =
+                |version: &str| format!("module a\n\nrequire x.dev/b {version}\n\n{replace}\n");
+            let go = table("go.mod", &lock("v1.0.0"), &lock("v1.1.0"));
+            assert!(go.contains("| `x.dev/b` | `v1.0.0` | `v1.1.0` |"), "{go}");
+        }
     }
 
     #[test]

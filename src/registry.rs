@@ -1013,13 +1013,12 @@ impl RegistryTool {
         &self,
         keep: impl Fn(&RegistryBackend) -> bool,
     ) -> Vec<&'static RegistryBackend> {
+        // Which of these the settings allow is asked each time: a sync of
+        // another project's skills goes by that project's.
         static BACKEND_TYPES: Lazy<HashSet<String>> = Lazy::new(|| {
             let mut backend_types = BackendType::iter()
                 .map(|b| b.to_string())
                 .collect::<HashSet<_>>();
-            time!("disable_backends");
-            backend_types.retain(|backend| crate::backend::is_backend_name_allowed(backend));
-            time!("disable_backends");
             if cfg!(windows) {
                 backend_types.remove("asdf");
             }
@@ -1036,10 +1035,9 @@ impl RegistryTool {
             .filter(|rb| prefer_nix || !rb.full.starts_with("nix:"))
             .filter(|rb| backend_matches_platform(rb.platforms, &settings))
             .filter(|rb| {
-                rb.full
-                    .split(':')
-                    .next()
-                    .is_some_and(|b| BACKEND_TYPES.contains(b))
+                rb.full.split(':').next().is_some_and(|b| {
+                    BACKEND_TYPES.contains(b) && crate::backend::is_backend_name_allowed(b)
+                })
             })
             // Filter out experimental backends if experimental mode is disabled
             .filter(|rb| {

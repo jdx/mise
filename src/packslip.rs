@@ -41,8 +41,19 @@ pub(crate) const SKILLS_INCOMPLETE_FILE: &str = "skills-incomplete";
 /// The statement kept beside an install, if the tool came from a packslip.
 pub(crate) fn statement(install_path: &Path) -> Result<Option<Statement>> {
     let path = install_path.join(STATEMENT_FILE);
-    if !path.is_file() {
-        return Ok(None);
+    // One that cannot be looked at is an error: the install may well have it.
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err).wrap_err_with(|| format!("reading {}", path.display())),
     }
     let text = file::read_to_string(&path)?;
     let statement: Statement =
@@ -1292,6 +1303,7 @@ pub(crate) fn skills_of(
                 version: version.to_string(),
                 why: why_missing(&group),
                 from_config: false,
+                dirs: vec![],
             }),
         }
     }

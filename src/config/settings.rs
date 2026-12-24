@@ -1,3 +1,4 @@
+use crate::backend::{LoadedTools, swap_loaded_tools};
 use crate::duration;
 use crate::file::FindUp;
 use crate::platform::Platform;
@@ -123,6 +124,59 @@ impl DirView {
             Some(dir.to_path_buf()),
             settings.env_files_from(dir),
         ))
+    }
+}
+
+/// This run's settings, with the ones that decide which tools and skills a
+/// project has taken from what mise would use if it ran in `dir`.
+pub(crate) fn of_project(dir: &Path) -> Result<Arc<Settings>> {
+    let own = Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+    let mut settings = Settings::clone(&Settings::get());
+    settings.disable_backends = own.disable_backends;
+    settings.disable_tools = own.disable_tools;
+    settings.enable_backends = own.enable_backends;
+    settings.enable_tools = own.enable_tools;
+    settings.experimental = own.experimental;
+    settings.lockfile = own.lockfile;
+    settings.lockfile_idiomatic_version_files = own.lockfile_idiomatic_version_files;
+    settings.locked = own.locked;
+    settings.locked_scopes = own.locked_scopes;
+    settings.nix.prefer = own.nix.prefer;
+    settings.skills = own.skills;
+    Ok(Arc::new(settings))
+}
+
+/// Has [`Settings::get`] return other settings until it is dropped, for work on
+/// another project once nothing else of this run is under way: every thread
+/// sees them. Where they allow other tools or backends, the loaded tools are set
+/// aside too, and `backend::load_tools` loads the ones they allow.
+pub(crate) struct ActingSettings {
+    previous: Arc<Settings>,
+    tools: Option<LoadedTools>,
+}
+
+impl ActingSettings {
+    pub(crate) fn new(settings: &Arc<Settings>) -> Self {
+        let previous = Settings::get();
+        let same_tools = previous.enable_tools == settings.enable_tools
+            && previous.disable_tools == settings.disable_tools
+            && previous.enable_backends == settings.enable_backends
+            && previous.disable_backends == settings.disable_backends
+            // these pick the backend a registry name stands for
+            && previous.experimental == settings.experimental
+            && previous.nix.prefer == settings.nix.prefer;
+        mise_settings::store(settings.clone());
+        let tools = (!same_tools).then(|| swap_loaded_tools(LoadedTools::default()));
+        Self { previous, tools }
+    }
+}
+
+impl Drop for ActingSettings {
+    fn drop(&mut self) {
+        mise_settings::store(self.previous.clone());
+        if let Some(tools) = self.tools.take() {
+            swap_loaded_tools(tools);
+        }
     }
 }
 

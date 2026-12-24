@@ -513,6 +513,10 @@ From highest to lowest precedence:
    from any directory.
 3. `/etc/mise/miserc.toml`.
 
+With `-C`/`--cd` or `MISE_CD`, the directory they name counts as the current
+directory here, so `mise -C app run build` reads the same files as `mise run
+build` inside `app`.
+
 A file overrides only the keys it sets; the others keep their inherited values.
 `env` replaces the inherited list, and `env = []` clears it, with one exception:
 a file found from the current directory cannot drop an environment that

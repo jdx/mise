@@ -916,7 +916,8 @@ impl TaskExecutor {
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
             .stop_once_registered_if(retry_stopped)
-            // A first attempt is left to start, but not after waiting for its file.
+            // A first attempt is left to start unless a failure's sweep has run since the
+            // runner was made, but not after waiting for its file.
             .stop_waiting_if(stop_waiting)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {

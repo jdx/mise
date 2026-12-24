@@ -354,7 +354,7 @@ bump/package.json"
 assert_contains "git -C $REMOTE show mise/deps-npm:bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
 assert_contains "git -C $REMOTE show mise/deps-npm:bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
 assert "git -C $REMOTE log -1 --format=%s mise/deps-npm" "Update npm dependencies"
-assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2.0.0 | [2.0.0](https://www.npmjs.com/package/mise-upgrade-fixture/v/2.0.0) | `package.json` |'
+assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2.0.0 | [2.0.0](https://www.npmjs.com/package/mise-upgrade-fixture/v/2.0.0) | `bump/package.json` |'
 assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^1.0.0"'
 assert_empty "git status --porcelain"
 assert_fake_npm_registry_used mise mise-upgrade-fixture

@@ -189,17 +189,19 @@ slow-timeout = { period = "2s", terminate-after = 10 }
 # Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
 # jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable
 # before its first run, and tests that write and run their own scripts or
-# binaries wait for that scan. When the other jobs on the Mac are building,
-# the scans queue up and a burst of tests that take a few milliseconds on the
-# Namespace runner all pass 1s together, a different set each run. Give every
-# test 2s there. The per-test budgets inherited from `ci` are all 2s or more,
-# so they still apply, and the Namespace runner keeps the strict 1s ceiling.
+# binaries wait for that scan. When the other jobs on the Mac are building, a
+# burst of tests that take a few milliseconds on the Namespace runner stalls for
+# seconds, a different set each run. A 2s limit still failed five runs in two
+# days, in one of them a 10ms test on all three attempts (job 159607027020).
+# So this profile does not use a test's time to judge its cost: that is left to
+# the Namespace runner's strict 1s ceiling. It gives every test 10s, which only
+# a test that hangs should reach, and still lists every test over 500ms as SLOW.
 [profile.ci-self-hosted-mac]
 inherits = "ci"
 # Several runners share this host. Do not let each nextest process claim
 # every core while the other jobs are compiling or launching test processes.
 test-threads = 3
-slow-timeout = { period = "500ms", terminate-after = 4 }
+slow-timeout = { period = "500ms", terminate-after = 20 }
 # A stall here comes in bursts that can outlast the single retry `ci` allows: on
 # 2026-12-17 five tests stalled together, and the retries of two of them (one
 # started 1s after the first attempt ended) landed inside the same burst, so a
@@ -207,14 +209,6 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 # a second one. A test whose own work is over budget still fails every attempt,
 # and a test that passes only on retry is still listed as FLAKY.
 retries = { backoff = "fixed", count = 2, delay = "3s" }
-
-# These two are pure CPU work (one reads every Rust source file, the other
-# parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.
-# On a Mac mini where the other runners are building at the same time, they
-# have passed the 2s ceiling above (jdx-mini-m4, 2026-11-29).
-[[profile.ci-self-hosted-mac.overrides]]
-filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
-slow-timeout = { period = "1s", terminate-after = 4 }
 
 # The Nix backend tests create stores, receipts and prefixes with every write
 # made durable (a full F_FULLFSYNC flush on macOS), so they slow down together
@@ -226,6 +220,13 @@ slow-timeout = { period = "1s", terminate-after = 4 }
 [[profile.ci-self-hosted-mac.overrides]]
 filter = 'test(/^backend::nix_backend::/)'
 slow-timeout = { period = "2s", terminate-after = 10 }
+
+# The overrides inherited from `ci` and `default` win over the profile's own
+# limit, and many of them are shorter than 10s. Give those tests 10s as well.
+# The tests named here inherit more than that and keep it.
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'all() - (binary(task_order_oracle) | test(/^packages::nix::tests::/) | test(/^backend::nix_backend::/) | test(mise_binary_services_aube_node_gyp_bootstrap_trampoline) | (package(mise-system-packages) & test(brew::source::tests::shim_virtualenv_install_with_resources)))'
+slow-timeout = { period = "500ms", terminate-after = 20 }
 
 # unit-macos runs on two very different machines: a dedicated Namespace runner
 # for trusted pushes and PRs, and a shared GitHub-hosted `macos-14` for everyone
