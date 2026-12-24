@@ -3179,7 +3179,9 @@ impl GithubRepo {
             && match self.request::<PullRequest>(Method::GET, url, None).await {
                 Ok(pull) => pull.body.as_ref() == Some(after),
                 Err(err) => {
-                    warn!("could not read the description of #{number}, leaving it as it is: {err:#}");
+                    warn!(
+                        "could not read the description of #{number}, leaving it as it is: {err:#}"
+                    );
                     false
                 }
             };
