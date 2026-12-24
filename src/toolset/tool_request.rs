@@ -323,6 +323,17 @@ impl ToolRequest {
         self
     }
 
+    /// This request for exactly `version`.
+    pub(crate) fn at_version(self, version: &str) -> Self {
+        Self::Version {
+            version: version.to_string(),
+            options: self.resolved_options().clone(),
+            backend: Arc::clone(self.ba()),
+            source: self.source().clone(),
+            lockfile_scope: self.lockfile_scope().clone(),
+        }
+    }
+
     pub fn source(&self) -> &ToolSource {
         match self {
             Self::Version { source, .. }
@@ -589,7 +600,7 @@ impl ToolRequest {
     ///
     /// Request provenance is retained internally, so an explicit value that
     /// equals a backend default still overrides configuration.
-    pub(super) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
+    pub(crate) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
         let request_options = self
             .resolved_options()
             .options_from_sources(&[ToolOptionSource::Request]);

@@ -65,7 +65,7 @@ impl DepsInstall {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let mut monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+            Some(config.monorepo_union_to_settle().await?)
         } else {
             None
         };

@@ -1,6 +1,9 @@
 use super::*;
 use crate::args::BackendArg;
+use crate::backend::backend_type::BackendType;
+use crate::plugins::PluginType;
 use crate::tera::BASE_CONTEXT;
+use crate::toolset::{ToolSource, install_state};
 use dashmap::DashMap;
 use std::fs;
 use tempfile::TempDir;
@@ -253,10 +256,14 @@ async fn requests_carry_a_project_only_where_its_backend_differs() -> Result<()>
 tiny = "1"
 kit = { version = "1", flavor = "lime" }
 pot = "1"
+search = "1"
+find = "1"
 
 [tool_alias]
 kit = "aqua:owner/kit[flavor=mint,size=2]"
 pot = "aqua:owner/pot[flavor=mint]"
+search = "ripgrep[flavor=mint]"
+find = "ripgrep"
 "#,
     )?;
     let mut config_files: ConfigMap = Default::default();
@@ -278,6 +285,20 @@ pot = "aqua:owner/pot[flavor=mint]"
     };
 
     assert!(request("tiny").ba().project().is_none());
+    // The name of the registry tool that a bare alias stands for has no options, so they
+    // are all that tells this one apart from an alias without them.
+    let search = request("search").ba();
+    assert_eq!(search.full(), request("find").ba().full());
+    assert!(search.backend_alias_opts().is_some());
+    let named = ToolRequest::new(
+        Arc::new(BackendArg::from("search")),
+        "2",
+        ToolSource::Argument,
+    )?;
+    assert_eq!(
+        named.in_project(&project).options().opts.get("flavor"),
+        Some(&toml::Value::String("mint".into()))
+    );
     for (short, full, flavor) in [
         ("kit", "aqua:owner/kit", "lime"),
         ("pot", "aqua:owner/pot", "mint"),
@@ -292,5 +313,49 @@ pot = "aqua:owner/pot[flavor=mint]"
     }
     // Outside of its project the name is still nothing mise knows.
     assert_eq!(BackendArg::from("kit").full(), "kit");
+    Ok(())
+}
+
+/// A project's `[plugins]` entry decides the type of a plugin, as it does when mise runs
+/// there, whatever plugin of that name is installed.
+#[tokio::test]
+async fn declared_plugin_type_wins_over_an_installed_plugin() -> Result<()> {
+    let config = Config::get().await?;
+    install_state::add_plugin("declared-kit", PluginType::Asdf).await?;
+    install_state::add_plugin("declared-pot", PluginType::Vfox).await?;
+    let temp_dir = TempDir::new()?;
+    let path = temp_dir.path().join(".test.mise.toml");
+    fs::write(
+        &path,
+        r#"
+[tools]
+declared-kit = "1"
+declared-pot = "1"
+
+[plugins]
+"vfox:declared-kit" = "https://example.com/kit"
+"#,
+    )?;
+    let mut config_files: ConfigMap = Default::default();
+    config_files.insert(
+        path.clone(),
+        Arc::new(config_file::mise_toml::MiseToml::from_file(&path)?),
+    );
+    let project = project_tools(&config, temp_dir.path().to_path_buf(), &config_files)?;
+    let requests = project
+        .scope(|| config_files[&path].to_tool_request_set())?
+        .in_project(&project);
+
+    for (short, in_project) in [("declared-kit", true), ("declared-pot", false)] {
+        let ba = requests.tools.keys().find(|ba| ba.short == short).unwrap();
+        let request = &requests.tools[ba][0];
+        assert_eq!(request.ba().full(), format!("vfox:{short}"));
+        assert_eq!(request.ba().backend_type(), BackendType::Vfox);
+        assert_eq!(request.ba().project().is_some(), in_project);
+    }
+    assert_eq!(
+        BackendArg::from("declared-kit").backend_type(),
+        BackendType::Asdf
+    );
     Ok(())
 }

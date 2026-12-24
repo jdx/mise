@@ -290,9 +290,11 @@ pub(crate) fn strip_opts(s: &str) -> String {
 /// are left on disk, but a disabled backend must not participate in shorthand resolution
 /// (discussions/6021, discussions/12921).
 pub fn plugin_overrides_registry(short: &str) -> bool {
-    let Some(plugin_type) = install_state::get_plugin_type(short) else {
-        return false;
-    };
+    install_state::get_plugin_type(short)
+        .is_some_and(|plugin_type| plugin_type_overrides_registry(short, plugin_type))
+}
+
+fn plugin_type_overrides_registry(short: &str, plugin_type: PluginType) -> bool {
     let backend_type = match plugin_type {
         PluginType::Asdf => BackendType::Asdf,
         PluginType::Vfox => BackendType::Vfox,
@@ -759,6 +761,14 @@ impl BackendArg {
             return BackendType::Unknown;
         }
 
+        // The plugin may not be installed yet, or another of its name may be, but the
+        // project's entry says what it is.
+        if let Some(plugin_type) =
+            (project.as_ref()).and_then(|project| project.declared_plugin_type(&self.short))
+        {
+            return plugin_type_to_backend_type(&self.short, plugin_type);
+        }
+
         // Legacy install state may have a backend type without a full
         // identifier. Keep it as a fallback when `full()` was inconclusive.
         if !self.short.contains(':')
@@ -766,17 +776,16 @@ impl BackendArg {
         {
             return backend_type;
         }
-        // The plugin may not be installed yet, but a prefixed entry says what it is.
-        let configured = (project.as_ref()).and_then(|project| project.plugin_type(&self.short));
-        let has_source = configured.is_some()
-            || match &project {
-                Some(project) => project.plugin_url(&self.short).is_some(),
-                None => config::is_loaded() && Config::get_().get_repo_url(&self.short).is_some(),
-            };
+        let has_source = config::is_loaded() && {
+            let config = Config::get_();
+            match &project {
+                Some(_) => config.shorthands().contains_key(&self.short),
+                None => config.get_repo_url(&self.short).is_some(),
+            }
+        };
         if has_source {
-            let plugin_type = configured
-                .or_else(|| install_state::get_plugin_type(&self.short))
-                .unwrap_or(PluginType::Asdf);
+            let plugin_type =
+                install_state::get_plugin_type(&self.short).unwrap_or(PluginType::Asdf);
             return plugin_type_to_backend_type(&self.short, plugin_type);
         }
         BackendType::Unknown
@@ -917,7 +926,7 @@ impl BackendArg {
             return full;
         }
         if let Some(url) = self.plugin_url() {
-            return match install_state::get_plugin_type(short).unwrap_or(PluginType::Asdf) {
+            return match self.plugin_type(short).unwrap_or(PluginType::Asdf) {
                 PluginType::Asdf => format!("asdf:{url}"),
                 PluginType::Vfox => format!("vfox:{short}"),
                 PluginType::VfoxBackend => short.to_string(),
@@ -937,11 +946,15 @@ impl BackendArg {
             return install_state::with_request_credentials(short, backend);
         }
 
+        let overrides_registry = self
+            .plugin_type(short)
+            .is_some_and(|plugin_type| plugin_type_overrides_registry(short, plugin_type));
+
         // For non-explicit short-name tools that are not plugins, use registry's current
         // backend if available. This allows tools to automatically switch backends when
         // the registry changes (e.g., when a tool moves from one maintainer to another).
         if !self.resolution.explicit
-            && !plugin_overrides_registry(short)
+            && !overrides_registry
             && let Some(registry_full) = REGISTRY.get(short).and_then(|rt| {
                 rt.backends_for_version(self.registry_version.as_deref())
                     .first()
@@ -959,7 +972,7 @@ impl BackendArg {
         }
 
         if self.has_registry_version()
-            && !plugin_overrides_registry(short)
+            && !overrides_registry
             && self.registry_tool().is_some_and(|tool| {
                 tool.backends_for_version(self.registry_version.as_deref())
                     .is_empty()
@@ -970,14 +983,14 @@ impl BackendArg {
 
         if let Some(full) = &self.full {
             full.clone()
-        } else if let Some(full) = install_state::get_tool_full(short) {
+        } else if let Some(full) = self.installed_full(short) {
             full
         } else if let Some((plugin_name, _tool_name)) = short.split_once(':') {
             // Check if this is a plugin:tool format
             if BackendType::guess(short) != BackendType::Unknown {
                 // Handle built-in backends
                 short.to_string()
-            } else if let Some(pt) = install_state::get_plugin_type(plugin_name) {
+            } else if let Some(pt) = self.plugin_type(plugin_name) {
                 match pt {
                     PluginType::Asdf => {
                         // For asdf plugins, plugin:tool format is invalid
@@ -996,7 +1009,7 @@ impl BackendArg {
             } else {
                 short.to_string()
             }
-        } else if let Some(pt) = install_state::get_plugin_type(short) {
+        } else if let Some(pt) = self.plugin_type(short) {
             match pt {
                 PluginType::Asdf => format!("asdf:{short}"),
                 PluginType::Vfox => format!("vfox:{short}"),
@@ -1295,6 +1308,25 @@ impl BackendArg {
         Config::get_().aliased_backend(&short).map(str::to_string)
     }
 
+    /// The type of the plugin `name`: what this tool's project declares, before what is
+    /// installed or what the config of the directory mise runs in declares.
+    fn plugin_type(&self, name: &str) -> Option<PluginType> {
+        self.effective_project()
+            .and_then(|project| project.declared_plugin_type(name))
+            .or_else(|| install_state::get_plugin_type(name))
+    }
+
+    /// The backend that the installed tool or plugin `short` has.
+    fn installed_full(&self, short: &str) -> Option<String> {
+        let declared = self
+            .effective_project()
+            .and_then(|project| project.declared_plugin_type(short));
+        match declared {
+            Some(plugin_type) => install_state::get_tool_full_with_plugin(short, plugin_type),
+            None => install_state::get_tool_full(short),
+        }
+    }
+
     /// The source a `[plugins]` entry written as this tool's name has.
     fn plugin_url(&self) -> Option<String> {
         let short = unalias_backend(&self.short);
@@ -1316,7 +1348,11 @@ impl BackendArg {
         let mut there = here.clone();
         there.project = Some(Arc::clone(project));
         let [here, there] = [here, there].map(|ba| ba.with_registry_version(version).unwrap_or(ba));
-        if here.full() == there.full() && here.backend_type() == there.backend_type() {
+        // A bare `[tool_alias]` stands for a registry tool, whose name leaves out the options.
+        if here.full() == there.full()
+            && here.backend_type() == there.backend_type()
+            && here.backend_alias_opts() == there.backend_alias_opts()
+        {
             here
         } else {
             there

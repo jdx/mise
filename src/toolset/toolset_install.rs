@@ -366,6 +366,8 @@ impl Toolset {
                 } else {
                     &tvl.requests
                 };
+                // Those of a project with another backend are for that backend.
+                let candidates = candidates.iter().filter(|r| r.ba().project().is_none());
                 // If selection is ambiguous, preserve options already on the request.
                 if let Some(config_options) =
                     super::tool_request_set::configured_options_for_runtime_request(candidates, tr)
@@ -1003,10 +1005,8 @@ impl Toolset {
         let mpr = MultiProgressReport::get();
         let pre_resolve_backend = tr.backend()?;
         backend::ensure_backend_enabled(&pre_resolve_backend.get_type())?;
-        let mut resolve_options = opts.resolve_options.clone();
-        if should_refresh_remote_versions(config, tr, &pre_resolve_backend, &resolve_options) {
-            resolve_options.refresh_remote_versions = true;
-        }
+        let resolve_options =
+            install_resolve_options(config, tr, &pre_resolve_backend, &opts.resolve_options);
         let resolved = crate::ui::resolve_progress::scope(
             tool_progress.map(|p| p.reporter()),
             tr.resolve(config, &resolve_options),
@@ -1571,6 +1571,20 @@ fn should_refresh_remote_versions(
         }
         ToolRequest::Sub { orig_version, .. } => orig_version == "latest",
         ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => false,
+    }
+}
+
+/// `opts` as installing `tr` resolves it, which can take fetching its version list again.
+pub(crate) fn install_resolve_options(
+    config: &Config,
+    tr: &ToolRequest,
+    backend: &crate::backend::ABackend,
+    opts: &ResolveOptions,
+) -> ResolveOptions {
+    let refresh = should_refresh_remote_versions(config, tr, backend, opts);
+    ResolveOptions {
+        refresh_remote_versions: opts.refresh_remote_versions || refresh,
+        ..opts.clone()
     }
 }
 

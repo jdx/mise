@@ -18,7 +18,10 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
-use crate::toolset::{ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion};
+use crate::toolset::{
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
+    configured_options_for_runtime_request, install_resolve_options,
+};
 
 /// What two backends would share if both provided one version of a tool.
 pub enum SharedPlace {
@@ -111,6 +114,31 @@ fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
     (config.lockfile_creation_enabled() || path.exists()).then_some(path)
 }
 
+struct Resolver<'a> {
+    config: &'a Arc<Config>,
+    options: &'a ResolveOptions,
+    /// Whether the version is installed next, which can fetch the version list again.
+    installing: bool,
+}
+
+impl Resolver<'_> {
+    async fn resolve(&self, request: &ToolRequest) -> Option<ToolVersion> {
+        let options = match request.backend() {
+            Ok(backend) if self.installing => {
+                install_resolve_options(self.config, request, &backend, self.options)
+            }
+            _ => self.options.clone(),
+        };
+        match request.resolve(self.config, &options).await {
+            Ok(tv) => Some(tv),
+            Err(err) => {
+                debug!("comparing the backends of {request}: {err:#}");
+                None
+            }
+        }
+    }
+}
+
 struct Candidate {
     request: ToolRequest,
     /// Where a config asks for the tool, which for a version named on the command line
@@ -123,24 +151,12 @@ struct Candidate {
 }
 
 impl Candidate {
-    async fn new(
-        config: &Arc<Config>,
-        request: ToolRequest,
-        configured: ToolSource,
-        options: &ResolveOptions,
-    ) -> Self {
-        let tv = match request.resolve(config, options).await {
-            Ok(tv) => Some(tv),
-            Err(err) => {
-                debug!("comparing the backends of {request}: {err:#}");
-                None
-            }
-        };
+    async fn new(resolver: &Resolver<'_>, request: ToolRequest, configured: ToolSource) -> Self {
         Self {
-            lockfile: lockfile_of(config, &configured),
+            lockfile: lockfile_of(resolver.config, &configured),
             configured,
+            tv: resolver.resolve(&request).await,
             request,
-            tv,
         }
     }
 
@@ -186,9 +202,9 @@ impl MonorepoUnion {
     /// Whether a project gives a tool another backend than the config of the directory
     /// mise runs in does.
     pub fn has_other_backends(&self) -> bool {
-        self.tool_request_set
-            .tools
-            .values()
+        [&self.tool_request_set, &self.root_requests]
+            .into_iter()
+            .flat_map(|requests| requests.tools.values())
             .flatten()
             .any(|request| request.ba().project().is_some())
     }
@@ -212,28 +228,49 @@ impl MonorepoUnion {
 
     /// Give every request a backend that can provide it: where two backends would share
     /// an install directory or a lockfile entry, all but one of them give way, with a
-    /// warning. Plugins have to be installed first, since a version is compared as its
-    /// backend resolves it with `options`, which are those that installing it uses.
+    /// warning. Plugins have to be installed first, since a version is compared as
+    /// installing it with `options` resolves it.
     pub async fn settle_backends(
         &mut self,
         config: &Arc<Config>,
         options: &ResolveOptions,
     ) -> Result<()> {
+        self.settle_requests(config, options, true).await
+    }
+
+    /// [`Self::settle_backends`], where a command that is not `installing` keeps to the
+    /// version lists it has.
+    pub(super) async fn settle_requests(
+        &mut self,
+        config: &Arc<Config>,
+        options: &ResolveOptions,
+        installing: bool,
+    ) -> Result<()> {
         if !self.has_other_backends() {
             return Ok(());
         }
         let preference = BackendPreference::load(config).await?;
+        let resolver = Resolver {
+            config,
+            options,
+            installing,
+        };
         self.unsettled = Some(self.tool_request_set.clone());
-        for requests in self.tool_request_set.tools.values_mut() {
-            if requests.iter().all(|r| r.ba().project().is_none()) {
+        for (ba, requests) in &mut self.tool_request_set.tools {
+            // Installed with these, so they have a say, but nothing here asks for them.
+            let beside = (self.root_requests.tools.get(ba)).map_or(&[][..], Vec::as_slice);
+            let own = requests.len();
+            if (requests.iter().chain(beside)).all(|r| r.ba().project().is_none()) {
                 continue;
             }
             let mut candidates = vec![];
-            for request in requests.drain(..) {
+            for request in requests.drain(..).chain(beside.iter().cloned()) {
                 let source = request.source().clone();
-                candidates.push(Candidate::new(config, request, source, options).await);
+                candidates.push(Candidate::new(&resolver, request, source).await);
             }
-            push_unique(requests, settle(&preference, candidates));
+            let mut settled = settle(&resolver, &preference, candidates).await;
+            settled.truncate(own);
+            push_unique(requests, settled);
         }
         Ok(())
     }
@@ -250,6 +287,11 @@ impl MonorepoUnion {
             return Ok(requests);
         };
         let preference = BackendPreference::load(config).await?;
+        let resolver = Resolver {
+            config,
+            options,
+            installing: true,
+        };
         let mut named = vec![];
         for request in requests {
             let configured = configured.tools.get(request.ba());
@@ -262,20 +304,25 @@ impl MonorepoUnion {
             }
             let mut candidates: Vec<Candidate> = vec![];
             for asked in configured {
-                let request = match asked.ba().project() {
-                    Some(project) => request.clone().in_project(project),
-                    None => request.clone(),
-                };
+                let mut request = request.clone();
+                if let Some(project) = asked.ba().project() {
+                    request = request.in_project(project);
+                    let own = configured.iter().filter(|r| {
+                        (r.ba().project()).is_some_and(|other| Arc::ptr_eq(other, project))
+                    });
+                    if let Some(options) = configured_options_for_runtime_request(own, &request) {
+                        request.apply_config_options(options);
+                    }
+                }
                 if !candidates
                     .iter()
                     .any(|c| same_install(&c.request, &request))
                 {
-                    candidates.push(
-                        Candidate::new(config, request, asked.source().clone(), options).await,
-                    );
+                    let source = asked.source().clone();
+                    candidates.push(Candidate::new(&resolver, request, source).await);
                 }
             }
-            push_unique(&mut named, settle(&preference, candidates));
+            push_unique(&mut named, settle(&resolver, &preference, candidates).await);
         }
         Ok(named)
     }
@@ -290,11 +337,16 @@ fn push_unique(requests: &mut Vec<ToolRequest>, more: Vec<ToolRequest>) {
 }
 
 /// The requests of `candidates`, which are for one tool name, in their order.
-fn settle(preference: &BackendPreference, candidates: Vec<Candidate>) -> Vec<ToolRequest> {
+async fn settle(
+    resolver: &Resolver<'_>,
+    preference: &BackendPreference,
+    candidates: Vec<Candidate>,
+) -> Vec<ToolRequest> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].rank(preference));
     let mut kept: Vec<usize> = vec![];
-    let mut providers: Vec<Option<ToolRequest>> = vec![None; candidates.len()];
+    // What provides a candidate that gives way, and the version it does so at.
+    let mut providers: Vec<Option<(ToolRequest, String)>> = vec![None; candidates.len()];
     for i in order {
         let candidate = &candidates[i];
         let clash = kept.iter().find_map(|&other| {
@@ -303,7 +355,7 @@ fn settle(preference: &BackendPreference, candidates: Vec<Candidate>) -> Vec<Too
         });
         if let Some((used, shared)) = clash {
             candidate.warn(used, &shared);
-            providers[i] = Some(used.request.clone());
+            providers[i] = Some((used.request.clone(), used.version.clone()));
             continue;
         }
         kept.push(i);
@@ -315,15 +367,21 @@ fn settle(preference: &BackendPreference, candidates: Vec<Candidate>) -> Vec<Too
         {
             let shared = SharedPlace::Lockfile(path.clone());
             candidate.warn(tv, &shared);
-            providers[i] = Some(tv.request.clone());
+            providers[i] = Some((tv.request.clone(), tv.version.clone()));
         }
     }
-    candidates
-        .into_iter()
-        .zip(providers)
-        .map(|(candidate, provider)| match provider {
-            Some(provider) => candidate.request.provided_by(&provider),
-            None => candidate.request,
-        })
-        .collect()
+    let mut requests = vec![];
+    for (candidate, provider) in candidates.into_iter().zip(providers) {
+        let Some((provider, version)) = provider else {
+            requests.push(candidate.request);
+            continue;
+        };
+        let request = candidate.request.provided_by(&provider);
+        // `latest` or a prefix can be another version of the other backend.
+        requests.push(match resolver.resolve(&request).await {
+            Some(tv) if tv.version == version => request,
+            _ => request.at_version(&version),
+        });
+    }
+    requests
 }

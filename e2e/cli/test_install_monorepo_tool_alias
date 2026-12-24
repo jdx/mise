@@ -79,6 +79,15 @@ reset_installs
 assert_succeed "mise install --monorepo"
 assert_kits "one 1.0.0 salt" "two 1.0.0 lime"
 cp ../root.toml mise.toml
+# which a version named on the command line gets as well, and no other project's does. The
+# files show what this install did, as running the tool would install it again.
+kits="find $MISE_DATA_DIR/installs -path '*/bin/kit' -exec tail -n 1 {} + | grep -o 'echo .*' | sort"
+for version in 1.0.0 2.0.0; do
+  reset_installs
+  assert_succeed "mise install --monorepo kit@$version"
+  assert "$kits" "echo one $version
+echo two $version lime"
+done
 
 echo "=== each project's lockfile records its own backend ==="
 printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml

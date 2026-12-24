@@ -88,6 +88,15 @@ impl ProjectTools {
         PluginType::configured(&self.plugins, name)
     }
 
+    /// The type of the plugin `name` that `[plugins]` declares, with or without a type
+    /// prefix, as loading this project's config would register it.
+    pub(super) fn declared_plugin_type(&self, name: &str) -> Option<PluginType> {
+        self.plugins
+            .iter()
+            .find(|(key, _)| PluginType::plugin_entry_name(key) == name)
+            .map(|(key, url)| PluginType::from_plugin_entry(key, url).0)
+    }
+
     /// Run `f` with every tool resolved as this project resolves it. Building a tool
     /// request layers the options of its alias and of its backend, so they have to come
     /// from the project before a request exists to carry it.

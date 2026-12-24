@@ -445,14 +445,16 @@ fn apply_config_options_to_runtime_request(
 /// Multiple supported exact matches or unmatched requests are ambiguous, so
 /// none of their options are applied arbitrarily. A prior environment override
 /// is only a safe source for the same selector, not a tool-wide default.
-pub(crate) fn configured_options_for_runtime_request(
-    configured: &[ToolRequest],
+pub(crate) fn configured_options_for_runtime_request<'a>(
+    configured: impl IntoIterator<Item = &'a ToolRequest>,
     runtime: &ToolRequest,
 ) -> Option<crate::toolset::ToolVersionOptions> {
     let runtime_version = runtime.version();
+    let configured = configured.into_iter().collect_vec();
     let supported = || {
         configured
             .iter()
+            .copied()
             .filter(|request| request.is_os_supported())
     };
     supported()

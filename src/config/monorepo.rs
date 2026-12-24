@@ -511,9 +511,9 @@ impl Config {
 
     /// The requests of [`Self::monorepo_union`], with the backends installing uses.
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
-        let mut union = self.monorepo_union().await?;
+        let mut union = self.monorepo_union_to_settle().await?;
         union
-            .settle_backends(self, &ResolveOptions::without_lockfile_warnings())
+            .settle_requests(self, &ResolveOptions::without_lockfile_warnings(), false)
             .await?;
         Ok(union.tool_request_set)
     }
@@ -534,6 +534,13 @@ impl Config {
 
     pub async fn monorepo_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
         self.monorepo_union_with_root_toolset(RootToolset::Omit)
+            .await
+    }
+
+    /// [`Self::monorepo_union`], for [`MonorepoUnion::settle_backends`] to give the same
+    /// backends as those of [`Self::monorepo_install_union`].
+    pub async fn monorepo_union_to_settle(self: &Arc<Self>) -> Result<MonorepoUnion> {
+        self.monorepo_union_with_root_toolset(RootToolset::Beside)
             .await
     }
 
@@ -569,6 +576,7 @@ impl Config {
             .collect_vec();
 
         let mut union = ToolRequestSet::new();
+        let mut root_requests = ToolRequestSet::new();
         // The union is not ordered by precedence (declared roots are appended
         // after global config), so `[plugins]` is merged one hierarchy at a
         // time: what a root adds replaces what this config already has.
@@ -603,7 +611,7 @@ impl Config {
             // hierarchy so its requests stay live. Load it from the root
             // itself so the result does not depend on where mise runs.
             let (root_cfg, root_config_files) = match (root_toolset, self.monorepo_root()) {
-                (RootToolset::FromRoot, Some(root)) => {
+                (RootToolset::FromRoot | RootToolset::Beside, Some(root)) => {
                     let files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
                     // Rendered with the root's own vars and env, not the
                     // current project's.
@@ -614,7 +622,8 @@ impl Config {
                 }
                 _ => (self.clone(), base_config_files),
             };
-            for (path, cf) in &root_config_files {
+            let beside = root_toolset == RootToolset::Beside;
+            for (path, cf) in root_config_files.iter().filter(|_| !beside) {
                 config_files
                     .entry(path.clone())
                     .or_insert_with(|| cf.clone());
@@ -631,7 +640,12 @@ impl Config {
                 .without_runtime_args()
                 .build(&root_cfg)
                 .await?;
-            extend_monorepo_tool_request_set(&mut union, &root_trs);
+            let into = if beside {
+                &mut root_requests
+            } else {
+                &mut union
+            };
+            extend_monorepo_tool_request_set(into, &root_trs);
         }
 
         // No config root replaces an entry of a global override file, or of the
@@ -652,6 +666,7 @@ impl Config {
             tool_request_set: union,
             repo_urls,
             projects,
+            root_requests,
             unsettled: None,
         })
     }
@@ -667,6 +682,8 @@ enum RootToolset {
     Invocation,
     /// The monorepo root's own hierarchy, independent of the current directory.
     FromRoot,
+    /// As `FromRoot`, but in [`MonorepoUnion::root_requests`].
+    Beside,
 }
 
 pub struct MonorepoUnion {
@@ -675,6 +692,9 @@ pub struct MonorepoUnion {
     pub repo_urls: HashMap<String, String>,
     /// The aliases and plugins of each project whose requests these are.
     projects: Vec<Arc<ProjectTools>>,
+    /// The root directory's own requests, where `tool_request_set` leaves them out:
+    /// installing everything includes them, so they take part in settling.
+    root_requests: ToolRequestSet,
     /// The requests as the projects make them, once [`Self::settle_backends`] changed
     /// `tool_request_set`.
     unsettled: Option<ToolRequestSet>,
