@@ -2,10 +2,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::Config;
 use crate::plugins::PluginType;
 
 /// What a project's config says about where a short tool name comes from.
@@ -14,15 +14,27 @@ use crate::plugins::PluginType;
 /// config of the directory mise runs in. `mise install --monorepo` also installs the
 /// tools of other projects, which can give the same name another backend, so those
 /// carry the entries of their own project.
-#[derive(Debug, Default)]
 pub struct ProjectTools {
     root: PathBuf,
     /// The backend of each `[tool_alias]`.
     aliases: HashMap<String, String>,
     /// `[plugins]`, keyed as written.
     plugins: HashMap<String, String>,
-    /// The project's config files, which say where its lockfiles are.
-    config: Option<Arc<Config>>,
+    locked_backend: LockedBackend,
+}
+
+/// The backend that a project's lockfiles keep a tool on, given its short name and the
+/// version asked for.
+pub(crate) type LockedBackend = Box<dyn Fn(&str, Option<&str>) -> Option<String> + Send + Sync>;
+
+impl fmt::Debug for ProjectTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectTools")
+            .field("root", &self.root)
+            .field("aliases", &self.aliases)
+            .field("plugins", &self.plugins)
+            .finish_non_exhaustive()
+    }
 }
 
 thread_local! {
@@ -43,13 +55,13 @@ impl ProjectTools {
         root: PathBuf,
         aliases: HashMap<String, String>,
         plugins: HashMap<String, String>,
-        config: Option<Arc<Config>>,
+        locked_backend: LockedBackend,
     ) -> Self {
         Self {
             root,
             aliases,
             plugins,
-            config,
+            locked_backend,
         }
     }
 
@@ -61,9 +73,9 @@ impl ProjectTools {
         self.aliases.get(short).map(String::as_str)
     }
 
-    /// The config whose lockfiles hold this project's tools.
-    pub(super) fn lockfile_config(&self) -> Option<&Arc<Config>> {
-        self.config.as_ref()
+    /// The backend that this project's lockfiles keep `short` on.
+    pub(super) fn locked_backend(&self, short: &str, version: Option<&str>) -> Option<String> {
+        (self.locked_backend)(short, version)
     }
 
     /// The `[plugins]` entry written as `short`, without a type prefix.
@@ -102,7 +114,7 @@ mod tests {
                 root.into(),
                 Default::default(),
                 Default::default(),
-                None,
+                Box::new(|_, _| None),
             ))
         };
         let root = || ProjectTools::current().map(|project| project.root().to_path_buf());

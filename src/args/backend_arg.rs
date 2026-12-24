@@ -673,11 +673,7 @@ impl BackendArg {
             return None;
         }
         let short = unalias_backend(&self.short);
-        let locked = lockfile::get_locked_backend_for_version(
-            self.lockfile_config().as_ref()?,
-            &short,
-            self.registry_version.as_deref(),
-        )?;
+        let locked = self.locked_backend(&short)?;
         backend::removed_backend_error(&locked)?;
         let msg = backend::removed_backend_error(&self.full())?;
         Some(format!(
@@ -929,21 +925,16 @@ impl BackendArg {
             };
         }
 
-        if let Some(config) = self.lockfile_config() {
-            // A locked backend stays in use when the registry moves the tool to
-            // another one, so re-resolving a version (`mise lock --bump`,
-            // `mise upgrade`) cannot silently change where it installs from.
-            // `mise backends switch` adopts the registry's backend. With
-            // version-dependent registry backends, the lock only holds for
-            // versions its backend can serve.
-            if let Some(backend) = lockfile::get_locked_backend_for_version(
-                &config,
-                short,
-                self.registry_version.as_deref(),
-            ) && self.locked_backend_serves_registry_version(&backend)
-            {
-                return install_state::with_request_credentials(short, backend);
-            }
+        // A locked backend stays in use when the registry moves the tool to
+        // another one, so re-resolving a version (`mise lock --bump`,
+        // `mise upgrade`) cannot silently change where it installs from.
+        // `mise backends switch` adopts the registry's backend. With
+        // version-dependent registry backends, the lock only holds for
+        // versions its backend can serve.
+        if let Some(backend) = self.locked_backend(short)
+            && self.locked_backend_serves_registry_version(&backend)
+        {
+            return install_state::with_request_credentials(short, backend);
         }
 
         // For non-explicit short-name tools that are not plugins, use registry's current
@@ -1280,12 +1271,16 @@ impl BackendArg {
         self.project.clone().or_else(ProjectTools::current)
     }
 
-    /// The config whose lockfiles say which backend this tool stays on.
-    fn lockfile_config(&self) -> Option<Arc<Config>> {
-        match self.effective_project() {
-            Some(project) => project.lockfile_config().cloned(),
-            None => config::is_loaded().then(Config::get_),
+    /// The backend that the lockfiles keep this tool on, whose name is `short`.
+    fn locked_backend(&self, short: &str) -> Option<String> {
+        let version = self.registry_version.as_deref();
+        if let Some(project) = self.effective_project() {
+            return project.locked_backend(short, version);
         }
+        if !config::is_loaded() {
+            return None;
+        }
+        lockfile::get_locked_backend_for_version(&Config::get_(), short, version)
     }
 
     /// The backend a `[tool_alias]` gives this tool.
