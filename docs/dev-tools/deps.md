@@ -542,6 +542,10 @@ the flag, each package manager keeps its own defaults.
   source is unverifiable or publication data is missing, mise keeps the
   previous Cargo.lock and reports the error. Existing pins can stay in place.
 
+`cargo update` can switch a crate between versions that are already locked
+without updating any package. If Cargo still accepts the old Cargo.lock, mise
+keeps it, so such a run opens no pull request.
+
 Run this at the workspace root. A member's old lockfile can still exist
 even when the package manager would update the parent's lockfile. mise
 checks the workspace before each update and refuses that case. For uv,
