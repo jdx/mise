@@ -5,6 +5,7 @@ mod build;
 mod builder_fixture;
 mod cache;
 pub(crate) mod develop;
+mod evaluations;
 mod fetches;
 mod generation;
 #[cfg(target_os = "linux")]
@@ -598,8 +599,10 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "the flake input cache must be outside the project"
         );
         let cache = cache::Cache::new(cache_dir)?;
-        let inputs = inputs::fetch(&root, &cache, Settings::get().offline())
-            .wrap_err("verifying locked flake inputs")?;
+        let verify_inputs = || {
+            inputs::fetch(&root, &cache, Settings::get().offline())
+                .wrap_err("verifying locked flake inputs")
+        };
         // Sources the evaluated code locks itself (fetchTarball, fetchTree),
         // as pure Nix allows. Unlocked fetches stay refused. The same trees
         // are planned with any local build of this selection.
@@ -614,6 +617,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         };
         let resolved = if let Some(grants) = grants {
             let offline = Settings::get().offline();
+            let inputs = verify_inputs()?;
             Selection::Git(root.resolve_with_sources_trusted_with_fetches(
                 &inputs,
                 system,
@@ -639,32 +643,47 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 },
             )?)
         } else {
-            #[cfg(target_os = "linux")]
-            let resolved = root.resolve_with_imports_trusted_with_fetches(
-                &inputs,
-                system,
-                selection,
-                (&[], &fetched),
-                |producer| {
-                    imports::realize(
-                        &project.root,
-                        &root,
-                        &build_import,
-                        producer,
-                        (None, &fetched),
-                    )
-                },
-            )?;
-            #[cfg(not(target_os = "linux"))]
-            let resolved =
-                root.resolve_installable_with_fetches(&inputs, system, selection, &fetched)?;
+            let evaluate = || {
+                let inputs = verify_inputs()?;
+                #[cfg(target_os = "linux")]
+                let traced = root.resolve_with_imports_traced(
+                    &inputs,
+                    system,
+                    selection,
+                    &fetched,
+                    |producer| {
+                        imports::realize(
+                            &project.root,
+                            &root,
+                            &build_import,
+                            producer,
+                            (None, &fetched),
+                        )
+                    },
+                )?;
+                #[cfg(not(target_os = "linux"))]
+                let traced =
+                    root.resolve_installable_traced(&inputs, system, selection, Some(&fetched))?;
+                Ok(traced)
+            };
+            let resolved = if build_import.is_empty() {
+                evaluations::resolve(
+                    &project.root,
+                    &root,
+                    (system, selection),
+                    downloads,
+                    evaluate,
+                )?
+            } else {
+                // The approvals are for this run only.
+                evaluate()?.into_resolved()
+            };
             Selection::Plain(resolved)
         };
         let ignored = &resolved.resolved().ignored_nix_config;
         if !ignored.is_empty() {
             warn!("Ignored untrusted flake settings {}", ignored.join(", "));
         }
-        drop(inputs);
         finish(resolved, system, &project, &root, &fetched, approvals)
     })
     .await?

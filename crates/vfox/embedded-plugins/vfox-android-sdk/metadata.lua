@@ -16,6 +16,8 @@ PLUGIN.description = "Android SDK Command-line Tools"
 --- !!! OPTIONAL !!!
 --- minimum compatible vfox version
 PLUGIN.minRuntimeVersion = "0.3.0"
+--- sdkmanager runs on Java, so install it first when the config has it
+PLUGIN.depends = { "java" }
 --- Some things that need user to be attention!
 PLUGIN.notes = {
     "Requires Java 11+ to be installed",
