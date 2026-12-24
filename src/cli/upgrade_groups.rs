@@ -87,10 +87,10 @@ impl Declared {
     }
 
     /// Without groups in the table, or without the table, gives the project
-    /// mise's own.
-    async fn or_built_in(mut self) -> Result<Self> {
+    /// mise's own. `globs` are the groups the run is for, or none for all.
+    async fn or_built_in(mut self, globs: &[String]) -> Result<Self> {
         if self.has_groups() {
-            self.check_cargo().await?;
+            self.check_cargo(globs).await?;
             return Ok(self);
         }
         self.built_in = true;
@@ -133,21 +133,34 @@ impl Declared {
             let name = group_name(&found.provider, &self.config.groups);
             self.config.groups.insert(name, group);
         }
-        self.check_cargo().await?;
+        self.check_cargo(globs).await?;
         Ok(self)
     }
 
     /// Lets the cargo group update without mise's own wait when the project's
     /// Cargo cannot hold a release back. Only a run in the project's directory
     /// looks, as config in another one can choose another Cargo.
-    async fn check_cargo(&mut self) -> Result<()> {
-        if !self.default_age || canonical(&std::env::current_dir()?) != canonical(&self.root) {
+    async fn check_cargo(&mut self, globs: &[String]) -> Result<()> {
+        if !self.default_age
+            || Settings::safe_mode()
+            || canonical(&std::env::current_dir()?) != canonical(&self.root)
+        {
             return Ok(());
         }
-        let mut groups = self.config.groups.values_mut();
-        let Some(group) = groups.find(|group| group.providers.contains_key("cargo")) else {
+        let mut groups = self.config.groups.iter_mut();
+        let Some((name, group)) = groups.find(|(_, group)| group.providers.contains_key("cargo"))
+        else {
             return Ok(());
         };
+        // Cargo is the project's to choose, so it runs only for its own group.
+        let mut takes = globs.iter().flat_map(|list| split_globs(list));
+        let takes = globs.is_empty()
+            || takes.any(|glob| {
+                Glob::new(&glob).is_ok_and(|glob| glob.compile_matcher().is_match(name))
+            });
+        if !takes {
+            return Ok(());
+        }
         if let Some(version) = deps_upgrade::group::cargo_without_age(&self.root).await? {
             warn!(
                 "{version} cannot hold back new releases, so the cargo group updates to ones less than {RELEASE_AGE} old; Cargo 1.97 or newer can"
@@ -809,7 +822,7 @@ async fn run_groups(
         built_in,
         default_age,
         inherited,
-    } = declared.or_built_in().await?;
+    } = declared.or_built_in(&args.groups).await?;
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
         if !name_pattern.is_match(name) {

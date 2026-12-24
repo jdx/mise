@@ -203,6 +203,12 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     let lockfiles = config.config_files.keys();
     let lockfiles = lockfiles
         .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+        // An install moves these into the monorepo's lockfile.
+        .chain(
+            crate::lockfile::monorepo_lockfile_migration_paths(config)
+                .into_iter()
+                .flat_map(|(from, to)| [from, to]),
+        )
         .collect();
     let sidecars = sidecar_dirs(&lockfiles);
     let saved = SavedFiles::read(lockfiles, sidecars)?;

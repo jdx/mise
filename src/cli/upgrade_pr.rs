@@ -2580,7 +2580,7 @@ pub(super) async fn uses_workflow_token() -> bool {
         repo.comments_as(Some(&bot)).await
     };
     ask().await.unwrap_or_else(|err| {
-        debug!("could not tell whose token this is: {err:#}");
+        warn!("could not tell whether this is the workflow's own token: {err:#}");
         false
     })
 }

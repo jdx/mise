@@ -1228,6 +1228,11 @@ pub fn project_skill_names(config: &Config) -> BTreeMap<PathBuf, BTreeSet<String
                 true => spelled_project(path),
                 false => config_root(path),
             };
+            // `.config/mise/mise.toml` is its own root, in the project's.
+            let dir = match dir.ends_with(".config/mise") {
+                true => dir.ancestors().nth(2).unwrap_or(&dir).to_path_buf(),
+                false => dir,
+            };
             let declared = names.entry(dir).or_default();
             declared.extend(skills.into_keys());
         }
