@@ -280,17 +280,25 @@ fn is_unchanged(old: &InlineTable, key: &str, new: &Value) -> bool {
     old.get(key).is_some_and(|old| same_value(old, new))
 }
 
-/// Move each variable of `fresh.install_env` that the file spells as a flat
-/// `"install_env.NAME"` key to that key, so the entry keeps its spelling.
+/// Give each variable of `fresh.install_env` that the file spells as a flat
+/// `"install_env.NAME"` key that spelling too. It stays in the nested table only
+/// when the file has it there as well: either spelling can be the one mise reads,
+/// so both get the value.
 fn keep_flat_install_env(entry: &InlineTable, fresh: &mut InlineTable) {
     let Some(Value::InlineTable(mut env)) = fresh.remove("install_env") else {
         return;
     };
+    let nested = entry.get("install_env").and_then(Value::as_inline_table);
     for (key, _) in entry.iter() {
-        if let Some(value) = key
-            .strip_prefix("install_env.")
-            .and_then(|name| env.remove(name))
-        {
+        let Some(name) = key.strip_prefix("install_env.") else {
+            continue;
+        };
+        let value = if nested.is_some_and(|nested| nested.contains_key(name)) {
+            env.get(name).cloned()
+        } else {
+            env.remove(name)
+        };
+        if let Some(value) = value {
             fresh.insert(key, value);
         }
     }
@@ -414,7 +422,13 @@ fn insert_inline_value_preserving_decor(table: &mut InlineTable, key: &str, mut 
 }
 
 fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionOptions) {
-    // a variable the table spells as a flat `"install_env.NAME"` key stays one
+    // a variable the table spells as a flat `"install_env.NAME"` key stays one, and is
+    // written to the nested table too only when it is already there
+    let in_nested: Vec<String> = table
+        .get("install_env")
+        .and_then(Item::as_table_like)
+        .map(|env| env.iter().map(|(name, _)| name.to_string()).collect())
+        .unwrap_or_default();
     let mut nested = options.install_env.clone();
     nested.retain(|name, env_value| {
         let flat = format!("install_env.{name}");
@@ -425,7 +439,7 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
         if !same_item(item, &new) {
             insert_table_item_preserving_decor(table, &flat, Item::Value(new));
         }
-        false
+        in_nested.contains(name)
     });
     if nested.is_empty() {
         return;

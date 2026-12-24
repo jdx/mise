@@ -1447,3 +1447,46 @@ async fn test_replace_versions_takes_array_options_from_the_effective_entry() {
     assert!(dump.contains("linux") && !dump.contains("macos"), "{dump}");
     file::remove_file(&p).unwrap();
 }
+
+#[tokio::test]
+async fn test_replace_versions_writes_both_spellings_of_an_install_env_variable() {
+    let _config = Config::get().await.unwrap();
+    for (file_name, input) in [
+        (
+            ".both-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "old", install_env = { FOO = "old" } }
+            "#},
+        ),
+        (
+            ".both-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "old"
+
+                [tools.dummy.install_env]
+                FOO = "old"
+            "#},
+        ),
+    ] {
+        let p = CWD.as_ref().unwrap().join(file_name);
+        file::write(&p, input).unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let mut options = ToolVersionOptions::default();
+        options
+            .install_env
+            .insert("FOO".to_string(), EnvValue::from("new"));
+        let request = ToolRequest::new_with_options(
+            Arc::new("dummy".into()),
+            "1.0.0",
+            options,
+            ToolSource::Argument,
+        )
+        .unwrap();
+        cf.replace_versions(&"dummy".into(), vec![request]).unwrap();
+        assert_eq!(cf.dump().unwrap(), input.replace("\"old\"", "\"new\""));
+        file::remove_file(&p).unwrap();
+    }
+}
