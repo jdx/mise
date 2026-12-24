@@ -223,7 +223,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -350,7 +349,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -361,7 +360,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2328,7 +2327,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3244,7 +3243,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3583,7 +3582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4600,7 +4599,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -5696,7 +5695,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -6284,8 +6283,7 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 [[package]]
 name = "jdix-brew"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6755e1fef5c0b98f1aeaf980bb8ecd61f591d568b32b6b51c021eda31d411bfb"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "flate2",
  "hex",
@@ -6302,8 +6300,7 @@ dependencies = [
 [[package]]
 name = "jdix-conda"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d8928e5b4e4106a6ff368663105c125f822ec7310cb46d7984d75e2c85dab8f"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "bzip2",
  "hex",
@@ -6323,8 +6320,7 @@ dependencies = [
 [[package]]
 name = "jdix-core"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae36660287be203766f2d63f58f2817402d9a69ecc29dea0b3f50cc3147d75f5"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "http",
  "rustix 1.1.6",
@@ -6334,8 +6330,7 @@ dependencies = [
 [[package]]
 name = "jdix-env"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a27db490fb03e9eac49acb00c7c28379d15243a20607e7d8d1543d5dc73aa034"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "jdix-core",
 ]
@@ -6343,8 +6338,7 @@ dependencies = [
 [[package]]
 name = "jdix-index"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da729f775225a20bc465bf7fc980714a39039ac1c15dff60b57bb3ab58d46a1"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6358,8 +6352,7 @@ dependencies = [
 [[package]]
 name = "jdix-lib"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d6cb21f8c853d8434a983beeb815cf6e915b0ee691894894c9b95d4b341b42"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-brew",
@@ -6380,8 +6373,7 @@ dependencies = [
 [[package]]
 name = "jdix-nix-build"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c9f20ddf66d644133baa19d8e6af6f5c5acdb24b681d07f32c6650e5606c841"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6396,6 +6388,7 @@ dependencies = [
  "jdix-store",
  "md-5",
  "memchr",
+ "nix 0.32.0",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -6410,8 +6403,7 @@ dependencies = [
 [[package]]
 name = "jdix-nix-eval"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0954108886d76ad5db27ebf11550d18883f94ad18cdd92a1246497927c9bfcd1"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6428,9 +6420,9 @@ dependencies = [
 [[package]]
 name = "jdix-nix-runtime"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab650bf00e74c4eea9c397759bfac162010609214f19bd0afb42e5c6fe8e8220"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
+ "agent-bridle-fdguard",
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
  "serde_json",
@@ -6442,8 +6434,7 @@ dependencies = [
 [[package]]
 name = "jdix-relocate"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17c620f39375b152474894da02250f60590328d6632d8860bf8893ec44e2c2e7"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -6462,8 +6453,7 @@ dependencies = [
 [[package]]
 name = "jdix-store"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd795ab9ab15823d08cd7f78e1bc48da30460bddd2440899e3213b6f547894dc"
+source = "git+https://github.com/jdx/jdix?rev=5bfe4047bfc3ec784ec883a292cfe72abbc412ed#5bfe4047bfc3ec784ec883a292cfe72abbc412ed"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
@@ -6776,7 +6766,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
 dependencies = [
  "scopeguard",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6820,7 +6810,7 @@ version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8260,7 +8250,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8565,7 +8555,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -9535,7 +9525,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10231,7 +10221,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -10665,7 +10655,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10722,7 +10712,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10953,7 +10943,7 @@ checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
 dependencies = [
  "fastrand",
  "tempfile",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11389,7 +11379,7 @@ version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
- "errno 0.2.8",
+ "errno 0.3.15",
  "libc",
 ]
 
@@ -11834,7 +11824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11936,7 +11926,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12230,10 +12220,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12307,7 +12297,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13272,7 +13262,7 @@ dependencies = [
  "cc",
  "libc",
  "same-file",
- "windows-sys 0.60.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -13447,7 +13437,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13961,7 +13951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14359,13 +14349,13 @@ dependencies = [
  "libc",
  "lzma-rust2 0.25.0",
  "memchr",
- "nix 0.31.4",
+ "nix 0.30.1",
  "pbkdf2 0.13.0",
  "ppmd-rust",
  "sha1 0.11.0",
  "time",
  "typed-path",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
  "zstd",
