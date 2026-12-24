@@ -612,7 +612,7 @@ impl PIPXBackend {
         // Compare the indexes, as one can be written as more than one URL.
         let same_index = Self::registry_url_or_global(own.as_deref())
             .and_then(|own| self.root_registry(tv, &own))
-            .and_then(|root| Ok(uv_index_url(&root)? == uv_index_url(&listed)?))
+            .and_then(|root| is_same_index(&root, &listed))
             .unwrap_or(false);
         if !same_index {
             debug!(
@@ -1388,6 +1388,19 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
         url.set_path(&format!("{path}/simple/"));
     }
     Ok(url.into())
+}
+
+/// Whether two registry URLs name one index: the same simple index, whatever login
+/// either URL carries.
+fn is_same_index(a: &str, b: &str) -> Result<bool> {
+    let index = |registry: &str| -> Result<url::Url> {
+        let mut url = url::Url::parse(&uv_index_url(registry)?)?;
+        // Neither call fails for a URL with a host, which `uv_index_url` returned.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        Ok(url)
+    };
+    Ok(index(a)? == index(b)?)
 }
 
 /// Whether a registry URL names the JSON API: its path ends in `/json`, whatever trailing
