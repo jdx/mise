@@ -1020,8 +1020,19 @@ impl Install {
         // After the rebuild: a local skill may be one that a postinstall hook
         // writes, reached through a runtime symlink
         let settled = async {
+            // The project's own hook ran after the config was last read, and may
+            // have changed what it declares
+            if hooks::may_run(&install_config, Hooks::Postinstall).await {
+                install_config = Config::reset().await?;
+            }
             let config = self.effective_config(&install_config, None).await?;
             let usable = skills.settle_local(&config, self.monorepo)?;
+            if !usable.is_empty() {
+                // The sync takes the toolset cached here. One that cannot be
+                // resolved is for the sync to report.
+                let quiet = ResolveOptions::without_lockfile_warnings();
+                let _ = install_config.get_toolset_with_opts(&quiet).await;
+            }
             crate::skills::auto_sync_local_skills(&install_config, &usable).await;
             Ok(())
         }

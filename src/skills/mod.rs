@@ -685,7 +685,13 @@ async fn auto_sync_into(
         }
         let mut found = skills_for(target, skills.found);
         if let Some(dirs) = only {
-            found.retain(|skill| skill.local && dirs.contains(&skill.path));
+            // The first skill of a name is the one to link, so where that is not
+            // among these, no later one takes its place.
+            let mut first = BTreeMap::new();
+            found.retain(|skill| {
+                let settled = skill.local && dirs.contains(&skill.path);
+                *first.entry(skill.name.clone()).or_insert(settled) && settled
+            });
         }
         let prune = prune && only.is_none();
         if found.is_empty() && !prune {

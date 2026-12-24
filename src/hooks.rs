@@ -400,6 +400,13 @@ async fn has_hook(config: &Arc<Config>, hook: Hooks) -> bool {
     }
 }
 
+/// Whether a loaded config defines a `hook` hook and hooks are not turned off.
+pub async fn may_run(config: &Arc<Config>, hook: Hooks) -> bool {
+    let settings = Settings::get();
+    let off = Settings::no_hooks() || settings.no_hooks.unwrap_or(false) || settings.safe;
+    !off && has_hook(config, hook).await
+}
+
 /// The tools of an install hook's environment: the ones the config selects, with the
 /// versions in `batch` in place of theirs. `batch` holds only what the command installs, so
 /// on its own `mise install caddy` would leave the project's other tools off the PATH of a
@@ -410,10 +417,7 @@ pub(crate) async fn toolset_for_install_hooks(
     hook: Hooks,
     batch: &Toolset,
 ) -> Option<Toolset> {
-    if Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) || Settings::get().safe {
-        return None;
-    }
-    if !has_hook(config, hook).await {
+    if !may_run(config, hook).await {
         return None;
     }
     let mut ts = config_toolset_for_hooks(config, hook).await;

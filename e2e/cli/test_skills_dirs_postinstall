@@ -137,6 +137,35 @@ EOF
 assert_succeed "mise install"
 assert "cat .agents/skills/moved/SKILL.md" "# new"
 
+# So may the project's own hook, which runs later, whether or not a tool was
+# installed. The old directory is still there, to be linked first.
+moved_by_project_hook() {
+  rm -rf .agents generated
+  mkdir -p generated/old
+  echo "# old" >generated/old/SKILL.md
+  cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|path:generated/old|path:generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+}
+mise uninstall dummy --all
+moved_by_project_hook
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+moved_by_project_hook
+assert_contains "mise install 2>&1" "all tools are installed"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+moved_by_project_hook
+rm -r generated/old
+assert_succeed "mise install"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+
 # A package that a hook installs has its skills linked too. One that is still not
 # installed afterwards fails nothing.
 rm -rf .agents generated
