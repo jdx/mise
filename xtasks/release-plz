@@ -775,5 +775,5 @@ fi
 if [[ "$(gh pr list --head release --state open)" == "" ]]; then
 	gh pr create --title "chore: release $version" --body "$PR_BODY" --label "release" --head release
 else
-	gh pr edit release --title "chore: release $version" --body "$PR_BODY"
+	gh pr edit release --title "chore: release $version" --body "$PR_BODY" --add-label "release"
 fi
