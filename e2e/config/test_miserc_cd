@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+
+# `-C`, `--cd` and `MISE_CD` read the `.miserc.toml` files of the directory they
+# name, as a run started there would.
+
+mkdir -p project elsewhere
+cat >project/mise.toml <<'EOF_CONFIG'
+[env]
+FROM = "default"
+
+[tasks.show]
+run = 'echo "from=$FROM args=$*"'
+raw_args = true
+EOF_CONFIG
+cat >project/mise.picked.toml <<'EOF_CONFIG'
+[env]
+FROM = "picked"
+EOF_CONFIG
+echo 'env = ["picked"]' >project/.miserc.toml
+# the directory mise starts in must not decide
+echo 'env = ["other"]' >elsewhere/.miserc.toml
+export MISE_TRUSTED_CONFIG_PATHS="$PWD/project"
+
+cd elsewhere || exit 1
+
+assert "mise -C ../project env -s bash | grep FROM" "export FROM=picked"
+assert "mise -C../project env -s bash | grep FROM" "export FROM=picked"
+assert "mise --cd=../project env -s bash | grep FROM" "export FROM=picked"
+assert "mise env --cd ../project -s bash | grep FROM" "export FROM=picked"
+assert "MISE_CD=../project mise env -s bash | grep FROM" "export FROM=picked"
+assert_contains "mise -C ../project run show" "from=picked"
+assert_contains "mise run -C ../project show" "from=picked"
+assert_contains "mise -C ../project show" "from=picked"
+
+# a `~` that the shell did not expand is a directory name, not the home directory
+cp -R ../project './~'
+echo 'env = ["other"]' >'./~/.miserc.toml'
+printf '[env]\nFROM = "literal"\n' >'./~/mise.other.toml'
+assert "MISE_TRUSTED_CONFIG_PATHS=\"\$PWD/~\" MISE_CD='~' mise env -s bash | grep FROM" "export FROM=literal"
+
+# a task's own `-C` belongs to the task
+cd ../project || exit 1
+assert_contains "mise run show -C ../elsewhere" "from=picked args= -C ../elsewhere"
+assert_contains "mise show -C ../elsewhere" "from=picked args= -C ../elsewhere"
+
+# a `ceiling_paths` set there stops config discovery below the parent's config
+cd .. || exit 1
+printf '[env]\nOUTER = "leaked"\n' >mise.toml
+echo 'ceiling_paths = ["{{ config_root | dirname }}"]' >project/.miserc.toml
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_not_contains "mise -C project env -s bash" "OUTER=leaked"
