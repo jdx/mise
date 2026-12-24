@@ -88,6 +88,9 @@ pub struct DeclaredSkills {
     /// The skills `[skills]` declares of which it cannot be told whether they
     /// are there.
     pub unknown: Vec<UnknownSkills>,
+    /// Every directory a tool whose skills could not be read is installed in. A
+    /// link into one may still be wanted.
+    pub unread: Vec<PathBuf>,
 }
 
 /// Where a `[skills]` entry links from while what is there cannot be told, such
@@ -118,6 +121,13 @@ impl UnknownSkills {
     }
 }
 
+impl Skill {
+    /// Whether `[skills]` declares it, which puts it before any tool's.
+    fn is_declared(&self) -> bool {
+        self.local || self.path.starts_with(declared::store_dir())
+    }
+}
+
 impl DeclaredSkills {
     fn append(&mut self, mut other: DeclaredSkills) {
         // A skill `[skills]` declares keeps its name while it is missing:
@@ -130,6 +140,7 @@ impl DeclaredSkills {
         });
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
+        self.unread.append(&mut other.unread);
         self.unknown.append(&mut other.unknown);
     }
 
@@ -698,7 +709,7 @@ async fn auto_sync_into(
             return Ok(SyncReport::default());
         }
         let unknown = unknown_for(target, skills.unknown);
-        sync_skills(dir, &found, &unknown, &link_roots(), prune)
+        sync_skills(dir, &found, &unknown, &skills.unread, &link_roots(), prune)
     }
     .await;
     match result {
@@ -755,12 +766,25 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
 /// The directories whose contents mise links to as skills. A link into
 /// anywhere else is never taken for one of mise's.
 pub fn link_roots() -> Vec<PathBuf> {
-    vec![
+    let mut roots = vec![
         crate::dirs::INSTALLS.to_path_buf(),
         crate::dirs::INSTALL_STORE.to_path_buf(),
         declared::store_dir(),
         builtin::store_dir(),
-    ]
+    ];
+    roots.extend(shared_roots());
+    roots
+}
+
+/// The shared directories a tool may be linked to in. The system installs
+/// directory is one even while it does not exist: a link into it outlives it.
+pub(crate) fn shared_roots() -> Vec<PathBuf> {
+    let mut roots = crate::env::shared_install_dirs();
+    let system = crate::dirs::system_installs_dir(&Settings::get()).to_path_buf();
+    if !roots.contains(&system) {
+        roots.push(system);
+    }
+    roots
 }
 
 /// What [`sync_skills`] did.
@@ -854,11 +878,14 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// `roots` (see [`link_roots`]), are ever
 /// replaced or, with `prune`, removed; anything else at a skill's name is
 /// left alone. A link mise made to what may be one of `unknown` is kept, and
-/// gives way only to a skill that [outranks](UnknownSkills::outranked) it.
+/// gives way only to a skill that [outranks](UnknownSkills::outranked) it. One
+/// into a directory in `unread`, whose skills are not known, is kept too, and
+/// gives way only to a skill `[skills]` declares, which comes before any tool's.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
     unknown: &[UnknownSkills],
+    unread: &[PathBuf],
     roots: &[PathBuf],
     prune: bool,
 ) -> Result<SyncReport> {
@@ -897,6 +924,7 @@ pub fn sync_skills(
             .get(name)
             .is_some_and(|target| unknown.iter().any(|at| at.may_hold(name, target)))
     };
+    let is_unread = |link: &Path| !unread.is_empty() && leads_into(link, unread);
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
@@ -950,6 +978,16 @@ pub fn sync_skills(
             report.unchanged.push(name.to_string());
             continue;
         }
+        if ours(name, &link) && !skill.is_declared() && is_unread(&link) {
+            report.skipped.push((
+                name.to_string(),
+                format!(
+                    "keeping the link to {}: the skills of the tool it leads into could not be read",
+                    before[*name]
+                ),
+            ));
+            continue;
+        }
         if link.exists() || file::is_symlink_or_junction(&link) {
             if !ours(name, &link) {
                 // A link into mise's installs may well be one mise made and
@@ -982,7 +1020,11 @@ pub fn sync_skills(
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !wanted.contains_key(name) && ours(name, &entry) && !is_unknown(name) {
+            if !wanted.contains_key(name)
+                && ours(name, &entry)
+                && !is_unknown(name)
+                && !is_unread(&entry)
+            {
                 file::remove_all(&entry)?;
                 current.remove(name);
                 persist(&current, &local)?;
@@ -1094,7 +1136,7 @@ mod tests {
         roots: &[PathBuf],
         prune: bool,
     ) -> Result<SyncReport> {
-        super::sync_skills(dir, skills, &[], roots, prune)
+        super::sync_skills(dir, skills, &[], &[], roots, prune)
     }
 
     #[test]
@@ -1128,7 +1170,7 @@ mod tests {
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
         };
-        let report = super::sync_skills(&target, &tools, &[held(&[])], &roots, true).unwrap();
+        let report = super::sync_skills(&target, &tools, &[held(&[])], &[], &roots, true).unwrap();
         assert_eq!(report.skipped.len(), 1);
         assert!(report.linked.is_empty() && report.pruned.is_empty());
         assert!(points_at(
@@ -1141,15 +1183,58 @@ mod tests {
         let own = dir.path().join("own/web");
         std::fs::create_dir_all(&own).unwrap();
         let declared = [skill("web", &own, true)];
-        let report = super::sync_skills(&target, &declared, &[held(&[])], &roots, true).unwrap();
+        let report =
+            super::sync_skills(&target, &declared, &[held(&[])], &[], &roots, true).unwrap();
         assert_eq!(report.skipped.len(), 1);
         let report =
-            super::sync_skills(&target, &declared, &[held(&["web"])], &roots, true).unwrap();
+            super::sync_skills(&target, &declared, &[held(&["web"])], &[], &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
         assert!(report.pruned.is_empty());
         let report = sync_skills(&target, &tools, &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
         assert_eq!(report.pruned, ["gone"]);
+    }
+
+    #[test]
+    fn a_link_into_a_tool_that_cannot_be_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let skill = |name: &str, path: PathBuf, local: bool| {
+            std::fs::create_dir_all(&path).unwrap();
+            Skill {
+                name: name.into(),
+                tool: "tool".into(),
+                version: "1".into(),
+                path,
+                local,
+                dirs: vec![],
+                excluded: vec![],
+            }
+        };
+        let target = dir.path().join("skills");
+        let roots = [installs.clone()];
+        let mut linked = ["a", "b", "c"]
+            .map(|name| skill(name, installs.join("broken/1").join(name), false))
+            .to_vec();
+        linked.push(skill("gone", installs.join("sound/1/gone"), false));
+        sync_skills(&target, &linked, &roots, true).unwrap();
+
+        let other = skill("a", installs.join("sound/1/a"), false);
+        let declared = skill("b", dir.path().join("own/b"), true);
+        let skills = [other.clone(), declared];
+        let unread = [installs.join("broken")];
+        let report = super::sync_skills(&target, &skills, &[], &unread, &roots, true).unwrap();
+        assert_eq!(report.linked, ["b"]);
+        assert_eq!(report.pruned, ["gone"]);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(file::is_symlink_to(&target.join("a"), &linked[0].path));
+        assert!(file::is_symlink_to(&target.join("c"), &linked[2].path));
+
+        // readable again, and it ships none of them
+        let report = sync_skills(&target, &skills, &roots, true).unwrap();
+        assert_eq!(report.linked, ["a"]);
+        assert_eq!(report.pruned, ["c"]);
+        assert!(file::is_symlink_to(&target.join("a"), &other.path));
     }
 
     #[test]
@@ -1190,11 +1275,13 @@ mod tests {
                 why: "not fetched".into(),
                 from_config: true,
             }],
+            unread: vec![],
             unknown: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
+            unread: vec![],
             unknown: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
