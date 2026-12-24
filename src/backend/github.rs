@@ -91,6 +91,8 @@ fn selection_cutoff(tv: &ToolVersion) -> Option<jiff::Timestamp> {
 struct AssetVerification {
     explicit_pattern: bool,
     additional_overlay: bool,
+    /// The lockfile already vouches for the download, and nothing requires provenance.
+    pinned: bool,
 }
 
 impl AssetVerification {
@@ -98,13 +100,25 @@ impl AssetVerification {
         Self {
             explicit_pattern,
             additional_overlay: false,
+            pinned: false,
         }
     }
 
     const ADDITIONAL: Self = Self {
         explicit_pattern: true,
         additional_overlay: true,
+        pinned: false,
     };
+
+    const fn with_pinned(self, pinned: bool) -> Self {
+        Self { pinned, ..self }
+    }
+
+    /// Whether an install fails when the attestations could not be looked up. For a pinned
+    /// download the lookup is an extra check, which must not keep it from installing offline.
+    fn lookup_failure_is_fatal(&self, expected: Option<&ProvenanceType>, setting: bool) -> bool {
+        expected.is_some() || (setting && !self.pinned)
+    }
 }
 
 pub(crate) const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
@@ -3017,15 +3031,13 @@ impl UnifiedGitBackend {
         // `has_lockfile_integrity` also counts a checksum taken from the release API above;
         // only a checksum the lockfile already had, and vouches for, may stand in for
         // verification.
+        let pinned_without_provenance =
+            lockfile_vouches && locked_provenance.is_none() && !force_verify;
         if lockfile_vouches && has_lockfile_integrity && !force_verify {
             // Still check that the recorded provenance type's setting is enabled —
             // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if !force_verify
-            && locked_provenance.is_none()
-            && lockfile_vouches
-            && lock_looks_for_provenance(asset)
-        {
+        } else if pinned_without_provenance && lock_looks_for_provenance(asset) {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -3042,7 +3054,8 @@ impl UnifiedGitBackend {
                     AssetVerification::primary(
                         opts.asset_pattern_for_target(&PlatformTarget::from_current())
                             .is_some(),
-                    ),
+                    )
+                    .with_pinned(pinned_without_provenance),
                 )
                 .await?;
 
@@ -3141,15 +3154,14 @@ impl UnifiedGitBackend {
         );
         let expected_provenance =
             expected_install_provenance(artifact_info.provenance.clone(), required);
-        if has_lockfile_integrity && !Settings::get().force_provenance_verify() {
+        let force_verify = Settings::get().force_provenance_verify();
+        let pinned_without_provenance =
+            lockfile_vouches && expected_provenance.is_none() && !force_verify;
+        if has_lockfile_integrity && !force_verify {
             if let Some(provenance) = expected_provenance.as_ref() {
                 self.ensure_provenance_type_setting_enabled(tv, opts, provenance)?;
             }
-        } else if !Settings::get().force_provenance_verify()
-            && expected_provenance.is_none()
-            && lockfile_vouches
-            && lock_looks_for_provenance(asset)
-        {
+        } else if pinned_without_provenance && lock_looks_for_provenance(asset) {
             debug!(
                 "skipping provenance detection for additional asset {} \
                  (lockfile has checksum but no provenance)",
@@ -3163,7 +3175,7 @@ impl UnifiedGitBackend {
                     &file_path,
                     asset,
                     expected_provenance.as_ref(),
-                    AssetVerification::ADDITIONAL,
+                    AssetVerification::ADDITIONAL.with_pinned(pinned_without_provenance),
                 )
                 .await?;
             if provenance.is_some() {
@@ -4436,7 +4448,10 @@ impl UnifiedGitBackend {
                     debug!("No GitHub artifact attestations found for {tv}, trying SLSA");
                 }
                 Err(VerificationStatus::ApiError(e)) => {
-                    if expected_provenance.is_some() || settings.provenance_api_failures_fatal {
+                    if verification.lookup_failure_is_fatal(
+                        expected_provenance,
+                        settings.provenance_api_failures_fatal,
+                    ) {
                         return Err(eyre::eyre!(
                             "GitHub artifact attestations verification error for {tv}: {e}"
                         ));
@@ -5914,6 +5929,21 @@ mod tests {
             required.as_ref()
         ));
         assert!(!locked_provenance_satisfies(None, required.as_ref()));
+    }
+
+    #[test]
+    fn test_attestation_lookup_failure_does_not_block_a_pinned_download() {
+        let required = Some(crate::lockfile::ProvenanceType::GithubAttestations);
+        for verification in [
+            AssetVerification::primary(false),
+            AssetVerification::ADDITIONAL,
+        ] {
+            assert!(verification.lookup_failure_is_fatal(None, true));
+            assert!(!verification.lookup_failure_is_fatal(None, false));
+            let pinned = verification.with_pinned(true);
+            assert!(!pinned.lookup_failure_is_fatal(None, true));
+            assert!(pinned.lookup_failure_is_fatal(required.as_ref(), false));
+        }
     }
 
     #[test]

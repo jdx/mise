@@ -826,7 +826,8 @@ The download is checked against the digest GitHub records for the artifact.
 [Artifact attestations](#github-attestations) are checked when the build has
 them, for the artifact and for the one file inside it. `mise lock` does not
 download the artifact to look inside, so an install checks this even when
-`mise.lock` records no attestation.
+`mise.lock` records no attestation. If GitHub cannot be reached for that, mise
+warns and installs the locked artifact.
 
 ## GitHub Enterprise Server {#self-hosted-github}
 
