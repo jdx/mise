@@ -1,6 +1,6 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
+use crate::cli::upgrade_pr::links;
 use crate::config::Config;
 use crate::toolset::ToolsetBuilder;
 
@@ -45,7 +46,7 @@ struct Finding {
 fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     static USE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*v?([0-9]+)\b)?"##
+        r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*(v?[0-9][\w.+-]*))?"##
     ).unwrap()
     });
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
@@ -54,19 +55,29 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     if before[1] != after[1] || before[2] != after[2] {
         bail!("{tool} changed an action name in {}", path.display());
     }
+    let is_commit = |reference: &str| reference.len() == 40;
     let major = |m: &regex::Captures<'_>| {
-        m.get(4).map(|c| c.as_str().to_owned()).or_else(|| {
-            let tag = &m[3];
-            if tag.len() == 40 {
-                return None;
-            }
-            let part = tag.trim_start_matches('v').split('.').next()?;
-            part.parse::<u64>().ok().map(|v| v.to_string())
-        })
+        let version = match (m.get(4), is_commit(&m[3])) {
+            (Some(comment), _) => comment.as_str(),
+            // A commit without a version says nothing about breaking changes.
+            (None, true) => return None,
+            (None, false) => &m[3],
+        };
+        let part = version.trim_start_matches('v').split('.').next()?;
+        part.parse::<u64>().ok()
+    };
+    // A commit reads as the version its comment gives.
+    let shown = |m: &regex::Captures<'_>| match (m.get(4), is_commit(&m[3])) {
+        (Some(comment), true) => comment.as_str().to_owned(),
+        (None, true) => m[3][..7].to_owned(),
+        (_, false) => m[3].to_owned(),
     };
     let breaking = major(&before)
         .zip(major(&after))
         .is_some_and(|(a, b)| a != b);
+    let release = (after.get(4).is_some() || !is_commit(&after[3]))
+        .then(|| links::page(links::Source::GitHub, &after[2], &shown(&after)))
+        .flatten();
     Ok(Change {
         path: path.to_owned(),
         name: before[2].to_owned(),
@@ -74,7 +85,55 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
         to: after[3].to_owned(),
         breaking,
         deferred: false,
+        shown: Some((shown(&before), shown(&after))),
+        release,
     })
+}
+
+/// Whether a workflow or composite action at `root` uses an action of another
+/// repository.
+pub(super) fn used(root: &Path) -> Result<bool> {
+    static USED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r##"(?m)^[ \t]*(?:- )?uses:[ \t]*['"]?[\w-]+/[\w./-]+@"##).unwrap()
+    });
+    for path in files(root, false) {
+        let path = path?;
+        if (workflow(&path) || is_action(&path))
+            && USED.is_match(&std::fs::read_to_string(root.join(&path))?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_action(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("action.yml" | "action.yaml")
+    )
+}
+
+/// Where to look for arbitre and gh-actions-lock. A shim would rediscover
+/// tools from the temporary repository. Resolve the project's binaries first,
+/// then tools supplied by an outer mise x.
+fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
+    project.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
+    project.retain(|dir| {
+        !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
+    });
+    project
+}
+
+/// Whether the project or PATH has arbitre, under its new name or its old one.
+pub(super) async fn has_arbitre() -> Result<bool> {
+    let config = Config::get().await?;
+    let tools = ToolsetBuilder::new().build(&config).await?;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+    let paths = tool_paths(paths);
+    Ok(["arbitre", "jactionlint"]
+        .iter()
+        .any(|name| crate::file::which_spawnable_in(name, &paths).is_some()))
 }
 
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -84,13 +143,8 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     let config = Config::get().await?;
     let tools = ToolsetBuilder::new().build(&config).await?;
-    let (env, removed, mut paths) = tools.env_with_path_removals_and_paths(&config).await?;
-    // A shim would rediscover tools from the temporary repository. Resolve
-    // the project's binaries first, then tools supplied by an outer mise x.
-    paths.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
-    paths.retain(|dir| {
-        !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
-    });
+    let (env, removed, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+    let paths = tool_paths(paths);
     let temp = super::super::private_tempdir()?;
     let work = temp.path();
     // A pull request run keeps the token that publishes it away from the
@@ -129,12 +183,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             configs.push((path.clone(), std::fs::read_to_string(root.join(&path))?));
             continue;
         }
-        if !workflow(&path)
-            && !matches!(
-                path.file_name().and_then(|s| s.to_str()),
-                Some("action.yml" | "action.yaml")
-            )
-        {
+        if !workflow(&path) && !is_action(&path) {
             continue;
         }
         let text = std::fs::read_to_string(root.join(&path))?;
@@ -168,7 +217,12 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         "arbitre"
     };
     let mut update = command(tool);
-    update.args(["update", "--apply", "--freeze", "--format=json"]);
+    update.args(["update", "--apply", "--format=json"]);
+    // Without it, a reference that names a tag gets the new tag, and one that
+    // names a commit still gets a commit. The project's policy can ask for it.
+    if !opts.keep_tags {
+        update.arg("--freeze");
+    }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
             .iter()
@@ -321,5 +375,20 @@ mod tests {
         .unwrap();
         assert_eq!(change.name, "a/b");
         assert!(change.breaking);
+        assert_eq!(change.shown, Some(("v1.2".into(), "v2.0.0".into())));
+        assert_eq!(
+            change.release.as_deref(),
+            Some("https://github.com/a/b/releases/tag/v2.0.0")
+        );
+        // A commit without a version is shown by its start.
+        let change = changed(
+            "arbitre",
+            path,
+            "      - uses: a/b@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "      - uses: a/b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v2.0.0\n",
+        )
+        .unwrap();
+        assert!(!change.breaking);
+        assert_eq!(change.shown, Some(("aaaaaaa".into(), "v2.0.0".into())));
     }
 }

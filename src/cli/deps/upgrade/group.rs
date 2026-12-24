@@ -35,6 +35,8 @@ pub(in crate::cli) struct Request {
     pub exclude_paths: Vec<PathBuf>,
     /// GitHub Actions and Docker images to leave alone.
     pub exclude_packages: Vec<String>,
+    /// Whether an action or image that names a tag stays on a tag.
+    pub keep_tags: bool,
     pub dry_run: bool,
     /// For a group that separates breaking updates: when a structured
     /// provider applies, it makes only the changes whose `breaking` is this,
@@ -61,6 +63,10 @@ pub(in crate::cli) struct Package {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     pub breaking: bool,
+    /// `from` and `to` as a reader names them, where those are commits or
+    /// digests (see `PlannedChange::shown`).
+    #[serde(skip)]
+    pub shown: Option<(String, String)>,
 }
 
 /// What a provider's update for a group changes, and the update itself.
@@ -68,6 +74,60 @@ pub(in crate::cli) struct Package {
 pub(in crate::cli) struct ProviderPlan {
     pub packages: Vec<Package>,
     pub upgrades: Upgrades,
+}
+
+/// A provider with something to update in a project, for mise's own groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cli) struct Found {
+    pub provider: String,
+    /// Whether it can raise requirements, or only refreshes its files.
+    pub bump: bool,
+    /// Whether it can hold back a release that is too young.
+    pub release_age: bool,
+}
+
+/// The providers with files in the project at `root`, in the order their
+/// groups run: package managers with a manifest and a lockfile, the project's
+/// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
+pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
+    let config = Config::get().await?;
+    let custom = custom::discover(&config, root, None, None).await?;
+    let mut found = vec![];
+    for (provider, manifest, lockfiles) in super::BUILT_IN {
+        let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
+        let Some(lockfile) = lockfile.filter(|_| root.join(manifest).is_file()) else {
+            continue;
+        };
+        // A project's own provider for the lockfile updates it instead.
+        let lockfile = dunce::canonicalize(root.join(lockfile))?;
+        let owned = custom.iter().flat_map(|provider| &provider.files);
+        if owned
+            .into_iter()
+            .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
+        {
+            continue;
+        }
+        found.push(Found {
+            provider: provider.to_string(),
+            bump: matches!(*provider, "cargo" | "npm"),
+            release_age: *provider != "go",
+        });
+    }
+    // One with a `run` command does as it likes; a `plan` command is told both.
+    found.extend(custom.iter().map(|provider| {
+        let plans = provider.refresh().is_none();
+        Found {
+            provider: provider.name().to_string(),
+            bump: plans,
+            release_age: plans,
+        }
+    }));
+    found.extend(ci::found(root).await?.into_iter().map(|provider| Found {
+        provider: provider.to_string(),
+        bump: true,
+        release_age: true,
+    }));
+    Ok(found)
 }
 
 /// The names `provider`'s packages are matched by: what the manifests
@@ -92,6 +152,7 @@ pub(in crate::cli) async fn package_names(
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
         exclude_packages: exclude_packages.to_vec(),
+        keep_tags: false,
         dry_run: true,
         breaking: None,
         held: vec![],
@@ -447,6 +508,7 @@ fn options(req: &Request) -> DepsUpgrade {
         },
         exclude_path: req.exclude_paths.clone(),
         exclude_package: req.exclude_packages.clone(),
+        keep_tags: req.keep_tags,
         age_exclude: req.age_exclude.clone(),
         json: false,
         dry_run: req.dry_run,
@@ -480,6 +542,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 from: Some(change.from),
                 to: Some(change.to),
                 breaking,
+                shown: change.shown,
             })
             .collect::<Vec<_>>()
     };
@@ -543,6 +606,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 from: Some(change.from),
                 to: Some(change.to),
                 breaking: change.breaking,
+                shown: None,
             })
             .collect::<Vec<_>>();
         if packages.is_empty() {
@@ -583,6 +647,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                     from: None,
                     to: None,
                     breaking: false,
+                    shown: None,
                 })
                 .collect()
         }
@@ -656,6 +721,7 @@ async fn plan_bump(
                 from: None,
                 to: None,
                 breaking: false,
+                shown: None,
             }));
         }
     }
@@ -700,6 +766,7 @@ async fn plan_bump(
                 from: Some(change.from.clone()),
                 to: Some(change.to.clone()),
                 breaking: change.breaking,
+                shown: None,
             }));
             upgrades.planned.push(Planned::bump(lock, plan));
         }
@@ -716,6 +783,7 @@ fn whole(provider: &str) -> Package {
         from: None,
         to: None,
         breaking: false,
+        shown: None,
     }
 }
 

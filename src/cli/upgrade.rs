@@ -79,6 +79,7 @@ struct ExplicitConfigBump {
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
     example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
+    example(r###"mise upgrade --pr"###, help = r###"Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
     example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
@@ -250,8 +251,17 @@ pub(crate) struct Upgrade {
     /// version, a link to the release notes where the backend knows one, and
     /// the advisories `mise audit` reports for the old version but not the new.
     ///
-    /// All upgrades go into one pull request. A later run force-pushes the same
-    /// branch and rewrites the open pull request instead of opening another.
+    /// On its own, `--pr` covers the whole project without any config: one pull
+    /// request for the tools, one for each package manager with a lockfile, and
+    /// one each for GitHub Actions (with arbitre) and Docker images. It moves
+    /// past the configured ranges to releases at least 7 days old, and gives
+    /// each breaking package update a pull request of its own. `--dry-run`
+    /// lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+    ///
+    /// With tool names, `--bump`, `--deps` or another flag that says what to
+    /// upgrade, all upgrades go into one pull request instead. A later run
+    /// force-pushes the same branch and rewrites the open pull request instead
+    /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once
     /// every file its commit changed is the same on the base branch, unless
     /// the pull request also carries commits the base lacks. A branch
@@ -633,8 +643,8 @@ impl Upgrade {
         }
     }
 
-    /// The flags `[upgrade_prs]` groups set for themselves.
-    fn check_group_flags(&self) -> Result<()> {
+    /// The first flag given of those `[upgrade_prs]` groups set for themselves.
+    fn group_flag(&self) -> Option<&'static str> {
         let set = [
             (!self.tool.is_empty(), "naming tools"),
             (self.bump || self.legacy_bump, "--bump"),
@@ -649,7 +659,11 @@ impl Upgrade {
             (self.pr_verify.is_some(), "--pr-verify"),
             (self.monorepo, "--monorepo"),
         ];
-        if let Some((_, flag)) = set.iter().find(|(set, _)| *set) {
+        set.iter().find(|(set, _)| *set).map(|(_, flag)| *flag)
+    }
+
+    fn check_group_flags(&self) -> Result<()> {
+        if let Some(flag) = self.group_flag() {
             eyre::bail!(
                 "{flag} cannot be combined with --pr while mise.toml has [upgrade_prs]: each group sets what it upgrades, its bump, release age, branch and verify task"
             );
@@ -671,6 +685,16 @@ impl Upgrade {
                 Some(json) => Some(super::upgrade_groups::inherited(&json)?),
                 None => super::upgrade_groups::declared(&*Config::get().await?),
             };
+            // Without groups, a run that says what to upgrade opens one pull
+            // request with that. A bare one gets mise's own groups.
+            let declared = match declared {
+                Some(declared) if declared.has_groups() => Some(declared),
+                declared if self.group_flag().is_none() => Some(match declared {
+                    Some(declared) => declared,
+                    None => super::upgrade_groups::Declared::nothing(&*Config::get().await?)?,
+                }),
+                _ => None,
+            };
             if let Some(declared) = declared {
                 self.check_group_flags()?;
                 let args = super::upgrade_groups::Args {
@@ -687,11 +711,15 @@ impl Upgrade {
             }
             if !self.group.is_empty() || self.json {
                 let flag = if self.json { "--json" } else { "--group" };
-                eyre::bail!("{flag} needs [upgrade_prs] groups in mise.toml");
+                eyre::bail!(
+                    "{flag} works on groups, and {} asks for one pull request instead",
+                    self.group_flag().unwrap_or("this run")
+                );
             }
             if self.dry_run {
                 eyre::bail!(
-                    "--pr cannot be combined with --dry-run unless mise.toml has [upgrade_prs]"
+                    "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
+                    self.group_flag().unwrap_or("other flags")
                 );
             }
         }

@@ -33,6 +33,8 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
 
+mod closed;
+pub(super) mod links;
 mod lock_changes;
 
 impl PrOptions {
@@ -1281,8 +1283,9 @@ where
                     if !repo
                         .pull_commits(pull.number)
                         .await?
-                        .iter()
-                        .all(|sha| ours.contains(sha.as_str())) =>
+                        .is_some_and(|commits| {
+                            commits.iter().all(|c| ours.contains(c.sha.as_str()))
+                        }) =>
                 {
                     info!(
                         "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
@@ -1304,7 +1307,7 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                repo.set_state(pull.number, "closed").await?;
+                let bodies = repo.close(pull.number).await?;
                 // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it. So does a
                 // failed look, since a later run only finds open ones.
@@ -1324,10 +1327,10 @@ where
                             "{} changed while its pull request was being closed, so #{} was reopened",
                             target.branch, pull.number
                         );
-                        repo.set_state(pull.number, "open").await?;
+                        repo.reopen(pull.number, &bodies).await?;
                     }
                     Err(err) => {
-                        repo.set_state(pull.number, "open").await?;
+                        repo.reopen(pull.number, &bodies).await?;
                         return Err(err.wrap_err(format!(
                             "could not check {} after closing #{}, so it was reopened",
                             target.branch, pull.number
@@ -1385,6 +1388,42 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    // A planned change names its file relative to the project.
+    let project = canonical(&std::env::current_dir()?);
+    let project = project.strip_prefix(&root).unwrap_or(Path::new(""));
+    let located = changes
+        .iter()
+        .cloned()
+        .map(|mut change| {
+            change.path = project.join(change.path);
+            change
+        })
+        .collect_vec();
+    let updates = closed::Updates::new(
+        &git.root,
+        &files,
+        &start.project.locks,
+        &tools,
+        &located,
+        &lock_changes,
+    );
+    // Someone who closes a pull request does not want its updates, so they
+    // wait for one that adds something. An open pull request is asked for.
+    if opts.rebase.is_none()
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .is_none()
+        && let Some(pull) = updates
+            .turned_down(repo, target, &opts.fixup_authors)
+            .await?
+    {
+        info!(
+            "pull request #{} with these updates was closed, so no other was opened; reopen it to have them after all, or wait for a newer version: {}",
+            pull.number, pull.html_url
+        );
+        return Ok(None);
+    }
     let body = pr_body(
         &tools,
         &changes,
@@ -1392,6 +1431,7 @@ where
         &advisories,
         &files,
         opts.command(),
+        &updates,
     );
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
@@ -2126,6 +2166,7 @@ pub(super) fn commit_message(
     let mut message = format!("{title}\n");
     if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
+        let mut written = HashSet::new();
         for tool in tools {
             let _ = writeln!(
                 message,
@@ -2136,11 +2177,11 @@ pub(super) fn commit_message(
             );
         }
         for change in changes {
-            let _ = writeln!(
-                message,
-                "- {}: {} -> {}",
-                change.name, change.from, change.to
-            );
+            // One line for a change the same in several files.
+            if written.insert((&change.name, change.shown())) {
+                let (from, to) = change.shown();
+                let _ = writeln!(message, "- {}: {from} -> {to}", change.name);
+            }
         }
     }
     message
@@ -2151,13 +2192,14 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
-pub(super) fn pr_body(
+fn pr_body(
     tools: &[ToolChange],
     changes: &[deps_upgrade::PlannedChange],
     lock_changes: &[lock_changes::LockChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
+    updates: &closed::Updates,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -2186,16 +2228,22 @@ pub(super) fn pr_body(
         if !tools.is_empty() {
             body.push('\n');
         }
-        body.push_str("| Dependency | From | To | File |\n| --- | --- | --- | --- |\n");
-        for change in changes {
-            let _ = writeln!(
-                body,
-                "| {} | {} | {} | `{}` |",
-                cell(&change.name),
-                cell(&change.from),
-                cell(&change.to),
-                cell(&change.path.display().to_string())
-            );
+        body.push_str(
+            "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
+        );
+        let rows = dependency_rows(changes, lock_changes);
+        // Half the description at most, so the rest of it fits.
+        let limit = body.len() + BODY_LIMIT / 2;
+        let mut written = 0;
+        for row in &rows {
+            if body.len() + row.len() > limit {
+                break;
+            }
+            body.push_str(row);
+            written += 1;
+        }
+        if rows.len() > written {
+            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
         }
     }
     // The lockfile section goes here, sized to what the rest leaves over.
@@ -2223,6 +2271,11 @@ pub(super) fn pr_body(
         body,
         "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
+    // Without room for it, closing the pull request turns nothing down.
+    let updates = updates.to_string();
+    if body.len() + updates.len() + BODY_MARKER.len() < BODY_LIMIT {
+        body.push_str(&updates);
+    }
     let _ = writeln!(body, "{BODY_MARKER}");
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
@@ -2230,6 +2283,61 @@ pub(super) fn pr_body(
         body.insert_str(lock_at, &format!("{gap}{locked}"));
     }
     body
+}
+
+/// How many files a row of the dependency table names.
+const ROW_FILES: usize = 3;
+
+/// A row for each dependency and the versions it moves between, whichever files
+/// name it. A requirement is no version, so its release is the one a lockfile
+/// moved to.
+fn dependency_rows(
+    changes: &[deps_upgrade::PlannedChange],
+    lock_changes: &[lock_changes::LockChange],
+) -> Vec<String> {
+    let mut rows: IndexMap<_, IndexSet<&Path>> = IndexMap::new();
+    for change in changes {
+        let (from, to) = change.shown();
+        rows.entry((change.name.as_str(), from, to, change.release.as_ref()))
+            .or_default()
+            .insert(&change.path);
+    }
+    rows.into_iter()
+        .map(|((name, from, to, release), files)| {
+            let releases = lock_changes
+                .iter()
+                .filter(|change| {
+                    change.name() == name
+                        && files
+                            .iter()
+                            .any(|file| lock_changes::locks(change.path(), file))
+                })
+                .flat_map(|change| change.to().iter().map(move |v| (v, change.page(v))))
+                // Another release line of the package can move next to it.
+                .filter(|(version, _)| {
+                    let version = semver::Version::parse(version);
+                    let requirement = semver::VersionReq::parse(to);
+                    matches!((requirement, version), (Ok(r), Ok(v)) if r.matches(&v))
+                })
+                .filter_map(|(version, page)| Some(format!("[{}]({})", cell(version), page?)))
+                .chain(release.map(|url| format!("[{}]({url})", cell(to))))
+                .unique()
+                .join(", ");
+            let named = files.iter().take(ROW_FILES);
+            let named = named.map(|file| format!("`{}`", cell(&file.display().to_string())));
+            let more = match files.len().saturating_sub(ROW_FILES) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "| {} | {} | {} | {releases} | {}{more} |\n",
+                cell(name),
+                cell(from),
+                cell(to),
+                { named }.join(", "),
+            )
+        })
+        .collect()
 }
 
 /// The comment that holds a pull request's rebase box. It is a comment rather
@@ -2371,6 +2479,10 @@ struct PullRequest {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
     /// The id GitHub's GraphQL API names the pull request by.
     #[serde(default)]
     node_id: Option<String>,
@@ -2391,6 +2503,35 @@ impl PullRequest {
             .as_deref()
             .is_some_and(|b| b.contains(BODY_MARKER))
     }
+}
+
+/// A commit as GitHub lists it for a pull request.
+#[derive(Debug, Deserialize)]
+struct PullCommit {
+    sha: String,
+    #[serde(default)]
+    commit: PullCommitDetails,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PullCommitDetails {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author: Option<PullCommitAuthor>,
+    #[serde(default)]
+    tree: Option<PullCommitTree>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullCommitAuthor {
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullCommitTree {
+    sha: String,
 }
 
 /// mise's own commit on a branch, and the fixup commits on top of it, the
@@ -2895,17 +3036,36 @@ impl GithubRepo {
         Ok(pull.commits)
     }
 
-    /// The commits of pull request `number` that its base lacks, up to a
-    /// page of them: more than mise's commit and its fixups can fill.
-    async fn pull_commits(&self, number: u64) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Commit {
-            sha: String,
-        }
+    /// A page of the closed pull requests from `branch` to `base`, the latest
+    /// first, without the merged ones, and whether there can be more pages.
+    async fn closed_pulls(
+        &self,
+        branch: &str,
+        base: &str,
+        page: usize,
+    ) -> Result<(Vec<PullRequest>, bool)> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "closed")
+            .append_pair("head", &format!("{}:{branch}", self.owner))
+            .append_pair("base", base)
+            .append_pair("sort", "created")
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "100")
+            .append_pair("page", &page.to_string());
+        let mut closed: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
+        let more = closed.len() >= 100;
+        closed.retain(|pull| pull.state == "closed" && pull.merged_at.is_none());
+        Ok((closed, more))
+    }
+
+    /// The commits of pull request `number` that its base lacks. None when
+    /// they fill a page, which mise's commit and its fixups cannot.
+    async fn pull_commits(&self, number: u64) -> Result<Option<Vec<PullCommit>>> {
         let mut url = self.url(&format!("pulls/{number}/commits"))?;
         url.query_pairs_mut().append_pair("per_page", "100");
-        let commits: Vec<Commit> = self.request(Method::GET, url, None).await?;
-        Ok(commits.into_iter().map(|commit| commit.sha).collect())
+        let commits: Vec<PullCommit> = self.request(Method::GET, url, None).await?;
+        Ok((commits.len() < 100).then_some(commits))
     }
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its
@@ -3057,12 +3217,39 @@ impl GithubRepo {
         Ok(())
     }
 
-    /// Closes or reopens pull request `number`.
-    async fn set_state(&self, number: u64, state: &str) -> Result<()> {
+    /// Closes pull request `number`, which has nothing left to update. Its
+    /// description no longer names its updates, which would read as someone
+    /// turning them down. Returns the description before and after.
+    async fn close(&self, number: u64) -> Result<(String, String)> {
         let url = self.url(&format!("pulls/{number}"))?;
-        let _: serde_json::Value = self
-            .request(Method::PATCH, url, Some(json!({ "state": state })))
-            .await?;
+        // Read now: another run may have updated it since this one looked. An
+        // edit between the two requests is still lost, as GitHub takes no
+        // condition on one.
+        let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        let before = pull.body.unwrap_or_default();
+        let after = closed::without_updates(&before);
+        let body = (after != before).then_some(after.as_str());
+        self.set_state(number, "closed", body).await?;
+        Ok((before, after))
+    }
+
+    /// Reopens pull request `number`, and gives it back the description it had
+    /// before `close`, unless someone changed it since.
+    async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        let ours = before != after && pull.body.as_ref() == Some(after);
+        self.set_state(number, "open", ours.then_some(before.as_str()))
+            .await
+    }
+
+    async fn set_state(&self, number: u64, state: &str, body: Option<&str>) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let mut change = json!({ "state": state });
+        if let Some(body) = body {
+            change["body"] = body.into();
+        }
+        let _: serde_json::Value = self.request(Method::PATCH, url, Some(change)).await?;
         Ok(())
     }
 
@@ -4027,6 +4214,7 @@ mod tests {
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
             "`mise upgrade --pr`",
+            &closed::Updates::default(),
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -4205,6 +4393,8 @@ mod tests {
             name: name.into(),
             from: from.into(),
             to: to.into(),
+            shown: None,
+            release: None,
         }
     }
 
@@ -4218,14 +4408,70 @@ mod tests {
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
+            &closed::Updates::default(),
         );
-        assert!(body.starts_with("| Dependency | From | To | File |"));
-        assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
+        assert!(body.starts_with("| Dependency | From | To | Release | Files |"));
+        assert!(body.contains("| actions/checkout | abc | def |  | `.github/workflows/ci.yml` |"));
         assert!(body.contains("Opened by `mise deps upgrade --pr`."));
         assert!(!body.contains(REBASE_MARKER));
         assert_eq!(
             commit_message("Update GitHub Actions", &[], &changes),
             "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"
+        );
+    }
+
+    #[test]
+    fn a_dependency_has_one_row_for_all_its_files() {
+        let commit = |c: char| c.to_string().repeat(40);
+        let changes = ["a", "b", "c", "d"].map(|file| deps_upgrade::PlannedChange {
+            path: format!(".github/workflows/{file}.yml").into(),
+            shown: Some(("v5.0.0".into(), "v6.0.0".into())),
+            release: links::page(links::Source::GitHub, "actions/cache/save", "v6.0.0"),
+            ..planned("actions/cache/save", &commit('1'), &commit('2'))
+        });
+        let rows = dependency_rows(&changes, &[]);
+        assert_eq!(
+            rows,
+            [
+                "| actions/cache/save | v5.0.0 | v6.0.0 | [v6.0.0](https://github.com/actions/cache/releases/tag/v6.0.0) | `.github/workflows/a.yml`, `.github/workflows/b.yml`, `.github/workflows/c.yml` and 1 more |\n"
+            ]
+        );
+        let message = commit_message("Update GitHub Actions", &[], &changes);
+        assert_eq!(
+            message,
+            "Update GitHub Actions\n\n- actions/cache/save: v5.0.0 -> v6.0.0\n"
+        );
+        // A requirement links the release its lockfile moved to.
+        let lock = |version: &str| {
+            format!(
+                "[[package]]\nname = \"toml\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        let path = Path::new("Cargo.lock");
+        let locked = lock_changes::changes(path, &lock("0.8.23"), &lock("1.1.2")).unwrap();
+        let toml = deps_upgrade::PlannedChange {
+            path: "Cargo.toml".into(),
+            ..planned("toml", "0.8", "1")
+        };
+        // Another release line, or a package manager with a package of the
+        // same name, has its own.
+        let locked = [
+            locked,
+            lock_changes::changes(path, &lock("0.9.1"), &lock("0.9.2")).unwrap(),
+            lock_changes::changes(
+                Path::new("package-lock.json"),
+                r#"{"lockfileVersion":3,"packages":{}}"#,
+                r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"toml":"1"}},"node_modules/toml":{"version":"1.5.0"}}}"#,
+            )
+            .unwrap(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect_vec();
+        assert_eq!(locked.len(), 3);
+        assert_eq!(
+            dependency_rows(&[toml], &locked),
+            ["| toml | 0.8 | 1 | [1.1.2](https://crates.io/crates/toml/1.1.2) | `Cargo.toml` |\n"]
         );
     }
 }
