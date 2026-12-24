@@ -136,11 +136,7 @@ impl NixCache {
         })
     }
 
-    fn fetch(&self, key: &str) -> io::Result<Reader> {
-        self.fetch_from(CACHE, key)
-    }
-
-    fn fetch_from(&self, origin: &str, key: &str) -> io::Result<Reader> {
+    fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         // The body keeps its own handle, so only the request needs this.
         let _runtime = self.runtime.enter();
@@ -154,6 +150,10 @@ impl NixCache {
 /// The binary cache, connected on the first request. Create this within the
 /// Tokio runtime: that request may come from a thread outside it.
 pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_from(CACHE)
+}
+
+fn transport_from(origin: &str) -> impl Fn(&str) -> io::Result<Reader> + Sync {
     let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
@@ -164,7 +164,7 @@ pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
         cache
             .as_ref()
             .map_err(|e: &String| io::Error::other(e.clone()))?
-            .fetch(key)
+            .fetch(origin, key)
     }
 }
 
@@ -369,10 +369,10 @@ pub(super) mod tests {
             .create_async()
             .await;
         let origin = server.url();
-        let cache = NixCache::new(Handle::current())?;
+        let fetch = transport_from(&origin);
         let read = |key: &str| -> io::Result<String> {
             let mut text = String::new();
-            cache.fetch_from(&origin, key)?.read_to_string(&mut text)?;
+            fetch(key)?.read_to_string(&mut text)?;
             Ok(text)
         };
         tokio::task::block_in_place(|| {

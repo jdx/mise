@@ -842,8 +842,9 @@ mod tests {
             fetch,
         )?);
         assert_eq!(infos, Infos::from([(key.clone(), info.clone())]));
-        // The narinfo of the first attempt was saved, so this one only
-        // needed the archive.
+        // The first attempt left its narinfo in the map, so this one only
+        // needed the archive. Callers write the map to disk after a
+        // successful install.
         assert_eq!(requests.lock().unwrap().len(), 2);
         Ok(())
     }
