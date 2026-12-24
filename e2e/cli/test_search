@@ -112,6 +112,15 @@ assert_fail "MISE_DISABLE_BACKENDS=conda mise search --match-type equal nvtop" "
 # An alias that cannot be used does not bring back the registry tool it replaced
 assert "MISE_DISABLE_BACKENDS=github mise search --match-type equal jq" "aqua:jqlang/jq  Command-line JSON processor. https://github.com/jqlang/jq"
 
+# An alias for a registry tool needs one of that tool's backends to be enabled
+cat >mise.toml <<'EOF'
+[tool_alias]
+mytool = "ripgrep"
+EOF
+assert "mise search --match-type equal mytool" "mytool  Alias for ripgrep"
+assert "MISE_DISABLE_BACKENDS=aqua mise search --match-type equal mytool" "mytool  Alias for ripgrep"
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise search --match-type equal mytool" "not found in registry"
+
 # Aliases cannot break out of their row
 cat >mise.toml <<'EOF'
 [tool_alias]

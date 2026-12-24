@@ -169,9 +169,15 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
                 return None;
             }
             let backend = split_bracketed_opts(backend).map_or(backend, |(name, _)| name);
-            let allowed = backend
-                .split_once(':')
-                .is_none_or(|(prefix, _)| crate::backend::is_backend_name_allowed(prefix));
+            let allows = |full: &str| {
+                full.split_once(':')
+                    .is_none_or(|(prefix, _)| crate::backend::is_backend_name_allowed(prefix))
+            };
+            // A target with no prefix is a registry tool, which needs one usable backend
+            let allowed = match REGISTRY.get(backend) {
+                Some(tool) => tool.backends().into_iter().any(allows),
+                None => allows(backend),
+            };
             let enabled = tool_enabled_for_backend_in(
                 Some(&config),
                 enable_tools.as_ref(),
