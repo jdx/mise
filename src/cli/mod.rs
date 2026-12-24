@@ -508,19 +508,29 @@ impl Commands {
         }
     }
 
-    /// Removing versions that `upgrade` scheduled for later loads every tracked
-    /// config, which can take many seconds, so only commands that already
-    /// install or remove tools do it. Everything else, such as `ls`, `current`,
-    /// `exec` and shell activation, stays fast and never changes installed tools.
+    /// Shell integration runs on startup and every prompt, so it must not do
+    /// an all-project tracked-config scan or mutate installed tools. Deferred
+    /// cleanup will run on the next ordinary command instead. The cleanup also
+    /// loads the current directory's config, which `trust` and `untrust` are
+    /// deciding about and so must not load. `lock --check` only reads the
+    /// lockfile, so it must not uninstall tools either, and `status` only reads.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Install(_)
-                | Self::Uninstall(_)
-                | Self::Unuse(_)
-                | Self::Upgrade(_)
-                | Self::Use(_)
-        )
+            Self::Activate(_)
+                | Self::Deactivate(_)
+                | Self::HookEnv(_)
+                | Self::HookNotFound(_)
+                | Self::Lsp(_)
+                | Self::PublishSystemInstall(_)
+                | Self::Sbom(_)
+                | Self::Ssh(_)
+                | Self::Status(_)
+                | Self::ToolUpdate(_)
+                | Self::Trust(_)
+                | Self::Untrust(_)
+        ) && !matches!(self, Self::Lock(cmd) if cmd.check)
+            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc())
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -1427,7 +1437,7 @@ impl Cli {
             && cli
                 .command
                 .as_ref()
-                .is_some_and(Commands::allows_tool_purgatory_auto_prune)
+                .is_none_or(Commands::allows_tool_purgatory_auto_prune)
             && let Err(err) = crate::tool_purgatory::auto_prune().await
         {
             warn!("tool purgatory cleanup failed: {err:#}");
@@ -2349,6 +2359,8 @@ mod tests {
 
     #[test]
     fn nix_store_cleanup_is_explicit_and_skips_unrelated_pruning() {
+        let cli = parse_cli(&["mise", "prune"]).unwrap();
+        assert!(cli.command.unwrap().allows_tool_purgatory_auto_prune());
         assert!(parse_cli(&["mise", "prune", "--nix-store"]).is_err());
         for dry in [false, true] {
             let mut args = vec!["mise", "nix", "store", "gc"];
@@ -2358,6 +2370,7 @@ mod tests {
             let command = parse_cli(&args).unwrap().command.unwrap();
             assert_eq!(command.is_dry_run(), dry);
             assert!(!command.implicitly_trusts_active_config());
+            assert!(!command.allows_tool_purgatory_auto_prune());
             assert!(!allows_cache_auto_prune(Some(&command), false));
         }
         assert!(parse_cli(&["mise", "nix", "store", "gc", "jq"]).is_err());
@@ -2387,7 +2400,31 @@ mod tests {
     }
 
     #[test]
-    fn only_commands_that_change_installs_allow_tool_purgatory_auto_prune() {
+    fn trust_commands_do_not_allow_tool_purgatory_auto_prune() {
+        for args in [
+            vec!["mise", "trust"],
+            vec!["mise", "trust", "--show"],
+            vec!["mise", "trust", "--ignore"],
+            vec!["mise", "untrust"],
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            assert!(
+                !cli.command
+                    .as_ref()
+                    .is_some_and(Commands::allows_tool_purgatory_auto_prune),
+                "expected {args:?} to skip deferred pruning"
+            );
+        }
+        let cli = parse_cli(&["mise", "ls"]).unwrap();
+        assert!(
+            cli.command
+                .as_ref()
+                .is_some_and(Commands::allows_tool_purgatory_auto_prune)
+        );
+    }
+
+    #[test]
+    fn lock_check_does_not_allow_tool_purgatory_auto_prune() {
         let allows = |args: &[&str]| {
             parse_cli(args)
                 .unwrap()
@@ -2395,28 +2432,8 @@ mod tests {
                 .as_ref()
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         };
-        for args in [
-            &["mise", "install"][..],
-            &["mise", "uninstall", "node@20"],
-            &["mise", "unuse", "node"],
-            &["mise", "upgrade"],
-            &["mise", "use", "node@20"],
-        ] {
-            assert!(allows(args), "expected {args:?} to run deferred pruning");
-        }
-        for args in [
-            &["mise", "ls"][..],
-            &["mise", "current"],
-            &["mise", "env"],
-            &["mise", "exec", "--", "node"],
-            &["mise", "run", "build"],
-            &["mise", "lock", "--check"],
-            &["mise", "status"],
-            &["mise", "trust"],
-            &["mise", "untrust"],
-        ] {
-            assert!(!allows(args), "expected {args:?} to skip deferred pruning");
-        }
+        assert!(!allows(&["mise", "lock", "--check"]));
+        assert!(allows(&["mise", "lock"]));
     }
 
     #[test]

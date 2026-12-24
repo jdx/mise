@@ -78,7 +78,7 @@ mise install dummy@1.0.0
 start_held_process "$install"
 mise upgrade dummy
 # The grace period is over, but the receipt is kept while the process runs.
-assert_contains "MISE_DEBUG=1 mise install 2>&1" "dummy@1.0.0 because it is still in use"
+assert_contains "MISE_DEBUG=1 mise current 2>&1" "dummy@1.0.0 because it is still in use"
 assert "ls $install"
 assert "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 
@@ -86,6 +86,6 @@ assert "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 stop_held_process
 jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
 mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
-mise install >/dev/null
+mise current >/dev/null
 assert_fail "ls $install"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"

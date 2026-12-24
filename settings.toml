@@ -5498,11 +5498,10 @@ default = "24h"
 description = "Grace period before mise removes a version that `mise upgrade` replaced."
 docs = """
 The replaced version stays at its original path for this long, and a later
-`mise install`, `use`, `upgrade`, `unuse` or `uninstall` removes it. Other
-commands, such as `mise ls` or `mise run`, never do. This protects long-running
-commands that still load files from the old install. Set to `0s` to remove
-scheduled versions on the next of those commands. Run `mise upgrade --prune` or
-`mise prune` to remove them now.
+mise command removes it. This protects long-running commands that still load
+files from the old install. Set to `0s` to remove scheduled versions on the
+next mise command. Run `mise upgrade --prune` or `mise prune` to remove them in
+the current one.
 """
 env = "MISE_UPGRADE_PRUNE_AFTER"
 type = "Duration"

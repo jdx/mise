@@ -249,7 +249,7 @@ They run for:
 - [`mise prune`](/cli/prune.html), and
   [`mise unuse`](/cli/unuse.html) when it removes a version
 - the versions `mise upgrade` replaces: right away with `--prune`, otherwise
-  when a later command that installs or removes tools does so after
+  when a later mise command removes them after
   [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after)
 
 To run a command when one specific tool is removed, use that tool's

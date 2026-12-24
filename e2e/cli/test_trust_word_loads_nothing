@@ -22,7 +22,7 @@ assert_fail "cd untrusted && dummy version" "not trusted"
 assert_fail "cd untrusted && dummy trust inspect" "not trusted"
 assert_fail "test -e payload-ran"
 
-# A version `mise upgrade` replaced is pruned by a later install or upgrade, and
+# A version `mise upgrade` replaced is pruned by the next ordinary command, and
 # that cleanup loads the config of whatever directory the command runs in.
 MISE_UPGRADE_PRUNE_AFTER=0s mise upgrade dummy
 assert_fail "cd untrusted && mise ls" "not trusted"
@@ -33,5 +33,5 @@ assert_fail "test -e payload-ran"
 assert "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 
 # The cleanup is left for a command that may load the config.
-assert "mise install >/dev/null"
+assert "mise ls >/dev/null"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The deferred removal that runs at the start of an install or upgrade builds the
+# The deferred removal that runs at the start of nearly every command builds the
 # current directory's toolset. That is not a use of the project, so it must not record
 # a snapshot from the environment the command happens to run in.
 export MISE_EXPERIMENTAL=1
@@ -19,9 +19,8 @@ assert "mise -C other upgrade tiny"
 jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
 mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
 
-# Uninstalling an unknown tool fails before it resolves any project tools; only
-# the cleanup, which runs first, does.
-assert_fail "PRUNE_VERSION=2.0.0 mise -C project uninstall nosuchtool@1"
+# `version` resolves no toolset itself; only the cleanup does.
+assert "PRUNE_VERSION=2.0.0 mise -C project version"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 
 assert "mise -C elsewhere ls --prunable --json >prunable.json"
@@ -34,7 +33,7 @@ assert "mise -C other install tiny@1.0.0"
 assert "mise -C other upgrade tiny"
 jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
 mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
-assert "PRUNE_VERSION=2.0.0 mise -C project install"
+assert "PRUNE_VERSION=2.0.0 mise -C project ls >/dev/null"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
 assert "mise -C elsewhere ls --prunable --json >prunable.json"
 assert "jq -e '[.dummy[].version] | sort == [\"1.0.0\", \"3.0.0\"]' prunable.json"

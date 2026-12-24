@@ -77,7 +77,7 @@ mise install --system dummy@1.0.0
 mise upgrade dummy
 assert_directory_exists "$system_installs/dummy/1.1.0"
 assert_directory_exists "$system_installs/dummy/1.0.0"
-output="$(mise install 2>&1)"
+output="$(mise current dummy 2>&1)"
 [[ $output != *"ignoring tool purgatory entry"* ]] || fail "system receipt was dropped: $output"
 assert_fail "test -d '$system_installs/dummy/1.0.0'"
 assert_directory_exists "$system_installs/dummy/1.1.0"
