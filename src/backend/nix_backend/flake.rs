@@ -519,6 +519,134 @@ pub fn approve_hook(
     Ok(())
 }
 
+/// Refuse a reference that names no local directory. Nix also takes remote
+/// flakes and registry names, so say what works here instead. `path:` is
+/// always local.
+fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Result<()> {
+    let dir = Path::new(if path.is_empty() { "." } else { path });
+    // A directory that cannot be read is not a missing one.
+    let exists = dir
+        .try_exists()
+        .wrap_err_with(|| format!("looking for a flake at {}", dir.display()))?;
+    if exists {
+        return Ok(());
+    }
+    ensure!(!explicit, "no directory at {path}");
+    // Either name can be followed by a branch or revision.
+    let lower = path.to_lowercase();
+    let after = lower
+        .strip_prefix("github:nixos/nixpkgs")
+        .or_else(|| lower.strip_prefix("nixpkgs"));
+    if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+        let tool = match nixpkgs_attribute(output) {
+            // The default package of the nixpkgs flake.
+            "" | "default" => "hello",
+            tool => tool,
+        };
+        let tool = quoted(&format!("nix:{tool}"));
+        bail!(
+            "mise takes flakes from local directories, not {reference}. For a package from \
+             nixpkgs, run `mise use {tool}` to install it or `mise x {tool} -- COMMAND` to try it"
+        );
+    }
+    let registry_name = !path.contains('/') && reference.contains('#');
+    // A colon after a slash is part of a directory name.
+    let url = path
+        .split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains('/'));
+    ensure!(
+        !url && !registry_name,
+        "mise takes flakes from local directories, not {reference}. Clone the repository and \
+         pass its directory"
+    );
+    bail!("no directory at {path}")
+}
+
+/// The nixpkgs package that a flake output names, without the output set, the
+/// system and the selected outputs that only a flake reference has.
+fn nixpkgs_attribute(output: &str) -> &str {
+    let name = output.split_once('^').map_or(output, |(name, _)| name);
+    ["legacyPackages.", "packages."]
+        .iter()
+        .find_map(|set| name.strip_prefix(set)?.split_once('.'))
+        .map_or(name, |(_system, name)| name)
+}
+
+/// Quote a word in a command to copy into a shell.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
+    if word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// The name that a lock gives the project's own flake. Nix writes `root`, but
+/// the format allows any name.
+fn root_node(lock: &Path) -> String {
+    std::fs::read(lock)
+        .ok()
+        .and_then(|lock| serde_json::from_slice::<serde_json::Value>(&lock).ok())
+        .and_then(|lock| Some(lock.get("root")?.as_str()?.to_string()))
+        .unwrap_or_else(|| "root".to_string())
+}
+
+/// Add what the user can do about a flake of `project` that failed. jdix
+/// reports a lock that lacks inputs and exceeded limits only as text.
+fn explain(
+    error: eyre::Report,
+    project: &project::Project,
+    can_raise_limits: bool,
+) -> eyre::Report {
+    // Collected again, since joining an empty directory adds a slash.
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    let text = format!("{error:#}");
+    let lock = dir.join("flake.lock");
+    // The snapshot has no lock that is missing from the Git index.
+    let lock_is_used = project.includes(&project.flake_dir.join("flake.lock"));
+    let root = if lock_is_used {
+        root_node(&lock)
+    } else {
+        "root".to_string()
+    };
+    // An input's own flake is not the user's to change.
+    let lacks_input = text.contains(&format!("flake node {root:?}"))
+        && (text.contains("implicit flake inputs")
+            || text.contains("does not match its lock declaration"));
+    if lacks_input {
+        let shell_dir = quoted(&dir.to_string_lossy());
+        // Nix would end a path argument at a `#`.
+        let write =
+            format!("`mise x jdix -- jdix lock {shell_dir}` or `cd {shell_dir} && nix flake lock`");
+        let lock_name = display_path(&lock);
+        return error.wrap_err(if !lock.exists() {
+            format!("{lock_name} is missing. mise does not write it. Run {write}")
+        } else if !lock_is_used {
+            format!(
+                "{lock_name} is not in the Git index, so the flake cannot use it. Run \
+                 `git -C {shell_dir} add flake.lock`"
+            )
+        } else {
+            format!(
+                "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
+                 in flake.nix declares every input that `outputs` takes, then run {write}"
+            )
+        });
+    }
+    if can_raise_limits && text.contains("evaluator limits") {
+        return error.wrap_err(format!(
+            "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
+             over 2 GiB of memory",
+            display_path(&dir)
+        ));
+    }
+    error.wrap_err(format!(
+        "cannot evaluate the flake in {}",
+        display_path(&dir)
+    ))
+}
+
 async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
@@ -569,6 +697,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "expected a local flake directory with an optional #name"
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
+        check_local(&reference, path, output, explicit.is_some())?;
         // Everything below runs for a trusted project only, also the builders
         // that [runtime::plan_options] gives network access.
         let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
@@ -588,7 +717,9 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         } else {
             ClosureProfile::Standard
         };
-        let root = project.snapshot(profile)?;
+        // `--flake` has no --large-eval, and it alone prompts for trust.
+        let explained = |error| explain(error, &project, !large_eval && !prompt_trust);
+        let root = project.snapshot(profile).map_err(explained)?;
         if let Some(grants) = &grants {
             grants.check_root(&root)?;
         }
@@ -620,7 +751,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         let resolved = if let Some(grants) = grants {
             let offline = Settings::get().offline();
             let inputs = verify_inputs()?;
-            Selection::Git(root.resolve_with_sources_trusted_with_fetches(
+            let resolved = root.resolve_with_sources_trusted_with_fetches(
                 &inputs,
                 system,
                 selection,
@@ -643,7 +774,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                         producer.drv_path
                     )))
                 },
-            )?)
+            );
+            Selection::Git(resolved.map_err(|error| explained(error.into()))?)
         } else {
             let evaluate = || {
                 let inputs = verify_inputs()?;
@@ -662,11 +794,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                             (None, &fetched),
                         )
                     },
-                )?;
+                );
                 #[cfg(not(target_os = "linux"))]
                 let traced =
-                    root.resolve_installable_traced(&inputs, system, selection, Some(&fetched))?;
-                Ok(traced)
+                    root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
+                traced.map_err(|error| explained(error.into()))
             };
             let resolved = if build_import.is_empty() {
                 evaluations::resolve(

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# What mise says about a flake it cannot use, and what to do next.
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+mkdir project
+cd project || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+# Remote flakes and registry names are not local directories.
+assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
+assert_fail_contains "mise nix build 'github:example/tool#cli'" "Clone the repository"
+assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
+assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix:hello"
+assert_fail_contains "mise nix run 'github:NixOS/nixpkgs/master#hello'" "mise use nix:hello"
+assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "Clone the repository"
+assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:hello; echo extra'"
+# A nix: tool has no output set, system or selected outputs.
+assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
+assert_fail_contains "mise nix build 'nixpkgs#hello^*'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#packages.$system.default'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#default'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build path:nixpkgs" "no directory at nixpkgs"
+assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
+assert_fail_contains "mise nix build './absent:dir#cli'" "no directory at ./absent:dir"
+assert_fail_contains "mise nix build '$PWD/a:b'" "no directory at $PWD/a:b"
+# An error other than a missing directory is reported as it is.
+touch file
+assert_fail_contains "mise nix build ./file/flake" "Not a directory"
+
+mkdir dep
+echo '{ outputs = { self }: { }; }' >dep/flake.nix
+write_flake() {
+  cat >flake.nix <<NIX
+{
+  inputs.dep.url = "$1";
+  outputs = { self, dep }: {
+    packages.$system.default = derivation {
+      name = "locked";
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+}
+write_flake path:./dep
+git init -q
+git add .
+assert_fail_contains "mise nix eval" "flake.lock is missing"
+assert_fail_contains "mise nix eval" "jdix lock $(pwd -P)"
+cat >flake.lock <<'JSON'
+{"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
+JSON
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
+git add flake.lock
+assert_contains "mise nix eval" "locked"
+assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
+write_flake path:./other
+assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# A lock may give the project's own node any name.
+sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
+assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
+assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# Outside the Git index, the lock and its names are not used.
+git rm -qf --cached flake.lock
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
+
+# A copied command must name this directory in any shell.
+mkdir '../a {1,2}'
+cp -R flake.nix dep '../a {1,2}/'
+cd '../a {1,2}' || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "mise nix eval" "cd '$(pwd -P)' && nix flake lock"
+
+# A flake.nix over the default limits fails while the project is read.
+mkdir ../large
+cd ../large || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+{
+  echo '{ outputs = { self }: let unused = ['
+  printf '((((((((1)))))))) %.0s' {1..65536}
+  echo "]; in { packages.$system.default = derivation {"
+  echo "name = \"large\"; system = \"$system\"; builder = \"/never-built\"; }; }; }"
+} >flake.nix
+assert_fail_contains "mise nix eval" "Retry with --large-eval"
+assert_contains "mise nix eval --large-eval" "large"
