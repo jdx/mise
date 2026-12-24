@@ -254,10 +254,13 @@ cat >monorepo/packages/a/mise.toml <<EOF
 [skills.child]
 source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/child"
 EOF
-child="find monorepo -path '*/.agents/skills/child' -exec cat {}/SKILL.md ';'"
+# It is linked in that project alone.
+child="find monorepo -path '*/.agents/skills/child' -exec echo {} ';' -exec cat {}/SKILL.md ';'"
+linked="monorepo/packages/a/.agents/skills/child
+# child"
 assert_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
-assert "$child" "# child"
+assert "$child" "$linked"
 find monorepo -name .agents -prune -exec rm -r {} +
 mise uninstall dummy --all
 assert_not_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
-assert "$child" "# child"
+assert "$child" "$linked"

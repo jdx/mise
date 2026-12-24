@@ -1002,7 +1002,8 @@ mise reads the repository's own rules: every `.gitignore` in the work tree and
 `.git/info/exclude`. It leaves out your global excludes file
 (`core.excludesFile`), so the same files count as sources on every machine.
 Inside a submodule, that submodule's own rules and tracked files apply, as in
-git. Files inside `.git` are always excluded. Outside a git work tree, the entry
+git. A task that runs in a git worktree or a cloned repository uses that
+repository's rules, even when it sits in a folder an outer repository ignores. Files inside `.git` are always excluded. Outside a git work tree, the entry
 excludes nothing.
 
 When no positive entry follows `!@gitignore`, mise does not walk into a
