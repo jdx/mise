@@ -162,21 +162,7 @@ impl WorkflowSource {
         if self.version_regex.is_some() {
             runs.truncate(LISTED_RUNS);
         }
-        let mut versions = HashSet::new();
-        Ok(self
-            .with_versions(runs)
-            .await?
-            .into_iter()
-            .filter(|(_, version)| versions.insert(version.clone()))
-            .map(|(run, version)| VersionInfo {
-                version,
-                created_at: Some(run.started_at().to_string()),
-                release_url: Some(run.html_url),
-                // Whatever the version looks like, it is what this tool was set up to follow.
-                prerelease: Some(false),
-                ..Default::default()
-            })
-            .collect())
+        Ok(version_infos(self.with_versions(runs).await?))
     }
 
     async fn artifacts(&self, version: &str, cutoff: Option<jiff::Timestamp>) -> Result<Artifacts> {
@@ -193,6 +179,19 @@ impl WorkflowSource {
                     github::actions::list_run_artifacts(&self.api_url, &self.repo, run.id).await?;
                 if artifacts.is_empty() {
                     bail!("workflow run {} has no artifacts", run.html_url);
+                }
+                // A re-run adds its artifacts to the same list, so the date that was checked is
+                // only theirs if the run has not started again meanwhile.
+                if cutoff.is_some() {
+                    let now = github::actions::get_workflow_run(&self.api_url, &self.repo, run.id)
+                        .await?;
+                    if now.run_attempt != run.run_attempt {
+                        bail!(
+                            "workflow run {} was started again while its artifacts were listed: \
+                             try again later",
+                            run.html_url
+                        );
+                    }
                 }
                 eyre::Ok(Arc::new(artifacts))
             })
@@ -325,6 +324,34 @@ impl WorkflowSource {
             urlencoding::encode(&artifact.name)
         )
     }
+}
+
+/// The versions of `runs`, which are newest first, each listed once. A version that several runs
+/// have built has the date of the first of them, because `minimum_release_age` allows it from
+/// then on: [`WorkflowSource::find_run`] picks the newest of its runs that is old enough.
+fn version_infos(runs: Vec<(WorkflowRun, String)>) -> Vec<VersionInfo> {
+    let mut versions: Vec<VersionInfo> = vec![];
+    let mut listed: HashMap<String, usize> = HashMap::new();
+    for (run, version) in runs {
+        let info = VersionInfo {
+            version: version.clone(),
+            created_at: Some(run.started_at().to_string()),
+            release_url: Some(run.html_url),
+            // Whatever the version looks like, it is what this tool was set up to follow.
+            prerelease: Some(false),
+            ..Default::default()
+        };
+        match listed.get(&version) {
+            // A run with a lower number can have been started again later.
+            Some(&index) if info.created_at < versions[index].created_at => versions[index] = info,
+            Some(_) => {}
+            None => {
+                listed.insert(version, versions.len());
+                versions.push(info);
+            }
+        }
+    }
+    versions
 }
 
 fn started_after(run: &WorkflowRun, before: jiff::Timestamp) -> bool {

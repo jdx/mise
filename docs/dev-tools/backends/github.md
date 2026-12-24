@@ -820,14 +820,18 @@ file, and extracts it if it is an archive. A zip of several files is extracted
 as it is. The upload drops executable permissions, so mise restores them on the
 scripts and binaries in it. An artifact that holds several archives to choose
 from is not supported. [`format`](#format) names the format of the file that is
-installed, so `format = "zip"` always unpacks the zip itself.
+installed, so `format = "zip"` unpacks the zip itself, unless the one file in it
+is a zip too: then that one is unpacked.
 
 The download is checked against the digest GitHub records for the artifact.
 [Artifact attestations](#github-attestations) are checked when the build has
-them, for the artifact and for the one file inside it. `mise lock` does not
-download the artifact to look inside, so an install checks this even when
-`mise.lock` records no attestation. If GitHub cannot be reached for that, mise
-warns and installs the locked artifact.
+them: the one for the artifact, or if it has none, the one for the single file
+inside it. `mise lock` usually does not download the artifact to look inside, so
+an install looks for an attestation even when `mise.lock` records none. If that
+lookup cannot reach GitHub, mise warns and installs the artifact `mise.lock`
+pins. It fails instead when attestations are required, or when
+[`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance)
+or [paranoid mode](/paranoid.html) forces verification.
 
 ## GitHub Enterprise Server {#self-hosted-github}
 

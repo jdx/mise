@@ -118,6 +118,14 @@ pub async fn list_workflow_runs(
     Ok(runs.workflow_runs)
 }
 
+pub async fn get_workflow_run(api_url: &str, repo: &str, run_id: u64) -> Result<WorkflowRun> {
+    let url = format!("{api_url}/repos/{repo}/actions/runs/{run_id}");
+    let headers = get_headers(&url, api_url)?;
+    crate::http::HTTP_FETCH
+        .json_with_headers::<WorkflowRun, _>(&url, &headers)
+        .await
+}
+
 /// The artifacts of a run. Of several with one name, which a re-run leaves behind, only the
 /// newest is returned.
 pub async fn list_run_artifacts(

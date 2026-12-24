@@ -1089,13 +1089,9 @@ fn attestations_supported(api_url: &str) -> bool {
 
 /// The files whose GitHub attestation vouches for the download at `path`: the download itself, and
 /// for a workflow artifact with a zip around it, the file inside, which is what a build attests.
-fn attested_files(
-    path: &Path,
-    opts: &GitBackendOptions<'_>,
-    target: &PlatformTarget,
-) -> Result<Vec<PathBuf>> {
+fn attested_files(path: &Path, asset: &ReleaseAsset) -> Result<Vec<PathBuf>> {
     let mut files = vec![path.to_path_buf()];
-    if opts.installs_workflow_artifact(target) {
+    if workflow::is_artifact_url(&asset.url) {
         let content = workflow::Unwrap::default().artifact(path)?;
         if content.is_inner_file {
             files.push(content.path);
@@ -2514,7 +2510,7 @@ impl UnifiedGitBackend {
         let version = &tv.version;
 
         let signer_pinned = settings.slsa && settings.github.slsa && opts.slsa_signer().is_some();
-        let release = if opts.installs_workflow_artifact(target) {
+        let release = if workflow::is_artifact_url(&asset.url) {
             // A workflow artifact is in no release, but can have attestations.
             Ok(None)
         } else {
@@ -2678,7 +2674,7 @@ impl UnifiedGitBackend {
                 let (owner, repo_name) = (parts[0], parts[1]);
                 let tags = self.attestation_tags(tv, opts, &api_url, asset, target);
                 let mut verified = Err(crate::github::sigstore::AttestationError::NoAttestations);
-                for file in attested_files(&artifact_path, opts, target)? {
+                for file in attested_files(&artifact_path, asset)? {
                     verified = crate::github::sigstore::verify_attestation(
                         &file,
                         owner,
@@ -4030,7 +4026,7 @@ impl UnifiedGitBackend {
         target: &PlatformTarget,
     ) -> Vec<String> {
         // A workflow artifact is built from a branch, not a tag.
-        if tv.version == "latest" || opts.installs_workflow_artifact(target) {
+        if tv.version == "latest" || workflow::is_artifact_url(&asset.url) {
             return vec![];
         }
         let repo = self.repo();
@@ -4416,7 +4412,7 @@ impl UnifiedGitBackend {
             let tags =
                 self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
             let mut verified = Err(VerificationStatus::NoAttestations);
-            for file in attested_files(file_path, &opts, &PlatformTarget::from_current())? {
+            for file in attested_files(file_path, asset)? {
                 verified = self
                     .try_verify_github_attestations(ctx, tv, &file, &api_url, &tags)
                     .await;
@@ -5929,6 +5925,35 @@ mod tests {
             required.as_ref()
         ));
         assert!(!locked_provenance_satisfies(None, required.as_ref()));
+    }
+
+    #[test]
+    fn test_attested_files_follow_the_asset_not_the_configured_url() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extras");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("extras.tar.gz", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.finish().unwrap();
+        let names = |url: &str| {
+            let asset = ReleaseAsset {
+                name: "extras".into(),
+                url: url.into(),
+                url_api: String::new(),
+                digest: None,
+                release_tag: None,
+            };
+            let files = attested_files(&path, &asset).unwrap();
+            files
+                .iter()
+                .map(|f| f.file_name().unwrap().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        let api = "https://api.github.com/repos/o/r/actions/artifacts/1/zip#extras";
+        assert_eq!(names(api), ["extras", "extras.tar.gz"]);
+        assert_eq!(names("https://example.com/extras"), ["extras"]);
     }
 
     #[test]
