@@ -1360,6 +1360,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
+        // Which version a request that did not resolve stands for is unknown, so none of
+        // the tool's versions may go.
+        for (ba, tvl) in &ts.versions {
+            if tvl.versions.len() < tvl.requests.len() {
+                keep_every_installation(ba, &path, &mut needed);
+            }
+        }
         collect_needed_versions(config, &ts, offline, &path, &mut needed).await?;
     }
     keep_daemon_provider_tools(config, offline, &mut needed).await?;
@@ -2540,6 +2547,10 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, O
 /// unreachable remote would otherwise cost a timeout for each one, so a failed
 /// lookup is remembered too.
 async fn rolling_head(config: &Arc<Config>, backend: &Arc<dyn Backend>) -> Option<String> {
+    // Not remembered: the network may only be off for the deferred cleanup.
+    if Settings::get().offline() {
+        return None;
+    }
     static HEADS: std::sync::Mutex<BTreeMap<String, Option<String>>> =
         std::sync::Mutex::new(BTreeMap::new());
     // Keyed by the full source, since two projects can alias different

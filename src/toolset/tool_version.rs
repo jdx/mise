@@ -1720,6 +1720,14 @@ impl ToolVersion {
             let version = request.version();
             return Ok(Self::new(request, version).into_unconfirmed());
         }
+        // An alias for `latest` needs the remote latest too, and a cached one may be old.
+        // Failing keeps every installed version of the tool.
+        if opts.offline
+            && Settings::get().offline()
+            && config.resolve_alias(&backend, v).await? == "latest"
+        {
+            eyre::bail!("cannot resolve {request} offline");
+        }
         let v = resolve_sub_base(
             config,
             &backend,

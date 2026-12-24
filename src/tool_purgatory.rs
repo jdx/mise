@@ -240,6 +240,7 @@ pub async fn auto_prune() -> Result<()> {
     let config = Config::get().await?;
     // The user did not ask for this, so a tracked config that cannot be loaded here
     // is summarized in one line instead of warned about file by file.
+    let offline = mise_util::network::suspend();
     let (prunable, skipped) =
         crate::config::with_quiet_tracked_config_errors(crate::toolset::prunable_tools(
             &config,
@@ -248,7 +249,14 @@ pub async fn auto_prune() -> Result<()> {
         ))
         .await;
     crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
-    let mut prunable = prunable?;
+    let mut prunable = match prunable {
+        Ok(prunable) => prunable,
+        Err(err) => {
+            // What failed now fails again on the next command, after the same scan.
+            finish_pass(vec![], due)?;
+            return Err(err);
+        }
+    };
     // Only the due versions go now. An environment that stays keeps its Python.
     let going = due
         .iter()
@@ -266,15 +274,22 @@ pub async fn auto_prune() -> Result<()> {
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
         .collect::<BTreeMap<_, _>>();
-    let installed_paths = ToolsetBuilder::new()
-        .with_resolve_options(offline_resolve_options())
-        .build(&config)
-        .await?
-        .list_installed_versions(&config)
-        .await?
+    // Reported above already, for the same directory.
+    let (installed, _) = crate::config::with_quiet_tracked_config_errors(async {
+        ToolsetBuilder::new()
+            .with_resolve_options(offline_resolve_options())
+            .build(&config)
+            .await?
+            .list_installed_versions(&config)
+            .await
+    })
+    .await;
+    let installed_paths = installed?
         .into_iter()
         .map(|(_, tv)| tv.install_path())
         .collect::<HashSet<_>>();
+    // Uninstalling runs the user's hooks, which may use the network.
+    drop(offline);
 
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
@@ -469,11 +484,16 @@ pub async fn auto_prune() -> Result<()> {
             // command would reuse it instead of resolving (and recording) its own.
             let mut ts =
                 crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
-            ts.resolve_with_opts(&config, &offline_resolve_options())
-                .await?;
-            // Removing a replaced version changes nothing a lockfile records.
-            crate::config::rebuild_links_and_shims(&config, &ts, &removed_paths, &removed_paths)
-                .await
+            let _offline = mise_util::network::suspend();
+            crate::config::with_quiet_tracked_config_errors(async {
+                ts.resolve_with_opts(&config, &offline_resolve_options())
+                    .await?;
+                // Removing a replaced version changes nothing a lockfile records.
+                crate::config::rebuild_links_and_shims(&config, &ts, &removed_paths, &removed_paths)
+                    .await
+            })
+            .await
+            .0
         }
         .await;
         match reconcile {
@@ -491,13 +511,21 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     if !entries_to_remove.is_empty() || !entries_to_recheck.is_empty() {
-        let recheck_after = now_epoch_seconds()?.saturating_add(RECHECK_INTERVAL.as_secs());
-        let _lock = crate::lock_file::get(state_path(), false)?;
-        let mut state = load_state()?;
-        state.apply_prune_outcome(entries_to_remove, entries_to_recheck, recheck_after);
-        save_state(&state)?;
+        finish_pass(entries_to_remove, entries_to_recheck)?;
     }
     Ok(())
+}
+
+/// Drops the receipts in `removed` and looks at the ones in `kept` again in a day.
+fn finish_pass(
+    removed: Vec<(String, PurgatoryEntry)>,
+    kept: Vec<(String, PurgatoryEntry)>,
+) -> Result<()> {
+    let recheck_after = now_epoch_seconds()?.saturating_add(RECHECK_INTERVAL.as_secs());
+    let _lock = crate::lock_file::get(state_path(), false)?;
+    let mut state = load_state()?;
+    state.apply_prune_outcome(removed, kept, recheck_after);
+    save_state(&state)
 }
 
 #[cfg(test)]
