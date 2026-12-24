@@ -1401,3 +1401,49 @@ async fn test_replace_versions_changes_only_the_new_options_of_an_inline_table()
     );
     file::remove_file(&p).unwrap();
 }
+
+#[tokio::test]
+async fn test_replace_versions_keeps_flat_install_env_keys() {
+    for (file_name, input) in [
+        (
+            ".bump-flat-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "bar", install_env = { BAZ = "qux" } }
+            "#},
+        ),
+        (
+            ".bump-flat-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "bar" # why
+            "#},
+        ),
+    ] {
+        let dump = bump_dummy(file_name, input).await;
+        assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+    }
+}
+
+#[tokio::test]
+async fn test_replace_versions_takes_array_options_from_the_effective_entry() {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".shadowed-array.mise.toml");
+    file::write(
+        &p,
+        indoc! {r#"
+            [tools]
+            nodejs = [{ version = "20", os = ["macos"] }, { version = "22", os = ["macos"] }]
+            node = [{ version = "20", os = ["linux"] }, { version = "22", os = ["linux"] }]
+        "#},
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    let requests = trs.tools.values().next().unwrap().clone();
+    cf.replace_versions(&"node".into(), requests).unwrap();
+    let dump = cf.dump().unwrap();
+    assert!(dump.contains("linux") && !dump.contains("macos"), "{dump}");
+    file::remove_file(&p).unwrap();
+}

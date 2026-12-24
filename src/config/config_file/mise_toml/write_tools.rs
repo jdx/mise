@@ -280,6 +280,25 @@ fn is_unchanged(old: &InlineTable, key: &str, new: &Value) -> bool {
     old.get(key).is_some_and(|old| same_value(old, new))
 }
 
+/// Move each variable of `fresh.install_env` that the file spells as a flat
+/// `"install_env.NAME"` key to that key, so the entry keeps its spelling.
+fn keep_flat_install_env(entry: &InlineTable, fresh: &mut InlineTable) {
+    let Some(Value::InlineTable(mut env)) = fresh.remove("install_env") else {
+        return;
+    };
+    for (key, _) in entry.iter() {
+        if let Some(value) = key
+            .strip_prefix("install_env.")
+            .and_then(|name| env.remove(name))
+        {
+            fresh.insert(key, value);
+        }
+    }
+    if !env.is_empty() {
+        fresh.insert("install_env", env.into());
+    }
+}
+
 /// Write `fresh`, a newly built entry for `request`, into the inline table the file already has,
 /// touching only the values that differ so that layout, key order and comments survive.
 fn merge_inline_entry(
@@ -290,6 +309,7 @@ fn merge_inline_entry(
 ) -> InlineTable {
     let (selector, selector_value) = tool_request_selector(request);
     fresh.remove("version");
+    keep_flat_install_env(&entry, &mut fresh);
     let existing_selector = TOOL_SELECTOR_KEYS
         .iter()
         .find(|key| entry.contains_key(key))
@@ -394,13 +414,26 @@ fn insert_inline_value_preserving_decor(table: &mut InlineTable, key: &str, mut 
 }
 
 fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionOptions) {
-    if options.install_env.is_empty() {
+    // a variable the table spells as a flat `"install_env.NAME"` key stays one
+    let mut nested = options.install_env.clone();
+    nested.retain(|name, env_value| {
+        let flat = format!("install_env.{name}");
+        let Some(item) = table.get(&flat) else {
+            return true;
+        };
+        let new = Value::from(env_value.clone());
+        if !same_item(item, &new) {
+            insert_table_item_preserving_decor(table, &flat, Item::Value(new));
+        }
+        false
+    });
+    if nested.is_empty() {
         return;
     }
 
     match table.get_mut("install_env") {
         Some(Item::Table(env)) => {
-            for (key, env_value) in &options.install_env {
+            for (key, env_value) in &nested {
                 let new = Value::from(env_value.clone());
                 if env.get(key).is_some_and(|item| same_item(item, &new)) {
                     continue;
@@ -409,7 +442,7 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
             }
         }
         Some(Item::Value(Value::InlineTable(env))) => {
-            for (key, env_value) in &options.install_env {
+            for (key, env_value) in &nested {
                 let new = Value::from(env_value.clone());
                 if is_unchanged(env, key, &new) {
                     continue;
@@ -419,7 +452,7 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
         }
         _ => {
             let mut env = InlineTable::new();
-            for (key, env_value) in &options.install_env {
+            for (key, env_value) in &nested {
                 env.insert(key, env_value.clone().into());
             }
             insert_table_item_preserving_decor(
@@ -678,7 +711,7 @@ impl MiseToml {
         let old_entry_options =
             |i: usize| old_options.get(i).cloned().unwrap_or_else(InlineTable::new);
         let existing_arr = tools
-            .get(&existing)
+            .get(&effective)
             .and_then(|i| i.as_value())
             .and_then(|v| v.as_array())
             .cloned();
