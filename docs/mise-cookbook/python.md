@@ -6,14 +6,16 @@ socialDescription: "Set up a requirements.txt virtualenv, a uv project, or uv sc
 # Python
 
 Set up a Python project with mise: a `requirements.txt` project with a
-virtualenv, a uv project, or scripts with inline dependencies. For installing
-Python and the virtualenv settings, see [Python](/lang/python.html).
+virtualenv, a complete uv project with tasks or `[deps.uv]`, or standalone
+scripts with inline dependencies. For installing Python and the virtualenv
+settings, see [Python](/lang/python.html).
 
 ## Use a `requirements.txt` project with a virtualenv {#a-python-project-with-virtualenv}
 
-This recipe expects `requirements.txt`, `app.py` and a `tests/` directory, with
-`pytest` in the requirements. mise creates `.venv` and activates it; the install
-task fills it with the project's dependencies.
+This recipe expects `requirements.txt`, `app.py`, and a `tests/` directory, with
+`pytest` in `requirements.txt`. mise creates and activates `.venv`, and the
+`install` task populates it only when `requirements.txt` changes or the stamp
+file is missing:
 
 ```toml [mise.toml]
 [tools]
@@ -25,59 +27,145 @@ ruff = "latest"
 _.python.venv = { path = ".venv", create = true }
 
 [tasks.install]
-description = "Install dependencies"
+description = "Install dependencies from requirements.txt"
 alias = "i"
-run = "uv pip install -r requirements.txt"
+sources = ["requirements.txt"]
+outputs = [".venv/.installed"]
+run = "uv pip install -r requirements.txt && touch .venv/.installed"
 
 [tasks.app]
 description = "Run the application"
+depends = ["install"]
 run = "python app.py"
 
 [tasks.test]
 description = "Run tests"
+alias = "t"
+depends = ["install"]
 run = "python -m pytest tests/"
 
 [tasks.lint]
 description = "Lint the code"
+alias = "l"
 run = "ruff check ."
 ```
 
-Run `mise run install`, then `mise run test`, `mise run lint` or
-`mise run app`. Add `.venv/` to `.gitignore`. See
-[`_.python.venv`](/lang/python.html#python-venv) for its other options.
+`install` tracks `.venv/.installed` instead of `.venv` itself because
+`_.python.venv` creates the empty `.venv` directory before the task runs. With
+`depends = ["install"]`, running `mise run test` or `mise run app` installs
+missing or updated packages automatically and skips `uv pip install` when
+nothing changed. Pass `mise run --force install` to reinstall from scratch.
+
+Add `.venv/` to `.gitignore`. See [`_.python.venv`](/lang/python.html#python-venv)
+for its other options.
 
 ## Use a uv project {#mise-uv}
 
-This recipe expects a project created by `uv init`, which writes
-`pyproject.toml` and `.python-version`. mise reads the Python version from
-`.python-version` and activates the virtualenv that uv manages:
+This recipe expects a project created by `uv init` (with `pyproject.toml`,
+`.python-version`, and `uv.lock`, plus `pytest` and `ruff` in your dev
+dependencies). mise reads the Python version from `.python-version`, points uv
+at mise's interpreter via `UV_PYTHON`, activates `.venv` automatically, and
+exposes common project commands as tasks:
 
 ```toml [mise.toml]
-[tools]
-uv = "latest"
-
 [settings]
 idiomatic_version_file_enable_tools = ["python"]
 python.uv_venv_auto = "create|source"
+
+[tools]
+uv = "latest"
+
+[env]
+UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
+
+[tasks.sync]
+description = "Sync locked dependencies"
+sources = ["pyproject.toml", "uv.lock"]
+outputs = [".venv"]
+run = "uv sync --locked"
+
+[tasks.test]
+description = "Run tests"
+alias = "t"
+depends = ["sync"]
+run = "uv run --locked pytest"
+
+[tasks.lint]
+description = "Lint with ruff"
+alias = "l"
+depends = ["sync"]
+run = "uv run --locked ruff check ."
+
+[tasks.fmt]
+description = "Format with ruff"
+depends = ["sync"]
+run = "uv run --locked ruff format ."
 ```
 
-Run `mise install`, then `mise exec -- uv sync` to create `uv.lock` and
-`.venv`. mise finds the uv project through `uv.lock`, so
-[`python.uv_venv_auto`](/lang/python.html#uv-projects) has no effect until that
-file exists. Use `"source"` instead if only uv should create `.venv`.
+`UV_PYTHON` with `tools = true` resolves after mise loads Python, so `uv sync`
+and `uv run` use the interpreter mise installed rather than downloading a
+separate copy.
 
-In a shell with mise activated, `python` resolves to `.venv/bin/python` at the
-next prompt. To check without activation:
+For a brand-new repository without `uv.lock` yet, run `mise install` and then
+`mise exec -- uv sync` once to generate `uv.lock` and `.venv`. mise discovers
+the uv project through `uv.lock`, so
+[`python.uv_venv_auto`](/lang/python.html#uv-projects) takes effect once that
+file exists. Use `"source"` instead of `"create|source"` if only uv should
+create `.venv`.
+
+Run `mise run test`, `mise run lint`, or `mise run fmt` from the project root.
+In an activated shell, `python` also resolves to `.venv/bin/python` at the next
+prompt. Check without shell activation:
 
 ```sh
 mise exec -- python -c 'import sys; print(sys.executable)'
 # /path/to/project/.venv/bin/python
 ```
 
-To have mise run `uv sync` when `pyproject.toml` or `uv.lock` changes, use the
-experimental [`mise deps`](/dev-tools/deps.html): keep `python.uv_venv_auto` at
-`"source"`, set `experimental = true` under `[settings]`, add `[deps.uv]`, and
-run `mise deps`.
+### Sync dependencies automatically with `[deps.uv]` {#sync-with-deps-uv}
+
+The experimental [`[deps.uv]`](/dev-tools/deps.html) provider replaces the
+`sync` task and runs `uv sync` automatically before `mise run` and `mise exec`
+whenever `pyproject.toml` or `uv.lock` changes or `.venv` is missing. Keep
+`python.uv_venv_auto = "source"` so `[deps.uv]` creates `.venv` while mise
+activates it:
+
+```toml [mise.toml]
+[settings]
+experimental = true
+idiomatic_version_file_enable_tools = ["python"]
+python.uv_venv_auto = "source"
+
+[tools]
+uv = "latest"
+
+[env]
+UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
+
+[deps.uv]
+auto = true
+
+[tasks.test]
+description = "Run tests"
+alias = "t"
+run = "uv run --locked pytest"
+
+[tasks.lint]
+description = "Lint with ruff"
+alias = "l"
+run = "uv run --locked ruff check ."
+
+[tasks.fmt]
+description = "Format with ruff"
+run = "uv run --locked ruff format ."
+```
+
+Check provider status or run a manual sync with:
+
+```sh
+mise deps install uv --explain
+mise deps install uv
+```
 
 ### Share Python installs with uv {#syncing-python-versions-installed-by-mise-and-uv}
 

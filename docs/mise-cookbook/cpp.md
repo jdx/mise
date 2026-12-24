@@ -4,64 +4,152 @@ description: "Install CMake with mise and define configure, build and clean task
 
 # C++ and CMake
 
-Pin CMake for a C++ project and run its configure, build and clean steps as
-tasks. A C or C++ compiler must already be installed, for example through your
-operating system's development tools; installing CMake does not install a
-compiler.
+Pin CMake and Ninja for a C++ project, configure compiler flags and
+`compile_commands.json` in `[env]`, check host build prerequisites with
+`[doctor.checks]`, and run configure, build, test, and clean as cached tasks.
 
-## Build a CMake project {#a-c-project-with-cmake}
+A C++ compiler must already be installed through your operating system's
+development tools, because CMake and Ninja do not install a compiler.
 
-The tasks use CMake's build interface, so they work with any generator, such as
-Make or Ninja:
+## Build and test a CMake project {#a-c-project-with-cmake}
+
+This recipe pairs CMake with Ninja so builds run in parallel by default and
+generates `build/compile_commands.json` for language servers such as `clangd`:
 
 ```toml [mise.toml]
 [tools]
 cmake = "4"
+ninja = "1"
+
+[env]
+CMAKE_GENERATOR = "Ninja"
+CMAKE_BUILD_TYPE = { default = "Debug" }
+CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
 
 [tasks.configure]
-description = "Configure the CMake build"
+description = "Configure the CMake build with Ninja"
+sources = ["CMakeLists.txt"]
+outputs = ["build/build.ninja", "build/compile_commands.json"]
 run = "cmake -S . -B build"
 
 [tasks.build]
 description = "Build the project"
 alias = "b"
 depends = ["configure"]
+sources = ["CMakeLists.txt", "src/**/*"]
+outputs = ["build/app"]
 run = "cmake --build build"
 
+[tasks.test]
+description = "Run tests with CTest"
+alias = "t"
+depends = ["build"]
+run = "ctest --test-dir build --output-on-failure"
+
 [tasks.clean]
-description = "Clean compiled targets and keep the CMake configuration"
+description = "Remove compiled targets and keep the CMake configuration"
 alias = "c"
 run = "cmake --build build --target clean"
 ```
 
-For a runnable example, add a `CMakeLists.txt` and a source file next to
+`CMAKE_BUILD_TYPE = { default = "Debug" }` sets a debug build unless the caller
+overrides it, for example with `CMAKE_BUILD_TYPE=Release mise run --force build`.
+When you switch build types often, use separate build directories or
+`CMakePresets.json` instead of reusing `build/`.
+
+Because `configure` and `build` declare
+[`sources` and `outputs`](/tasks/task-configuration.html#sources), mise skips
+reconfiguring when `CMakeLists.txt` has not changed and skips recompiling when
+sources under `src/` are older than `build/app`. For larger projects, expand
+`sources` to cover subdirectories such as `**/CMakeLists.txt`, `cmake/**/*.cmake`,
+and `include/**/*`.
+
+For a runnable example, add `CMakeLists.txt` and `src/main.cpp` next to
 `mise.toml`. `cmake_minimum_required` states the oldest CMake the project
-supports; the `[tools]` entry picks the one you build with:
+supports; `[tools]` selects the version you build with:
 
 ```cmake [CMakeLists.txt]
 cmake_minimum_required(VERSION 3.20)
-project(hello LANGUAGES CXX)
-add_executable(hello main.cpp)
+project(app LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(app src/main.cpp)
+
+enable_testing()
+add_test(NAME smoke COMMAND app)
 ```
 
-```cpp [main.cpp]
+```cpp [src/main.cpp]
 #include <iostream>
 
 int main() {
-    std::cout << "Hello from CMake\n";
+    std::cout << "Hello from CMake and Ninja\n";
 }
 ```
 
-Run `mise run build`, then `./build/hello`. The build task configures the
-`build` directory before it compiles. Add `build/` to `.gitignore`.
+Run the full build and test chain from the project root:
 
-With a single-configuration generator such as Unix Makefiles, the program is
-`build/hello`. Multi-configuration generators, such as Visual Studio or Ninja
-Multi-Config, put it in a configuration subdirectory; build one configuration
-with `mise run build -- --config Debug` and look in that generator's output
-path.
+```sh
+mise run test
+```
 
-After the first build, `mise run clean` removes compiled targets with the
-generator's clean target and keeps the build configuration. See
+`mise run test` installs CMake and Ninja if needed, configures `build/`, compiles
+`build/app`, and runs CTest. Run `./build/app` directly to check the binary, or
+`mise run clean` to remove compiled targets while keeping the CMake cache. Add
+`build/` to `.gitignore`.
+
+On Windows, Ninja picks up the MSVC compiler when run from a Visual Studio
+Developer Command Prompt, or you can drop `CMAKE_GENERATOR = "Ninja"` to use
+CMake's default Visual Studio generator. With multi-configuration generators
+such as Visual Studio or Ninja Multi-Config, pass `--config Debug` (or
+`Release`) to `cmake --build` and `ctest -C Debug`. See
 [CMake's command-line reference](https://cmake.org/cmake/help/latest/manual/cmake.1.html)
-for generator selection and build options.
+for generator options.
+
+## Check and install system prerequisites {#system-prerequisites}
+
+Declare checks in [`[doctor.checks]`](/configuration/project-diagnostics.html)
+so teammates and CI can verify the host compiler and native libraries before
+building. Pair them with [`[bootstrap.packages]`](/bootstrap/packages/) when you
+also want mise to install missing OS packages on demand:
+
+```toml [mise.toml]
+[doctor.checks.compiler]
+description = "A C++ compiler is available"
+run = "command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null"
+hint = "Install a C++ compiler with `mise bootstrap packages apply` on Linux, or `xcode-select --install` on macOS."
+os = ["linux", "macos"]
+
+[doctor.checks.openssl]
+description = "OpenSSL development headers are discoverable"
+run = "pkg-config --exists openssl"
+hint = "Run `mise bootstrap packages apply` to install the OpenSSL development package."
+os = ["linux", "macos"]
+
+[bootstrap.packages]
+"apt:build-essential" = "latest"
+"dnf:gcc-c++" = "latest"
+pkg-config = { names = { apt = "pkg-config", dnf = "pkgconf-pkg-config", brew = "pkgconf" } }
+openssl = { names = { apt = "libssl-dev", dnf = "openssl-devel", brew = "openssl@3" } }
+```
+
+Check whether the current machine satisfies the project's requirements:
+
+```sh
+mise doctor project
+```
+
+To preview and install any missing system packages declared under
+`[bootstrap.packages]`:
+
+```sh
+mise bootstrap packages status
+mise bootstrap packages apply --dry-run
+mise bootstrap packages apply
+```
+
+`mise doctor project` checks requirements on demand and does not install
+packages on its own; `mise bootstrap packages apply` installs only the packages
+whose manager applies to the host.

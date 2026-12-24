@@ -5,29 +5,62 @@ socialDescription: "Highlight mise task scripts in Neovim and add language-serve
 
 # Neovim
 
-Highlight the scripts embedded in `mise.toml` and the metadata comments in file
-tasks with Treesitter, then add language-server features to embedded scripts
-with otter.nvim.
+Set up Neovim for mise: connect `mise lsp` for `mise.toml` diagnostics and
+completion, expose mise-managed tools to Neovim's language servers and
+formatters, highlight embedded task scripts with Treesitter, and add LSP
+features to embedded scripts with `otter.nvim`.
 
-Before adding the queries, install the Treesitter parsers for `toml`, `bash`, and
-any injected languages you use (`kdl` for `#USAGE`, for example). Enable Treesitter
-highlighting through your Neovim setup. Query files alone do not install parsers
-or start highlighting; see [Neovim's Treesitter documentation](https://neovim.io/doc/user/treesitter.html).
+Paths below are relative to `stdpath("config")`, normally `~/.config/nvim`. The
+Lua plugin specifications assume you use [`lazy.nvim`](https://github.com/folke/lazy.nvim).
 
-Paths below are relative to `stdpath("config")`, normally `~/.config/nvim`. The Lua
-plugin specifications assume you already use lazy.nvim.
+## Language server and tool integration {#language-server-and-tool-integration}
+
+Start with these three pieces so Neovim understands both `mise.toml` and the
+tools your project installs:
+
+1. Enable [`mise lsp`](/lsp.html) in Neovim 0.11 or later for schema
+   diagnostics, key and tool completion, hover docs, formatting, and task
+   navigation in mise config files:
+
+   ```lua
+   vim.lsp.config("mise", {
+     cmd = { "mise", "lsp" },
+     filetypes = { "toml" },
+     root_markers = { "mise.toml", ".mise.toml" },
+   })
+   vim.lsp.enable("mise")
+   ```
+
+   `mise lsp` ignores non-mise TOML files such as `Cargo.toml` and
+   `pyproject.toml`. If you also run another TOML language server such as Tombi
+   or Taplo, pass `init_options` to turn off duplicate capabilities; see
+   [Language server](/lsp.html#language-server-options).
+
+2. Put mise's shims directory on `PATH` so language servers, formatters, and
+   Neovim's terminal resolve project-pinned tools. See
+   [Editors and IDEs](/ide-integration.html#neovim) for the `vim.env.PATH`
+   snippet and `MISE_DATA_DIR` note.
+
+3. For an all-in-one community plugin that wires up language servers and
+   formatters from `mise.toml` and runs mise tasks inside Neovim, try
+   [miser.nvim](https://github.com/carldaws/miser.nvim).
 
 ## Syntax highlighting
 
+Before adding the queries below, install the Treesitter parsers for `toml`,
+`bash`, and any injected languages you use (`kdl` for `#USAGE`, for example),
+and enable Treesitter highlighting in your Neovim setup. Query files alone do
+not install parsers or start highlighting; see
+[Neovim's Treesitter documentation](https://neovim.io/doc/user/treesitter.html).
+
 ### Run commands
 
-Use [Treesitter](https://github.com/nvim-treesitter/nvim-treesitter) to highlight
-the code in the `run` commands of your mise files. The screenshot shows the
-result:
+Use [Treesitter](https://github.com/nvim-treesitter/nvim-treesitter) to
+highlight the code in `run` commands inside mise config files:
 
 ![run cmd syntax highlighting demo](./run-cmd-syntax-hl.png)
 
-In your Neovim config, create an `after/queries/toml/injections.scm` file with these queries:
+Create `after/queries/toml/injections.scm` with these queries:
 
 ```query
 ; extends
@@ -90,120 +123,108 @@ In your Neovim config, create an `after/queries/toml/injections.scm` file with t
 )
 ```
 
-The `is-mise?` predicate restricts the highlighting to mise files instead of all
-TOML files. If you do not need this distinction, remove the lines containing
-`(#is-mise?)`. Otherwise, define the predicate in your Neovim config, for
-example with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
+The `is-mise?` predicate restricts the injections to mise files instead of every
+TOML buffer. Define a shared filename check in `lua/mise_files.lua` so both
+Treesitter and `otter.nvim` match the same config paths:
+
+```lua [lua/mise_files.lua]
+local M = {}
+
+function M.is_mise_file(bufnr)
+  local filepath = vim.fs.normalize(vim.api.nvim_buf_get_name(tonumber(bufnr) or 0))
+  local filename = vim.fn.fnamemodify(filepath, ":t")
+  return filename:match("^%.?mise.*%.toml$") ~= nil
+    or filepath:match("/%.?mise/config%.toml$") ~= nil
+    or filepath:match("/%.?mise/config%.local%.toml$") ~= nil
+    or filepath:match("/%.?mise/config%.[^/]+%.toml$") ~= nil
+    or filepath:match("/%.config/mise/mise%.toml$") ~= nil
+    or filepath:match("/%.config/mise/mise%.local%.toml$") ~= nil
+    or filepath:match("/%.?mise/conf%.d/[^/]+%.toml$") ~= nil
+end
+
+return M
+```
+
+Register the `is-mise?` predicate in your `nvim-treesitter` plugin spec:
 
 ```lua
 {
   "nvim-treesitter/nvim-treesitter",
   init = function()
+    local mise_files = require("mise_files")
     require("vim.treesitter.query").add_predicate("is-mise?", function(_, _, bufnr, _)
-      local filepath = vim.fs.normalize(vim.api.nvim_buf_get_name(tonumber(bufnr) or 0))
-      local filename = vim.fn.fnamemodify(filepath, ":t")
-      return filename:match("^%.?mise.*%.toml$") ~= nil
-        or filepath:match("/%.?mise/config%.toml$") ~= nil
-        or filepath:match("/%.?mise/config%.local%.toml$") ~= nil
-        or filepath:match("/%.?mise/config%.[^/]+%.toml$") ~= nil
-        or filepath:match("/%.config/mise/mise%.toml$") ~= nil
-        or filepath:match("/%.config/mise/mise%.local%.toml$") ~= nil
-        or filepath:match("/%.?mise/conf%.d/[^/]+%.toml$") ~= nil
+      return mise_files.is_mise_file(bufnr)
     end, { force = true, all = false })
   end,
 },
 ```
 
-This recognizes mise-named files and grouped config files such as
-`.config/mise/config.toml`. Adjust the predicate if your project uses a custom
-config filename, for example one set with
+Adjust `lua/mise_files.lua` if your project uses a custom config filename, such
+as one set with
 [`override_config_filenames`](/configuration/settings.html#override_config_filenames).
 
-The queries handle a string `run` value and each string in a `run` array; the
-`{ task = "..." }` steps in an array are not scripts and are left alone. The
-shebang queries handle a direct interpreter path and `/usr/bin/env <name>`, and
-accept whitespace before the `#!` because mise trims it too.
-The extracted name must match an installed Treesitter language; wrappers such as
-`env -S uv run` and versioned names such as `python3` need a custom mapping or
-query. The `sh` fallback controls highlighting only; it matches the default inline shell
-described in [TOML tasks](/tasks/toml-tasks.html#shell-shebang). Neovim
-highlights `sh` with the `bash` parser.
+The queries handle a string `run` value and each string in a `run` array, and
+leave `{ task = "..." }` steps untouched. Shebang queries match direct
+interpreter paths and `/usr/bin/env <name>`, including leading whitespace before
+`#!`. The extracted name must match an installed Treesitter language; wrappers
+such as `env -S uv run` or versioned names such as `python3` need an extra
+mapping. The `sh` fallback matches mise's default inline shell in
+[TOML tasks](/tasks/toml-tasks.html#shell-shebang) (Neovim highlights `sh` with
+the `bash` parser).
 
 ### `#MISE` and `#USAGE` comments in file tasks {#mise-and-usage-comments-in-file-tasks}
 
-Treesitter can also highlight the `#MISE` and `#USAGE` comments in file tasks.
-The screenshot shows the result:
+Treesitter can also highlight `#MISE` (TOML) and `#USAGE` (KDL) metadata
+comments in [file tasks](/tasks/file-tasks.html):
 
 ![USAGE spec syntax highlighting demo](./usage-spec-syntax-hl.png)
 
-In your Neovim config, create an `after/queries/bash/injections.scm` file with these queries:
+Create `after/queries/bash/injections.scm`:
 
 ```query
 ; extends
 
-; ============================================================================
-; #MISE comments - TOML injection
-; ============================================================================
-; This injection captures comment lines starting with "#MISE ", "# MISE ",
-; "#[MISE] " or "# [MISE] " and treats them as TOML code blocks for syntax
-; highlighting.
-;
-; #MISE format
-; The (#offset!) directive skips the "#MISE " prefix (6 characters) from the source
+; #MISE comments (TOML injection)
 ((comment) @injection.content
   (#lua-match? @injection.content "^#MISE ")
   (#offset! @injection.content 0 6 0 1)
   (#set! injection.language "toml"))
 
-; # MISE format
 ((comment) @injection.content
   (#lua-match? @injection.content "^# MISE ")
   (#offset! @injection.content 0 7 0 1)
   (#set! injection.language "toml"))
 
-; #[MISE] format
 ((comment) @injection.content
   (#lua-match? @injection.content "^#%[MISE%] ")
   (#offset! @injection.content 0 8 0 1)
   (#set! injection.language "toml"))
 
-; # [MISE] format
 ((comment) @injection.content
   (#lua-match? @injection.content "^# %[MISE%] ")
   (#offset! @injection.content 0 9 0 1)
   (#set! injection.language "toml"))
 
-; ============================================================================
-; #USAGE comments - KDL injection
-; ============================================================================
-; This injection captures consecutive comment lines starting with "#USAGE ",
-; "# USAGE ", "#[USAGE] " or "# [USAGE] " and treats them as a single KDL code
-; block for syntax highlighting.
-;
-; #USAGE format
+; #USAGE comments (combined KDL injection)
 ((comment) @injection.content
   (#lua-match? @injection.content "^#USAGE ")
-  ; Extend the range one byte to the right, to include the trailing newline.
-  ; see https://github.com/neovim/neovim/discussions/36669#discussioncomment-15054154
+  ; Extend one byte right to include the trailing newline
   (#offset! @injection.content 0 7 0 1)
   (#set! injection.combined)
   (#set! injection.language "kdl"))
 
-; # USAGE format
 ((comment) @injection.content
   (#lua-match? @injection.content "^# USAGE ")
   (#offset! @injection.content 0 8 0 1)
   (#set! injection.combined)
   (#set! injection.language "kdl"))
 
-; #[USAGE] format
 ((comment) @injection.content
   (#lua-match? @injection.content "^#%[USAGE%] ")
   (#offset! @injection.content 0 9 0 1)
   (#set! injection.combined)
   (#set! injection.language "kdl"))
 
-; # [USAGE] format
 ((comment) @injection.content
   (#lua-match? @injection.content "^# %[USAGE%] ")
   (#offset! @injection.content 0 10 0 1)
@@ -211,21 +232,12 @@ In your Neovim config, create an `after/queries/bash/injections.scm` file with t
   (#set! injection.language "kdl"))
 ```
 
-These combined injections work on Neovim 0.11 and 0.12. Neovim 0.12 also accepts
-a multi-node pattern, `((comment)+ @injection.content ...)`, without
-`injection.combined`. That pattern requires every comment in a run of
-consecutive comments to match, so it does not highlight a `#USAGE` block that
-directly follows the shebang or a `#MISE` line, and Neovim 0.11 and earlier
-reject it with an `#offset!` error.
-
-The same queries work with other grammars that represent `#` comments as
-`comment` nodes. Use `:InspectTree` to check the node names in your parser.
-Treesitter injections are per language, so add the queries to each language's
-query file. For example, put them in `after/queries/python/injections.scm` to
-enable them for Python as well as Bash.
+These combined injections work on Neovim 0.11 and 0.12. Copy the same queries to
+other `#`-comment languages such as `after/queries/python/injections.scm` when
+their grammar uses `comment` nodes (check with `:InspectTree`).
 
 For languages with `//` comments, such as JavaScript, create
-`after/queries/javascript/injections.scm` with:
+`after/queries/javascript/injections.scm`:
 
 ```query
 ; extends
@@ -268,17 +280,16 @@ For languages with `//` comments, such as JavaScript, create
   (#set! injection.language "kdl"))
 ```
 
-Keep the `; extends` line. Without it, Neovim uses only the first
-`injections.scm` on `runtimepath`, and `after/` directories come last, so your
-file is ignored whenever Neovim or a plugin already provides injections for that
-language. To replace the bundled queries instead, put the file in
-`~/.config/nvim/queries/<lang>/` (not `after/`) and leave out `; extends`.
+Keep the `; extends` line so Neovim appends your queries to bundled ones instead
+of ignoring files in `after/`.
 
 ## Add LSP features to embedded scripts {#enable-lsp-for-embedded-lang-in-run-commands}
 
-Use [`otter.nvim`](https://github.com/jmbuhr/otter.nvim) to enable LSP features
-and code completion for code embedded in your mise files. With
-[`lazy.nvim`](https://github.com/folke/lazy.nvim):
+Use [`otter.nvim`](https://github.com/jmbuhr/otter.nvim) to attach language
+servers such as `bashls` or `pyright` to the scripts embedded in `mise.toml`.
+Check `mise_files.is_mise_file(args.buf)` in the `FileType` callback so otter
+activates only on mise config files and leaves `Cargo.toml`, `pyproject.toml`,
+and other TOML buffers alone:
 
 ```lua
 {
@@ -287,33 +298,34 @@ and code completion for code embedded in your mise files. With
     "nvim-treesitter/nvim-treesitter",
   },
   config = function()
+    local mise_files = require("mise_files")
     vim.api.nvim_create_autocmd({ "FileType" }, {
       pattern = { "toml" },
-      group = vim.api.nvim_create_augroup("EmbedToml", {}),
-      callback = function()
-        require("otter").activate()
+      group = vim.api.nvim_create_augroup("MiseOtter", { clear = true }),
+      callback = function(args)
+        if mise_files.is_mise_file(args.buf) then
+          require("otter").activate()
+        end
       end,
     })
   end,
 },
 ```
 
-This activates otter in every TOML buffer. To limit it to mise files, check the
-buffer name with the same patterns as the `is-mise?` predicate before calling
-`activate()`.
-
-otter.nvim needs both the [injection queries](#run-commands) and a configured
-language server for each embedded language. It creates the embedded buffers and
-routes requests; it does not install the language servers. See
+`otter.nvim` needs both the [injection queries](#run-commands) and a configured
+language server for each embedded language. It creates the virtual buffers and
+routes LSP requests; it does not install language servers. See
 [otter.nvim's setup guide](https://github.com/jmbuhr/otter.nvim#how-do-i-use-otternvim).
 
 ## Troubleshooting
 
-- Run `:checkhealth vim.treesitter` to check parser availability.
-- Use `:InspectTree` to confirm the TOML `run` value or file-task comment matches
-  the query's node types. These queries cover `run` values, as a string or an array of
-  strings; `run_windows` needs additional patterns.
-- If a predicate is unknown, load the Lua registration before opening the file,
-  or remove `(#is-mise?)` to apply the query to all TOML files.
-- If highlighting works but LSP features do not, verify that the same language
-  server works in an ordinary file before debugging the embedded buffer.
+- Run `:checkhealth vim.treesitter` to verify installed parsers, and
+  `:checkhealth vim.lsp` to verify that `mise` is attached to `mise.toml`.
+- Use `:InspectTree` to confirm the TOML `run` value or file-task comment
+  matches the query's node types. The queries above cover `run` values;
+  `run_windows` needs matching patterns.
+- If a predicate is unknown, load the `nvim-treesitter` `init` block before
+  opening a mise file, or remove `(#is-mise?)` to apply the query to all TOML
+  files.
+- If highlighting works but embedded LSP features do not, verify that the
+  embedded language's server attaches in a normal standalone file first.
