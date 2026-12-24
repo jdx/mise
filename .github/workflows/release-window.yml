@@ -18,9 +18,11 @@ name: release-window
 # - from 00:00 Central if the release PR is armed. Refreshing it takes 10-15
 #   minutes and its checks 2h-2h40m, so they finish at about 03:00.
 # - at any time while the release PR has the `release-now` label.
-# Pushing the release tag lifts the hold and PRs with auto-merge on then merge
-# by themselves. If the release has not merged by 08:00 Central the hold ends
-# anyway, with a comment on the release PR; `release-now` there restores it.
+# Once the release PR merges, later merges cannot change what is tagged, so any
+# run after that lets PRs go. The release tag being pushed starts one that lifts
+# the hold everywhere, and PRs with auto-merge on then merge by themselves. If
+# the release has not merged by 08:00 Central the hold ends anyway, with a
+# comment on the release PR; `release-now` there restores it.
 #
 # To merge a held PR anyway, such as a fix for the release, add `release-now`
 # to that PR. Dispatch this workflow to apply any other change right away.
@@ -107,7 +109,7 @@ jobs:
             local pr number draft armed now hour
             HOLDER=""
             pr=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:release&base=main&state=open" \
-              --jq '.[0] // empty | [.number, .draft, .auto_merge != null, any(.labels[]; .name == "release-now")] | @tsv')
+              --jq '.[0] // empty | [.number, .draft, .auto_merge != null, any(.labels[]; .name == "release-now")] | @tsv') || return 1
             [ -n "$pr" ] || return 0
             read -r number draft armed now <<<"$pr"
             [ "$draft" = false ] || return 0
@@ -129,7 +131,27 @@ jobs:
             fi
           }
 
-          # Hold or let go of every open PR into main whose status is out of date.
+          # Writes commit $2's status for PR $1. Runs for different PRs are not
+          # serialized, so a label, base branch or the hold itself can change
+          # while this runs and another run may already have written the status.
+          # Read everything again after writing, until what was written is right.
+          settle_pr() {
+            local pr base now posted=""
+            for _ in 1 2 3; do
+              find_holder || return 1
+              pr=$(gh api "repos/$REPO/pulls/$1" \
+                --jq '[.base.ref, any(.labels[]; .name == "release-now")] | @tsv') || return 1
+              read -r base now <<<"$pr"
+              other_state "$base" "$now"
+              [ "$STATE" != "$posted" ] || return 0
+              set_status "$2" "$STATE" "$DESCRIPTION" || return 1
+              posted="$STATE"
+            done
+          }
+
+          # Hold or let go of every open PR into main whose status is out of
+          # date, except one whose head is the release commit $1: that status
+          # belongs to the release PR.
           update_other_prs() {
             local prs number sha now current lifted=0 failed=0
             find_holder
@@ -137,7 +159,7 @@ jobs:
               --jq ".[] | select(.head.repo.full_name == \"$REPO\" and .head.ref != \"release\")
                 | [.number, .head.sha, any(.labels[]; .name == \"release-now\")] | @tsv")
             while read -r number sha now; do
-              [ -n "$number" ] || continue
+              [ -n "$number" ] && [ "$sha" != "$1" ] || continue
               other_state main "$now"
               if ! current=$(gh api "repos/$REPO/commits/$sha/status?per_page=100" \
                 --jq '[.statuses[] | select(.context == "release-window")][0].state // empty'); then
@@ -146,8 +168,8 @@ jobs:
               fi
               [ "$current" != "$STATE" ] || continue
               echo "#$number:"
-              set_status "$sha" "$STATE" "$DESCRIPTION" || { failed=1; continue; }
-              if [ "$current" = pending ]; then lifted=$((lifted + 1)); fi
+              settle_pr "$number" "$sha" || { failed=1; continue; }
+              if [ "$current" = pending ] && [ "$STATE" = success ]; then lifted=$((lifted + 1)); fi
             done <<<"$prs"
 
             if [ "$EVENT_NAME" = schedule ] && [ -z "$HOLDER" ] && [ "$lifted" -gt 0 ]; then
@@ -198,7 +220,7 @@ jobs:
 
           if [ "$EVENT_NAME" != "pull_request" ] || { [ "$HEAD_REF" = "release" ] && [ "$HEAD_REPO" = "$REPO" ]; }; then
             update_release_pr "$release_sha"
-            update_other_prs
+            update_other_prs "$release_sha"
             exit 0
           fi
 
@@ -209,17 +231,4 @@ jobs:
             exit 0
           fi
 
-          # The hold may start or end while this runs, and the run that changes
-          # the other PRs may already have passed this one. Check again after
-          # writing, until the status written is still the right one.
-          posted=""
-          for _ in 1 2 3; do
-            find_holder
-            pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER" \
-              --jq '[.base.ref, any(.labels[]; .name == "release-now")] | @tsv')
-            read -r base now <<<"$pr"
-            other_state "$base" "$now"
-            [ "$STATE" != "$posted" ] || break
-            set_status "$HEAD_SHA" "$STATE" "$DESCRIPTION"
-            posted="$STATE"
-          done
+          settle_pr "$PR_NUMBER" "$HEAD_SHA"
