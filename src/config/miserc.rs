@@ -28,6 +28,7 @@ use crate::tera::{
 
 static MISERC: OnceLock<MisercSettings> = OnceLock::new();
 static INVOCATION_CWD: OnceLock<Option<PathBuf>> = OnceLock::new();
+static STARTUP_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Load operator-owned environment selection without discovering project files.
 pub(crate) fn init_global_only() {
@@ -58,13 +59,24 @@ fn load_global_miserc_settings() -> MisercSettings {
 /// Initialize miserc settings by loading shared and local miserc files.
 /// This must be called early in the initialization process, before
 /// MISE_ENV or other early settings are accessed.
-pub fn init() -> Result<()> {
-    let _ = invocation_cwd();
+///
+/// `cd` is the directory `--cd` or `MISE_CD` names. mise changes to it only
+/// once the settings load, which is after this, so project files are searched
+/// for from it here, as a run started there would.
+pub fn init(cd: Option<&Path>) -> Result<()> {
+    let cwd = invocation_cwd();
     // `main` initializes this before its hook-env fast path, and `cli::run`
     // calls again when that path falls through; a second load would only be
     // discarded.
     if MISERC.get().is_some() {
         return Ok(());
+    }
+    // A `cd` that is not a directory is reported once arguments are parsed.
+    if let Some(dir) = cd
+        .map(|cd| cwd.map_or_else(|| cd.to_path_buf(), |cwd| cwd.join(cd)))
+        .filter(|dir| dir.is_dir())
+    {
+        let _ = STARTUP_DIR.set(dunce::canonicalize(&dir).unwrap_or(dir));
     }
     let settings = load_miserc_settings()?;
     let _ = MISERC.set(settings);
@@ -82,6 +94,15 @@ pub(crate) fn invocation_cwd() -> Option<&'static Path> {
     INVOCATION_CWD
         .get_or_init(|| std::env::current_dir().ok())
         .as_deref()
+}
+
+/// The directory this run counts as started in: the one `--cd` or `MISE_CD`
+/// names, or else the one mise was invoked from.
+fn startup_dir() -> Option<&'static Path> {
+    STARTUP_DIR
+        .get()
+        .map(PathBuf::as_path)
+        .or_else(invocation_cwd)
 }
 
 /// Get the loaded miserc settings, or default if not initialized.
@@ -500,14 +521,18 @@ fn load_miserc_settings() -> Result<MisercSettings> {
     if super::Settings::no_config() {
         return Ok(MisercSettings::default());
     }
-    load_miserc_files(find_miserc_files(std::env::current_dir().ok().as_deref()))
+    let cwd = STARTUP_DIR
+        .get()
+        .cloned()
+        .or_else(|| std::env::current_dir().ok());
+    load_miserc_files(find_miserc_files(cwd.as_deref()))
 }
 
 fn load_miserc_files(files: Vec<PathBuf>) -> Result<MisercSettings> {
-    // Use the invocation directory, not the current one: the global ignore list
-    // is rendered lazily, possibly after `-C` changed directory, and must match
-    // what startup rendered.
-    load_miserc_files_from(files, invocation_cwd())
+    // Use the startup directory, not the current one: the global ignore list is
+    // rendered lazily, possibly after the directory changed again, and must
+    // match what startup rendered.
+    load_miserc_files_from(files, startup_dir())
 }
 
 /// [`load_miserc_files`] with `cwd` as what templates see as the working directory.
