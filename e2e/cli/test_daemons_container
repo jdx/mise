@@ -206,6 +206,28 @@ assert_contains "cat '$FAKE/state/run.$templated'" "password=daemon"
 assert_contains "cat '$FAKE/state/run.$templated'" " -e SHARED "
 mise daemons stop templated
 
+# An image from [vars] is rendered when the daemon starts, in init as in run.
+# Rendering [vars] needs a newer pitchfork than the rest of this file.
+restart_supervisor
+mise install pitchfork@2.30.0 --minimum-release-age 0s
+cp "$(mise which pitchfork --tool pitchfork@2.30.0)" ~/bin/pitchfork
+cat >mise.local.toml <<'TOML'
+[vars]
+shared_image = "example/shared:1"
+[daemons.shared]
+image = "{{ vars.shared_image }}"
+port = 36500
+ready_cmd = "{{ runtime }} exec {{ container }} ready"
+ready_delay = 0
+init = "echo {{ image }} >\"$FAKE_RUNTIME_DIR/shared-init\""
+TOML
+mise daemons start shared
+assert "cat '$FAKE/state/shared-init'" "example/shared:1"
+assert_contains "cat '$FAKE'/state/run.mise-*-shared-*" "example/shared:1"
+mise daemons stop shared
+restart_supervisor
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+
 cat >mise.local.toml <<'TOML'
 [daemons.bad]
 extends = "missing"

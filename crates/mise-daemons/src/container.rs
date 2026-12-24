@@ -968,6 +968,11 @@ static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
 
 /// `{{ image }}` is substituted into text a shell may read, so there the image must
 /// be nothing but the characters of an image reference.
+///
+/// An image that is itself a template, such as `{{ vars.db_image }}`, is rendered
+/// when the daemon starts, along with `run`, which `init` is part of. So `init`
+/// takes the template as written and only the text around its expressions is
+/// checked. Probes are rendered by pitchfork, which has no `[vars]`.
 fn check_shell_image(
     name: &str,
     key: &str,
@@ -978,10 +983,21 @@ fn check_shell_image(
     static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
     });
-    if IMAGE_VARIABLE.is_match(text)
-        && let Some(image) = vars.get("image")
-        && !REFERENCE.is_match(image)
-    {
+    static TEMPLATE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").unwrap());
+    if !IMAGE_VARIABLE.is_match(text) {
+        return Ok(());
+    }
+    let Some(image) = vars.get("image") else {
+        return Ok(());
+    };
+    let literal = TEMPLATE.replace_all(image, "");
+    if key != "init" && literal != image.as_str() {
+        bail!(
+            "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template that is rendered only for run and init"
+        );
+    }
+    if !REFERENCE.is_match(&literal) {
         bail!(
             "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, which has characters a shell would read as syntax"
         );
@@ -1595,6 +1611,25 @@ mod tests {
         let mut steps = vec!["docker pull {{ image }}".to_string()];
         render_init("db", &mut steps, &vars).unwrap();
         assert_eq!(steps[0], "docker pull [::1]:5000/team/db:3");
+
+        // A templated image reaches init as written, to be rendered with `run`.
+        vars.insert(
+            "image".into(),
+            "{{ vars.registry }}/db:{{ vars.tag }}".into(),
+        );
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(
+            steps[0],
+            "docker pull {{ vars.registry }}/db:{{ vars.tag }}"
+        );
+        let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
+        assert!(render_probes("db", &mut probe, &vars).is_err());
+
+        // The text around the expressions is still checked.
+        vars.insert("image".into(), "{{ vars.db_image }}; rm -rf x".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        assert!(render_init("db", &mut steps, &vars).is_err());
 
         // A runtime that comes quoted, as on Windows, is not quoted twice.
         vars.insert("runtime".into(), "\"C:\\a b\\docker.exe\"".into());

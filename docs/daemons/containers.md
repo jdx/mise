@@ -118,6 +118,22 @@ For example, <code v-pre>{{ runtime }} exec {{ container }} pg_isready</code> as
 the server in the container, and <code v-pre>pg_isready -h 127.0.0.1 -p {{ port }}</code>
 asks through the published port.
 
+`image` can itself use <code v-pre>{{ vars.NAME }}</code>, so that daemons share
+one image name. It is rendered when the daemon starts, which needs pitchfork
+2.30.0 or later. <code v-pre>{{ image }}</code> then works in `init` but not in
+`ready_cmd` or `health_cmd`, which pitchfork renders without `[vars]`:
+
+```toml
+[vars]
+db_image = "docker.io/library/postgres:18"
+
+[daemons.db]
+image = "{{ vars.db_image }}"
+port = 5432
+proxy = false
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }}"
+```
+
 `init` runs before the container starts, so it can prepare the image but cannot
 `exec` in the container. This pulls only when the image is missing, and says what
 to do when the pull fails:
