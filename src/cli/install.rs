@@ -579,7 +579,7 @@ impl Install {
                 .await?;
         }
         tool_versions.extend(task_requests);
-        dedup_tool_requests(&mut tool_versions);
+        dedup_tool_requests(&mut tool_versions, &install_config);
         ensure_compatible_install_requests(&tool_versions)?;
         let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
@@ -1150,7 +1150,9 @@ fn configured_versions(installed: &[ToolVersion], ts: &Toolset) -> Vec<ToolVersi
             continue;
         }
         for cv in matching {
-            let shares_install = cv.request.version() == tv.request.version()
+            // The tool name can stand for another backend in each project.
+            let shares_install = cv.ba().full_without_opts() == tv.ba().full_without_opts()
+                && cv.request.version() == tv.request.version()
                 && !(installed.iter()).any(|other| {
                     other.request.source() == cv.request.source()
                         && other.ba() == cv.ba()
@@ -1228,9 +1230,15 @@ fn extend_tool_request_set(
     requests
 }
 
-fn dedup_tool_requests(requests: &mut Vec<ToolRequest>) {
+/// Projects of a monorepo can make one request that their lockfiles pin differently.
+fn dedup_tool_requests(requests: &mut Vec<ToolRequest>, config: &Config) {
     let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(tool_request_identity(request)));
+    requests.retain(|request| {
+        seen.insert((
+            tool_request_identity(request),
+            request.pinned_version(config),
+        ))
+    });
 }
 
 fn extend_toolset(toolset: &mut Toolset, additional: &[ToolRequest]) {

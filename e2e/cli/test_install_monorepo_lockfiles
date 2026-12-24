@@ -106,12 +106,14 @@ assert_same_as_plain packages/a packages/b
 assert "$installed" "echo one 2.0.0"
 
 echo "=== one request that the lockfiles pin differently ==="
-reset
 printf '[[tools.kit]]\nversion = "1.0.0"\nbackend = "one:kit"\n' >packages/a/mise.lock
 printf '[[tools.kit]]\nversion = "2.0.0"\nbackend = "one:kit"\n' >packages/b/mise.lock
-assert_succeed "mise install --monorepo"
-assert "$installed" "echo one 1.0.0
+for args in kit ""; do
+  reset_installs
+  assert_succeed "mise install --monorepo $args"
+  assert "$installed" "echo one 1.0.0
 echo one 2.0.0"
+done
 assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
 assert "cd packages/b && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
 assert_contains "cat packages/a/mise.lock" 'version = "1.0.0"'

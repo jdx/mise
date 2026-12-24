@@ -241,10 +241,7 @@ impl MonorepoUnion {
         for requests in installs.tools.values_mut().filter(|r| r.len() > 1) {
             let mut kept: Vec<(ToolRequest, String)> = vec![];
             for request in requests.drain(..) {
-                let version = match request.lockfile_resolve(config) {
-                    Ok(Some(locked)) => locked.version,
-                    _ => request.version(),
-                };
+                let version = request.pinned_version(config);
                 if !(kept.iter())
                     .any(|(other, locked)| *locked == version && same_install(other, &request))
                 {
