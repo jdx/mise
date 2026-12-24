@@ -1512,7 +1512,6 @@ impl Run {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
-        self.flake.check_next_word(self.task.as_deref())?;
         let report_path = self
             .report_file
             .clone()
@@ -1585,6 +1584,9 @@ impl Run {
             )
             .await;
         }
+
+        // After `--at`, whose child sees the files of the revision it runs.
+        self.flake.check_next_word()?;
 
         // After `--at`, whose child checks the setting of the revision it runs.
         if self.shard.is_some() {

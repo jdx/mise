@@ -86,8 +86,7 @@ pub(crate) struct Env {
 
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
-        self.flake
-            .check_next_word(self.tool.first().map(|tool| tool.short.as_str()))?;
+        self.flake.check_next_word()?;
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()
             .with_args(&self.tool)

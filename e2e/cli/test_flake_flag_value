@@ -12,3 +12,14 @@ assert_fail_contains "mise x --flake $PWD -- true" "write --flake=$PWD"
 assert_fail_contains "mise env --flake .#ci" "write --flake='.#ci'"
 assert_fail_contains "mise run --flake .#ci hi" "write --flake='.#ci'"
 assert_contains "mise run hi" "hi"
+# A path that a tool name would end in the middle of, and a task whose name
+# reads as a flake after the flag got its value.
+mkdir 'app@main' ci
+cp flake.nix 'app@main/'
+cp flake.nix ci/
+assert_fail_contains "mise x --flake ./app@main -- true" "write --flake=./app@main"
+cat >>mise.toml <<'TOML'
+[tasks."ci#hi"]
+run = "echo hi from ci"
+TOML
+assert_not_contains "mise run --flake=. 'ci#hi' 2>&1 || true" "with an equals sign"

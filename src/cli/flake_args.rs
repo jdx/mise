@@ -68,13 +68,23 @@ impl FlakeArgs {
     /// Refuse a flake reference in the word after a bare `--flake`. The flag
     /// takes its value only after `=`, so the word would be taken for a tool
     /// or a task and the nearest flake's default shell used instead.
-    pub(crate) fn check_next_word(&self, word: Option<&str>) -> Result<()> {
-        let Some(word) = word.filter(|_| self.flake.as_deref() == Some(".")) else {
+    pub(crate) fn check_next_word(&self) -> Result<()> {
+        self.check_words(&crate::env::ARGS.read().unwrap())
+    }
+
+    /// Reads the words as typed: a parsed tool has lost what followed an `@`,
+    /// and a parsed `--flake` equals an explicit `--flake=.`.
+    fn check_words(&self, words: &[String]) -> Result<()> {
+        let mut words = words.iter().take_while(|word| *word != "--");
+        if self.flake.is_none() || !words.any(|word| word == "--flake") {
+            return Ok(());
+        }
+        let Some(word) = words.next() else {
             return Ok(());
         };
         let (path, named) = match word.split_once('#') {
             Some((path, _)) => (path, true),
-            None => (word, false),
+            None => (word.as_str(), false),
         };
         let dir = path.strip_prefix("path:").unwrap_or(path);
         let is_path = named
@@ -247,34 +257,44 @@ pub(crate) async fn run_with_hook(
 mod next_word_tests {
     use super::*;
 
-    #[test]
-    fn a_flake_after_a_bare_flag_needs_an_equals_sign() {
-        let project = tempfile::tempdir().unwrap();
-        std::fs::write(project.path().join("flake.nix"), "{ }").unwrap();
-        let dir = project.path().to_str().unwrap();
-        let args = |flake: Option<&str>| FlakeArgs {
+    fn check(flake: Option<&str>, words: &[&str]) -> Result<()> {
+        let args = FlakeArgs {
             flake: flake.map(str::to_string),
             ..Default::default()
         };
+        let words: Vec<_> = words.iter().map(|word| word.to_string()).collect();
+        args.check_words(&words)
+    }
+
+    #[test]
+    fn a_flake_after_a_bare_flag_needs_an_equals_sign() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A tool name would end at the `@`.
+        let project = tmp.path().join("app@main");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("flake.nix"), "{ }").unwrap();
+        let dir = project.to_str().unwrap();
         for word in [
             dir.to_string(),
             format!("{dir}#ci"),
             format!("path:{dir}"),
             format!("path:{dir}#ci"),
         ] {
-            let error = args(Some("."))
-                .check_next_word(Some(&word))
+            let error = check(Some("."), &["--flake", &word])
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("--flake="), "{error}");
-            args(None).check_next_word(Some(&word)).unwrap();
-            args(Some(".#dev")).check_next_word(Some(&word)).unwrap();
+            // The flag has its value, is absent, or belongs to the command.
+            check(Some("."), &["--flake=.", &word]).unwrap();
+            check(None, &["--flake", &word]).unwrap();
+            check(Some("."), &["--flake=.", "--", "--flake", &word]).unwrap();
         }
         // Tools, tasks and scripts keep their meaning.
         for word in ["node@24", "test", "//app:build", "./script.sh", "npm:a#b"] {
-            args(Some(".")).check_next_word(Some(word)).unwrap();
+            check(Some("."), &["--flake", word]).unwrap();
         }
-        args(Some(".")).check_next_word(None).unwrap();
+        check(Some("."), &["--flake"]).unwrap();
+        check(Some("."), &["--flake", "--", dir]).unwrap();
     }
 }
 
