@@ -613,6 +613,7 @@ async fn auto_sync_monorepo(config: &Arc<Config>, only: Option<&[PathBuf]>) {
                     config: project.clone(),
                     settings: settings.clone(),
                     sync,
+                    acts: true,
                 }));
             }
             Ok(_) => {}
@@ -753,6 +754,7 @@ async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>, only: Option<&
             config: config.clone(),
             settings: settings.clone(),
             sync,
+            acts: false,
         })
         .collect();
     sync_plans(plans, only, |_| true).await;
@@ -764,6 +766,10 @@ struct Plan {
     /// The project's own, which decide the skills it has.
     settings: Arc<Settings>,
     sync: PlannedSync,
+    /// Whether `config` and `settings` are to stand in for this run's own, which
+    /// every thread sees. Only for an install of a whole monorepo: another one may
+    /// be for a task that is injected while others run.
+    acts: bool,
 }
 
 /// Sync each planned directory with the skills its config has for it. One that
@@ -956,12 +962,15 @@ async fn auto_sync_into(
 /// to one that is `unknown` or `unread`. With `again`, as an earlier sync of this
 /// install listed them, what that warned of is not repeated.
 async fn planned_skills(plan: &Plan, again: bool) -> Result<DeclaredSkills> {
-    let _acting = ActingSettings::new(&plan.settings);
+    let _acting = plan.acts.then(|| ActingSettings::new(&plan.settings));
     let Plan { config, sync, .. } = plan;
     let PlannedSync { target, scope } = sync;
     let listed = async {
         crate::backend::load_tools().await?;
-        let _acting = ActingConfig::new(config).await?;
+        let _acting = match plan.acts {
+            true => Some(ActingConfig::new(config).await?),
+            false => None,
+        };
         if again {
             // Kept in the config, for the listing to take. Where it cannot be
             // resolved, that is reported there.
