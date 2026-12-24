@@ -221,6 +221,17 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
             let version = match &p.local_source {
                 Some(source) if unknown => source.specifier(),
                 Some(aube_lockfile::LocalSource::Git(git)) => at_commit(&p.version, &git.resolved),
+                // A Git host's archive of a commit, as pnpm records it.
+                Some(aube_lockfile::LocalSource::RemoteTarball(archive)) => {
+                    let commit = archive.url.split(|c: char| !c.is_ascii_alphanumeric());
+                    let is_commit = |word: &&str| {
+                        word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())
+                    };
+                    match commit.into_iter().find(is_commit) {
+                        Some(commit) => at_commit(&p.version, commit),
+                        None => p.version,
+                    }
+                }
                 _ => p.version,
             };
             (p.name, version)
@@ -377,6 +388,28 @@ mod tests {
         };
         let table = table("package-lock.json", &npm("1.0.0"), &npm("1.2.0"));
         assert!(table.contains("| `@s/b` | `1.0.0` | `1.2.0` |"), "{table}");
+    }
+
+    #[test]
+    fn names_the_commit_of_an_archive_from_a_git_host() {
+        let pnpm = |commit: &str| {
+            let url = format!("https://codeload.github.com/o/b/tar.gz/{commit}");
+            format!(
+                "lockfileVersion: '9.0'\n\
+                 importers:\n  .:\n    dependencies:\n      b:\n        specifier: github:o/b\n        version: {url}\n\
+                 packages:\n  b@{url}:\n    resolution: {{tarball: {url}}}\n    version: 1.0.0\n\
+                 snapshots:\n  b@{url}: {{}}\n"
+            )
+        };
+        let table = table(
+            "pnpm-lock.yaml",
+            &pnpm(&"1".repeat(40)),
+            &pnpm(&"2".repeat(40)),
+        );
+        assert!(
+            table.contains("| `b` | `1.0.0 (1111111)` | `1.0.0 (2222222)` |"),
+            "{table}"
+        );
     }
 
     #[test]
