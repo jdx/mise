@@ -1377,11 +1377,51 @@ pub struct DeclaredFetch {
     pub failed: Vec<String>,
 }
 
+impl DeclaredFetch {
+    /// Look at the local skills `config` declares once the tools are installed
+    /// and their runtime symlinks rebuilt, since a hook may write one, perhaps
+    /// into the install that such a link leads to. Each that cannot be linked is
+    /// reported. One of a `path:` source fails the install as a skill that cannot
+    /// be fetched does. One of a `node_modules:` source does not: what is in there
+    /// is up to the package manager, which often runs after mise has installed it.
+    ///
+    /// Returns the directories of the ones that can be linked.
+    pub fn settle_local(&mut self, config: &Config, monorepo: bool) -> Result<Vec<PathBuf>> {
+        let mut usable = vec![];
+        for declaration in every_declaration(config, SkillsScope::Active, monorepo)? {
+            if declaration.is_remote() || declaration.package_members().is_some() {
+                continue;
+            }
+            let why = match declaration.local_skill() {
+                Ok(dir) => {
+                    usable.push(dir);
+                    continue;
+                }
+                Err(problem) => problem.why,
+            };
+            let problem = format!(
+                "could not use skill {} from {}: {why}",
+                declaration.name, declaration.decl.source
+            );
+            if declaration.decl.node_package().is_none() {
+                warn!("{problem}");
+                self.failed.push(declaration.name);
+            } else if matches!(declaration.package_dir(), Ok(None)) {
+                debug!("{problem}");
+            } else {
+                warn!("{problem}");
+            }
+        }
+        Ok(usable)
+    }
+}
+
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and listed in [`DeclaredFetch::failed`] so the others are still
 /// fetched; one that is not what a lockfile says is an error. With `monorepo`,
-/// `config` covers every project of one.
+/// `config` covers every project of one. The local skills are only judged by
+/// [`DeclaredFetch::settle_local`], after the tools are installed.
 pub async fn fetch_declared(
     config: &Arc<Config>,
     cutoff: Option<Timestamp>,
@@ -1393,9 +1433,6 @@ pub async fn fetch_declared(
         declared: !declarations.is_empty(),
         ..Default::default()
     };
-    if !dry_run {
-        outcome.failed = absent_local_skills(&declarations);
-    }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
     }
@@ -1581,35 +1618,6 @@ fn local_problem(dir: &Path) -> Option<Unusable> {
             display_path(dir)
         ))),
     }
-}
-
-/// The `path:` skills with nothing to link, each reported. They fail an install
-/// as a skill that cannot be fetched does. One of a `node_modules:` source does
-/// not: what is in there is up to the package manager, which often runs after
-/// mise has installed it.
-fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
-    let mut absent = vec![];
-    for declaration in declarations {
-        if declaration.is_remote() || declaration.package_members().is_some() {
-            continue;
-        }
-        let Err(Unusable { why, .. }) = declaration.local_skill() else {
-            continue;
-        };
-        let problem = format!(
-            "could not use skill {} from {}: {why}",
-            declaration.name, declaration.decl.source
-        );
-        if declaration.decl.node_package().is_none() {
-            warn!("{problem}");
-            absent.push(declaration.name.clone());
-        } else if matches!(declaration.package_dir(), Ok(None)) {
-            debug!("{problem}");
-        } else {
-            warn!("{problem}");
-        }
-    }
-    absent
 }
 
 /// Add the fetched skills that have no lock entry to the lockfiles an install

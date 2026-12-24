@@ -17,12 +17,13 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
 
-With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
-Monday and on manual dispatch, which keeps one pull request open with the
-newest versions of the project's tools; --task then names a task that must
-pass before the pull request is opened or updated. When mise.toml has
-`[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
-request per group, and --daily-group runs some groups on the other days too.
+With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
+and on manual dispatch. That opens pull requests for the project's tools, each
+package manager's dependencies, GitHub Actions and Docker images, or for the
+`[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
+groups on the other days too. With --task, it keeps one pull request open
+with the newest versions of the tools instead, and of the dependencies with
+--deps, which the task must pass before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
 <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests>
@@ -30,13 +31,13 @@ pull requests, and redoes that pull request from the latest base branch. See
 ## Flags
 - **`-t --task <TASK>`** — The task to run when the workflow is triggered [default: ci]
 
-  With --upgrade-pr, the task that verifies the upgrade, and no task by default.
+  With --upgrade-pr, the task that verifies the upgrade, which then goes into one pull request, and no task by default.
 - **`-w --write`** — Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
 - **`--name <NAME>`** — Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]
-- **`--upgrade-pr`** — Generate a scheduled workflow that opens a pull request upgrading the project's tools
-- **`--deps`** — Include project dependency updates in the upgrade pull request
+- **`--upgrade-pr`** — Generate a scheduled workflow that opens pull requests upgrading the project's tools and dependencies
+- **`--deps`** — With --task, include project dependency updates in the upgrade pull request
 
-  The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+  Without --task, the pull requests cover them already. The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 - **`--token-secret <SECRET>`** — The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
 
   GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine-grained personal access token with contents and pull request write access does start it.
@@ -63,7 +64,7 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 mise generate github-action --task lint --name lint --write
 ```
 
-Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise-upgrade.yml
+Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml
 
 ```
 mise generate github-action --upgrade-pr --write

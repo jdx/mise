@@ -834,7 +834,7 @@ impl Install {
             ba.backend()?;
         }
         // Before the tools, so the sync that follows their install links these
-        let skills = crate::skills::fetch_declared(
+        let mut skills = crate::skills::fetch_declared(
             &install_config,
             self.get_before_date()?,
             self.monorepo,
@@ -1020,8 +1020,35 @@ impl Install {
         } else {
             Ok(())
         };
+        // After the rebuild: a local skill may be one that a postinstall hook
+        // writes, reached through a runtime symlink
+        let settled = async {
+            // The project's own hook ran after the config was last read, and may
+            // have changed what it declares. The tools are installed all the same
+            // where it cannot be read now.
+            if hooks::may_run(&install_config, Hooks::Postinstall).await {
+                match Config::reset().await {
+                    Ok(reloaded) => install_config = reloaded,
+                    Err(err) => {
+                        warn!("could not read the config again after the postinstall hook: {err:#}")
+                    }
+                }
+            }
+            // Every project of a monorepo, whether or not a tool was installed
+            let config = self.effective_config(&install_config, None).await?;
+            let usable = skills.settle_local(&config, self.monorepo)?;
+            // Boxed: each project's config and toolset may be resolved in there.
+            Box::pin(crate::skills::auto_sync_local_skills(
+                &config,
+                &usable,
+                self.monorepo,
+            ))
+            .await;
+            Ok(())
+        }
+        .await;
         combine_with_skills(
-            combine_install_and_rebuild(install_error, rebuild_result),
+            combine_install_and_rebuild(install_error, rebuild_result.and(settled)),
             &skills.failed,
         )
     }

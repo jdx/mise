@@ -168,7 +168,8 @@ fn both_managed_roots_exclude_readers_and_uncertain_launches() -> Result<()> {
         .create(&runtime)?;
     let reader = File::open(&runtime)?;
     reader.lock_shared()?;
-    assert!(f.lock().is_err());
+    let busy = f.lock().err().expect("a reader must block cleanup");
+    assert!(busy.to_string().contains("another command is using"));
     drop(reader);
     let marker = runtime.join(".mise-running-unknown");
     fs::write(&marker, b"")?;

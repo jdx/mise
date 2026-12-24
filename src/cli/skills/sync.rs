@@ -176,7 +176,7 @@ impl SkillsSync {
                 miseprintln!("no skills installed; nothing to link");
             }
             for (target, _, unknown, unread, start) in &collected {
-                keep_links(target, unknown, *start, unread);
+                keep_links(target, unknown, unread, *start);
             }
             return Ok(());
         }
@@ -184,12 +184,6 @@ impl SkillsSync {
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
         for (target, skills, unknown, unread, start) in collected {
-            if prune && !unread.is_empty() {
-                warn!(
-                    "not pruning {}: the skills of some tools could not be read",
-                    display_path(&target.dir)
-                );
-            }
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
             if done
@@ -199,10 +193,10 @@ impl SkillsSync {
                 continue;
             }
             if skills.is_empty() && !prune {
-                keep_links(&target, &unknown, start, &unread);
+                keep_links(&target, &unknown, &unread, start);
                 continue;
             }
-            match sync_one(&target, &skills, &unknown, prune, start, &unread) {
+            match sync_one(&target, &skills, &unknown, &unread, prune, start) {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -223,15 +217,13 @@ impl SkillsSync {
 /// With nothing to link and nothing to prune, record the links that stay because
 /// their skills are not known now, so that a sync that started before this one
 /// does not remove them.
-fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], start: u64, unread: &[PathBuf]) {
+fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBuf], start: u64) {
     if unknown.is_empty() && unread.is_empty() {
         return;
     }
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    if let Err(err) =
-        crate::skills::sync_listed_skills(dir, &[], unknown, &roots, false, start, unread)
-    {
+    if let Err(err) = crate::skills::sync_skills(dir, &[], unknown, unread, &roots, false, start) {
         debug!(
             "could not record the links in {}: {err:#}",
             display_path(dir)
@@ -244,14 +236,13 @@ fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
     unknown: &[UnknownSkills],
+    unread: &[PathBuf],
     prune: bool,
     start: u64,
-    unread: &[PathBuf],
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report =
-        crate::skills::sync_listed_skills(dir, skills, unknown, &roots, prune, start, unread)?;
+    let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune, start)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

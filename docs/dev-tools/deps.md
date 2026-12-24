@@ -544,7 +544,10 @@ the flag, each package manager keeps its own defaults.
 
 `cargo update` can switch a crate between versions that are already locked
 without updating any package. If Cargo still accepts the old Cargo.lock, mise
-keeps it, so such a run opens no pull request.
+keeps it, so such a run opens no pull request. Next to a real update, crates
+from a registry or Git that did not move keep the versions they depended on,
+or the ones those moved to within the same compatible range. This needs Cargo
+1.97 or newer.
 
 Run this at the workspace root. A member's old lockfile can still exist
 even when the package manager would update the parent's lockfile. mise

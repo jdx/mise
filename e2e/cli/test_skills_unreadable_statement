@@ -43,7 +43,7 @@ for layout in legacy identity; do
   echo "{" >"$(cd "$layout" && mise where broken)/.mise-packslip.json"
   printf '[tools]\nbroken = "1.0.0"\nsound = "2.0.0"\n' >"$layout/mise.toml"
   assert_succeed "cd $layout && mise install"
-  assert_contains "cd $layout && mise skills sync --prune 2>&1" "not pruning"
+  assert_succeed "cd $layout && mise skills sync --prune"
   assert "cat $layout/.agents/skills/broken/SKILL.md" "# broken 1.0.0"
   assert "cat $layout/.agents/skills/sound/SKILL.md" "# sound 2.0.0"
 done

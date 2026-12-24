@@ -46,12 +46,15 @@ assert_contains "mise generate github-action --upgrade-pr" "permissions: {}"
 assert_contains "mise generate github-action --upgrade-pr" "      pull-requests: write"
 assert_not_contains "mise generate github-action --upgrade-pr" "uses: actions/checkout@v"
 assert_not_contains "mise generate github-action --upgrade-pr" "uses: jdx/mise-action@v"
-assert_contains "mise generate github-action --upgrade-pr" "mise upgrade --bump --pr"
+assert_contains "mise generate github-action --upgrade-pr" 'exec mise upgrade --pr "$@"'
 assert_not_contains "mise generate github-action --upgrade-pr" "--pr-verify"
 assert_contains "mise generate github-action --upgrade-pr --task test" "mise upgrade --bump --pr --pr-verify test"
 assert_contains "mise generate github-action --upgrade-pr --deps --task test" "exec mise upgrade --bump --deps --pr --pr-verify test"
-assert_contains "mise generate github-action --upgrade-pr --deps" "persist-credentials: false"
-assert_not_contains "mise generate github-action --upgrade-pr" "persist-credentials"
+assert_contains "mise generate github-action --upgrade-pr --deps --task test" "persist-credentials: false"
+assert_not_contains "mise generate github-action --upgrade-pr --task test" "persist-credentials"
+# The groups of a run without --task cover the dependencies already.
+assert "mise generate github-action --upgrade-pr --deps" "$(mise generate github-action --upgrade-pr)"
+assert_contains "mise generate github-action --upgrade-pr" "persist-credentials: false"
 assert_fail "mise generate github-action --deps"
 assert_contains "mise generate github-action --upgrade-pr --task 'test: unit'" "--pr-verify 'test: unit'"
 assert_contains "mise generate github-action --upgrade-pr --write" "mise-upgrade.yml"
@@ -64,10 +67,11 @@ assert_contains "mise generate github-action --upgrade-pr" "types: [edited]"
 assert_contains "mise generate github-action --upgrade-pr" "github.event.comment.user.id == github.event.issue.user.id"
 assert_contains "mise generate github-action --upgrade-pr" "contains(github.event.comment.body, '- [x] <!-- mise rebase -->')"
 assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
-assert_contains "mise generate github-action --upgrade-pr" '.head.ref == env.BRANCH'
-assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'mise/upgrade'"
+assert_contains "mise generate github-action --upgrade-pr --task test" '.head.ref == env.BRANCH'
+assert_contains "mise generate github-action --upgrade-pr --task test" "BRANCH: 'mise/upgrade'"
+assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'mise/upgrade-'"
 # The base branch's mise.toml runs with the token, so it has to be the default one.
-mise generate github-action --upgrade-pr >single.yml
+mise generate github-action --upgrade-pr --task test >single.yml
 refused="::error::#7 is not an upgrade pull request from this repository to its default branch"
 assert "bash rebase_lookup single.yml acme/app mise/upgrade main" "base=main"
 assert_fail_contains "bash rebase_lookup single.yml acme/app mise/upgrade other" "$refused"
@@ -83,7 +87,8 @@ assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE
 assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" "persist-credentials: false"
 assert_fail_contains "mise generate github-action --upgrade-pr --token-secret 'A B'" "secret name"
 assert_fail "mise generate github-action --token-secret UPGRADE_TOKEN"
-assert_fail_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" "needs [upgrade_prs]"
+assert_contains "mise generate github-action --upgrade-pr --daily-group cargo" "set -- --group cargo"
+assert_fail_contains "mise generate github-action --upgrade-pr --task test --daily-group cargo" "drop one"
 
 # With [upgrade_prs], the groups set what to upgrade, and --daily-group runs some
 # of them on the other days too.

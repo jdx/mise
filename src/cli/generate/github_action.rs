@@ -1,4 +1,5 @@
 use eyre::bail;
+use mise_config::upgrade_prs::DEFAULT_BRANCH_PREFIX;
 use xx::file;
 
 use crate::config::Config;
@@ -21,12 +22,13 @@ const DAILY: &str = "0 6 * * 0,2-6";
 /// replaces an existing file. Define the task and review the triggers before
 /// committing the workflow.
 ///
-/// With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
-/// Monday and on manual dispatch, which keeps one pull request open with the
-/// newest versions of the project's tools; --task then names a task that must
-/// pass before the pull request is opened or updated. When mise.toml has
-/// `[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
-/// request per group, and --daily-group runs some groups on the other days too.
+/// With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
+/// and on manual dispatch. That opens pull requests for the project's tools, each
+/// package manager's dependencies, GitHub Actions and Docker images, or for the
+/// `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
+/// groups on the other days too. With --task, it keeps one pull request open
+/// with the newest versions of the tools instead, and of the dependencies with
+/// --deps, which the task must pass before it is opened or updated.
 /// It also runs when someone ticks the rebase box mise comments on one of the
 /// pull requests, and redoes that pull request from the latest base branch. See
 /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
@@ -47,13 +49,13 @@ const DAILY: &str = "0 6 * * 0,2-6";
     ),
     example(
         "mise generate github-action --upgrade-pr --write",
-        help = "Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise-upgrade.yml"
+        help = "Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     )
 )]
 pub(super) struct GithubAction {
     /// The task to run when the workflow is triggered [default: ci]
     ///
-    /// With --upgrade-pr, the task that verifies the upgrade, and no task by default.
+    /// With --upgrade-pr, the task that verifies the upgrade, which then goes into one pull request, and no task by default.
     #[usage(long, short)]
     task: Option<String>,
     /// Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
@@ -62,11 +64,12 @@ pub(super) struct GithubAction {
     /// Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]
     #[usage(long)]
     name: Option<String>,
-    /// Generate a scheduled workflow that opens a pull request upgrading the project's tools
+    /// Generate a scheduled workflow that opens pull requests upgrading the project's tools and dependencies
     #[usage(long)]
     upgrade_pr: bool,
-    /// Include project dependency updates in the upgrade pull request
+    /// With --task, include project dependency updates in the upgrade pull request
     ///
+    /// Without --task, the pull requests cover them already.
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
     /// npm-shrinkwrap.json and package-lock.json, in that order.
@@ -98,7 +101,9 @@ impl GithubAction {
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
             let declared = upgrade_groups::declared(&config);
-            self.generate_upgrade_pr(declared.as_ref().map(|d| d.branch_prefix()))?
+            let prefix = declared.as_ref().map(|d| d.branch_prefix());
+            let has_groups = declared.as_ref().is_some_and(|d| d.has_groups());
+            self.generate_upgrade_pr(prefix, has_groups)?
         } else {
             self.generate()?
         };
@@ -149,16 +154,23 @@ jobs:
     /// workflow's own `GITHUB_TOKEN` do not start other workflows, so
     /// --token-secret names another. The command is a block scalar, so a task
     /// name YAML would read otherwise (`test: unit`) stays text. `prefix` is
-    /// the `[upgrade_prs]` groups' branch prefix, when mise.toml has groups.
-    fn generate_upgrade_pr(&self, prefix: Option<&str>) -> eyre::Result<String> {
+    /// the branch prefix `[upgrade_prs]` sets, when mise.toml has that table,
+    /// and `has_groups` whether the table has groups.
+    fn generate_upgrade_pr(&self, prefix: Option<&str>, has_groups: bool) -> eyre::Result<String> {
         let name = self.name();
-        if prefix.is_some() && (self.deps || self.task.is_some()) {
+        if has_groups && (self.deps || self.task.is_some()) {
             bail!(
                 "mise.toml has [upgrade_prs], whose groups say which dependencies they update and set their own verify task; drop --deps and --task"
             );
         }
+        // A task checks one pull request with everything. Without one, mise
+        // makes groups of its own where the project has none.
+        let prefix = match &self.task {
+            Some(_) => None,
+            None => Some(prefix.unwrap_or(DEFAULT_BRANCH_PREFIX)),
+        };
         if prefix.is_none() && !self.daily_group.is_empty() {
-            bail!("--daily-group needs [upgrade_prs] groups in mise.toml");
+            bail!("--daily-group runs groups, and --task asks for one pull request; drop one");
         }
         let command = match prefix {
             Some(_) => "mise upgrade",

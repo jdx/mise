@@ -1,18 +1,20 @@
 use super::{check_locked_directory, open_directory, owned_by_mise, short_root, validate_root};
 use crate::dirs;
-use eyre::{Result, ensure};
+use eyre::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-fn try_lock_exclusive(directory: &File, path: &Path) -> Result<()> {
+pub(super) fn try_lock_exclusive(directory: &File, path: &Path) -> Result<()> {
     match directory.try_lock() {
         Ok(()) => Ok(()),
         Err(fs::TryLockError::WouldBlock) => eyre::bail!(
             "another command is using {}. Let it finish or stop it, then retry",
             path.display()
         ),
-        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(err).wrap_err_with(|| format!("locking {}", path.display()))
+        }
     }
 }
 

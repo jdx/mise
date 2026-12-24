@@ -884,6 +884,22 @@ made is refused, since a later sync may move or prune that link. As with a skill
 that cannot be fetched, `mise install` fails when the directory cannot be used,
 for instance when it holds no `SKILL.md`.
 
+`mise install` looks at the directory after it has installed the tools and run
+their hooks, so a tool that writes its own skill can do so in `postinstall`:
+
+```toml
+[settings]
+experimental = true
+skills.auto_sync = true
+
+[tools."github:example/mytool"]
+version = "latest"
+postinstall = "mkdir -p ~/.local/share/mytool/skill && mytool skill > ~/.local/share/mytool/skill/SKILL.md"
+
+[skills.mytool]
+source = "path:~/.local/share/mytool/skill"
+```
+
 Nothing is fetched or locked: the link points at the directory, so an agent sees
 your edits at once. Run `mise skills sync` after adding or renaming an entry. A
 skill kept inside one of the skill directories, such as

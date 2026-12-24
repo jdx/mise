@@ -94,7 +94,7 @@ fn repo_path(resource: &Resource) -> Option<&str> {
 }
 
 /// The name of a skill, if it is a plain file name and not the file
-/// `sync_listed_skills` keeps its own state in.
+/// `sync_skills` keeps its own state in.
 fn skill_name(resource: &Resource) -> Option<&str> {
     resource
         .name
@@ -1338,7 +1338,13 @@ pub(crate) fn skills_of_toolset(
                 warn!("{}: {err}", tv.style());
                 // every version of it: the link may still be to an earlier one
                 let ba = tv.ba();
-                skills.unread.push(ba.installs_path().to_path_buf());
+                let dir_name = ba.tool_dir_name();
+                skills.unread.push(crate::dirs::INSTALLS.join(&dir_name));
+                skills.unread.extend(
+                    crate::skills::shared_roots()
+                        .into_iter()
+                        .map(|root| root.join(&dir_name)),
+                );
                 skills.unread.extend(
                     crate::install_layout::resolver::installs_of(ba)
                         .into_iter()
