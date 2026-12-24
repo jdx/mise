@@ -185,18 +185,15 @@ struct SyncState {
     /// targets are outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
-    /// When the last sync that wanted each of `links` [started](sync_start).
+    /// When the last sync that wanted each of `links`, or had a reason to keep it,
+    /// [started](sync_start).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wanted: BTreeMap<String, u64>,
-    /// When the sync that pruned a link of each name started. Forgotten after
-    /// [`PRUNED_FOR`], and with the last link, when this file goes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pruned: BTreeMap<String, u64>,
+    /// When the last sync that pruned started: a name without a link is one it
+    /// did not want. Forgotten with the last link, when this file goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pruned_at: Option<u64>,
 }
-
-/// How long a pruned name is remembered, in microseconds: a day, longer than any
-/// sync runs beside another.
-const PRUNED_FOR: u64 = 24 * 60 * 60 * 1_000_000;
 
 /// The time, in microseconds since the epoch. Taken before the skills are listed,
 /// it is the start of a sync for [`sync_listed_skills`].
@@ -872,7 +869,7 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
             );
         }
         prune &= unread.is_empty();
-        if found.is_empty() && !prune {
+        if found.is_empty() && !prune && unknown.is_empty() && unread.is_empty() {
             return Ok(SyncReport::default());
         }
         sync_listed_skills(dir, &found, &unknown, &link_roots(), prune, start, &unread)
@@ -1152,8 +1149,8 @@ fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 /// other wrote it would leave a link no record holds. Syncs that overlap leave
 /// what they would one after another, in the order they [started](sync_start) to
 /// list their skills, whichever writes first: one that started after `start`
-/// knew more, so a link it wanted is neither replaced nor removed, and one it
-/// pruned is not made again. With installs in `unread`, whose skills are not
+/// knew more, so a link it wanted is neither replaced nor removed, and with
+/// pruning on, one it did not want is not made. With installs in `unread`, whose skills are not
 /// known, nothing is removed, and a link into one is replaced only by a skill
 /// `[skills]` declares, which comes before any tool's.
 pub fn sync_listed_skills(
@@ -1201,15 +1198,14 @@ pub fn sync_listed_skills(
                 && (recorded.local.contains(name) || leads_into(link, roots))
         })
     };
-    // By a sync that started after this one. A time still to come is from a
-    // clock that was wrong, and says nothing.
+    // Whether a recorded time is of a sync that started after this one. Of two
+    // that started at once, either may count as the first: the one that writes
+    // last then has all of its say. A time still to come is from a clock that was
+    // wrong, and says nothing.
     let now = sync_start();
-    let later = |times: &BTreeMap<String, u64>, name: &str| {
-        times
-            .get(name)
-            .is_some_and(|at| (start + 1..=now).contains(at))
-    };
-    let newer = |name: &str| before.contains_key(name) && later(&recorded.wanted, name);
+    let later = |at: Option<&u64>| at.is_some_and(|at| (start + 1..=now).contains(at));
+    let newer = |name: &str| before.contains_key(name) && later(recorded.wanted.get(name));
+    let pruned = later(recorded.pruned_at.as_ref());
     let is_unknown = |name: &str| {
         before
             .get(name)
@@ -1224,11 +1220,23 @@ pub fn sync_listed_skills(
         let mut state = state.clone();
         state.local.retain(|name| links.contains_key(name));
         state.wanted.retain(|name, _| links.contains_key(name));
-        state
-            .pruned
-            .retain(|name, at| !links.contains_key(name) && now.abs_diff(*at) < PRUNED_FOR);
         write_sync_state(dir, &state)
     };
+    let may_be_unread = |link: &Path| !unread.is_empty() && leads_into(link, unread);
+    // Whether a link stays or is replaced below, one that started earlier is to
+    // leave the outcome alone.
+    for name in before.keys() {
+        let link = dir.join(name);
+        if (wanted.contains_key(name.as_str()) || is_unknown(name) || may_be_unread(&link))
+            && ours(name, &link)
+            && !newer(name)
+        {
+            current.wanted.insert(name.clone(), start);
+        }
+    }
+    if prune && !pruned {
+        current.pruned_at = Some(start);
+    }
     for (name, skill) in &wanted {
         let link = dir.join(name);
         // A `path:` source that already is what is at its name here, such as
@@ -1257,21 +1265,13 @@ pub fn sync_listed_skills(
                 file::is_symlink_to(&link, &skill.path)
             }
         };
-        let held = || {
-            newer(name) || !unread.is_empty() && !skill.is_declared() && leads_into(&link, unread)
-        };
-        if ours(name, &link) {
-            let right = right();
-            if right && !newer(name) {
-                current.wanted.insert(name.to_string(), start);
-            }
-            if right || held() {
-                report.unchanged.push(name.to_string());
-                continue;
-            }
+        let held = || newer(name) || !skill.is_declared() && may_be_unread(&link);
+        if ours(name, &link) && (right() || held()) {
+            report.unchanged.push(name.to_string());
+            continue;
         }
-        if !before.contains_key(*name) && later(&recorded.pruned, name) {
-            debug!("skill {name} was pruned by a sync that started later");
+        if !before.contains_key(*name) && pruned {
+            debug!("skill {name} is not wanted by a sync that started later and pruned");
             continue;
         }
         if link.exists() || file::is_symlink_or_junction(&link) {
@@ -1313,7 +1313,6 @@ pub fn sync_listed_skills(
             {
                 file::remove_all(&entry)?;
                 current.links.remove(name);
-                current.pruned.insert(name.to_string(), start);
                 persist(&current)?;
                 report.pruned.push(name.to_string());
             }
@@ -1331,7 +1330,7 @@ pub fn sync_listed_skills(
     });
     if current.links.len() != links {
         persist(&current)?;
-    } else if current.wanted != recorded.wanted
+    } else if current != recorded
         && let Err(err) = persist(&current)
     {
         // every link is as it should be, so a directory that cannot be written
@@ -1438,6 +1437,11 @@ mod tests {
         prune: bool,
     ) -> Result<SyncReport> {
         sync_listed_skills(dir, skills, unknown, roots, prune, sync_start(), &[])
+    }
+
+    /// The names mise has a link of in `dir`.
+    fn links_in(dir: &Path) -> Vec<String> {
+        read_sync_state(dir).unwrap().links.into_keys().collect()
     }
 
     #[test]
@@ -1592,14 +1596,73 @@ mod tests {
         assert_eq!(report.linked, ["a", "old"]);
         assert_eq!(report.pruned, ["new"]);
 
+        // one that starts later and does not want what is not there yet
+        sync(&older[..1], now - 3);
+        let report = sync(&newer, now - 4);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        assert_eq!(links_in(&target), ["a"]);
+        // of two that start at once, the one that writes last has all of its say
+        sync(&older, now - 2);
+        sync(&newer, now - 2);
+        is_newer();
+
         // a time still to come, as after a clock was set back, holds nothing up
         let mut state = read_sync_state(&target).unwrap();
-        for at in state.wanted.values_mut().chain(state.pruned.values_mut()) {
-            *at = now + PRUNED_FOR / 2;
+        let ahead = now + 60 * 60 * 1_000_000;
+        state.pruned_at = Some(ahead);
+        for at in state.wanted.values_mut() {
+            *at = ahead;
         }
         write_sync_state(&target, &state).unwrap();
+        sync(&older, sync_start());
+        assert_eq!(links_in(&target), ["a", "both", "old"]);
         sync(&newer, sync_start());
         is_newer();
+    }
+
+    #[test]
+    fn a_link_kept_by_a_sync_that_started_later_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let target = dir.path().join("project/skills");
+        let roots = std::slice::from_ref(&installs);
+        let skill = |name: &str, version: &str| {
+            let path = installs.join(version).join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Skill {
+                name: name.into(),
+                tool: "tool".into(),
+                version: version.into(),
+                path,
+                local: false,
+                dirs: vec![],
+                excluded: vec![],
+            }
+        };
+        let linked = [
+            skill("unread", "1"),
+            skill("unlisted", "1"),
+            skill("gone", "2"),
+        ];
+        let now = sync_start();
+        sync_listed_skills(&target, &linked, &[], roots, true, now - 30, &[]).unwrap();
+        // It cannot tell what install 1 ships, nor what is at `gone`.
+        let unknown = [UnknownSkills {
+            path: linked[2].path.clone(),
+            name: Some("gone".into()),
+            dirs: vec![],
+            outranked: Default::default(),
+        }];
+        let wanted = [skill("unread", "3")];
+        let unread = [installs.join("1")];
+        sync_listed_skills(&target, &wanted, &unknown, roots, true, now - 10, &unread).unwrap();
+        // One that started before it neither replaces nor prunes what it kept.
+        let older = [skill("unread", "0")];
+        let report = sync_listed_skills(&target, &older, &[], roots, true, now - 20, &[]).unwrap();
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        for skill in &linked {
+            assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));
+        }
     }
 
     #[cfg(unix)]
