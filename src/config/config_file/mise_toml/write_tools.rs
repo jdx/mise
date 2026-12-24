@@ -229,6 +229,134 @@ fn restore_option_templates(request: &mut ToolRequest, templates: &[ToolOptionTe
     }
 }
 
+/// Whether two values are the same data, however each is laid out.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => a.value() == b.value(),
+        (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
+        (Value::Float(a), Value::Float(b)) => a.value().to_bits() == b.value().to_bits(),
+        (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
+        (Value::Datetime(a), Value::Datetime(b)) => a.value() == b.value(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_value(a, b))
+        }
+        (Value::InlineTable(a), Value::InlineTable(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, a)| b.get(k).is_some_and(|b| same_value(a, b)))
+        }
+        _ => false,
+    }
+}
+
+/// [`same_value`] for an item of a `[tools.<name>]` table, which may be a sub-table.
+fn same_item(item: &Item, value: &Value) -> bool {
+    match (item, value) {
+        (Item::Value(item), _) => same_value(item, value),
+        (Item::Table(t), Value::InlineTable(v)) => {
+            t.len() == v.len()
+                && t.iter()
+                    .all(|(k, item)| v.get(k).is_some_and(|v| same_item(item, v)))
+        }
+        _ => false,
+    }
+}
+
+/// An entry's options as mise would write them from scratch. For the options an entry was loaded
+/// with, this says what the file means where it spells it another way (`os = "linux"`).
+fn options_as_written(options: Option<&ToolVersionOptions>) -> InlineTable {
+    let mut table = InlineTable::new();
+    if let Some(options) = options {
+        for (k, v) in &options.opts {
+            table.insert(k, toml_value_to_edit(v.clone()));
+        }
+        insert_core_options(&mut table, options.clone());
+    }
+    table
+}
+
+/// Whether `new` is the value `old` holds, so writing it would only reformat it.
+fn is_unchanged(old: &InlineTable, key: &str, new: &Value) -> bool {
+    old.get(key).is_some_and(|old| same_value(old, new))
+}
+
+/// Write `fresh`, a newly built entry for `request`, into the inline table the file already has,
+/// touching only the values that differ so that layout, key order and comments survive.
+fn merge_inline_entry(
+    mut entry: InlineTable,
+    mut fresh: InlineTable,
+    request: &ToolRequest,
+    old: &InlineTable,
+) -> InlineTable {
+    let (selector, selector_value) = tool_request_selector(request);
+    fresh.remove("version");
+    let existing_selector = TOOL_SELECTOR_KEYS
+        .iter()
+        .find(|key| entry.contains_key(key))
+        .copied();
+    let mut merged = InlineTable::new();
+    *merged.decor_mut() = entry.decor().clone();
+    merged.set_dotted(entry.is_dotted());
+    let trailing_comma = entry.trailing_comma();
+    merged.set_trailing(entry.trailing().clone());
+    let names = entry.iter().map(|(k, _)| k.to_string()).collect_vec();
+    // the space before the closing brace belongs to whichever value comes last
+    let last_name = names.last().cloned().unwrap_or_default();
+    let closing = entry
+        .iter()
+        .last()
+        .and_then(|(_, v)| v.decor().suffix().cloned());
+    for name in names {
+        let Some((key, value)) = entry.remove_entry(&name) else {
+            continue;
+        };
+        if Some(name.as_str()) == existing_selector {
+            let mut new = Value::from(selector_value.clone());
+            *new.decor_mut() = value.decor().clone();
+            let key = if name == selector {
+                key
+            } else {
+                Key::from(selector)
+                    .with_leaf_decor(key.leaf_decor().clone())
+                    .with_dotted_decor(key.dotted_decor().clone())
+            };
+            merged.insert_formatted(&key, new);
+        } else if TOOL_SELECTOR_KEYS.contains(&name.as_str()) {
+            continue;
+        } else if let Some(mut new) = fresh.remove(&name) {
+            if same_value(&value, &new) || is_unchanged(old, &name, &new) {
+                merged.insert_formatted(&key, value);
+            } else {
+                *new.decor_mut() = value.decor().clone();
+                merged.insert_formatted(&key, new);
+            }
+        }
+    }
+    let last_was_dropped =
+        !merged.contains_key(&last_name) && !TOOL_SELECTOR_KEYS.contains(&last_name.as_str());
+    if let (true, Some(closing), Some((_, last))) =
+        (last_was_dropped, closing, merged.iter_mut().last())
+    {
+        last.decor_mut().set_suffix(closing);
+    }
+    for (key, value) in fresh.iter() {
+        if is_unchanged(old, key, value) {
+            continue;
+        }
+        let mut value = value.clone();
+        // the space before the closing brace belongs to the last value, so it moves along
+        if let Some((_, last)) = merged.iter_mut().last() {
+            let suffix = last.decor().suffix().cloned().unwrap_or_default();
+            last.decor_mut().set_suffix("");
+            value.decor_mut().set_prefix(" ");
+            value.decor_mut().set_suffix(suffix);
+        }
+        merged.insert(key, value);
+    }
+    merged.set_trailing_comma(trailing_comma);
+    merged
+}
+
 const TOOL_SELECTOR_KEYS: [&str; 4] = ["version", "prefix", "ref", "path"];
 
 fn tool_request_selector(request: &ToolRequest) -> (&'static str, String) {
@@ -273,12 +401,20 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
     match table.get_mut("install_env") {
         Some(Item::Table(env)) => {
             for (key, env_value) in &options.install_env {
+                let new = Value::from(env_value.clone());
+                if env.get(key).is_some_and(|item| same_item(item, &new)) {
+                    continue;
+                }
                 insert_table_item_preserving_decor(env, key, value(env_value.clone()));
             }
         }
         Some(Item::Value(Value::InlineTable(env))) => {
             for (key, env_value) in &options.install_env {
-                insert_inline_value_preserving_decor(env, key, env_value.clone().into());
+                let new = Value::from(env_value.clone());
+                if is_unchanged(env, key, &new) {
+                    continue;
+                }
+                insert_inline_value_preserving_decor(env, key, new);
             }
         }
         _ => {
@@ -295,49 +431,25 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
     }
 }
 
-fn update_explicit_tool_options(table: &mut toml_edit::Table, options: &ToolVersionOptions) {
+fn update_explicit_tool_options(
+    table: &mut toml_edit::Table,
+    options: &ToolVersionOptions,
+    old: &InlineTable,
+) {
     let written = scalars_of(table.iter().filter_map(|(k, v)| Some((k, v.as_value()?))));
+    let mut new = options_as_written(Some(options));
     for (key, value) in &options.opts {
-        insert_table_item_preserving_decor(
-            table,
-            key,
-            Item::Value(option_value_to_edit(key, value, Some(&written))),
-        );
+        new.insert(key, option_value_to_edit(key, value, Some(&written)));
     }
-    if let Some(os) = options.os.as_ref().filter(|os| !os.is_empty()) {
-        let mut arr = Array::new();
-        for os in os {
-            arr.push(os.as_str());
+    // updated key by key below
+    new.remove("install_env");
+    for (key, value) in new.iter() {
+        if table.get(key).is_some_and(|item| same_item(item, value))
+            || (table.contains_key(key) && is_unchanged(old, key, value))
+        {
+            continue;
         }
-        insert_table_item_preserving_decor(table, "os", Item::Value(Value::Array(arr)));
-    }
-    if let Some(depends) = options
-        .depends
-        .as_ref()
-        .filter(|depends| !depends.is_empty())
-    {
-        let mut arr = Array::new();
-        for dependency in depends {
-            arr.push(dependency.as_str());
-        }
-        insert_table_item_preserving_decor(table, "depends", Item::Value(Value::Array(arr)));
-    }
-    if let Some(lazy) = options.lazy {
-        insert_table_item_preserving_decor(table, "lazy", value(lazy));
-    }
-    if !options.lazy_bins.is_empty() {
-        let mut bins = Array::new();
-        for bin in &options.lazy_bins {
-            bins.push(bin.as_str());
-        }
-        insert_table_item_preserving_decor(table, "lazy_bins", Item::Value(Value::Array(bins)));
-    }
-    if let Some(auto_update) = &options.auto_update {
-        insert_table_item_preserving_decor(
-            table,
-            "auto_update",
-            Item::Value(auto_update_value(auto_update)),
-        );
+        insert_table_item_preserving_decor(table, key, Item::Value(value.clone()));
     }
     update_install_env_table(table, options);
 }
@@ -346,6 +458,7 @@ fn update_standard_tool_table(
     table: &mut toml_edit::Table,
     request: &ToolRequest,
     explicit_options: Option<&ToolVersionOptions>,
+    old: &InlineTable,
 ) {
     let (selector, selector_value) = tool_request_selector(request);
     let existing_selector = TOOL_SELECTOR_KEYS
@@ -379,7 +492,7 @@ fn update_standard_tool_table(
     // Options omitted from the CLI are inherited from this table, not removed. Only rewrite
     // options the user supplied explicitly so their existing representation and decor survive.
     if let Some(options) = explicit_options {
-        update_explicit_tool_options(table, options);
+        update_explicit_tool_options(table, options, old);
     }
 }
 
@@ -507,6 +620,12 @@ impl MiseToml {
             }
             opts.is_empty()
         };
+        // what each entry the file has now was loaded with, to tell which options changed
+        let old_options: Vec<InlineTable> = existing
+            .0
+            .iter()
+            .map(|tool| options_as_written(tool.options.as_ref()))
+            .collect();
         existing.0 = versions
             .iter()
             .map(|tr| MiseTomlTool::from(tr.clone()))
@@ -552,6 +671,12 @@ impl MiseToml {
         // comments between the elements — can be reused when only the versions change. Read before
         // the removal below, which drops the entry when it is stored under a long name.
         let written_scalars = written_scalar_options(tools.get(&effective));
+        let existing_inline = tools
+            .get(&effective)
+            .and_then(Item::as_inline_table)
+            .cloned();
+        let old_entry_options =
+            |i: usize| old_options.get(i).cloned().unwrap_or_else(InlineTable::new);
         let existing_arr = tools
             .get(&existing)
             .and_then(|i| i.as_value())
@@ -568,7 +693,12 @@ impl MiseToml {
                 table.set_position(position);
             }
             let explicit_options = versions[0].explicit_options();
-            update_standard_tool_table(&mut table, &versions[0], Some(&explicit_options));
+            update_standard_tool_table(
+                &mut table,
+                &versions[0],
+                Some(&explicit_options),
+                &old_entry_options(0),
+            );
             replace_tool_entries_preserving_position(tools, &keys, key, Item::Table(table));
             if is_tools_sorted {
                 tools.sort_values();
@@ -587,7 +717,7 @@ impl MiseToml {
 
         if versions.len() == 1 {
             let options = versions[0].options();
-            let mut item = if output_empty_opts(&options) {
+            let mut item = if existing_inline.is_none() && output_empty_opts(&options) {
                 value(versions[0].version())
             } else {
                 let mut table = InlineTable::new();
@@ -597,6 +727,9 @@ impl MiseToml {
                     table.insert(k, option_value_to_edit(k, v, scalars));
                 }
                 insert_core_options(&mut table, options);
+                if let Some(entry) = existing_inline {
+                    table = merge_inline_entry(entry, table, &versions[0], &old_entry_options(0));
+                }
                 Item::Value(Value::InlineTable(table))
             };
             set_value_decor(&mut item, &value_decor);
@@ -614,7 +747,10 @@ impl MiseToml {
             let names: Vec<String> = versions.iter().map(|tr| tr.version()).collect();
             for (i, tr) in versions.into_iter().enumerate() {
                 let v = tr.version();
-                let val: Value = if output_empty_opts(&tr.options()) {
+                let slot_table = reusing
+                    .then(|| arr.get(i).and_then(Value::as_inline_table).cloned())
+                    .flatten();
+                let val: Value = if slot_table.is_none() && output_empty_opts(&tr.options()) {
                     v.to_string().into()
                 } else {
                     let mut table = InlineTable::new();
@@ -631,6 +767,9 @@ impl MiseToml {
                         table.insert(k, option_value_to_edit(k, v, scalars));
                     }
                     insert_core_options(&mut table, options);
+                    if let Some(entry) = slot_table {
+                        table = merge_inline_entry(entry, table, &tr, &old_entry_options(i));
+                    }
                     table.into()
                 };
                 match reusing.then(|| arr.get_mut(i)).flatten() {
