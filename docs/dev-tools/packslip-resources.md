@@ -459,7 +459,8 @@ failed at install time, in which case reinstalling the tool fetches it.
 ### Skills from a repository or a directory {#declared-skills}
 
 `[skills]` declares skills that no tool ships: a directory holding `SKILL.md`
-in a GitHub repository, [another git repository](#git-skills), or [on this
+in a GitHub repository, [another git repository](#git-skills), [an npm package
+your project depends on](#node-modules-skills), or [on this
 machine](#local-skills). It is experimental, so turn on
 [`experimental`](/configuration/settings.html#experimental) first.
 
@@ -679,7 +680,10 @@ skills in `mise skills upgrade` moves the whole entry.
   `patches`, but its [`frontmatter`](#skill-frontmatter) changes apply to each
   of its skills.
 - Two directory entries of one config file cannot hold a skill of the same
-  name. Across files, the file that ranks higher wins.
+  name, unless one of the two is an [npm package's](#node-modules-skills): then
+  `mise skills sync` links the skill of the entry written first and warns, so that
+  updating a package cannot break `mise install`. Across files, the file that ranks
+  higher wins, without a warning.
 - `ref`, `version` and `exclude` work as for a single skill.
 - Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
   take the same directory with the same `ref` or `version`, they stand at one
@@ -885,6 +889,71 @@ your edits at once. Run `mise skills sync` after adding or renaming an entry. A
 skill kept inside one of the skill directories, such as
 `path:.agents/skills/release-notes`, stays as it is there and is linked into the
 others.
+
+#### Skills from npm dependencies {#node-modules-skills}
+
+Some npm packages ship skills beside their code. A `node_modules:` source links
+them out of the package your project has installed, so the skill always matches
+the version of the package you use:
+
+```toml
+[settings]
+experimental = true
+
+# node_modules/@acme/foo/skills/foo
+[skills.foo]
+source = "node_modules:@acme/foo"
+
+# every skill in node_modules/@acme/toolkit/skills
+[skills.toolkit]
+source = "node_modules:@acme/toolkit"
+path = "skills/*"
+```
+
+`path` is the skill's directory in the package, and means what it does for a
+repository: `skills/<name>` when omitted, `.` for the package's root, and a
+directory followed by `/*` for [every skill in it](#skill-groups). Only the
+packages you name are looked at. mise does not search `node_modules` for others.
+
+mise looks for the package in the `node_modules` of the
+[config root](/configuration.html#config-root), then of each directory above it
+up to the root of the git repository, so a config in one package of a workspace
+finds what is installed at the workspace's root. A workspace package works as
+long as it is linked in `node_modules`. Yarn Plug'n'Play has no `node_modules`,
+so its packages are not found.
+
+Your package manager installs the package, and its lockfile pins the version.
+mise fetches nothing and writes nothing to `mise.lock` for it, and `mise outdated`
+and `mise skills upgrade` leave it alone. It takes no `ref`, `version`, `exclude`,
+`patches` or `frontmatter`.
+
+`mise install` can run before the package is installed: it goes on without the
+skill. Once your dependencies are in place, link the skills:
+
+```sh
+mise install
+npm install
+mise skills sync
+```
+
+`mise skills sync` names each skill whose package is not installed. To have npm
+run it after each install, make it a script in `package.json`. Everyone who installs
+the project's dependencies then needs mise on `PATH`:
+
+```json
+{
+  "scripts": {
+    "prepare": "mise skills sync"
+  }
+}
+```
+
+A link leads through `node_modules`, so it follows the package when you upgrade
+it. Sync again when the package gains, renames or loses a skill. While the
+package is not installed or cannot be read, a sync keeps the links made for it,
+even with `--prune`, and no tool's skill takes their names. That holds in the
+directories the entry still links into: `--prune` removes the links in one that
+its `dirs` no longer names.
 
 #### Locking declared skills {#locking-declared-skills}
 

@@ -994,7 +994,9 @@ run = "npm run build"
 
 Here a file under `pkg/` is a source unless git ignores it, and every file
 under `pkg/dist/` is a source even though `.gitignore` lists `dist/`. A file git
-tracks stays a source even when an ignore rule matches it.
+tracks stays a source even when an ignore rule matches it. That includes a
+deleted file for [`--affected`](running-tasks.md#affected-tasks): a task whose
+`sources` match it is still affected.
 
 mise reads the repository's own rules: every `.gitignore` in the work tree and
 `.git/info/exclude`. It leaves out your global excludes file

@@ -1585,6 +1585,9 @@ impl Run {
             .await;
         }
 
+        // After `--at`, whose child sees the files of the revision it runs.
+        self.flake.check_next_word()?;
+
         // After `--at`, whose child checks the setting of the revision it runs.
         if self.shard.is_some() {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;

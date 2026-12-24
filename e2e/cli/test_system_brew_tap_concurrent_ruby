@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+
+# Two tap formulae that only their Ruby definitions describe are resolved at the
+# same time, and each asks mise for a Ruby. Generating lockfiles after the install,
+# the second one used to block on the lock the first still held, on the thread the
+# first needed to finish (https://github.com/jdx/mise/issues/17476).
+
+if [[ "$(uname)" != "Darwin" && "$(uname)" != "Linux" ]]; then
+  exit 0
+fi
+
+# The harness pins merge mode, which does not hold the lock while it resolves.
+unset MISE_LOCKFILE_MODE
+export MISE_SYSTEM_BREW_PREFIX="$HOME/brew-prefix"
+
+detect_platform
+
+# A Ruby 3 on the host would be used instead of installing one, so mise sees a
+# PATH that holds everything but Ruby.
+mkdir -p "$HOME/no-ruby"
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+  for bin in "$dir"/*; do
+    name="${bin##*/}"
+    [[ -x $bin && $name != ruby* && ! -e "$HOME/no-ruby/$name" ]] || continue
+    ln -s "$bin" "$HOME/no-ruby/$name"
+  done
+done
+
+# A stand-in, which only has to install: the tap sandbox does not run it.
+mkdir -p stage/ruby-3.4.1/bin served
+printf '#!/bin/sh\nexit 0\n' >stage/ruby-3.4.1/bin/ruby
+chmod +x stage/ruby-3.4.1/bin/ruby
+tar -czf served/ruby-3.4.1.test_box.tar.gz -C stage ruby-3.4.1
+
+start_http_server --handler - <<'PY'
+import hashlib
+import json
+import time
+from http.server import BaseHTTPRequestHandler
+
+with open("served/ruby-3.4.1.test_box.tar.gz", "rb") as f:
+    archive = f.read()
+asset = "https://github.com/acme/ruby/releases/download/3.4.1/ruby-3.4.1.test_box.tar.gz"
+release = {
+    "tag_name": "3.4.1",
+    "draft": False,
+    "prerelease": False,
+    "created_at": "2026-01-01T00:00:00Z",
+    "assets": [
+        {
+            "name": "ruby-3.4.1.test_box.tar.gz",
+            "browser_download_url": asset,
+            "url": asset,
+            "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+        }
+    ],
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        with open("requests.log", "a") as log:
+            log.write(path + "\n")
+        body = None
+        if path.endswith("/ruby-3.4.1.test_box.tar.gz"):
+            body = archive
+        elif "/acme/ruby/releases" in path:
+            # Long enough for both formulae to be waiting on the same Ruby
+            time.sleep(0.3)
+            body = json.dumps(release if "/tags/" in path else [release]).encode()
+        elif path.startswith("/raw/") and path.endswith(("/one.rb", "/two.rb")):
+            body = b"class Fixture < Formula\nend\n"
+        elif path.startswith("/api/repos/example/homebrew-"):
+            if path.endswith("/commits/HEAD"):
+                body = b"0123456789012345678901234567890123456789"
+            elif "/git/trees/" in path:
+                files = [{"path": f"{name}.rb", "sha": "0", "type": "blob"} for name in ("one", "two")]
+                body = json.dumps({"tree": files}).encode()
+        if body is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings]
+jobs = 4
+lockfile = true
+lockfile_mode = "generate"
+lockfile_platforms = ["$MISE_PLATFORM"]
+http_retries = 0
+
+[settings.ruby]
+compile = false
+github_attestations = false
+precompiled_url = "acme/ruby"
+precompiled_arch = "test"
+precompiled_os = "box"
+
+[settings.url_replacements]
+"https://api.github.com" = "http://127.0.0.1:$HTTP_PORT/api"
+"https://github.com" = "http://127.0.0.1:$HTTP_PORT/github.com"
+"https://raw.githubusercontent.com" = "http://127.0.0.1:$HTTP_PORT/raw"
+EOF
+
+cat >mise.toml <<'EOF'
+[tools]
+ruby = "3.4.1"
+
+[bootstrap.packages]
+"brew:example/one/one" = "latest"
+"brew:example/two/two" = "latest"
+EOF
+touch mise.lock
+
+# The stand-in cannot evaluate the formulae, so the command fails once it has
+# installed Ruby. It used to never exit.
+PATH="$HOME/no-ruby" mise bootstrap packages apply --manager brew --yes >apply.log 2>&1 &
+apply_pid=$!
+for ((i = 0; i < 600; i++)); do
+  kill -0 "$apply_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -9 "$apply_pid" 2>/dev/null; then
+  cat apply.log requests.log >&2
+  fail "mise bootstrap packages apply did not exit"
+fi
+wait "$apply_pid" || true
+cat apply.log requests.log
+
+assert_contains "cat apply.log" "failed to resolve Homebrew tap formula"
+# Both formulae asked for Ruby, and only one of them installed it.
+assert "grep -c '^/raw/.*\.rb$' requests.log" "2"
+assert "grep -c 'installing 1 tool' apply.log" "1"
+assert_contains "cat mise.lock" "ruby-3.4.1.test_box.tar.gz"

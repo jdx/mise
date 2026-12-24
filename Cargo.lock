@@ -6283,9 +6283,9 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jdix-brew"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8539ba760d989aeeb1d3bf74f32e9a1899ae680b848812b91141df9845a53852"
+checksum = "6755e1fef5c0b98f1aeaf980bb8ecd61f591d568b32b6b51c021eda31d411bfb"
 dependencies = [
  "flate2",
  "hex",
@@ -6301,9 +6301,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-conda"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d93edd0bd670337e259a6c6c0d9f12635c53f34965c40f3359084d83ee46cec9"
+checksum = "3d8928e5b4e4106a6ff368663105c125f822ec7310cb46d7984d75e2c85dab8f"
 dependencies = [
  "bzip2",
  "hex",
@@ -6322,28 +6322,29 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c1cc4cee7d0c8a316bf2985250dcc813bba3c022fe8b2092ae4a0e5562e3a51"
+checksum = "ae36660287be203766f2d63f58f2817402d9a69ecc29dea0b3f50cc3147d75f5"
 dependencies = [
+ "http",
  "rustix 1.1.6",
  "serde",
 ]
 
 [[package]]
 name = "jdix-env"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68aad484fb298ce1f4e6cab1c74852dc9f9d25c0461ddd1722c150dc3e4a2d45"
+checksum = "a27db490fb03e9eac49acb00c7c28379d15243a20607e7d8d1543d5dc73aa034"
 dependencies = [
  "jdix-core",
 ]
 
 [[package]]
 name = "jdix-index"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51aa99d09969e63d9f64e70747984ff6817539020f2110b8b3d536c40109755b"
+checksum = "2da729f775225a20bc465bf7fc980714a39039ac1c15dff60b57bb3ab58d46a1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6356,9 +6357,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b835386a6c30c62ee8842ea8226674ac5f29377a1473cf8d1c2ba71721b37e9c"
+checksum = "41d6cb21f8c853d8434a983beeb815cf6e915b0ee691894894c9b95d4b341b42"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-brew",
@@ -6378,9 +6379,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-build"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e1e11174f8ccbb93f64c86eb6820218ef9837c75db6ed80d87b90a4e3e0a13"
+checksum = "0c9f20ddf66d644133baa19d8e6af6f5c5acdb24b681d07f32c6650e5606c841"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6408,9 +6409,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8edd9e14afc019478a397746d4920e4238953a8e538e2e7d120dd24f51f69490"
+checksum = "0954108886d76ad5db27ebf11550d18883f94ad18cdd92a1246497927c9bfcd1"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6426,9 +6427,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-runtime"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a554d47c3e968b609b9fa406faeb07deeff2d59e26af44f22a76128f1e539dd9"
+checksum = "ab650bf00e74c4eea9c397759bfac162010609214f19bd0afb42e5c6fe8e8220"
 dependencies = [
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
@@ -6440,15 +6441,16 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756213f548c71861475236c40178587722ebb62854ced10e32b35e00318488ea"
+checksum = "17c620f39375b152474894da02250f60590328d6632d8860bf8893ec44e2c2e7"
 dependencies = [
  "crc32fast",
  "data-encoding",
  "exacl",
  "flate2",
  "jdix-core",
+ "md-5",
  "memchr",
  "object 0.41.1",
  "rustix 1.1.6",
@@ -6459,9 +6461,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dfda8419f672c58449e483975dc733212521222006d7d45bbe1c816fbf0891a"
+checksum = "dd795ab9ab15823d08cd7f78e1bc48da30460bddd2440899e3213b6f547894dc"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
@@ -7783,6 +7785,7 @@ dependencies = [
  "url",
  "urlencoding",
  "walkdir 3.1.1",
+ "zip",
 ]
 
 [[package]]

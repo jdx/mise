@@ -139,15 +139,16 @@ const SHELL_OWNED: &[&str] = &[
     "ZLE_RPROMPT_INDENT",
 ];
 
-/// Whether the layer applies a variable of this name only when the command
-/// runs the shell's hook: one that carries code, or one that a mise or jdix
-/// started in the shell decides trust by. Such a mise would take
+/// Whether the layer applies this variable only when the command runs the
+/// shell's hook: one that carries code, or one that a mise or jdix started in
+/// the shell decides trust by. A plain number carries no code, even under a
+/// name that shells evaluate as one, such as `LINES`. Such a mise would take
 /// `MISE_PARANOID`, `XDG_STATE_HOME` or `CI` for the user's own environment, or
 /// an AI agent for a person if the shell clears the variable that tells.
 ///
 /// This is no boundary against the flake's programs: they come first on
 /// `PATH`, and whoever runs one runs the flake's code.
-pub(crate) fn needs_hook(name: &str) -> bool {
+fn needs_hook(name: &str, value: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
         .iter()
@@ -155,7 +156,19 @@ pub(crate) fn needs_hook(name: &str) -> bool {
         || MISE_DIRS.contains(&upper.as_str())
         || CI_MARKERS.contains(&upper.as_str())
         || mise_util::env::is_agent_signal(&upper)
-        || jdix_core::is_code_bearing(name)
+        || jdix_core::carries_code(name, value)
+}
+
+/// The names of the variables that only a command with the shell's hook gets,
+/// for a warning or an approval. Those in [SHELL_OWNED] never apply, so they
+/// are left out.
+#[cfg(nix_store)]
+pub(crate) fn held_back(variables: &EnvMap) -> Vec<&str> {
+    variables
+        .iter()
+        .filter(|(name, value)| !SHELL_OWNED.contains(&name.as_str()) && needs_hook(name, value))
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 impl FlakeEnv {
@@ -192,10 +205,17 @@ impl FlakeEnv {
         let variables: EnvMap = self
             .variables
             .iter()
-            .filter(|(name, _)| {
-                !SHELL_OWNED.contains(&name.as_str()) && (self.trusted || !needs_hook(name))
+            .filter(|(name, value)| {
+                !SHELL_OWNED.contains(&name.as_str()) && (self.trusted || !needs_hook(name, value))
             })
             .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        // jdix's policy knows only names, so name the plain numbers that
+        // [needs_hook] let through.
+        let numbers: Vec<&str> = variables
+            .keys()
+            .map(String::as_str)
+            .filter(|name| jdix_core::is_code_bearing(name))
             .collect();
         let layer = jdix_env::DevShellLayer {
             variables: &variables,
@@ -203,7 +223,7 @@ impl FlakeEnv {
             hook_path_prepend: None,
             hook_path_remove: None,
             hook_removed: &[],
-            policy: (!self.trusted).then_some(jdix_core::EnvPolicy::Denylist),
+            policy: (!self.trusted).then_some(jdix_core::EnvPolicy::DenylistExcept(&numbers)),
         };
         for (key, value) in jdix_env::dev_shell_layer(layer, &below)?.variables {
             if key == "PATH" {
@@ -372,6 +392,29 @@ mod tests {
             for name in SHELL_OWNED.iter().filter(|name| **name != "SHELL") {
                 assert!(!env.contains_key(*name), "{name}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shell_number_applies_without_a_hook_only_if_it_is_one() -> Result<()> {
+        let mut layer = layer();
+        layer.trusted = false;
+        for (name, value) in [
+            ("seconds", "5"),
+            ("columns", "1+1"),
+            // Bash and zsh keep these themselves.
+            ("OPTIND", "1"),
+            ("LINES", "1+1"),
+            ("BASH_ENV", "1"),
+        ] {
+            layer.variables.insert(name.into(), value.into());
+        }
+        let mut env = EnvMap::new();
+        layer.apply_variables(&mut env, &mut BTreeSet::new())?;
+        assert_eq!(env["seconds"], "5");
+        for name in ["columns", "OPTIND", "LINES", "BASH_ENV"] {
+            assert!(!env.contains_key(name), "{name}");
         }
         Ok(())
     }

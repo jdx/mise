@@ -87,7 +87,7 @@ impl Local<'_> {
         dir: &output::Prefix,
         offline: bool,
         transport: (
-            impl FnMut(&str) -> io::Result<R>,
+            impl Fn(&str) -> io::Result<R> + Sync,
             impl FnMut(&str) -> io::Result<M>,
         ),
     ) -> Result<Report> {
@@ -122,7 +122,7 @@ impl Local<'_> {
         mut dir: output::Prefix,
         offline: bool,
         transport: (
-            impl FnMut(&str) -> io::Result<R>,
+            impl Fn(&str) -> io::Result<R> + Sync,
             impl FnMut(&str) -> io::Result<M>,
         ),
     ) -> Result<(output::Prefix, std::path::PathBuf)> {
@@ -212,7 +212,7 @@ impl Local<'_> {
         client: &Client,
         offline: bool,
         transport: (
-            impl FnMut(&str) -> io::Result<R>,
+            impl Fn(&str) -> io::Result<R> + Sync,
             impl FnMut(&str) -> io::Result<M>,
         ),
         select: impl FnOnce(LocalPackage) -> Result<T>,
@@ -234,8 +234,8 @@ impl Local<'_> {
         selection: Prepared<'_>,
         client: &Client,
         offline: bool,
-        (mut fetch, mut modules): (
-            impl FnMut(&str) -> io::Result<R>,
+        (fetch, mut modules): (
+            impl Fn(&str) -> io::Result<R> + Sync,
             impl FnMut(&str) -> io::Result<M>,
         ),
         select: impl FnOnce(&Entry, LocalPackage) -> Result<T>,
@@ -275,16 +275,16 @@ impl Local<'_> {
             .ok_or_else(|| eyre!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.
-        let mut cache = |key: &str| {
+        let cache = |key: &str| {
             if key == missing {
                 return Err(io::ErrorKind::NotFound.into());
             }
             fetch(key).map_err(|e| output::cache_error(key, e))
         };
-        // The plan without vendored modules. It takes the cache, which the
-        // vendored plan uses too.
-        let local = |cache: &mut _| {
-            self.snapshot.plan_recorded(
+        // The plan without vendored modules. Vendoring still asks the cache
+        // for one object at a time.
+        let local = || {
+            self.snapshot.plan_recorded_concurrent(
                 closure,
                 name,
                 client,
@@ -311,7 +311,7 @@ impl Local<'_> {
                     client,
                     (&store, &builds),
                     Default::default(),
-                    &mut cache,
+                    &cache,
                     |url| v.downloads.request(url, &mut modules),
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
@@ -321,10 +321,10 @@ impl Local<'_> {
                 }
                 plan
             }
-            None => local(&mut cache),
+            None => local(),
         };
         #[cfg(not(target_os = "linux"))]
-        let recorded = local(&mut cache);
+        let recorded = local();
         let recorded = recorded.wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.
         ensure!(

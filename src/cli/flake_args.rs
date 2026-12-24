@@ -65,6 +65,43 @@ impl FlakeArgs {
         self.flake.as_deref()
     }
 
+    /// Refuse a flake reference in the word after a bare `--flake`. The flag
+    /// takes its value only after `=`, so the word would be taken for a tool
+    /// or a task and the nearest flake's default shell used instead.
+    pub(crate) fn check_next_word(&self) -> Result<()> {
+        self.check_words(&crate::env::ARGS.read().unwrap())
+    }
+
+    /// Reads the words as typed: a parsed tool has lost what followed an `@`,
+    /// and a parsed `--flake` equals an explicit `--flake=.`.
+    fn check_words(&self, words: &[String]) -> Result<()> {
+        let mut words = words.iter().take_while(|word| *word != "--");
+        // The first one is mise's: flags after a task name belong to the task.
+        let flag = words.find(|word| *word == "--flake" || word.starts_with("--flake="));
+        if self.flake.is_none() || flag.is_none_or(|flag| flag != "--flake") {
+            return Ok(());
+        }
+        let Some(word) = words.next() else {
+            return Ok(());
+        };
+        let (path, named) = match word.split_once('#') {
+            Some((path, _)) => (path, true),
+            None => (word.as_str(), false),
+        };
+        let dir = path.strip_prefix("path:").unwrap_or(path);
+        let is_path = named
+            || dir != path
+            || path.starts_with('.')
+            || std::path::Path::new(path).is_absolute();
+        let flake = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join("flake.nix");
+        eyre::ensure!(
+            !is_path || !flake.exists(),
+            "to use the flake {word}, write --flake={} with an equals sign",
+            shell_words::quote(word)
+        );
+        Ok(())
+    }
+
     /// Evaluate the selected shell, realize its inputs and capture its
     /// environment. An untrusted flake prompts on a terminal.
     pub(crate) async fn prepare(&self, config: &Arc<Config>) -> Result<Option<FlakeLayer>> {
@@ -216,6 +253,53 @@ pub(crate) async fn run_with_hook(
         tokio::task::spawn_blocking(move || super::nix::supervise(&mut command)).await???;
     drop(runtime);
     super::nix::exit_status(status)
+}
+
+#[cfg(test)]
+mod next_word_tests {
+    use super::*;
+
+    fn check(flake: Option<&str>, words: &[&str]) -> Result<()> {
+        let args = FlakeArgs {
+            flake: flake.map(str::to_string),
+            ..Default::default()
+        };
+        let words: Vec<_> = words.iter().map(|word| word.to_string()).collect();
+        args.check_words(&words)
+    }
+
+    #[test]
+    fn a_flake_after_a_bare_flag_needs_an_equals_sign() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A tool name would end at the `@`.
+        let project = tmp.path().join("app@main");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("flake.nix"), "{ }").unwrap();
+        let dir = project.to_str().unwrap();
+        for word in [
+            dir.to_string(),
+            format!("{dir}#ci"),
+            format!("path:{dir}"),
+            format!("path:{dir}#ci"),
+        ] {
+            let error = check(Some("."), &["--flake", &word])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--flake="), "{error}");
+            // The flag has its value, is absent, or belongs to the command.
+            check(Some("."), &["--flake=.", &word]).unwrap();
+            check(None, &["--flake", &word]).unwrap();
+            check(Some("."), &["--flake=.", "--", "--flake", &word]).unwrap();
+            check(Some("."), &["--flake=.", "test", "--flake", &word]).unwrap();
+            check(Some("."), &["--flake", "test", "--flake", &word]).unwrap();
+        }
+        // Tools, tasks and scripts keep their meaning.
+        for word in ["node@24", "test", "//app:build", "./script.sh", "npm:a#b"] {
+            check(Some("."), &["--flake", word]).unwrap();
+        }
+        check(Some("."), &["--flake"]).unwrap();
+        check(Some("."), &["--flake", "--", dir]).unwrap();
+    }
 }
 
 #[cfg(all(test, nix_store))]

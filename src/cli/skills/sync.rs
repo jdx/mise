@@ -6,20 +6,21 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, SyncState};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, SyncState, UnknownSkills};
 
 /// Link skills where an agent looks for them
 ///
 /// Writes one symlink per skill into DIR, named after the skill and pointing
 /// at the directory of the tool version that is active here, at the fetched
-/// copy of a skill `[skills]` declares, or at the directory of its `path:`
-/// source. DIR defaults to each directory of the `skills.dirs` setting, or to
-/// the `skills.dir` setting, under the project root: the directory of the
-/// nearest mise config. With both unset, that is `.agents/skills` if it
-/// exists, then `.claude/skills` if it exists. When neither exists, mise
-/// creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
-/// after `mise use` changes a version and the links follow, or set
-/// `skills.auto_sync` to have mise do that after every install and `mise use`.
+/// copy of a skill `[skills]` declares, or at the directory its `path:` or
+/// `node_modules:` source leads to. DIR defaults to each directory of the
+/// `skills.dirs` setting, or to the `skills.dir` setting, under the project
+/// root: the directory of the nearest mise config. With both unset, that is
+/// `.agents/skills` if it exists, then `.claude/skills` if it exists. When
+/// neither exists, mise creates `.agents/skills` and a `.claude/skills` symlink
+/// to it. Run it again after `mise use` changes a version and the links follow,
+/// or set `skills.auto_sync` to have mise do that after every install and
+/// `mise use`.
 ///
 /// mise replaces only the links it made, which it records in
 /// `.mise-skills.json` beside them, and removes them only with --prune or the
@@ -156,12 +157,15 @@ impl SkillsSync {
             }
             // `--dir` names the directory outright, so it takes every skill
             let all = skills.found.len();
-            let found = match self.dir {
-                Some(_) => skills.found,
-                None => crate::skills::skills_for(&sync.target, skills.found),
+            let (found, unknown) = match self.dir {
+                Some(_) => (skills.found, skills.unknown),
+                None => (
+                    crate::skills::skills_for(&sync.target, skills.found),
+                    crate::skills::unknown_for(&sync.target, skills.unknown),
+                ),
             };
             left_out |= found.len() < all;
-            collected.push((sync.target, found, skills.unread, seen));
+            collected.push((sync.target, found, unknown, skills.unread, seen));
         }
         if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
             if left_out {
@@ -176,7 +180,7 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
-        for (target, skills, unread, seen) in collected {
+        for (target, skills, unknown, unread, seen) in collected {
             if prune && !unread.is_empty() {
                 warn!(
                     "not pruning {}: the skills of some tools could not be read",
@@ -192,7 +196,8 @@ impl SkillsSync {
             {
                 continue;
             }
-            match seen.and_then(|seen| sync_one(&target, &skills, prune, &seen, &unread)) {
+            match seen.and_then(|seen| sync_one(&target, &skills, &unknown, prune, &seen, &unread))
+            {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -214,13 +219,15 @@ impl SkillsSync {
 fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
+    unknown: &[UnknownSkills],
     prune: bool,
     seen: &SyncState,
     unread: &[PathBuf],
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report = crate::skills::sync_listed_skills(dir, skills, &roots, prune, seen, unread)?;
+    let report =
+        crate::skills::sync_listed_skills(dir, skills, unknown, &roots, prune, seen, unread)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

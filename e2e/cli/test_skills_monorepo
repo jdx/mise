@@ -352,3 +352,25 @@ if [[ $(id -u) != 0 ]]; then
 fi
 sed -i.bak 's|, "more/\*"||' mise.toml
 assert_contains "mise install --monorepo 2>&1" "removed skill link third from"
+
+echo "=== a shared directory keeps the link into an npm package that is gone ==="
+skill packages/b/node_modules/kit/skills/kit "b's kit"
+cat >>packages/b/mise.toml <<'EOF'
+
+[skills.kit]
+source = "node_modules:kit"
+EOF
+assert_succeed "mise install --monorepo"
+assert "cat all-skills/kit/SKILL.md" "# b's kit"
+rm -r packages/b/node_modules
+assert_not_contains "mise install --monorepo 2>&1" "removed skill link"
+assert "test -L all-skills/kit"
+# until an earlier project has a skill of that name
+skill packages/a/skills/kit "a's kit"
+cat >>packages/a/mise.toml <<'EOF'
+
+[skills.kit]
+source = "path:skills/kit"
+EOF
+assert_succeed "mise install --monorepo"
+assert "cat all-skills/kit/SKILL.md" "# a's kit"

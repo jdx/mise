@@ -1039,6 +1039,9 @@ fn with_platform(platforms: Vec<Platform>, platform: Platform) -> Vec<Platform> 
 
 static SKIP_LOCKFILES_WITHOUT_TASKS: AtomicBool = AtomicBool::new(false);
 
+/// Held while an install generates lockfiles, see [`Lock::generate_after_install`].
+static GENERATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `mise install` does not change the configuration, so a task include it
 /// cannot load must not fail it. Commands that edit the configuration
 /// (`mise use`, `mise unuse`) still report it, since the lockfile has to
@@ -1120,6 +1123,12 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
     ) -> Result<()> {
+        // The generation locks block their thread and are held across awaits.
+        // Concurrent installs in this process can share a thread, or even a
+        // task, so a second run blocking on a lock would keep the first, which
+        // holds it, from ever releasing it. Serialize them here first, awaiting
+        // instead of blocking.
+        let _in_process_lock = GENERATE_LOCK.lock().await;
         Self::after_install(None)
             .run_with_installed(Some(installed), mode, config.clone(), None)
             .await?;

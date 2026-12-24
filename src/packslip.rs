@@ -1312,6 +1312,7 @@ pub(crate) fn skills_of(
         found: chosen.into_iter().map(|(_, skill)| skill).collect(),
         missing,
         unread: vec![],
+        unknown: vec![],
     }
 }
 

@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 const MESSAGE: &str = "only the snapshot\n";
@@ -187,7 +188,7 @@ impl Fixture {
     fn online<R: Read>(
         &self,
         local: Local<'_>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<PathBuf> {
         realize(
             &self.pkg,
@@ -238,18 +239,18 @@ impl Fixture {
     }
 
     fn build(&self, local: Local<'_>) -> Result<PathBuf> {
-        let mut probes = 0;
+        let probes = AtomicUsize::new(0);
         let path = self.online(local, |key| {
             if self.dependency_key.as_deref() == Some(key) || self.module_keys.contains(key) {
                 return Err(miss(key).unwrap_err());
             }
             if key == self.selected {
-                probes += 1;
+                probes.fetch_add(1, Ordering::Relaxed);
                 return Err(miss(key).unwrap_err());
             }
             Ok(self.files[key].as_slice())
         })?;
-        assert_eq!(probes, 1);
+        assert_eq!(probes.into_inner(), 1);
         assert_eq!(fs::read_to_string(&path)?, self.expected);
         assert!(!self.project.path().join("result").exists());
         Ok(path)
