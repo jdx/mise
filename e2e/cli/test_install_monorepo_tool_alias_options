@@ -38,3 +38,41 @@ for dir in . packages/a packages/b; do
   assert_succeed "cd $dir && mise install --monorepo --locked --dry-run"
 done
 assert_succeed "cd packages/b && mise install --locked"
+
+echo "=== options that an alias adds to a request of the root ==="
+cp mise.toml ../shared.toml
+printf '\n[tools]\nkit = { version = "1.38.0", extras = "dev" }\n' >>mise.toml
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+printf '[tool_alias]\nkit = "two:kit[pipx_args=--quiet]"\n' >packages/b/mise.toml
+reset_installs
+rm mise.lock
+assert_succeed "mise install --monorepo"
+assert_contains "mise lock --check" "is up to date"
+for dir in . packages/a packages/b; do
+  assert_succeed "cd $dir && mise install --locked --dry-run"
+done
+cp ../shared.toml mise.toml
+
+echo "=== a Python that only the recorded backend selects ==="
+printf '[tools]\nkit = { version = "1.38.0", python = "3.12.7" }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+cat >mise.lock <<'TOML'
+lockfile_version = 5
+
+[[tools.kit]]
+version = "1.38.0"
+backend = "pipx:yamllint"
+
+[[tools.kit]]
+version = "1.38.0"
+backend = "pipx:yamllint"
+
+[tools.kit.options]
+python = "3.12.7"
+TOML
+# `mise lock` keeps the recorded backend whoever else asks for the tool, and so locks the Python
+for tools in 'tools.kit = "1.38.0"' 'tools.kit = "1.37.0"' 'tasks.kit = { run = "true", tools = { kit = "1.38.0" } }' 'env.A = "1"'; do
+  echo "$tools" >packages/a/mise.toml
+  for args in "" "kit" "two:kit"; do
+    assert_fail_contains "mise lock --check $args" "python@3.12.7 is not in the lockfile"
+  done
+done

@@ -147,6 +147,10 @@ assert_fail "test -e $MISE_DATA_DIR/plugins/three"
 # two sources for one plugin name
 printf '[plugins]\n"vfox-backend:three" = "%s-fork"\n' "$THREE" >packages/a/mise.toml
 assert_contains "mise install --monorepo 2>&1" "plugin three comes from $THREE for every project, not from $THREE-fork as ~/workdir/repo/packages/a"
+# without the credentials in its URL
+printf '[plugins]\n"vfox-backend:three" = "https://user:secret@example.com/three?token=secret"\n' >packages/a/mise.toml
+assert_contains "mise install --monorepo 2>&1" "not from https://example.com/three as ~/workdir/repo/packages/a"
+assert_not_contains "mise install --monorepo 2>&1" "secret"
 printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 
 echo "=== one backend with other options in the same directory is an error ==="

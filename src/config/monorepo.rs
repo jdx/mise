@@ -675,6 +675,7 @@ impl Config {
             projects,
             root_requests,
             unsettled: None,
+            unsettled_tasks: vec![],
             settled: Default::default(),
         })
     }
@@ -706,6 +707,8 @@ pub struct MonorepoUnion {
     /// The requests as the projects make them, once [`Self::settle_backends`] changed
     /// `tool_request_set`.
     unsettled: Option<ToolRequestSet>,
+    /// The same for the tools of tasks.
+    unsettled_tasks: Vec<ToolRequest>,
     settled: backends::Settled,
 }
 

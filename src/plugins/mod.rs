@@ -1024,7 +1024,7 @@ fn is_cloned_from(git: &Git, installed_url: &str, url: &str) -> bool {
 
 /// Strips credentials from a git URL before it is shown to the user, since
 /// drift warnings end up in install logs and shared `mise doctor` reports.
-fn display_git_url(url: &str) -> String {
+pub(crate) fn display_git_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         // scp-style `user@host:path` can't carry a password.
         return url.to_string();

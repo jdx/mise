@@ -330,14 +330,14 @@ version, as in `mise install --monorepo terraform@1.9.0`. When the root sets
 `terraform = "asdf:mise-plugins/mise-hashicorp"`, both are installed.
 
 Two backends cannot provide the same version of a tool under one name when they
-would share an install directory, as in the default
-[install layout](/dev-tools/install-layout.html), or a lockfile. Every project then
-gets the same one, with a warning that names the project and the backend it does not
-get: the backend that the lockfile records, else the one that the monorepo root
-chooses, else that of the first config root that asks for the tool. The install uses
-the options of the project whose backend it is. The lockfile has an entry for the
-options of each project, so that `mise install` in any of them finds its own. To use
-both backends, do one of these:
+would share an install directory or a lockfile. They share a directory in the default
+[install layout](/dev-tools/install-layout.html), and in every layout with `--shared`
+or `--system`. Every project then gets the same backend, with a warning that names the
+project and the backend it does not get: the backend that the lockfile records, else
+the one that the monorepo root chooses, else that of the first config root that asks
+for the tool. The install uses the options of the project whose backend it is. The
+lockfile has an entry for the options of each project, so that `mise install` in any of
+them finds its own. To use both backends, do one of these:
 
 - Set [`install_layout = "identity"`](/dev-tools/install-layout.html) (experimental),
   which keeps the installs of each backend apart, and do not

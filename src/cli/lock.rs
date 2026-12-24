@@ -1155,6 +1155,14 @@ impl Lock {
         // Checking reads the lockfile alone, so it installs nothing either.
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
+            // So do those of the projects that share the lockfile. Without its plugin, a
+            // tool would be locked at the version as written, such as `1`.
+            if !self.global && config.monorepo_lockfile_root().is_some() {
+                let union = config.monorepo_lockfile_union().await?;
+                if (union.ensure_plugins_installed(&config, self.dry_run)).await? {
+                    config = Config::reset().await?;
+                }
+            }
         }
         self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, None)
             .await

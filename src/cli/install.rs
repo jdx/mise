@@ -722,6 +722,7 @@ impl Install {
     /// share. Without `latest_versions` an installed version satisfies a request, as it
     /// does for a bare `mise install`; `--force`, `--verify` and named tools look for a newer one.
     fn settle_options(&self, latest_versions: bool) -> Result<config::SettleOptions> {
+        let destination = self.destination()?;
         Ok(config::SettleOptions {
             resolve: ResolveOptions {
                 latest_versions,
@@ -729,7 +730,8 @@ impl Install {
                 ..ResolveOptions::without_lockfile_warnings()
             },
             installing: true,
-            keeps_installed: !self.force && self.destination()?.is_none(),
+            keeps_installed: !self.force && destination.is_none(),
+            destination,
         })
     }
 
