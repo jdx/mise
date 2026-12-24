@@ -70,3 +70,39 @@ assert_succeed "mise -C . version"
 assert_directory_not_exists "$installs/8.0.100"
 assert_directory_exists "$installs/10.0.100"
 assert_fail "test -e requests.log"
+
+# A tool stub that names the channel is protected the same way.
+rm project/mise.toml
+mkdir -p "$installs/8.0.100"
+cat >stub <<'EOF'
+#!/usr/bin/env -S mise tool-stub
+tool = "dotnet"
+version = "lts"
+EOF
+# Tracked by hand, since running it would download a real SDK.
+mkdir -p "$MISE_STATE_DIR/tracked-stubs"
+ln -s "$PWD/stub" "$MISE_STATE_DIR/tracked-stubs/stub"
+rm "$MISE_CACHE_DIR"/dotnet/channels*
+rm -f requests.log
+schedule
+assert_succeed "mise -C . version"
+assert_directory_exists "$installs/10.0.100"
+assert_fail "test -e requests.log"
+
+# The `global` link stays too when the version global config selects cannot be told. Another
+# tool's removal causes the rebuild.
+mkdir -p "$MISE_DATA_DIR/installs/dummy/1.0.0"
+cat >>"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+dotnet = "lts"
+EOF
+ln -sfn ./10.0.100 "$installs/global"
+cat >"$receipts" <<EOF
+{"schema_version":1,"entries":{
+  "dummy":{"install_path":"$MISE_DATA_DIR/installs/dummy/1.0.0","display":"dummy@1.0.0","remove_after":0}
+}}
+EOF
+assert_succeed "mise -C . version"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
+assert "readlink '$installs/global'" "./10.0.100"
+assert_fail "test -e requests.log"

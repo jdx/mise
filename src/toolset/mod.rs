@@ -1360,13 +1360,6 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
-        // Which version a request that did not resolve stands for is unknown, so none of
-        // the tool's versions may go.
-        for (ba, tvl) in &ts.versions {
-            if tvl.versions.len() < tvl.requests.len() {
-                keep_every_installation(ba, &path, &mut needed);
-            }
-        }
         collect_needed_versions(config, &ts, offline, &path, &mut needed).await?;
     }
     keep_daemon_provider_tools(config, offline, &mut needed).await?;
@@ -2575,6 +2568,13 @@ async fn collect_needed_versions(
     source: &Path,
     needed: &mut NeededVersions,
 ) -> Result<()> {
+    // Which version a request that did not resolve stands for is unknown, so none of the
+    // tool's versions may go.
+    for (ba, tvl) in &ts.versions {
+        if tvl.versions.len() < tvl.requests.len() {
+            keep_every_installation(ba, source, needed);
+        }
+    }
     for (_, tv) in ts.list_current_versions() {
         needed
             .entry(needed_key(&tv))
