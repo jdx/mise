@@ -1716,7 +1716,8 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         sha256: Some(sha256.to_string()),
         artifacts: app_entries,
         depends_on: Default::default(),
-        container: Default::default(),
+        // How to unpack the download, which is the same whoever installs it.
+        container: cask.container.clone(),
         // Conflicts name Homebrew tokens, which mean nothing among `macos-app`
         // records keyed by the config's own names.
         conflicts_with: Default::default(),

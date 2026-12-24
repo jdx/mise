@@ -452,8 +452,7 @@ fn unpack_cask_container(
         Some("naked") => ExtractionFormat::Raw,
         Some("zip") => ExtractionFormat::Zip,
         Some("seven_zip") => ExtractionFormat::SevenZip,
-        // The compression is not declared, so read it from the content.
-        Some("tar") => ExtractionFormat::from_magic(archive)?.unwrap_or(ExtractionFormat::Tar),
+        Some("tar") => declared_tar_format(archive)?,
         Some(kind) => bail!(
             "{}:{}: unsupported container type :{kind}",
             cask.label(),
@@ -491,6 +490,31 @@ fn unpack_cask_container(
         )?;
     }
     Ok(())
+}
+
+/// The compression of a download declared as `type: :tar`, which the cask does
+/// not name, read from the content.
+fn declared_tar_format(archive: &Path) -> Result<ExtractionFormat> {
+    if let Some(format) = ExtractionFormat::from_magic(archive)? {
+        return Ok(format);
+    }
+    // `from_magic` wants a ustar header, which an old-style tar does not have,
+    // so fall back to the compression signature alone.
+    let mut magic = Vec::with_capacity(6);
+    std::fs::File::open(archive)?
+        .take(6)
+        .read_to_end(&mut magic)?;
+    Ok(if magic.starts_with(&[0x1f, 0x8b]) {
+        ExtractionFormat::TarGz
+    } else if magic.starts_with(b"\xfd7zXZ\0") {
+        ExtractionFormat::TarXz
+    } else if magic.starts_with(b"BZh") {
+        ExtractionFormat::TarBz2
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        ExtractionFormat::TarZst
+    } else {
+        ExtractionFormat::Tar
+    })
 }
 
 /// Extracts the `container nested:` archive found under `outer`.

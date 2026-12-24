@@ -4581,6 +4581,26 @@ fn honors_the_declared_container_type() -> Result<()> {
     assert!(stage.join("widget.zip").is_file());
     assert!(!stage.join("widget").exists());
 
+    // An old-style tar has no ustar magic to identify it by.
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+    header.set_size(3);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "old", &b"old"[..])?;
+    let mut tar = builder.into_inner()?;
+    // Drop the magic, then redo the header checksum, which counts its own
+    // field as spaces.
+    tar[257..265].fill(0);
+    tar[148..156].fill(b' ');
+    let checksum: u32 = tar[..512].iter().map(|byte| u32::from(*byte)).sum();
+    tar[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar)?;
+    std::fs::write(&archive, encoder.finish()?)?;
+    cask.container.kind = Some("tar".to_string());
+    extract_archive_into(&cask, &archive, &stage, None)?;
+    assert_eq!(std::fs::read(stage.join("old"))?, b"old");
+
     cask.container.kind = Some("rar".to_string());
     let err = extract_archive_into(&cask, &archive, &stage, None).unwrap_err();
     assert!(err.to_string().contains("unsupported container type :rar"));
@@ -11177,7 +11197,10 @@ fn app_only_cask() -> Cask {
 
 #[test]
 fn cask_backed_app_installs_the_casks_app_as_macos_app() -> Result<()> {
-    let cask = app_cask_from_homebrew("design", app_only_cask())?;
+    let mut source = app_only_cask();
+    source.container.nested = Some("Figma.tar.gz".to_string());
+    let cask = app_cask_from_homebrew("design", source)?;
+    assert_eq!(cask.container.nested.as_deref(), Some("Figma.tar.gz"));
 
     // Recorded under the config's name and mise's own state, never the Caskroom.
     assert_eq!(cask.token, "design");
