@@ -74,6 +74,8 @@ assert_contains "mise search npm:typescript-language-server" "npm:typescript-lan
 assert_contains "mise search --match-type equal cargo:ripgrep" "cargo:ripgrep"
 assert_contains "mise search --match-type equal gem:rubocop" "gem:rubocop"
 assert "mise search --match-type equal conda:nvtop" "conda:nvtop  Neat Videocard TOP"
+# Cached results are not reused once url_replacements sends the search elsewhere
+assert_not_contains "MISE_URL_REPLACEMENTS='{\"https://api.anaconda.org\":\"http://127.0.0.1:9\"}' mise search --match-type equal conda:nvtop 2>&1 || true" "Neat Videocard TOP"
 # anaconda.org leaves conda-forge's python out of its 100 results for that word
 assert_contains "mise search --match-type equal conda:python" "conda:python"
 # A channel anaconda.org does not host is still checked for the exact name
@@ -109,3 +111,12 @@ assert_fail "MISE_DISABLE_TOOLS=nvtop mise search --match-type equal nvtop" "not
 assert_fail "MISE_DISABLE_BACKENDS=conda mise search --match-type equal nvtop" "not found in registry"
 # An alias that cannot be used does not bring back the registry tool it replaced
 assert "MISE_DISABLE_BACKENDS=github mise search --match-type equal jq" "aqua:jqlang/jq  Command-line JSON processor. https://github.com/jqlang/jq"
+
+# Aliases cannot break out of their row
+cat >mise.toml <<'EOF'
+[tool_alias]
+multiline = "conda:a\nfake  row\u001b[31m"
+"bad\nname" = "conda:nvtop"
+EOF
+assert "mise search --match-type equal multiline" "multiline  Alias for conda:a fake row[31m"
+assert_not_contains "mise search --match-type contains bad" "Alias for conda:nvtop"

@@ -58,6 +58,9 @@ const CLOBBERS_DIR: &str = "__clobbers__";
 /// conda data dir.
 const PRIVATE_ARCHIVE_DIR_PREFIX: &str = ".install-";
 
+/// The package search of the site that hosts conda-forge and most other channels.
+const ANACONDA_SEARCH_URL: &str = "https://api.anaconda.org/search";
+
 /// How long after its last write an install's directory is left behind, well
 /// past the time any install takes to download and extract its archives.
 const PRIVATE_ARCHIVE_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -2819,10 +2822,17 @@ fn search_channel() -> Result<Channel> {
     CondaOptions::new(&ToolVersionOptions::default()).channel()
 }
 
-/// The URL of the channel a search goes to, so cached results are not reused for
-/// another one: a relative `conda.channel` depends on the current directory.
+/// The URLs a search goes to, so cached results are not reused after they change:
+/// a relative `conda.channel` depends on the current directory, and
+/// `url_replacements` can send either request to a mirror.
 pub(crate) fn search_registry() -> Result<String> {
-    Ok(search_channel()?.base_url.url().to_string())
+    let channel = search_channel()?;
+    let mut urls = [
+        url::Url::clone(channel.base_url.url()),
+        url::Url::parse(ANACONDA_SEARCH_URL)?,
+    ];
+    urls.iter_mut().for_each(apply_url_replacements);
+    Ok(urls.iter().join(" "))
 }
 
 /// The anaconda.org account that owns `channel`, or `None` for a channel served
@@ -2847,7 +2857,7 @@ async fn search_anaconda(query: &str, owner: &str) -> Result<Vec<vfox::BackendTo
         package_types: Vec<String>,
     }
 
-    let url = url::Url::parse_with_params("https://api.anaconda.org/search", &[("name", query)])?;
+    let url = url::Url::parse_with_params(ANACONDA_SEARCH_URL, &[("name", query)])?;
     let packages: Vec<SearchPackage> = HTTP_FETCH.json(url).await?;
     Ok(packages
         .into_iter()

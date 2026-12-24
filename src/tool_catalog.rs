@@ -164,6 +164,10 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
         .iter()
         .filter_map(|(short, alias)| {
             let backend = alias.backend.as_deref()?;
+            if short.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                debug!("ignoring invalid tool alias name: {short:?}");
+                return None;
+            }
             let backend = split_bracketed_opts(backend).map_or(backend, |(name, _)| name);
             let allowed = backend
                 .split_once(':')
@@ -177,7 +181,10 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
             (allowed && enabled).then(|| ToolCatalogEntry {
                 id: short.clone(),
                 name: short.clone(),
-                description: Some(format!("Alias for {}", redact_url_credentials(backend))),
+                description: Some(single_line(&format!(
+                    "Alias for {}",
+                    redact_url_credentials(backend)
+                ))),
                 source: ToolCatalogSource::Backend,
             })
         })
@@ -299,6 +306,16 @@ async fn search_backend_registry(
     backend_entries(backend, tools).collect()
 }
 
+/// `text` as one line without control characters. Registry descriptions can span
+/// several lines, which would break table rows and completion output, and they
+/// and a project's aliases are written by others, so control characters could
+/// inject terminal escape sequences.
+fn single_line(text: &str) -> String {
+    text.split_whitespace()
+        .join(" ")
+        .replace(char::is_control, "")
+}
+
 fn backend_entries(
     backend: &str,
     tools: Vec<vfox::BackendTool>,
@@ -319,17 +336,9 @@ fn backend_entries(
         Some(ToolCatalogEntry {
             id,
             name: name.to_string(),
-            // Registry descriptions can span several lines, which would break
-            // table rows and completion output, and are publisher-controlled, so
-            // control characters could inject terminal escape sequences.
             description: tool
                 .description
-                .map(|description| {
-                    description
-                        .split_whitespace()
-                        .join(" ")
-                        .replace(char::is_control, "")
-                })
+                .map(|description| single_line(&description))
                 .filter(|description| !description.is_empty()),
             source: ToolCatalogSource::Backend,
         })
