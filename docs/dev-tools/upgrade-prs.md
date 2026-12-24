@@ -60,14 +60,14 @@ This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
 every Monday. No other configuration is needed. It opens a pull request for each
 of these the project has:
 
-| Pull request                         | What it updates                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                                   |
-| `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
-| `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
-| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions`        | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
-| `mise/upgrade-docker`                | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
+| Pull request                         | What it updates                                                                                          |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                         |
+| `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory |
+| `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                    |
+| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                     |
+| `mise/upgrade-github-actions`        | The actions workflows use, with [a token of your own](#let-ci-run-on-the-pull-requests)                  |
+| `mise/upgrade-docker`                | The images Dockerfiles and workflows use, by digest or a numeric tag                                     |
 
 - A breaking package update, such as a new major version, gets a pull request of
   its own, so the others can merge without it.
@@ -99,17 +99,26 @@ lockfile, so an update that touches only a lockfile still says what it updates.
   for a tool, its release notes where the backend knows them. A package from
   another registry or from Git has no link.
 
-Pull requests made with the workflow's own token do not start CI. To have CI
-run on them, store a fine-grained personal access token as a repository secret
-and name it. A GitHub App's installation token expires after an hour, so it
-cannot be stored this way: a workflow that publishes as an App has to create
-one on each run, as
+### Let CI run on the pull requests
+
+GitHub starts no CI for pull requests made with the workflow's own token, and
+does not let that token change workflow files, so GitHub Actions are not
+updated. The generator says so. To have both:
+
+1. Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write)
+   for the repository, with read and write access to Contents, Pull requests and
+   Workflows.
+2. Save it as a repository secret: `gh secret set UPGRADE_TOKEN`.
+3. Generate the workflow with it:
+
+   ```sh
+   mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+   ```
+
+A GitHub App's installation token expires after an hour, so it cannot be stored
+this way: a workflow that publishes as an App has to create one on each run, as
 [`actions/create-github-app-token`](https://github.com/actions/create-github-app-token)
 does.
-
-```sh
-mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
-```
 
 [Upgrade pull requests](/dev-tools/mise-lock.html#upgrade-pull-requests)
 covers what the command commits, how it treats your commits, and the
@@ -163,8 +172,8 @@ github-actions = ["*"]
 The actions group updates workflows with
 [arbitre](/dev-tools/deps.html#github-actions), and relocks
 `.github/workflows/actions.lock`, where the repository has one, with
-`gh-actions-lock`. Add them to the project's tools so the workflow has them:
-`mise use arbitre gh-actions-lock`.
+`gh-actions-lock`. mise installs the latest release of both when the project has
+none; `mise use arbitre gh-actions-lock` picks the versions.
 
 The generated workflow runs `mise upgrade --pr` without `--bump` or `--deps`,
 since each group says what it updates and how, and `--daily-group` runs some of

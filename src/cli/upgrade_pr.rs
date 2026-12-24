@@ -2541,6 +2541,27 @@ struct OwnCommit {
     fixups: Vec<String>,
 }
 
+/// Whether the token mise would push with is the one GitHub Actions gives a
+/// workflow, not one of a user or an App. False when that cannot be told.
+pub(super) async fn uses_workflow_token() -> bool {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return false;
+    }
+    let ask = async || -> Result<bool> {
+        let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
+        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        let bot = User {
+            login: "github-actions[bot]".into(),
+            kind: "Bot".into(),
+        };
+        repo.comments_as(Some(&bot)).await
+    };
+    ask().await.unwrap_or_else(|err| {
+        debug!("could not tell whose token this is: {err:#}");
+        false
+    })
+}
+
 /// Whether a commit with `message` by `author` (an email) is a fixup for
 /// `branch`: its trailers name the branch, or `authors` lists its author.
 fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bool {

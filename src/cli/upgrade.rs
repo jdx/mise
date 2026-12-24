@@ -253,8 +253,8 @@ pub(crate) struct Upgrade {
     ///
     /// On its own, `--pr` covers the whole project without any config: one pull
     /// request for the tools, one for each package manager with a lockfile, and
-    /// one each for GitHub Actions (with arbitre) and Docker images. It moves
-    /// past the configured ranges to releases at least 7 days old, and gives
+    /// one each for GitHub Actions and Docker images. It moves past the
+    /// configured ranges to releases at least 7 days old, and gives
     /// each breaking package update a pull request of its own. `--dry-run`
     /// lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
     ///

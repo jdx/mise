@@ -102,18 +102,12 @@ fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
 }
 
 /// Which of the two providers have something to update at `root`, for mise's
-/// own groups. Actions need arbitre, which reads and resolves them.
-pub(super) async fn found(root: &Path) -> Result<Vec<&'static str>> {
+/// own groups.
+pub(super) fn found(root: &Path) -> Result<Vec<&'static str>> {
     let root = dunce::canonicalize(root)?;
     let mut found = vec![];
     if actions::used(&root)? {
-        if actions::has_arbitre().await? {
-            found.push("github-actions");
-        } else {
-            warn!(
-                "the project's GitHub Actions are not updated without arbitre; run `mise use arbitre` to include them"
-            );
-        }
+        found.push("github-actions");
     }
     if docker::used(&root)? {
         found.push("docker");

@@ -14,6 +14,9 @@ const WEEKLY: &str = "0 6 * * 1";
 /// The other days', which run the `--daily-group` groups.
 const DAILY: &str = "0 6 * * 0,2-6";
 
+/// GitHub's page for a new token, with the access upgrade pull requests need.
+const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write";
+
 /// Generate a GitHub Actions workflow that runs a mise task
 ///
 /// The workflow runs the task named by --task on pull requests, tags, manual
@@ -78,9 +81,10 @@ pub(super) struct GithubAction {
     /// The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
     ///
     /// GitHub starts no workflows for pull requests opened with the
-    /// workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App
-    /// token or a fine-grained personal access token with contents and pull
-    /// request write access does start it.
+    /// workflow's own GITHUB_TOKEN, so CI does not run on them, and that token
+    /// cannot change workflow files, so GitHub Actions are not updated. A
+    /// GitHub App token or a fine-grained personal access token with contents,
+    /// pull requests and workflows write access does both.
     #[usage(long, requires = "upgrade_pr", value_name = "SECRET")]
     token_secret: Option<String>,
     /// Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
@@ -116,7 +120,26 @@ impl GithubAction {
         } else {
             miseprintln!("{output}");
         }
+        if self.upgrade_pr {
+            self.explain_token();
+        }
         Ok(())
+    }
+
+    /// Says what the workflow's token has to be able to do, while the reader
+    /// is setting it up rather than once the first run falls short.
+    fn explain_token(&self) {
+        let access = "read and write access to Contents, Pull requests and Workflows";
+        if let Some(secret) = &self.token_secret {
+            info!("the {secret} secret needs a token with {access} for this repository");
+            return;
+        }
+        warn!(
+            "the workflow uses its own GITHUB_TOKEN, so CI does not run on the pull requests it opens, and it cannot update GitHub Actions. The repository also has to allow it: Settings > Actions > General > Allow GitHub Actions to create and approve pull requests"
+        );
+        info!(
+            "for pull requests with CI, use a token of your own:\n  1. Create a fine-grained one with {access}: {TOKEN_URL}\n  2. Save it as a repository secret: gh secret set UPGRADE_TOKEN\n  3. Run this again with --token-secret UPGRADE_TOKEN"
+        );
     }
 
     fn generate(&self) -> eyre::Result<String> {
@@ -187,6 +210,21 @@ jobs:
         // be used for the push instead, and resolvers could read it.
         let checkout = if self.deps || prefix.is_some() || self.token_secret.is_some() {
             "\n          persist-credentials: false"
+        } else {
+            ""
+        };
+        // Another token publishes, so the job's own only reads. mise keeps the
+        // publishing one from the tools it runs, and arbitre and gh-actions-lock
+        // ask gh for one: without any, GitHub answers 60 requests an hour.
+        let own_token = self.token_secret.is_some() && prefix.is_some();
+        let access = if own_token { "read" } else { "write" };
+        let read_token = if own_token {
+            r#"
+      # The tools mise runs do not see the token that publishes. The ones that
+      # ask GitHub about releases find this read-only one.
+      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
+        env:
+          READ_TOKEN: ${{ github.token }}"#
         } else {
             ""
         };
@@ -273,8 +311,8 @@ jobs:
         contains(github.event.comment.body, '{ticked}') &&
         !contains(github.event.changes.body.from, '{ticked}'))
     permissions:
-      contents: write
-      pull-requests: write
+      contents: {access}
+      pull-requests: {access}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -300,7 +338,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{{{ steps.rebase.outputs.base }}}}{checkout}
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0{read_token}
       - run: |
           if [ -n "$REBASE" ]; then
             set -- --pr-rebase "$REBASE"{daily_args}

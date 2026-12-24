@@ -645,8 +645,11 @@ the upgrade stops if it changes before mise writes the new pins. If the reposito
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it while preserving SHA pins.
 
+mise installs the latest release of both tools for the run when neither the
+project nor `PATH` has them. Add them to the project with
+`mise use arbitre gh-actions-lock` to choose their versions.
+
 ```sh
-mise use arbitre gh-actions-lock
 mise deps upgrade github-actions --dry-run --json
 mise deps upgrade github-actions --bump --package actions/checkout --minimum-release-age 7d
 ```

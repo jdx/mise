@@ -764,10 +764,24 @@ async fn run_groups(
             );
         }
     }
-    let selected = match request {
+    let mut selected = match request {
         Some(request) => vec![owning_group(&config, &request.branch)?],
         None => select(config.groups.keys(), &args.groups)?,
     };
+    // GitHub refuses a push that changes a workflow with the token it gives a
+    // workflow, whatever that is allowed. mise's own group for them would fail
+    // on each run; a group the project wrote says so itself.
+    let actions = |name: &String| config.groups[name].providers.contains_key("github-actions");
+    if built_in
+        && !args.dry_run
+        && selected.iter().any(actions)
+        && super::upgrade_pr::uses_workflow_token().await
+    {
+        warn!(
+            "GitHub Actions were not updated: the workflow's own GITHUB_TOKEN cannot change workflow files. Generate the workflow again with `mise generate github-action --upgrade-pr --token-secret <SECRET> --write`"
+        );
+        selected.retain(|name| !actions(name));
+    }
     // A selected group's commit_message template that can't render, with or
     // without `breaking`, fails before any group runs, in any directory.
     for name in &selected {

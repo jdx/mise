@@ -487,9 +487,12 @@ The repository must allow GitHub Actions to create pull requests (Settings →
 Actions → General → Workflow permissions). GitHub does not start workflows for
 pushes and pull requests made with the workflow's own `GITHUB_TOKEN`, so CI
 does not run on the pull request until someone pushes to it or closes and
-reopens it. To have CI run on its own, store a GitHub App token or a
-fine-grained personal access token with contents and pull request write access
-as a repository secret, and name it with `--token-secret`:
+reopens it. That token cannot change workflow files either, so a run without
+groups leaves GitHub Actions out, with a warning, and a group that takes them
+fails. For both, store a GitHub App token or a
+[fine-grained personal access token](https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write)
+with write access to contents, pull requests and workflows as a repository
+secret, and name it with `--token-secret`:
 
 ```sh
 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
@@ -497,7 +500,9 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 
 The workflow then passes that secret to mise as `GITHUB_TOKEN`, and checks out
 with `persist-credentials: false`, so the push uses the secret rather than the
-workflow's own token.
+workflow's own token. Without `--task`, the workflow's own token can only read:
+it logs `gh` in, which is where arbitre and `gh-actions-lock` find a token, as
+mise keeps the secret from the tools it runs.
 
 #### Rebasing a pull request {#rebasing-upgrade-pull-requests}
 

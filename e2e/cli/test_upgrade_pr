@@ -161,7 +161,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.git()
         body = self.record()
         if self.path == "/api/graphql" and "viewer" in body["query"]:
-            return self.send(200, {"data": {"viewer": {"login": BOT["login"]}}})
+            login = "github-actions" if os.path.exists(LOG + ".workflow-token") else BOT["login"]
+            return self.send(200, {"data": {"viewer": {"login": login}}})
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             comment = {
                 "id": len(COMMENTS) + 1,
@@ -493,6 +494,14 @@ curl -sf -X PATCH -d "$body" "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/
 # ...and when they reopen it.
 python3 ../close.py open
 assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+
+# The token of a workflow cannot change workflow files, so mise's own group for
+# GitHub Actions does not run with it.
+mkdir -p .github/workflows
+printf 'jobs:\n  test:\n    steps:\n      - uses: owner/test@v1\n' >.github/workflows/ci.yml
+touch "$API_LOG.workflow-token"
+assert_contains "GITHUB_ACTIONS=true mise upgrade --pr --group github-actions 2>&1" "cannot change workflow files"
+rm -r .github "$API_LOG.workflow-token"
 
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main

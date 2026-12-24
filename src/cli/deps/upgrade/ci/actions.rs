@@ -3,15 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
+use itertools::Itertools;
 use regex::Regex;
 use serde::Deserialize;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
+use crate::args::ToolArg;
 use crate::cli::upgrade_pr::links;
 use crate::config::Config;
-use crate::toolset::ToolsetBuilder;
+use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 
 const LOCK: &str = ".github/workflows/actions.lock";
 
@@ -125,15 +127,53 @@ fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
     project
 }
 
-/// Whether the project or PATH has arbitre, under its new name or its old one.
-pub(super) async fn has_arbitre() -> Result<bool> {
-    let config = Config::get().await?;
-    let tools = ToolsetBuilder::new().build(&config).await?;
-    let (_, _, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+/// The project's tools, with the ones the update runs. One that neither the
+/// project nor PATH has comes from the registry: mise installs its latest
+/// release, for this run and without adding it to the project's config.
+async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
+    let tools = ToolsetBuilder::new().build(config).await?;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
     let paths = tool_paths(paths);
-    Ok(["arbitre", "jactionlint"]
+    let has = |name: &str| crate::file::which_spawnable_in(name, &paths).is_some();
+    let mut missing: Vec<ToolArg> = vec![];
+    // jactionlint is arbitre under its old name.
+    if !has("arbitre") && !has("jactionlint") {
+        missing.push("arbitre".parse()?);
+    }
+    if lock && !has("gh-actions-lock") {
+        missing.push("gh-actions-lock".parse()?);
+    }
+    if missing.is_empty() {
+        return Ok(tools);
+    }
+    info!(
+        "installing {} to update GitHub Actions; add it to the project's tools to pick the version",
+        missing.iter().map(|tool| &tool.short).join(" and ")
+    );
+    let mut tools = ToolsetBuilder::new()
+        .with_args(&missing)
+        .with_default_to_latest(true)
+        .build(config)
+        .await?;
+    let installed = tools
+        .install_missing_versions(config, &InstallOptions::default())
+        .await;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
+    let paths = tool_paths(paths);
+    // A version that does not resolve is only warned about.
+    let absent = missing
         .iter()
-        .any(|name| crate::file::which_spawnable_in(name, &paths).is_some()))
+        .map(|tool| &tool.short)
+        .filter(|name| crate::file::which_spawnable_in(name, &paths).is_none())
+        .join(" ");
+    if !absent.is_empty() {
+        let hint = format!("could not install {absent}; add it with `mise use {absent}`");
+        return Err(match installed {
+            Err(err) => err.wrap_err(hint),
+            Ok(_) => eyre!(hint),
+        });
+    }
+    Ok(tools)
 }
 
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -141,8 +181,11 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
         bail!("expected a regular actions.lock without symlinks");
     }
-    let config = Config::get().await?;
-    let tools = ToolsetBuilder::new().build(&config).await?;
+    if !used(root)? {
+        return Ok(Plan::default());
+    }
+    let mut config = Config::get().await?;
+    let tools = toolset(&mut config, lock.exists()).await?;
     let (env, removed, paths) = tools.env_with_path_removals_and_paths(&config).await?;
     let paths = tool_paths(paths);
     let temp = super::super::private_tempdir()?;
@@ -253,9 +296,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    let output = update.output().wrap_err_with(|| {
-        format!("running {tool} update (install arbitre with mise use arbitre)")
-    })?;
+    let output = update
+        .output()
+        .wrap_err_with(|| format!("running {tool} update"))?;
     if !output.status.success() {
         bail!("{tool} update failed with {}", output.status);
     }
@@ -314,7 +357,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 .args(args)
                 .stdout(Stdio::inherit())
                 .status()
-                .wrap_err("updating actions.lock (install gh-actions-lock)")?;
+                .wrap_err("updating actions.lock")?;
             if !status.success() {
                 bail!("gh-actions-lock failed with {status}");
             }

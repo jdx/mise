@@ -6,7 +6,7 @@
 # providers, and one each for GitHub Actions and Docker images.
 export MISE_EXPERIMENTAL=1
 git init -q
-mkdir -p bin .github/workflows
+mkdir -p bin
 cat >mise.toml <<'TOML'
 [env]
 _.path = ["./bin"]
@@ -64,6 +64,20 @@ TOML
 echo '{"name":"demo"}' >package.json
 printf 'module example.com/demo\n\ngo 1.24\n\nrequire example.com/dep v1.0.0\n' >go.mod
 touch go.sum
+
+plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.tools + (.packages | map(.name + (if .to then \"@\" + .to else \"\" end))) | join(\",\"))'"
+# Breaking updates get pull requests of their own.
+assert "$plan" "mise/upgrade-tools dummy
+mise/upgrade-cargo serde
+mise/upgrade-cargo--cargo/itoa itoa@1
+mise/upgrade-go *
+mise/upgrade-mix *"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
+assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
+
+# Actions wait 7 days too, and one that names a tag stays on a tag. mise
+# installs arbitre itself, since the project has none.
+mkdir -p .github/workflows ../served
 cat >.github/workflows/ci.yml <<'YAML'
 jobs:
   test:
@@ -71,20 +85,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: owner/test@v1.2
 YAML
-
-plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.tools + (.packages | map(.name + (if .to then \"@\" + .to else \"\" end))) | join(\",\"))'"
-# Breaking updates get pull requests of their own. Actions need arbitre.
-assert "$plan" "mise/upgrade-tools dummy
-mise/upgrade-cargo serde
-mise/upgrade-cargo--cargo/itoa itoa@1
-mise/upgrade-go *
-mise/upgrade-mix *"
-assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
-assert_contains "mise upgrade --pr --dry-run 2>&1" 'run `mise use arbitre`'
-assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
-
-# It waits 7 days, and an action that names a tag stays on a tag.
-cat >bin/arbitre <<'SH'
+cat >../served/arbitre <<'SH'
 #!/bin/sh
 case "$*" in
   *--freeze*) exit 2 ;;
@@ -95,7 +96,13 @@ sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yml >tmp
 mv tmp .github/workflows/ci.yml
 echo '[]'
 SH
-chmod +x bin/arbitre
+echo 3.0.0 >../served/versions.txt
+start_http_server --dir "$PWD/../served"
+cat >>mise.toml <<TOML
+
+[tool_alias]
+arbitre = "http:arbitre[url=http://127.0.0.1:$HTTP_PORT/arbitre,version_list_url=http://127.0.0.1:$HTTP_PORT/versions.txt,bin=arbitre]"
+TOML
 actions="${plan/--pr/--pr --group github-actions}"
 assert "$actions" "mise/upgrade-github-actions owner/test@v1.3
 mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/checkout' | sha256sum | cut -c1-8) actions/checkout@v6"
@@ -118,7 +125,8 @@ cat >>mise.toml <<'TOML'
 branch_prefix = "deps/"
 minimum_release_age = "3d"
 TOML
-sed -i.bak 's/--min-age=7/--min-age=3/' bin/arbitre
+sed 's/--min-age=7/--min-age=3/' ../served/arbitre >bin/arbitre
+chmod +x bin/arbitre
 assert_contains "$actions" "deps/github-actions owner/test@v1.3"
 
 # A run that says what to upgrade opens one pull request, which has no plan.

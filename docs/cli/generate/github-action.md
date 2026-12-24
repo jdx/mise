@@ -40,7 +40,7 @@ pull requests, and redoes that pull request from the latest base branch. See
   Without --task, the pull requests cover them already. The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 - **`--token-secret <SECRET>`** — The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
 
-  GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine-grained personal access token with contents and pull request write access does start it.
+  GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them, and that token cannot change workflow files, so GitHub Actions are not updated. A GitHub App token or a fine-grained personal access token with contents, pull requests and workflows write access does both.
 - **`--daily-group <GLOB>`** — Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
 - **`-h --help`** — Print help
 

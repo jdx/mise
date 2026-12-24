@@ -122,7 +122,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
             release_age: plans,
         }
     }));
-    found.extend(ci::found(root).await?.into_iter().map(|provider| Found {
+    found.extend(ci::found(root)?.into_iter().map(|provider| Found {
         provider: provider.to_string(),
         bump: true,
         release_age: true,
