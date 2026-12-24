@@ -453,7 +453,7 @@ impl<'a> GitBackendOptions<'a> {
         if let Some(value) = self.plain_str("version_regex") {
             result.insert("version_regex".to_string(), value.into_owned());
         }
-        for key in ["workflow", "branch", "artifact_version_regex"] {
+        for key in WORKFLOW_OPTIONS {
             if let Some(value) = self.plain_str(key) {
                 result.insert(key.to_string(), value.into_owned());
             }
@@ -1133,6 +1133,9 @@ fn is_slsa_format_issue(e: &crate::github::sigstore::AttestationError) -> bool {
         _ => false,
     }
 }
+
+/// The options that choose which workflow run is installed, for the github backend only.
+pub(crate) const WORKFLOW_OPTIONS: [&str; 3] = ["workflow", "branch", "artifact_version_regex"];
 
 /// Returns install-time-only option keys for GitHub/GitLab backend.
 pub(crate) fn install_time_option_keys() -> Vec<String> {

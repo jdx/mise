@@ -582,6 +582,20 @@ mod tests {
     }
 
     #[test]
+    fn options_removed_from_config_do_not_come_back_from_an_install() {
+        use crate::backend::backend_type::BackendType;
+        for key in super::super::WORKFLOW_OPTIONS {
+            assert!(
+                crate::backend::option_spec::is_install_time_option_key_for_type(
+                    &BackendType::Github,
+                    key
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn a_refused_download_is_told_by_its_status() {
         let error = |status| {
             format!("HTTP status client error ({status}) for url (https://h/404)\ngithub auth: no")
