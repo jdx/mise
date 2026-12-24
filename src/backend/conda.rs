@@ -2795,7 +2795,9 @@ fn conda_package_name(tool_name: &str) -> Result<rattler_conda_types::PackageNam
 /// A failure of either fails the search, so that partial results are not cached.
 pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::BackendTool>> {
     let channel = search_channel()?;
-    let mut tools = match anaconda_owner(&channel) {
+    let mut channel_url = url::Url::clone(channel.base_url.url());
+    apply_url_replacements(&mut channel_url);
+    let mut tools = match anaconda_owner(&channel_url) {
         Some(owner) => search_anaconda(query, &owner).await?,
         None => vec![],
     };
@@ -2835,10 +2837,10 @@ pub(crate) fn search_registry() -> Result<String> {
     Ok(urls.iter().join(" "))
 }
 
-/// The anaconda.org account that owns `channel`, or `None` for a channel served
-/// from somewhere else or limited to a label, which the search cannot see.
-fn anaconda_owner(channel: &Channel) -> Option<String> {
-    let url = channel.base_url.url();
+/// The anaconda.org account that owns the channel at `url`, or `None` for one the
+/// search cannot answer for: served from somewhere else, such as the mirror
+/// `url_replacements` sends it to, or limited to a label.
+fn anaconda_owner(url: &url::Url) -> Option<String> {
     if url.host_str() != Some("conda.anaconda.org") {
         return None;
     }
@@ -2947,7 +2949,7 @@ mod tests {
                 .insert("channel".to_string(), toml::Value::String(channel.into()));
             let parsed = CondaOptions::new(&raw).channel().unwrap();
             assert_eq!(
-                super::anaconda_owner(&parsed).as_deref(),
+                super::anaconda_owner(parsed.base_url.url()).as_deref(),
                 owner,
                 "{channel}"
             );
