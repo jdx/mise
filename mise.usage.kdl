@@ -6152,12 +6152,12 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise --cd /path/to/project mcp" help="Serve a project from another directory, as an MCP client config does"
 }
-cmd nix subcommand_required=#true help="[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store" effect=read {
+cmd nix subcommand_required=#true help="[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store" effect=read {
     long_help #"""
-[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
+[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
 Named like jdix's commands, without installing Nix. So far mise has dev,
-build, run, eval and store; build selects an output with --output NAME,
+build, run, eval, lock, update and store; build selects an output with --output NAME,
 not jdix's ref^out syntax. To use a flake's development shell in mise's
 own commands, pass --flake to mise exec, mise run or mise env.
 """#
@@ -6345,6 +6345,30 @@ Neither flake.lock nor mise.lock is written.
         example "mise nix eval" help="Resolve the default package"
         example "mise nix eval '.#ci' --dev-shell --json" help="Inspect a named development shell"
     }
+    cmd lock help="[experimental] Create or complete a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Create or complete a flake's flake.lock
+
+Pins each input that flake.nix declares, as `nix flake lock` does, without
+Nix. Inputs that are already locked and still match flake.nix keep their
+revision. Use `mise nix update` to move them.
+
+Only this command and `mise nix update` write flake.lock. Other flake
+commands leave the checkout untouched, and mise.lock is separate. In a Git
+repository, add the new file with `git add flake.lock`: a flake sees only
+files in the index.
+
+Requires a trusted project on Linux or macOS. An input needs an explicit
+URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
+names in the flake registry. It uses HTTPS without credentials and, unless
+a proxy is configured, connects only to public hosts.
+"""#
+        flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions."
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local flake directory (defaults to the nearest flake)" required=#false
+        example "mise nix lock" help="Lock the nearest flake"
+        example "mise nix lock --check" help="Fail in CI if flake.lock does not match flake.nix"
+    }
     cmd run help="[experimental] Run a trusted local flake app" {
         long_help #"""
 [experimental] Run a trusted local flake app
@@ -6484,6 +6508,27 @@ each setup step it can attribute to mise. Other entries in
             flag --dry-run help="Print the plan without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
+    }
+    cmd update help="[experimental] Update the inputs in a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Update the inputs in a flake's flake.lock
+
+Locks each input to the newest revision of what flake.nix declares, as
+`nix flake update` does, without Nix. Name inputs to update only those.
+Creates flake.lock if it is missing.
+
+Only this command and `mise nix lock` write flake.lock. mise.lock is
+separate: update its tools with `mise upgrade`. Requires a trusted project
+on Linux or macOS, and a network connection for remote inputs.
+"""#
+        flag --flake help="Local flake directory (defaults to the nearest flake)" {
+            arg <FLAKE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[INPUTS]…" help="Inputs to update, or all without any. Name an input of an input as a/b." required=#false var=#true
+        example "mise nix update" help="Update every input"
+        example "mise nix update nixpkgs" help="Update one input"
+        example "mise -n nix update" help="Show what would change"
     }
 }
 cmd oci subcommand_required=#true help="[experimental] Build, push, and run OCI images of a project's tools" effect=read {
