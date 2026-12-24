@@ -18,11 +18,12 @@ name: release-window
 # - from 00:00 Central if the release PR is armed. Refreshing it takes 10-15
 #   minutes and its checks 2h-2h40m, so they finish at about 03:00.
 # - at any time while the release PR has the `release-now` label.
-# Once the release PR merges, later merges cannot change what is tagged, so any
-# run after that lets PRs go. The release tag being pushed starts one that lifts
-# the hold everywhere, and PRs with auto-merge on then merge by themselves. If
-# the release has not merged by 08:00 Central the hold ends anyway, with a
-# comment on the release PR; `release-now` there restores it.
+# The hold protects the release PR's checks, so runs after that PR merges let
+# PRs go. Pushing the release tag starts one that lifts the hold everywhere, and
+# PRs with auto-merge on then merge by themselves. The hold also ends when the
+# release PR is closed, made a draft or disarmed. If the release has not merged
+# by 08:00 Central it ends anyway, with a comment on the release PR;
+# `release-now` there restores it.
 #
 # To merge a held PR anyway, such as a fix for the release, add `release-now`
 # to that PR. Dispatch this workflow to apply any other change right away.
@@ -30,7 +31,10 @@ name: release-window
 on:
   pull_request:
     # Report required checks for stacked PRs targeting any base branch.
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    # The second line only matters on the release PR; the job skips it elsewhere.
+    types:
+      [opened, edited, synchronize, reopened, labeled, unlabeled,
+       closed, converted_to_draft, ready_for_review, auto_merge_enabled, auto_merge_disabled]
   push:
     tags: ["v[0-9]*"]
   schedule:
@@ -52,14 +56,20 @@ permissions: {}
 # Every run that can write the release PR's status shares one group, so the
 # newest run (which reads the latest labels and time) always posts last. A
 # fork's `release` branch gets its own group so it cannot cancel those runs.
+# Runs the job skips get one too: they would cancel a run that has work to do.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository && 'release' || github.event.pull_request.number || 'release' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository && 'release' || github.event.pull_request.number || 'release' }}${{ contains(fromJSON('["closed","converted_to_draft","ready_for_review","auto_merge_enabled","auto_merge_disabled"]'), github.event.action) && (github.event.pull_request.merged || github.event.pull_request.head.ref != 'release') && '-skipped' || '' }}
   cancel-in-progress: true
 
 jobs:
   status:
     # A fork's pull_request run has a read-only token and cannot set statuses.
-    if: github.repository == 'jdx/mise' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A merged release PR needs no run either: pushing its tag starts one.
+    if: >-
+      github.repository == 'jdx/mise' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      !(contains(fromJSON('["closed","converted_to_draft","ready_for_review","auto_merge_enabled","auto_merge_disabled"]'), github.event.action) &&
+        (github.event.pull_request.merged || github.event.pull_request.head.ref != 'release'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
