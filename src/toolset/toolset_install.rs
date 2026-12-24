@@ -1009,7 +1009,7 @@ impl Toolset {
             install_resolve_options(config, tr, &pre_resolve_backend, &opts.resolve_options);
         let resolved = crate::ui::resolve_progress::scope(
             tool_progress.map(|p| p.reporter()),
-            tr.resolve(config, &resolve_options),
+            resolve_to_install(config, tr, opts, &resolve_options),
         )
         .await;
         let kept = installed_version_newer_than_cutoff(
@@ -1572,6 +1572,27 @@ fn should_refresh_remote_versions(
         ToolRequest::Sub { orig_version, .. } => orig_version == "latest",
         ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => false,
     }
+}
+
+/// `tr` at the version it had when backends were compared, if they were, else at the one
+/// it has now.
+async fn resolve_to_install(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    opts: &InstallOptions,
+    resolve_options: &ResolveOptions,
+) -> Result<ToolVersion> {
+    let tv = tr.resolve(config, resolve_options).await?;
+    let settled = opts.settled_versions.get(tr);
+    let Some(settled) = settled.filter(|version| *version != tv.version) else {
+        return Ok(tv);
+    };
+    debug!("installing {tr} as {settled}, not {}", tv.version);
+    let request = tr.clone().at_version(settled);
+    let mut tv = request.resolve(config, resolve_options).await?;
+    // The lockfile records what the config asks for.
+    tv.request = tr.clone();
+    Ok(tv)
 }
 
 /// `opts` as installing `tr` resolves it, which can take fetching its version list again.

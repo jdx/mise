@@ -556,7 +556,7 @@ impl Install {
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
-        if let Some(union) = &monorepo_union {
+        if let Some(union) = &mut monorepo_union {
             tool_versions = union
                 .named_in_projects(&install_config, tool_versions, &self.settle_options(true)?)
                 .await?;
@@ -578,8 +578,9 @@ impl Install {
                 )
                 .await?;
             }
+            let opts = self.install_opts(monorepo_union.as_ref())?;
             split_install_result(
-                ts.install_all_versions(&mut install_config, tool_versions, &self.install_opts()?)
+                ts.install_all_versions(&mut install_config, tool_versions, &opts)
                     .await,
             )
         };
@@ -704,7 +705,7 @@ impl Install {
 
     /// How to resolve what the projects of a monorepo ask for, to see what they would
     /// share. Without `latest_versions` an installed version satisfies a request, as it
-    /// does for a bare `mise install`; `--force` and named tools look for a newer one.
+    /// does for a bare `mise install`; `--force`, `--verify` and named tools look for a newer one.
     fn settle_options(&self, latest_versions: bool) -> Result<ResolveOptions> {
         Ok(ResolveOptions {
             latest_versions,
@@ -713,7 +714,7 @@ impl Install {
         })
     }
 
-    fn install_opts(&self) -> Result<InstallOptions> {
+    fn install_opts(&self, union: Option<&config::MonorepoUnion>) -> Result<InstallOptions> {
         #[cfg(unix)]
         if self.system && crate::system_install::under_sudo() {
             warn!(
@@ -748,6 +749,9 @@ impl Install {
                 keep_moved_alias_pins: false,
                 locked: false,
             },
+            settled_versions: union
+                .map(config::MonorepoUnion::settled_versions)
+                .unwrap_or_default(),
             dry_run: self.is_dry_run(),
             locked: Settings::get().locked,
             install_dir,
@@ -838,7 +842,11 @@ impl Install {
             )
             .await?;
             monorepo_union
-                .settle_backends(&install_config, &self.settle_options(self.force)?)
+                .settle_backends(
+                    &install_config,
+                    &self
+                        .settle_options(self.force || crate::install_tree::enabled(self.verify))?,
+                )
                 .await?;
         } else {
             Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
@@ -873,7 +881,7 @@ impl Install {
             self.is_dry_run(),
         )
         .await?;
-        let opts = self.install_opts()?;
+        let opts = self.install_opts(monorepo_union.as_ref())?;
         let install_candidates = install_candidates
             .into_iter()
             .filter(|tr| self.include_lazy || tr.options().lazy != Some(true))
@@ -1207,7 +1215,7 @@ mod tests {
         let mut install = Install::default();
         install.inherit_root_yes(true);
 
-        let options = install.install_opts().unwrap();
+        let options = install.install_opts(None).unwrap();
         assert!(options.yes);
         assert!(options.explicit_yes);
     }

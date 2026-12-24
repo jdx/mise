@@ -19,7 +19,7 @@ use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
 use crate::toolset::{
-    ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
+    ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
     configured_options_for_runtime_request, install_resolve_options,
 };
 
@@ -268,17 +268,23 @@ impl MonorepoUnion {
                 let source = request.source().clone();
                 candidates.push(Candidate::new(&resolver, request, source).await);
             }
-            let mut settled = settle(&resolver, &preference, candidates).await;
+            let mut settled = settle(&resolver, &preference, candidates, &mut self.settled).await;
             settled.truncate(own);
             push_unique(requests, settled);
         }
         Ok(())
     }
 
+    /// The version that each request compared by [`Self::settle_backends`] or
+    /// [`Self::named_in_projects`] is to be installed at.
+    pub fn settled_versions(&self) -> SettledVersions {
+        self.settled.clone()
+    }
+
     /// `requests`, with each version named on the command line, as in `kit@1.0.0`, from
     /// the backend of every project that asks for the tool.
     pub async fn named_in_projects(
-        &self,
+        &mut self,
         config: &Arc<Config>,
         requests: Vec<ToolRequest>,
         options: &ResolveOptions,
@@ -322,7 +328,10 @@ impl MonorepoUnion {
                     candidates.push(Candidate::new(&resolver, request, source).await);
                 }
             }
-            push_unique(&mut named, settle(&resolver, &preference, candidates).await);
+            push_unique(
+                &mut named,
+                settle(&resolver, &preference, candidates, &mut self.settled).await,
+            );
         }
         Ok(named)
     }
@@ -341,6 +350,7 @@ async fn settle(
     resolver: &Resolver<'_>,
     preference: &BackendPreference,
     candidates: Vec<Candidate>,
+    settled: &mut SettledVersions,
 ) -> Vec<ToolRequest> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].rank(preference));
@@ -373,15 +383,20 @@ async fn settle(
     let mut requests = vec![];
     for (candidate, provider) in candidates.into_iter().zip(providers) {
         let Some((provider, version)) = provider else {
+            if let Some(tv) = &candidate.tv {
+                settled.insert(&candidate.request, &tv.version);
+            }
             requests.push(candidate.request);
             continue;
         };
         let request = candidate.request.provided_by(&provider);
         // `latest` or a prefix can be another version of the other backend.
-        requests.push(match resolver.resolve(&request).await {
+        let request = match resolver.resolve(&request).await {
             Some(tv) if tv.version == version => request,
             _ => request.at_version(&version),
-        });
+        };
+        settled.insert(&request, &version);
+        requests.push(request);
     }
     requests
 }

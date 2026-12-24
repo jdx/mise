@@ -5,7 +5,8 @@ use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
 use crate::toolset::{
-    ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache,
+    ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder,
+    reset_install_path_cache,
 };
 use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
@@ -668,6 +669,7 @@ impl Config {
             projects,
             root_requests,
             unsettled: None,
+            settled: Default::default(),
         })
     }
 }
@@ -698,6 +700,7 @@ pub struct MonorepoUnion {
     /// The requests as the projects make them, once [`Self::settle_backends`] changed
     /// `tool_request_set`.
     unsettled: Option<ToolRequestSet>,
+    settled: SettledVersions,
 }
 
 /// What the project in `root`, whose hierarchy is `config_files`, says its tool names are.

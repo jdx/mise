@@ -104,8 +104,9 @@ assert "cd packages/a && mise ls-remote kit" "1.0.0"
 mv "$list.bak" "$list"
 # older than the lists a command reuses, and newer than the plugin
 mkdir ../one/bin
-touch -d "2020-01-01" ../one/bin/list-all ../one
-find "$MISE_CACHE_DIR" -name 'remote_versions*' -exec touch -d "10 minutes ago" {} +
+touch -t 202001010000 ../one/bin/list-all ../one
+find "$MISE_CACHE_DIR" -name 'remote_versions*' -exec python3 -c \
+  'import os, sys, time; [os.utime(f, (time.time() - 600,) * 2) for f in sys.argv[1:]]' {} +
 assert "cd packages/a && mise ls-remote kit" "1.0.0"
 assert_contains "mise install --monorepo 2>&1" "kit@2.0.0 comes from one:kit for every project, not from two:kit"
 assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
@@ -130,6 +131,31 @@ reset_installs
 assert_not_contains "mise install --monorepo 2>&1" "WARN"
 assert_kits "one 1.0.0" "two 1.0.0"
 
+# the install keeps to the versions that were compared, whatever is released meanwhile
+printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "2"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+list=../one/hooks/backend_list_versions.lua
+cp "$list" "$list.bak"
+rm -r ../one/bin
+cat >"$list" <<LUA
+function PLUGIN:BackendListVersions(ctx)
+  local seen = io.open("$PWD/listed", "r")
+  if seen then
+    seen:close()
+    return { versions = { "1.0.0", "2.0.0" } }
+  end
+  io.open("$PWD/listed", "w"):close()
+  return { versions = { "1.0.0" } }
+end
+LUA
+for args in "" "kit"; do
+  reset_installs
+  rm -f listed
+  assert_succeed "mise install --monorepo $args"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "two 2.0.0"
+done
+mv "$list.bak" "$list"
 # the root's own tools count, also where a command leaves them out
 printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
 for project in a b; do

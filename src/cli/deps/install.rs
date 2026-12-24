@@ -168,6 +168,10 @@ impl DepsInstall {
 
         let install_opts = InstallOptions {
             missing_args_only: false,
+            settled_versions: monorepo_union
+                .as_ref()
+                .map(|union| union.settled_versions())
+                .unwrap_or_default(),
             dry_run: self.dry_run,
             ..Default::default()
         };

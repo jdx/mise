@@ -33,7 +33,7 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-pub use install_options::InstallOptions;
+pub use install_options::{InstallOptions, SettledVersions};
 pub use running::RunningProcess;
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
