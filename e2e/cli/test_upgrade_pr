@@ -972,6 +972,21 @@ sed 's/skills.pdf/skills.own/' ../skills.toml >b/mise.toml
 mise trust -q b/mise.toml
 assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
 ["mise/upgrade-b",true]'
+# The first directory leaves them to it, also when it sees them.
+mkdir a/c
+mv b/mise.toml a/mise.toml
+mise trust -q a/mise.toml
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.a]
+dir = "a/c"
+tools = ["*"]
+
+[upgrade_prs.groups.b]
+dir = "a"
+tools = ["*"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",null]
+["mise/upgrade-b",true]'
 rm -r a b
 mv ../skills.toml mise.toml
 skill two

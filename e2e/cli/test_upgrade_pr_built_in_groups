@@ -151,6 +151,9 @@ assert_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run 2>&1 || true" "[d
 # Also while something else is wrong with that provider.
 sed -i.tmp 's/"{{ env.CRATES }}"/"{{ env.CRATES }}", "none.lock"/' mise.toml
 assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+sed -i.tmp '/none.lock/{n;s/"true"/"{{ env.NOT_THERE }}"/;}' mise.toml
+assert_contains "cat mise.toml" "NOT_THERE"
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
 mv mise.toml.bak mise.toml
 
 # Nor does a workflow mise cannot read stop the others.
