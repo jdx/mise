@@ -22,8 +22,13 @@ assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix
 assert_fail_contains "mise nix run 'github:NixOS/nixpkgs/master#hello'" "mise use nix:hello"
 assert_fail_contains "mise nix run 'github:nixos/nixpkgs-example#tool'" "Clone the repository"
 assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:hello; echo extra'"
+# A nix: tool has no output set, system or selected outputs.
+assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
+assert_fail_contains "mise nix build 'nixpkgs#hello^*'" 'mise use nix:hello`'
 assert_fail_contains "mise nix build path:nixpkgs" "no directory at nixpkgs"
 assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
+assert_fail_contains "mise nix build './absent:dir#cli'" "no directory at ./absent:dir"
+assert_fail_contains "mise nix build '$PWD/a:b'" "no directory at $PWD/a:b"
 # An error other than a missing directory is reported as it is.
 touch file
 assert_fail_contains "mise nix build ./file/flake" "Not a directory"

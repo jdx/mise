@@ -538,7 +538,8 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         .strip_prefix("github:nixos/nixpkgs")
         .or_else(|| lower.strip_prefix("nixpkgs"));
     if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-        let tool = if output.is_empty() { "hello" } else { output };
+        let tool = nixpkgs_attribute(output);
+        let tool = if tool.is_empty() { "hello" } else { tool };
         let tool = quoted(&format!("nix:{tool}"));
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
@@ -546,12 +547,26 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         );
     }
     let registry_name = !path.contains('/') && reference.contains('#');
+    // A colon after a slash is part of a directory name.
+    let url = path
+        .split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains('/'));
     ensure!(
-        !path.contains(':') && !registry_name,
+        !url && !registry_name,
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
          pass its directory"
     );
     bail!("no directory at {path}")
+}
+
+/// The nixpkgs package that a flake output names, without the output set, the
+/// system and the selected outputs that only a flake reference has.
+fn nixpkgs_attribute(output: &str) -> &str {
+    let name = output.split_once('^').map_or(output, |(name, _)| name);
+    ["legacyPackages.", "packages."]
+        .iter()
+        .find_map(|set| name.strip_prefix(set)?.split_once('.'))
+        .map_or(name, |(_system, name)| name)
 }
 
 /// Quote a word in a command to copy into a shell.
