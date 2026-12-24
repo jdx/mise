@@ -1778,6 +1778,32 @@ async fn an_isolated_capture_stopped_just_before_starting_is_signalled() {
     assert!(!output.status.success(), "{:?}", output.status);
 }
 
+// macOS makes a pipe close-on-exec only after creating it. A command forked in
+// between kept the pipe open, and whoever read the pipe waited for that command.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_does_not_inherit_a_pipe_that_is_still_being_set_up() {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::fd::AsRawFd;
+
+    let guard = super::spawn_guard();
+    let (_reader, writer) = nix::unistd::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let command = std::thread::spawn(move || {
+        super::CmdLineRunner::new("/bin/sh")
+            .args(["-c", &format!("! {{ true >&{fd}; }} 2>/dev/null")])
+            .execute()
+    });
+    // Long enough for the command to be forked now, if nothing holds it back.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    fcntl(&writer, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    drop(guard);
+    command
+        .join()
+        .unwrap()
+        .expect("the command inherited the pipe");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {

@@ -1407,6 +1407,36 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 /// `kill_unspared`.
 static SWEEPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Held while a command is started on macOS, which cannot create a pipe that is
+/// already close-on-exec.
+///
+/// std creates a pipe there and marks it afterwards. A command that another thread
+/// forks in between inherits the pipe for as long as it runs. One of these pipes
+/// tells the thread starting a command that its `execve` worked, by being closed:
+/// that thread would wait for the other command to end. With two tasks of one run,
+/// the first is then neither tracked nor seen to finish until the second ends, and
+/// the run hangs if the second is waiting for something the first leads to.
+///
+/// It is held until the command has been executed, as std returns no sooner.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Proof that no other command is being started, see [`SPAWN_LOCK`]. Empty where
+/// pipes are created close-on-exec, so that commands can start side by side.
+struct SpawnGuard {
+    #[cfg(target_os = "macos")]
+    _lock: MutexGuard<'static, ()>,
+}
+
+/// Keep other commands from being forked while the caller creates pipes or starts
+/// a command. Do not wait for anything else while holding it.
+fn spawn_guard() -> SpawnGuard {
+    SpawnGuard {
+        #[cfg(target_os = "macos")]
+        _lock: SPAWN_LOCK.lock().unwrap_or_else(|err| err.into_inner()),
+    }
+}
+
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
 fn register_running_pid(pid: u32, spared: bool) -> CommandId {
@@ -2879,7 +2909,10 @@ impl<'a> CmdLineRunner<'a> {
         {
             return Ok(None);
         }
-        let (reader, writer) = std::io::pipe()?;
+        let (reader, writer) = {
+            let _guard = spawn_guard();
+            std::io::pipe()?
+        };
         self.stdio.stdout = Some(writer.try_clone()?.into());
         self.stdio.stderr = Some(writer.into());
         let reader = std::process::ChildStdout::from(OwnedFd::from(reader));
@@ -3429,7 +3462,11 @@ impl<'a> CmdLineRunner<'a> {
         let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
-            match cmd.as_std_mut().spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                cmd.as_std_mut().spawn()
+            };
+            match spawned {
                 #[cfg(windows)]
                 Ok(mut child) => {
                     use std::os::windows::io::AsRawHandle;
@@ -3484,7 +3521,11 @@ impl<'a> CmdLineRunner<'a> {
         self.prepare_spawn();
         let mut retry = BusyRetry::new(self.timeout);
         let child = loop {
-            match self.cmd.as_std_mut().spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                self.cmd.as_std_mut().spawn()
+            };
+            match spawned {
                 Ok(child) => break child,
                 Err(err) => {
                     let Some(delay) = retry.delay(&err) else {
@@ -3527,7 +3568,11 @@ impl<'a> CmdLineRunner<'a> {
         let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
-            match cmd.spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                cmd.spawn()
+            };
+            match spawned {
                 #[cfg(windows)]
                 Ok(mut child) => {
                     // SAFETY: `child` owns the handle, and is the process with this ID.
