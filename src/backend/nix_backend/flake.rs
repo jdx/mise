@@ -579,6 +579,16 @@ fn quoted(word: &str) -> String {
     }
 }
 
+/// The name that a lock gives the project's own flake. Nix writes `root`, but
+/// the format allows any name.
+fn root_node(lock: &Path) -> String {
+    std::fs::read(lock)
+        .ok()
+        .and_then(|lock| serde_json::from_slice::<serde_json::Value>(&lock).ok())
+        .and_then(|lock| Some(lock.get("root")?.as_str()?.to_string()))
+        .unwrap_or_else(|| "root".to_string())
+}
+
 /// Add what the user can do about a flake of `project` that failed. jdix
 /// reports a lock that lacks inputs and exceeded limits only as text.
 fn explain(
@@ -589,12 +599,12 @@ fn explain(
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
     let text = format!("{error:#}");
+    let lock = dir.join("flake.lock");
     // An input's own flake is not the user's to change.
-    let lacks_input = text.contains("flake node \"root\"")
+    let lacks_input = text.contains(&format!("flake node {:?}", root_node(&lock)))
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
-        let lock = dir.join("flake.lock");
         let shell_dir = quoted(&dir.to_string_lossy());
         // Nix would end a path argument at a `#`.
         let write =

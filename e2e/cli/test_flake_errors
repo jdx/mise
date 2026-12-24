@@ -63,6 +63,10 @@ assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
 write_flake path:./other
 assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# A lock may give the project's own node any name.
+sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
+assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
+assert_fail_contains "mise nix eval" "flake.nix uses an input that"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'
