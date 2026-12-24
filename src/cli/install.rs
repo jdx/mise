@@ -1021,9 +1021,15 @@ impl Install {
         // writes, reached through a runtime symlink
         let settled = async {
             // The project's own hook ran after the config was last read, and may
-            // have changed what it declares
-            if skills.declared && hooks::may_run(&install_config, Hooks::Postinstall).await {
-                install_config = Config::reset().await?;
+            // have changed what it declares. The tools are installed all the same
+            // where it cannot be read now.
+            if hooks::may_run(&install_config, Hooks::Postinstall).await {
+                match Config::reset().await {
+                    Ok(reloaded) => install_config = reloaded,
+                    Err(err) => {
+                        warn!("could not read the config again after the postinstall hook: {err:#}")
+                    }
+                }
             }
             // Every project of a monorepo, whether or not a tool was installed
             let config = self.effective_config(&install_config, None).await?;

@@ -185,6 +185,32 @@ assert_succeed "mise install"
 assert_not_contains "cat mise.toml" "[hooks]"
 assert "cat .agents/skills/moved/SKILL.md" "# new"
 
+# And where the project's hook adds the first skill.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p generated/first && echo "# first" >generated/first/SKILL.md && printf "\n[skills.first]\nsource = \"path:generated/first\"\n" >>mise.toml'
+EOF
+assert_succeed "mise install"
+assert "cat .agents/skills/first/SKILL.md" "# first"
+
+# One that leaves a config mise cannot read does not fail the install.
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'echo "not toml [" >>mise.toml'
+EOF
+assert_contains "mise install 2>&1" "could not read the config again after the postinstall hook"
+assert_succeed "test -d $MISE_DATA_DIR/installs/dummy/1.0.0"
+rm mise.toml
+
 # A package that a hook installs has its skills linked too. One that is still not
 # installed afterwards fails nothing.
 rm -rf .agents generated
