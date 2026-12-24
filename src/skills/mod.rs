@@ -816,8 +816,11 @@ async fn planned_skills(plan: &Plan) -> Result<DeclaredSkills> {
     let _acting = ActingSettings::new(&plan.settings);
     let Plan { config, sync, .. } = plan;
     let PlannedSync { target, scope } = sync;
-    crate::backend::load_tools().await?;
-    let mut skills = match scoped_skills(config, *scope).await {
+    let listed = async {
+        crate::backend::load_tools().await?;
+        scoped_skills(config, *scope).await
+    };
+    let mut skills = match listed.await {
         Ok(skills) => skills,
         // Declared skills depend on no tool, and neither does mise's own, so
         // they are linked even when the tools' cannot be listed.

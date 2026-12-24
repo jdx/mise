@@ -161,7 +161,10 @@ impl ActingSettings {
         let same_tools = previous.enable_tools == settings.enable_tools
             && previous.disable_tools == settings.disable_tools
             && previous.enable_backends == settings.enable_backends
-            && previous.disable_backends == settings.disable_backends;
+            && previous.disable_backends == settings.disable_backends
+            // these pick the backend a registry name stands for
+            && previous.experimental == settings.experimental
+            && previous.nix.prefer == settings.nix.prefer;
         mise_settings::store(settings.clone());
         let tools = (!same_tools).then(|| swap_loaded_tools(LoadedTools::default()));
         Self { previous, tools }
