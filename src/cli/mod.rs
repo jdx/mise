@@ -658,7 +658,7 @@ impl Commands {
 fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
     !dry_run_requested
         && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
-        && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc())
+        && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc() || cmd.is_lock_check())
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -2384,6 +2384,7 @@ mod tests {
             vec!["mise", "cache", "prune", "node", "--dry-run"],
             vec!["mise", "cache", "task", "build"],
             vec!["mise", "status"],
+            vec!["mise", "nix", "lock", "--check"],
         ] {
             let cli = parse_cli(&args).unwrap();
             assert!(

@@ -159,6 +159,17 @@ assert "jq -r .nodes.dep.original.path flake.lock" "$project/dep"
 assert "jq -r .nodes.extra.original.path flake.lock" "$project/other"
 mv saved.lock flake.lock
 
+# flake.nix can be a link to another file of the project.
+cp flake.lock saved.lock
+rm flake.lock
+mv flake.nix real.nix
+ln -s real.nix flake.nix
+git add -A
+assert_contains "mise nix lock 2>&1" "Created"
+mv real.nix flake.nix
+mv saved.lock flake.lock
+git add -A
+
 # lock keeps a revision that update moves, one input at a time or all of them.
 serve two
 assert_contains "mise nix lock 2>&1" "up to date"

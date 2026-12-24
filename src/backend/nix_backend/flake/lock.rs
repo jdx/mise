@@ -99,11 +99,17 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
         (LockMode::Write, false) => "Updated",
     };
     if let Some(guard) = &guard {
-        ensure!(
-            read(&dir.join("flake.nix"))?.as_deref() == Some(&*declared),
-            "flake.nix changed while its inputs were resolved. Run the command again"
-        );
-        publish(guard, &path, old.as_deref(), &new).wrap_err_with(|| format!("writing {name}"))?;
+        let current = || {
+            // The snapshot accepts a link to a file of the project here.
+            let text = read_with(&dir.join("flake.nix"), rustix::fs::OFlags::empty())?;
+            ensure!(
+                text.as_deref() == Some(&*declared),
+                "flake.nix changed while its inputs were resolved. Run the command again"
+            );
+            Ok(())
+        };
+        publish(guard, &path, old.as_deref(), &new, current)
+            .wrap_err_with(|| format!("writing {name}"))?;
     }
     let mut message = format!("{verb} {name}");
     for line in outcome.changes().iter().flat_map(|change| {
@@ -228,12 +234,17 @@ fn flake_nix(project: &Project, source: &LocalFlake) -> Result<String> {
 /// Read the lock, which has to be a regular file: a link can lead out of the
 /// project, and opening or reading a pipe would wait for its other end.
 fn read(path: &Path) -> Result<Option<String>> {
+    read_with(path, rustix::fs::OFlags::NOFOLLOW)
+}
+
+/// [read] with `flags`. Without `NOFOLLOW`, a link to a regular file will do.
+fn read_with(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<String>> {
     use rustix::{
         fs::{Mode, OFlags, open},
         io::Errno,
     };
     let context = || format!("reading {}", display_path(path));
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags = flags | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mut file = match open(path, flags, Mode::empty()) {
         Ok(file) => File::from(file),
         Err(Errno::NOENT) => return Ok(None),
@@ -271,9 +282,16 @@ fn hold(dir: &Path) -> Result<File> {
 
 /// Replace the lock at `path` with `text`, unless it no longer holds `old`. The
 /// new file is complete before it gets the name, so a failure keeps the old
-/// one. `dir` is the open directory of `path`.
-fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// one. `dir` is the open directory of `path`, and `current` fails if `text` is
+/// out of date.
+fn publish(
+    dir: &File,
+    path: &Path,
+    old: Option<&str>,
+    text: &str,
+    current: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let mode = match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
         Ok(_) => bail!("it is not a regular file"),
@@ -292,6 +310,13 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
     }
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
+    // As late as possible, since writing the file takes a while.
+    current()?;
+    let (held, named) = (dir.metadata()?, parent.metadata()?);
+    ensure!(
+        (held.dev(), held.ino()) == (named.dev(), named.ino()),
+        "its directory was replaced while the inputs were resolved. Run the command again"
+    );
     match old {
         Some(old) => replace(temp.into_temp_path(), path, old, text)?,
         None => {
@@ -313,6 +338,9 @@ const CHANGED: &str = "it changed while the inputs were resolved. Run the comman
 /// Put `new`, which holds `text`, in the place of the lock at `path`, which held
 /// `old`. An editor or Git does not take the lock of [hold], so the two files
 /// trade places, and what was at `path` is looked at before it is dropped.
+///
+/// This keeps a file that somebody else put at `path`. It cannot see a write
+/// that a program makes later through a descriptor of the old file.
 fn replace(new: tempfile::TempPath, path: &Path, old: &str, text: &str) -> Result<()> {
     use rustix::{
         fs::{CWD, RenameFlags, renameat_with},
@@ -322,9 +350,8 @@ fn replace(new: tempfile::TempPath, path: &Path, old: &str, text: &str) -> Resul
     match swap() {
         Ok(()) => {}
         Err(Errno::NOENT) => bail!(CHANGED),
-        // Not every filesystem can swap.
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            return replace_in_steps(new, path, old);
+            return replace_unswapped(new, path, old);
         }
         Err(error) => return Err(io::Error::from(error).into()),
     }
@@ -333,57 +360,35 @@ fn replace(new: tempfile::TempPath, path: &Path, old: &str, text: &str) -> Resul
     }
     // Somebody else's change goes back to its place.
     if let Err(error) = swap() {
-        return Err(keep(new, io::Error::from(error)));
+        let kept = display_path(&new);
+        new.keep()?;
+        bail!(
+            "it changed while the inputs were resolved, and that change could not be put back: {}. It is in {kept}, and flake.lock may hold the new lock",
+            io::Error::from(error)
+        );
     }
     // There can be another change by now, which the swap took out.
     if !holds(&new, text) {
-        return Err(keep(new, "it changed again"));
+        let kept = display_path(&new);
+        new.keep()?;
+        bail!(
+            "it changed twice while the inputs were resolved. It holds the first change, and the second is in {kept}"
+        );
     }
     bail!(CHANGED)
 }
 
-/// [replace] where files cannot trade places. There is no lock for a moment, but
-/// no step can overwrite a file that is not known.
-fn replace_in_steps(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| eyre!("it has no directory"))?;
-    let aside = tempfile::Builder::new()
-        .prefix(".flake.lock.")
-        .tempfile_in(parent)?
-        .into_temp_path();
-    if let Err(error) = fs::rename(path, &aside) {
-        ensure!(error.kind() != io::ErrorKind::NotFound, CHANGED);
-        return Err(error.into());
-    }
-    let failure = if holds(&aside, old) {
-        match new.persist_noclobber(path) {
-            Ok(()) => return Ok(()),
-            // Only the lock mise started from is dropped here.
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => bail!(CHANGED),
-            Err(error) => error.error.into(),
-        }
-    } else {
-        eyre!(CHANGED)
-    };
-    match aside.persist_noclobber(path) {
-        Ok(()) => Err(failure),
-        Err(error) => Err(keep(error.path, error.error)),
-    }
+/// [replace] on a filesystem where files cannot trade places. A change between
+/// the look and the rename is lost. Moving the old lock away first would keep
+/// it, but a crash or failure could then leave the project without a lock.
+fn replace_unswapped(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
+    ensure!(holds(path, old), CHANGED);
+    new.persist(path)?;
+    Ok(())
 }
 
 fn holds(path: &Path, text: &str) -> bool {
     read(path).is_ok_and(|found| found.as_deref() == Some(text))
-}
-
-/// Leave a file that could not go back to its place, and say where it is.
-fn keep(file: tempfile::TempPath, reason: impl std::fmt::Display) -> eyre::Report {
-    let path = file.to_path_buf();
-    if let Err(error) = file.keep() {
-        return error.into();
-    }
-    eyre!(
-        "it changed while the inputs were resolved. What was there is now in {}: {reason}",
-        display_path(path)
-    )
 }
 
 #[cfg(test)]
@@ -391,30 +396,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replacing_in_steps_overwrites_no_other_file() -> Result<()> {
+    fn a_lock_is_replaced_without_a_swap() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("flake.lock");
-        let steps = |old: &str| -> Result<()> {
+        let put = |old: &str| -> Result<()> {
             let mut new = tempfile::NamedTempFile::new_in(temp.path())?;
             new.write_all(b"new")?;
-            replace_in_steps(new.into_temp_path(), &path, old)
+            replace_unswapped(new.into_temp_path(), &path, old)
         };
-        assert!(steps("old").is_err());
+        assert!(put("old").is_err());
         assert!(!path.exists());
         fs::write(&path, "edit")?;
-        assert!(steps("old").is_err());
+        assert!(put("old").is_err());
         assert_eq!(fs::read_to_string(&path)?, "edit");
-        steps("edit")?;
+        put("edit")?;
         assert_eq!(fs::read_to_string(&path)?, "new");
-        // No other file is left behind, except one that has no place to go.
         assert_eq!(fs::read_dir(temp.path())?.count(), 1);
-        let mut other = tempfile::NamedTempFile::new_in(temp.path())?;
-        other.write_all(b"other")?;
-        let other = other.into_temp_path();
-        let kept = other.to_path_buf();
-        let error = keep(other, "reason").to_string();
-        assert!(error.contains(&display_path(&kept)), "{error}");
-        assert_eq!(fs::read_to_string(&kept)?, "other");
         Ok(())
     }
 
@@ -452,13 +449,13 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("flake.lock");
         let dir = hold(temp.path())?;
-        publish(&dir, &path, None, "one")?;
+        publish(&dir, &path, None, "one", || Ok(()))?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
-        publish(&dir, &path, Some("one"), "two")?;
+        publish(&dir, &path, Some("one"), "two", || Ok(()))?;
         assert_eq!(fs::read_to_string(&path)?, "two");
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
         for old in [None, Some("one")] {
-            let error = publish(&dir, &path, old, "three").unwrap_err();
+            let error = publish(&dir, &path, old, "three", || Ok(())).unwrap_err();
             assert!(error.to_string().contains("changed"), "{error}");
         }
         assert_eq!(fs::read_to_string(&path)?, "two");
@@ -478,7 +475,7 @@ mod tests {
         let target = temp.path().join("target");
         fs::rename(&path, &target)?;
         symlink(&target, &path)?;
-        assert!(publish(&dir, &path, Some("two"), "three").is_err());
+        assert!(publish(&dir, &path, Some("two"), "three", || Ok(())).is_err());
         assert!(swap("two").is_err());
         assert_eq!(fs::read_link(&path)?, target);
         assert_eq!(fs::read_to_string(&target)?, "two");
