@@ -85,10 +85,29 @@ impl std::fmt::Display for MissingSkill {
 pub struct DeclaredSkills {
     pub found: Vec<Skill>,
     pub missing: Vec<MissingSkill>,
-    /// Where skills `[skills]` declares are linked from while it cannot be told
-    /// which are there, such as in a package that is not installed now. A path
-    /// is a skill's or a directory of them.
-    pub unknown: Vec<PathBuf>,
+    /// The skills `[skills]` declares of which it cannot be told whether they
+    /// are there.
+    pub unknown: Vec<UnknownSkills>,
+}
+
+/// Where a `[skills]` entry links from while what is there cannot be told, such
+/// as in a package that is not installed now. The links mise made into it are
+/// kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownSkills {
+    /// The directory of a skill, or one that holds several.
+    pub path: PathBuf,
+    /// As [`Skill::dirs`].
+    pub dirs: Vec<PathBuf>,
+    /// The names `[skills]` gives to another entry, which comes before this one.
+    pub outranked: BTreeSet<String>,
+}
+
+impl UnknownSkills {
+    /// Whether the link called `name`, made to `target`, may be to one of these.
+    fn may_hold(&self, name: &str, target: &str) -> bool {
+        Path::new(target).starts_with(&self.path) && !self.outranked.contains(name)
+    }
 }
 
 impl DeclaredSkills {
@@ -381,6 +400,14 @@ pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
         .collect()
 }
 
+/// What of `unknown` may be linked into `target`, going by each one's `dirs`.
+pub fn unknown_for(target: &SkillsTarget, unknown: Vec<UnknownSkills>) -> Vec<UnknownSkills> {
+    unknown
+        .into_iter()
+        .filter(|at| at.dirs.is_empty() || at.dirs.iter().any(|dir| target.writes(dir)))
+        .collect()
+}
+
 /// A directory to sync, and the tools whose skills belong in it.
 pub struct PlannedSync {
     pub target: SkillsTarget,
@@ -630,7 +657,8 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
         if found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &found, &skills.unknown, &link_roots(), prune)
+        let unknown = unknown_for(target, skills.unknown);
+        sync_skills(dir, &found, &unknown, &link_roots(), prune)
     }
     .await;
     match result {
@@ -785,13 +813,12 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// it records in [`SYNC_STATE`] beside them and which point into one of
 /// `roots` (see [`link_roots`]), are ever
 /// replaced or, with `prune`, removed; anything else at a skill's name is
-/// left alone. A link mise made into one of `unknown` (see
-/// [`DeclaredSkills::unknown`]) is kept, and gives way only to a skill `[skills]`
-/// declares.
+/// left alone. A link mise made to what may be one of `unknown` is kept, and
+/// gives way only to a skill that [outranks](UnknownSkills::outranked) it.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
-    unknown: &[PathBuf],
+    unknown: &[UnknownSkills],
     roots: &[PathBuf],
     prune: bool,
 ) -> Result<SyncReport> {
@@ -828,7 +855,7 @@ pub fn sync_skills(
     let is_unknown = |name: &str| {
         before
             .get(name)
-            .is_some_and(|target| unknown.iter().any(|at| Path::new(target).starts_with(at)))
+            .is_some_and(|target| unknown.iter().any(|at| at.may_hold(name, target)))
     };
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
@@ -859,7 +886,7 @@ pub fn sync_skills(
         if skill.local && is_in_place(&link, &skill.path) {
             continue;
         }
-        if !declared::is_declared(skill) && ours(name, &link) && is_unknown(name) {
+        if ours(name, &link) && is_unknown(name) {
             report.skipped.push((
                 name.to_string(),
                 format!(
@@ -1055,8 +1082,12 @@ mod tests {
         std::fs::remove_dir_all(dir.path().join("node_modules")).unwrap();
 
         let tools = [skill("web", &shipped, false)];
-        let held = [unknown.clone()];
-        let report = super::sync_skills(&target, &tools, &held, &roots, true).unwrap();
+        let held = |outranked: &[&str]| UnknownSkills {
+            path: unknown.clone(),
+            dirs: vec![],
+            outranked: outranked.iter().map(|name| name.to_string()).collect(),
+        };
+        let report = super::sync_skills(&target, &tools, &[held(&[])], &roots, true).unwrap();
         assert_eq!(report.skipped.len(), 1);
         assert!(report.linked.is_empty() && report.pruned.is_empty());
         assert!(points_at(
@@ -1064,13 +1095,17 @@ mod tests {
             &unknown.join("web").display().to_string()
         ));
 
-        // what `[skills]` declares by that name has it, and once nothing may be
-        // there any more, so has a tool's
+        // another skill `[skills]` declares has the name only if it comes first,
+        // and once nothing may be there any more, so has a tool's
         let own = dir.path().join("own/web");
         std::fs::create_dir_all(&own).unwrap();
         let declared = [skill("web", &own, true)];
-        let report = super::sync_skills(&target, &declared, &held, &roots, true).unwrap();
+        let report = super::sync_skills(&target, &declared, &[held(&[])], &roots, true).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        let report =
+            super::sync_skills(&target, &declared, &[held(&["web"])], &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
+        assert!(report.pruned.is_empty());
         let report = sync_skills(&target, &tools, &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
         assert_eq!(report.pruned, ["gone"]);

@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills};
 
 /// Link skills where an agent looks for them
 ///
@@ -156,12 +156,15 @@ impl SkillsSync {
             }
             // `--dir` names the directory outright, so it takes every skill
             let all = skills.found.len();
-            let found = match self.dir {
-                Some(_) => skills.found,
-                None => crate::skills::skills_for(&sync.target, skills.found),
+            let (found, unknown) = match self.dir {
+                Some(_) => (skills.found, skills.unknown),
+                None => (
+                    crate::skills::skills_for(&sync.target, skills.found),
+                    crate::skills::unknown_for(&sync.target, skills.unknown),
+                ),
             };
             left_out |= found.len() < all;
-            collected.push((sync.target, found, skills.unknown));
+            collected.push((sync.target, found, unknown));
         }
         if !prune && collected.iter().all(|(_, skills, _)| skills.is_empty()) {
             if left_out {
@@ -208,7 +211,7 @@ impl SkillsSync {
 fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
-    unknown: &[PathBuf],
+    unknown: &[UnknownSkills],
     prune: bool,
 ) -> Result<()> {
     let dir = &target.dir;

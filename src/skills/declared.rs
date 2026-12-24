@@ -22,7 +22,9 @@ mod patch;
 
 pub use add::{AddRequest, add_declared};
 
-use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_obstacle};
+use super::{
+    DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills, source_obstacle,
+};
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::config_root;
@@ -83,11 +85,6 @@ impl Origin {
 /// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
-}
-
-/// Whether `[skills]` declares a skill, rather than a tool shipping it.
-pub(super) fn is_declared(skill: &Skill) -> bool {
-    skill.local || skill.path.starts_with(store_dir())
 }
 
 /// What a skill linked where it is shows where a fetched one shows its commit.
@@ -1252,8 +1249,26 @@ fn every_declaration(
 /// fetched.
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
-    for declaration in declarations(config, scope)? {
+    let declarations = declarations(config, scope)?;
+    // the names that come before any group's, and then those of the groups so far
+    let mut names: BTreeSet<String> = declarations
+        .iter()
+        .filter(|d| d.is_standalone())
+        .map(|d| d.name.clone())
+        .collect();
+    for declaration in declarations {
         let dirs = declaration.link_dirs(config);
+        // whether no entry before this one has the name
+        let first = declaration.is_standalone()
+            || declaration.member.is_some() && names.insert(declaration.name.clone());
+        // One that does keeps it, whether or not its skill can be linked. Where
+        // it can, both are listed, for a sync to say so.
+        if declaration.member.is_some()
+            && !first
+            && !skills.found.iter().any(|s| s.name == declaration.name)
+        {
+            continue;
+        }
         if !declaration.is_remote() {
             // as below, an entry whose skills are known is only them
             if declaration.package_members().is_some() {
@@ -1276,7 +1291,16 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                 }),
                 Err(problem) => {
                     if problem.unknown {
-                        skills.unknown.extend(declaration.package_paths());
+                        let mut outranked = names.clone();
+                        if first {
+                            outranked.remove(&declaration.name);
+                        }
+                        let paths = declaration.package_paths().into_iter();
+                        skills.unknown.extend(paths.map(|path| UnknownSkills {
+                            path,
+                            dirs: dirs.clone(),
+                            outranked: outranked.clone(),
+                        }));
                     }
                     skills.missing.push(MissingSkill {
                         name: declaration.name,
