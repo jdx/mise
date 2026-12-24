@@ -118,14 +118,13 @@ impl GitIgnored {
         // A task directory need not exist yet.
         let mut start = dir.ancestors().find(|dir| dir.is_dir())?;
         // Source paths keep the spelling of `dir`. Discovery follows a
-        // symlink to a work tree that holds none of them, so go on from the
-        // directory the link is in.
+        // symlink, to a work tree that holds none of them or to no work tree
+        // at all, so go on from the directory the link is in.
         let mut repo = loop {
-            let repo = Self::discover(start)?;
-            if repo.relative(start).is_some() {
-                break repo;
+            match Self::discover(start).filter(|repo| repo.relative(start).is_some()) {
+                Some(repo) => break repo,
+                None => start = start.parent()?,
             }
-            start = start.parent()?;
         };
         let root = lexical_normalize(&absolute(root));
         if repo.relative(&root).is_none()
@@ -165,12 +164,17 @@ impl GitIgnored {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if parts.is_empty() || self.index.is_none() {
+        if parts.is_empty() {
             return false;
         }
         // Git keeps its own files out of the work tree it reports.
         if parts.iter().any(|part| *part == ".git") {
             return true;
+        }
+        // Without the index, a tracked file could not be told from an ignored
+        // one.
+        if self.index.is_none() {
+            return false;
         }
         if self.is_tracked(&relative, is_dir) {
             return false;
@@ -458,6 +462,7 @@ mod tests {
         write(&wt.join(".git/index"), "not an index");
         let ignored = GitIgnored::discover_within(&wt, root).unwrap();
         assert!(!ignored.is_ignored(&wt.join("debug.log"), false));
+        assert!(ignored.is_ignored(&wt.join(".git/config"), false));
         assert!(ignored.is_ignored(&root.join("debug.log"), false));
     }
 
@@ -466,12 +471,18 @@ mod tests {
     fn a_symlinked_task_directory_keeps_the_rules_around_the_link() {
         let tmp = repo();
         let other = repo();
+        let plain = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join(".gitignore"), "*.log\n");
         fs::create_dir_all(other.path().join("pkg")).unwrap();
-        std::os::unix::fs::symlink(other.path().join("pkg"), root.join("link")).unwrap();
-        let ignored = GitIgnored::discover_within(&root.join("link"), root).unwrap();
-        assert!(ignored.is_ignored(&root.join("link/debug.log"), false));
+        for (link, target) in [
+            ("to-repo", other.path().join("pkg")),
+            ("to-plain", plain.path().to_path_buf()),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+            let ignored = GitIgnored::discover_within(&root.join(link), root).unwrap();
+            assert!(ignored.is_ignored(&root.join(link).join("debug.log"), false));
+        }
     }
 
     #[test]
