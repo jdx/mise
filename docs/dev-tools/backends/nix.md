@@ -44,11 +44,13 @@ package manager (for example, `sudo apt install bubblewrap`) before running
 flake development shells, sandboxed flake apps, or local builds. On macOS, mise
 uses the built-in Seatbelt sandbox and needs no extra tools.
 
-Standard Linux and macOS release builds of mise include the `nix` feature by
-default. Builds compiled without it (such as static musl builds) do not support
-this backend.
+Standard Linux and macOS release builds of mise, including static musl builds,
+include the `nix` feature. Custom builds compiled without the `nix` feature do
+not support this backend.
 
 ## Install nixpkgs tools {#install-tools}
+
+<span id="install-a-tool"></span>
 
 Install a tool from nixpkgs in the current project and run it:
 
@@ -115,6 +117,8 @@ Teammates and CI then install the exact locked outputs with
 
 ### Prefer nix for registry tools {#prefer-nix}
 
+<span id="prefer-nix-for-registry-tools"></span>
+
 Set [`nix.prefer`](/dev-tools/backends/nix.html#nix.prefer) to use the `nix` backend by default for
 registry short names that offer it on your platform (such as `jq`, `fd`, `fzf`,
 `just`, `hyperfine`, and `zoxide`):
@@ -132,6 +136,8 @@ still takes precedence over `nix.prefer`. If you request a version that nixpkgs
 does not provide, select another backend explicitly.
 
 ### Packages that do not work {#unsupported-packages}
+
+<span id="tools-that-do-not-work"></span>
 
 - Packages with an unfree license, or marked broken or insecure in nixpkgs.
   mise ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files.
@@ -224,6 +230,8 @@ these limits in mind when locking with mise:
 
 ### Combine a flake dev shell with mise {#flake-layer}
 
+<span id="add-the-development-shell-to-your-commands"></span>
+
 Pass `--flake` to `mise exec`, `mise run`, or `mise env` to evaluate the
 nearest flake's default development shell in a sandbox and layer its exported
 variables and `PATH` on top of your project's mise environment:
@@ -265,6 +273,8 @@ as above, the task runs inside the hook's environment beneath the project's
 `[tools]` and `[env]`.
 
 ### Run standalone flake commands {#mise-nix-commands}
+
+<span id="work-with-the-flake-alone"></span>
 
 The `mise nix` commands operate on the flake alone. A `mise.toml` next to the
 flake does not add its `[tools]` or `[env]` to the command, even if you run it
@@ -428,6 +438,8 @@ On macOS, the empty `/nix` mountpoint disappears on the next reboot.
 
 ### Remove tools and reclaim space {#cleanup}
 
+<span id="remove-tools-and-free-space"></span>
+
 Uninstalling a tool removes its tool slot but leaves shared Nix store objects
 in place:
 
@@ -489,11 +501,11 @@ import Settings from '/components/settings.vue';
 In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 `MISE_NIX_PREFER`, and `MISE_NIX_SYSTEM_STORE`), mise reads these variables:
 
-| Variable           | Values / format                   | Effect                                                                                                                               |
-| ------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `MISE_NIX_ROOT`    | Absolute directory outside `/nix` | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it. |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`     | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                     |
-| `MISE_NIX_INDEX`   | `hosted` (default) or `nixpkgs`   | `nixpkgs` skips the hosted `nix.jdx.dev` catalog and evaluates the embedded `nixpkgs` revision directly.                             |
+| Variable           | Values / format                         | Effect                                                                                                                                                                                         |
+| ------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                           |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                               |
+| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first and lets unlocked lookups fall back to embedded `nixpkgs`. `hosted` uses only the catalog; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}
 
