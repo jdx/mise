@@ -106,7 +106,15 @@ fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
 pub(super) async fn found(root: &Path) -> Result<Vec<&'static str>> {
     let root = dunce::canonicalize(root)?;
     let mut found = vec![];
-    if actions::used(&root)? {
+    // Files that cannot be read still get their group, which reports that and
+    // leaves the others to run.
+    let used = |used: Result<bool>| {
+        used.unwrap_or_else(|err| {
+            debug!("looking for actions and images to update: {err:#}");
+            true
+        })
+    };
+    if used(actions::used(&root)) {
         if actions::has_arbitre().await? {
             found.push("github-actions");
         } else {
@@ -115,7 +123,7 @@ pub(super) async fn found(root: &Path) -> Result<Vec<&'static str>> {
             );
         }
     }
-    if docker::used(&root)? {
+    if used(docker::used(&root)) {
         found.push("docker");
     }
     Ok(found)

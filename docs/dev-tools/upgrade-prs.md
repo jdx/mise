@@ -60,21 +60,24 @@ This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
 every Monday. No other configuration is needed. It opens a pull request for each
 of these the project has:
 
-| Pull request                         | What it updates                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                                   |
-| `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
-| `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
-| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions`        | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
-| `mise/upgrade-docker`                | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
+| Pull request                  | What it updates                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html)                     |
+| `mise/upgrade-cargo`, `-npm`  | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
+| `mise/upgrade-go`             | The dependencies, in `go.mod` and `go.sum`, within their major version                                             |
+| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
+| `mise/upgrade-github-actions` | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
+| `mise/upgrade-docker`         | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
 
 - A breaking package update, such as a new major version, gets a pull request of
   its own, so the others can merge without it.
 - Releases have to be 7 days old, or as old as your
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting says. `go get` and a provider with a `run` command cannot hold a
-  release back, so those two take the newest one.
+  release back, so those two take the newest one. Cargo before 1.97 cannot
+  either: it takes the newest one too, unless you set `minimum_release_age`,
+  which it then reports as an error.
 - An action or image that names a tag moves to the new tag, and one that names a
   commit or digest to the new commit or digest. Nothing gets pinned that was not.
 
@@ -114,6 +117,10 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 [Upgrade pull requests](/dev-tools/mise-lock.html#upgrade-pull-requests)
 covers what the command commits, how it treats your commits, and the
 permissions the workflow needs.
+
+If you had an upgrade workflow before, replacing it with this one leaves its
+pull request on the `mise/upgrade` branch open, and nothing updates it any more.
+Keep the commits you need from it, then close it.
 
 To run a task before a pull request is opened, pass `--task test`. The workflow
 then keeps a single pull request, on the `mise/upgrade` branch, with every tool,

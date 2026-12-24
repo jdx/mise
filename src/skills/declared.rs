@@ -27,7 +27,7 @@ use super::{
 };
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
-use crate::config::config_file::config_root::config_root;
+use crate::config::config_file::config_root::{config_root, spelled_project};
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
@@ -1212,6 +1212,23 @@ fn entries(
         .map(|((name, _), (path, decl))| Declaration::new(config, path, name, decl))
         .collect();
     group::expand(config, declarations, by_project, strict)
+}
+
+/// The names in the `[skills]` of the project's own config, by the directory
+/// the config that declares them is for, also when it is a fragment. It does not look at what they declare.
+pub fn project_skill_names(config: &Config) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    let mut names: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    if !Settings::get().experimental_enabled(&mise_config::experimental::SKILLS) {
+        return names;
+    }
+    for (path, cf) in &config.config_files {
+        let skills = cf.skills_config();
+        if !is_global_config(path) && !skills.is_empty() {
+            let declared = names.entry(spelled_project(path)).or_default();
+            declared.extend(skills.into_keys());
+        }
+    }
+    names
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
