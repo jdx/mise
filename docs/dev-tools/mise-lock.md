@@ -729,10 +729,11 @@ github.com.
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has
-groups. `[skills]` move with the first group that takes a tool. The
-closest project config file with an `[upgrade_prs]` table is the one used,
-including for a group's `dir`, even when that directory has a table of its
-own; global config cannot declare groups.
+groups. `[skills]` move with the first group that takes a tool, or the first
+that lists `tools` when none does. The closest project config
+file with an `[upgrade_prs]` table is the one used, including for a group's
+`dir`, even when that directory has a table of its own; global config cannot
+declare groups.
 
 `mise generate github-action --upgrade-pr` writes a workflow that runs
 `mise upgrade --pr` every Monday, with no `--bump`, `--deps` or `--task`, since

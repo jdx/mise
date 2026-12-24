@@ -254,12 +254,16 @@ pub(crate) struct Upgrade {
     /// On its own, `--pr` covers the whole project without any config: one pull
     /// request for the tools, one for each package manager with a lockfile, and
     /// one each for GitHub Actions (with arbitre) and Docker images. It moves
-    /// past the configured ranges to releases at least 7 days old, and gives
-    /// each breaking package update a pull request of its own. `--dry-run`
-    /// lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+    /// past the configured ranges, and gives each breaking package update a
+    /// pull request of its own. Releases have to be 7 days old, or as old as
+    /// `minimum_release_age` says when it is set, except for Go modules, a
+    /// `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run`
+    /// lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take
+    /// their place.
     ///
     /// With tool names, `--bump`, `--deps` or another flag that says what to
-    /// upgrade, all upgrades go into one pull request instead. A later run
+    /// upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all
+    /// upgrades go into one pull request instead. A later run
     /// force-pushes the same branch and rewrites the open pull request instead
     /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once
@@ -289,7 +293,7 @@ pub(crate) struct Upgrade {
 
     /// With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
     ///
-    /// Lists each pull request's group, branch, directory, tools and packages.
+    /// Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
     #[usage(long, requires = "pr")]
     json: bool,
 

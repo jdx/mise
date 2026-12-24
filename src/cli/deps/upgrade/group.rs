@@ -13,6 +13,7 @@ use super::{
     github_token_vars,
 };
 use crate::config::Config;
+use crate::deps::DepsCommand;
 use crate::toolset::ToolsetBuilder;
 
 /// Which of a provider's packages a group takes.
@@ -124,6 +125,26 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         release_age: true,
     }));
     Ok(found)
+}
+
+/// What the project's Cargo calls its version, when it is one that cannot
+/// resolve with a release age. None also when it does not run, which the
+/// update itself reports.
+pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<String>> {
+    let (env, remove) = planning_env().await?;
+    let cargo = DepsCommand {
+        inline: false,
+        program: "cargo".into(),
+        args: vec![],
+        env: Default::default(),
+        cwd: None,
+        description: String::new(),
+    };
+    Ok(super::probe(&cargo, &env, &remove, root, &["--version"])
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|version| !super::resolves_elsewhere(version)))
 }
 
 /// The names `provider`'s packages are matched by: what the manifests

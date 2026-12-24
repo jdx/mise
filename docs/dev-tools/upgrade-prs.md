@@ -62,7 +62,7 @@ of these the project has:
 
 | Pull request                         | What it updates                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                                   |
+| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html)                     |
 | `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
 | `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
 | `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
@@ -74,7 +74,9 @@ of these the project has:
 - Releases have to be 7 days old, or as old as your
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting says. `go get` and a provider with a `run` command cannot hold a
-  release back, so those two take the newest one.
+  release back, so those two take the newest one. Cargo before 1.97 cannot
+  either: it takes the newest one too, unless you set `minimum_release_age`,
+  which it then reports as an error.
 - An action or image that names a tag moves to the new tag, and one that names a
   commit or digest to the new commit or digest. Nothing gets pinned that was not.
 

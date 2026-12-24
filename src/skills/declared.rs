@@ -1191,6 +1191,11 @@ fn entries(
     group::expand(config, declarations, by_project, strict)
 }
 
+/// Whether the project's own config declares any `[skills]`.
+pub fn project_declares_skills(config: &Config) -> Result<bool> {
+    Ok(!declarations(config, SkillsScope::Project)?.is_empty())
+}
+
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
     collect(
         config,
