@@ -1259,7 +1259,11 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
             if declaration.package_members().is_some() {
                 continue;
             }
-            let version = declaration.package_version();
+            // a package that is not installed has no version to name
+            let version = match declaration.decl.node_package() {
+                Some(_) => declaration.package_version(),
+                None => Some(LOCAL_VERSION.to_string()),
+            };
             match declaration.local_skill() {
                 Ok(path) => skills.found.push(Skill {
                     name: declaration.name,
