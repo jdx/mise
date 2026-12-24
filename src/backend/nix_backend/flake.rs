@@ -390,7 +390,7 @@ fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> 
 pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     variables
         .iter()
-        .filter(|(name, _)| crate::toolset::flake_layer::needs_hook(name))
+        .filter(|(name, value)| crate::toolset::flake_layer::needs_hook(name, value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }

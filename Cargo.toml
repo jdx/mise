@@ -160,7 +160,7 @@ mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
 jdix-lib = "1"
 jdix-conda = "1"
-jdix-core = "1"
+jdix-core = "1.4"
 jdix-env = "1"
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
