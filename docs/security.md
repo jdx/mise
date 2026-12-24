@@ -93,7 +93,9 @@ A `mise.toml` loads without trust when it has no template syntax
   [`path:`](/dev-tools/versions.html) version, which puts a directory on `PATH`
   without an install, and no `ref:` or `rev:` version, which can name any
   commit the forge serves, such as a pull request from a fork (`tag:` and
-  `branch:` versions load without trust)
+  `branch:` versions load without trust). An `npm:`, `pypi:` or `pipx:` tool
+  installed from Git reads a version without a prefix as a Git ref too, so for
+  those tools a [version that can name such a commit](#git-refs) counts as well
 - `[tasks]`, as long as no task lists `secrets`
 
 Anything else needs trust, including tool option tables, `[env]`, `[hooks]`,
@@ -104,14 +106,14 @@ idea:
 
 - `.tool-versions` needs trust only when it contains template syntax, inline
   tool options such as `node[postinstall=...] 24`, one of the tool names above
-  that needs trust, or a `path:`, `ref:` or `rev:` version.
+  that needs trust, or one of the versions above that needs trust.
 - Idiomatic version files such as `.nvmrc` need trust only when they contain a
-  `path:`, `ref:` or `rev:` version.
+  version that needs trust.
 - A project's [`mise.lock`](/dev-tools/mise-lock.html) is read with its config.
   Until that config is trusted, the lockfile only pins versions and checksums:
   mise ignores an entry that locks a tool to a backend other than the one its
-  tool key or the registry selects, that adds options, or that locks a `ref:` or
-  `rev:` version, and downloads from
+  tool key or the registry selects, that adds options, or that locks a version
+  that needs trust, and downloads from
   where the backend normally would instead of the lockfile's URLs and
   dependency graphs.
 - Task files, including TOML files from
@@ -159,6 +161,31 @@ environment variable the task names.
 `.miserc.toml`: every other config file outside global and system config needs
 trust.
 
+### Versions that are Git refs {#git-refs}
+
+An `npm:`, `pypi:` or `pipx:` tool installed from a Git repository passes its
+version to Git as a ref. A forge also serves commits that no maintainer of the
+repository published, such as the head of a pull request, so a project config
+needs trust when the version of such a tool is:
+
+- hexadecimal digits only, four or more, which can be a commit ID (`5a457dc`)
+- a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
+  `pull/1/head` or `merge-requests/1/head`
+- anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
+  and `@`, which can be a Git revision expression (`5a457dc^0`) or a selector
+  the package manager reads (`commit=5a457dc`). `semver:` ranges and
+  `&path:<directory>` are fine
+
+This holds after a `tag:` or `branch:` prefix as well, and for a ref in the tool
+name (`"npm:github:owner/repo#5a457dc"`). Other tag and branch
+names load without trust. A tag of digits only, such as `20260901`, looks the
+same as a short commit ID: run `mise trust`, or write it as
+`refs/tags/20260901`.
+
+A tool that you named yourself with a [tool alias](/dev-tools/aliases.html) is
+checked by the backend the alias names. Where mise cannot tell that yet when it
+loads the config, it asks for trust before it installs such a version.
+
 ### When mise asks
 
 When a command needs a config that is not trusted:
@@ -173,8 +200,8 @@ When a command needs a config that is not trusted:
   No adds the
   directory to an ignore list, and mise skips that config without asking again
   until you run `mise trust` on it.
-- Without a terminal, such as in a script or an editor extension, mise cannot
-  ask, so the command fails with
+- Without a terminal, such as in a CI script or an editor extension, or in a
+  background job, mise cannot ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
 - Shell completion never asks. When a config it reads needs trust, completion
   fails as a command without a terminal does, so it completes no task names
@@ -249,6 +276,35 @@ project's link to global config are never followed, trusted or not; write
 global config with `-g`. A global config file that links into a dotfiles
 checkout is written through.
 
+### Nix flakes {#flakes}
+
+A local flake needs the same trust as a config: trust in the root of its Git
+worktree, or in the flake's own directory outside Git. That covers every flake
+in the worktree except one under a directory you ignored, with
+`mise trust --ignore` outside paranoid mode or with
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths).
+Where the setting matches, only changing it helps.
+
+A repository cloned into a directory ignored with `mise trust --ignore`, or any
+flake there outside Git, is a project of its own. A CI or a trusted monorepo root
+around it does not trust its flake, but `mise trust` there does, and so can a
+`mise exec` you run there, which [trusts the config it loads](#implicit-trust).
+
+Trust a worktree inherits counts here too, so a linked worktree with somebody
+else's branch is trusted when the main checkout is.
+
+A trusted flake's `shellHook` runs only when you pass `--hook`, as in
+`mise exec --flake --hook -- <command>`. It runs on your machine with your
+permissions, and mise does not ask again when it changes.
+[`mise exec` implies trust](#implicit-trust) in the config it loads, so in a
+repository with a mise config that command trusts the project and runs the hook.
+Without `--hook`, mise leaves out variables that can run code, such as
+`BASH_ENV`, and variables a mise started in the shell decides trust by, such as
+`MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. Variables that belong to your own
+shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
+variables; only a hook you run can set them. The flake's programs still come
+first on `PATH`, and running one runs the flake's code. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
+
 ### Typed in a terminal
 
 Outside the commands that imply trust, typing any other mise command, such as `mise ls`
@@ -258,6 +314,10 @@ when all of these hold:
 - stdin, stdout and stderr are all a terminal. A command whose output is
   captured, such as `$(mise env)` in a prompt or `eval "$(mise env)"` in a
   shell startup file, still asks.
+- On Unix systems such as Linux and macOS, mise is the command your shell
+  started, not one that another program started. A mise command inside a script,
+  a Makefile recipe or a Git hook still asks, also when you start that program
+  from the terminal. Some programs get past this check, as described below.
 - Paranoid mode's `config` category is off.
 - mise is not running as a shim, as the `mise x` a shim runs, as a
   [tool stub](/dev-tools/tool-stubs.html), for shell completion, or for the
@@ -275,10 +335,29 @@ when all of these hold:
   or repoint the link after the trust is recorded. Windows does not check
   ownership.
 
-mise cannot tell a command you typed from one a program started on the same
-terminal, so a mise command run from a script or a Makefile target you start
-there, with stdin, stdout and stderr all still the terminal, trusts the project
-too. Paranoid mode's `config` category turns this off.
+To tell who started it, mise checks that its own process leads the terminal's
+foreground process group, as a command you type at a prompt with job control
+does. This includes `env FOO=1 mise ls`, your shell's `time mise ls`, and an alias
+or shell function that runs mise, such as the one `mise activate` defines. A few
+commands you do type get the prompt instead: one behind a wrapper that starts mise
+as a child, such as `/usr/bin/time mise ls`, one followed by other commands in a
+subshell, such as `(mise ls; pwd)`, and any command in a shell without job
+control, such as Bash after `set +m`, or PowerShell on Linux and
+macOS.
+
+The check cannot tell who wrote the command line. These trust the project
+although you typed no mise command:
+
+- a script that ends in `exec mise ...`, or that turns on job control with `set -m`
+- a program that gives the mise command a terminal or a foreground process group of
+  its own, such as `script -c "mise ls"`, `sudo -u "$USER" mise ls`, or an editor that runs
+  its tasks in a built-in terminal
+- a file you `source`, a shell function, a prompt hook or, in some shells such as
+  zsh, a startup file that runs mise with its output on the terminal
+- on Windows, which has no such process groups, any script or program you start
+  in a terminal that runs mise with stdin, stdout and stderr still the terminal
+
+Paranoid mode's `config` category turns all of this off.
 
 mise trusts the config's directory as `mise trust` would and prints
 ``mise trusted <dir> because you ran a mise command there. Undo with `mise untrust <file>`.``<!-- cli: skip -->
@@ -296,7 +375,8 @@ untrusted config. Only paranoid mode turns this off.
 The same holds for a project whose config loads without trust, such as a
 `[tasks]`-only `mise.toml`, when the command needs a task's trust: typing
 `mise tasks info <task>` there trusts the project and reads the files the
-task's usage spec includes, where a script or editor running it does not.
+task's usage spec includes, where a script or an editor extension running it does
+not.
 
 ### CI and `--yes`
 
@@ -304,6 +384,9 @@ When mise detects CI, for example because `CI` is set, it treats every config as
 trusted and records nothing. Configs on the ignore list or under
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) still
 do not load. `CI` also turns on [`yes`](/configuration/settings.html#yes).
+
+An empty `CI`, `CI=0` and `CI=false` do not count as CI. The variable of a CI
+service, such as `GITHUB_ACTIONS`, still does when it is set beside one of them.
 
 Outside CI, `--yes` or `MISE_YES=1` answers the trust prompt with yes, which
 records trust. That applies to a command you entered: shell activation, shell

@@ -8,6 +8,7 @@ use duct::Expression;
 use eyre::{Result, WrapErr, eyre};
 use gix::{self};
 use once_cell::sync::OnceCell;
+use path_absolutize::Absolutize;
 use xx::file;
 
 use crate::cmd::CmdLineRunner;
@@ -467,6 +468,38 @@ impl Git {
     pub fn stored_remote_url(&self) -> Option<String> {
         let key = format!("remote.{}.url", self.remote_name());
         git_cmd_read!(&self.dir, "config", "--get", &key).ok()
+    }
+
+    /// The tags that name the checked out commit, from local refs.
+    pub fn tags_at_head(&self) -> Result<Vec<String>> {
+        // `column.tag` would put several names on one line
+        let tags = git_cmd_read!(&self.dir, "tag", "--no-column", "--points-at", "HEAD")?;
+        Ok(tags.lines().map(str::to_string).collect())
+    }
+
+    /// Fetches the tag `name` as the remote has it, in place of any local one.
+    pub fn fetch_tag(&self, name: &str) -> Result<()> {
+        let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
+        let cmd = git_cmd!(&self.dir, "fetch", &self.remote_name(), &refspec)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked();
+        let res = cmd.run()?;
+        if !res.status.success() {
+            return Err(eyre!(
+                "git failed: {}",
+                String::from_utf8_lossy(&res.stdout)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Points the tag `name` at HEAD, in place of any tag of that name.
+    pub fn tag_head(&self, name: &str) -> Result<()> {
+        let reference = format!("refs/tags/{name}");
+        git_cmd_read!(&self.dir, "update-ref", &reference, "HEAD")?;
+        Ok(())
     }
 
     /// `url` as git would contact it, after `url.<base>.insteadOf` rewrites.
@@ -1309,6 +1342,44 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
         })
         .nth(1)
         .is_some()
+}
+
+/// Where the `.git` file of each linked worktree registered in an ordinary
+/// checkout belongs, without running git, sorted. Listed whether or not anything
+/// is there now.
+pub fn registered_worktree_dot_gits(repository: &Path) -> Vec<PathBuf> {
+    let mut dot_gits: Vec<PathBuf> = std::fs::read_dir(repository.join(".git").join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pointer = read_pointer_file(&entry.path().join("gitdir"))?;
+            // Relative under `worktree.useRelativePaths`, to the entry itself.
+            let dot_git = entry.path().join(pointer.trim());
+            dot_git.absolutize().ok().map(|path| path.into_owned())
+        })
+        .collect();
+    dot_gits.sort();
+    dot_gits
+}
+
+/// The directories of the linked worktrees registered in an ordinary checkout,
+/// without running git, sorted. An entry whose directory or `.git` file is gone
+/// is left out.
+pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = registered_worktree_dot_gits(repository)
+        .into_iter()
+        .filter_map(|dotgit| {
+            let dotgit = dotgit.canonicalize().ok()?;
+            // A directory there makes it a checkout of its own.
+            if !dotgit.is_file() {
+                return None;
+            }
+            dotgit.parent().map(Path::to_path_buf)
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 /// Resolves a linked worktree's `.git` file to the root of the main checkout.

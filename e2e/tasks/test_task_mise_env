@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+
+# A task's `mise_env` gives its `run` and `skip_if` the env, vars and tools that
+# `mise -E <env>` would (https://github.com/jdx/mise/discussions/17293).
+
+mise plugin install tiny
+
+cat <<'TOML' >mise.toml
+[env]
+MODE = "base"
+BASE_ONLY = "base"
+
+[vars]
+who = "base-var"
+
+[tasks.dep]
+run = 'echo "dep mode=$MODE env=${MISE_ENV:-} tpl={{ vars.who }}"'
+
+[tasks.check]
+mise_env = "test"
+depends = ["dep"]
+run = [
+  'echo "run mode=$MODE base=$BASE_ONLY env=$MISE_ENV"',
+  'echo "tpl var={{ vars.who }} env={{ env.MODE }} mise_env={{ mise_env | join(sep=",") }}"',
+  'rtx-tiny',
+]
+
+[tasks.skipped]
+mise_env = "test"
+skip_if = 'test "$MODE" = test'
+run = 'echo should-not-run'
+
+[tasks.plain]
+run = 'echo "plain mode=$MODE tpl={{ vars.who }}"'
+TOML
+
+cat <<'TOML' >mise.test.toml
+[env]
+MODE = "test"
+
+[vars]
+who = "test-var"
+
+[tools]
+tiny = "2.0.1"
+TOML
+
+mkdir -p mise-tasks
+cat <<'EOS' >mise-tasks/script
+#!/usr/bin/env bash
+#MISE mise_env="test"
+echo "file mode=$MODE env=$MISE_ENV"
+EOS
+chmod +x mise-tasks/script
+
+assert_contains "mise run check 2>&1" "run mode=test base=base env=test"
+assert_contains "mise run check 2>&1" "tpl var=test-var env=test mise_env=test"
+assert_contains "mise run check 2>&1" "rtx-tiny: v2.0.1"
+# dependencies keep their own environment
+assert_contains "mise run check 2>&1" "dep mode=base env= tpl=base-var"
+assert_not_contains "mise run skipped 2>&1" "should-not-run"
+assert_contains "mise run script" "file mode=test env=test"
+assert_contains "mise run plain" "plain mode=base tpl=base-var"
+
+# `mise_env` replaces the invocation's environment
+cat <<'TOML' >mise.ci.toml
+[env]
+CI_ONLY = "ci"
+
+[vars]
+who = "ci-var"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.replaced]
+mise_env = "test"
+run = 'echo "ci=${CI_ONLY:-unset} env=$MISE_ENV who={{ vars.who }}"'
+TOML
+assert_contains "mise -E ci run replaced 2>&1" "ci=unset env=test who=test-var"
+assert_contains "mise -E ci run plain" "tpl=ci-var"
+assert_contains "mise tasks info check" "test"
+
+# global environment config files are selected too
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<'TOML' >"$MISE_CONFIG_DIR/config.test.toml"
+[env]
+GLOBAL_TEST_ONLY = "global-test"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.global]
+mise_env = "test"
+run = 'echo "global=$GLOBAL_TEST_ONLY"'
+TOML
+assert_contains "mise run global" "global=global-test"
+
+# templates outside `run`, such as `skip_if`, see the environment's tools
+cat <<'TOML' >>mise.toml
+
+[tasks.skip_tools]
+mise_env = "test"
+skip_if = 'test "{{ tools.tiny.version }}" = 2.0.1'
+run = 'echo should-not-run'
+TOML
+assert_not_contains "mise run skip_tools 2>&1" "should-not-run"
+
+# vars, tool templates and env scripts all see the task's environments, not the caller's
+cat <<'TOML' >mise.ci.toml
+[vars]
+who = "ci-var"
+TOML
+cat <<'TOML' >mise.picked.toml
+[vars]
+selected = "{{ mise_env | join(sep=',') }}"
+tiny_version = "1.0.1"
+[env]
+SCRIPT_SAW = "{{ exec(command='echo $MISE_ENV') }}"
+[tools]
+tiny = "{{ vars.tiny_version }}"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.picked]
+mise_env = "picked"
+run = 'echo "selected={{ vars.selected }} script=$SCRIPT_SAW"; rtx-tiny'
+TOML
+assert_contains "MISE_ENV=ci mise run picked" "selected=picked script=picked"
+assert_contains "MISE_ENV=ci mise run picked" "v1.0.1"
+
+# a block that adds `mise_env` to a file task re-renders its `dir`
+mkdir -p sub-picked
+cat <<'TOML' >mise.sub.toml
+[vars]
+workdir = "sub-picked"
+TOML
+cat <<'EOS' >mise-tasks/where
+#!/usr/bin/env bash
+#MISE dir="{{ vars.workdir | default(value='.') }}"
+basename "$PWD"
+EOS
+chmod +x mise-tasks/where
+cat <<'TOML' >>mise.toml
+
+[tasks.where]
+mise_env = "sub"
+TOML
+assert_contains "mise run where" "sub-picked"
+
+# a `[tool_alias]` of the selected environment applies to its tools and `{{ tools.* }}`
+cat <<'TOML' >mise.alias.toml
+[tools]
+tiny = "mine"
+[tool_alias.tiny.versions]
+mine = "3.0.1"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.aliased]
+mise_env = "alias"
+skip_if = 'test "{{ tools.tiny.version }}" != 3.0.1'
+run = 'echo "aliased={{ tools.tiny.version }}"; rtx-tiny'
+TOML
+assert_contains "mise run aliased" "aliased=3.0.1"
+assert_contains "mise run aliased" "v3.0.1"
+
+# a task's own `tools` use the aliases of its environment, not of the one it replaces
+cat <<'TOML' >>mise.alias.toml
+theirs = "1.1.0"
+TOML
+cat <<'TOML' >mise.other.toml
+[tool_alias.tiny.versions]
+theirs = "1.0.0"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.own_tools]
+mise_env = "alias"
+tools = { tiny = "theirs" }
+run = 'rtx-tiny'
+TOML
+assert_contains "mise -E other run own_tools" "v1.1.0"
+
+# a `mise_env` that names nothing is unset
+cat <<'TOML' >>mise.toml
+
+[tasks.comma]
+mise_env = ","
+run = 'echo "comma who={{ vars.who }} env=$MISE_ENV"'
+TOML
+assert_contains "MISE_ENV=ci mise run comma" "comma who=ci-var env=ci"
+
+# `[task_config].dir` is rendered again for a file task that a block gives a `mise_env`
+mkdir -p inherit/mise-tasks inherit/picked
+cat <<'TOML' >inherit/mise.toml
+[task_config]
+dir = "{{ config_root }}/{{ vars.inherit_dir | default(value='.') }}"
+
+[tasks.at]
+mise_env = "inh"
+TOML
+echo 'vars = { inherit_dir = "picked" }' >inherit/mise.inh.toml
+printf '#!/usr/bin/env bash\nbasename "$PWD"\n' >inherit/mise-tasks/at
+chmod +x inherit/mise-tasks/at
+assert_contains "cd inherit && mise run at" "picked"
+
+# tasks of different environments render one file's tool templates each their own way
+echo 'vars = { shared_ver = "2.0.0" }' >mise.one.toml
+echo 'vars = { shared_ver = "2.1.0" }' >mise.two.toml
+mkdir -p shared
+cat <<'TOML' >shared/mise.toml
+[tools]
+tiny = "{{ vars.shared_ver | default(value='1.0.0') }}"
+
+[tasks.first]
+mise_env = "one"
+run = 'echo "first={{ tools.tiny.version }}"; rtx-tiny'
+
+[tasks.second]
+mise_env = "two"
+depends = ["first"]
+run = 'echo "second={{ tools.tiny.version }}"; rtx-tiny'
+TOML
+cp mise.one.toml mise.two.toml shared/
+cd shared || exit 1
+assert_contains "mise run second" "first=2.0.0"
+assert_contains "mise run second" "second=2.1.0"
+assert_contains "mise run second" "v2.1.0"
+
+# the env is what `mise -E` gives: scripts run once, dotenv files count, `--no-env` opts out
+cd .. || exit 1
+mkdir -p once/mise-tasks
+cat <<'TOML' >once/mise.toml
+[tasks.once]
+mise_env = "sel"
+run = 'echo "script=$FROM_SCRIPT dotenv=$FROM_DOTENV"'
+TOML
+cat <<'TOML' >once/mise.sel.toml
+env = { _.source = "count.sh" }
+TOML
+echo 'echo ran >>ran.log; export FROM_SCRIPT=yes' >once/count.sh
+echo 'FROM_DOTENV=yes' >once/.env
+cat <<'EOS' >once/mise-tasks/file
+#!/usr/bin/env bash
+#MISE mise_env="sel"
+echo "script=$FROM_SCRIPT dotenv=$FROM_DOTENV"
+EOS
+chmod +x once/mise-tasks/file
+cd once || exit 1
+for t in once file; do
+  rm -f ran.log
+  assert_contains "MISE_ENV_FILE=.env mise run $t" "script=yes dotenv=yes"
+  assert "wc -l <ran.log" "1"
+  assert_contains "mise --no-env run $t" "script= dotenv="
+done
+
+# Lockfiles of the selected environment: an existing one is written after an install, and used by
+# `install --include-task-tools` for a task's own tools.
+# nothing installed yet, so that each command below installs
+mise uninstall --all tiny
+mkdir -p locks/create locks/pin
+cd locks/create || exit 1
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+run = "rtx-tiny"
+TOML
+cat <<'TOML' >mise.sel.toml
+[tools]
+tiny = "2.1.0"
+TOML
+: >mise.sel.lock
+MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v2.1.0"
+assert_contains "cat mise.sel.lock" 'version = "2.1.0"'
+cd ../pin || exit 1
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+tools = { tiny = "1" }
+run = "rtx-tiny"
+TOML
+: >mise.sel.toml
+cat <<'TOML' >mise.sel.lock
+[[tools.tiny]]
+version = "1.0.0"
+TOML
+MISE_LOCKFILE=1 assert_succeed "mise install --include-task-tools"
+assert_contains "mise ls --installed tiny" "1.0.0"
+# and by the run itself
+mise uninstall --all tiny
+MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v1.0.0"
+# a pin is found through an alias both configs define, and for a `prefix:` request
+cat <<'TOML' >mise.toml
+[tool_alias.tiny.versions]
+mine = "1"
+
+[tasks.check]
+mise_env = "sel"
+tools = { tiny = "mine" }
+run = "rtx-tiny"
+TOML
+for spec in mine prefix:1; do
+  sed -i.bak "s/^tools = .*/tools = { tiny = \"$spec\" }/" mise.toml
+  mise uninstall --all tiny
+  cat <<'TOML' >mise.sel.lock
+[[tools.tiny]]
+version = "1.0.0"
+TOML
+  MISE_LOCKFILE=1 assert_succeed "mise install --include-task-tools"
+  assert_contains "mise ls --installed tiny" "1.0.0"
+done
+# and in a platform lockfile the invocation's `-E` takes out of its own automatic ones
+os=linux
+[[ "$(uname)" == Darwin ]] && os=macos
+cat <<'TOML' >mise.toml
+[tasks.check]
+mise_env = "sel"
+tools = { tiny = "1" }
+run = "rtx-tiny"
+TOML
+mise uninstall --all tiny
+rm mise.sel.lock
+cat <<'TOML' >mise.lock
+[[tools.tiny]]
+version = "1.0.1"
+TOML
+cat <<'TOML' >"mise.$os.lock"
+[[tools.tiny]]
+version = "1.0.0"
+TOML
+MISE_LOCKFILE=1 MISE_AUTO_ENV=1 assert_contains "mise -E $os run check 2>&1" "rtx-tiny: v1.0.0"
+rm mise.lock
+cd ../.. || exit 1
+
+# a `tools = true` template sees the task's `MISE_ENV`, not the caller's
+mkdir -p saw
+cat <<'TOML' >saw/mise.toml
+[tasks.saw]
+mise_env = "sel"
+run = 'echo "saw=$SAW env=$MISE_ENV"'
+TOML
+cat <<'TOML' >saw/mise.sel.toml
+[env]
+SAW = { value = "{{ env.MISE_ENV }}", tools = true }
+TOML
+cd saw || exit 1
+assert_contains "mise run saw" "saw=sel env=sel"
+assert_contains "MISE_ENV=ci mise run saw" "saw=sel env=sel"
+cd .. || exit 1
+
+# the TOML task's `mise_env` replaces a downloaded script's before the script's header is
+# rendered, so the environment the script named is never evaluated
+mkdir -p fetched/srv
+cat <<'SH' >fetched/srv/build.sh
+#!/usr/bin/env bash
+#MISE mise_env="lose"
+#MISE description="built in {{ env.MISE_ENV }}"
+echo "fetched env=$MISE_ENV"
+SH
+cd fetched || exit 1
+start_http_server --dir "$PWD/srv"
+cat <<TOML >mise.toml
+[tasks.build]
+file = "http://127.0.0.1:${HTTP_PORT}/build.sh"
+mise_env = "win"
+TOML
+cat <<'TOML' >mise.lose.toml
+[env]
+_.source = "lose.sh"
+TOML
+echo 'touch lost' >lose.sh
+: >mise.win.toml
+assert_contains "mise run build" "fetched env=win"
+assert_fail "test -e lost"
+cd .. || exit 1
+
+# templates see the environment's tools and `tools = true` values, as under `-E`
+mkdir tooldir
+cat <<'TOML' >mise.tpl.toml
+[env]
+TOOL_DIR = { value = "tooldir", tools = true }
+
+[tools]
+tiny = "2.0.1"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.tooltpl]
+mise_env = "tpl"
+dir = "{{ env.TOOL_DIR }}"
+run = 'echo "in=$(basename "$PWD")"'
+TOML
+assert_contains "mise run tooltpl 2>&1" "in=tooldir"
+
+# values the selected environment marks for redaction stay out of the output
+mkdir hidden
+cat <<'TOML' >hidden/mise.toml
+[tasks.hidden]
+mise_env = "sel"
+run = 'echo "one=$ONE two=$TWO_SECRET"'
+TOML
+cat <<'TOML' >hidden/mise.sel.toml
+redactions = ["*_SECRET"]
+
+[env]
+ONE = { value = "first-value", redact = true }
+TWO_SECRET = "second-value"
+TOML
+cd hidden || exit 1
+assert_contains "mise run --output prefix hidden 2>&1" "one=[redacted] two=[redacted]"
+
+# A version alias used by the selected environment's own tools takes that environment's pin.
+mkdir ../aliaspin && cd ../aliaspin
+cat <<'TOML' >mise.toml
+[tool_alias.tiny.versions]
+my = "1"
+[tasks.check]
+mise_env = "sel"
+run = "rtx-tiny"
+TOML
+printf '[tools]\ntiny = "my"\n' >mise.sel.toml
+printf '[[tools.tiny]]\nversion = "1.0.0"\nbackend = "vfox:jdx/vfox-tiny"\n' >mise.sel.lock
+MISE_LOCKFILE=1 assert_succeed "mise install --include-task-tools"
+MISE_LOCKFILE=1 assert_contains "mise run check 2>&1" "rtx-tiny: v1.0.0"

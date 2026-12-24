@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# A task still waiting to start, because its file is open for writing, does not
+# start once another task has failed, and counts as cancelled rather than failed.
+
+# Only Linux refuses to run a file that is open for writing.
+[[ $(uname -s) == Linux ]] || exit 0
+
+mkdir -p mise-tasks
+cat <<'TASK' >mise-tasks/busy
+#!/usr/bin/env bash
+touch busy-ran
+TASK
+chmod +x mise-tasks/busy
+cat <<'TOML' >mise.toml
+[tasks.fail]
+run = "sleep 1; exit 1"
+TOML
+
+# Holds the task file open for writing for a while after `fail` has failed.
+sleep 4 9>>mise-tasks/busy &
+writer=$!
+
+assert_fail "mise run --report-file report.json --jobs 2 busy ::: fail" "task failed"
+assert_fail "test -e busy-ran"
+assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
+  $'busy cancelled\nfail failed'
+wait "$writer"
+
+# The same when `fail` has failed while `busy` was still preparing to start.
+rm report.json
+cat <<'TASK' >mise-tasks/busy
+#!/usr/bin/env bash
+#MISE env={SLOW="{{ exec(command='sleep 2') }}"}
+touch busy-ran
+TASK
+
+sleep 5 9>>mise-tasks/busy &
+writer=$!
+
+assert_fail "mise run --report-file report.json --jobs 2 busy ::: fail" "task failed"
+assert_fail "test -e busy-ran"
+assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
+  $'busy cancelled\nfail failed'
+wait "$writer"
+
+# Ctrl-C while a cache command input waits for its busy shell: the task never started.
+cat <<'SH' >myshell
+#!/usr/bin/env bash
+exec bash "$@"
+SH
+chmod +x myshell
+cat <<TOML >mise.toml
+[settings]
+experimental = true
+
+[tasks.guarded]
+shell = "$PWD/myshell -c"
+sources = ["mise.toml"]
+outputs = []
+cache = { enabled = true, command_inputs = ["true"] }
+run = "touch guarded-ran"
+TOML
+rm report.json
+
+sleep 30 9>>myshell &
+writer=$!
+
+mise run --report-file report.json guarded >/dev/null 2>&1 &
+mise_pid=$!
+sleep 2
+kill -INT "$mise_pid"
+wait "$mise_pid" || true
+kill "$writer"
+
+assert_fail "test -e guarded-ran"
+assert "jq -r '.tasks[] | .name + \" \" + .status' report.json" "guarded not_run"
+assert "mise tasks history guarded --json" "[]"
+
+# A sibling that failed before a check or a cache command input was started ends the
+# wait for its busy shell too.
+for probe in skip_if command_inputs; do
+  if [ "$probe" = skip_if ]; then
+    config='skip_if = "false"'
+  else
+    config='sources = ["mise.toml"]
+outputs = []
+cache = { enabled = true, command_inputs = ["true"] }'
+  fi
+  cat <<TOML >mise.toml
+[settings]
+experimental = true
+
+[tasks.guarded]
+shell = "$PWD/myshell -c"
+env = { SLOW = "{{ exec(command='sleep 2') }}" }
+$config
+run = "touch guarded-ran"
+
+[tasks.failing]
+run = "sleep 0.5; false"
+TOML
+  rm -f report.json
+  sleep 30 9>>myshell &
+  writer=$!
+  assert_fail "mise run --report-file report.json failing ::: guarded"
+  kill "$writer"
+  assert_fail "test -e guarded-ran"
+  assert "jq -r '.tasks[] | .name + \" \" + .status' report.json | sort" "failing failed
+guarded cancelled"
+done

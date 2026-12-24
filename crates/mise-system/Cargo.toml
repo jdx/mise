@@ -39,7 +39,7 @@ globset = "0.4"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 ipnet = { version = "2", features = ["serde"] }
-itertools = "0.15"
+itertools = "0.16"
 jiff = "1"
 log = "0.4"
 mise-bootstrap = { path = "../mise-bootstrap", version = "0.1" }

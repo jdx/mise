@@ -26,7 +26,7 @@ run before `mise exec` and `mise run` unless you pass --no-deps.
 ## Flags
 - **`--explain`** — Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)
 - **`-f --force`** — Run providers even when their outputs are up to date
-- **`-n --dry-run`** — Show which providers would run, without running them
+- **`-n --dry-run`** — Show which providers would run, without running them; `skip_if` checks still run
 - **`--list`** — List configured providers with their status, sources, and outputs
 - **`--monorepo`** — Also run providers from every config root in `[monorepo].config_roots`
 

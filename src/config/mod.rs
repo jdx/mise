@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 pub use settings::{CompilePurpose, Settings, SettingsExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -59,6 +60,7 @@ mod write_target;
 
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
+pub(crate) use discovery::load_config_hierarchy;
 use discovery::{RESET_HOOKS, load_config_glob, warn_on_dotted_conf_d_file};
 pub use discovery::{
     clear_config_glob_cache, config_file_in_dir, config_files_in_dir,
@@ -78,7 +80,8 @@ pub use filenames::{
 };
 use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
-    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, global_folder_fragment,
+    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, TASK_ENV_GLOBAL_CONFIG_FILES,
+    TASK_ENV_SYSTEM_CONFIG_FILES, global_folder_fragment,
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
@@ -95,10 +98,12 @@ use monorepo::{
     warn_if_monorepo_lockfile_default_changes,
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
+pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
-    generate_lockfiles_after_changes, rebuild_shims_and_runtime_symlinks,
+    generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
+    lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
-    rebuild_shims_and_runtime_symlinks_targeting,
+    rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
@@ -111,7 +116,7 @@ pub(crate) use tasks::includes::{
 };
 pub use tasks::includes::{
     is_task_path_excluded, skip_remote_task_includes, task_excludes_for_dir,
-    task_includes_and_bounds_for_dir, task_includes_for_dir,
+    task_includes_and_bounds_for_dir, task_includes_for_dir, use_cached_remote_task_includes,
 };
 pub use tasks::load_tasks_in_dir;
 pub(crate) use tasks::trust::{
@@ -308,6 +313,16 @@ pub(crate) fn is_loaded() -> bool {
     _CONFIG.read().unwrap().is_some()
 }
 
+/// Whether mise loads `path` when run from its own config root.
+async fn loads_from_own_root(path: &Path) -> Result<bool> {
+    let path = path.absolutize()?;
+    let root = config_file::config_root::config_root(&path);
+    let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
+    Ok(paths
+        .iter()
+        .any(|loaded| crate::lockfile::same_file_path(loaded, &path)))
+}
+
 impl Config {
     /// [`Self::invocation_locked_for`] for a request, which may borrow the
     /// lockfile of another source, as a tool named on the command line does.
@@ -383,6 +398,8 @@ impl Config {
                 *GLOBAL_CONFIG_FILES.lock().unwrap() = None;
                 *OVERRIDE_CONFIG_FILES.lock().unwrap() = None;
                 *SYSTEM_CONFIG_FILES.lock().unwrap() = None;
+                TASK_ENV_GLOBAL_CONFIG_FILES.lock().unwrap().clear();
+                TASK_ENV_SYSTEM_CONFIG_FILES.lock().unwrap().clear();
                 // Global-config membership follows symlinks, which may have
                 // been retargeted since the last load.
                 file::clear_desymlink_cache();
@@ -705,6 +722,9 @@ impl Config {
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.tera_ctx.remove("vars");
         own.vars.clear();
+        if let Some(envs) = &view.environments {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         own.dir_view = Some(view);
         own.daemons_dir = Some(dir.to_path_buf());
         load_vars(&config).await
@@ -740,6 +760,41 @@ impl Config {
         set.references
             .values()
             .flat_map(|r| r.inputs.iter().cloned())
+            .collect()
+    }
+
+    /// pitchfork's own files that the hostnames of this config's daemons are
+    /// read from. Exported URLs name those hosts, so they are inputs too.
+    /// Only the ones that exist.
+    pub fn daemon_label_paths(&self) -> Vec<PathBuf> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| dir.join(name))
+            .filter(|path| path.exists())
+            .collect()
+    }
+
+    /// The same inputs as patterns, which `hook-env` matches again at each
+    /// prompt, so it also notices one that is created later.
+    pub fn daemon_label_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+        self.daemon_label_inputs()
+            .into_iter()
+            .map(|(dir, name)| WatchFilePattern {
+                root: Some(dir),
+                patterns: vec![name.to_string()],
+            })
+    }
+
+    fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {
+        let Ok(set) = self.daemons() else {
+            return vec![];
+        };
+        set.daemons
+            .values()
+            .map(|daemon| daemon.root.as_path())
+            .unique()
+            .flat_map(crate::daemons::urls::label_inputs)
+            .unique()
             .collect()
     }
 
@@ -979,6 +1034,68 @@ impl Config {
             })
     }
 
+    /// The config as seen from the directory of `path`, a config file that need
+    /// not be loaded here. `None` when mise would not load `path` from there,
+    /// such as `other.toml` or the config of an environment that is not active.
+    pub async fn seen_from_config(&self, path: &Path) -> Result<Option<Arc<Self>>> {
+        if !loads_from_own_root(path).await? {
+            return Ok(None);
+        }
+        let root = config_file::config_root::config_root(&path.absolutize()?);
+        self.seen_from_root(&root, None).await.map(Some)
+    }
+
+    /// The config as mise sees it from `root`, loading `extra` too when the
+    /// hierarchy of `root` does not include it. Vars and env that do not resolve
+    /// are left out. Fails when a TOML config there is not trusted.
+    pub(crate) async fn seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
+        let extra = extra.filter(|extra| {
+            extra.is_file()
+                && !paths
+                    .iter()
+                    .any(|path| crate::lockfile::same_file_path(path, extra))
+        });
+        if let Some(extra) = extra {
+            paths.insert(0, extra.to_path_buf());
+        }
+        // Loading another project's files must not trust them on this command's behalf.
+        let mut trusted = vec![];
+        for path in paths {
+            // Some configs, such as one that only lists tools, load without trust.
+            if is_global_config(&path)
+                || config_file::is_path_trusted(&path)
+                || !config_file::config_requires_trust(&path)
+            {
+                trusted.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "toml") {
+                bail!("{} is not trusted", display_path(&path));
+            }
+            // Other untrusted files only pick versions, so they can be left out.
+        }
+        let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
+        // Cleanup and lockfiles matter more than a complete env: what does not
+        // resolve is left out.
+        self.seen_from(root, files, true).await
+    }
+
+    /// Whether this is another directory's config, not the current one's.
+    pub fn is_seen_from_elsewhere(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
+    /// The `lockfile` setting of the directory this config is seen from.
+    pub fn lockfile_setting(&self) -> Option<bool> {
+        match &self.dir_view {
+            Some(view) => view.lockfile,
+            None => Settings::get().lockfile,
+        }
+    }
+
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
     /// from the current directory: its vars, env, dotenv files and aliases.
     /// With `best_effort`, vars or env that do not resolve are left out with a warning.
@@ -988,8 +1105,54 @@ impl Config {
         config_files: ConfigMap,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, best_effort, None).await
+    }
+
+    /// The process env that templates and commands of this config start from: in a
+    /// view with a task's `mise_env`, the one naming those environments.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.dir_view {
+            Some(view) => view.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
+    /// The environments a task's `mise_env` selected for this view, `None` where
+    /// the invocation's apply.
+    pub(crate) fn environment_names(&self) -> Option<&[String]> {
+        Some(&self.task_environments()?.names)
+    }
+
+    /// The environments of a `mise_env` task's view.
+    pub(crate) fn task_environments(&self) -> Option<&env::TaskEnvironments> {
+        self.dir_view.as_ref()?.environments.as_ref()
+    }
+
+    pub(crate) fn is_dir_view(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
+    /// [`Self::seen_from`] for a task's `mise_env`: `config_files` is the hierarchy of
+    /// `dir` with `envs` selected, and what it renders and runs sees them.
+    pub(crate) async fn seen_with_environments(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        envs: &env::TaskEnvironments,
+    ) -> Result<Arc<Self>> {
+        self.view_from(dir, config_files, false, Some(envs)).await
+    }
+
+    async fn view_from(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        best_effort: bool,
+        envs: Option<&env::TaskEnvironments>,
+    ) -> Result<Arc<Self>> {
         let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
+        view.environments = envs.cloned();
         let vars = match self.vars_of(dir, config_files.clone(), view.clone()).await {
             Ok(results) => results,
             Err(err) if best_effort => {
@@ -1002,9 +1165,12 @@ impl Config {
         config.set_own_vars(vars);
         // Before the aliases, which render as they load.
         for cf in config.config_files.values() {
-            cf.set_template_view(dir, &config.vars);
+            cf.set_template_view(dir, &config.vars, envs);
         }
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        if let Some(envs) = envs {
+            envs.apply_to(&mut own.tera_ctx);
+        }
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
@@ -1237,6 +1403,7 @@ impl Config {
                     .into_iter()
                     .map(WatchFilePattern::from),
             )
+            .chain(self.daemon_label_watches())
             .collect())
     }
 

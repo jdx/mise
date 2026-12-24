@@ -58,6 +58,10 @@ mise use 'npm:git+https://github.com/owner/repo'
 mise use 'npm:github:owner/repo@v1.2.0'
 ```
 
+In a project's config, a version that can be a commit ID or a pull request's ref
+needs [trust](/security.html#git-refs), because it can name code that nobody
+published in the repository.
+
 For a private repository, keep the credentials in git's credential helper
 rather than in the URL. mise records the tool, and its dependency graph beside
 `mise.lock`, without URL credentials, but the `package.json` and
@@ -415,6 +419,21 @@ npm.package_manager = "pnpm"
 An explicit installer takes precedence over `npm.shell_out` for installation.
 Installer-specific options such as `pnpm_args` apply only to the selected
 installer.
+
+A tool that is itself the configured installer, such as `npm:pnpm` under
+`npm.package_manager = "pnpm"`, is installed by a copy of that installer from
+outside mise's shims if there is one, and otherwise by an npm from outside them.
+npm also installs `npm:pnpm` when that copy is pnpm 11 or newer, which refuses
+to add pnpm.
+pnpm adding itself, and npm doing any of these installs, run from the filesystem
+root, so that no project's `packageManager` picks their version; give any path in
+`pnpm_args` or `npm_args` as an absolute one.
+
+npm skips install scripts by default, and `npm:bun` and pnpm 12 need their
+`postinstall` to run. A checksum-pinned `packageManager` in `package.json`
+already approves it, which takes npm 11.16 or later. Otherwise set
+`allow_builds = true` on the tool, or with an older npm,
+`npm_args = "--ignore-scripts=false"`.
 
 ## Tool options
 

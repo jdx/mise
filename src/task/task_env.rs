@@ -1,14 +1,14 @@
 //! A task's template context, vars and env.
 
 use super::Task;
+use super::task_context_builder::TaskContextBuilder;
 use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
 use crate::config::{self, Config, SettingsExt};
 use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
-use crate::task::task_context_builder::TaskContextBuilder;
 use crate::tera::contains_template_syntax;
-use crate::toolset::Toolset;
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
@@ -16,13 +16,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
 
-static TASK_VARS_CACHE: Lazy<std::sync::Mutex<IndexMap<PathBuf, IndexMap<String, String>>>> =
+/// A config file and the task's `mise_env`.
+/// The config file, and for a `mise_env` task its selection and the directory read.
+type CacheKey = (PathBuf, Option<(String, PathBuf)>);
+
+static TASK_VARS_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, IndexMap<String, String>>>> =
     Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
 
-static TASK_ENV_CACHE: Lazy<std::sync::Mutex<IndexMap<PathBuf, EnvMap>>> =
+static TASK_ENV_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, EnvMap>>> =
+    Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
+
+static TASK_TOOLSET_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, Arc<Toolset>>>> =
     Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
 
 pub(crate) fn reset() {
+    TASK_TOOLSET_CACHE.lock().unwrap().clear();
+    crate::task::task_context_builder::reset_environment_views();
     TASK_VARS_CACHE.lock().unwrap().clear();
     TASK_ENV_CACHE.lock().unwrap().clear();
 }
@@ -57,11 +66,17 @@ impl Task {
         if sanitize_usage_env {
             clear_usage_env_from_tera_ctx(&mut tera_ctx);
         }
-        let mut vars = self.resolve_base_vars(config).await?;
+        if let Some(envs) = self.environments() {
+            envs.apply_to(&mut tera_ctx);
+            if let Some(ts) = Box::pin(self.environment_toolset(config)).await? {
+                tera_ctx.insert("tools", &ts.build_tools_tera_map(config));
+            }
+        }
+        let mut vars = Box::pin(self.resolve_base_vars(config)).await?;
         // Insert base vars first so that task-level var templates can reference them
         // (e.g. a task var `foo = "{{vars.bar}}"` can read a config-level `bar`).
         tera_ctx.insert("vars", &vars);
-        self.resolve_base_env(config, &mut tera_ctx).await?;
+        Box::pin(self.resolve_base_env(config, &mut tera_ctx)).await?;
         if sanitize_usage_env {
             // A task from another config hierarchy may replace the env map.
             clear_usage_env_from_tera_ctx(&mut tera_ctx);
@@ -77,26 +92,78 @@ impl Task {
         Ok(tera_ctx)
     }
 
+    /// The config hierarchy this task's templates read `vars` and `env` from, and the key
+    /// to cache them by; `None` for the current config's.
+    fn template_hierarchy(&self, config: &Config) -> Option<(CacheKey, PathBuf)> {
+        if let Some(mise_env) = self.mise_env() {
+            let dir = TaskContextBuilder::environment_dir(config, self)?;
+            // one definition can be applied to several packages
+            let selection = (mise_env.to_string(), dir.clone());
+            return Some(((self.config_source.clone(), Some(selection)), dir));
+        }
+        let task_cf = self.cf(config)?;
+        if task_cf.project_root() == config.project_root {
+            return None;
+        }
+        let path = task_cf.get_path();
+        Some((
+            (path.to_path_buf(), None),
+            path.parent().unwrap_or(path).to_path_buf(),
+        ))
+    }
+
+    /// The tools of the config hierarchy a task with `mise_env` reads, for `{{ tools.* }}`.
+    /// Without the task's own `tools`, which only its `run` scripts see.
+    async fn environment_toolset(&self, config: &Arc<Config>) -> Result<Option<Arc<Toolset>>> {
+        let Some((key, task_dir)) = self.template_hierarchy(config) else {
+            return Ok(None);
+        };
+        if let Some(ts) = TASK_TOOLSET_CACHE.lock().unwrap().get(&key) {
+            return Ok(Some(ts.clone()));
+        }
+        let view = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
+        .await?;
+        let (files, config) = match &view {
+            // its aliases are the ones of the selected files
+            Some(view) => (view.config_files.clone(), view),
+            None => (
+                Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?,
+                config,
+            ),
+        };
+        let ts = Arc::new(
+            ToolsetBuilder::new()
+                .with_config_files(files)
+                .with_project_tools_only(match self.global {
+                    true => ProjectToolsOnly::Off,
+                    false => ProjectToolsOnly::FromConfig,
+                })
+                .build(config)
+                .await?,
+        );
+        TASK_TOOLSET_CACHE.lock().unwrap().insert(key, ts.clone());
+        Ok(Some(ts))
+    }
+
     async fn resolve_base_vars(&self, config: &Arc<Config>) -> Result<IndexMap<String, String>> {
-        let Some(task_cf) = self.cf(config) else {
+        let Some((key, task_dir)) = self.template_hierarchy(config) else {
             return Ok(config.vars.clone());
         };
-
-        if task_cf.project_root() == config.project_root {
-            return Ok(config.vars.clone());
-        }
-
-        let config_path = task_cf.get_path().to_path_buf();
-        if let Some(vars) = TASK_VARS_CACHE.lock().unwrap().get(&config_path) {
+        if let Some(vars) = TASK_VARS_CACHE.lock().unwrap().get(&key) {
             return Ok(vars.clone());
         }
 
-        let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
-        let (config_paths, idiomatic_filenames) =
-            crate::config::load_config_hierarchy_from_dir(task_dir).await?;
+        if let Some(view) = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
+        .await?
+        {
+            return Ok(view.vars.clone());
+        }
         let task_config_files =
-            crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
-                .await?;
+            Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?;
         let vars_results =
             crate::config::resolve_vars_from_config_files(config, &task_config_files).await?;
         let vars: IndexMap<String, String> = vars_results
@@ -109,10 +176,7 @@ impl Task {
             &vars.clone().into_iter().collect(),
             &vars_results.redaction_exclusions,
         );
-        TASK_VARS_CACHE
-            .lock()
-            .unwrap()
-            .insert(config_path, vars.clone());
+        TASK_VARS_CACHE.lock().unwrap().insert(key, vars.clone());
         Ok(vars)
     }
 
@@ -131,53 +195,63 @@ impl Task {
             return Ok(());
         }
         // Remote tasks use the full config hierarchy, not a task-local one
-        if self.is_remote() {
+        if self.is_remote() && self.mise_env().is_none() {
             return Ok(());
         }
-        let Some(task_cf) = self.cf(config) else {
-            return Ok(());
-        };
         // Global/system configs have no project root; their env is already in the
-        // base context. Only tasks from a *different* project hierarchy need this.
-        let Some(task_project_root) = task_cf.project_root() else {
-            return Ok(());
-        };
-        if Some(&task_project_root) == config.project_root.as_ref() {
+        // base context. Only tasks from a *different* project hierarchy, or with their
+        // own `mise_env`, need this.
+        if self.mise_env().is_none()
+            && self
+                .cf(config)
+                .is_some_and(|cf| cf.project_root().is_none())
+        {
             return Ok(());
         }
-
-        let config_path = task_cf.get_path().to_path_buf();
-        if let Some(env) = TASK_ENV_CACHE.lock().unwrap().get(&config_path) {
+        let Some((key, task_dir)) = self.template_hierarchy(config) else {
+            return Ok(());
+        };
+        if let Some(env) = TASK_ENV_CACHE.lock().unwrap().get(&key) {
             tera_ctx.insert("env", env);
             return Ok(());
         }
 
-        let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
-        let (config_paths, idiomatic_filenames) =
-            crate::config::load_config_hierarchy_from_dir(task_dir).await?;
-        let task_config_files =
-            crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
-                .await?;
-        // No view of left-out daemons: finding one renders the task's `dir`, which needs this
-        // context. The hierarchy's own daemons give the variables.
-        // Daemons are looked up from the directory the files above were loaded from.
-        let entries =
-            TaskContextBuilder::hierarchy_env_entries(&task_config_files, task_dir, None)?;
-        let mut env: EnvMap = env::PRISTINE_ENV.clone();
-        let mut resolve_ctx = tera_ctx.clone();
-        resolve_ctx.insert("config_root", &task_project_root.to_string_lossy());
-        let results = EnvResults::resolve(
-            config,
-            resolve_ctx,
-            &env,
-            entries,
-            EnvResolveOptions {
-                vars: false,
-                tools: ToolsFilter::NonToolsOnly,
-                warn_on_missing_required: false,
-            },
-        )
+        let view = Box::pin(TaskContextBuilder::environment_view(
+            config, self, &task_dir,
+        ))
         .await?;
+        let (mut env, results) = match (view, self.environments()) {
+            // the view already resolved it
+            (Some(view), Some(envs)) => (envs.base_env(), view.env_results().await?.clone()),
+            _ => {
+                let task_config_files =
+                    Box::pin(TaskContextBuilder::load_hierarchy(config, self, &task_dir)).await?;
+                let entries =
+                    TaskContextBuilder::hierarchy_env_entries(&task_config_files, &task_dir, None)?;
+                let env: EnvMap = env::PRISTINE_ENV.clone();
+                let mut resolve_ctx = tera_ctx.clone();
+                if let Some(root) = self
+                    .cf(config)
+                    .and_then(|cf| cf.project_root())
+                    .or_else(|| self.config_root.clone())
+                {
+                    resolve_ctx.insert("config_root", &root.to_string_lossy());
+                }
+                let results = EnvResults::resolve(
+                    config,
+                    resolve_ctx,
+                    &env,
+                    entries,
+                    EnvResolveOptions {
+                        vars: false,
+                        tools: ToolsFilter::NonToolsOnly,
+                        warn_on_missing_required: false,
+                    },
+                )
+                .await?;
+                (env, results)
+            }
+        };
         for (k, (v, _)) in results.env {
             env.insert(k, v);
         }
@@ -200,10 +274,18 @@ impl Task {
                 &results.redaction_exclusions,
             );
         }
-        TASK_ENV_CACHE
-            .lock()
-            .unwrap()
-            .insert(config_path, env.clone());
+        // A `mise_env` task's templates see what `mise -E` would give them, which includes the
+        // tools' PATH and `tools = true` values
+        if self.mise_env().is_some()
+            && let Some(view) = Box::pin(TaskContextBuilder::environment_view(
+                config, self, &task_dir,
+            ))
+            .await?
+            && let Some(ts) = Box::pin(self.environment_toolset(config)).await?
+        {
+            env = Box::pin(ts.full_env(&view)).await?;
+        }
+        TASK_ENV_CACHE.lock().unwrap().insert(key, env.clone());
         tera_ctx.insert("env", &env);
         Ok(())
     }

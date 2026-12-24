@@ -434,17 +434,22 @@ pub fn is_current(
 }
 
 /// Whether `info`, the entry of `tv` on `platform`, names the URL the config
-/// sets now. An entry for another URL (the `url` of an `http:` tool was edited
-/// and the version kept) holds the checksum of another artifact.
+/// sets now, and one the backend accepts for `platform`. An entry for another
+/// URL (the `url` of an `http:` tool was edited and the version kept) holds the
+/// checksum of another artifact.
 fn names_configured_url(
     backend: &dyn crate::backend::Backend,
     tv: &ToolVersion,
     platform: &Platform,
     info: &PlatformInfo,
 ) -> bool {
-    backend
-        .configured_lock_url(tv, &PlatformTarget::new(platform.clone()))
-        .is_none_or(|url| crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url))
+    let target = PlatformTarget::new(platform.clone());
+    info.url
+        .as_deref()
+        .is_none_or(|url| backend.locked_url_suits_platform(&target, url))
+        && backend.configured_lock_url(tv, &target).is_none_or(|url| {
+            crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url)
+        })
 }
 
 /// With install verification on, whether `info`, the entry of `tv` on
@@ -1412,6 +1417,14 @@ pub async fn generate(
                     .flatten()
                     .filter(|info| {
                         info.url.is_some() || info.install.is_some() || info.conda_deps.is_some()
+                    })
+                    // An install that did nothing still carries the old entry, which may
+                    // hold another platform's build.
+                    .filter(|info| {
+                        info.url.as_deref().is_none_or(|url| {
+                            let target = PlatformTarget::new(platform.clone());
+                            backend.locked_url_suits_platform(&target, url)
+                        })
                     })?;
                 // The dependency packages the install downloaded, with the
                 // checksums it pinned, go in with the entry that names them.

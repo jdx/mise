@@ -104,7 +104,7 @@ pub struct ToolVersion {
     unconfirmed: bool,
     pub lock_platforms: LockPlatforms,
     /// `lock_platforms` as mise.lock recorded it, before this run added to it
-    lockfile_platforms: LockPlatforms,
+    pub(crate) lockfile_platforms: LockPlatforms,
     /// Platforms mise.lock records this version has no build for.
     pub lock_unsupported_platforms: BTreeSet<String>,
     pub install_path: Option<PathBuf>,
@@ -1720,6 +1720,14 @@ impl ToolVersion {
             let version = request.version();
             return Ok(Self::new(request, version).into_unconfirmed());
         }
+        // An alias for `latest` needs the remote latest too, and a cached one may be old.
+        // Failing keeps every installed version of the tool.
+        if opts.offline
+            && Settings::get().offline()
+            && config.resolve_alias(&backend, v).await? == "latest"
+        {
+            eyre::bail!("cannot resolve {request} offline");
+        }
         let v = resolve_sub_base(
             config,
             &backend,
@@ -2073,7 +2081,7 @@ impl ResolveOptions {
 /// The lockfile query for what an alias expanded to: a `prefix:` selector
 /// matches the bare prefix on a separator boundary, since the lockfile
 /// stores concrete versions (#5781).
-fn lock_query(version: &str) -> (&str, bool) {
+pub(crate) fn lock_query(version: &str) -> (&str, bool) {
     match version.strip_prefix("prefix:") {
         Some(prefix) => (prefix, true),
         None => (version, false),

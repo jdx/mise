@@ -17,6 +17,7 @@ case "$*" in
   "--version") echo "cargo 1.97.0"; exit ;;
   "locate-project --workspace --message-format plain") echo "${WORKSPACE:-$PWD}/Cargo.toml"; exit ;;
   "workspace dir") echo "${WORKSPACE:-$PWD}"; exit ;;
+  "update --workspace --locked") exit ;;
 esac
 echo "${0##*/} $*" >>calls
 case "${0##*/}" in
@@ -86,6 +87,64 @@ assert_fail "mise deps upgrade cargo --minimum-release-age 2098-01-01"
 assert "cat Cargo.lock" "package=[]"
 mise deps upgrade cargo --minimum-release-age 0s
 assert "cat Cargo.lock" "cargo"
+
+# cargo update can pick another locked version for a wide requirement without
+# updating anything. Cargo.lock stays as it was, with and without a release age.
+mkdir -p repoint/bin
+cat >repoint/bin/cargo <<'SH'
+#!/bin/sh
+case "$*" in
+  "--version") echo "cargo 1.97.0" ;;
+  "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
+  "update") sed "$UPDATE" Cargo.lock >new; cat new >"${CARGO_RESOLVER_LOCKFILE_PATH:-Cargo.lock}" ;;
+  "update --workspace --locked")
+    # Relative, as cargo refuses a path with braces in it.
+    [ "$CARGO_RESOLVER_LOCKFILE_PATH" = Cargo.lock ] || exit 1
+    grep -q '"windows-sys 0.61.2"' Cargo.lock || exit 1
+    [ -z "$STALE" ] || { echo "cannot update the lock file" >&2; exit 1; } ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x repoint/bin/cargo
+touch repoint/Cargo.toml
+cat >repoint/Cargo.lock <<'TOML'
+version = 4
+
+[[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.52.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+TOML
+cp repoint/Cargo.lock before.lock
+cp mise.toml repoint/
+export UPDATE='s/"windows-sys 0.61.2"/"windows-sys 0.52.0"/'
+assert_contains "mise --cd repoint deps upgrade cargo 2>&1" "cargo updated no package"
+assert_empty "cmp before.lock repoint/Cargo.lock"
+assert_contains "mise --cd repoint deps upgrade cargo --minimum-release-age 7d 2>&1" "cargo updated no package"
+assert_empty "cmp before.lock repoint/Cargo.lock"
+# Cargo is asked about the project's lockfile, wherever its config points.
+assert_contains "CARGO_RESOLVER_LOCKFILE_PATH=$PWD/elsewhere/Cargo.lock mise --cd repoint deps upgrade cargo --minimum-release-age 7d 2>&1" "cargo updated no package"
+assert_empty "cmp before.lock repoint/Cargo.lock"
+# Unless cargo says the project needs the new one.
+assert_not_contains "STALE=1 mise --cd repoint deps upgrade cargo 2>&1" "cannot update the lock file"
+assert_not_contains "cat repoint/Cargo.lock" '"windows-sys 0.61.2"'
+cp before.lock repoint/Cargo.lock
+export UPDATE='s/0\.3\.14/0.3.15/'
+mise --cd repoint deps upgrade cargo
+assert_contains "cat repoint/Cargo.lock" 'version = "0.3.15"'
 
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child

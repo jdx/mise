@@ -207,6 +207,7 @@ pub fn register() {
                 .describe_command)
         },
         mise_env_with_auto: || &crate::env::MISE_ENV_WITH_AUTO,
+        mise_env_for_child: crate::env::mise_env_for_child,
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)
         },

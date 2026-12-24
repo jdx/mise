@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# `origin set` takes `OWNER/REPO` for a GitHub repository, as `--adopt` does.
+require_cmd git
+
+# GitHub is stood in for by a local repository.
+origin="$PWD/setup.git"
+git init -q --bare -b main "$origin"
+git config --global url."file://$origin".insteadOf https://github.com/you/setup.git
+
+echo local >~/.native
+assert_succeed "mise dot track ~/.native"
+assert_succeed "mise dot origin set you/setup --sync manual --yes"
+assert_contains "mise dot origin" "https://github.com/you/setup.git (branch main)"
+
+# The full URL names the same connection.
+assert_succeed "mise dot origin set https://github.com/you/setup.git --sync fetch-only --yes"
+assert_contains "mise dot origin" "mode fetch-only"
+
+# Text that is neither a URL, a path, nor OWNER/REPO never reaches git.
+assert_fail "mise dot origin set github.com/you/setup --sync manual --yes" "expected a GitHub repository in OWNER/REPO form"
+assert_contains "mise dot origin" "https://github.com/you/setup.git (branch main)"
+
+# A relative path is saved as an absolute one, so syncing works from elsewhere.
+git init -q --bare -b main "$PWD/local.git"
+assert_succeed "mise dot origin set ./local.git --sync manual --yes"
+assert_contains "mise dot origin" "$PWD/local.git (branch main)"
+mkdir elsewhere
+assert_succeed "cd elsewhere && mise dot sync"
+
+# A connection saved with a relative path, as mise used to, is the same one
+# however that path is typed now.
+git init -q --bare -b main backups/setup
+assert_succeed "mise dot origin set ./backups/setup --sync manual --yes"
+assert_succeed "mise dot sync"
+# a copy taken now misses what is synced later
+git clone -q --bare backups/setup older.git
+echo more >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+sync_state="$(find "$HOME" -name sync.json)"
+save_relative() {
+  sed -i.bak "s|$PWD/backups/setup|backups/setup|" "$sync_state" ~/.config/mise/config.local.toml
+  assert_contains "cat '$sync_state'" '"backups/setup"'
+}
+save_relative
+assert_not_contains "mise dot origin set ./backups/setup --sync manual --yes 2>&1" "a different setup repository"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
+
+# `bootstrap --adopt` matches it too, and saves the absolute path.
+save_relative
+assert_succeed "mise bootstrap --adopt ./backups/setup --yes"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
+
+# What counts is the commit last synced, not one a later fetch brought in.
+history="$(dirname "$(find "$HOME" -name mise-sync-state.json)")"
+unsynced="$(GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b \
+  git -C "$history" commit-tree 'refs/remotes/origin/setup^{tree}' -p refs/remotes/origin/setup -m unsynced)"
+git -C "$history" update-ref refs/remotes/origin/setup "$unsynced"
+save_relative
+assert_not_contains "mise dot origin set ./backups/setup --sync manual --yes 2>&1" "a different setup repository"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch main)"
+
+# A renamed branch is followed when it is named.
+git -C backups/setup branch -m main renamed
+git -C backups/setup symbolic-ref HEAD refs/heads/renamed
+save_relative
+assert_fail "mise dot origin set ./backups/setup --sync manual --yes" "cannot confirm that"
+assert_succeed "mise dot origin set ./backups/setup --branch renamed --sync manual --yes"
+assert_contains "mise dot origin" "$PWD/backups/setup (branch renamed)"
+git -C backups/setup branch -m renamed main
+git -C backups/setup symbolic-ref HEAD refs/heads/main
+assert_succeed "mise dot origin set ./backups/setup --branch main --sync manual --yes"
+assert_succeed "mise dot sync"
+
+# The saved path says nothing about its directory: a repository found at it
+# from elsewhere that lacks the synced history is another one.
+save_relative
+mkdir -p other/backups
+cp -R older.git other/backups/setup
+assert_fail "cd other && mise bootstrap --adopt ./backups/setup --yes" "this machine is connected to backups/setup"
+assert_fail "cd other && mise dot origin set ./backups/setup --sync manual --yes" "cannot confirm that"
+assert_contains "cat '$sync_state'" '"backups/setup"'
+# Disconnecting first says it is meant to be another repository.
+assert_succeed "mise dot origin --remove"
+assert_contains "cd other && mise dot origin set ./backups/setup --sync manual --yes 2>&1" "a different setup repository"
+
+# A connection that has synced nothing cannot be confirmed either, so it keeps
+# the branch it follows.
+git init -q --bare -b main unsynced.git
+assert_succeed "mise dot origin --remove"
+assert_succeed "mise dot origin set ./unsynced.git --branch release --sync fetch-only --yes"
+sed -i.bak "s|$PWD/unsynced.git|unsynced.git|" "$sync_state" ~/.config/mise/config.local.toml
+assert_fail "mise dot origin set ./unsynced.git --sync fetch-only --yes" "cannot confirm that"
+assert_contains "cat '$sync_state'" '"release"'
+assert_succeed "mise dot origin --remove"
+
+# `~` is Git's home directory, whatever is below the current one.
+git init -q --bare -b main "$HOME/home.git"
+mkdir -p './~/home.git'
+assert_succeed "mise dot origin set '~/home.git' --sync manual --yes"
+assert_contains "mise dot origin" "~/home.git (branch main)"
+
+# A `:` after a `/` is part of a path, not a `host:path` address.
+git init -q --bare -b main "$PWD/re:po.git"
+assert_succeed "mise dot origin set ./re:po.git --sync manual --yes"
+assert_contains "mise dot origin" "$PWD/re:po.git (branch main)"
+assert_succeed "cd elsewhere && mise dot sync"

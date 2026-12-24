@@ -8,8 +8,13 @@ use crate::{env, file};
 use eyre::Result;
 
 /// Whether `path` is the running mise binary, including symlinks and hard links.
+#[cfg(unix)]
 pub(super) fn is_mise_binary(path: &Path) -> bool {
-    same_file::is_same_file(path, env::MISE_BIN.as_path()).unwrap_or(false)
+    is_same_binary(path, env::MISE_BIN.as_path())
+}
+
+fn is_same_binary(path: &Path, binary: &Path) -> bool {
+    same_file::is_same_file(path, binary).unwrap_or(false)
 }
 
 /// Internal commands must not re-enter mise through its dispatch directories or binary.
@@ -18,13 +23,44 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
 }
 
 fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    which_executable_skipping(bin, dirs, env::MISE_BIN.as_path())
+}
+
+fn which_executable_skipping(bin: &str, dirs: &[PathBuf], mise_bin: &Path) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
             .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
             .filter_map(|dir| std::path::absolute(dir.join(&name)).ok())
             .find(|candidate| {
-                candidate.is_file() && file::is_spawnable(candidate) && !is_mise_binary(candidate)
+                candidate.is_file()
+                    && file::is_spawnable(candidate)
+                    && !is_same_binary(candidate, mise_bin)
             })
+    })
+}
+
+/// The first `bin` on `dirs`, in directory order, that does not re-enter mise and is not in,
+/// or a link into, `destination`, the directory an install is writing.
+///
+/// Unlike [`which_non_pristine_executable_in`], a shim is told by the file as well as by its
+/// directory: shims can be in a shared directory, and can be scripts or copies.
+pub(super) fn which_outside_mise(
+    bin: &str,
+    dirs: &[PathBuf],
+    destination: &Path,
+) -> Option<PathBuf> {
+    let destination =
+        std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let destination = file::canonicalize_or_self(&destination);
+    let dirs = dirs
+        .iter()
+        .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
+        .filter(|dir| !file::canonicalize_or_self(dir).starts_with(&destination))
+        .filter_map(|dir| std::path::absolute(dir).ok());
+    which_in_dirs_where(dirs, bin, true, |candidate| {
+        !is_same_binary(candidate, env::MISE_BIN.as_path())
+            && !crate::shims::is_shim_file(candidate)
+            && !file::canonicalize_or_self(candidate).starts_with(&destination)
     })
 }
 
@@ -79,6 +115,20 @@ pub(super) fn which_in_dirs<I>(dirs: I, bin: &str, spawnable: bool) -> Option<Pa
 where
     I: IntoIterator<Item = PathBuf>,
 {
+    which_in_dirs_where(dirs, bin, spawnable, |_| true)
+}
+
+/// [`which_in_dirs`] for a caller that rejects some candidates, and so has to go on to the
+/// other names in the same directory.
+fn which_in_dirs_where<I>(
+    dirs: I,
+    bin: &str,
+    spawnable: bool,
+    accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
     let names = file::executable_names(bin);
     dirs.into_iter().find_map(|dir| {
         names.iter().map(|name| dir.join(name)).find(|candidate| {
@@ -90,6 +140,7 @@ where
                 } else {
                     file::is_executable(candidate)
                 }
+                && accept(candidate)
         })
     })
 }
@@ -180,6 +231,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn outside_lookup_skips_shim_files_and_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let program = |dir: &str, contents: &str| {
+            let dir = root.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pnpm");
+            fs::write(&path, contents).unwrap();
+            file::make_executable(&path).unwrap();
+            (dir, path)
+        };
+        // A shim script outside a directory named `shims`.
+        let (shared, _) = program("shared", "#!/bin/sh\n# mise generated shim\n");
+        let (destination, installed) = program("installs/pnpm/1/bin", "#!/bin/sh\n");
+        // A link into the destination from elsewhere.
+        let linked = root.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(installed, linked.join("pnpm")).unwrap();
+        let (first, expected) = program("first", "#!/bin/sh\n");
+        let (second, _) = program("second", "#!/bin/sh\n");
+        let dirs = vec![shared, destination, linked, first, second];
+        assert_eq!(
+            which_outside_mise("pnpm", &dirs, &root.path().join("installs/pnpm/1")),
+            Some(expected)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn outside_lookup_tries_the_next_extension_in_a_directory() {
+        let dir = tempfile::tempdir_in(env::MISE_BIN.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::hard_link(env::MISE_BIN.as_path(), outside.join("pnpm.exe")).unwrap();
+        fs::write(outside.join("pnpm.cmd"), "@echo off\r\n").unwrap();
+
+        assert_eq!(
+            which_outside_mise(
+                "pnpm",
+                std::slice::from_ref(&outside),
+                &dir.path().join("installs")
+            ),
+            Some(outside.join("pnpm.cmd"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn internal_lookup_skips_a_foreign_mise_shim() {
         let outer_shims = tempfile::tempdir().unwrap();
         let real_bin = tempfile::tempdir().unwrap();
@@ -207,23 +305,29 @@ mod tests {
 
     #[test]
     fn internal_lookup_skips_a_foreign_mise_hard_link() {
-        let dir = tempfile::tempdir_in(env::MISE_BIN.parent().unwrap()).unwrap();
+        // A stand-in for mise, not the running test binary: macOS checks a binary again
+        // after it gets a new hard link, which held up the start of every test that
+        // came next for more than their time limit.
+        let dir = tempfile::tempdir().unwrap();
+        let mise_bin = dir.path().join("mise-fixture");
+        fs::write(&mise_bin, "#!/bin/sh\n").unwrap();
+        file::make_executable(&mise_bin).unwrap();
         let outer_shims = dir.path().join("outer-shims");
         let real_bin = dir.path().join("real-bin");
         fs::create_dir_all(&outer_shims).unwrap();
         fs::create_dir_all(&real_bin).unwrap();
         let name = format!("sops{}", std::env::consts::EXE_SUFFIX);
-        fs::hard_link(env::MISE_BIN.as_path(), outer_shims.join(&name)).unwrap();
+        fs::hard_link(&mise_bin, outer_shims.join(&name)).unwrap();
         let sops = real_bin.join(&name);
         fs::write(&sops, "#!/bin/sh\n").unwrap();
         file::make_executable(&sops).unwrap();
 
         assert_eq!(
-            which_non_pristine_executable_in("sops", &[outer_shims.clone(), real_bin]),
+            which_executable_skipping("sops", &[outer_shims.clone(), real_bin], &mise_bin),
             Some(sops)
         );
         assert_eq!(
-            which_non_pristine_executable_in("sops", &[outer_shims]),
+            which_executable_skipping("sops", &[outer_shims], &mise_bin),
             None
         );
     }

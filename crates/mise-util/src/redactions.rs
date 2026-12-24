@@ -473,6 +473,46 @@ pub fn redact_output_in_arg(arg: &str) -> String {
     redact_output_with(&GLOBAL_REDACTOR.lock().unwrap(), arg, false)
 }
 
+/// [`redact_output`] for the output of another program, such as git, that prints
+/// a URL raw: a space or quote in it does not end it, so each line is also read
+/// as one URL, as in [`redact_output_in_arg`]. Registered secrets are matched in
+/// the whole text, so one that spans lines is found.
+pub fn redact_output_by_line(text: &str) -> String {
+    redact_output_by_line_with(&GLOBAL_REDACTOR.lock().unwrap(), text)
+}
+
+fn redact_output_by_line_with(redactor: &Redactor, text: &str) -> String {
+    let mut spans = redactor.match_spans(text.as_bytes());
+    // A delimiter inside a registered secret does not end the URL credential
+    // around it. The mask keeps the length, so offsets stay the same. The text
+    // as written is read too, for a URL that is itself part of a secret.
+    let mut masked = text.to_string();
+    for &(start, end) in &spans {
+        let secret = text[start..end].replace(
+            |c: char| {
+                c.is_ascii_whitespace()
+                    || c.is_ascii_control()
+                    || matches!(c, '&' | '#' | '/' | '?' | '"' | '\'')
+            },
+            "x",
+        );
+        masked.replace_range(start..end, &secret);
+    }
+    for text in [text, &masked] {
+        spans.extend(url_credential_spans(text, true));
+        let mut offset = 0;
+        for line in text.split(['\n', '\r']) {
+            spans.extend(
+                url_credential_spans(line, false)
+                    .into_iter()
+                    .map(|(start, end)| (offset + start, offset + end)),
+            );
+            offset += line.len() + 1;
+        }
+    }
+    replace_spans(text, spans)
+}
+
 fn redact_output_with(redactor: &Redactor, text: &str, whitespace_ends_url: bool) -> String {
     let mut spans = redactor.match_spans(text.as_bytes());
     spans.extend(url_credential_spans(text, whitespace_ends_url));
@@ -1064,6 +1104,60 @@ mod tests {
             redact_output_with(&Redactor::default(), "https://u:p@host/t?token=TOKEN", true),
             "https://[redacted]@host/t?token=[redacted]"
         );
+    }
+
+    #[test]
+    fn test_redact_output_by_line() {
+        let redact = |secret: &str, text: &str| {
+            redact_output_by_line_with(&Redactor::new([secret.to_string()]), text)
+        };
+        // A secret that spells the parameter's name does not hide its value,
+        // which a quote or space does not end.
+        for value in ["a\"TAIL", "a TAIL", "a' TAIL"] {
+            let out = redact(
+                "token",
+                &format!("one\r\nfatal: 'https://host/r?token={value}' bad\nlast"),
+            );
+            assert_eq!(
+                out,
+                "one\r\nfatal: 'https://host/r?[redacted]=[redacted]\nlast"
+            );
+        }
+        // A delimiter in a secret does not end the credential around it, also
+        // when another secret spells the parameter's name.
+        for delimiter in ["&", "#", "/", "?", " ", "\"", "\n"] {
+            let secret = format!("a{delimiter}b");
+            let redactor = Redactor::new([secret.clone(), "token".to_string()]);
+            for url in [
+                format!("https://host/r?token=x{secret}TAIL"),
+                format!("https://u:x{secret}TAIL@host/r"),
+            ] {
+                let out = redact_output_by_line_with(&redactor, &format!("bad {url}\nlast"));
+                assert!(!out.contains("TAIL"), "{url}: {out}");
+                assert!(out.starts_with("bad https://"), "{url}: {out}");
+                assert!(out.ends_with("\nlast"), "{url}: {out}");
+            }
+        }
+        // A line break ends a URL, so a later address does not hide the lines
+        // between. git refuses to run with a config key that holds one.
+        let none = Redactor::default();
+        let text = "no Username for 'https://host': prompts disabled\nfatal: me@host: denied";
+        assert_eq!(redact_output_by_line_with(&none, text), text);
+        // A credential that holds a URL is hidden whole, whatever its query.
+        for value in [
+            "abc://x?TAIL",
+            "abc://x?v=TAIL",
+            "abc://x?v=1?TAIL",
+            "abc://y@x?TAIL",
+        ] {
+            let out = redact_output_by_line_with(
+                &none,
+                &format!("bad 'https://host/r?token={value}&x=repo/': no"),
+            );
+            assert!(!out.contains("TAIL"), "{value}: {out}");
+        }
+        // A secret that spans lines.
+        assert_eq!(redact("two\nlines", "a two\nlines b"), "a [redacted] b");
     }
 
     #[test]

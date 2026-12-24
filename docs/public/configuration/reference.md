@@ -23,9 +23,9 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tasks
 
-- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (114 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
-- [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (19 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
-- [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (56 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
+- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (115 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
+- [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (20 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
+- [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (57 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
 - [`monorepo`](https://mise.jdx.dev/configuration/reference/monorepo.md): configuration for monorepo task discovery (16 keys). Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)
 - [`monorepo_root`](https://mise.jdx.dev/configuration/reference/monorepo_root.md): marks this config as a monorepo root for task path syntax. Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)
 
@@ -45,16 +45,16 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Project services
 
-- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (46 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
+- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (48 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
 - [`oci`](https://mise.jdx.dev/configuration/reference/oci.md): configuration for `mise oci build` (16 keys). Guide: [OCI images](https://mise.jdx.dev/dev-tools/mise-oci.html)
 - [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (39 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
 - [`daemon_groups`](https://mise.jdx.dev/configuration/reference/daemon_groups.md): Named groups of project daemons. Members are daemon names or other group names declared in the same project. (2 keys). Guide: [Daemon groups](https://mise.jdx.dev/daemons.html#groups)
-- [`daemons_settings`](https://mise.jdx.dev/configuration/reference/daemons_settings.md): Project-wide daemon options. (2 keys). Guide: [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.html#namespaces)
+- [`daemons_settings`](https://mise.jdx.dev/configuration/reference/daemons_settings.md): Project-wide daemon options. (3 keys). Guide: [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.html#namespaces)
 - [`daemon_providers`](https://mise.jdx.dev/configuration/reference/daemon_providers.md): Shared servers owned by the user. Only allowed in global configuration. (16 keys). Guide: [Share daemons across projects](https://mise.jdx.dev/daemons/sharing.html)
 
 ## Machine setup
 
-- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (631 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
+- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (634 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
 - [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md): dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target path or a logical name when every variant overrides the target; an omitted source for the latter resolves the relative key under dotfiles.root (31 keys). Guide: [Dotfiles](https://mise.jdx.dev/dotfiles.html)
 - [`dotfile_groups`](https://mise.jdx.dev/configuration/reference/dotfile_groups.md): named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise bootstrap` while [bootstrap] dotfile_groups selects them (or is unset) (36 keys). Guide: [Dotfile groups](https://mise.jdx.dev/dotfiles/groups.html)
 - [`history`](https://mise.jdx.dev/configuration/reference/history.md): dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html) (11 keys). Guide: [Dotfiles history](https://mise.jdx.dev/dotfiles/history.html)

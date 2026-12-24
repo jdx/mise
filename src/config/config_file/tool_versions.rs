@@ -519,15 +519,20 @@ impl Clone for ToolVersions {
 /// (`tool[opt=value]`) can run code (`postinstall`) or redirect requests
 /// (`api_url`), so either one makes the file unsafe to load from an untrusted
 /// directory. So does a `path:` version, which puts a directory of the
-/// repository on PATH without an install step. Plain `tool version` lines stay
-/// trust-free.
+/// repository on PATH without an install step, and a version that can name a
+/// commit nobody published (see [`super::tool_version_requires_trust`]). Plain
+/// `tool version` lines stay trust-free.
 fn body_requires_trust(body: &str) -> bool {
     contains_template_syntax(body)
         || body.lines().any(|line| {
             let line = line.split_once('#').map_or(line, |(line, _)| line);
             let mut tokens = line.split_whitespace();
-            tokens.next().is_some_and(super::tool_key_requires_trust)
-                || tokens.any(super::version_requires_trust)
+            tokens.next().is_some_and(|tool| {
+                // as `parse_lines` reads the name
+                let tool = tool.trim_end_matches(':');
+                super::tool_key_requires_trust(tool)
+                    || tokens.any(|version| super::tool_version_requires_trust(tool, version))
+            })
         })
 }
 
@@ -584,6 +589,12 @@ mod tests {
         assert!(!body_requires_trust("cargo:o/r tag:v1.0.0\n"));
         assert!(!body_requires_trust("cargo:o/r branch:main\n"));
         assert!(!body_requires_trust("node 20 refresh-1\n"));
+        // so does a plain version of a tool whose version is a git ref
+        assert!(body_requires_trust("pipx:psf/black refs/pull/1/head\n"));
+        assert!(body_requires_trust("npm:github:o/r v1 5a457dc2a9\n"));
+        assert!(body_requires_trust("pipx:psf/black: 5a457dc2a9\n"));
+        assert!(!body_requires_trust("pipx:psf/black 24.3.0\n"));
+        assert!(!body_requires_trust("node 20260901\n"));
     }
 
     /// The whole file is rendered as a template when it is loaded, so a version

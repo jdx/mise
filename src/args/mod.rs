@@ -1,3 +1,4 @@
+pub(crate) use backend_arg::env_backend_override;
 pub use backend_arg::{
     BackendArg, BackendResolution, plugin_overrides_registry, recorded_by_checksum_backend,
     same_backend_kind, split_bracketed_opts,

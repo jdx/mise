@@ -6,6 +6,7 @@ use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_tool_scope;
 use crate::toolset::env_cache::CachedEnv;
+use crate::toolset::{PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly};
 use eyre::{Result, eyre};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
@@ -62,10 +63,19 @@ impl TaskExecutor {
         } else {
             task.cf(config)
         };
-        let mut toolset = self
-            .context_builder
-            .build_toolset_for_task(config, task, task_cf, &tools)
-            .await?;
+        let project_tools_only = if task.global {
+            ProjectToolsOnly::Off
+        } else {
+            ProjectToolsOnly::FromConfig
+        };
+        let mut toolset = Box::pin(self.context_builder.build_toolset_for_task(
+            config,
+            task,
+            task_cf,
+            &tools,
+            project_tools_only,
+        ))
+        .await?;
         if task.enable_tools.is_some() {
             let task_aliases = Box::pin(
                 self.context_builder
@@ -87,12 +97,14 @@ impl TaskExecutor {
 
         let env_render_start = std::time::Instant::now();
         // extra_vars contains resolved vars from the task's config hierarchy.
-        let (mut env, task_env, extra_vars, mut env_remove, env_keys) = if let Some(task_cf) =
-            task_cf
+        let (mut env, task_env, extra_vars, mut env_remove, env_keys) = if task_cf.is_some()
+            || task.mise_env().is_some()
         {
-            self.context_builder
-                .resolve_task_env_with_config(config, task, task_cf, &toolset)
-                .await?
+            Box::pin(
+                self.context_builder
+                    .resolve_task_env_with_config(config, task, task_cf, &toolset),
+            )
+            .await?
         } else {
             let env_config = TaskContextBuilder::env_config(config, task).await?;
             let (env, task_env, env_remove, keys) = task.render_env(&env_config, &toolset).await?;
@@ -117,7 +129,11 @@ impl TaskExecutor {
                 "0".to_string(),
             );
         }
-        for (key, value) in crate::env::mise_env_for_child() {
+        let mise_env_vars = match task.environments() {
+            Some(envs) => envs.env_for_child(),
+            None => crate::env::mise_env_for_child(),
+        };
+        for (key, value) in mise_env_vars {
             Self::insert_env_excluded_from_nested_mise_diff(
                 &mut env,
                 &mut nested_mise_diff_exclude_keys,
@@ -149,6 +165,18 @@ impl TaskExecutor {
                     value,
                 );
             }
+        }
+        if toolset.project_tools_only {
+            Self::insert_env_excluded_from_nested_mise_diff(
+                &mut env,
+                &mut nested_mise_diff_exclude_keys,
+                PROJECT_TOOLS_ONLY_ENV,
+                "1".to_string(),
+            );
+        } else {
+            // a task without the option may be started by one with it
+            env.remove(PROJECT_TOOLS_ONLY_ENV);
+            env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
         }
         // The directory mise started in, before `--cd`/`MISE_CD` moved it.
         if let Some(cwd) = crate::env::original_cwd() {

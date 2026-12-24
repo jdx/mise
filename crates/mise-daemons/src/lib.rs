@@ -930,6 +930,14 @@ fn load_from(
         let resolved = settings_for(&settings, &root);
         let namespace = runtime::resolve_namespace(&root, Some(&resolved))?;
         if let Some(dir) = namespace_dir(&settings, &root, &namespace) {
+            // Projects registered under one namespace have one hostname label.
+            if settings_for(&settings, &dir).label != resolved.label {
+                bail!(
+                    "{} inherits its daemon namespace from {} but has another [daemons_settings] label; declare the label beside that namespace, or give this project its own namespace",
+                    root.display(),
+                    dir.display()
+                );
+            }
             set.namespace_dirs.insert(root.clone(), dir);
         }
         set.namespaces.insert(root, namespace);
@@ -4191,10 +4199,12 @@ mod tests {
         let mut merged = DaemonSettings {
             namespace: Some("entiredb".into()),
             namespace_per_worktree: Some(true),
+            ..Default::default()
         };
         merged.merge(DaemonSettings {
             namespace: None,
             namespace_per_worktree: Some(false),
+            ..Default::default()
         });
         assert_eq!(merged.namespace.as_deref(), Some("entiredb"));
         assert!(!merged.namespace_per_worktree());
@@ -4926,6 +4936,31 @@ three = ["two", "c"]
         ] {
             assert!(load_body(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn proxy_at_sign_takes_the_checkout_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let body = "[daemons_settings]\nnamespace = 'shop'\n\
+                    [daemons.web]\nrun = 'b'\nport = 3000\nproxy = '@'\n";
+        for (dir, host) in [
+            (&primary, "shop.localhost"),
+            (&linked, "shop-pr-42.shop.localhost"),
+        ] {
+            let set = load(&files(&[(dir.join("mise.toml").to_str().unwrap(), body)])).unwrap();
+            let web = &set.daemons["web"];
+            assert_eq!(web.host.as_deref(), Some(host));
+            assert_eq!(web.table["proxy"].as_str(), Some("@"));
+            assert!(web.exports["WEB_URL"].contains(host), "{:?}", web.exports);
+        }
+        // Only one daemon can take the address.
+        let set = load(&files(&[(
+            primary.join("mise.toml").to_str().unwrap(),
+            &format!("{body}[daemons.api]\nrun = 'a'\nport = 3001\nproxy = '@'\n"),
+        )]))
+        .unwrap();
+        assert!(set.daemons.values().all(|daemon| daemon.host.is_none()));
     }
 
     #[test]

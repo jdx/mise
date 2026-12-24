@@ -52,7 +52,7 @@ impl InteractiveConfig {
                         self.doc
                             .update_entry(vs.section_idx, vs.entry_idx, version.clone());
                         // Remember this specificity for future tools
-                        self.preferred_specificity = vs.selected;
+                        self.preferred_specificity = Self::version_to_specificity(&version);
                         self.mode = Mode::Navigate;
                     }
                 }

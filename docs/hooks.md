@@ -327,6 +327,7 @@ leaves it in place, so they are not detected.
 | Variable                         | Set for                                                     | Value                                                                       |
 | -------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `MISE_PROJECT_ROOT`              | All hooks and `watch_files`                                 | The project root                                                            |
+| `MISE_ENV`                       | Spawned `[hooks]` commands, task hooks, `watch_files`       | The active [environments](/configuration/environments.html), if any         |
 | `MISE_CONFIG_ROOT`               | `[hooks]`                                                   | The root of the config file that defines the hook                           |
 | `MISE_ORIGINAL_CWD`              | All hooks and `watch_files`                                 | The directory you were in when mise ran                                     |
 | `MISE_PREVIOUS_DIR`              | `enter`, `leave`, `cd`                                      | The directory before the change                                             |
@@ -335,6 +336,12 @@ leaves it in place, so they are not detected.
 | `MISE_WATCH_FILES_MODIFIED`      | `watch_files`                                               | The changed files, separated by `:`, with any `:` in a name escaped as `\:` |
 | `MISE_WATCH_FILES_GIT_REWRITTEN` | `watch_files`                                               | `1` when git rewrote all the changed files; unset otherwise                 |
 | `MISE_NO_HOOKS`                  | Spawned `[hooks]` commands, task hooks, `watch_files` tasks | `1`, so a `mise` command run from the hook does not run hooks again         |
+
+A `mise` command that a hook starts uses the same environments as the mise that
+ran the hook, including ones selected with `-E`. The same is true of a tool's own
+`postinstall`, `preuninstall` and `postuninstall` commands. A `MISE_ENV` set in
+the tool's [`install_env`](/dev-tools/tool-options.html) still applies to its
+`postinstall`.
 
 Global hooks get the active project's root as `MISE_PROJECT_ROOT`, or the global
 config root when no project is active, and the global config root as

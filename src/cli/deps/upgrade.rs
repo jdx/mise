@@ -1,5 +1,6 @@
 mod age;
 mod bump;
+mod cargo_lock;
 mod ci;
 mod custom;
 pub(in crate::cli) use custom::try_upgrade_hook;
@@ -404,6 +405,36 @@ impl ProjectLock {
         Ok(())
     }
 
+    /// The current Cargo.lock, if Cargo accepts it for the manifests as they are.
+    /// It is asked before the update, and `--locked` keeps it from writing.
+    ///
+    /// The answer is only about these contents: compare them with the lockfile
+    /// to keep, as something else can write the file meanwhile.
+    fn accepted_cargo_lock(
+        &self,
+        cmd: &DepsCommand,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<Option<String>> {
+        let contents = std::fs::read_to_string(&self.lockfile)?;
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let args = ["update", "--workspace", "--locked"];
+        // The user's config can send Cargo to another lockfile. The path is
+        // relative to `root` because Cargo refuses one with braces in it.
+        let mut cmd = cmd.clone();
+        cmd.env
+            .insert("CARGO_RESOLVER_LOCKFILE_PATH".into(), "Cargo.lock".into());
+        match probe(&cmd, env, remove, root, &args) {
+            Ok(output) if output.status.success() => return Ok(Some(contents)),
+            Ok(output) => debug!(
+                "Cargo.lock does not fit its manifests: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(err) => debug!("{err:#}"),
+        }
+        Ok(None)
+    }
+
     // A workspace member may still have a standalone lockfile. Running the
     // manager there would update a different file, outside the PR snapshot.
     fn workspace_command(
@@ -414,17 +445,7 @@ impl ProjectLock {
         let root = self.manifest.parent().expect("absolute manifest path");
         let mut cmd = self.command.clone();
         let query = |dir: &Path, args: &[&str]| -> Result<String> {
-            let mut probe = Command::new(&cmd.program);
-            for key in remove {
-                probe.env_remove(key);
-            }
-            let output = probe
-                .current_dir(dir)
-                .envs(env)
-                .envs(&cmd.env)
-                .args(args)
-                .output()
-                .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))?;
+            let output = probe(&cmd, env, remove, dir, args)?;
             if !output.status.success() {
                 bail!(
                     "{} {} failed: {}",
@@ -641,6 +662,27 @@ impl ProjectLock {
         }
         Ok(())
     }
+}
+
+/// Asks a package manager something, with its output captured.
+fn probe(
+    cmd: &DepsCommand,
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    dir: &Path,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let mut probe = Command::new(&cmd.program);
+    for key in remove {
+        probe.env_remove(key);
+    }
+    probe
+        .current_dir(dir)
+        .envs(env)
+        .envs(&cmd.env)
+        .args(args)
+        .output()
+        .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))
 }
 
 fn shared_workspace_lockfile(
@@ -1124,8 +1166,24 @@ pub(in crate::cli) async fn run_updates(
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {
-            let contents = lock.update_cargo(&cmd, cutoff, execute).await?;
+            let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
+            let contents = lock.update_cargo(&cmd, cutoff, accepted, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
+        } else if lock.provider == "cargo" {
+            let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
+            let original = std::fs::read_to_string(&lock.lockfile)?;
+            execute(&cmd)?;
+            let updated = std::fs::read_to_string(&lock.lockfile)?;
+            if accepted.as_ref() == Some(&original)
+                && cargo_lock::only_repoints(&original, &updated)
+            {
+                // Leave a lockfile that something else wrote meanwhile alone.
+                lock.check_files()?;
+                if std::fs::read_to_string(&lock.lockfile)? == updated {
+                    info!("cargo updated no package, keeping Cargo.lock as it was");
+                    crate::file::write_atomic(&lock.lockfile, &original)?;
+                }
+            }
         } else {
             execute(&cmd)?;
         }

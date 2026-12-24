@@ -46385,6 +46385,120 @@ packages:
                 src: granted
                 link: assumego
   - type: github_release
+    repo_owner: fxrdhan
+    repo_name: lez
+    description: A fast, modern replacement for ls, written in Rust — a maintained fork of eza
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.29.1"
+        asset: lez_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: semver("<= 0.24.1")
+        asset: lsr_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: lez
+            src: lsr
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              amd64: amd64
+              arm64: aarch64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+      - version_constraint: semver("<= 0.27.0")
+        asset: lez_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              amd64: amd64
+              arm64: aarch64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+      - version_constraint: semver("<= 0.28.1")
+        asset: lez_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            replacements:
+              arm64: arm64
+          - goos: darwin
+            replacements:
+              amd64: amd64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows
+      - version_constraint: semver("<= 0.29.0")
+        asset: lez_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            replacements:
+              arm64: arm64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin
+          - windows
+      - version_constraint: "true"
+        asset: lez_{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: g-plane
     repo_name: pnpm-shell-completion
     description: |
@@ -69068,6 +69182,22 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: kundan121
+    repo_name: minutelint
+    description: "Linter for GitHub Actions cost: finds workflow settings that waste CI minutes, fixes timeouts and concurrency, outputs SARIF, runs in pre-commit"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: minutelint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: http
     repo_owner: kunobi-ninja
     repo_name: kunobi
@@ -73154,19 +73284,6 @@ packages:
         overrides:
           - goos: windows
             format: zip
-  - type: github_release
-    repo_owner: mergestat
-    repo_name: mergestat-lite
-    description: Query git repositories with SQL. Generate reports, perform status checks, analyze codebases
-    rosetta2: true
-    asset: mergestat-{{.OS}}-{{.Arch}}.tar.gz
-    files:
-      - name: mergestat
-    supported_envs:
-      - darwin
-      - linux/amd64
-    replacements:
-      darwin: macos
   - type: github_release
     repo_owner: mesosphere
     repo_name: mindthegap
@@ -84202,6 +84319,70 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+  - type: github_release
+    repo_owner: patrickdevivo
+    repo_name: askgit
+    aliases:
+      - name: mergestat/mergestat-lite
+    description: Query local Git history with SQL
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.0.1"
+        no_asset: true
+      - version_constraint: Version == "v0.1.0"
+        asset: askgit-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: askgit
+            src: "{{.AssetWithoutExt}}"
+        rosetta2: true
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            asset: askgit-{{.OS}}-10.6-{{.Arch}}.{{.Format}}
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: semver("<= 0.4.0")
+        no_asset: true
+      - version_constraint: semver("<= 0.4.9")
+        asset: askgit-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        rosetta2: true
+        replacements:
+          darwin: macos
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: semver("<= 0.6.2")
+        asset: mergestat-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: mergestat
+        rosetta2: true
+        replacements:
+          darwin: macos
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: "true"
+        asset: askgit-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: pavius
     repo_name: impi
@@ -96435,6 +96616,22 @@ packages:
           type: github_release
           asset: "{{.Asset}}.intoto.jsonl"
   - type: github_release
+    repo_owner: slsa-framework
+    repo_name: verifier
+    description: SLSA Verifier
+    files:
+      - name: slsa-verifier
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: slsa-verifier-{{.Version}}-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
+  - type: github_release
     repo_owner: smallstep
     repo_name: certificates
     description: A private certificate authority (X.509 & SSH) & ACME server for secure automated certificate management, so you can use TLS everywhere & SSO for SSH
@@ -96909,6 +97106,43 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: snowops-oss
+    repo_name: snowopslabs
+    description: Learn platform engineering by breaking and fixing real Kubernetes clusters
+    files:
+      - name: labctl
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.13.0")
+        asset: labctl_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: labctl_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/snowops-oss/snowopslabs/\\.github/workflows/release\\.yaml@refs/(heads/main|tags/v.*)$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: snyk
     repo_name: cli
@@ -104918,6 +105152,22 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: tedilabs
+    repo_name: terrafin
+    description: A Go terminal UI for managing Terraform runs across projects and workspaces
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: terrafin_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: tedilabs
     repo_name: tfvault

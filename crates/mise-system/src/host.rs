@@ -150,6 +150,9 @@ pub struct Host {
     pub describe_command_setting: fn(&Path) -> Result<Option<String>>,
     /// Auto platform environments followed by the explicit `MISE_ENV` entries.
     pub mise_env_with_auto: fn() -> &'static [String],
+    /// The variables that give a command mise starts the active environments,
+    /// so that a `mise` among its descendants sees `-E` as well.
+    pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
     /// Verify a minisign signature made with mise's release key.
     pub verify_release_signature: fn(&[u8], &str) -> Result<()>,
     /// Parse a config file from disk.
@@ -241,6 +244,10 @@ pub fn describe_command_setting(path: &Path) -> Result<Option<String>> {
 
 pub fn mise_env_with_auto() -> &'static [String] {
     (host().mise_env_with_auto)()
+}
+
+pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
+    (host().mise_env_for_child)()
 }
 
 pub fn verify_release_signature(data: &[u8], signature: &str) -> Result<()> {

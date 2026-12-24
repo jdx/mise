@@ -1122,15 +1122,6 @@ impl Backend for AquaBackend {
                 })
         });
         let format = format.unwrap_or_else(|| ExtractionFormat::from_file_name(&filename));
-        // `dmg` and `pkg` unpack, but mise-versions has no list for them.
-        if matches!(format, ExtractionFormat::Raw)
-            && artifacts.first().is_some_and(|path| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                name.ends_with(".dmg") || name.ends_with(".pkg")
-            })
-        {
-            return vec![ExtractionFormat::from_file_name("tool.7z")];
-        }
         vec![format]
     }
 
@@ -4419,7 +4410,7 @@ impl AquaBackend {
 
     fn effective_extraction_format(pkg: &AquaPackage, format: &str) -> Result<ExtractionFormat> {
         let extraction_format = ExtractionFormat::from_ext(format);
-        if extraction_format.is_none() && !matches!(format, "" | "dmg" | "pkg") {
+        if extraction_format.is_none() && !format.is_empty() {
             bail!("unsupported aqua package format: {format}");
         }
         let extraction_format = extraction_format.unwrap_or(ExtractionFormat::Raw);
@@ -4512,10 +4503,13 @@ impl AquaBackend {
             }
             file::copy(tarball_path, first_bin_path)?;
             make_executable = true;
-        } else if format == "dmg" {
-            file::un_dmg(tarball_path, &install_path, extract_opts.pr)?;
-        } else if format == "pkg" {
-            file::un_pkg(tarball_path, &install_path)?;
+        } else if extraction_format.is_macos_package() {
+            file::extract_archive(
+                tarball_path,
+                &install_path,
+                extraction_format,
+                &extract_opts,
+            )?;
         } else if extraction_format.is_compressed_file() {
             file::decompress_file(tarball_path, first_bin_path, extraction_format)?;
             make_executable = true;
@@ -4551,7 +4545,7 @@ impl AquaBackend {
             Self::srcs_for_platform(pkg, v, &install_path, os().as_ref(), arch().as_ref())?;
         // A disk image or package keeps the links it ships, and the renames, links,
         // permissions and launchers below would follow one out of the install.
-        if matches!(format, "dmg" | "pkg") {
+        if extraction_format.is_macos_package() {
             ensure_layout_within(&install_path, &srcs)?;
         }
         if let Some(rename) = opts.rename_exe() {

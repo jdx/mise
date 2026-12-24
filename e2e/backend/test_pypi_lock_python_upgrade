@@ -54,11 +54,11 @@ export MISE_DATA_DIR="$HOME/graphless-data"
 rm -f "$MISE_CONFIG_DIR/mise.lock"
 rm -rf "$MISE_CONFIG_DIR/locks"
 mise install uv@0.12.10 python@3.12.11 python@3.12.12
-# An install without a graph derives uv's index from the registry URL, and the
-# fixture serves it at `/simple`. An exact version needs no version listing.
+# An install without a graph derives uv's index from the registry URL, so name the
+# fixture's simple index. An exact version needs no version listing.
 write_graphless_config() {
   write_config "$1"
-  sed -i.bak -e 's|/pypi/{}/json|/{}|' -e 's|"latest"|"1.0.0"|' "$MISE_CONFIG_DIR/config.toml"
+  sed -i.bak -e 's|/pypi/{}/json|/simple/{}/|' -e 's|"latest"|"1.0.0"|' "$MISE_CONFIG_DIR/config.toml"
 }
 write_graphless_config 3.12.11
 MISE_LOCKFILE=0 mise -C "$HOME" install

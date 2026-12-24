@@ -173,7 +173,10 @@ fn build_segments(
         };
         for alternative in expanded {
             let normalized = match prefix {
-                Some(prefix) => normalize_parts(root, task_cwd, prefix, &alternative),
+                Some(prefix) => {
+                    let normalized = normalize_parts(root, task_cwd, prefix, &alternative);
+                    anchor_include(prefix, &alternative, normalized)
+                }
                 None => alternative,
             };
             if let Err(e) = builder.add_line(None, &normalized)
@@ -352,6 +355,32 @@ pub(super) fn split_negation(pattern: &str) -> (Option<&'static str>, &str) {
     }
 }
 
+/// Keeps a source include that names one place pinned there once
+/// [`normalize_parts`] has made it relative to the matcher's root. Gitignore
+/// matches a pattern without a slash at any depth, so `../../go.mod` normalized
+/// to `go.mod` needs a leading slash, while a bare `go.mod` keeps matching at
+/// any depth. Exclusions are left alone: `!*.log` in an input group arrives as
+/// an absolute path and has to keep excluding at any depth. Outputs do not go
+/// through here: artifact caches and remote tasks rely on the files they select.
+fn anchor_include(prefix: &str, body: &str, normalized: String) -> String {
+    if prefix.is_empty() && names_one_place(body) && !normalized.contains('/') {
+        format!("/{normalized}")
+    } else {
+        normalized
+    }
+}
+
+/// Whether an include written as `body` names one place, not a name to match at
+/// any depth: it has a directory part. The `./` that [`expand_upstream_sources`]
+/// puts before a leading `!` or `#` does not count.
+///
+/// [`expand_upstream_sources`]: crate::task::upstream_sources
+pub(crate) fn names_one_place(body: &str) -> bool {
+    Path::new(body).components().nth(1).is_some()
+        && !body.starts_with("./!")
+        && !body.starts_with("./#")
+}
+
 /// [`normalize_pattern`] for an entry already split into its negation
 /// `prefix` and `body`. A `body` starting with `!` names a file, so it is
 /// escaped as `\!` wherever it ends up in the result.
@@ -393,7 +422,7 @@ pub(super) fn normalize_parts(
     let rel_str = if rel_str.starts_with(['!', '#']) {
         format!("\\{rel_str}")
     } else {
-        rel_str.to_string()
+        rel_str
     };
     format!("{prefix}{rel_str}")
 }
@@ -756,6 +785,30 @@ mod tests {
             &matcher,
             Path::new("/workspace/lib/worker/../shared/util.go")
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matcher_root_file_named_by_a_path_does_not_match_nested_files() {
+        let root = Path::new("/ws");
+        let task_cwd = Path::new("/ws/b");
+        for source in ["../shared.txt", "/ws/shared.txt", "{../shared.txt,src/**}"] {
+            let matcher = build_source_matcher(root, task_cwd, &[source.to_string()]);
+            assert!(is_source(&matcher, Path::new("/ws/shared.txt")), "{source}");
+            assert!(
+                !is_source(&matcher, Path::new("/ws/a/shared.txt")),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matcher_rooted_bare_exclusion_still_matches_at_any_depth() {
+        let root = Path::new("/ws");
+        let sources = vec!["src/**".to_string(), "!/ws/*.log".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        assert!(!is_source(&matcher, Path::new("/ws/src/debug.log")));
     }
 
     #[test]

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# A `mise` started by a hook command sees the environments selected with `-E`.
+
+cat <<'EOF' >mise.toml
+[env]
+DEVICE_IP = "192.0.2.7"
+
+[bootstrap.hooks]
+pre-packages = 'echo "bootstrap $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out'
+
+[hooks]
+preinstall = 'echo "preinstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out'
+postinstall = [
+  'echo "postinstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out',
+  { task = "probe" },
+]
+enter = 'echo "enter $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out'
+
+[[watch_files]]
+patterns = ["watched"]
+run = 'echo "watch_files $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out'
+
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'echo "tool-postinstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>"$MISE_PROJECT_ROOT/out"'
+preuninstall = 'echo "tool-preuninstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>"$MISE_PROJECT_ROOT/out"'
+
+[tasks.probe]
+run = 'echo "task-hook $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>out'
+EOF
+cat <<'EOF' >mise.phone.toml
+[env]
+DEVICE_IP = "192.0.2.8"
+EOF
+touch watched
+
+assert_succeed "mise -E phone bootstrap --yes --only packages"
+assert "cat out" "bootstrap phone 192.0.2.8"
+
+rm out
+assert_succeed "mise -E phone install"
+assert_contains "cat out" "preinstall phone 192.0.2.8"
+assert_contains "cat out" "tool-postinstall phone 192.0.2.8"
+assert_contains "cat out" "postinstall phone 192.0.2.8"
+assert_contains "cat out" "task-hook phone 192.0.2.8"
+
+rm out
+assert_succeed "mise -E phone uninstall dummy@1.0.0"
+assert "cat out" "tool-preuninstall phone 192.0.2.8"
+
+rm out
+assert_succeed "mise -E phone hook-env -s bash --force"
+assert_contains "cat out" "enter phone 192.0.2.8"
+
+# the watched file has to change after a hook-env has recorded it
+eval "$(mise -E phone hook-env -s bash --force)"
+rm -f out
+sleep 1
+echo changed >watched
+assert_succeed "mise -E phone hook-env -s bash"
+assert_contains "cat out" "watch_files phone 192.0.2.8"
+
+# `on_change` commands run like bootstrap hooks
+rm -f out
+cat <<EOF >>mise.toml
+
+[bootstrap.files."$PWD/managed"]
+content = "x"
+on_change = 'echo "on_change \$MISE_ENV \$(mise env --json | jq -r .DEVICE_IP)" >>"$PWD/out"'
+EOF
+assert_succeed "mise -E phone bootstrap --yes --only files"
+assert "cat out" "on_change phone 192.0.2.8"
+
+# `[env]` cannot replace the selection in a tool's `postinstall`. `install_env`
+# can, as it is set for that tool.
+rm -f out
+cat <<'EOF2' >mise.toml
+[env]
+DEVICE_IP = "192.0.2.7"
+MISE_ENV = "elsewhere"
+
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'echo "tool-postinstall $MISE_ENV $(mise env --json | jq -r .DEVICE_IP)" >>"$MISE_PROJECT_ROOT/out"'
+EOF2
+assert_succeed "mise -E phone install --force"
+assert "cat out" "tool-postinstall phone 192.0.2.8"
+
+rm out
+echo 'install_env = { MISE_ENV = "explicit" }' >>mise.toml
+assert_succeed "mise -E phone install --force"
+assert "cat out" "tool-postinstall explicit 192.0.2.7"

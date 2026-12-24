@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+# A write to a pipe of more than 4 KiB is not atomic, so mise has to keep its own
+# lines about other tasks (`[b:1] $ true`) out of a long line it is still writing.
+
+cat <<'TOML' >mise.toml
+[tasks.a]
+run = '''
+line=$(head -c 200000 /dev/zero | tr '\0' x)
+for _ in $(seq 1 20); do echo "$line"; done
+'''
+TOML
+for i in $(seq 1 40); do
+  printf '[tasks."b:%s"]\nrun = "true"\n' "$i" >>mise.toml
+done
+
+mise run --jobs 4 --output prefix a ::: 'b:*' 2>&1 | cat >out
+
+# Every line but the long ones is short, and every long one is whole.
+assert "awk 'length > 1000 { print length, substr(\$0, 1, 5) }' out | sort | uniq -c | sed 's/^ *//'" "20 200004 [a] x"
+assert "grep -c 'Finished in' out" "42"

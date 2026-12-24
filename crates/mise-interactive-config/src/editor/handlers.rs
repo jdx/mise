@@ -11,7 +11,6 @@ use super::{ConfigResult, InteractiveConfig};
 use crate::cursor::{AddButtonKind, CursorTarget};
 use crate::document::EntryValue;
 use crate::inline_edit::InlineEdit;
-use crate::providers::version_variants;
 use crate::render::{BooleanSelectState, Mode, PickerKind, VersionSelectState};
 
 impl InteractiveConfig {

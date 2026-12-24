@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -41,6 +41,16 @@ fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `path` is a `node_modules/.bin` of the package `cwd` is in: what a package
+/// manager adds for the lifecycle scripts it runs while installing a tool. (#16946)
+fn is_own_package_bin(path: &Path, cwd: &Path) -> bool {
+    path.ends_with("node_modules/.bin")
+        && path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|root| cwd.starts_with(root))
+}
+
 /// The part of `Toolset::env_with_path`'s PATH that does not depend on any tool:
 /// the `_.path` entries and the inherited PATH. For looking up a command before
 /// tools are installed, without running anything that may expect them.
@@ -56,9 +66,30 @@ pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
 }
 
 impl Toolset {
+    /// The inherited PATH the toolset's own entries go in front of. A project-only toolset
+    /// takes every install dir out of it: one kept from a saved environment would still offer
+    /// a tool the project does not declare.
+    fn inherited_path(&self) -> Vec<PathBuf> {
+        let mut path = pristine_path_without_install_dirs();
+        if self.project_tools_only {
+            let install_dirs = crate::path_env::mise_install_dirs();
+            let cwd = env::current_dir().ok();
+            path.retain(|p| {
+                !crate::path_env::is_mise_install_path(p, &install_dirs)
+                    || cwd.as_deref().is_some_and(|cwd| is_own_package_bin(p, cwd))
+            });
+        }
+        path
+    }
+
     /// A flake layer depends on a capture the env cache does not key on.
     fn env_cache_enabled(&self) -> bool {
         CachedEnv::is_enabled() && self.flake.is_none()
+    }
+
+    /// The cache key does not tell directories apart, so a view's env is never cached.
+    fn env_cache_enabled_for(&self, config: &Config) -> bool {
+        self.env_cache_enabled() && !config.is_dir_view()
     }
 
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
@@ -74,7 +105,7 @@ impl Toolset {
     /// already puts tool paths ahead of it, and a shared directory such as
     /// `~/.local/bin` must not be reordered.
     fn child_path_env(&self, paths: impl IntoIterator<Item = PathBuf>) -> PathEnv {
-        let mut pristine = pristine_path_without_install_dirs();
+        let mut pristine = self.inherited_path();
         let mut shim_farms = Vec::new();
         let mut shim_boundary = None;
         let mut inserted_farms = Vec::new();
@@ -142,7 +173,7 @@ impl Toolset {
         path_env
     }
 
-    fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
+    pub(crate) fn child_path(&self, paths: impl IntoIterator<Item = PathBuf>) -> String {
         self.child_path_env(paths).to_string()
     }
 
@@ -182,7 +213,7 @@ impl Toolset {
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
         let (mise_env, env_remove) = self.env_with_path_and_removals(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
-        let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut env = config.base_env();
         for key in &env_remove {
             env.remove(key);
         }
@@ -356,7 +387,7 @@ impl Toolset {
         // The inherited PATH goes through `from_iter`, which keeps it behind the directories added
         // below; only the command-wrapper directory is dropped from every source.
         let mut path_env = PathEnv::from_iter(
-            pristine_path_without_install_dirs()
+            self.inherited_path()
                 .into_iter()
                 .filter(|p| !file::is_command_wrapper_dir(p)),
         );
@@ -396,7 +427,7 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
@@ -423,7 +454,7 @@ impl Toolset {
 
         // Save to cache if enabled and no uncacheable directives
         // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -453,13 +484,13 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
-        if self.env_cache_enabled()
+        if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment with split paths");
             let mut env = cached.env;
             // Reconstruct PATH from cached paths
-            let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+            let mut path_env = PathEnv::from_iter(self.inherited_path());
             for p in cached.user_paths.iter().chain(cached.tool_paths.iter()) {
                 path_env.add(p.clone());
             }
@@ -475,21 +506,31 @@ impl Toolset {
             });
         }
 
-        // Compute fresh
+        Ok(Box::pin(self.env_split_with_tool_assignments(config))
+            .await?
+            .0)
+    }
+
+    /// `env_with_path_and_split` computed fresh, which can also name what the `tools = true`
+    /// directives assigned, whatever the values. The env cache does not keep those names.
+    pub(crate) async fn env_split_with_tool_assignments(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(SplitEnv, BTreeSet<String>)> {
         let (mut env, env_results) = self.final_env(config).await?;
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
             .await?;
 
         // Build PATH
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
         for p in user_paths.iter().chain(tool_paths.iter()) {
             path_env.add(p.clone());
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
         // Save to cache if enabled and no uncacheable directives
-        if self.env_cache_enabled() {
+        if self.env_cache_enabled_for(config) {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -507,14 +548,16 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok(SplitEnv {
+        let assigned = env_results.env.keys().cloned().collect();
+        let split = SplitEnv {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
             watch_files: env_results.watch_files,
-        })
+        };
+        Ok((split, assigned))
     }
 
     /// Try to load environment from cache (returns full CachedEnv)
@@ -617,6 +660,7 @@ impl Toolset {
             .iter()
             .flat_map(|(p, cf)| std::iter::once(p.clone()).chain(cf.included_paths()))
             .chain(config.referenced_config_paths())
+            .chain(config.daemon_label_paths())
             .map(|p| {
                 let mtime = get_file_mtime(&p).unwrap_or(0);
                 (p, mtime)
@@ -668,10 +712,16 @@ impl Toolset {
             "env hook trust".to_string(),
             format!("{cwd_trust} {hook_root:?}"),
         );
+        // A project-only toolset filters the inherited PATH even when it selects the same
+        // tools, and `_.path` entries made from that PATH are cached.
+        let project_tools_only = self
+            .project_tools_only
+            .then(|| ("project tools only".to_string(), String::new()));
         let tool_versions: Vec<(String, String)> = tool_versions
             .into_iter()
             .chain(project_trust)
             .chain([hook_trust])
+            .chain(project_tools_only)
             .collect();
 
         // Get settings hash
@@ -811,12 +861,12 @@ impl Toolset {
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
         let (mut env, add_paths) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
-        let mut tera_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        let mut tera_env = config.base_env();
         for key in &non_tool_env.env_remove {
             tera_env.remove(key);
         }
         tera_env.extend(env.clone());
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
             path_env.add(p);
@@ -971,5 +1021,24 @@ impl Toolset {
             .into_iter()
             .map(|(k, (v, _))| (k, v))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_package_being_installed_keeps_its_bins() {
+        let bins = Path::new("/installs/npm-a/1/node_modules/.bin");
+        assert!(is_own_package_bin(
+            bins,
+            Path::new("/installs/npm-a/1/node_modules/dep")
+        ));
+        assert!(!is_own_package_bin(bins, Path::new("/project")));
+        assert!(!is_own_package_bin(
+            Path::new("/installs/tiny/1/bin"),
+            Path::new("/installs/tiny/1")
+        ));
     }
 }

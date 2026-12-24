@@ -633,7 +633,11 @@ exec "$MISE_BIN" tool-stub "$0" "$@"
         let checksum = self.checksum_algorithm.checksum(&bytes);
 
         // Detect binary path if this is an archive
-        let bin_path = if ExtractionFormat::from_file_name(&filename).is_archive() {
+        let format = ExtractionFormat::from_file_name(&filename);
+        // Stubs for macOS downloads can be generated anywhere, but only macOS
+        // can look inside a `.dmg` or `.pkg`.
+        let can_unpack = cfg!(target_os = "macos") || !format.is_macos_package();
+        let bin_path = if format.is_archive() && can_unpack {
             // Update progress message for extraction and reuse the same progress reporter
             pr.set_message(format!("extract {filename}"));
             match self

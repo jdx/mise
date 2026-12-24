@@ -423,11 +423,11 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
     // `basename` is the upstream file name — the cache entry's own name
     // carries a checksum prefix that must not leak into the build tree
     let format = ExtractionFormat::detect(archive, basename)?;
-    if format.is_archive() {
+    if format.is_archive() && !format.is_macos_package() {
         mise_util::file::extract_archive(archive, &stage, format, &ExtractOptions::default())
             .wrap_err_with(|| format!("failed to extract {}", archive.display()))?;
     } else {
-        // a bare file (script, single binary): stage it as-is
+        // a bare file (script, single binary, installer): stage it as-is
         mise_util::file::copy(archive, stage.join(basename))?;
     }
     let entries: Vec<PathBuf> = mise_util::file::ls(&stage)?.into_iter().collect();

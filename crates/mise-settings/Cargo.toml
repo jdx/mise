@@ -11,7 +11,7 @@ include = ["src/**/*", "build.rs", "settings.toml"]
 confique = { version = "0.5", default-features = false }
 eyre = "0.6"
 indexmap = { version = "2", features = ["serde"] }
-itertools = "0.15"
+itertools = "0.16"
 log = "0.4"
 mise-cache-core = { path = "../mise-cache-core", version = "0.1", default-features = false }
 mise-config = { path = "../mise-config", version = "0.1" }

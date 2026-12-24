@@ -42,9 +42,10 @@ impl ProjectLock {
         &self,
         cmd: &DepsCommand,
         cutoff: Timestamp,
+        accepted: Option<String>,
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<String> {
-        self.resolve_cargo(cmd, cutoff, execute, crates_io_versions)
+        self.resolve_cargo(cmd, cutoff, accepted, execute, crates_io_versions)
             .await
     }
 
@@ -52,6 +53,7 @@ impl ProjectLock {
         &self,
         cmd: &DepsCommand,
         cutoff: Timestamp,
+        accepted: Option<String>,
         execute: impl Fn(&DepsCommand) -> Result<()>,
         lookup: impl AsyncFn(&str) -> Result<Vec<VersionInfo>>,
     ) -> Result<String> {
@@ -160,6 +162,14 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
+                let contents = if accepted.as_ref() == Some(&original)
+                    && super::cargo_lock::only_repoints(&original, &contents)
+                {
+                    info!("cargo updated no package, keeping Cargo.lock as it was");
+                    original.clone()
+                } else {
+                    contents
+                };
                 if contents != original
                     && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
                 {
@@ -305,7 +315,7 @@ mod tests {
             Ok(())
         };
         let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
-        lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+        lock.resolve_cargo(&lock.command, cutoff, None, execute, async |_| {
             Ok([("1.0.0", "2025"), ("1.0.2", "2027")]
                 .map(|(version, year)| VersionInfo {
                     version: version.into(),
@@ -320,6 +330,43 @@ mod tests {
             std::fs::read_to_string(&lock.lockfile).unwrap(),
             entry("1.0.0")
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_lockfile_when_cargo_updates_no_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |dependency: &str| {
+            let source = "source='registry+https://github.com/rust-lang/crates.io-index'";
+            format!(
+                "[[package]]\nname='a'\nversion='1.0.0'\n{source}\ndependencies=['b {dependency}']\n\
+                 [[package]]\nname='b'\nversion='1.0.0'\n{source}\n\
+                 [[package]]\nname='b'\nversion='2.0.0'\n{source}\n"
+            )
+        };
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, entry("2.0.0")).unwrap();
+        let execute = |cmd: &DepsCommand| {
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry("1.0.0"))?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        // Cargo has to have accepted the very lockfile that is kept.
+        for (accepted, expected) in [
+            (Some(entry("2.0.0")), "2.0.0"),
+            (Some(entry("3.0.0")), "1.0.0"),
+            (None, "1.0.0"),
+        ] {
+            std::fs::write(&lock.lockfile, entry("2.0.0")).unwrap();
+            let lookup = async |_: &str| panic!("no package is new");
+            let contents = lock
+                .resolve_cargo(&lock.command, cutoff, accepted, execute, lookup)
+                .await
+                .unwrap();
+            // The pull request is checked against the contents this returns.
+            assert_eq!(contents, entry(expected));
+            assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), contents);
+        }
     }
 
     #[tokio::test]
@@ -351,7 +398,7 @@ mod tests {
             Ok(())
         };
         let result = lock
-            .resolve_cargo(&lock.command, cutoff, execute, async |name: &str| {
+            .resolve_cargo(&lock.command, cutoff, None, execute, async |name: &str| {
                 if name == "other" {
                     bail!("second lookup failed")
                 }
@@ -374,7 +421,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
         {
-            let pending = lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+            let pending = lock.resolve_cargo(&lock.command, cutoff, None, execute, async |_| {
                 std::future::pending().await
             });
             tokio::pin!(pending);

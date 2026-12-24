@@ -175,7 +175,7 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
     )?;
     let flake_lock = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
     fs::write(checkout.join("flake.lock"), flake_lock)?;
-    let project = Project::discover(&checkout, true, |_| Ok(()))?;
+    let project = Project::discover(&checkout, true, |_, _| Ok(()))?;
     let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
     let inputs = snapshot.fetch(no_fetch)?;
     let resolved = snapshot.resolve_installable(&inputs, system, Installable::DevShell(None))?;
@@ -529,7 +529,7 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         checkout.join("flake.lock"),
         r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
     )?;
-    let project = Project::discover(&checkout, true, |_| Ok(()))?;
+    let project = Project::discover(&checkout, true, |_, _| Ok(()))?;
     let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
     let inputs = snapshot.fetch(no_fetch)?;
     let mut resolved =

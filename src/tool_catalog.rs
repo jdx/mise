@@ -3,20 +3,24 @@ use std::path::Path;
 use futures_util::{StreamExt, future, stream};
 use itertools::Itertools;
 
+use crate::args::{BackendArg, split_bracketed_opts};
 use crate::backend::backend_type::BackendType;
-use crate::backend::{cargo, dotnet, gem, npm_registry};
+use crate::backend::is_disabled_backend_type;
+use crate::backend::{cargo, conda, dotnet, gem, npm_registry};
 use crate::cache::CacheManagerBuilder;
-use crate::config::{Settings, SettingsExt};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::plugins::PluginType;
 use crate::plugins::vfox_plugin::VfoxPlugin;
 use crate::registry::{REGISTRY, RegistryTool, tool_enabled};
-use crate::toolset::install_state;
+use crate::toolset::{install_state, tool_enabled_for_backend_in};
 use crate::{dirs, timeout};
+use mise_util::redactions::redact_url_credentials;
 
 const BACKEND_CATALOG_CONCURRENCY: usize = 8;
 /// Built-in backends whose package registry has a search API.
 const PACKAGE_REGISTRY_BACKENDS: &[BackendType] = &[
     BackendType::Cargo,
+    BackendType::Conda,
     BackendType::Dotnet,
     BackendType::Gem,
     BackendType::Npm,
@@ -140,6 +144,91 @@ pub async fn search(query: &str) -> Vec<ToolCatalogEntry> {
         .collect()
 }
 
+/// Puts the tools `[tool_alias]` gives a backend, e.g. `nvtop = "conda:nvtop"`,
+/// ahead of `catalog`, in place of the registry tools whose names they take over.
+/// An alias that cannot be used is left out, but still hides the registry tool:
+/// that name installs what the alias says.
+pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalogEntry> {
+    let config = match Config::get().await {
+        Ok(config) => config,
+        Err(err) => {
+            warn!("not searching [tool_alias]: {err:#}");
+            return catalog;
+        }
+    };
+    catalog.retain(|tool| config.aliased_backend(&tool.id).is_none());
+    let settings = Settings::get();
+    let enable_tools = settings.enable_tools();
+    let disable_tools = settings.disable_tools();
+    config
+        .all_aliases
+        .iter()
+        .filter_map(|(short, alias)| {
+            let backend = alias.backend.as_deref()?;
+            if short.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                debug!("ignoring invalid tool alias name: {short:?}");
+                return None;
+            }
+            let backend = split_bracketed_opts(backend).map_or(backend, |(name, _)| name);
+            let ba = BackendArg::from(short.as_str());
+            // The same lookup an install makes, so an alias shows up only if it can be used
+            let usable = ba
+                .backend()
+                .is_ok_and(|backend| !is_disabled_backend_type(&backend.get_type()));
+            let enabled = tool_enabled_for_backend_in(
+                Some(&config),
+                enable_tools.as_ref(),
+                &disable_tools,
+                &ba,
+            );
+            (usable && enabled).then(|| ToolCatalogEntry {
+                id: short.clone(),
+                name: short.clone(),
+                description: Some(single_line(&format!(
+                    "Alias for {}",
+                    redact_url_credentials(backend)
+                ))),
+                source: ToolCatalogSource::Backend,
+            })
+        })
+        .sorted_by(|a, b| a.id.cmp(&b.id))
+        .chain(catalog)
+        .collect()
+}
+
+/// The backends whose package registry `search_package_registry` can search with
+/// the current settings.
+pub fn searchable_package_registries() -> Vec<String> {
+    PACKAGE_REGISTRY_BACKENDS
+        .iter()
+        .map(ToString::to_string)
+        .filter(|backend| can_search_registry(backend))
+        .collect()
+}
+
+/// Whether `backend` is a usable built-in backend that no search covers, so a
+/// `backend:query` search can find nothing. aqua is always searched, and a
+/// backend plugin has its own catalog.
+pub fn has_no_search(backend: &str) -> bool {
+    !matches!(
+        BackendType::guess(backend),
+        BackendType::Aqua | BackendType::VfoxBackend(_) | BackendType::Unknown
+    ) && !can_search_registry(backend)
+        && !Settings::get().offline()
+        && crate::backend::is_backend_name_allowed(backend)
+}
+
+fn can_search_registry(backend: &str) -> bool {
+    let settings = Settings::get();
+    let backend_type = BackendType::guess(backend);
+    PACKAGE_REGISTRY_BACKENDS.contains(&backend_type)
+        && !settings.offline()
+        && crate::backend::is_backend_name_allowed(backend)
+        && (!backend_type.is_experimental() || settings.experimental)
+        // crates.io results would not be installable from another registry
+        && !(backend_type == BackendType::Cargo && settings.cargo.registry_name.is_some())
+}
+
 /// Searches built-in backends' package registries. A `backend:query` search,
 /// e.g. `npm:prettier`, searches that backend's registry. An unprefixed query
 /// searches every registry when `all` is set and none otherwise, so plain
@@ -171,14 +260,7 @@ async fn search_backend_registry(
 ) -> Vec<ToolCatalogEntry> {
     let settings = Settings::get();
     let backend_type = BackendType::guess(backend);
-    if query.is_empty()
-        || !PACKAGE_REGISTRY_BACKENDS.contains(&backend_type)
-        || settings.offline()
-        || !crate::backend::is_backend_name_allowed(backend)
-        || (backend_type.is_experimental() && !settings.experimental)
-        // crates.io results would not be installable from another registry
-        || (backend_type == BackendType::Cargo && settings.cargo.registry_name.is_some())
-    {
+    if query.is_empty() || !can_search_registry(backend) {
         return vec![];
     }
     // Results depend on which registry is configured, not just the query
@@ -186,6 +268,7 @@ async fn search_backend_registry(
         BackendType::Npm => npm_registry::search_registry(query)
             .await
             .unwrap_or_default(),
+        BackendType::Conda => conda::search_registry().unwrap_or_default(),
         BackendType::Dotnet => settings.dotnet.registry_url.clone(),
         _ => String::new(),
     };
@@ -204,6 +287,7 @@ async fn search_backend_registry(
                 || async {
                     match backend_type {
                         BackendType::Cargo => cargo::search_tools(query, SEARCH_LIMIT).await,
+                        BackendType::Conda => conda::search_tools(query, SEARCH_LIMIT).await,
                         BackendType::Dotnet => dotnet::search_tools(query, SEARCH_LIMIT).await,
                         BackendType::Gem => gem::search_tools(query, SEARCH_LIMIT).await,
                         BackendType::Npm => npm_registry::search_tools(query, SEARCH_LIMIT).await,
@@ -223,6 +307,16 @@ async fn search_backend_registry(
         }
     };
     backend_entries(backend, tools).collect()
+}
+
+/// `text` as one line without control characters. Registry descriptions can span
+/// several lines, which would break table rows and completion output, and they
+/// and a project's aliases are written by others, so control characters could
+/// inject terminal escape sequences.
+fn single_line(text: &str) -> String {
+    text.split_whitespace()
+        .join(" ")
+        .replace(char::is_control, "")
 }
 
 fn backend_entries(
@@ -245,17 +339,9 @@ fn backend_entries(
         Some(ToolCatalogEntry {
             id,
             name: name.to_string(),
-            // Registry descriptions can span several lines, which would break
-            // table rows and completion output, and are publisher-controlled, so
-            // control characters could inject terminal escape sequences.
             description: tool
                 .description
-                .map(|description| {
-                    description
-                        .split_whitespace()
-                        .join(" ")
-                        .replace(char::is_control, "")
-                })
+                .map(|description| single_line(&description))
                 .filter(|description| !description.is_empty()),
             source: ToolCatalogSource::Backend,
         })
@@ -415,6 +501,7 @@ mod tests {
             );
         }
         assert!(search_package_registry("npm:", true).await.is_empty());
+        assert!(search_package_registry("conda:", true).await.is_empty());
     }
 
     #[test]

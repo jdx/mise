@@ -15,11 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
 use crate::cmd::CmdLineRunner;
-use crate::config::config_file::{config_requires_trust, config_root, is_path_trusted};
+use crate::config::config_file::{config_root, is_path_trusted};
 use crate::config::env_directive::ToolsFilter;
 use crate::config::{
     Config, ConfigMap, Settings, SettingsExt, global_config_path, insert_config_file_template_vars,
-    is_global_config,
 };
 use crate::file::display_path;
 use crate::lock_file::LockFile;
@@ -564,7 +563,7 @@ async fn applicable(
         .as_deref()
         .map(config_root::config_root)
         .unwrap_or_else(|| crate::dirs::HOME.to_path_buf());
-    let config = match declaring_view(config, &root, source.as_deref()).await {
+    let config = match config.seen_from_root(&root, source.as_deref()).await {
         Ok(view) => view,
         Err(err) => {
             warn!("not running the uninstall hooks of {tv}: {err:#}");
@@ -660,37 +659,6 @@ async fn prepare(
         env,
         env_remove,
     })
-}
-
-/// The config as mise sees it from `root`, the directory of the declaring config.
-async fn declaring_view(
-    config: &Arc<Config>,
-    root: &Path,
-    source: Option<&Path>,
-) -> Result<Arc<Config>> {
-    let (mut paths, idiomatic_filenames) =
-        crate::config::load_config_hierarchy_from_dir(root).await?;
-    // Such as a `mise.test.toml`, when the removal runs without that `MISE_ENV`.
-    if let Some(source) = source
-        && source.is_file()
-        && !paths.iter().any(|path| path == source)
-    {
-        paths.insert(0, source.to_path_buf());
-    }
-    // Loading another project's files must not trust them on this command's behalf.
-    let mut trusted = vec![];
-    for path in paths {
-        // Some configs, such as one that only lists tools, load without trust.
-        if is_global_config(&path) || is_path_trusted(&path) || !config_requires_trust(&path) {
-            trusted.push(path);
-        } else if path.extension().is_some_and(|ext| ext == "toml") {
-            bail!("{} is not trusted", display_path(&path));
-        }
-        // Other untrusted files only pick versions, so the hooks can do without them.
-    }
-    let files = crate::config::load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
-    // Cleanup matters more than a complete env: what does not resolve is left out.
-    config.seen_from(root, files, true).await
 }
 
 async fn hook_env(
@@ -810,6 +778,9 @@ async fn hook_env(
     set("MISE_TOOL_NAME", tv.ba().short.clone().into());
     set(env::MISE_TOOL_VERSION_ENV_VAR, tv.version.clone().into());
     set("MISE_TOOL_INSTALL_PATH", tv.install_path().into());
+    for (key, value) in env::mise_env_for_child() {
+        set(key, value.into());
+    }
     // As for `[hooks]`: a nested mise must neither run hooks again nor put back what
     // is being removed.
     set("MISE_NO_HOOKS", "1".into());

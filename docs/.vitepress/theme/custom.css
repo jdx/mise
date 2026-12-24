@@ -509,6 +509,12 @@
   background: var(--vp-c-bg-soft);
   font-weight: 500;
 }
+/* The header and striped rows share the inline code background, so code there
+   takes the page background instead. */
+.vp-doc th,
+.vp-doc tr:nth-child(2n) {
+  --vp-code-bg: var(--vp-c-bg);
+}
 .vp-doc td,
 .vp-doc th {
   padding: 10px 16px;

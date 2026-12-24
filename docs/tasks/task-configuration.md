@@ -627,6 +627,48 @@ requirement on the task you invoke. For setup and readiness checks, see the
 
 ## Environment and tools
 
+### `mise_env`
+
+- **Type**: `string`
+
+The [config environments](/configuration/environments.html) whose files give this
+task its `env`, `vars` and `tools`, so you don't need to pass `-E` to run it:
+
+```mise-toml [mise.toml]
+[tasks.test]
+mise_env = "test"
+run = "rspec"
+```
+
+```mise-toml [mise.test.toml]
+[env]
+RAILS_ENV = "test"
+
+[tools]
+ruby = "3.4"
+```
+
+`mise run test` gives `run` and `skip_if` what they would get from
+`mise -E test run test`, including `MISE_ENV=test`. Separate several
+environments with commas: `"ci,test"`. The value is not a template.
+As with `-E`, a monorepo task that runs in the project root (`dir = "{{cwd}}"`
+from there) takes `env` and `vars` from the current directory's config, and its
+tools from its own.
+
+`mise_env` replaces any environment selected with `-E` or `MISE_ENV`. It applies
+only to the task that sets it: [`depends`](#depends) and other tasks keep their
+own environment. It does not change which tasks exist or how they are defined,
+so tasks and `[settings]` in `mise.test.toml` are not applied.
+Neither is a [`[tool_alias]`](/dev-tools/aliases.html) `backend` there: which
+backend a tool name stands for is the invocation's for every task.
+
+Setting `MISE_ENV` in a task's [`env`](#env) is different: the config files are
+already chosen by then, so it only reaches the command and any `mise` it starts.
+
+For a file task, set it in the script's `#MISE` header. When a `[tasks.<name>]` block adds it
+to a file task instead, `run`, `skip_if` and `dir` use it, but fields rendered as the script
+loads, such as `description` and `sources`, keep the invocation's values.
+
 ### `env`
 
 - **Type**: `{ [key]: string | int | bool | directive }`, the same value forms
@@ -902,6 +944,11 @@ sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 ```
 
 See [upstream sources](/tasks/workspace-graph.html#upstream-sources).
+
+`mise run --affected` matches changed files against these patterns the way
+gitignore does. In a task at the monorepo root, a bare name such as `go.mod`
+also matches that name in every subdirectory. A path such as `./go.mod`, or
+`../../go.mod` from a project, names that file alone.
 
 #### Excluding sources
 
@@ -1480,6 +1527,44 @@ installation, or tasks from another config root.
 `shell = "mise"` runs the tasks under this root with the
 [built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
 macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
+
+### `task_config.project_tools_only` {#task_config.project_tools_only}
+
+Give tasks only the tools that project config files and the task's own `tools` declare, leaving out
+those declared only in global or system config. A script that calls a tool you have globally, but the
+project doesn't declare, then fails for you as it would for someone without it:
+
+```toml [mise.toml]
+[tools]
+node = "22"
+
+[task_config]
+project_tools_only = true
+
+[tasks.build]
+run = "./build.sh" # can't use a `cargo` that only your global config declares
+```
+
+Shims, `mise x` and `mise env` inside such a task leave out the same tools and keep the ones the
+task declares. Your shell is unaffected,
+and so are tasks defined in global or system config. Daemons are not
+limited either, whether a task lists them in `daemons` or runs `mise daemons`. Local config files
+such as `mise.local.toml` count as project config, so the tools they declare stay available. An installed tool the project doesn't declare
+isn't reached through [`shims.fallback_to_installed`](/configuration/settings.html#shims.fallback_to_installed)
+or a tool's install directory left on `PATH` either.
+
+The closest project config that sets the option wins, so a config in a subdirectory can set it back to
+`false`. Setting it in global config has no effect.
+
+Only tools are limited:
+
+- Programs installed outside mise, such as `/usr/bin/git`, are still found.
+- `[env]` and settings from global config still apply.
+- A tool that needs another to run, such as an `npm:` tool needing `node`, needs the project to declare
+  that one too.
+
+To limit a single task to a list of tools, see
+[`enable_tools`](/tasks/task-configuration.html#enable-tools).
 
 ### `task_config.includes` {#task_config.includes}
 

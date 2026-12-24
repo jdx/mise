@@ -39,6 +39,8 @@ pub struct DepsProviderConfig {
     pub auto: bool,
     /// Command to run when stale (required for custom, optional override for built-in)
     pub run: Option<String>,
+    /// Command that alone decides freshness: exit 0 means there is nothing to do
+    pub skip_if: Option<String>,
     /// Files/patterns to check for changes (required for custom, auto-detected for built-in)
     pub sources: Option<Vec<String>>,
     /// Files/directories that should be newer than sources (required for custom, auto-detected for built-in)
@@ -170,6 +172,9 @@ impl DepsProviderConfig {
         if let Some(run) = &self.run {
             validate("run", run)?;
         }
+        if let Some(skip_if) = &self.skip_if {
+            validate("skip_if", skip_if)?;
+        }
         for (index, source) in self.sources.iter().flatten().enumerate() {
             validate(&format!("sources[{index}]"), source)?;
         }
@@ -200,6 +205,9 @@ impl DepsProviderConfig {
     ) -> Result<()> {
         if let Some(run) = &mut self.run {
             *run = render("run", run, false)?;
+        }
+        if let Some(skip_if) = &mut self.skip_if {
+            *skip_if = render("skip_if", skip_if, false)?;
         }
         for (index, source) in self.sources.iter_mut().flatten().enumerate() {
             *source = render(&format!("sources[{index}]"), source, true)?;
@@ -322,6 +330,7 @@ impl DepsProviderConfig {
             upgrade: decl.upgrade,
             auto: decl.auto,
             run: decl.run,
+            skip_if: decl.skip_if,
             sources: decl.sources,
             outputs: decl.outputs,
             env: decl.env,

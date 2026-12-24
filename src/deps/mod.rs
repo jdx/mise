@@ -35,6 +35,8 @@ pub enum FreshnessResult {
     NoSources,
     /// Force flag was used
     Forced,
+    /// The provider's `skip_if` command exited 0
+    SkipIfMet,
 }
 
 /// Whether a configured deps provider can run in its current project.
@@ -95,7 +97,10 @@ impl DepsProviderApplicability {
 impl FreshnessResult {
     /// Returns true if the provider should be considered fresh (no work needed)
     pub fn is_fresh(&self) -> bool {
-        matches!(self, FreshnessResult::Fresh | FreshnessResult::NoSources)
+        matches!(
+            self,
+            FreshnessResult::Fresh | FreshnessResult::NoSources | FreshnessResult::SkipIfMet
+        )
     }
 
     /// Human-readable reason string for display
@@ -106,6 +111,7 @@ impl FreshnessResult {
             FreshnessResult::Stale(reason) => reason,
             FreshnessResult::NoSources => "no sources to check",
             FreshnessResult::Forced => "forced",
+            FreshnessResult::SkipIfMet => "skip_if condition met",
         }
     }
 }
@@ -284,7 +290,12 @@ pub trait DepsProvider: Debug + Send + Sync {
         self.base().config.depends.clone()
     }
 
-    /// Timeout duration for this provider's run command
+    /// The command that alone decides whether this provider is fresh
+    fn skip_if(&self) -> Option<&str> {
+        self.base().config.skip_if.as_deref()
+    }
+
+    /// Timeout duration for this provider's run and `skip_if` commands
     fn timeout(&self) -> Option<std::time::Duration> {
         self.base().config.timeout.as_deref().and_then(|t| {
             match crate::duration::parse_duration(t) {

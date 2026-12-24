@@ -165,6 +165,9 @@ impl Config {
                             uncacheable = !merged.included_paths().is_empty();
                             Ok(merged)
                         }
+                        // The deferred cleanup may not fetch a fragment, and must not
+                        // remove a tool that only the fragment declares.
+                        Err(err) if mise_util::network::is_suspended() => return Err(err),
                         // What the fragments declare is unknown, but the file's own tools
                         // are still needed, so it is kept without them.
                         Err(err) => {

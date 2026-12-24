@@ -509,11 +509,12 @@ impl PIPXBackend {
                 self.ba.short
             ))?;
         }
-        let registry = self.get_registry_url(config).await?;
-        let index = uv_index_url(&registry)?;
+        let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+        let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
+        let raw = tv.request.options().literal();
         let config_env = config.env().await?;
         let install_env = tv.install_env();
-        let mut cmd = CmdLineRunner::new(uv)
+        let cmd = CmdLineRunner::new(uv)
             .current_dir(project)
             .envs(&config_env)
             .env_values(install_env.clone())
@@ -521,26 +522,7 @@ impl PIPXBackend {
             .env_remove("UV_WORKING_DIR")
             .env_remove("UV_PROJECT_ENVIRONMENT")
             .env_remove("VIRTUAL_ENV");
-        let raw = tv.request.options().literal();
-        let default_index = uv_index_url(&global_registry_url())?;
-        cmd = if PipxOptions::new(&raw).registry_index_priority()? && index != default_index {
-            // The registry is searched first and the global index (PyPI unless
-            // `pypi.registry_url` says otherwise) only for projects the registry does
-            // not host. `first-index` takes each project from the first index that has
-            // it, so a project on the registry never comes from anywhere else, and it
-            // is pinned because `install_env` could otherwise pick `unsafe-best-match`.
-            // Extra indexes would be searched before the default index, so they and the
-            // deprecated spelling of the default index are dropped to keep that order.
-            cmd.env("UV_INDEX", index_with_login(&index))
-                .env("UV_DEFAULT_INDEX", index_with_login(&default_index))
-                .env("UV_INDEX_STRATEGY", "first-index")
-                .env_remove("UV_EXTRA_INDEX_URL")
-                .env_remove("UV_INDEX_URL")
-        } else {
-            // The registry replaces the default index, so every dependency has to
-            // come from it.
-            cmd.env("UV_DEFAULT_INDEX", index_with_login(&index))
-        };
+        let mut cmd = index.configure_uv(cmd);
         // An index of the tool's `indexes` option has a name and a URL without a login, so
         // uv takes its credential from variables named for it.
         let indexes = PipxOptions::new(&raw).indexes()?;
@@ -564,7 +546,7 @@ impl PIPXBackend {
         // The lock runs with `--no-config`, which also skips a `keyring-provider` in
         // the user's uv.toml, so the setting that authenticates mise's own index
         // requests has to reach uv here too.
-        if Settings::get().pypi.keyring_provider.as_deref() == Some("subprocess") {
+        if keyring::enabled() {
             cmd = cmd.env("UV_KEYRING_PROVIDER", "subprocess");
         }
         Ok(cmd)
@@ -580,7 +562,7 @@ impl PIPXBackend {
     ) -> Result<String> {
         // JSON release metadata supplies the Python constraint without running a
         // build backend. Simple-only indexes expose it on wheel links.
-        if registry.ends_with("/json") {
+        if is_json_api(registry) {
             let url = registry.replace("{}", &format!("{package}/{version}"));
             let (url, headers) = keyring::index_request(registry, &url).await?;
             let metadata: Value = HTTP_FETCH.json_with_headers(url, &headers).await?;
@@ -606,7 +588,11 @@ impl PIPXBackend {
     /// for the version mise picked, or `mise lock` would choose a release its own
     /// graph lock then rejects. Only that package is exempt: a dated release, or
     /// a dependency, keeps the cutoff, and an undated dependency stays held back.
-    async fn uv_exempt_undated_release(
+    ///
+    /// The version list says nothing about any other index, so the tool keeps the
+    /// cutoff when it comes from one: another `registry_url` than the list was read
+    /// from, or a named index that `sources` pins it to.
+    pub(super) async fn uv_exempt_undated_release(
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
@@ -617,6 +603,25 @@ impl PIPXBackend {
         let Ok(PipxRequest::Pypi(package)) = self.tool_name().parse() else {
             return vec![];
         };
+        let (Ok(listed), Ok((own, _))) = (
+            self.get_registry_url(config).await,
+            self.get_request_registry(config, &tv.request).await,
+        ) else {
+            return vec![];
+        };
+        let same_index = Self::registry_url_or_global(own.as_deref())
+            .and_then(|own| {
+                let root = self.root_registry(tv, &own)?;
+                lists_index(&listed, &root, root != own)
+            })
+            .unwrap_or(false);
+        if !same_index {
+            debug!(
+                "not exempting {package} {} from the release-age cutoff: it does not come from the registry versions are listed from",
+                tv.version
+            );
+            return vec![];
+        }
         // A pinned prerelease is a valid selection whatever `prerelease` says, so
         // list with prereleases included to find it.
         let mut opts = tv.request.options().literal();
@@ -650,6 +655,26 @@ impl PIPXBackend {
             "--exclude-newer-package".into(),
             format!("{package}=false").into(),
         ]
+    }
+
+    /// The registry template the tool itself comes from: that of the named index
+    /// `sources` pins it to, else `registry`.
+    fn root_registry(&self, tv: &ToolVersion, registry: &str) -> Result<String> {
+        let tool_options = tv.request.options().literal();
+        let options = PipxOptions::new(&tool_options);
+        let sources = options.sources()?;
+        let Some((_, index)) = sources.get(&super::normalize_package_name(&self.tool_name()))
+        else {
+            return Ok(registry.to_string());
+        };
+        let url = options
+            .indexes()?
+            .iter()
+            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
+            .and_then(|table| table.get("url").and_then(toml::Value::as_str))
+            .ok_or_else(|| eyre!("index {index} is not defined"))?
+            .to_string();
+        Ok(format!("{}/{{}}/", url.trim_end_matches('/')))
     }
 
     /// The installed interpreter a tool's `python` option selects when none was bound
@@ -760,25 +785,13 @@ impl PIPXBackend {
     ) -> Result<GraphRef<UvLock>> {
         self.validate_lock_options(tv)?;
         let uv = self.lock_uv_program(config).await?;
-        let registry = self.get_registry_url(config).await?;
+        let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+        let registry = Self::registry_url_or_global(own.as_deref())?;
         let requirements = self.lock_requirements(tv)?;
         let sources = PipxOptions::new(&tv.request.options().literal()).sources()?;
         // A tool pinned to its own index is looked up there: its name must never
         // reach the registry, which may not host it at all.
-        let root_registry = match sources.get(&super::normalize_package_name(&self.tool_name())) {
-            Some((_, index)) => {
-                let tool_options = tv.request.options().literal();
-                let url = PipxOptions::new(&tool_options)
-                    .indexes()?
-                    .iter()
-                    .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
-                    .and_then(|table| table.get("url").and_then(toml::Value::as_str))
-                    .ok_or_else(|| eyre!("index {index} is not defined"))?
-                    .to_string();
-                format!("{}/{{}}/", url.trim_end_matches('/'))
-            }
-            None => registry.clone(),
-        };
+        let root_registry = self.root_registry(tv, &registry)?;
         let root_pinned = root_registry != registry;
         let root_package = if root_pinned {
             super::normalize_package_name(&self.tool_name())
@@ -809,8 +822,7 @@ impl PIPXBackend {
         constraints.extend(python_constraint(&root));
         // In `priority` mode a pinned injection the registry does not host comes from
         // the global index, so its release is looked up there too.
-        let fallback = (PipxOptions::new(&tv.request.options().literal())
-            .registry_index_priority()?
+        let fallback = (priority
             && uv_index_url(&registry)? != uv_index_url(&global_registry_url())?)
         .then(global_registry_url);
         // Everything in `with` and `expose` shares the sidecar's interpreter, so a
@@ -874,8 +886,15 @@ impl PIPXBackend {
             .uv_lock_command(config, tv, &uv, temp.path())
             .await?
             .args(["lock", "--no-build", "--no-config"])
-            .args(Self::uv_exclude_newer_args(tv.before_date))
-            .args(self.uv_exempt_undated_release(config, tv).await);
+            .args(Self::uv_exclude_newer_args(tv.before_date));
+        let exemption = self.uv_exempt_undated_release(config, tv).await;
+        if !exemption.is_empty() {
+            let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+            let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
+            let env = config.env().await?;
+            let uv_index = uv_index_of(tv, env.get("UV_INDEX"));
+            cmd = index.exempt(cmd, exemption, uv_index.as_deref());
+        }
         cmd = lock_python.apply(cmd);
         let raw = tv.request.options().literal();
         if let Some(uv_config) = PipxOptions::new(&raw).uv_config_file()? {
@@ -1251,9 +1270,90 @@ impl std::fmt::Display for InconsistentPythonMetadata {
 
 impl std::error::Error for InconsistentPythonMetadata {}
 
+/// The indexes uv searches for a tool: the one its registry URL names, and with
+/// `registry_index = "priority"` the global one after it. Locking and version-only
+/// installs both point uv at them through here, so the two cannot disagree.
+pub(super) struct ToolIndex {
+    pub(super) url: String,
+    /// The index searched second under `priority`, which can be `url` itself. `None`
+    /// when `url` replaces the default index.
+    pub(super) fallback: Option<String>,
+}
+
+impl ToolIndex {
+    pub(super) fn new(registry: &str, priority: bool) -> Result<Self> {
+        let url = uv_index_url(registry)?;
+        let default_index = uv_index_url(&global_registry_url())?;
+        let fallback = priority.then_some(default_index);
+        Ok(Self { url, fallback })
+    }
+
+    /// Whether a second, different index is searched.
+    pub(super) fn has_other_fallback(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| *fallback != self.url)
+    }
+
+    /// Whether `url` is the default index, which uv searches after any other.
+    pub(super) fn replaces_default(&self) -> bool {
+        self.fallback.is_none()
+    }
+
+    /// Adds the release-age exemption to a uv command. uv exempts a package
+    /// whichever index supplies it, so the registry is searched for it first: a
+    /// registry that only replaces the default index would come after `uv_index`
+    /// and the indexes of `uv.toml`. `priority` already puts it first.
+    pub(super) fn exempt<'a>(
+        &self,
+        cmd: CmdLineRunner<'a>,
+        exemption: Vec<OsString>,
+        uv_index: Option<&str>,
+    ) -> CmdLineRunner<'a> {
+        let cmd = cmd.args(exemption);
+        if !self.replaces_default() {
+            return cmd;
+        }
+        cmd.env(
+            "UV_INDEX",
+            index_ahead_of(&index_with_login(&self.url), uv_index),
+        )
+        .env("UV_INDEX_STRATEGY", "first-index")
+    }
+
+    pub(super) fn configure_uv<'a>(&self, cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
+        match &self.fallback {
+            // The registry is searched first and the global index (PyPI unless
+            // `pypi.registry_url` says otherwise) only for projects the registry does
+            // not host. `first-index` takes each project from the first index that has
+            // it, so a project on the registry never comes from anywhere else, and it
+            // is pinned because `install_env` could otherwise pick `unsafe-best-match`.
+            // Extra indexes would be searched before the default index, so they and the
+            // deprecated spelling of the default index are dropped to keep that order.
+            Some(fallback) => cmd
+                .env("UV_INDEX", index_with_login(&self.url))
+                .env("UV_DEFAULT_INDEX", index_with_login(fallback))
+                .env("UV_INDEX_STRATEGY", "first-index")
+                .env_remove("UV_EXTRA_INDEX_URL")
+                .env_remove("UV_INDEX_URL"),
+            // The registry replaces the default index, so every dependency has to
+            // come from it.
+            None => cmd.env("UV_DEFAULT_INDEX", index_with_login(&self.url)),
+        }
+    }
+}
+
+/// A `UV_INDEX` value that searches `index` before the indexes of `others`.
+fn index_ahead_of(index: &str, others: Option<&str>) -> String {
+    match others.map(str::trim).filter(|others| !others.is_empty()) {
+        Some(others) => format!("{index} {others}"),
+        None => index.to_string(),
+    }
+}
+
 /// The `pypi.registry_url` setting, PyPI unless set: the index every tool without its own
 /// `registry_url` uses.
-fn global_registry_url() -> String {
+pub(super) fn global_registry_url() -> String {
     Settings::get()
         .pypi
         .registry_url
@@ -1262,17 +1362,25 @@ fn global_registry_url() -> String {
 }
 
 pub(super) fn uv_index_url(registry: &str) -> Result<String> {
-    let base = registry.split("{}").next().unwrap_or(registry);
+    let (base, template) = match registry.split_once("{}") {
+        Some((base, _)) => (base, true),
+        None => (registry, false),
+    };
     let mut url = url::Url::parse(base)?;
     if url
         .host_str()
         .is_some_and(|host| host == "pypi.org" || host.ends_with(".pypi.org"))
     {
         url.set_path("/simple/");
+    } else if template && !is_json_api(registry) {
+        // A simple-index template such as `<index>/{}/` names the index itself,
+        // whatever its path is called (devpi's `+simple`, for one).
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
     } else {
         let path = url.path().trim_end_matches('/');
         // A JSON API at `<root>/pypi/{}/json` serves its simple index at `<root>/simple/`.
-        let path = if registry.ends_with("/json") {
+        let path = if is_json_api(registry) {
             path.strip_suffix("/pypi").unwrap_or(path)
         } else {
             path
@@ -1281,6 +1389,29 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
         url.set_path(&format!("{path}/simple/"));
     }
     Ok(url.into())
+}
+
+/// Whether the version list read through the registry URL `listed` is that of the index
+/// at `root`, comparing the indexes since one can be written as more than one URL.
+///
+/// A login in a URL names the account that reads the index, and accounts need not be
+/// served the same releases. An index that `sources` names (`pinned`) cannot carry one,
+/// so there the login of the listing URL says nothing.
+fn lists_index(listed: &str, root: &str, pinned: bool) -> Result<bool> {
+    let mut listed = url::Url::parse(&uv_index_url(listed)?)?;
+    if pinned {
+        // Neither call fails for a URL with a host, which `uv_index_url` returned.
+        let _ = listed.set_username("");
+        let _ = listed.set_password(None);
+    }
+    Ok(listed.as_str() == uv_index_url(root)?)
+}
+
+/// Whether a registry URL names the JSON API: its path ends in `/json`, whatever trailing
+/// slash, query or fragment follows.
+fn is_json_api(registry: &str) -> bool {
+    let path = registry.split(['?', '#']).next().unwrap_or(registry);
+    path.trim_end_matches('/').ends_with("/json")
 }
 
 /// Whether two paths name one directory: the same path, or the same place once links
@@ -1569,6 +1700,16 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
     }
 
     #[test]
+    fn an_exempted_release_is_searched_for_on_the_registry_first() {
+        assert_eq!(index_ahead_of("https://a/", None), "https://a/");
+        assert_eq!(index_ahead_of("https://a/", Some("  ")), "https://a/");
+        assert_eq!(
+            index_ahead_of("https://a/", Some("https://b/ https://c/")),
+            "https://a/ https://b/ https://c/"
+        );
+    }
+
+    #[test]
     fn uv_indexes_preserve_private_registry_paths() {
         for (registry, index) in [
             ("https://pypi.org/pypi/{}/json", "https://pypi.org/simple/"),
@@ -1585,6 +1726,10 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
                 "https://packages.example.com/simple/",
             ),
             (
+                "https://packages.example.com/pypi/{}/json/",
+                "https://packages.example.com/simple/",
+            ),
+            (
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/pypi/{}/json",
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/simple/",
             ),
@@ -1595,6 +1740,14 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             (
                 "https://packages.example.com/pypi/simple/{}/",
                 "https://packages.example.com/pypi/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
             ),
         ] {
             assert_eq!(uv_index_url(registry).unwrap(), index);
@@ -1607,6 +1760,19 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             PIPXBackend::version_from_distribution_filename("demo", &filename).as_deref(),
             Some("1.0+local")
         );
+    }
+
+    #[test]
+    fn a_listing_login_is_ignored_only_against_a_named_index() {
+        let listed = "https://one@packages.example.com/simple/{}/";
+        let bare = "https://packages.example.com/simple/{}/";
+        let other = "https://two@packages.example.com/simple/{}/";
+        assert!(lists_index(listed, listed, false).unwrap());
+        assert!(!lists_index(listed, other, false).unwrap());
+        assert!(!lists_index(listed, bare, false).unwrap());
+        assert!(lists_index(listed, bare, true).unwrap());
+        let elsewhere = "https://packages.example.com/private/{}/";
+        assert!(!lists_index(listed, elsewhere, true).unwrap());
     }
 
     #[test]

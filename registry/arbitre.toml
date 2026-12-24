@@ -1,6 +1,9 @@
+# arbitre was renamed from jactionlint, and jdx/arbitre still holds the 2.x
+# releases. Those are signed as jdx/jactionlint and ship a `jactionlint` binary,
+# so arbitre starts at 3.0.0; 2.x is the `jactionlint` entry.
 backends = [
-  { full = "packslip:github.com/jdx/arbitre", options = { identity_prefix = "https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml@", issuer = "https://token.actions.githubusercontent.com" } },
-  "github:jdx/arbitre",
+  { full = "packslip:github.com/jdx/arbitre", min_version = "3.0.0", options = { identity_prefix = "https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml@", issuer = "https://token.actions.githubusercontent.com" } },
+  { full = "github:jdx/arbitre", min_version = "3.0.0" },
 ]
 bins = ["arbitre"]
 description = "Static checker for GitHub Actions workflow files, an actively maintained fork of actionlint"

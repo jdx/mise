@@ -455,7 +455,7 @@ where
 {
     let s = String::deserialize(deserializer)?;
     match s.to_lowercase().as_str() {
-        "false" | "no" | "0" => Ok(false),
+        "" | "false" | "no" | "0" => Ok(false),
         _ => Ok(true),
     }
 }
