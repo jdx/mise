@@ -477,6 +477,8 @@ pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
     let mut plans = vec![];
     // the directories of projects whose skills are not known here
     let mut unknown = vec![];
+    // no project's directories are unknown themselves
+    let mut readable = true;
     let mut roots = BTreeSet::new();
     for dir in dirs {
         let failed = |err| {
@@ -489,13 +491,14 @@ pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
             Ok(settings) => settings,
             Err(err) => {
                 failed(err);
-                unknown.extend(project_targets(&dir));
+                readable = false;
                 continue;
             }
         };
         let _acting = ActingSettings::new(&settings);
         if !settings.skills.auto_sync {
             unknown.extend(project_targets(&dir));
+            unknown.extend(global_targets());
             continue;
         }
         match config.monorepo_project(&dir).await {
@@ -512,6 +515,7 @@ pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
             Err(err) => {
                 failed(err);
                 unknown.extend(project_targets(&dir));
+                unknown.extend(global_targets());
             }
         }
     }
@@ -523,7 +527,7 @@ pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
         }
         return;
     }
-    sync_plans(plans, &unknown).await;
+    sync_plans(plans, |target| readable && !any_meets(&unknown, target)).await;
 }
 
 fn project_root_syncs(config: &Config) -> Vec<PlannedSync> {
@@ -642,7 +646,7 @@ async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
             sync,
         })
         .collect();
-    sync_plans(plans, &[]).await;
+    sync_plans(plans, |_| true).await;
 }
 
 /// A directory to sync for one project.
@@ -657,9 +661,9 @@ struct Plan {
 /// several projects of a monorepo share, such as an absolute `skills.dir`, is
 /// written once with the skills of all of them: a pass for each would prune the
 /// links of the one before. It is pruned only if each of them has
-/// `skills.prune` on, and not if it is in `unknown`, the directories that also
-/// belong to a project whose skills are not among these.
-async fn sync_plans(plans: Vec<Plan>, unknown: &[SkillsTarget]) {
+/// `skills.prune` on, and `may_prune` accepts it: it may also belong to a
+/// project whose skills are not among these.
+async fn sync_plans(plans: Vec<Plan>, may_prune: impl Fn(&SkillsTarget) -> bool) {
     // whatever is synced below, a link made earlier shows this mise's skill
     builtin::refresh();
     let mut done: Vec<PathBuf> = vec![];
@@ -670,8 +674,7 @@ async fn sync_plans(plans: Vec<Plan>, unknown: &[SkillsTarget]) {
         if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        let may_prune = !any_meets(unknown, target);
-        if auto_sync_into(target, &sharing(&plans, plan), may_prune).await {
+        if auto_sync_into(target, &sharing(&plans, plan), may_prune(target)).await {
             done.push(target.dir.clone());
         }
     }

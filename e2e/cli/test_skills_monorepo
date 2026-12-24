@@ -228,6 +228,9 @@ assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
 mise unuse -g skilled
 assert_succeed "mise install --monorepo"
 assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
-sed -i.bak '/prune = false/d' packages/c/mise.toml
+sed -i.bak 's/^prune = false/auto_sync = false/' packages/c/mise.toml
+assert_succeed "mise install --monorepo"
+assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
+sed -i.bak '/auto_sync = false/d' packages/c/mise.toml
 assert_contains "mise install --monorepo 2>&1" "removed skill link skilled from"
 assert_fail "test -e $HOME/.agents/skills/skilled"
