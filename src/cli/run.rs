@@ -1512,6 +1512,7 @@ impl Run {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        self.flake.check_next_word(self.task.as_deref())?;
         let report_path = self
             .report_file
             .clone()

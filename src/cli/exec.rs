@@ -176,6 +176,9 @@ pub(crate) struct Exec {
 impl Exec {
     #[async_backtrace::framed]
     pub async fn run(mut self) -> eyre::Result<()> {
+        self.flake
+            .check_next_word(self.tool.first().map(|tool| tool.short.as_str()))?;
+
         // Temporarily unset cache key to force fresh env computation
         if self.fresh_env {
             env::reset_env_cache_key();

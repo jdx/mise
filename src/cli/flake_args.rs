@@ -65,6 +65,28 @@ impl FlakeArgs {
         self.flake.as_deref()
     }
 
+    /// Refuse a flake reference in the word after a bare `--flake`. The flag
+    /// takes its value only after `=`, so the word would be taken for a tool
+    /// or a task and the nearest flake's default shell used instead.
+    pub(crate) fn check_next_word(&self, word: Option<&str>) -> Result<()> {
+        let Some(word) = word.filter(|_| self.flake.as_deref() == Some(".")) else {
+            return Ok(());
+        };
+        let (path, named) = match word.split_once('#') {
+            Some((path, _)) => (path, true),
+            None => (word, false),
+        };
+        let dir = path.strip_prefix("path:").unwrap_or(path);
+        let is_path = named || dir != path || path.starts_with(['.', '/']);
+        let flake = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join("flake.nix");
+        eyre::ensure!(
+            !is_path || !flake.exists(),
+            "to use the flake {word}, write --flake={} with an equals sign",
+            shell_words::quote(word)
+        );
+        Ok(())
+    }
+
     /// Evaluate the selected shell, realize its inputs and capture its
     /// environment. An untrusted flake prompts on a terminal.
     pub(crate) async fn prepare(&self, config: &Arc<Config>) -> Result<Option<FlakeLayer>> {
@@ -216,6 +238,41 @@ pub(crate) async fn run_with_hook(
         tokio::task::spawn_blocking(move || super::nix::supervise(&mut command)).await???;
     drop(runtime);
     super::nix::exit_status(status)
+}
+
+#[cfg(test)]
+mod next_word_tests {
+    use super::*;
+
+    #[test]
+    fn a_flake_after_a_bare_flag_needs_an_equals_sign() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("flake.nix"), "{ }").unwrap();
+        let dir = project.path().to_str().unwrap();
+        let args = |flake: Option<&str>| FlakeArgs {
+            flake: flake.map(str::to_string),
+            ..Default::default()
+        };
+        for word in [
+            dir.to_string(),
+            format!("{dir}#ci"),
+            format!("path:{dir}"),
+            format!("path:{dir}#ci"),
+        ] {
+            let error = args(Some("."))
+                .check_next_word(Some(&word))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--flake="), "{error}");
+            args(None).check_next_word(Some(&word)).unwrap();
+            args(Some(".#dev")).check_next_word(Some(&word)).unwrap();
+        }
+        // Tools, tasks and scripts keep their meaning.
+        for word in ["node@24", "test", "//app:build", "./script.sh", "npm:a#b"] {
+            args(Some(".")).check_next_word(Some(word)).unwrap();
+        }
+        args(Some(".")).check_next_word(None).unwrap();
+    }
 }
 
 #[cfg(all(test, nix_store))]
