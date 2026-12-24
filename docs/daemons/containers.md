@@ -121,7 +121,9 @@ asks through the published port.
 `image` can itself use <code v-pre>{{ vars.NAME }}</code>, so that daemons share
 one image name. It is rendered when the daemon starts, which needs pitchfork
 2.30.0 or later. <code v-pre>{{ image }}</code> then works in `init` but not in
-`ready_cmd` or `health_cmd`, which pitchfork renders without `[vars]`:
+`ready_cmd` or `health_cmd`, which pitchfork renders without `[vars]`. The start
+fails if the rendered image has characters a shell would read as syntax. Using
+<code v-pre>{{ image }}</code> with such an image is not supported on Windows:
 
 ```toml
 [vars]

@@ -953,26 +953,48 @@ static RUNTIME_VARIABLE: std::sync::LazyLock<regex::Regex> =
 /// commands run before the container starts.
 pub fn render_init(
     name: &str,
-    steps: &mut [String],
+    steps: &mut Vec<String>,
     vars: &IndexMap<String, String>,
 ) -> Result<()> {
-    for step in steps {
+    let guard = image_guard(steps, vars);
+    for step in steps.iter_mut() {
         check_shell_image(name, "init", step, vars)?;
         substitute_str(step, vars);
+    }
+    if let Some(guard) = guard {
+        steps.insert(0, guard);
     }
     Ok(())
 }
 
+/// The value of a templated image is known only once the daemon starts, so a step
+/// ahead of the ones that use it unquoted stops the start unless it is nothing but
+/// the characters of a reference. The template sits in single quotes, as it does
+/// in `run`. The message has no braces, which would be rendered too.
+fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
+    let image = vars.get("image")?;
+    if !IMAGE_TEMPLATE.is_match(image) || !steps.iter().any(|step| IMAGE_VARIABLE.is_match(step)) {
+        return None;
+    }
+    Some(format!(
+        "case '{image}' in *[!]A-Za-z0-9._/:@[-]*) echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1;; esac"
+    ))
+}
+
 static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*image\s*\}\}").unwrap());
+
+/// The expressions and tags of an image that is itself a template.
+static IMAGE_TEMPLATE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").unwrap());
 
 /// `{{ image }}` is substituted into text a shell may read, so there the image must
 /// be nothing but the characters of an image reference.
 ///
 /// An image that is itself a template, such as `{{ vars.db_image }}`, is rendered
 /// when the daemon starts, along with `run`, which `init` is part of. So `init`
-/// takes the template as written and only the text around its expressions is
-/// checked. Probes are rendered by pitchfork, which has no `[vars]`.
+/// takes the template as written: the text around its expressions is checked here,
+/// and the rendered value by [`image_guard`]. Probes are rendered by pitchfork, which has no `[vars]`.
 fn check_shell_image(
     name: &str,
     key: &str,
@@ -983,19 +1005,25 @@ fn check_shell_image(
     static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
     });
-    static TEMPLATE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").unwrap());
     if !IMAGE_VARIABLE.is_match(text) {
         return Ok(());
     }
     let Some(image) = vars.get("image") else {
         return Ok(());
     };
-    let literal = TEMPLATE.replace_all(image, "");
-    if key != "init" && literal != image.as_str() {
-        bail!(
-            "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template that is rendered only for run and init"
-        );
+    let literal = IMAGE_TEMPLATE.replace_all(image, "");
+    if literal != image.as_str() {
+        if key != "init" {
+            bail!(
+                "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template that is rendered only for run and init"
+            );
+        }
+        // cmd.exe runs init there, and cannot check the rendered value.
+        if cfg!(windows) {
+            bail!(
+                "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template, on Windows"
+            );
+        }
     }
     if !REFERENCE.is_match(&literal) {
         bail!(
@@ -1618,11 +1646,20 @@ mod tests {
             "{{ vars.registry }}/db:{{ vars.tag }}".into(),
         );
         let mut steps = vec!["docker pull {{ image }}".to_string()];
-        render_init("db", &mut steps, &vars).unwrap();
-        assert_eq!(
-            steps[0],
-            "docker pull {{ vars.registry }}/db:{{ vars.tag }}"
-        );
+        if cfg!(windows) {
+            assert!(render_init("db", &mut steps, &vars).is_err());
+        } else {
+            render_init("db", &mut steps, &vars).unwrap();
+            assert!(
+                steps[0].starts_with("case '{{ vars.registry }}/db:{{ vars.tag }}' in "),
+                "{}",
+                steps[0]
+            );
+            assert_eq!(
+                steps[1],
+                "docker pull {{ vars.registry }}/db:{{ vars.tag }}"
+            );
+        }
         let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
         assert!(render_probes("db", &mut probe, &vars).is_err());
 

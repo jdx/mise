@@ -4,7 +4,8 @@
 # and keeps a "container" alive until it is stopped. No real runtime is needed.
 
 # Set MISE_TEST_PITCHFORK to test a local build instead of the released version.
-if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+supplied_pitchfork=${MISE_TEST_PITCHFORK:-}
+if [[ -z $supplied_pitchfork ]]; then
   # Exercise this exact release even during the default release-age delay.
   mise install pitchfork@2.25.0 --minimum-release-age 0s
   MISE_TEST_PITCHFORK="$(mise which pitchfork --tool pitchfork@2.25.0)"
@@ -209,8 +210,12 @@ mise daemons stop templated
 # An image from [vars] is rendered when the daemon starts, in init as in run.
 # Rendering [vars] needs a newer pitchfork than the rest of this file.
 restart_supervisor
-mise install pitchfork@2.30.0 --minimum-release-age 0s
-cp "$(mise which pitchfork --tool pitchfork@2.30.0)" ~/bin/pitchfork
+newer_pitchfork=$supplied_pitchfork
+if [[ -z $newer_pitchfork ]]; then
+  mise install pitchfork@2.30.0 --minimum-release-age 0s
+  newer_pitchfork="$(mise which pitchfork --tool pitchfork@2.30.0)"
+fi
+cp "$newer_pitchfork" ~/bin/pitchfork
 cat >mise.local.toml <<'TOML'
 [vars]
 shared_image = "example/shared:1"
@@ -225,6 +230,21 @@ mise daemons start shared
 assert "cat '$FAKE/state/shared-init'" "example/shared:1"
 assert_contains "cat '$FAKE'/state/run.mise-*-shared-*" "example/shared:1"
 mise daemons stop shared
+
+# A value that init would run as a command stops the start instead.
+cat >mise.local.toml <<'TOML'
+[vars]
+shared_image = "example/shared:1; touch /tmp/mise-e2e-never"
+[daemons.shared]
+image = "{{ vars.shared_image }}"
+port = 36500
+ready_cmd = "{{ runtime }} exec {{ container }} ready"
+ready_delay = 0
+init = "echo {{ image }}; touch $FAKE_RUNTIME_DIR/init_ran"
+TOML
+output=$(mise daemons start shared 2>&1) && fail "start unexpectedly succeeded: $output"
+assert "test ! -e '$FAKE/state/init_ran'"
+assert_contains "mise daemons logs shared" "characters a shell would read as syntax"
 restart_supervisor
 cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
 
