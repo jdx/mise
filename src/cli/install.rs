@@ -579,7 +579,9 @@ impl Install {
                 .await?;
         }
         tool_versions.extend(task_requests);
-        dedup_tool_requests(&mut tool_versions, &install_config);
+        // Projects can make one request that their lockfiles pin differently.
+        let pins = monorepo_union.as_ref().map(|_| &*install_config);
+        dedup_tool_requests(&mut tool_versions, pins);
         ensure_compatible_install_requests(&tool_versions)?;
         let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
@@ -1230,13 +1232,14 @@ fn extend_tool_request_set(
     requests
 }
 
-/// Projects of a monorepo can make one request that their lockfiles pin differently.
-fn dedup_tool_requests(requests: &mut Vec<ToolRequest>, config: &Config) {
+/// Keep one of the requests for the same thing, or with `pins` one for each version that
+/// the lockfiles of that config pin it at.
+fn dedup_tool_requests(requests: &mut Vec<ToolRequest>, pins: Option<&Config>) {
     let mut seen = HashSet::new();
     requests.retain(|request| {
         seen.insert((
             tool_request_identity(request),
-            request.pinned_version(config),
+            pins.map(|config| request.pinned_version(config)),
         ))
     });
 }
