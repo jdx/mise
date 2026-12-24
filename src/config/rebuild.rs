@@ -133,13 +133,13 @@ pub async fn rebuild_shims_and_runtime_symlinks_for_scope(
     .await
 }
 
-async fn rebuild_shims_and_runtime_symlinks_for_changes(
+/// Rebuild runtime symlinks and shims, and leave lockfiles alone. `ts` may have been
+/// resolved offline, when a tool that is not installed has no version to lock.
+pub(crate) async fn rebuild_links_and_shims(
     config: &Arc<Config>,
     ts: &Toolset,
-    new_versions: &[ToolVersion],
     changed_install_paths: &[PathBuf],
     link_paths: &[PathBuf],
-    lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
     crate::tool_uninstall_hooks::refresh(config, ts);
     measure!("rebuilding runtime symlinks", {
@@ -170,6 +170,18 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
                 .wrap_err("failed to rebuild system shims")?;
         }
     });
+    Ok(())
+}
+
+async fn rebuild_shims_and_runtime_symlinks_for_changes(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    new_versions: &[ToolVersion],
+    changed_install_paths: &[PathBuf],
+    link_paths: &[PathBuf],
+    lockfile_update_mode: lockfile::LockfileUpdateMode,
+) -> Result<()> {
+    rebuild_links_and_shims(config, ts, changed_install_paths, link_paths).await?;
     if Settings::get().generate_lockfiles() {
         return Ok(());
     }

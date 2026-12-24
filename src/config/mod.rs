@@ -97,6 +97,7 @@ use monorepo::{
     warn_if_monorepo_lockfile_default_changes,
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
+pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
     generate_lockfiles_after_changes, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,

@@ -1599,7 +1599,15 @@ pub async fn prunable_tools_with_sources(
     if let Some(progress) = progress {
         progress.set_message("resolving tools for this directory".into());
     }
-    let ts = ToolsetBuilder::new().build(config).await?;
+    // Only installed versions can be pruned, so a remote version list cannot change
+    // the result, and looking one up for each missing tool stalls on a slow network.
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .build(config)
+        .await?;
     if let Some(progress) = progress {
         progress.set_message("listing installed versions".into());
     }

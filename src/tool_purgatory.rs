@@ -9,7 +9,7 @@ use crate::args::BackendArg;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
-use crate::toolset::{ToolVersion, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder};
 use crate::ui::multi_progress_report::MultiProgressReport;
 
 const STATE_SCHEMA_VERSION: u8 = 1;
@@ -187,6 +187,16 @@ pub fn forget_path(path: &Path) -> Result<()> {
     save_state(&state)
 }
 
+/// Deferred pruning runs inside whatever command came next, which must not wait on the
+/// network for it. It only concerns installed versions, so it never needs to know which
+/// versions are available.
+fn offline_resolve_options() -> ResolveOptions {
+    ResolveOptions {
+        offline: true,
+        ..Default::default()
+    }
+}
+
 pub async fn auto_prune() -> Result<()> {
     if !state_path().exists() {
         return Ok(());
@@ -257,6 +267,7 @@ pub async fn auto_prune() -> Result<()> {
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
         .collect::<BTreeMap<_, _>>();
     let installed_paths = ToolsetBuilder::new()
+        .with_resolve_options(offline_resolve_options())
         .build(&config)
         .await?
         .list_installed_versions(&config)
@@ -458,13 +469,11 @@ pub async fn auto_prune() -> Result<()> {
             // command would reuse it instead of resolving (and recording) its own.
             let mut ts =
                 crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
-            ts.resolve(&config).await?;
-            crate::config::rebuild_shims_and_runtime_symlinks_after_removal(
-                &config,
-                &ts,
-                &removed_paths,
-            )
-            .await
+            ts.resolve_with_opts(&config, &offline_resolve_options())
+                .await?;
+            // Removing a replaced version changes nothing a lockfile records.
+            crate::config::rebuild_links_and_shims(&config, &ts, &removed_paths, &removed_paths)
+                .await
         }
         .await;
         match reconcile {
