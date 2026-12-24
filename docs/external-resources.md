@@ -4,10 +4,10 @@ description: "Find community articles, podcasts, and videos about mise, and othe
 
 # External resources
 
-This page lists community articles, podcasts, and videos about mise, and other
-tools from its author that work alongside it. Older posts may use commands or
-options that have since changed; check the [configuration](/configuration.html)
-and [CLI reference](/cli/) when you adapt them.
+Community articles, podcasts, and videos about mise, along with other tools from
+its author that work alongside it. Older posts may use commands or options that
+have since changed; check the [configuration](/configuration.html) and
+[CLI reference](/cli/) when you adapt them.
 
 ## Articles and tutorials
 
@@ -43,4 +43,6 @@ These tools come from mise's author and work alongside it:
 - [usage](https://usage.jdx.dev/): define CLI arguments, help, and completions;
   mise uses it for [task arguments](/tasks/task-arguments.html).
 
-To suggest a resource or correct a link, see [Contributing](/contributing.html).
+To suggest a resource or report a broken link, open a thread in
+[GitHub Discussions](https://github.com/jdx/mise/discussions) or see
+[Contact](/contact.html).

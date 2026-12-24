@@ -1,9 +1,16 @@
 ---
-description: "[experimental] Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
+description: "Write an experimental Lua plugin that reads and writes bootstrap settings from mise.toml, such as desktop or app preferences."
 socialDescription: "Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
 ---
 
 # Writing settings plugins <Badge type="warning" text="experimental" />
+
+::: warning Experimental
+Settings plugins are experimental. Users must set
+[`experimental = true`](/configuration/settings.html#experimental) or
+`MISE_EXPERIMENTAL=1` to run them. The built-in `git`, `host`, and `macos`
+sections do not require `experimental`.
+:::
 
 A settings plugin applies the settings of one program or desktop, such as a
 Linux distro's appearance settings, from a `[bootstrap.settings.<plugin>]`
@@ -56,6 +63,24 @@ mise bootstrap settings apply desk
 mise bootstrap settings status --missing desk
 ```
 
+## metadata.lua {#metadata-lua}
+
+`metadata.lua` sits at the plugin root and defines the `PLUGIN` table. `name`
+and `version` are required; the other metadata fields are optional:
+
+```lua [metadata.lua]
+PLUGIN = {
+  name = "desk",
+  version = "0.1.0",
+  description = "Manage desktop appearance settings",
+  homepage = "https://github.com/your-org/mise-desk",
+  license = "MIT",
+}
+```
+
+Keep `metadata.lua` to static assignments: mise executes it every time it loads
+the plugin.
+
 ## mise.plugin.toml {#mise-plugin-toml}
 
 `mise.plugin.toml` is optional. Its `[bootstrap-settings]` table describes the
@@ -88,8 +113,33 @@ of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
 ```lua [hooks/settings_read.lua]
+local file = require("file")
+local json = require("json")
+local NULL = json.decode("null")
+
+local function settings_path()
+  local home = os.getenv("HOME")
+  if not home then
+    error("HOME is not set")
+  end
+  return file.join_path(home, ".config", "desk", "settings.json")
+end
+
 function PLUGIN:SettingsRead(ctx)
-  return { values = { ["appearance.blur"] = false, ["appearance.blur_strength"] = 2 } }
+  local path = settings_path()
+  if not file.exists(path) then
+    return { values = {} }
+  end
+
+  local data = json.decode(file.read(path))
+  local values = {}
+  for _, key in ipairs(ctx.keys) do
+    local current = data[key]
+    if current ~= nil and current ~= NULL then
+      values[key] = current
+    end
+  end
+  return { values = values }
 end
 ```
 
@@ -99,14 +149,43 @@ Keep it free of side effects and prompts.
 ## SettingsWrite {#settingswrite}
 
 `ctx.changes` holds only the keys whose value differs, each a table with
-`key`, `from` (`nil` when unset), and `to`. Write each one. Return nothing, or
-`follow_up`, a list of steps the user must take for the change to show:
+`key`, `from` (`nil` when unset), and `to`. Write each one without resetting
+unrelated keys. Return nothing, or `follow_up`, a list of steps the user must
+take for the change to show:
 
 ```lua [hooks/settings_write.lua]
-function PLUGIN:SettingsWrite(ctx)
-  for _, change in ipairs(ctx.changes) do
-    -- write change.to for change.key
+local file = require("file")
+local json = require("json")
+
+local function settings_dir()
+  local home = os.getenv("HOME")
+  if not home then
+    error("HOME is not set")
   end
+  return file.join_path(home, ".config", "desk")
+end
+
+function PLUGIN:SettingsWrite(ctx)
+  local dir = settings_dir()
+  local path = file.join_path(dir, "settings.json")
+  file.mkdir(dir)
+
+  local data = {}
+  if file.exists(path) then
+    data = json.decode(file.read(path))
+  end
+
+  for _, change in ipairs(ctx.changes) do
+    data[change.key] = change.to
+  end
+
+  local handle, err = io.open(path, "w")
+  if not handle then
+    error("failed to open " .. path .. ": " .. tostring(err))
+  end
+  handle:write(json.encode(data) .. "\n")
+  handle:close()
+
   return { follow_up = { "log out and back in to apply the new theme" } }
 end
 ```
@@ -126,6 +205,17 @@ write a larger one.
 
 The hooks can use the `cmd`, `json`, `file`, and other modules in the
 [Plugin Lua reference](/plugin-lua-modules.html).
+
+## Troubleshooting {#troubleshooting}
+
+| Symptom                                                | Cause and fix                                                                                                                                                                         |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plugin <name> is not a bootstrap settings plugin`     | The directory must contain `metadata.lua` and both `hooks/settings_read.lua` and `hooks/settings_write.lua`, and must not contain `hooks/backend_install.lua`.                        |
+| Command refuses to run a settings plugin section       | Set [`experimental = true`](/configuration/settings.html#experimental) or `MISE_EXPERIMENTAL=1`.                                                                                      |
+| `<plugin>: <key> is <actual> after writing <declared>` | The post-write `SettingsRead` returned a different value or type (such as `"4"` instead of `4`). Check that both hooks read and write the same backing store and preserve TOML types. |
+| `<plugin> needs '<binary>', which was not found`       | A program listed in `requires` is missing from `PATH` and global `[tools]`. Install it on the host or add it to global `[tools]`.                                                     |
+| Integer value rejected before `SettingsWrite` runs     | Lua 5.1 represents numbers as 64-bit floats, which lose precision above 2^53. Store larger integers as strings instead.                                                               |
+| Hook fails with an unclear error                       | Run `MISE_DEBUG=1 mise bootstrap settings status <plugin>` or `MISE_DEBUG=1 mise bootstrap settings apply --dry-run <plugin>` to inspect Lua tracebacks and command output.           |
 
 ## Shipping with a distro {#system-plugins}
 

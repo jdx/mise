@@ -130,7 +130,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.md): Lend a remote host read-only access to private GitHub repositories for one SSH session, without copying your token to it.
 - [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and applies only commits signed by allowed SSH keys.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/index.md): Declare machine-wide packages in mise.toml and install them with apt, Homebrew, WinGet, and other package managers.
-- [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install Alpine Linux packages with apk from mise.toml, including version pins.
+- [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install and upgrade Alpine Linux packages with apk from mise.toml, including version pins and rootless elevation behavior.
 - [apt](https://mise.jdx.dev/bootstrap/packages/apt.md): Install and remove Debian and Ubuntu packages and apt sources with apt-get from mise.toml, including version pins.
 - [aur](https://mise.jdx.dev/bootstrap/packages/aur.md): Install Arch User Repository packages from mise.toml with the yay or paru AUR helper.
 - [brew](https://mise.jdx.dev/bootstrap/packages/brew.md): Install Homebrew formulae into the standard Homebrew prefix, with or without Homebrew installed.
@@ -208,7 +208,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Backend plugins](https://mise.jdx.dev/backend-plugin-development.md): Write a Lua plugin that installs a family of tools under its own prefix, such as acme:deploy.
 - [Environment plugins](https://mise.jdx.dev/env-plugin-development.md): Write a Lua plugin that sets environment variables and PATH entries from an [env] directive.
 - [Package manager plugins](https://mise.jdx.dev/package-plugin-development.md): Write a Lua plugin that adds a package manager, such as VS Code extensions, to bootstrap packages.
-- [Settings plugins](https://mise.jdx.dev/settings-plugin-development.md): [experimental] Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop.
+- [Settings plugins (experimental)](https://mise.jdx.dev/settings-plugin-development.md): Write an experimental Lua plugin that reads and writes bootstrap settings from mise.toml, such as desktop or app preferences.
 - [Plugin Lua reference](https://mise.jdx.dev/plugin-lua-modules.md): Look up the globals, metadata fields, hook files and Lua modules that mise provides to plugin hooks.
 - [Publishing plugins](https://mise.jdx.dev/plugin-publishing.md): Release a mise plugin from Git or as a signed archive, test the published revision, and show users how to pin it.
 - [asdf plugins (legacy)](https://mise.jdx.dev/asdf-legacy-plugins.md): Use, maintain and test shell-script asdf plugins with mise, and port them to Lua tool plugins.
@@ -239,7 +239,6 @@ pages for the version that is installed, as a skill for coding agents:
 - [Releases](https://mise.jdx.dev/releases.md): Browse every mise release with its number of changes and the issues resolved since September 2026, and learn how version numbers work.
 - [Contact](https://mise.jdx.dev/contact.md): Find where to ask questions, report bugs and security issues, suggest features, and reach the mise maintainer.
 - [Demo](https://mise.jdx.dev/demo.md): Watch mise run one-off commands with mise exec, install global tools, and switch Node.js versions between a global default and a project.
-- [mise run: the song](https://mise.jdx.dev/mise-en-place.md): Watch the mise run music video, the mise theme song, and read the lyrics. Download the video in 1080p or 4K, or the MP3.
 - [External resources](https://mise.jdx.dev/external-resources.md): Find community articles, podcasts, and videos about mise, and other tools from its author that work alongside it.
 
 ## Contributing

@@ -70,7 +70,9 @@ is deprecated.
 ### Contributors
 
 See [everyone who has contributed](https://github.com/jdx/mise/graphs/contributors).
-To help with code, docs, or tests, read [Contributing](/contributing.html).
+mise does not accept external pull requests. Report bugs or discuss ideas
+through [Contact](/contact.html), and read [Contributing](/contributing.html)
+for issue guidelines, project layout, and how to build from source.
 
 ## Support mise {#supporting-mise}
 
