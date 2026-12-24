@@ -26,7 +26,10 @@ assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise latest nix:jq" "1.8.2"
 assert_contains "mise ls-remote nix:jq" "1.8.2"
 # Repeated listings must still respect the experimental gate.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise ls-remote nix:jq" "the nix backend is experimental"
-assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "cannot evaluate nixpkgs"
+assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "nixpkgs has no package missing"
+assert_fail_contains "MISE_OFFLINE=1 mise install nix:jq@99" "nix:jq@99 is not available: pinned nixpkgs provides nix:jq@1.8.2"
+# The hosted index lookup that came first is not the user's problem.
+assert_not_contains "MISE_STATE_DIR=$PWD/no-index-state env -u MISE_NIX_INDEX MISE_OFFLINE=1 mise ls-remote nix:missing 2>&1 || true" "hosted Nix index"
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
   assert_contains "mise ls-remote nix:shfmt" "3.14.1"
 else

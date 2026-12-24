@@ -4,7 +4,7 @@ use super::super::{admission::admit, hosted, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
-use jdix_lib::nix::nixpkgs::{LargeSource, Tool, select_tool};
+use jdix_lib::nix::nixpkgs::{LargeSource, SelectError, Tool, select_tool};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -23,6 +23,59 @@ pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
     lookup.as_ref().is_err_and(|e| {
         e.is::<hosted::Absent>() || e.is::<hosted::Unavailable>() || e.is::<MissingVersion>()
     })
+}
+
+/// The pinned nixpkgs answered, and it cannot provide the requested tool.
+/// Looking elsewhere or trying again does not change that, so this is the
+/// whole message, without the lookup steps that led to it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Refused(String);
+
+/// A lookup in the pinned nixpkgs that followed a miss in the hosted index
+/// failed. Name both steps, unless the answer is about the tool itself.
+pub(super) fn fallback_error(error: eyre::Report) -> eyre::Report {
+    if error.is::<Refused>() {
+        return error;
+    }
+    error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
+}
+
+/// Say what is wrong with the tool the user named, where the evaluator only
+/// says what stopped it.
+fn explain(attr: &str, error: SelectError) -> eyre::Report {
+    let reason = error.to_string();
+    // The evaluator adds positions inside nixpkgs on later lines.
+    let first = reason.lines().next().unwrap_or_default();
+    let missing = |name: &str| first.ends_with(&format!("missing attribute {name:?}"));
+    let message = if matches!(error, SelectError::InvalidRequest) {
+        format!(
+            "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
+        )
+    } else if attr.split('.').any(missing) {
+        format!("nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages")
+    } else if let Some((_, refusal)) = reason.split_once("Refusing to evaluate package ") {
+        // What follows is advice on Nix settings, which mise does not read.
+        let refusal: Vec<_> = refusal
+            .lines()
+            .map(str::trim)
+            .take_while(|line| {
+                !line.is_empty() && !line.starts_with("a) ") && !line.starts_with("See also")
+            })
+            .collect();
+        format!(
+            "nixpkgs does not allow nix:{attr}, and mise has no setting to allow it. Use another backend. \
+             nixpkgs says: package {}",
+            refusal.join(" ")
+        )
+    } else if first.ends_with("exceeds evaluator limits") {
+        format!(
+            "nix:{attr} is too large for mise to evaluate from nixpkgs. Use another backend for it"
+        )
+    } else {
+        return eyre::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
+    };
+    Refused(message).into()
 }
 
 fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
@@ -138,7 +191,7 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
-            Ok(select_tool(source, system, attr)?)
+            select_tool(source, system, attr).map_err(|error| explain(attr, error))
         })
     }
 
@@ -216,11 +269,19 @@ fn from_tool(
     let record = tool.record();
     let selected = &record.selection;
     ensure!(
-        selected.version != "latest" && version.is_none_or(|v| v == selected.version),
-        "pinned nixpkgs provides nix:{}@{} on {platform}",
-        selected.attr,
-        selected.version
+        selected.version != "latest",
+        "expected a concrete Nix version for {}",
+        selected.attr
     );
+    if let Some(version) = version.filter(|v| *v != selected.version) {
+        return Err(Refused(format!(
+            "nix:{attr}@{version} is not available: pinned nixpkgs provides nix:{attr}@{} on \
+             {platform}. Request that version, or use another backend for {version}",
+            selected.version,
+            attr = selected.attr,
+        ))
+        .into());
+    }
     let hash = Sha256::digest(serde_json::to_vec(&(&url, &record))?);
     Ok(Output {
         record: Record::Native(tool),
@@ -477,6 +538,55 @@ mod tests {
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
         assert!(replay(Source::Hosted, Some(&lock)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_refused_tool_names_the_problem_and_not_nix_settings() {
+        use jdix_lib::nix::nixpkgs::select_tool;
+        let module = r#"{ system, ... }: {
+          unfree = throw "Refusing to evaluate package 'x-1' in /src/x.nix:1 because it has an unfree license\n  a) To temporarily allow unfree packages, set NIXPKGS_ALLOW_UNFREE=1";
+          broken = throw "Refusing to evaluate package 'y-1' because it has problems:\n  - broken: This package is broken.\n\n  See also https://example.invalid";
+          other = throw "some other failure";
+          nested = { };
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])
+            .unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let source = LargeSource::verify(&nar, &hash).unwrap();
+        let error = |attr| {
+            explain(
+                attr,
+                select_tool(&source, "x86_64-linux", attr).unwrap_err(),
+            )
+        };
+        for attr in ["ripgerp", "nested.ripgerp"] {
+            assert_eq!(
+                error(attr).to_string(),
+                format!(
+                    "nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages"
+                )
+            );
+        }
+        assert!(
+            error("a/b")
+                .to_string()
+                .contains("not a nixpkgs attribute path")
+        );
+        let unfree = error("unfree");
+        assert!(unfree.is::<Refused>());
+        assert!(
+            unfree
+                .to_string()
+                .ends_with("because it has an unfree license")
+        );
+        assert!(
+            error("broken")
+                .to_string()
+                .ends_with("has problems: - broken: This package is broken.")
+        );
+        let other = error("other");
+        assert!(!other.is::<Refused>());
+        assert!(format!("{other:#}").contains("some other failure"));
     }
 
     #[test]
