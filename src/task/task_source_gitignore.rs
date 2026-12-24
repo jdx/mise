@@ -115,17 +115,12 @@ impl GitIgnored {
     /// otherwise drop every file in it.
     pub(crate) fn discover_within(dir: &Path, root: &Path) -> Option<Self> {
         let dir = lexical_normalize(&absolute(dir));
-        // A task directory need not exist yet.
-        let mut start = dir.ancestors().find(|dir| dir.is_dir())?;
-        // Source paths keep the spelling of `dir`. Discovery follows a
-        // symlink, to a work tree that holds none of them or to no work tree
-        // at all, so go on from the directory the link is in.
-        let mut repo = loop {
-            match Self::discover(start).filter(|repo| repo.relative(start).is_some()) {
-                Some(repo) => break repo,
-                None => start = start.parent()?,
-            }
-        };
+        // The nearest `.git` along the path as written says which work tree
+        // the source paths are in. Asking git to search from `dir` would
+        // follow a symlink out of it, and would pass over a repository that
+        // cannot be opened to one whose rules may ignore all of it.
+        let claimed = dir.ancestors().find(|dir| dir.join(".git").exists())?;
+        let mut repo = Self::open_at(claimed);
         let root = lexical_normalize(&absolute(root));
         if repo.relative(&root).is_none()
             && let Some(parent) = repo.workdir.parent()
@@ -133,6 +128,33 @@ impl GitIgnored {
             repo.outer = Self::discover_within(parent, &root).map(Arc::new);
         }
         Some(repo)
+    }
+
+    /// The work tree rooted at `workdir`, a directory holding a `.git`. If
+    /// git cannot open it, nothing in it is ignored.
+    fn open_at(workdir: &Path) -> Self {
+        let canonical = workdir.canonicalize().ok();
+        if let Some(mut repo) = Self::discover(workdir)
+            && repo.workdir.canonicalize().ok() == canonical
+        {
+            repo.workdir = workdir.to_path_buf();
+            repo.canonical_workdir = canonical.filter(|c| c != workdir);
+            return repo;
+        }
+        warn!(
+            "{GITIGNORE_ENTRY}: could not open the git repository at {}, so no source in it is ignored",
+            workdir.display()
+        );
+        Self {
+            canonical_workdir: canonical.filter(|c| c != workdir),
+            workdir: workdir.to_path_buf(),
+            index: None,
+            ignore_case: false,
+            info_exclude: Gitignore::empty(),
+            dirs: Mutex::new(HashMap::new()),
+            nested: Mutex::new(HashMap::new()),
+            outer: None,
+        }
     }
 
     /// Whether a walk may skip the directory `dir`: git ignores it, and it
@@ -463,6 +485,20 @@ mod tests {
         let ignored = GitIgnored::discover_within(&wt, root).unwrap();
         assert!(!ignored.is_ignored(&wt.join("debug.log"), false));
         assert!(ignored.is_ignored(&wt.join(".git/config"), false));
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[test]
+    fn a_repository_that_cannot_be_opened_is_not_left_to_the_outer_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\n*.log\n");
+        let wt = root.join("trees/wt");
+        fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        write(&wt.join(".git/config"), "[core\n");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("input.txt"), false));
         assert!(ignored.is_ignored(&root.join("debug.log"), false));
     }
 
