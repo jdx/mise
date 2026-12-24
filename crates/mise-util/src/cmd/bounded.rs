@@ -42,8 +42,10 @@ impl CmdLineRunner<'_> {
                 err.into()
             }
         })?;
-        let _running = self.register_guard(child.id());
+        // Before registering, which may stop the child: Windows cannot put a process
+        // that is ending into a job.
         let tree = ChildTree::new(&mut child)?;
+        let _running = self.register_guard(child.id());
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         // One budget for both pipes: judging them only once both reach EOF

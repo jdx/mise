@@ -1795,6 +1795,18 @@ async fn a_failure_kill_between_a_start_and_its_tracking_is_not_lost() {
         crate::errors::ProcessError::is_killed_by_signal(&err),
         "{err:?}"
     );
+    // A raw command is not tracked, but is stopped all the same.
+    let err = super::CmdLineRunner::new("sleep")
+        .arg("5")
+        .raw(true)
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
     // Cleanup that a failure must not cut short still runs to its end.
     super::CmdLineRunner::new("sleep")
         .arg("0.1")

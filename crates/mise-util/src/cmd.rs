@@ -2192,11 +2192,16 @@ impl<'a> CmdLineRunner<'a> {
             RunningPid::Normal
         };
         let (command, failure_sweeps) = list_pid(pid, policy);
-        let missed = !self.spared && failure_sweeps != self.failure_sweeps_before;
-        if missed || self.asked_to_stop() {
+        if self.missed_failure_kill(failure_sweeps) || self.asked_to_stop() {
             self.stop_started(pid);
         }
         command
+    }
+
+    /// Whether a [`Self::kill_unspared`] that this command is not spared from has run
+    /// since the runner was made, given the current value of [`FAILURE_SWEEPS`].
+    fn missed_failure_kill(&self, failure_sweeps: usize) -> bool {
+        !self.spared && failure_sweeps != self.failure_sweeps_before
     }
 
     /// [`Self::register`], until the returned guard is dropped.
@@ -3369,7 +3374,7 @@ impl<'a> CmdLineRunner<'a> {
         // Not tracked, but its PID may have been an earlier command's.
         #[cfg(unix)]
         let command = claim_untracked_pid(id);
-        if self.asked_to_stop() {
+        if self.missed_failure_kill(FAILURE_SWEEPS.load(Ordering::SeqCst)) || self.asked_to_stop() {
             self.stop_started(id);
         }
         if is_cancelled() {
