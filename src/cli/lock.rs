@@ -1061,7 +1061,7 @@ impl Lock {
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
         }
-        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
+        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, None)
             .await
     }
 
@@ -1120,6 +1120,60 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
     ) -> Result<()> {
+        Self::after_install(None)
+            .run_with_installed(Some(installed), mode, config.clone(), None)
+            .await?;
+        // `mise use --path ../project/mise.toml` writes a config this directory
+        // does not load, so its lockfile is generated as seen from its own.
+        for path in crate::config::saved_configs_elsewhere(&config).await? {
+            // The edit is saved by now, and repeating the command may find nothing
+            // to do, so a failure says how to finish instead.
+            if let Err(err) = Self::generate_for_config(&config, &path, installed, mode).await {
+                warn!(
+                    "not updating the lockfile of {}: {err:#}, run `{}`",
+                    display_path(&path),
+                    crate::config::lock_command(&path)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Generate the lockfile of `path` as seen from its own directory.
+    async fn generate_for_config(
+        config: &Arc<Config>,
+        path: &Path,
+        installed: &[crate::toolset::ToolVersion],
+        mode: LockfileUpdateMode,
+    ) -> Result<()> {
+        // Nobody ran a command in that project, so all of this takes its trust as it is.
+        let _refused = crate::config::config_file::refuse_new_trust();
+        if crate::config::leave_inactive_env_lockfile(path).await? {
+            return Ok(());
+        }
+        let Some(view) = config.seen_from_config(path).await? else {
+            return Ok(());
+        };
+        if view.lockfile_setting() == Some(false) {
+            return Ok(());
+        }
+        let (lockfile_path, _) =
+            lockfile::lockfile_path_for_config(path, view.monorepo_lockfile_root().as_deref());
+        // Checked before anything resolves, and again for every tool being
+        // locked once they are known.
+        if crate::config::leave_other_backends_lockfile(config, &view, path, &lockfile_path, &[])
+            .await?
+        {
+            return Ok(());
+        }
+        Self::after_install(Some(BTreeSet::from([lockfile_path])))
+            .run_with_installed(Some(installed), mode, view, Some((config, path)))
+            .await
+    }
+
+    /// The run that follows an install or a config edit, over `lockfiles` or all
+    /// of those in scope.
+    fn after_install(lockfiles: Option<BTreeSet<PathBuf>>) -> Self {
         Self {
             tool: vec![],
             global: false,
@@ -1134,10 +1188,8 @@ impl Lock {
             sidecars: false,
             check: false,
             verify: false,
-            lockfiles: None,
+            lockfiles,
         }
-        .run_with_installed(Some(installed), mode, config)
-        .await
     }
 
     async fn run_with_installed(
@@ -1145,6 +1197,9 @@ impl Lock {
         installed: Option<&[crate::toolset::ToolVersion]>,
         mode: LockfileUpdateMode,
         config: Arc<Config>,
+        // The config this command loaded and the file it edited, when `config`
+        // is that file's project seen from elsewhere.
+        elsewhere: Option<(&Arc<Config>, &Path)>,
     ) -> Result<()> {
         lockfile::suppress_outdated_lockfile_warning(&config);
         if self.upgrade && !self.tool.is_empty() {
@@ -1198,7 +1253,7 @@ impl Lock {
             crate::config::use_cached_remote_task_includes();
         }
         let task_load_context = crate::task::TaskLoadContext::all();
-        let tasks = match config.tasks_with_context(Some(&task_load_context)).await {
+        let tasks = match config.tasks_for_lock(&task_load_context).await {
             Ok(tasks) => tasks,
             // Installing must not fail because a task include (say a private
             // git repository) is unreachable. Locking without the tasks would
@@ -1319,6 +1374,21 @@ impl Lock {
         // resolve just like a config-level tool, and a later failure must not leave
         // earlier environment/local/monorepo lockfiles partially updated.
         let prepared_targets = self.prepare_targets(&run).await?;
+        if let Some((invocation, path)) = elsewhere {
+            for target in &prepared_targets {
+                if crate::config::leave_other_backends_lockfile(
+                    invocation,
+                    &config,
+                    path,
+                    &target.lockfile_path,
+                    &target.tools,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+        }
         if generate && installed.is_none() {
             self.reject_unconfigured_tool_args(&run, &prepared_targets)?;
         }

@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 pub use settings::{CompilePurpose, Settings, SettingsExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -98,9 +99,10 @@ use monorepo::{
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
 pub use rebuild::{
-    generate_lockfiles_after_changes, rebuild_shims_and_runtime_symlinks,
+    generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
+    lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
-    rebuild_shims_and_runtime_symlinks_targeting,
+    rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
 pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
@@ -308,6 +310,16 @@ pub(crate) fn has_config_redactions() -> bool {
 
 pub(crate) fn is_loaded() -> bool {
     _CONFIG.read().unwrap().is_some()
+}
+
+/// Whether mise loads `path` when run from its own config root.
+async fn loads_from_own_root(path: &Path) -> Result<bool> {
+    let path = path.absolutize()?;
+    let root = config_file::config_root::config_root(&path);
+    let (paths, _) = load_config_hierarchy_from_dir(&root).await?;
+    Ok(paths
+        .iter()
+        .any(|loaded| crate::lockfile::same_file_path(loaded, &path)))
 }
 
 impl Config {
@@ -1019,6 +1031,68 @@ impl Config {
                     None
                 }
             })
+    }
+
+    /// The config as seen from the directory of `path`, a config file that need
+    /// not be loaded here. `None` when mise would not load `path` from there,
+    /// such as `other.toml` or the config of an environment that is not active.
+    pub async fn seen_from_config(&self, path: &Path) -> Result<Option<Arc<Self>>> {
+        if !loads_from_own_root(path).await? {
+            return Ok(None);
+        }
+        let root = config_file::config_root::config_root(&path.absolutize()?);
+        self.seen_from_root(&root, None).await.map(Some)
+    }
+
+    /// The config as mise sees it from `root`, loading `extra` too when the
+    /// hierarchy of `root` does not include it. Vars and env that do not resolve
+    /// are left out. Fails when a TOML config there is not trusted.
+    pub(crate) async fn seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
+        let extra = extra.filter(|extra| {
+            extra.is_file()
+                && !paths
+                    .iter()
+                    .any(|path| crate::lockfile::same_file_path(path, extra))
+        });
+        if let Some(extra) = extra {
+            paths.insert(0, extra.to_path_buf());
+        }
+        // Loading another project's files must not trust them on this command's behalf.
+        let mut trusted = vec![];
+        for path in paths {
+            // Some configs, such as one that only lists tools, load without trust.
+            if is_global_config(&path)
+                || config_file::is_path_trusted(&path)
+                || !config_file::config_requires_trust(&path)
+            {
+                trusted.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "toml") {
+                bail!("{} is not trusted", display_path(&path));
+            }
+            // Other untrusted files only pick versions, so they can be left out.
+        }
+        let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
+        // Cleanup and lockfiles matter more than a complete env: what does not
+        // resolve is left out.
+        self.seen_from(root, files, true).await
+    }
+
+    /// Whether this is another directory's config, not the current one's.
+    pub fn is_seen_from_elsewhere(&self) -> bool {
+        self.dir_view.is_some()
+    }
+
+    /// The `lockfile` setting of the directory this config is seen from.
+    pub fn lockfile_setting(&self) -> Option<bool> {
+        match &self.dir_view {
+            Some(view) => view.lockfile,
+            None => Settings::get().lockfile,
+        }
     }
 
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than

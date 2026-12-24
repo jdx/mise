@@ -7,7 +7,7 @@ use crate::{args::ToolArg, file::display_path};
 use eyre::Context;
 use indexmap::IndexSet;
 pub use mise_util::env::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 use std::sync::RwLock;
@@ -120,6 +120,13 @@ pub(crate) fn env_conf_d() -> bool {
 pub(crate) fn env_conf_d_default() -> bool {
     static DEFAULT: Lazy<bool> = Lazy::new(|| env_conf_d_default_for_version(&crate::version::V));
     *DEFAULT
+}
+
+/// [`env_conf_d`] as a run from `dir` would resolve it.
+pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
+    MISE_ENV_CONF_D
+        .or_else(|| miserc::env_conf_d_in(dir))
+        .unwrap_or_else(env_conf_d_default)
 }
 
 /// [`env_conf_d_setting`] for the global and system config directories, which
@@ -324,7 +331,7 @@ impl TaskEnvironments {
 }
 
 pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| miserc::get_ignored_config_paths().map(|paths| paths.iter().cloned().collect()))
         .unwrap_or_default()
 });
@@ -332,42 +339,66 @@ pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
 /// over every tracked config whose result must not depend on the working directory,
 /// and for global and system config, which a project must not be able to hide.
 pub(crate) static MISE_GLOBAL_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| {
             miserc::get_global_ignored_config_paths().map(|paths| paths.iter().cloned().collect())
         })
         .unwrap_or_default()
 });
-fn env_ignored_config_paths() -> Option<Vec<PathBuf>> {
-    let invocation_cwd = miserc::invocation_cwd()
+/// `ignored_config_paths` as a run from `dir` would see it.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Vec<PathBuf> {
+    env_ignored_config_paths(dir)
+        .or_else(|| miserc::ignored_config_paths_in(dir).map(|paths| paths.into_iter().collect()))
+        .unwrap_or_default()
+}
+fn invocation_dir() -> PathBuf {
+    miserc::invocation_cwd()
         .map(Path::to_path_buf)
         .or_else(|| current_dir().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+/// The env var's entries, relative ones resolved against `cwd`.
+fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
     var_os("MISE_IGNORED_CONFIG_PATHS").map(|v| {
         split_paths(&v)
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| miserc::resolve_ignored_config_path(p, &invocation_cwd))
+            .map(|p| miserc::resolve_ignored_config_path(p, cwd))
             .collect()
     })
 }
-pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
+pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
+    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths(), Path::to_path_buf));
+
+/// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
+    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref(), |p| {
+        dir.join(file::replace_path(p))
+    })
+}
+
+/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`, each
+/// resolved by `from` as the run would from its working directory.
+fn ceiling_paths(
+    from_miserc: Option<&BTreeSet<PathBuf>>,
+    from: impl Fn(&Path) -> PathBuf,
+) -> HashSet<PathBuf> {
     var_os("MISE_CEILING_PATHS")
         .map(|v| {
             split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
-                .flat_map(|p| file::ceiling_path_forms(&p))
+                .flat_map(|p| file::ceiling_path_forms(&from(&p)))
                 .collect()
         })
         .or_else(|| {
-            miserc::get_ceiling_paths().map(|paths| {
+            from_miserc.map(|paths| {
                 paths
                     .iter()
-                    .flat_map(|p| file::ceiling_path_forms(p))
+                    .flat_map(|p| file::ceiling_path_forms(&from(p)))
                     .collect()
             })
         })
         .unwrap_or_default()
-});
+}
 
 #[cfg(feature = "self_update")]
 pub(crate) static MISE_SELF_UPDATE_AVAILABLE: Lazy<Option<bool>> =

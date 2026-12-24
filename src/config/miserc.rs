@@ -141,6 +141,45 @@ pub(crate) fn get_env_conf_d() -> Option<bool> {
     get().env_conf_d
 }
 
+/// The env_conf_d value a run from `dir` would read from miserc files, which
+/// may differ from this run's.
+pub(crate) fn env_conf_d_in(dir: &Path) -> Option<bool> {
+    settings_in(dir)?.env_conf_d
+}
+
+/// The ignored_config_paths a run from `dir` would read from miserc files.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
+    settings_in(dir)?.ignored_config_paths
+}
+
+/// The ceiling_paths a run from `dir` would read from miserc files.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> Option<BTreeSet<PathBuf>> {
+    settings_in(dir)?.ceiling_paths
+}
+
+/// Fails as a run from `dir` would when it cannot read one of its miserc files.
+pub(crate) fn check_in(dir: &Path) -> Result<()> {
+    load_in(dir).map(drop)
+}
+
+fn settings_in(dir: &Path) -> Option<MisercSettings> {
+    if super::Settings::no_config() {
+        return None;
+    }
+    Some(load_in(dir).unwrap_or_default())
+}
+
+fn load_in(dir: &Path) -> Result<MisercSettings> {
+    if super::Settings::no_config() {
+        return Ok(MisercSettings::default());
+    }
+    // the path such a run would see as its working directory
+    let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let settings = load_miserc_files_from(find_miserc_files(Some(&dir)), Some(&dir));
+    let _ = take_tera_accessed_files();
+    settings
+}
+
 /// Get the ceiling_paths value from miserc, if set.
 pub(crate) fn get_ceiling_paths() -> Option<&'static BTreeSet<PathBuf>> {
     get().ceiling_paths.as_ref()
@@ -206,6 +245,7 @@ fn render_miserc_template(
     tera: &mut Option<TeraEngine>,
     content: &str,
     config_root: &Path,
+    cwd: Option<&Path>,
 ) -> String {
     if !contains_template_syntax(content) {
         return content.to_string();
@@ -232,10 +272,7 @@ fn render_miserc_template(
         context.insert("env", &EnvMap::new());
     }
     context.insert("config_root", &config_root.to_string_lossy());
-    // Use the invocation directory, not the current one: the global ignore list
-    // is rendered lazily, possibly after `-C` changed directory, and must match
-    // what startup rendered.
-    match invocation_cwd() {
+    match cwd {
         Some(dir) => context.insert("cwd", &dir.to_string_lossy()),
         None => debug!("miserc template: could not determine cwd, `cwd` will be unavailable"),
     };
@@ -463,10 +500,18 @@ fn load_miserc_settings() -> Result<MisercSettings> {
     if super::Settings::no_config() {
         return Ok(MisercSettings::default());
     }
-    load_miserc_files(find_miserc_files())
+    load_miserc_files(find_miserc_files(std::env::current_dir().ok().as_deref()))
 }
 
 fn load_miserc_files(files: Vec<PathBuf>) -> Result<MisercSettings> {
+    // Use the invocation directory, not the current one: the global ignore list
+    // is rendered lazily, possibly after `-C` changed directory, and must match
+    // what startup rendered.
+    load_miserc_files_from(files, invocation_cwd())
+}
+
+/// [`load_miserc_files`] with `cwd` as what templates see as the working directory.
+fn load_miserc_files_from(files: Vec<PathBuf>, cwd: Option<&Path>) -> Result<MisercSettings> {
     let mut merged = MisercSettings::default();
     // Load in reverse precedence order so later loads override earlier ones
     // Tera is initialized lazily inside render_miserc_template — only paid if a file
@@ -484,7 +529,7 @@ fn load_miserc_files(files: Vec<PathBuf>) -> Result<MisercSettings> {
         file::ensure_config_file_size(&path)?;
         if let Ok(Some(content)) = file::read_config_to_string_if_exists(&path) {
             let config_root = path.parent().unwrap_or(Path::new("."));
-            let content = render_miserc_template(&mut tera, &content, config_root);
+            let content = render_miserc_template(&mut tera, &content, config_root, cwd);
             let mut settings = toml::from_str::<MisercSettings>(&content)
                 .map_err(|e| toml_parse_error(&e, &content, &path))?;
             resolve_ignored_config_paths(&mut settings, config_root);
@@ -795,14 +840,15 @@ fn merge_settings(target: &mut MisercSettings, source: MisercSettings) {
     }
 }
 
-/// Find all miserc.toml files in order of precedence (highest first).
-fn find_miserc_files() -> Vec<PathBuf> {
+/// Find all miserc.toml files a run from `cwd` reads, in order of precedence
+/// (highest first).
+fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let ceiling_paths = env_ceiling_paths();
 
     // Local overrides precede shared settings at each directory level.
-    // Use raw std::env to avoid depending on our lazy statics
-    if let Ok(cwd) = std::env::current_dir() {
+    // Callers pass a raw std::env directory to avoid depending on our lazy statics
+    if let Some(cwd) = cwd {
         // Walk up the directory tree, but stop at home or root
         let home: &Path = &dirs::HOME;
         for dir in cwd.ancestors() {
@@ -1230,7 +1276,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
         // Content without template syntax should pass through unchanged
         let mut tera = None;
         let content = r#"env = ["development"]"#;
-        let result = render_miserc_template(&mut tera, content, Path::new("/home/user"));
+        let result = render_miserc_template(&mut tera, content, Path::new("/home/user"), None);
         assert_eq!(result, content);
     }
 
@@ -1243,7 +1289,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
             .cloned()
             .unwrap_or_else(|| "/root".to_string());
         let content = r#"ceiling_paths = ["{{ env.HOME }}"]"#;
-        let result = render_miserc_template(&mut tera, content, &dirs::CONFIG);
+        let result = render_miserc_template(&mut tera, content, &dirs::CONFIG, None);
         assert!(
             result.contains(&home),
             "Expected HOME ({home}) in rendered output, got: {result}"
@@ -1254,7 +1300,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
     fn test_render_project_miserc_template_has_no_env() {
         let mut tera = None;
         let content = r#"env = ["{{ env.HOME | default(value='none') }}"]"#;
-        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"));
+        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"), None);
         assert_eq!(result, r#"env = ["none"]"#);
     }
 
@@ -1331,7 +1377,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
         // nested loops that would never finish are not rendered
         let mut tera = None;
         let content = r#"env = ["{% for a in range(end=100000) %}{% for b in range(end=100000) %}{% endfor %}{% endfor %}x"]"#;
-        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"));
+        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"), None);
         assert_eq!(result, content);
     }
 
@@ -1340,7 +1386,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
         let mut tera = None;
         let config_root = Path::new("/my/project");
         let content = r#"ceiling_paths = ["{{ config_root }}"]"#;
-        let result = render_miserc_template(&mut tera, content, config_root);
+        let result = render_miserc_template(&mut tera, content, config_root, None);
         assert!(
             result.contains("/my/project"),
             "Expected config_root in rendered output, got: {result}"
@@ -1351,7 +1397,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
     fn test_render_miserc_template_os_function() {
         let mut tera = None;
         let content = r#"env = ["{{ os() }}"]"#;
-        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"));
+        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"), None);
         // os() should return a non-empty string (linux, macos, windows, etc.)
         assert!(
             !result.contains("{{ os() }}"),
@@ -1364,7 +1410,7 @@ override_tool_versions_filenames = [".tool-versions", "ci.tool-versions", "mise.
         // An invalid template should fall back to the original content (with a warning)
         let mut tera = None;
         let content = r#"ceiling_paths = ["{{ undefined_function_xyz() }}"]"#;
-        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"));
+        let result = render_miserc_template(&mut tera, content, Path::new("/some/dir"), None);
         // Should return original content unchanged on error
         assert_eq!(result, content);
     }
