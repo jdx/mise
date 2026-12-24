@@ -6,9 +6,7 @@ use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use jdix_nix_build::{
-    BuildError, ClosureProfile, FlakeLocker, LocalFlake, LockOutcome, printable_text,
-};
+use jdix_nix_build::{ClosureProfile, FlakeLocker, LocalFlake, LockOutcome, printable_text};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -142,18 +140,21 @@ fn resolve(
     match result {
         Err(_) if refused.get() => Ok(None),
         Err(error) => {
-            let prefixed = matches!(error, BuildError::Unsupported(_) | BuildError::Invalid(_));
             // With every cause, since a failed request names its URL there.
             let text = format!("{:#}", eyre::Report::from(error));
-            // jdix calls whatever it cannot use a derivation or build input.
-            let reason = match text.split_once(": ") {
-                Some((_, reason)) if prefixed => reason,
-                _ => &text,
-            };
-            Err(eyre!(shown(reason)))
+            Err(eyre!(shown(reason(&text))))
         }
         Ok(outcome) => Ok(Some(outcome)),
     }
+}
+
+/// A jdix error without the words for a derivation or build input, which some
+/// releases put before every reason. Any other text stays whole.
+fn reason(text: &str) -> &str {
+    ["unsupported derivation: ", "invalid build input: "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text)
 }
 
 /// `text` that can quote a flake, without the secrets in its URLs and without
@@ -294,6 +295,14 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_known_prefixes_leave_an_error() {
+        let own = "input 'dep': flake registry lookups";
+        assert_eq!(reason(own), own);
+        assert_eq!(reason(&format!("unsupported derivation: {own}")), own);
+        assert_eq!(reason(&format!("invalid build input: {own}")), own);
+    }
 
     #[test]
     fn a_lock_has_sorted_keys() -> Result<()> {
