@@ -239,7 +239,9 @@ port = 36500
 mise = false
 init = "echo {{ image }}"
 TOML
-assert_fail_contains "mise daemons ls" "cannot be used with a templated image when mise = false"
+assert_fail_contains "mise daemons ls" "cannot be used with a templated image and mise = false"
+sed -i.bak '/^mise = false$/d' mise.local.toml
+MISE_TERA_V1=1 assert_fail_contains "mise daemons ls" "cannot be used with a templated image and the tera_v1 setting"
 
 # A value that init would run as a command stops the start instead.
 cat >mise.local.toml <<'TOML'

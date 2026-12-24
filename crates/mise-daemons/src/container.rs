@@ -241,8 +241,8 @@ pub fn take(name: &str, table: &mut toml::Table) -> Result<Option<Decl>> {
         for (key, value) in declared {
             validate_port_name(name, key)?;
             // Only a container has `{{ image }}`, which a port of that name would
-            // shadow, as `mise_image` would the checked value of a templated one.
-            if key == "image" || key == "mise_image" {
+            // shadow, as `__mise_image` would the checked value of a templated one.
+            if key == "image" || key == "__mise_image" {
                 bail!("[daemons.{name}].ports.{key}: a container's port cannot be named {key}");
             }
             // `http` and `http_port` are exported as the same variable.
@@ -621,7 +621,7 @@ impl Decl {
         let checked = is_templated_and_used(&self.image, init);
         for (index, word) in args.iter().enumerate().skip(ours) {
             run.push(if checked && index == image_at {
-                "{{ mise_image | quote }}".to_string()
+                "{{ __mise_image | quote }}".to_string()
             } else {
                 quote(word)
             });
@@ -976,7 +976,7 @@ pub fn render_init(
         // With a guard, the steps use the value it has rendered and checked.
         if guard.is_some() {
             *step = IMAGE_VARIABLE
-                .replace_all(step, regex::NoExpand("{{ mise_image }}"))
+                .replace_all(step, regex::NoExpand("{{ __mise_image }}"))
                 .into_owned();
         }
         substitute_str(step, vars);
@@ -999,7 +999,7 @@ fn is_templated_and_used(image: &str, steps: &[String]) -> bool {
 
 /// The value of a templated image is known only once the daemon starts, so a step
 /// ahead of the ones that use it stops the start unless it is one line of the
-/// characters of a reference. The step renders it once into `mise_image`, which
+/// characters of a reference. The step renders it once into `__mise_image`, which
 /// the steps after it use, so they get the value that was checked. pitchfork has
 /// no `quote` filter, so it leaves the command to `mise x`, whose filter quotes
 /// the value: whatever it holds, the check reads it as one word. The message has
@@ -1012,7 +1012,7 @@ fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<Stri
     // REFERENCE, for awk, where a `/` ends the pattern.
     let reference = REFERENCE.as_str().replace('/', r"\/");
     Some(format!(
-        "{{% set mise_image %}}{image}{{% endset %}}{{ printf '%s\\n' {{{{ mise_image | quote }}}} | awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}; }}"
+        "{{% set __mise_image %}}{image}{{% endset %}}{{ printf '%s\\n' {{{{ __mise_image | quote }}}} | awk 'NR > 1 || !/{reference}/ || /^$/ || /^-/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to nothing, a flag, or characters a shell would read as syntax' >&2; exit 1; }}; }}"
     ))
 }
 
@@ -1695,6 +1695,8 @@ mod tests {
         assert!(!passes("db 1"));
         assert!(!passes("db:1\nMISE_IMAGE_END\nexit 0"));
         assert!(!passes("$(exit 0)"));
+        assert!(!passes(""));
+        assert!(!passes("--privileged"));
     }
 
     #[test]
@@ -1731,12 +1733,12 @@ mod tests {
             render_init("db", &mut steps, &vars).unwrap();
             assert!(
                 steps[0].starts_with(
-                    "{% set mise_image %}{{ vars.registry }}/db:{{ vars.tag }}{% endset %}"
+                    "{% set __mise_image %}{{ vars.registry }}/db:{{ vars.tag }}{% endset %}"
                 ),
                 "{}",
                 steps[0]
             );
-            assert_eq!(steps[1], "docker pull {{ mise_image }}");
+            assert_eq!(steps[1], "docker pull {{ __mise_image }}");
             vars.insert("image".into(), "[{{ vars.registry }}]:5000/db".into());
             let mut steps = vec!["docker pull {{ image }}".to_string()];
             render_init("db", &mut steps, &vars).unwrap();

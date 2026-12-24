@@ -1322,15 +1322,21 @@ fn build(
             default_data_dir: state_dir(&root).join("data").join(name),
             init: &init,
         })?;
-        // The check a templated image gets in init uses a filter only `mise x` has.
-        // Windows refuses such an image whatever `mise` says.
-        if !cfg!(windows)
-            && table.get("mise").and_then(toml::Value::as_bool) == Some(false)
-            && container::needs_image_guard(&init, &built.template_vars)
-        {
-            bail!(
-                "[daemons.{name}].init: {{{{ image }}}} cannot be used with a templated image when mise = false"
-            );
+        // The check a templated image gets in init uses a filter only `mise x` has,
+        // and syntax Tera 1 lacks. Windows refuses such an image anyway.
+        if !cfg!(windows) && container::needs_image_guard(&init, &built.template_vars) {
+            let unsupported = if table.get("mise").and_then(toml::Value::as_bool) == Some(false) {
+                Some("mise = false")
+            } else if Settings::get().tera_v1 {
+                Some("the tera_v1 setting")
+            } else {
+                None
+            };
+            if let Some(unsupported) = unsupported {
+                bail!(
+                    "[daemons.{name}].init: {{{{ image }}}} cannot be used with a templated image and {unsupported}"
+                );
+            }
         }
         container::render_init(name, &mut init, &built.template_vars)?;
         container::render_probes(name, &mut table, &built.template_vars)?;
@@ -3134,13 +3140,13 @@ mod tests {
             set.daemons["db"].table["run"].as_str().unwrap().to_string()
         };
         let run = daemon("init = 'docker pull {{ image }}'");
-        assert!(run.contains("{{ mise_image | quote }}"), "{run}");
+        assert!(run.contains("{{ __mise_image | quote }}"), "{run}");
         assert!(!run.contains("'{{ vars.img }}'"), "{run}");
         // With nothing to check, run reads the template as before.
         let run = daemon("");
         assert!(run.contains("'{{ vars.img }}'"), "{run}");
 
-        let text = "[daemons.db]\nimage = 'x'\nports.mise_image = 8080\n";
+        let text = "[daemons.db]\nimage = 'x'\nports.__mise_image = 8080\n";
         assert!(load(&files(&[("/project/mise.toml", text)])).is_err());
     }
 
