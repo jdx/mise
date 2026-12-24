@@ -7,6 +7,9 @@ use eyre::Result;
 /// Requires a trusted project on Linux or macOS. Verified public GitHub
 /// inputs and pinned nixpkgs release archives are cached outside the
 /// project for subsequent offline use.
+/// The result is cached too, and is reused until something it depends on
+/// changes. Evaluations that import generated files or fetch other sources
+/// always run again.
 /// Neither flake.lock nor mise.lock is written.
 #[derive(Debug, usage_rs::Args)]
 #[usage(

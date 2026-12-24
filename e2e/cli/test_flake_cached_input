@@ -56,6 +56,8 @@ cp flake.lock ../pins
 assert_contains "mise nix eval path:." "cached-input"
 archives=("$MISE_CACHE_DIR"/nix-inputs/*)
 archive=${archives[0]}
+# The saved evaluation would answer without reading the input.
+rm -r "$MISE_CACHE_DIR/nix-evaluations"
 printf 'corrupt' >>"$archive"
 assert_fail_contains "mise nix eval path:." "SHA-256 mismatch"
 mv "$archive" ../bad-input
