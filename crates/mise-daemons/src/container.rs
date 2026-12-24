@@ -968,18 +968,27 @@ pub fn render_init(
 }
 
 /// The value of a templated image is known only once the daemon starts, so a step
-/// ahead of the ones that use it unquoted stops the start unless it is nothing but
-/// the characters of a reference. The template sits in single quotes, as it does
-/// in `run`. The message has no braces, which would be rendered too.
+/// ahead of the ones that use it stops the start unless it is one line of the
+/// characters of a reference. The value is rendered as text into the command, so it
+/// reaches the check through a quoted here-document, where a quote in it is only a
+/// character. The message has no doubled braces, which would be rendered too.
 fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
     let image = vars.get("image")?;
     if !IMAGE_TEMPLATE.is_match(image) || !steps.iter().any(|step| IMAGE_VARIABLE.is_match(step)) {
         return None;
     }
+    // REFERENCE, for awk, where a `/` ends the pattern.
+    let reference = REFERENCE.as_str().replace('/', r"\/");
     Some(format!(
-        "case '{image}' in *[!]A-Za-z0-9._/:@[-]*) echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1;; esac"
+        "awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' <<'MISE_IMAGE_END' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}\n{image}\nMISE_IMAGE_END\ntrue"
     ))
 }
+
+/// The characters of an image reference, whose registry may be a bracketed IPv6
+/// address.
+static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
+});
 
 static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*image\s*\}\}").unwrap());
@@ -1001,10 +1010,6 @@ fn check_shell_image(
     text: &str,
     vars: &IndexMap<String, String>,
 ) -> Result<()> {
-    // The characters of a reference, whose registry may be a bracketed IPv6 address.
-    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
-    });
     if !IMAGE_VARIABLE.is_match(text) {
         return Ok(());
     }
@@ -1618,6 +1623,28 @@ mod tests {
                 .contains(" exec mise-proj-abc-db-")
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_stops_a_rendered_image_a_shell_would_read_as_syntax() {
+        let vars = IndexMap::from([("image".to_string(), "{{ vars.image }}".to_string())]);
+        let guard = image_guard(&["echo {{ image }}".to_string()], &vars).unwrap();
+        let passes = |value: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(guard.replace("{{ vars.image }}", value))
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(passes("ghcr.io/a/b_c:1.2@sha256:ab"));
+        assert!(passes("[::1]:5000/team/db:3"));
+        assert!(!passes("db:1'; exit 0; '"));
+        assert!(!passes("db 1"));
+        assert!(!passes("db:1\nexit 0"));
+        assert!(!passes("$(exit 0)"));
+    }
+
     #[test]
     fn init_is_substituted_as_written_and_a_shell_image_is_checked() {
         let runtime = "${MISE_CONTAINER_RUNTIME:-docker}";
@@ -1651,7 +1678,7 @@ mod tests {
         } else {
             render_init("db", &mut steps, &vars).unwrap();
             assert!(
-                steps[0].starts_with("case '{{ vars.registry }}/db:{{ vars.tag }}' in "),
+                steps[0].contains("\n{{ vars.registry }}/db:{{ vars.tag }}\n"),
                 "{}",
                 steps[0]
             );
