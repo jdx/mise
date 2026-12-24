@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# What mise says about a flake it cannot use, and what to do next.
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+mkdir project
+cd project || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+# Remote flakes and registry names are not local directories.
+assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
+assert_fail_contains "mise nix build 'github:example/tool#cli'" "Clone the repository"
+assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
+assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
+
+mkdir dep
+echo '{ outputs = { self }: { }; }' >dep/flake.nix
+write_flake() {
+  cat >flake.nix <<NIX
+{
+  inputs.dep.url = "$1";
+  outputs = { self, dep }: {
+    packages.$system.default = derivation {
+      name = "locked";
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+}
+write_flake path:./dep
+git init -q
+git add .
+assert_fail_contains "mise nix eval" "flake.lock is missing"
+assert_fail_contains "mise nix eval" "jdix lock $PWD"
+cat >flake.lock <<'JSON'
+{"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
+JSON
+assert_fail_contains "mise nix eval" "git -C $PWD add flake.lock"
+git add flake.lock
+assert_contains "mise nix eval" "locked"
+assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
+write_flake path:./other
+assert_fail_contains "mise nix eval" "flake.lock does not match the inputs in flake.nix"
