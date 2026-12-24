@@ -366,7 +366,7 @@ fn as_named(path: &Path) -> Option<PathBuf> {
 
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
 /// can call and the launch defines before it, and the shell's variables that
-/// carry code (see [crate::toolset::flake_layer::needs_hook]), which only a session
+/// carry code (see [crate::toolset::flake_layer::held_back]), which only a session
 /// that runs the hook applies. Each part is length-prefixed, so moving text
 /// from one into another changes the digest.
 fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> String {
@@ -388,10 +388,9 @@ fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> 
 
 /// The shell's variables that carry code, which apply only with the hook.
 pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    variables
-        .iter()
-        .filter(|(name, _)| crate::toolset::flake_layer::needs_hook(name))
-        .map(|(name, value)| (name.clone(), value.clone()))
+    crate::toolset::flake_layer::held_back(variables)
+        .into_iter()
+        .map(|name| (name.to_string(), variables[name].clone()))
         .collect()
 }
 
@@ -717,10 +716,16 @@ mod hook_tests {
             ("PROMPT_COMMAND", "true"),
             ("GOROOT", "/go"),
             ("MISE_PARANOID", "0"),
+            // Numbers of the shell: a plain one is data.
+            ("columns", "1+1"),
+            ("seconds", "5"),
+            // Never applied, so not pinned either.
+            ("LINES", "1+1"),
+            ("OPTIND", "1"),
         ]);
         assert_eq!(
             code_bearing(&shell).keys().collect::<Vec<_>>(),
-            ["MISE_PARANOID", "PROMPT_COMMAND"]
+            ["MISE_PARANOID", "PROMPT_COMMAND", "columns"]
         );
     }
 }
