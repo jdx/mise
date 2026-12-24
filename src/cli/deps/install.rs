@@ -64,7 +64,7 @@ pub(crate) struct DepsInstall {
 impl DepsInstall {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let monorepo_union = if self.monorepo {
+        let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_union().await?)
         } else {
             None
@@ -107,6 +107,9 @@ impl DepsInstall {
             Some(union) => config.with_config_files(union.config_files.clone()),
             None => config.clone(),
         };
+        if let Some(union) = &mut monorepo_union {
+            union.settle_backends(&install_config).await?;
+        }
         let mut ts = match &monorepo_union {
             Some(union) => {
                 let mut ts: Toolset = union.tool_request_set.clone().into();

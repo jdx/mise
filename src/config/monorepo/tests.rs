@@ -1,4 +1,5 @@
 use super::*;
+use crate::args::BackendArg;
 use crate::tera::BASE_CONTEXT;
 use dashmap::DashMap;
 use std::fs;
@@ -237,5 +238,59 @@ config_roots = ["apps/api", "apps/web"]
         .unwrap_or_default();
 
     assert_eq!(fixture_versions, vec!["1", "2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_carry_a_project_only_where_its_backend_differs() -> Result<()> {
+    let _config = Config::get().await?;
+    let temp_dir = TempDir::new()?;
+    let path = temp_dir.path().join(".test.mise.toml");
+    fs::write(
+        &path,
+        r#"
+[tools]
+tiny = "1"
+kit = { version = "1", flavor = "lime" }
+pot = "1"
+
+[tool_alias]
+kit = "aqua:owner/kit[flavor=mint,size=2]"
+pot = "aqua:owner/pot[flavor=mint]"
+"#,
+    )?;
+    let mut config_files: ConfigMap = Default::default();
+    config_files.insert(
+        path.clone(),
+        Arc::new(config_file::mise_toml::MiseToml::from_file(&path)?),
+    );
+    let project = project_tools(temp_dir.path().to_path_buf(), &config_files)?;
+    let requests = project
+        .scope(|| config_files[&path].to_tool_request_set())?
+        .in_project(&project);
+    let request = |short: &str| {
+        requests
+            .tools
+            .values()
+            .flatten()
+            .find(|request| request.ba().short == short)
+            .unwrap()
+    };
+
+    assert!(request("tiny").ba().project().is_none());
+    for (short, full, flavor) in [
+        ("kit", "aqua:owner/kit", "lime"),
+        ("pot", "aqua:owner/pot", "mint"),
+    ] {
+        let request = request(short);
+        assert!(request.ba().project().is_some());
+        assert_eq!(request.ba().full_without_opts(), full);
+        assert_eq!(
+            request.options().opts.get("flavor"),
+            Some(&toml::Value::String(flavor.into()))
+        );
+    }
+    // Outside of its project the name is still nothing mise knows.
+    assert_eq!(BackendArg::from("kit").full(), "kit");
     Ok(())
 }

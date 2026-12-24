@@ -323,6 +323,24 @@ Pass tool names to install only those tools, keeping every configured version:
 mise install --monorepo node
 ```
 
+Each project gets the backend that its own [`[tool_alias]`](/dev-tools/aliases.html)
+and `[plugins]` choose, as with `mise install` in its directory. When the root sets
+`terraform = "aqua:hashicorp/terraform"` and `packages/legacy` sets
+`terraform = "asdf:mise-plugins/mise-hashicorp"`, both are installed.
+
+Two backends cannot provide the same version of a tool under one name when they
+would share an install directory, as in the default
+[install layout](/dev-tools/install-layout.html), or a lockfile. Every project then
+gets the same one, with a warning that names the project and the backend it does not
+get: the backend that the lockfile records, else the one that the monorepo root
+chooses, else that of the first config root that asks for the tool. To use both, do one of these:
+
+- Set [`install_layout = "identity"`](/dev-tools/install-layout.html) (experimental),
+  which keeps the installs of each backend apart, and do not
+  [share a lockfile](#lockfiles) between the projects.
+- Use the backend's full name in the project that differs, such as
+  `"asdf:mise-plugins/mise-hashicorp" = "1.9.0"` in its `[tools]`.
+
 Add `--include-task-tools` to also install the tools that tasks declare in their
 own `tools`. `mise ls --monorepo` lists the tools of the config roots, which helps
 when you check which config roots contribute a tool. It leaves out a root version

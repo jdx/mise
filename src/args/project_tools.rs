@@ -1,0 +1,105 @@
+//! The `[tool_alias]` backends and `[plugins]` another project gives its tools.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::plugins::PluginType;
+
+/// What a project's config says about where a short tool name comes from.
+///
+/// A [`super::BackendArg`] looks its `[tool_alias]` and `[plugins]` entries up in the
+/// config of the directory mise runs in. `mise install --monorepo` also installs the
+/// tools of other projects, which can give the same name another backend, so those
+/// carry the entries of their own project.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectTools {
+    root: PathBuf,
+    /// The backend of each `[tool_alias]`.
+    aliases: HashMap<String, String>,
+    /// `[plugins]`, keyed as written.
+    plugins: HashMap<String, String>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<ProjectTools>>> = const { RefCell::new(None) };
+}
+
+/// Restores the project that was current before, also when the closure panics.
+struct Restore(Option<Arc<ProjectTools>>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+    }
+}
+
+impl ProjectTools {
+    pub(crate) fn new(
+        root: PathBuf,
+        aliases: HashMap<String, String>,
+        plugins: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            root,
+            aliases,
+            plugins,
+        }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn alias(&self, short: &str) -> Option<&str> {
+        self.aliases.get(short).map(String::as_str)
+    }
+
+    /// The `[plugins]` entry written as `short`, without a type prefix.
+    pub(super) fn plugin_url(&self, short: &str) -> Option<&str> {
+        self.plugins.get(short).map(String::as_str)
+    }
+
+    /// The type that a prefixed `[plugins]` entry gives the plugin `name`.
+    pub(super) fn plugin_type(&self, name: &str) -> Option<PluginType> {
+        PluginType::configured(&self.plugins, name)
+    }
+
+    /// Run `f` with every tool resolved as this project resolves it. Building a tool
+    /// request layers the options of its alias and of its backend, so they have to come
+    /// from the project before a request exists to carry it.
+    pub(crate) fn scope<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+        let _restore =
+            Restore(CURRENT.with(|current| current.borrow_mut().replace(Arc::clone(self))));
+        f()
+    }
+
+    /// The project of the [`Self::scope`] this thread is in.
+    pub(super) fn current() -> Option<Arc<Self>> {
+        CURRENT.with(|current| current.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_restores_the_outer_project() {
+        let project = |root: &str| {
+            Arc::new(ProjectTools::new(
+                root.into(),
+                Default::default(),
+                Default::default(),
+            ))
+        };
+        let root = || ProjectTools::current().map(|project| project.root().to_path_buf());
+        assert_eq!(root(), None);
+        project("a").scope(|| {
+            project("b").scope(|| assert_eq!(root(), Some("b".into())));
+            assert_eq!(root(), Some("a".into()));
+        });
+        assert_eq!(root(), None);
+    }
+}

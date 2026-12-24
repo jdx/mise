@@ -1,3 +1,4 @@
+use crate::args::ProjectTools;
 use crate::backend::backend_type::BackendType;
 use crate::backend::options::VersionOrder;
 use crate::backend::{ABackend, unalias_backend};
@@ -135,6 +136,9 @@ pub struct BackendArg {
     // the registry name from the declaring project, even after routing
     // has replaced the target with a concrete backend.
     tracked_registry_short: Option<String>,
+    /// The project whose `[tool_alias]` and `[plugins]` say what `short` is, when that
+    /// differs from the config of the directory mise runs in.
+    project: Option<Arc<ProjectTools>>,
     // TODO: make this not a hash key anymore to use this
     // backend: OnceCell<ABackend>,
 }
@@ -370,19 +374,33 @@ fn parse_backend_components_fallible(
     Ok((short, tool_name.to_string(), opts))
 }
 
-fn plugin_backend_type(identifier: &str) -> Option<BackendType> {
+fn plugin_backend_type(identifier: &str, project: Option<&ProjectTools>) -> Option<BackendType> {
     let (plugin_name, _tool_name) = identifier.split_once(':')?;
     // A backend plugin is the directory `plugins/<plugin_name>`, and the name comes from a config
     // key; anything but a plain file name would point somewhere else (`/app:tool` is `/app`).
     if !file::is_plain_file_name(plugin_name) {
         return None;
     }
-    if config::is_loaded() {
-        let config = Config::get_();
-        if let Some(plugin_type) = config.get_configured_plugin_type(plugin_name) {
+    if let Some(project) = project {
+        if let Some(plugin_type) = project.plugin_type(plugin_name) {
             return Some(plugin_type_to_backend_type(plugin_name, plugin_type));
         }
-        if config.get_repo_url(plugin_name).is_some() {
+        if project.plugin_url(plugin_name).is_some() {
+            return Some(BackendType::VfoxBackend(plugin_name.to_string()));
+        }
+    }
+    if config::is_loaded() {
+        let config = Config::get_();
+        if project.is_none()
+            && let Some(plugin_type) = config.get_configured_plugin_type(plugin_name)
+        {
+            return Some(plugin_type_to_backend_type(plugin_name, plugin_type));
+        }
+        let has_source = match project {
+            Some(_) => config.shorthands().contains_key(plugin_name),
+            None => config.get_repo_url(plugin_name).is_some(),
+        };
+        if has_source {
             return Some(BackendType::VfoxBackend(plugin_name.to_string()));
         }
     }
@@ -453,6 +471,7 @@ impl BackendArg {
             registry_version: None,
             install_short: None,
             tracked_registry_short: None,
+            project: None,
             // backend: Default::default(),
         }
     }
@@ -650,6 +669,7 @@ impl BackendArg {
         if !config::is_loaded()
             || (self.resolution.explicit && self.full.is_some())
             || self.env_backend_override().is_some()
+            || self.effective_project().is_some()
         {
             return None;
         }
@@ -673,20 +693,10 @@ impl BackendArg {
         if let Some(msg) = backend::removed_backend_error(&self.short) {
             return Some(msg);
         }
-        let aliased = || {
-            config::is_loaded()
-                .then(|| {
-                    Config::get_()
-                        .all_aliases
-                        .get(unalias_backend(&self.short).as_ref())
-                        .and_then(|a| a.backend.clone())
-                })
-                .flatten()
-        };
         let full = self
             .env_backend_override()
             .or_else(|| self.full.clone().filter(|_| self.resolution.explicit))
-            .or_else(aliased)?;
+            .or_else(|| self.tool_alias())?;
         backend::removed_backend_error(&full).map(|msg| format!("{}: {msg}", self.short))
     }
 
@@ -719,7 +729,8 @@ impl BackendArg {
 
         // Then check if this is a vfox plugin:tool format
         // We cannot reliably determine backend type within install state so we check config first.
-        if let Some(backend_type) = plugin_backend_type(&self.short) {
+        let project = self.effective_project();
+        if let Some(backend_type) = plugin_backend_type(&self.short, project.as_deref()) {
             return backend_type;
         }
 
@@ -735,7 +746,7 @@ impl BackendArg {
         {
             return backend_type;
         }
-        if let Some(backend_type) = plugin_backend_type(&full) {
+        if let Some(backend_type) = plugin_backend_type(&full, project.as_deref()) {
             return backend_type;
         }
 
@@ -760,7 +771,14 @@ impl BackendArg {
         {
             return backend_type;
         }
-        if config::is_loaded() && Config::get_().get_repo_url(&self.short).is_some() {
+        let has_source = match &project {
+            Some(project) => {
+                project.plugin_url(&self.short).is_some()
+                    || project.plugin_type(&self.short).is_some()
+            }
+            None => config::is_loaded() && Config::get_().get_repo_url(&self.short).is_some(),
+        };
+        if has_source {
             return match install_state::get_plugin_type(&self.short).unwrap_or(PluginType::Asdf) {
                 PluginType::Vfox => BackendType::Vfox,
                 PluginType::VfoxBackend => BackendType::VfoxBackend(self.short.to_string()),
@@ -790,13 +808,10 @@ impl BackendArg {
     /// entry separately by `get_backend_alias_opts`, so they survive either way.
     /// Legacy spellings are normalised, so `mytool = "nodejs"` finds `node`.
     pub fn aliased_registry_short(&self) -> Option<String> {
-        if self.has_explicit_backend_identifier() || !config::is_loaded() {
+        if self.has_explicit_backend_identifier() {
             return None;
         }
-        let full = Config::get_()
-            .all_aliases
-            .get(unalias_backend(&self.short).as_ref())
-            .and_then(|a| a.backend.clone())?;
+        let full = self.tool_alias()?;
         // An override replaces the alias. It is checked after the alias is
         // found because most tools have none, and this runs many times per
         // tool: reading the environment costs more than the lookup above.
@@ -868,12 +883,7 @@ impl BackendArg {
     /// backend. Anything else keeps the short the user typed, which resolves
     /// the same way wherever it is read.
     pub fn standalone_key(&self) -> String {
-        let aliased = config::is_loaded()
-            && Config::get_()
-                .all_aliases
-                .get(unalias_backend(&self.short).as_ref())
-                .is_some_and(|a| a.backend.is_some());
-        if aliased {
+        if self.tool_alias().is_some() {
             self.full()
         } else {
             self.short.clone()
@@ -899,34 +909,31 @@ impl BackendArg {
             return full.clone();
         }
 
-        if config::is_loaded() {
-            if let Some(full) = Config::get_()
-                .all_aliases
-                .get(short)
-                .and_then(|a| a.backend.clone())
+        if let Some(full) = self.tool_alias() {
+            if let Some(registry_full) = self
+                .aliased_registry_short()
+                .and_then(|name| REGISTRY.get(name.as_str()))
+                .and_then(|rt| {
+                    rt.backends_for_version(self.registry_version.as_deref())
+                        .first()
+                        .cloned()
+                })
             {
-                if let Some(registry_full) = self
-                    .aliased_registry_short()
-                    .and_then(|name| REGISTRY.get(name.as_str()))
-                    .and_then(|rt| {
-                        rt.backends_for_version(self.registry_version.as_deref())
-                            .first()
-                            .cloned()
-                    })
-                {
-                    return registry_full.to_string();
-                }
-                return full;
+                return registry_full.to_string();
             }
-            if let Some(url) = Config::get_().repo_urls.get(short) {
-                return match install_state::get_plugin_type(short).unwrap_or(PluginType::Asdf) {
-                    PluginType::Asdf => format!("asdf:{url}"),
-                    PluginType::Vfox => format!("vfox:{short}"),
-                    PluginType::VfoxBackend => short.to_string(),
-                    PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
-                };
-            }
+            return full;
+        }
+        if let Some(url) = self.plugin_url() {
+            return match install_state::get_plugin_type(short).unwrap_or(PluginType::Asdf) {
+                PluginType::Asdf => format!("asdf:{url}"),
+                PluginType::Vfox => format!("vfox:{short}"),
+                PluginType::VfoxBackend => short.to_string(),
+                PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
+            };
+        }
 
+        // The current directory's lockfile says nothing about another project's tool.
+        if config::is_loaded() && self.effective_project().is_none() {
             // A locked backend stays in use when the registry moves the tool to
             // another one, so re-resolving a version (`mise lock --bump`,
             // `mise upgrade`) cannot silently change where it installs from.
@@ -1076,11 +1083,7 @@ impl BackendArg {
         if self.short.contains(':') || self.has_env_backend_override() || !config::is_loaded() {
             return None;
         }
-        if Config::get_()
-            .all_aliases
-            .get(&self.short)
-            .is_some_and(|alias| alias.backend.is_some())
-        {
+        if self.tool_alias().is_some() {
             return None;
         }
         let registry = self
@@ -1149,7 +1152,7 @@ impl BackendArg {
     }
 
     pub fn opts(&self) -> ToolVersionOptions {
-        self.resolve_opts_with_layers(self.backend_alias_opts_from_loaded_config(), None, None)
+        self.resolve_opts_with_layers(self.backend_alias_opts(), None, None)
             .into_effective()
     }
 
@@ -1180,11 +1183,7 @@ impl BackendArg {
         config_opts: Option<ToolVersionOptions>,
         request_opts: Option<ToolVersionOptions>,
     ) -> ResolvedToolOptions {
-        self.resolve_opts_with_layers(
-            self.backend_alias_opts_from_loaded_config(),
-            config_opts,
-            request_opts,
-        )
+        self.resolve_opts_with_layers(self.backend_alias_opts(), config_opts, request_opts)
     }
 
     pub(crate) fn resolve_opts_with_layers(
@@ -1258,18 +1257,72 @@ impl BackendArg {
         env_backend_override(&self.short)
     }
 
-    fn backend_alias_opts_from_loaded_config(&self) -> Option<ToolVersionOptions> {
-        if !config::is_loaded() || self.has_env_backend_override() {
+    /// The options in this tool's `[tool_alias]` value.
+    pub(crate) fn backend_alias_opts(&self) -> Option<ToolVersionOptions> {
+        if self.has_env_backend_override() {
             return None;
         }
+        let alias = self.tool_alias()?;
+        split_bracketed_opts(&alias).map(|(_, opts)| parse_tool_options(opts))
+    }
+
+    /// The project this tool belongs to, when that is not the one mise runs in and it
+    /// gives the tool another backend.
+    pub fn project(&self) -> Option<&Arc<ProjectTools>> {
+        self.project.as_ref()
+    }
+
+    /// ` (backend)` for a tool that another project gives its own backend, since the name
+    /// alone can then stand for two tools. Empty for any other.
+    pub(crate) fn project_label(&self) -> String {
+        match self.project {
+            Some(_) => format!(" ({})", self.stored_full()),
+            None => String::new(),
+        }
+    }
+
+    fn effective_project(&self) -> Option<Arc<ProjectTools>> {
+        self.project.clone().or_else(ProjectTools::current)
+    }
+
+    /// The backend a `[tool_alias]` gives this tool.
+    fn tool_alias(&self) -> Option<String> {
         let short = unalias_backend(&self.short);
-        let short = short.as_ref();
-        Config::get_()
-            .all_aliases
-            .get(short)
-            .and_then(|alias| alias.backend.as_deref())
-            .and_then(|backend| split_bracketed_opts(backend).map(|(_, opts)| opts))
-            .map(parse_tool_options)
+        if let Some(project) = self.effective_project() {
+            return project.alias(&short).map(str::to_string);
+        }
+        if !config::is_loaded() {
+            return None;
+        }
+        Config::get_().aliased_backend(&short).map(str::to_string)
+    }
+
+    /// The source a `[plugins]` entry written as this tool's name has.
+    fn plugin_url(&self) -> Option<String> {
+        let short = unalias_backend(&self.short);
+        if let Some(project) = self.effective_project() {
+            return project.plugin_url(&short).map(str::to_string);
+        }
+        if !config::is_loaded() {
+            return None;
+        }
+        Config::get_().repo_urls.get(short.as_ref()).cloned()
+    }
+
+    /// This tool as `project` resolves it at `version`. It carries the project only when
+    /// the config of the directory mise runs in would resolve it to something else.
+    pub(crate) fn in_project(&self, project: &Arc<ProjectTools>, version: &str) -> Self {
+        let mut here = self.clone();
+        here.project = None;
+        here.registry_version = None;
+        let mut there = here.clone();
+        there.project = Some(Arc::clone(project));
+        let [here, there] = [here, there].map(|ba| ba.with_registry_version(version).unwrap_or(ba));
+        if here.full() == there.full() && here.backend_type() == there.backend_type() {
+            here
+        } else {
+            there
+        }
     }
 
     pub(crate) fn set_opts(&mut self, opts: Option<ToolVersionOptions>) {

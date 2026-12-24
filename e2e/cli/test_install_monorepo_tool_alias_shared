@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+
+# Two backends cannot provide one version of a tool from the same install directory
+# or lockfile entry. `mise install --monorepo` and `mise lock` then use one of them
+# for every project, whichever directory they run in, and say so.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+
+echo "=== projects that share a lockfile share the backend of a version ==="
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = true/' mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  rm -f mise.lock
+  assert_contains "cd $dir && mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit as ~/workdir/repo/packages/b"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  # which is what a run in the project uses
+  assert_kits "one 1.0.0" "one 1.0.0"
+  rm mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "not from two:kit"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+done
+# another version has an entry, and so a backend, of its own
+printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  rm -f mise.lock
+  assert_not_contains "cd $dir && mise lock 2>&1" "WARN"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  assert_contains "cat mise.lock" 'backend = "two:kit"'
+  assert_succeed "cd $dir && mise install --monorepo"
+  assert_kits "one 1.0.0" "two 2.0.0"
+done
+rm mise.lock
+cp ../root.toml mise.toml
+
+echo "=== the legacy layout has one directory for a version, and says so ==="
+export MISE_INSTALL_LAYOUT=legacy
+for version in 1.0.0 1; do
+  printf '[tools]\nkit = "%s"\n[tool_alias]\nkit = "two:kit"\n' "$version" >packages/b/mise.toml
+  for dir in . packages/a packages/b; do
+    reset_installs
+    assert_contains "cd $dir && mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit as ~/workdir/repo/packages/b"
+    assert_contains "cd $dir && mise install --monorepo 2>&1" 'install_layout = "identity"'
+    assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+  done
+done
+# another version has a directory of its own
+printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_not_contains "mise install --monorepo 2>&1" "WARN"
+assert_kits "one 1.0.0" "two 2.0.0"
+# and so has the backend's own name
+printf '[tools]\n"two:kit" = "1.0.0"\n' >packages/b/mise.toml
+reset_installs
+assert_not_contains "mise install --monorepo 2>&1" "WARN"
+assert_kits "one 1.0.0" "two 1.0.0"

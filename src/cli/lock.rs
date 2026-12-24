@@ -102,6 +102,8 @@ type ToolSelectors = (BTreeSet<String>, BTreeSet<String>);
 
 struct LockCollectionContext<'a> {
     config: &'a Arc<Config>,
+    /// The projects of the monorepo, when any of them gives a tool another backend.
+    projects: Option<&'a crate::config::MonorepoUnion>,
     toolset: &'a Toolset,
     config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
@@ -259,6 +261,44 @@ async fn keep_locked_python_entries(
             Ok(_) => debug!("{request} has no lockfile entry to keep"),
             Err(err) => debug!("keeping no lockfile entry for {request}: {err:#}"),
         }
+    }
+    Ok(())
+}
+
+/// Lock one version of a tool from one backend. A lockfile has one entry for it, which
+/// would otherwise mix the artifacts of the backends that the projects sharing the
+/// lockfile choose.
+async fn settle_lock_backends(
+    config: &Config,
+    lockfile: &Lockfile,
+    lockfile_path: &Path,
+    tools: &mut Vec<LockTool>,
+) -> Result<()> {
+    use crate::config::{BackendPreference, SharedPlace, warn_other_backend_used};
+
+    let preference = BackendPreference::load(config).await?;
+    let settled = std::mem::take(tools);
+    let shared = SharedPlace::Lockfile(lockfile_path.to_path_buf());
+    let used: Vec<crate::args::BackendArg> = settled
+        .iter()
+        .map(|(ba, tv)| {
+            let locked = lockfile.locked_backend(&ba.short, Some(&tv.version));
+            settled
+                .iter()
+                .filter(|(other, other_tv)| other == ba && other_tv.version == tv.version)
+                .min_by_key(|(other, _)| {
+                    let locked = locked.as_deref() == Some(other.stored_full().as_str());
+                    preference.rank(other, &tv.version, locked)
+                })
+                .map_or_else(|| ba.clone(), |(other, _)| other.clone())
+        })
+        .collect();
+    for ((ba, mut tv), used) in settled.into_iter().zip(used) {
+        if used.full_without_opts() != ba.full_without_opts() {
+            warn_other_backend_used(&tv.request, &tv.version, &used, &shared);
+            tv.request = tv.request.on_backend(Arc::new(used.clone()));
+        }
+        push_unique_lock_tool(tools, (used, tv));
     }
     Ok(())
 }
@@ -815,6 +855,8 @@ pub(super) fn snapshot_config_files(
 
 /// Inputs shared by every phase of a lock run.
 struct LockSetup<'a> {
+    /// See [`LockCollectionContext::projects`].
+    projects: Option<&'a crate::config::MonorepoUnion>,
     installed: Option<&'a [crate::toolset::ToolVersion]>,
     /// Leave alone the lockfiles of config roots that set `tool_config.locked`:
     /// an install must not update them, as in locked mode.
@@ -1309,6 +1351,9 @@ impl Lock {
             None => None,
         };
         let setup = LockSetup {
+            projects: monorepo_union
+                .as_ref()
+                .filter(|union| union.has_other_backends()),
             not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
@@ -1563,6 +1608,7 @@ impl Lock {
         let installed = run.setup.installed;
         let collection_context = LockCollectionContext {
             config,
+            projects: run.setup.projects,
             toolset: run.toolset,
             config_files: run.setup.effective_config_files,
             tasks: run.setup.tasks,
@@ -3881,7 +3927,11 @@ impl Lock {
             {
                 continue;
             }
-            let requests = match cf.to_tool_request_set() {
+            let requests = match context.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref()),
+                None => cf.to_tool_request_set(),
+            };
+            let requests = match requests {
                 Err(error) if Settings::get().generate_lockfiles() => return Err(error),
                 result => result,
             };
@@ -3900,6 +3950,10 @@ impl Lock {
                                 for tv in &resolved_tv.versions {
                                     if request_matches(&tv.request, request)
                                         && locks_here(tv.request.source())
+                                        // The lockfile, or this file's project, chose it.
+                                        && (context.projects.is_none()
+                                            || tv.resolved_from_lockfile()
+                                            || tv.ba().full() == ba.full())
                                         && tv.version != "latest"
                                         && !ba.backend().is_ok_and(|backend| {
                                             backend.is_rolling_channel(&tv.version)
@@ -3908,10 +3962,11 @@ impl Lock {
                                         matched_resolved = true;
                                         let mut tv = tv.clone();
                                         tv.request.set_source(source.clone());
-                                        push_unique_lock_tool(
-                                            &mut all_tools,
-                                            (ba.as_ref().clone(), tv),
-                                        );
+                                        let ba = match context.projects {
+                                            Some(_) => tv.ba().clone(),
+                                            None => ba.as_ref().clone(),
+                                        };
+                                        push_unique_lock_tool(&mut all_tools, (ba, tv));
                                     }
                                 }
                             }
@@ -4097,6 +4152,16 @@ impl Lock {
                 &mut all_tools,
             )
             .await?;
+
+        if context.projects.is_some() {
+            settle_lock_backends(
+                config,
+                &target_lockfile,
+                target_lockfile_path,
+                &mut all_tools,
+            )
+            .await?;
+        }
 
         if self.tool.is_empty() {
             let requests = selected_python_requests(&all_tools)?;

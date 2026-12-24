@@ -1039,7 +1039,7 @@ impl ToolVersion {
             style(install_state::state_short(&self.ba().short))
                 .blue()
                 .for_stderr(),
-            style(&format!("@{}", self.version)).for_stderr()
+            style(&format!("@{}{}", self.version, self.ba().project_label())).for_stderr()
         )
     }
     /// The logical name of this version as a path component: the version, a

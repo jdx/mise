@@ -10,6 +10,7 @@ use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::args::BackendArg;
 use crate::config::settings::Settings;
 use crate::config::{Config, SettingsExt};
 use crate::errors::Error;
@@ -346,6 +347,10 @@ impl Toolset {
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
+            // Read from its own project's config, whose options these are.
+            if tr.ba().project().is_some() {
+                continue;
+            }
             tr.reapply_alias_options();
             if let Some(tvl) = self.versions.get(tr.ba()) {
                 // Requests cloned from this toolset already carry their own
@@ -426,10 +431,7 @@ impl Toolset {
         let mut install_progress = progress.or_else(|| {
             (!opts.raw && !opts.dry_run)
                 .then(|| {
-                    install_progress(
-                        &mpr,
-                        versions.iter().map(|tr| (tool_key(tr), tr.to_string())),
-                    )
+                    install_progress(&mpr, versions.iter().map(|tr| (tool_key(tr), tool_key(tr))))
                 })
                 .flatten()
         });
@@ -742,14 +744,15 @@ impl Toolset {
         opts: &InstallOptions,
     ) -> Vec<(ToolRequest, eyre::Error)> {
         let mut plugin_errors = Vec::new();
-        let mut checked_backends = HashSet::new();
+        let mut checked_backends: Vec<Arc<BackendArg>> = vec![];
 
         for tr in versions {
             let ba = tr.ba();
-            if checked_backends.contains(ba) {
+            let same_backend = |other: &BackendArg| other == &**ba && other.full() == ba.full();
+            if checked_backends.iter().any(|ba| same_backend(ba)) {
                 continue;
             }
-            checked_backends.insert(ba.clone());
+            checked_backends.push(ba.clone());
 
             if let Ok(backend) = tr.backend()
                 && let Some(plugin) = backend.plugin()
@@ -769,7 +772,7 @@ impl Toolset {
                 {
                     // Collect errors for all tools using this plugin
                     for tr2 in versions {
-                        if tr2.ba() == ba {
+                        if same_backend(tr2.ba()) {
                             plugin_errors.push((
                                 tr2.clone(),
                                 eyre::eyre!("Plugin '{}' installation failed: {}", ba.short, e),

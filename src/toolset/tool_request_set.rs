@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::args::{BackendArg, ToolArg};
+use crate::args::{BackendArg, ProjectTools, ToolArg};
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::EffectiveToolRequests;
 use crate::config::{Config, ConfigMap, Settings};
@@ -95,6 +95,29 @@ impl ToolRequestSet {
             .collect::<ToolRequestSet>()
     }
 
+    /// Every request as `project` resolves its tool name.
+    pub fn in_project(self, project: &Arc<ProjectTools>) -> Self {
+        let unknown_tools = self
+            .unknown_tools
+            .iter()
+            .map(|ba| Arc::new(ba.in_project(project, "")))
+            .collect();
+        let tools = self
+            .into_tools()
+            .map(|(ba, requests, source)| {
+                let requests = requests
+                    .into_iter()
+                    .map(|request| request.in_project(project))
+                    .collect();
+                (ba, requests, source)
+            })
+            .collect::<ToolRequestSet>();
+        Self {
+            unknown_tools,
+            ..tools
+        }
+    }
+
     pub(crate) fn into_toolset(self) -> Toolset {
         self.into()
     }
@@ -143,6 +166,7 @@ pub struct ToolRequestSetBuilder {
     config_files: Option<ConfigMap>,
     skip_runtime_args: bool,
     skip_runtime_env: bool,
+    project: Option<Arc<ProjectTools>>,
 }
 
 impl ToolRequestSetBuilder {
@@ -192,9 +216,20 @@ impl ToolRequestSetBuilder {
         self
     }
 
+    /// Resolve tool names with the `[tool_alias]` and `[plugins]` of `project`, whose
+    /// config files these are, instead of those of the directory mise runs in.
+    pub(crate) fn for_project(mut self, project: Arc<ProjectTools>) -> Self {
+        self.project = Some(project);
+        self
+    }
+
     pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
-        let mut trs = ToolRequestSet::default();
-        trs = self.load_config_files(config, trs).await?;
+        let mut trs = match &self.project {
+            Some(project) => project
+                .scope(|| self.load_config_files(config))?
+                .in_project(project),
+            None => self.load_config_files(config)?,
+        };
         let tool_args = if self.skip_runtime_args {
             vec![]
         } else {
@@ -211,7 +246,12 @@ impl ToolRequestSetBuilder {
             })
             .collect();
         if !self.skip_runtime_env {
-            trs = self.load_runtime_env(trs)?;
+            trs = match &self.project {
+                Some(project) => project
+                    .scope(|| self.load_runtime_env(trs))?
+                    .in_project(project),
+                None => self.load_runtime_env(trs)?,
+            };
         }
         if !self.skip_runtime_args {
             trs = self.load_runtime_args(trs, &declared, &tool_args)?;
@@ -254,11 +294,8 @@ impl ToolRequestSetBuilder {
             && requests.iter().any(ToolRequest::is_os_supported)
     }
 
-    async fn load_config_files(
-        &self,
-        config: &Arc<Config>,
-        mut trs: ToolRequestSet,
-    ) -> eyre::Result<ToolRequestSet> {
+    fn load_config_files(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
+        let mut trs = ToolRequestSet::default();
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
         // highest priority first, so only the requests that take effect count
         let mut effective = EffectiveToolRequests::default();

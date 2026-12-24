@@ -13,7 +13,7 @@ use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
     InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions,
-    Toolset, ensure_compatible_install_requests, tool_env_vars,
+    Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
 };
 use crate::ui::install_progress::install_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -441,7 +441,7 @@ impl Install {
         original_tool_args: Vec<ToolArg>,
         task_requests: Vec<ToolRequest>,
     ) -> Result<()> {
-        let monorepo_union = if self.monorepo {
+        let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
         } else {
             None
@@ -450,6 +450,17 @@ impl Install {
             .effective_config(&config, monorepo_union.as_ref())
             .await?;
         crate::lockfile::warn_outdated_lockfiles(&install_config);
+        if let Some(union) = monorepo_union.as_mut()
+            && union.has_other_backends()
+        {
+            Toolset::ensure_config_plugins_installed_from_urls(
+                &install_config,
+                &union.repo_urls,
+                self.is_dry_run(),
+            )
+            .await?;
+            union.settle_backends(&install_config).await?;
+        }
         let base_trs = match &monorepo_union {
             Some(union) => union.tool_request_set.clone(),
             None => config.get_tool_request_set().await?.clone(),
@@ -788,11 +799,30 @@ impl Install {
         task_requests: Vec<ToolRequest>,
         packages_pending: bool,
     ) -> eyre::Result<()> {
-        let monorepo_union = if self.monorepo {
+        let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
         } else {
             None
         };
+        let mut install_config = self
+            .effective_config(&config, monorepo_union.as_ref())
+            .await?;
+        crate::lockfile::warn_outdated_lockfiles(&install_config);
+
+        // Install plugins from [plugins] config section first
+        // This must happen before checking for missing tools so env-only plugins get installed
+        if let Some(monorepo_union) = &mut monorepo_union {
+            Toolset::ensure_config_plugins_installed_from_urls(
+                &install_config,
+                &monorepo_union.repo_urls,
+                self.is_dry_run(),
+            )
+            .await?;
+            monorepo_union.settle_backends(&install_config).await?;
+        } else {
+            Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
+        }
+
         let base_trs = measure!("get_tool_request_set", {
             match &monorepo_union {
                 Some(union) => union.tool_request_set.clone(),
@@ -808,24 +838,6 @@ impl Install {
             .cloned()
             .collect_vec();
         ensure_compatible_install_requests(&install_candidates)?;
-        let mut install_config = self
-            .effective_config(&config, monorepo_union.as_ref())
-            .await?;
-        crate::lockfile::warn_outdated_lockfiles(&install_config);
-
-        // Install plugins from [plugins] config section first
-        // This must happen before checking for missing tools so env-only plugins get installed
-        if let Some(monorepo_union) = &monorepo_union {
-            Toolset::ensure_config_plugins_installed_from_urls(
-                &install_config,
-                &monorepo_union.repo_urls,
-                self.is_dry_run(),
-            )
-            .await?;
-        } else {
-            Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
-        }
-
         // Check for tools that don't exist in the registry
         // These were tracked during build() before being filtered out
         for ba in &trs.unknown_tools {
@@ -851,7 +863,7 @@ impl Install {
                     &MultiProgressReport::get(),
                     install_candidates
                         .iter()
-                        .map(|tr| (tr.to_string(), tr.to_string())),
+                        .map(|tr| (tool_key(tr), tool_key(tr))),
                 )
             })
             .flatten();
@@ -865,9 +877,7 @@ impl Install {
             } else {
                 let mut missing = vec![];
                 for tr in install_candidates {
-                    let reporter = progress
-                        .as_ref()
-                        .and_then(|p| p.start_tool(&tr.to_string()));
+                    let reporter = progress.as_ref().and_then(|p| p.start_tool(&tool_key(&tr)));
                     let satisfied = resolve_progress::scope(
                         reporter.as_ref().map(|p| p.reporter()),
                         tr.is_install_satisfied(&install_config),
@@ -889,7 +899,7 @@ impl Install {
                         }
                     } else {
                         if let Some(progress) = &progress {
-                            progress.queue_tool(&tr.to_string());
+                            progress.queue_tool(&tool_key(&tr));
                         }
                         missing.push(tr);
                     }

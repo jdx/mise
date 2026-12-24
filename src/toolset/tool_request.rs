@@ -9,7 +9,7 @@ use std::{
 use eyre::{Result, bail, eyre};
 use xx::file;
 
-use crate::args::BackendArg;
+use crate::args::{BackendArg, ProjectTools};
 use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::config::config_file::config_root;
@@ -263,6 +263,16 @@ impl ToolRequest {
             | Self::System { backend, .. } => backend,
         }
     }
+    fn ba_mut(&mut self) -> &mut Arc<BackendArg> {
+        match self {
+            Self::Version { backend, .. }
+            | Self::Prefix { backend, .. }
+            | Self::Ref { backend, .. }
+            | Self::Path { backend, .. }
+            | Self::Sub { backend, .. }
+            | Self::System { backend, .. } => backend,
+        }
+    }
     pub fn backend(&self) -> Result<ABackend> {
         self.ba().backend()
     }
@@ -284,14 +294,30 @@ impl ToolRequest {
         self.resolved_options()
             .extend_without_registry(&mut options);
         *self.resolved_options_mut() = options;
-        match &mut self {
-            Self::Version { backend: b, .. }
-            | Self::Prefix { backend: b, .. }
-            | Self::Ref { backend: b, .. }
-            | Self::Sub { backend: b, .. }
-            | Self::Path { backend: b, .. }
-            | Self::System { backend: b, .. } => *b = Arc::new(backend),
+        *self.ba_mut() = Arc::new(backend);
+        self
+    }
+
+    /// This request as `project` resolves its tool name. The options of the project's
+    /// `[tool_alias]` replace those of the alias it was read with.
+    pub(crate) fn in_project(self, project: &Arc<ProjectTools>) -> Self {
+        let backend = self.ba().in_project(project, &self.version());
+        if backend.project().is_none() {
+            return self;
         }
+        self.on_backend(Arc::new(backend))
+    }
+
+    /// This request installed by `backend`, with the options that `backend`, its
+    /// `[tool_alias]` and the registry give it in place of those of its current one.
+    pub fn on_backend(mut self, backend: Arc<BackendArg>) -> Self {
+        let written = |source| self.resolved_options().options_from_sources(&[source]);
+        let options = backend.resolve_opts_with_config_and_request(
+            Some(written(ToolOptionSource::Config)),
+            Some(written(ToolOptionSource::Request)),
+        );
+        *self.resolved_options_mut() = options;
+        *self.ba_mut() = backend;
         self
     }
 

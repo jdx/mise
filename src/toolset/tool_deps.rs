@@ -13,12 +13,14 @@ use crate::toolset::tool_request::ToolRequest;
 ///
 /// This deliberately matches the historical progress identity. A request's
 /// source controls resolution, but must not leak into user-facing progress
-/// rows or result bookkeeping.
+/// rows or result bookkeeping. Its backend is named only where the config of
+/// another project chooses it, since the same name can then be two tools.
 pub(super) type ToolKey = String;
 
 /// Creates the stable progress/result key for a ToolRequest.
-pub(crate) fn tool_key(tr: &ToolRequest) -> ToolKey {
-    format!("{}@{}", tr.ba().short, tr.version())
+pub fn tool_key(tr: &ToolRequest) -> String {
+    let ba = tr.ba();
+    format!("{}@{}{}", ba.short, tr.version(), ba.project_label())
 }
 
 /// Creates a scope-aware key for dependency scheduling and deduplication.
@@ -29,17 +31,13 @@ pub(crate) fn graph_key(tr: &ToolRequest) -> ToolKey {
     format!("{}#{}", tool_key(tr), tr.source())
 }
 
-fn install_destination_key(tr: &ToolRequest) -> String {
-    format!("{}@{}", tr.ba().short, tr.version())
-}
-
 /// Multiple option variants cannot safely share one install destination.
 /// Reject them before any install job starts instead of letting one variant
 /// silently satisfy (or race with) another.
 pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()> {
     let mut seen: HashMap<String, (&ToolRequest, ToolVersionOptions)> = HashMap::new();
     for request in requests {
-        let key = install_destination_key(request);
+        let key = tool_key(request);
         let options = comparable_options(request);
         if let Some((existing_request, existing)) = seen.get(&key)
             && existing != &options

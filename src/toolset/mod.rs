@@ -35,7 +35,7 @@ use tokio::sync::OnceCell;
 
 pub use install_options::InstallOptions;
 pub use running::RunningProcess;
-pub use tool_deps::ensure_compatible_install_requests;
+pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
 pub(crate) use tool_request_set::configured_options_for_runtime_request;
@@ -559,7 +559,14 @@ impl Toolset {
         trace!("list_current_versions");
         self.list_versions_by_plugin()
             .iter()
-            .flat_map(|(p, tvl)| tvl.os_supported_versions().map(|v| (p.clone(), v.clone())))
+            .flat_map(|(p, tvl)| {
+                // Projects of a monorepo can give one name several backends.
+                let several = tvl.requests.iter().any(|tr| tr.ba().project().is_some());
+                tvl.os_supported_versions().map(move |tv| {
+                    let own = several.then(|| tv.backend().ok()).flatten();
+                    (own.unwrap_or_else(|| p.clone()), tv.clone())
+                })
+            })
             .collect()
     }
 
