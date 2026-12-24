@@ -60,7 +60,8 @@ same marketplace is separate and gives Claude's shell commands the
 ### After a change
 
 Restart or reconnect the server after changing its configuration or switching
-projects.
+projects. With the Claude Code plugin, start a new session in the other project
+instead: a reconnected server still gets the directory the session started in.
 
 ## Security {#access-and-execution}
 

@@ -42,8 +42,9 @@ The plugin has two parts, and both use the mise you have installed:
   nothing when mise is not installed, and finds a mise in `~/.local/bin` that is
   not on `PATH`.
 - A short skill that sends Claude to [the skill inside mise](#mise-skill), so
-  the instructions match your version. You do not need `mise skills sync` for
-  Claude Code as well.
+  the instructions match your version. If your global config puts another skill
+  named `mise` in its place, Claude reads that one. You do not need
+  `mise skills sync` for Claude Code as well.
 
 The plugin does not install mise or a project's tools, and does not trust
 config. Remove the hook from your `settings.json` if you added it by hand. On

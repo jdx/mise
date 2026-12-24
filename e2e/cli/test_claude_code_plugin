@@ -82,7 +82,8 @@ proc.stdout.readline()
 send({"method": "notifications/initialized"})
 send({"id": 2, "method": "tools/call",
       "params": {"name": "run_task", "arguments": {"task": "hi"}}})
-print(json.loads(proc.stdout.readline())["result"]["content"][0]["text"])
+result = json.loads(proc.stdout.readline())["result"]
 proc.kill()
+print("error" if result.get("isError") else "ok", result["content"][0]["text"])
 EOT
-assert_contains "python3 mcp.py '$plugins/mise-mcp/.mcp.json' '$PWD/project'" "hi"
+assert_contains "python3 mcp.py '$plugins/mise-mcp/.mcp.json' '$PWD/project'" "ok [hi] $ echo hi"
