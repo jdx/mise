@@ -7,6 +7,8 @@ marketplace="$ROOT/docs/public/claude-code/marketplace.json"
 
 # The marketplace on the docs site names the plugin and its directory.
 assert "jq -r '.plugins[] | .name + \" \" + .source.path' '$marketplace'" "mise packaging/claude-code/mise"
+# Adding `jdx/mise` as a marketplace reads the copy at the root of the repository.
+assert_succeed "cmp '$marketplace' '$ROOT/.claude-plugin/marketplace.json'"
 assert "jq -r .name '$plugin/.claude-plugin/plugin.json'" "mise"
 
 # The tool has completions, which mise loads with commands only bash or zsh has.
