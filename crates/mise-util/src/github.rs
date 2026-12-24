@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use tokio::sync::RwLockReadGuard;
 use xx::regex;
 
+pub mod actions;
 pub mod oauth;
 pub mod sigstore;
 

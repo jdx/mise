@@ -165,7 +165,7 @@ pub(super) fn stage<R: Read>(
     root: &Path,
     client: &Client,
     lookup: Lookup,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<(Prefix, Option<PathBuf>)> {
     let closure = &resolved.closure;
     let (name, kind) = match purpose {
@@ -224,7 +224,7 @@ pub(super) fn stage<R: Read>(
         }
         None if lookup == Lookup::LocalOffline => return Ok((dir, None)),
         None => {
-            let Some((report, receipt)) = ClosurePlan::substitute_recorded(
+            let Some((report, receipt)) = ClosurePlan::substitute_recorded_concurrent(
                 closure,
                 name,
                 client,

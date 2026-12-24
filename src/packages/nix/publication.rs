@@ -239,7 +239,7 @@ pub(super) fn materialize<R: Read>(
     group: &NixGroup,
     outputs: &[Output],
     client: &jdix_lib::nix::Client,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<()> {
     ensure!(
         outputs.iter().map(Output::record).eq(group.outputs.iter()),
@@ -281,7 +281,7 @@ pub(super) fn materialize<R: Read>(
             &output.record().store_path,
             None,
             &mut infos,
-            &mut fetch,
+            &fetch,
         )?);
     }
     // Save before publishing: a retry of a ready group returns early and

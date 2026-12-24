@@ -44,6 +44,14 @@ impl SourceMatcher {
         }
     }
 
+    /// Makes `!@gitignore` drop nothing. For paths Git reports as changed: it lists
+    /// none that it ignores, but a tracked file whose deletion is staged or committed
+    /// is no longer in the index and would look ignored.
+    pub(crate) fn without_gitignore(mut self) -> Self {
+        self.gitignored = None;
+        self
+    }
+
     /// The directory relative patterns are anchored at.
     pub(crate) fn path(&self) -> &Path {
         &self.inner.root
