@@ -326,8 +326,8 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 jdix-index = { version = "1", optional = true }
-jdix-nix-build = { version = "1", optional = true }
-jdix-store = { version = "1", optional = true }
+jdix-nix-build = { version = "1.4", optional = true }
+jdix-store = { version = "1.4", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
