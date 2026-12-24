@@ -71,19 +71,27 @@ cat >flake.nix <<NIX
 NIX
 git add .
 
-# Not trusted: refused before anything is evaluated, fetched or built. The
-# harness trusts its whole directory, so take that back first.
-export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
-for command in "mise nix build" "mise nix dev -- true" "mise x --flake -- true"; do
-  output=$(env -u CI -u GITHUB_ACTIONS bash -c "$command" 2>&1 </dev/null) && fail "[$command] started in an untrusted project"
-  [[ $output == *"untrusted flake project"* ]] || fail "[$command] did not name the trust: $output"
-  [[ $output != *"with network access"* ]] || fail "[$command] planned a builder: $output"
-done
+# Without trust, nothing is evaluated, fetched or built.
+refused_without_trust() {
+  local command output
+  for command in "mise nix build" "mise nix dev -- true" "mise x --flake -- true"; do
+    output=$(env -u CI -u GITHUB_ACTIONS MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 \
+      bash -c "$command" 2>&1 </dev/null) && fail "[$command] started in an untrusted project"
+    [[ $output == *"untrusted flake project"* ]] || fail "[$command] did not name the trust: $output"
+    [[ $output != *"with network access"* ]] || fail "[$command] planned a builder: $output"
+  done
+}
+# The harness trusts its whole directory, which the function takes back.
+refused_without_trust
 assert_fail "test -e $MISE_NIX_ROOT/runtime/store"
 
-export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD" MISE_YES=0
 # Without local builds, or with a wrong hash, there is no result.
 assert_fail_contains "mise nix build --no-build" "missing from the signed Nix cache"
+# That saved the evaluation, and the builder has not run. A project that is no
+# longer trusted gets neither from it.
+assert_contains "MISE_DEBUG=1 mise nix build --no-build 2>&1 || true" "project: Hit"
+refused_without_trust
 assert_fail_contains "mise nix build '.#wrong'" "hash mismatch"
 output=$(mise nix build 2>&1 >../built) || fail "the builder failed: $output"
 [[ $output == *"with network access"* ]] || fail "the builder was not announced: $output"
@@ -91,3 +99,5 @@ assert "$(cat ../built)/bin/npm-app" "built"
 assert "mise nix dev -- npm-app" "built"
 # The result is reused offline.
 assert "MISE_OFFLINE=1 mise nix build" "$(cat ../built)"
+# With everything saved and built, trust is still needed.
+refused_without_trust
