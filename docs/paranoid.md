@@ -95,8 +95,10 @@ in these ways:
 - CI does not make config trusted, and `--yes`, `MISE_YES=1` and `CI` do not
   answer the trust prompt. In a terminal, mise still asks: a command you type
   there does not [trust the project for you](/security.html#typed-in-a-terminal).
-- A [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) entry must
-  set `ref` to a full commit SHA, so that the trusted file names the content.
+- A [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) entry for a
+  repository must set `ref` to a full commit SHA, so that the trusted file names
+  the content. A `path:` or `node_modules:` source links what is on disk, which
+  this does not check.
 - Trust is not shared between git worktrees.
 - Trusting a project does not approve its flake's `shellHook`.
   [`mise exec --flake --hook`](/cli/exec.html) shows the hook on a terminal and

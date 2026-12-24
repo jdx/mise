@@ -112,12 +112,7 @@ pub async fn prepare_layer(
             if !env.dropped.is_empty() {
                 debug!("flake shell variables left out: {}", env.dropped.join(", "));
             }
-            let code: Vec<&str> = env
-                .variables
-                .keys()
-                .map(String::as_str)
-                .filter(|name| crate::toolset::flake_layer::needs_hook(name))
-                .collect();
+            let code = crate::toolset::flake_layer::held_back(&env.variables);
             // Only a hook that runs lets code through. Without a hook, --hook
             // allows nothing.
             let runs_hook = hook && env.hook.is_some();

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+# `!@gitignore` must not hide a deleted tracked file from `--affected`, even once
+# the deletion is staged or committed and the file has left Git's index.
+
+cat <<'EOF' >mise.toml
+[tasks.test]
+sources = ["src/**", "!@gitignore"]
+run = "true"
+EOF
+
+echo '*.snap' >.gitignore
+mkdir src
+echo initial >src/lib.rs
+echo initial >src/out.snap
+
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git add -f src/out.snap
+git commit -qm initial
+
+affected="mise run --affected --affected-base HEAD --affected-json test | jq -c '[.tasks[].reasons[]]'"
+reason='[{"type":"changed-source","path":"src/out.snap"}]'
+
+rm src/out.snap
+assert "$affected" "$reason"
+
+git rm -q src/out.snap
+assert "$affected" "$reason"
+
+git commit -qm delete-snapshot
+assert "mise run --affected --affected-json test | jq -c '[.tasks[].reasons[]]'" "$reason"
+
+# An ignored file Git never tracked is not a change.
+echo scratch >src/other.snap
+assert "$affected" '[]'

@@ -1017,7 +1017,7 @@ impl Install {
         } else {
             Ok(())
         };
-        // After the rebuild: a `path:` skill may be one that a postinstall hook
+        // After the rebuild: a local skill may be one that a postinstall hook
         // writes, reached through a runtime symlink
         let settled = async {
             let config = self.effective_config(&install_config, None).await?;

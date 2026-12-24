@@ -54,3 +54,4 @@ unicase = "2"
 [dev-dependencies]
 indoc = "2"
 mockito = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }

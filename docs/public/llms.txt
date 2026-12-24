@@ -37,6 +37,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [gitlab](https://mise.jdx.dev/dev-tools/backends/gitlab.md): Install prebuilt tools from GitLab release links on gitlab.com or a self-managed instance.
 - [go](https://mise.jdx.dev/dev-tools/backends/go.md): Build and install Go command-line packages with go install, using the Go version configured in mise.
 - [http](https://mise.jdx.dev/dev-tools/backends/http.md): Install a binary, script or archive from a URL, with URL templates, version lists and checksums.
+- [nix (experimental)](https://mise.jdx.dev/dev-tools/backends/nix.md): Install tools from nixpkgs, and build, run or develop local Nix flakes, without installing Nix.
 - [npm](https://mise.jdx.dev/dev-tools/backends/npm.md): Install npm command-line packages, each in its own directory, with the embedded aube installer.
 - [packslip](https://mise.jdx.dev/dev-tools/backends/packslip.md): Install tools from signed packslip releases, with publisher verification, checksum checks, and version-matched completions and skills.
 - [Verification and policy](https://mise.jdx.dev/dev-tools/packslip-verification.md): Understand how mise finds packslip releases, verifies their publishers, enforces trust policies, and picks a build for your platform.

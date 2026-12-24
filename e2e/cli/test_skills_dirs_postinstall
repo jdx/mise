@@ -136,3 +136,26 @@ source = "path:generated/old"
 EOF
 assert_succeed "mise install"
 assert "cat .agents/skills/moved/SKILL.md" "# new"
+
+# A package that a hook installs has its skills linked too. One that is still not
+# installed afterwards fails nothing.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = 'mkdir -p node_modules/kit/skills/one node_modules/kit/skills/two && echo "# one" >node_modules/kit/skills/one/SKILL.md && echo "# two" >node_modules/kit/skills/two/SKILL.md'
+
+[skills.kit]
+source = "node_modules:kit"
+path = "skills/*"
+
+[skills.later]
+source = "node_modules:later"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/one/SKILL.md" "# one"
+assert "cat .agents/skills/two/SKILL.md" "# two"
+assert_fail "test -e .agents/skills/later"

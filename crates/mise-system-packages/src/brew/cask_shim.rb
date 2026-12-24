@@ -289,6 +289,7 @@ class CaskContext
   def conflicts_with(*) nil end
   def depends_on(*) nil end
   def caveats(*) nil end
+  def container(*, **) nil end
   def app(*) nil end
   def suite(*) nil end
   def input_method(*) nil end
