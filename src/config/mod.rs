@@ -103,8 +103,8 @@ use monorepo::{
 };
 pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
-    generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
-    lock_command, rebuild_shims_and_runtime_symlinks,
+    LockedProjects, generate_lockfiles_after_changes, leave_inactive_env_lockfile,
+    leave_other_backends_lockfile, lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
     rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };

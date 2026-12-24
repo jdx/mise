@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::config::Settings;
-use crate::config::{Config, SettingsExt};
+use crate::config::{Config, LockedProjects, SettingsExt};
 use crate::errors::split_install_result;
 use crate::hooks::Hooks;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
@@ -651,7 +651,7 @@ impl Install {
                     &versions,
                     &targeted_dirs,
                     crate::lockfile::LockfileUpdateMode::Normal,
-                    self.monorepo,
+                    self.locked_projects(LockedProjects::Installed),
                 )
                 .await
             }
@@ -712,6 +712,15 @@ impl Install {
             return Ok(vec![]);
         };
         Ok(tools.map(|ba| root.join(ba.tool_dir_name())).collect())
+    }
+
+    /// `projects` with `--monorepo`, and otherwise only the current one.
+    fn locked_projects(&self, projects: LockedProjects) -> LockedProjects {
+        if self.monorepo {
+            projects
+        } else {
+            LockedProjects::Current
+        }
     }
 
     /// How to resolve what the projects of a monorepo ask for, to see what they would
@@ -1056,7 +1065,7 @@ impl Install {
                         &versions,
                         &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
                         crate::lockfile::LockfileUpdateMode::Normal,
-                        self.monorepo,
+                        self.locked_projects(LockedProjects::All),
                     )
                     .await
                 }

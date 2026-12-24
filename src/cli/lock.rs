@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mise_util::redactions::{redact_json, redact_output, redact_url_credentials_in_arg};
 
 use crate::config::config_file::trust_check;
-use crate::config::{Config, ConfigMap, SettingsExt};
+use crate::config::{Config, ConfigMap, LockedProjects, SettingsExt};
 use crate::file::display_path;
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::lockfile::generate::PlatformSelection;
@@ -590,10 +590,10 @@ pub(crate) struct Lock {
     #[usage(skip)]
     pub lockfiles: Option<BTreeSet<PathBuf>>,
 
-    /// Lock every project of the monorepo, also where each has a lockfile of its own,
-    /// after `mise install --monorepo`.
+    /// The projects of the monorepo to lock after an install, where each has a lockfile
+    /// of its own.
     #[usage(skip)]
-    pub every_project: bool,
+    pub projects: LockedProjects,
 }
 
 /// A lockfile's sidecar directories, reported by `--sidecars`
@@ -1219,7 +1219,7 @@ impl Lock {
         config: Arc<Config>,
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
-        every_project: bool,
+        projects: LockedProjects,
     ) -> Result<()> {
         // The generation locks block their thread and are held across awaits.
         // Concurrent installs in this process can share a thread, or even a
@@ -1228,7 +1228,7 @@ impl Lock {
         // instead of blocking.
         let _in_process_lock = GENERATE_LOCK.lock().await;
         Self {
-            every_project,
+            projects,
             ..Self::after_install(None)
         }
         .run_with_installed(Some(installed), mode, config.clone(), None)
@@ -1299,7 +1299,7 @@ impl Lock {
             check: false,
             verify: false,
             lockfiles,
-            every_project: false,
+            projects: Default::default(),
         }
     }
 
@@ -1340,18 +1340,20 @@ impl Lock {
             warn_not_in_lockfile: false,
             ..Default::default()
         };
-        let monorepo_union =
-            if !self.global && (self.every_project || config.monorepo_lockfile_root().is_some()) {
-                // The plain union lets a sibling's request shadow the monorepo
-                // root's own request for the same short, so lock treated the
-                // root's entry as stale: plain `mise lock` pruned its version and
-                // binding, and `mise lock --upgrade` migrated v0 lockfiles
-                // without it. Lockfile maintenance needs the root-inclusive
-                // variant.
-                Some(config.monorepo_lockfile_union().await?)
-            } else {
-                None
-            };
+        let monorepo_union = if !self.global
+            && (self.projects != LockedProjects::Current
+                || config.monorepo_lockfile_root().is_some())
+        {
+            // The plain union lets a sibling's request shadow the monorepo
+            // root's own request for the same short, so lock treated the
+            // root's entry as stale: plain `mise lock` pruned its version and
+            // binding, and `mise lock --upgrade` migrated v0 lockfiles
+            // without it. Lockfile maintenance needs the root-inclusive
+            // variant.
+            Some(config.monorepo_lockfile_union().await?)
+        } else {
+            None
+        };
         let effective_config_files = monorepo_union
             .as_ref()
             .map(|monorepo_union| &monorepo_union.config_files)
@@ -3783,7 +3785,8 @@ impl Lock {
     /// root plain `mise lock` locks, and those of any other lockfile that a tool
     /// the command installed or a config it edited writes to. A project install
     /// therefore leaves the global lockfile alone unless it installed a global
-    /// tool, and `mise use -g` or `mise unuse -g` still update it.
+    /// tool, and `mise use -g` or `mise unuse -g` still update it. An install for a
+    /// monorepo adds the lockfiles of `self.projects`.
     fn config_paths_after_install(
         &self,
         config: &Config,
@@ -3791,6 +3794,20 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
     ) -> BTreeSet<PathBuf> {
         let monorepo_root = config.monorepo_lockfile_root();
+        let projects_root = config
+            .monorepo_root()
+            .filter(|_| self.projects != LockedProjects::Current);
+        let in_projects = effective_config_files.iter().filter(|(path, cf)| {
+            !crate::config::is_global_config(path)
+                && projects_root
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root))
+                && (self.projects == LockedProjects::All
+                    || cf.to_tool_request_set().is_ok_and(|trs| {
+                        (trs.tools.keys())
+                            .any(|ba| installed.iter().any(|tv| tv.short() == ba.short))
+                    }))
+        });
         let changed_lockfiles = installed
             .iter()
             .filter_map(|tv| lockfile::lockfile_path_for_tool_source(config, tv.request.source()))
@@ -3798,24 +3815,13 @@ impl Lock {
             .chain(
                 crate::config::config_file::saved_configs()
                     .iter()
+                    .chain(in_projects.map(|(path, _)| path))
                     .map(|path| {
                         lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0
                     }),
             )
             .collect::<Vec<_>>();
         let mut scoped = self.config_paths_in_lock_scope(config, effective_config_files);
-        if self.every_project
-            && let Some(root) = config.monorepo_root()
-        {
-            scoped.extend(
-                effective_config_files
-                    .keys()
-                    .filter(|path| {
-                        !crate::config::is_global_config(path) && path.starts_with(&root)
-                    })
-                    .cloned(),
-            );
-        }
         scoped.extend(
             effective_config_files
                 .keys()
@@ -5094,7 +5100,7 @@ mod tests {
             check: false,
             verify: false,
             lockfiles: None,
-            every_project: false,
+            projects: Default::default(),
             json: false,
         }
     }

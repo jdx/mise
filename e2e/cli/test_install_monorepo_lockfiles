@@ -84,6 +84,15 @@ reset
 assert "mise install --monorepo --dry-run 2>&1 | grep -c 'kit@1.0.0'" "1"
 assert_fail "test -e packages/a/mise.lock"
 
+echo "=== a named tool leaves the projects that do not use it alone ==="
+reset
+mkdir packages/c
+printf '[tools]\n"one:other" = "prefix:9"\n' >packages/c/mise.toml
+assert_succeed "mise install --monorepo kit"
+assert_lockfiles packages/a packages/b
+assert_fail "test -e packages/c/mise.lock"
+rm -r packages/c
+
 echo "=== the root's own request ==="
 printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
 assert_same_as_plain . packages/a packages/b
