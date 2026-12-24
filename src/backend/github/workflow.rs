@@ -496,7 +496,7 @@ impl Unwrap {
         if programs.is_empty() {
             file::hard_link_or_copy(path, &renamed)?;
         } else {
-            copy_with_programs(&mut zip, &programs, &renamed)?;
+            copy_with_programs(path, &mut zip, &programs, &renamed)?;
         }
         Ok(renamed)
     }
@@ -599,18 +599,39 @@ fn lost_programs(zip: &mut Zip) -> Result<HashSet<usize>> {
     Ok(programs)
 }
 
-/// Writes `zip` to `dest` with `programs` executable, without compressing anything again. This is
-/// done before the zip is unpacked, because the options that name executables look for the bit.
-fn copy_with_programs(zip: &mut Zip, programs: &HashSet<usize>, dest: &Path) -> Result<()> {
+/// Writes `zip`, the file at `source`, to `dest` with `programs` executable. This is done before
+/// the zip is unpacked, because the options that name executables look for the bit.
+fn copy_with_programs(
+    source: &Path,
+    zip: &mut Zip,
+    programs: &HashSet<usize>,
+    dest: &Path,
+) -> Result<()> {
+    let mut limit = file::ExtractLimit::for_inputs([source])?;
     let mut copy = zip::ZipWriter::new(File::create(dest)?);
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index)?;
-        if programs.contains(&index) {
-            let modified = entry.last_modified().unwrap_or_default();
-            copy.raw_copy_file_touch(entry, modified, Some(0o755))?;
-        } else {
+        if !programs.contains(&index) {
             copy.raw_copy_file(entry)?;
+            continue;
         }
+        let modified = entry
+            .last_modified()
+            .filter(zip::DateTime::is_valid)
+            .unwrap_or_default();
+        if entry.system() == zip::System::Unix {
+            copy.raw_copy_file_touch(entry, modified, Some(0o755))?;
+            continue;
+        }
+        // A raw copy keeps the system, and permissions are only read from a Unix entry.
+        let options = zip::write::SimpleFileOptions::default()
+            .system(zip::System::Unix)
+            .unix_permissions(0o755)
+            .last_modified_time(modified)
+            .large_file(entry.size() >= u64::from(u32::MAX));
+        copy.start_file(entry.name()?, options)?;
+        drop(entry);
+        std::io::copy(&mut limit.reader(zip.by_index(index)?), &mut copy)?;
     }
     copy.finish()?;
     Ok(())
@@ -641,10 +662,14 @@ mod tests {
     use std::io::Write;
 
     fn zip_at(path: &Path, files: &[(&str, &[u8])]) {
+        zip_from(zip::System::Unix, path, files);
+    }
+
+    fn zip_from(system: zip::System, path: &Path, files: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().system(system);
         for (name, body) in files {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
+            zip.start_file(*name, options).unwrap();
             zip.write_all(body).unwrap();
         }
         zip.finish().unwrap();
@@ -719,29 +744,32 @@ mod tests {
 
     #[test]
     fn programs_of_a_zipped_artifact_are_made_executable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tool.zip");
-        zip_at(
-            &path,
-            &[
-                ("bin/tool", b"\x7fELF.."),
-                ("run", b"#!/bin/sh"),
-                ("README", b"text"),
-            ],
-        );
-        let scratch = scratch_dir(&path).unwrap();
-        let content = Unwrap::default().artifact(&path, scratch.path()).unwrap();
-        assert_eq!(content.file_name().unwrap(), "artifact.zip");
-        let mut zip = zip::ZipArchive::new(File::open(&content).unwrap()).unwrap();
-        let mut executable = |name: &str| {
-            let mut entry = zip.by_name(name).unwrap();
-            let mut body = String::new();
-            entry.read_to_string(&mut body).unwrap();
-            (entry.unix_mode().unwrap() & 0o111 != 0, body)
-        };
-        assert_eq!(executable("bin/tool"), (true, "\x7fELF..".to_string()));
-        assert_eq!(executable("run"), (true, "#!/bin/sh".to_string()));
-        assert_eq!(executable("README"), (false, "text".to_string()));
+        for system in [zip::System::Unix, zip::System::Dos] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tool.zip");
+            zip_from(
+                system,
+                &path,
+                &[
+                    ("bin/tool", b"\x7fELF.."),
+                    ("run", b"#!/bin/sh"),
+                    ("README", b"text"),
+                ],
+            );
+            let scratch = scratch_dir(&path).unwrap();
+            let content = Unwrap::default().artifact(&path, scratch.path()).unwrap();
+            assert_eq!(content.file_name().unwrap(), "artifact.zip");
+            let mut zip = zip::ZipArchive::new(File::open(&content).unwrap()).unwrap();
+            let mut executable = |name: &str| {
+                let mut entry = zip.by_name(name).unwrap();
+                let mut body = String::new();
+                entry.read_to_string(&mut body).unwrap();
+                (entry.unix_mode().unwrap() & 0o111 != 0, body)
+            };
+            assert_eq!(executable("bin/tool"), (true, "\x7fELF..".to_string()));
+            assert_eq!(executable("run"), (true, "#!/bin/sh".to_string()));
+            assert_eq!(executable("README"), (false, "text".to_string()));
+        }
     }
 
     #[test]
