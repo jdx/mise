@@ -52,9 +52,16 @@ fn load_package_plugin(name: &str) -> Result<Arc<dyn SystemPackageManager>> {
     Ok(Arc::new(PackagePluginManager::new(name.to_string())?))
 }
 
+/// Held while Ruby is provisioned. Formulae are resolved concurrently, so without
+/// it each one that needs Ruby would run the same install, and everything that
+/// follows one, instead of finding the Ruby the first one installed.
+static PROVISION_RUBY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Ensure a mise-managed ruby is installed (precompiled by default) and
 /// return the path to its `ruby` executable.
 async fn provision_ruby() -> Result<PathBuf> {
+    let _lock = PROVISION_RUBY_LOCK.lock().await;
+    // Read after waiting: an install that just finished reloaded the config.
     let mut config = Config::get().await?;
     let tool: crate::args::ToolArg = "ruby".parse()?;
     let mut ts = ToolsetBuilder::new()
