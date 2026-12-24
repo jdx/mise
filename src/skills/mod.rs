@@ -723,12 +723,15 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
 /// The directories whose contents mise links to as skills. A link into
 /// anywhere else is never taken for one of mise's.
 pub fn link_roots() -> Vec<PathBuf> {
-    vec![
+    let mut roots = vec![
         crate::dirs::INSTALLS.to_path_buf(),
         crate::dirs::INSTALL_STORE.to_path_buf(),
         declared::store_dir(),
         builtin::store_dir(),
-    ]
+    ];
+    // a tool found in one of these is linked to there
+    roots.extend(crate::env::shared_install_dirs());
+    roots
 }
 
 /// What [`sync_skills`] did.

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+
+# Links to the skills of tools installed in a shared directory are mise's own
+# like any others: `mise skills sync` moves them to the version selected now and
+# `--prune` removes them, but a link a person made there stays.
+
+mkdir -p plugin/bin
+cat >plugin/bin/list-all <<'SH'
+#!/usr/bin/env bash
+echo "1.0.0 2.0.0"
+SH
+cat >plugin/bin/install <<'SH'
+#!/usr/bin/env bash
+set -e
+mkdir -p "$ASDF_INSTALL_PATH/bin" "$ASDF_INSTALL_PATH/skill"
+echo "# skilled $ASDF_INSTALL_VERSION" >"$ASDF_INSTALL_PATH/skill/SKILL.md"
+printf '#!/bin/sh\n' >"$ASDF_INSTALL_PATH/bin/skilled"
+chmod +x "$ASDF_INSTALL_PATH/bin/skilled"
+digest="$(printf 'a%.0s' $(seq 64))"
+cat >"$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"skilled.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/skilled","version":"$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"skilled.tar.gz","size":1,"format":"tar.gz","bin":["bin/skilled"]}],"resources":[{"kind":"skill","name":"skilled","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/skilled/.github/workflows/release.yml@refs/tags/v$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+SH
+chmod +x plugin/bin/list-all plugin/bin/install
+
+plugin="$PWD/plugin"
+root="$PWD"
+
+# Install both versions with a data directory of their own, in the layout $1.
+shared_data() {
+  export MISE_INSTALL_LAYOUT="$1" MISE_DATA_DIR="$root/shared-$1"
+  mise plugins link skilled "$plugin"
+  mise install skilled@1.0.0 skilled@2.0.0
+}
+
+select_version() {
+  printf '[tools]\nskilled = "%s"\n' "$1" >mise.toml
+}
+
+# Sync in a new project $1, as a user with a new data directory, while the
+# installs in $2 are shared.
+check() {
+  echo "=== $1 ==="
+  local link=.agents/skills/skilled
+  export MISE_DATA_DIR="$root/data-$1"
+  mise plugins link skilled "$plugin"
+  mkdir "$1"
+  cd "$1" || exit 1
+
+  select_version 1.0.0
+  assert_contains "mise where skilled" "$2/"
+  assert_succeed "mise skills sync"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  assert_contains "readlink $link" "$2/"
+
+  select_version 2.0.0
+  assert_not_contains "mise skills sync 2>&1" "skipped"
+  assert "cat $link/SKILL.md" "# skilled 2.0.0"
+
+  # the sync after an install, which has nothing to install
+  select_version 1.0.0
+  assert_succeed "MISE_SKILLS_AUTO_SYNC=1 mise install"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+
+  echo >mise.toml
+  assert_succeed "mise skills sync --prune"
+  assert_fail "test -L $link"
+
+  # a person's own link to the same place
+  ln -s "$(mise where skilled@1.0.0)/skill" "$link"
+  select_version 2.0.0
+  assert_contains "mise skills sync 2>&1" "does not record it as a link mise made"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  echo >mise.toml
+  assert_succeed "mise skills sync --prune"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  cd ..
+}
+
+for layout in legacy identity; do
+  shared_data "$layout"
+  export MISE_SHARED_INSTALL_DIRS="$root/shared-$layout/installs"
+  check "env-$layout" "$root/shared-$layout/installs"
+  unset MISE_SHARED_INSTALL_DIRS
+done
+
+mise settings set shared_install_dirs "$root/shared-legacy/installs"
+check setting "$root/shared-legacy/installs"
+mise settings unset shared_install_dirs
+
+export MISE_SYSTEM_INSTALLS_DIR="$root/shared-legacy/installs"
+check system "$root/shared-legacy/installs"
