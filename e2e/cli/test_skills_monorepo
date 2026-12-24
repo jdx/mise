@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+
+# `mise install --monorepo` with `skills.auto_sync` links each project's skills
+# where `mise skills sync` run in that project would, whether or not there was
+# anything to install.
+
+export MISE_EXPERIMENTAL=1
+
+# A tool that ships a skill, as a plugin whose install lays down a packslip
+# statement.
+mkdir -p plugin/bin
+cat >plugin/bin/list-all <<'SH'
+#!/usr/bin/env bash
+echo "1.0.0 2.0.0"
+SH
+cat >plugin/bin/install <<'SH'
+#!/usr/bin/env bash
+set -e
+mkdir -p "$ASDF_INSTALL_PATH/bin" "$ASDF_INSTALL_PATH/skill"
+echo "# skilled $ASDF_INSTALL_VERSION" >"$ASDF_INSTALL_PATH/skill/SKILL.md"
+printf '#!/bin/sh\n' >"$ASDF_INSTALL_PATH/bin/skilled"
+chmod +x "$ASDF_INSTALL_PATH/bin/skilled"
+digest="$(printf 'a%.0s' $(seq 64))"
+cat >"$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"skilled.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/skilled","version":"$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"skilled.tar.gz","size":1,"format":"tar.gz","bin":["bin/skilled"]}],"resources":[{"kind":"skill","name":"skilled","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/skilled/.github/workflows/release.yml@refs/tags/v$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+SH
+chmod +x plugin/bin/list-all plugin/bin/install
+mise plugins link skilled "$PWD/plugin"
+
+skill() {
+  mkdir -p "$1"
+  echo "# $2" >"$1/SKILL.md"
+}
+
+# Every link under the skill directories, with where it leads.
+links() {
+  find . -path '*/skills/*' -type l | sort | while read -r link; do
+    echo "$link -> $(readlink "$link")"
+  done
+}
+export -f links
+
+mkdir -p repo/packages/{a,b,c,d}
+cd repo || exit 1
+git init -q .
+skill skills/shared shared
+skill packages/a/skills/there there
+skill packages/d/skills/quiet quiet
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings.skills]
+auto_sync = true
+
+[skills.shared]
+source = "path:skills/shared"
+EOF
+cat >packages/a/mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+skilled = "1.0.0"
+
+[skills.there]
+source = "path:skills/there"
+EOF
+# A skill fetched from a repository, and the directory this project chose.
+cat >packages/b/mise.toml <<'EOF'
+[settings.skills]
+dir = ".claude/skills"
+
+[tools]
+skilled = "2.0.0"
+
+[skills.mermaid]
+source = "github:spillwavesolutions/design-doc-mermaid"
+path = "."
+ref = "c36d83503d2ba9c1e51638dc2d8a34758a377dea"
+EOF
+# No skills of its own.
+cat >packages/c/mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+EOF
+# One that does not want the links.
+cat >packages/d/mise.toml <<'EOF'
+[settings.skills]
+auto_sync = false
+
+[skills.quiet]
+source = "path:skills/quiet"
+EOF
+
+echo "=== the first install links each project's skills in that project ==="
+assert_succeed "mise install --monorepo"
+assert "cat packages/a/.agents/skills/there/SKILL.md" "# there"
+assert "cat packages/a/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
+assert "cat packages/b/.claude/skills/skilled/SKILL.md" "# skilled 2.0.0"
+assert_contains "head -5 packages/b/.claude/skills/mermaid/SKILL.md" "name: design-doc-mermaid"
+assert_fail "test -e packages/b/.agents"
+assert_fail "test -e packages/d/.agents"
+# The root has its own skill only, and the projects below inherit it.
+assert "ls .agents/skills" "shared"
+for dir in packages/a/.agents packages/b/.claude packages/c/.agents; do
+  assert "cat $dir/skills/shared/SKILL.md" "# shared"
+done
+first="$(links)"
+
+echo "=== a second install, with nothing to do, changes nothing ==="
+assert_not_contains "mise install --monorepo 2>&1" "linked skill"
+assert "links" "$first"
+
+echo "=== it is what a sync in each project makes ==="
+for dir in . packages/a packages/b packages/c; do
+  assert_contains "cd $dir && mise skills sync --prune" "already linked"
+done
+assert "links" "$first"
+
+echo "=== missing links come back with nothing to install, from any project ==="
+rm -r .agents .claude packages/a/.agents packages/a/.claude packages/b/.claude packages/c/.agents packages/c/.claude
+assert_succeed "cd packages/a && mise install --monorepo"
+assert "links" "$first"
+
+echo "=== a version named on the command line is no project's choice ==="
+assert_succeed "mise install --monorepo --force skilled@2.0.0"
+assert "links" "$first"
+
+echo "=== pruning drops a project's stale link and no other ==="
+export MISE_SKILLS_PRUNE=1
+assert_not_contains "mise install --monorepo --force 2>&1" "removed skill link"
+assert "links" "$first"
+cat >packages/a/mise.toml <<'EOF'
+[tools]
+skilled = "1.0.0"
+EOF
+assert_contains "mise install --monorepo 2>&1" "removed skill link there from"
+assert "links" "$(grep -v '/there ' <<<"$first")"
+
+# The home directory's sync writes an absolute directory too, so mise's own skill
+# is among them.
+echo "=== projects that share one directory do not prune each other's links ==="
+cat >packages/b/mise.toml <<'EOF'
+[skills.there]
+source = "path:../a/skills/there"
+EOF
+export MISE_SKILLS_DIR="$PWD/all-skills"
+assert_succeed "mise install --monorepo"
+assert "ls all-skills" "mise
+shared
+skilled
+there"
+assert_not_contains "mise install --monorepo --force 2>&1" "skill link"
+assert "ls all-skills" "mise
+shared
+skilled
+there"
+# Nor is anything pruned while one of them keeps its links by hand.
+assert_succeed "cd packages/d && MISE_SKILLS_PRUNE=0 mise skills sync"
+assert_succeed "mise install --monorepo"
+assert "cat all-skills/quiet/SKILL.md" "# quiet"

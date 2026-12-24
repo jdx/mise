@@ -433,6 +433,36 @@ impl Config {
         Ok(hierarchies)
     }
 
+    /// The directories whose tools [`Self::monorepo_install_union`] installs: the
+    /// monorepo root and each of `[monorepo].config_roots`, and the project mise
+    /// runs in where that is another one.
+    pub(crate) fn monorepo_project_dirs(&self) -> Result<Vec<PathBuf>> {
+        let roots = self.monorepo_config_root_dirs(None)?;
+        Ok(self
+            .monorepo_root()
+            .into_iter()
+            .chain(roots)
+            .chain(self.project_root.clone())
+            .unique()
+            .collect())
+    }
+
+    /// The config as mise run in `dir`, a project of the monorepo, sees it, but
+    /// without the tools named on this command line, which are no project's
+    /// choice. A var or env that does not resolve is left out.
+    pub(crate) async fn monorepo_project(&self, dir: &Path) -> Result<Arc<Self>> {
+        let idiomatic_filenames = load_idiomatic_filenames().await;
+        let config_files = load_config_hierarchy(dir, &idiomatic_filenames).await?;
+        let config = self.seen_from(dir, config_files, true).await?;
+        let requests = ToolRequestSetBuilder::new()
+            .without_runtime_args()
+            .build(&config)
+            .await?;
+        // Kept, so that nothing asking this config builds them with the arguments.
+        let _ = config.tool_request_set.set(requests);
+        Ok(config)
+    }
+
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
         Ok(self.monorepo_union().await?.tool_request_set)
     }

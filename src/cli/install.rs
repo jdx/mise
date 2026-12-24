@@ -722,6 +722,7 @@ impl Install {
             dry_run: self.is_dry_run(),
             locked: Settings::get().locked,
             install_dir,
+            monorepo: self.monorepo,
             yes: self.yes || Settings::get().yes,
             explicit_yes: self.yes,
             ..Default::default()
@@ -953,7 +954,9 @@ impl Install {
         let settings = Settings::get();
         let prunes = settings.skills.auto_sync && settings.skills.prune;
         if !has_work && !self.is_dry_run() {
-            if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
+            if self.monorepo {
+                Box::pin(crate::skills::auto_sync_monorepo_skills(&config)).await;
+            } else if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
                 crate::skills::auto_sync_skills(&install_config).await;
             } else {
                 crate::skills::refresh_builtin();

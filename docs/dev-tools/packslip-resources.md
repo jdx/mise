@@ -377,6 +377,23 @@ mise skills sync --dir .agents/skills --prune
 Automatic sync needs a mise project root, and changing directories does not
 trigger it. Reload skills in your agent if it does not notice the change.
 
+#### In a monorepo {#auto-sync-monorepo}
+
+[`mise install --monorepo`](/tasks/monorepo.html#tools) syncs the monorepo root
+and every project in `[monorepo].config_roots`, whether or not a tool had to be
+installed. Each one gets the links that `mise skills sync` makes when you run it
+there:
+
+- A project's directory takes the skills of its own config and of the configs
+  above it, so a skill the root declares is linked in every project. The root's
+  directory takes only the root's.
+- Each project's own `skills` settings apply. One project can choose another
+  `dir`, or stay out with `auto_sync = false`.
+- Projects that share a directory, such as an absolute `skills.dir`, get the
+  skills of all of them there, and `prune` removes only links that none of them
+  wants. If two of them have different skills of one name, the first is linked
+  and mise warns about the other.
+
 ### Leave out one tool's skills {#leave-out-a-tools-skills}
 
 Installing a tool and handing its skills to your agent are separate choices. Set
