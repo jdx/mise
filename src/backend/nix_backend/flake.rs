@@ -10,6 +10,7 @@ mod generation;
 #[cfg(target_os = "linux")]
 mod imports;
 mod inputs;
+mod lock;
 mod output;
 mod project;
 mod revision;
@@ -21,6 +22,7 @@ pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
 pub use develop::{DevelopOptions, FlakeLayer, GoApprovals, develop, prepare_layer};
+pub use lock::{LockMode, LockRequest, lock};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
@@ -580,13 +582,11 @@ fn explain(
     if lacks_input {
         let lock = dir.join("flake.lock");
         let shell_dir = quoted(&dir.to_string_lossy());
-        // Nix would end a path argument at a `#`.
-        let write =
-            format!("`mise x jdix -- jdix lock {shell_dir}` or `cd {shell_dir} && nix flake lock`");
+        let write = lock::command(project, &dir);
         let lock_name = display_path(&lock);
         // The snapshot has no lock that is missing from the Git index.
         return error.wrap_err(if !lock.exists() {
-            format!("{lock_name} is missing. mise does not write it. Run {write}")
+            format!("{lock_name} is missing. Run {write} to create it")
         } else if !project.includes(&project.flake_dir.join("flake.lock")) {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
@@ -612,6 +612,49 @@ fn explain(
     ))
 }
 
+/// Refuse to read a flake where the user or the environment has not allowed it.
+fn ensure_enabled() -> Result<()> {
+    Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+    ensure!(
+        !Settings::safe_mode(),
+        "flake resolution is disabled in safe mode"
+    );
+    Ok(())
+}
+
+/// Find the local flake that `reference` names, in a project the user trusts,
+/// and the output it selects after a `#`.
+fn open_project<'a>(
+    config: &Arc<Config>,
+    reference: &'a str,
+    prompt_trust: bool,
+) -> Result<(project::Project, &'a str)> {
+    let (path, output) = reference.split_once('#').unwrap_or((reference, ""));
+    let explicit = path.strip_prefix("path:");
+    let path = explicit.unwrap_or(path);
+    ensure!(
+        !path.contains('?')
+            && !output.contains('#')
+            && !output.chars().any(char::is_control)
+            && (explicit.is_none() || !path.is_empty()),
+        "expected a local flake directory with an optional #name"
+    );
+    let dir = Path::new(if path.is_empty() { "." } else { path });
+    check_local(reference, path, output, explicit.is_some())?;
+    let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
+        refuse_ignored_flake(dir, root, flake_dir)?;
+        ensure!(
+            config_file::is_project_dir_trusted(config, root)
+                || (prompt_trust && trust_on_prompt(root)?),
+            "untrusted flake project at {}. Review the project, then {}",
+            root.display(),
+            config_file::project_dir_trust_hint(root)
+        );
+        refuse_trust_across_ignored(root)
+    })?;
+    Ok((project, output))
+}
+
 async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
@@ -629,11 +672,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     + Send
     + 'static,
 ) -> Result<T> {
-    Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-    ensure!(
-        !Settings::safe_mode(),
-        "flake resolution is disabled in safe mode"
-    );
+    ensure_enabled()?;
     tokio::task::spawn_blocking(move || {
         let Request {
             reference,
@@ -651,29 +690,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "--build-import requires up to eight exact /nix/store/...drv^output selections"
         );
         let grants = shallow::Grants::parse(&allow_shallow_git)?;
-        let (path, output) = reference.split_once('#').unwrap_or((&reference, ""));
-        let explicit = path.strip_prefix("path:");
-        let path = explicit.unwrap_or(path);
-        ensure!(
-            !path.contains('?')
-                && !output.contains('#')
-                && !output.chars().any(char::is_control)
-                && (explicit.is_none() || !path.is_empty()),
-            "expected a local flake directory with an optional #name"
-        );
-        let dir = Path::new(if path.is_empty() { "." } else { path });
-        check_local(&reference, path, output, explicit.is_some())?;
-        let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
-            refuse_ignored_flake(dir, root, flake_dir)?;
-            ensure!(
-                config_file::is_project_dir_trusted(&config, root)
-                    || (prompt_trust && trust_on_prompt(root)?),
-                "untrusted flake project at {}. Review the project, then {}",
-                root.display(),
-                config_file::project_dir_trust_hint(root)
-            );
-            refuse_trust_across_ignored(root)
-        })?;
+        let (project, output) = open_project(&config, &reference, prompt_trust)?;
         let system = system()?;
         let profile = if large_eval {
             ClosureProfile::Nixpkgs

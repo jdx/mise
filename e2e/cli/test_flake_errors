@@ -48,7 +48,7 @@ write_flake path:./dep
 git init -q
 git add .
 assert_fail_contains "mise nix eval" "flake.lock is missing"
-assert_fail_contains "mise nix eval" "jdix lock $(pwd -P)"
+assert_fail_contains "mise nix eval" "mise nix lock $(pwd -P)"
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON
@@ -64,7 +64,15 @@ mkdir '../a {1,2}'
 cp -R flake.nix dep '../a {1,2}/'
 cd '../a {1,2}' || exit
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
-assert_fail_contains "mise nix eval" "cd '$(pwd -P)' && nix flake lock"
+assert_fail_contains "mise nix eval" "mise nix lock '$(pwd -P)'"
+
+# A # would end the path of a reference, and `path:` keeps its meaning.
+mkdir '../a#b'
+cp -R flake.nix dep '../a#b/'
+cd '../a#b' || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "mise nix eval" "cd '$(pwd -P)' && mise nix lock"
+assert_fail_contains "mise nix eval path:." "&& mise nix lock path:."
 
 # A flake.nix over the default limits fails while the project is read.
 mkdir ../large

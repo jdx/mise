@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# `mise nix lock` and `mise nix update` write flake.lock, and nothing else does.
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+require_cmd jq
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+fixtures="$PWD/fixtures"
+mkdir -p fixtures project/dep project/other
+cd project || exit
+project=$(pwd -P)
+
+echo '{ outputs = { self }: { name = "locked"; }; }' >dep/flake.nix
+echo '{ outputs = { self }: { name = "changed"; }; }' >other/flake.nix
+write_flake() {
+  cat >flake.nix <<NIX
+{
+  inputs.dep.url = "$1";
+  outputs = { self, dep }: {
+    packages.$system.default = derivation {
+      name = dep.name;
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+}
+write_flake path:./dep
+printf '[tools]\n' >mise.toml
+printf '# kept\n' >mise.lock
+git init -q
+git add .
+
+# The harness trusts the whole test directory.
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+# Like any other flake command, only in a trusted project, and not in safe mode.
+assert_fail_contains "mise nix lock" "untrusted flake project"
+assert_fail_contains "mise nix lock --check" "untrusted flake project"
+assert_fail_contains "mise nix update" "untrusted flake project"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "MISE_SAFE=1 mise nix lock" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix lock" "experimental"
+assert_fail_contains "mise nix lock '.#dep'" "a lock is for the whole flake"
+
+# Nothing but the explicit commands creates the lock.
+assert_fail_contains "mise nix lock --check" "flake.lock is missing. Run \`mise nix lock $project\`"
+assert_fail_contains "mise nix eval" "flake.lock is missing. Run \`mise nix lock $project\`"
+assert_contains "mise -n nix lock 2>&1" "Would create"
+assert_contains "mise -n nix update 2>&1" "Would create"
+assert_fail "test -e flake.lock"
+
+# A local input needs no network. The user adds the new file to Git.
+export MISE_OFFLINE=1
+mise nix lock >../output 2>&1
+assert_contains "cat ../output" "Created"
+assert_contains "cat ../output" "Added input 'dep'"
+assert_contains "cat ../output" "git -C $project add flake.lock"
+assert "git status --porcelain flake.lock" "?? flake.lock"
+git add flake.lock
+# Nix writes sorted keys.
+assert_succeed "jq -S . flake.lock | cmp - flake.lock"
+assert_contains "mise nix lock --check 2>&1" "flake.lock is up to date"
+assert_contains "mise nix eval" "locked"
+cp flake.lock saved.lock
+assert_contains "mise nix lock 2>&1" "up to date"
+assert_succeed "cmp saved.lock flake.lock"
+
+# A changed declaration is out of date until it is locked again, also from a
+# directory below the flake.
+write_flake path:./other
+assert_fail_contains "mise nix lock --check" "does not match the inputs in flake.nix"
+assert_fail_contains "mise nix eval" "mise nix lock $project"
+assert_succeed "cmp saved.lock flake.lock"
+assert_contains "cd dep && mise nix lock --check .. 2>&1 || true" "does not match"
+assert_contains "mise nix lock . 2>&1" "Updated"
+assert_contains "mise nix eval" "changed"
+assert_contains "mise nix lock --override-input dep 'path:$project/dep' 2>&1" "Updated"
+assert "jq -r .nodes.dep.original.path flake.lock" "$project/dep"
+assert_fail "mise nix lock --check --override-input dep 'path:$project/dep'"
+
+# An undeclared or registry input has no address to lock.
+write_flake nixpkgs
+assert_fail_contains "mise nix lock" "use an explicit URL"
+assert_not_contains "mise nix lock 2>&1 || true" "derivation"
+
+# Offline, a remote input that is not locked is an error, and an unlocked one
+# is reported by --check without a request.
+write_flake https://fixture.invalid/dep.tar.gz
+cp flake.lock saved.lock
+assert_fail_contains "mise nix lock" "offline mode"
+assert_fail_contains "mise nix lock --check" "does not match"
+assert_succeed "cmp saved.lock flake.lock"
+unset MISE_OFFLINE
+assert_fail_contains "mise nix lock --check" "does not match"
+
+# A secret in a URL is not shown.
+write_flake 'https://fixture.invalid/dep.tar.gz?token=hunter2'
+assert_not_contains "MISE_OFFLINE=1 mise nix lock 2>&1 || true" "hunter2"
+
+# Neither lock file touches the other.
+assert "cat mise.lock" "# kept"
+assert_empty "find . -name '.flake.lock.*'"
+
+# Only debug builds serve https://fixture.invalid.
+if [[ "$(mise --version)" != *-DEBUG* ]]; then
+  echo "skipping: the fetch fixture needs a debug build of mise"
+  exit 0
+fi
+export MISE_NIX_FETCH_FIXTURES="$fixtures"
+serve() {
+  mkdir -p "$fixtures/src/dep"
+  echo "{ outputs = { self }: { name = \"$1\"; }; }" >"$fixtures/src/dep/flake.nix"
+  tar -C "$fixtures/src" -czf "$fixtures/dep.tar.gz" dep
+  cp "$fixtures/dep.tar.gz" "$fixtures/extra.tar.gz"
+}
+hash_of() {
+  jq -r ".nodes.$1.locked.narHash" flake.lock
+}
+cat >flake.nix <<'NIX'
+{
+  inputs.dep.url = "https://fixture.invalid/dep.tar.gz";
+  inputs.extra.url = "https://fixture.invalid/extra.tar.gz";
+  outputs = { self, dep, extra }: { };
+}
+NIX
+serve one
+cp flake.nix ../saved.nix
+write_flake 'https://fixture.invalid/dep.tar.gz?token=hunter2'
+assert_contains "mise -n nix lock 2>&1" "Would update"
+assert_not_contains "mise -n nix lock 2>&1" "hunter2"
+cp ../saved.nix flake.nix
+assert_contains "mise nix lock 2>&1" "Updated"
+first=$(hash_of dep)
+assert "jq -r .nodes.extra.locked.narHash flake.lock" "$first"
+
+# lock keeps a revision that update moves, one input at a time or all of them.
+serve two
+assert_contains "mise nix lock 2>&1" "up to date"
+assert_contains "MISE_OFFLINE=1 mise nix lock --check 2>&1" "up to date"
+assert_contains "mise -n nix update 2>&1" "Would update"
+assert "jq -r .nodes.dep.locked.narHash flake.lock" "$first"
+assert_fail_contains "MISE_OFFLINE=1 mise nix update" "offline mode"
+assert_contains "cd dep && mise nix update dep --flake .. 2>&1" "Updated input 'dep'"
+assert_succeed "jq -S . flake.lock | cmp - flake.lock"
+second=$(hash_of dep)
+assert_not_contains "echo $second" "$first"
+assert "jq -r .nodes.extra.locked.narHash flake.lock" "$first"
+assert_contains "mise nix update typo 2>&1" "'typo' does not match any input"
+assert_contains "mise nix update 2>&1" "Updated input 'extra'"
+assert "jq -r .nodes.extra.locked.narHash flake.lock" "$second"
+assert_contains "mise nix update 2>&1" "up to date"
+# The order of keys alone is no change.
+jq '.nodes.dep |= (to_entries | reverse | from_entries)' flake.lock >reordered && mv reordered flake.lock
+cp flake.lock saved.lock
+assert_contains "mise nix update 2>&1" "up to date"
+assert_succeed "cmp saved.lock flake.lock"
+assert "cat mise.lock" "# kept"

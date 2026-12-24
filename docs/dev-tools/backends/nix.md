@@ -93,15 +93,6 @@ nix.prefer = true
 These commands work on a flake in a local directory. For a flake on GitHub,
 clone the repository first.
 
-mise uses the versions in `flake.lock` and never writes that file. If it is
-missing or does not match `flake.nix`, create or complete it with
-[jdix](https://github.com/jdx/jdix), or with `nix flake lock` if you have Nix:
-
-```sh
-mise exec jdix -- jdix lock .
-git add flake.lock
-```
-
 In a Git repository a flake sees only files in the Git index, so add
 `flake.nix`, `flake.lock` and new source files with `git add`.
 
@@ -114,6 +105,32 @@ mise trust .
 
 In [paranoid mode](/paranoid.html) for `config`, trusting a directory is not
 enough. Add a `mise.toml` to the project and trust that file instead.
+
+### Lock the inputs {#flake-lock}
+
+mise uses the versions in `flake.lock`. If that file is missing or does not
+match `flake.nix`, create or complete it:
+
+```sh
+mise nix lock
+git add flake.lock
+```
+
+[`mise nix lock`](/cli/nix/lock.html) keeps every input that is already locked.
+[`mise nix update`](/cli/nix/update.html) moves all inputs, or the ones you
+name, to their newest revision:
+
+```sh
+mise nix update nixpkgs
+```
+
+In CI, `mise nix lock --check` fails if `flake.lock` does not match `flake.nix`.
+It writes and downloads nothing.
+
+Only these two commands write `flake.lock`. It is separate from
+[`mise.lock`](/dev-tools/mise-lock.html), and neither file changes the other.
+Give each input a URL such as `github:NixOS/nixpkgs/nixos-unstable`, because
+mise does not look up names like `nixpkgs` in the flake registry.
 
 ### Add the development shell to your commands
 
@@ -142,12 +159,14 @@ Shell activation never loads a flake.
 
 ### Work with the flake alone
 
-| Command                                 | What it does                                             |
-| --------------------------------------- | -------------------------------------------------------- |
-| [`mise nix build`](/cli/nix/build.html) | Build a package and print its path                       |
-| [`mise nix run`](/cli/nix/run.html)     | Run an app with your permissions                         |
-| [`mise nix dev`](/cli/nix/dev.html)     | Run a command in the development shell, inside a sandbox |
-| [`mise nix eval`](/cli/nix/eval.html)   | Print the store path of an output without building it    |
+| Command                                   | What it does                                             |
+| ----------------------------------------- | -------------------------------------------------------- |
+| [`mise nix build`](/cli/nix/build.html)   | Build a package and print its path                       |
+| [`mise nix run`](/cli/nix/run.html)       | Run an app with your permissions                         |
+| [`mise nix dev`](/cli/nix/dev.html)       | Run a command in the development shell, inside a sandbox |
+| [`mise nix eval`](/cli/nix/eval.html)     | Print the store path of an output without building it    |
+| [`mise nix lock`](/cli/nix/lock.html)     | Create or complete `flake.lock`                          |
+| [`mise nix update`](/cli/nix/update.html) | Update the inputs in `flake.lock`                        |
 
 ```sh
 mise nix build -o result

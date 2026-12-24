@@ -1,0 +1,324 @@
+//! Create and update a local flake's `flake.lock`. Only `mise nix lock` and
+//! `mise nix update` come here: every other flake command reads the lock and
+//! leaves the checkout alone. `mise.lock` plays no part.
+
+use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
+use crate::config::{Config, Settings, SettingsExt};
+use crate::file::display_path;
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdix_nix_build::{
+    BuildError, ClosureProfile, FlakeLocker, LocalFlake, LockOutcome, printable_text,
+};
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct LockRequest {
+    pub reference: String,
+    /// `None` keeps every input that still matches its declaration. An empty
+    /// list resolves all of them again, and names only those.
+    pub update: Option<Vec<String>>,
+    /// Input paths, each with the reference to use instead of its declaration.
+    pub overrides: Vec<(String, String)>,
+    pub mode: LockMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    Write,
+    /// Resolve the inputs and say what would change.
+    Preview,
+    /// Fail if `Write` would change the lock. Never uses the network: only a
+    /// lock that lacks something needs a download.
+    Check,
+}
+
+/// Resolve the inputs of a trusted local flake and write its `flake.lock`.
+/// Nothing is evaluated beyond the declarations of inputs, and nothing is built.
+pub async fn lock(config: Arc<Config>, request: LockRequest) -> Result<()> {
+    ensure_enabled()?;
+    tokio::task::spawn_blocking(move || {
+        let (project, output) = open_project(&config, &request.reference, false)?;
+        ensure!(
+            output.is_empty(),
+            "expected a flake directory without #{output}: a lock is for the whole flake"
+        );
+        lock_project(&project, &request)
+    })
+    .await?
+}
+
+fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
+    // Collected again, since joining an empty directory adds a slash.
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    let path = dir.join("flake.lock");
+    let name = display_path(&path);
+    // Held until the new lock is in place, so a second update waits for this
+    // one and starts from its result.
+    let guard = match request.mode {
+        LockMode::Write => Some(hold(&dir)?),
+        LockMode::Preview | LockMode::Check => None,
+    };
+    let old = read(&path)?;
+    // Locking evaluates no outputs, so there is no limit for the user to raise.
+    let source = project.snapshot(ClosureProfile::Nixpkgs)?;
+    let mut locker = FlakeLocker::new(&flake_nix(project, &source)?, old.as_deref());
+    if let Some(inputs) = &request.update {
+        locker = locker.update_inputs(inputs);
+    }
+    for (input, reference) in &request.overrides {
+        locker = locker.override_input(input, reference);
+    }
+    let Some(outcome) = resolve(&locker, &source, request.mode).wrap_err_with(|| {
+        format!(
+            "cannot lock the inputs of the flake in {}",
+            display_path(&dir)
+        )
+    })?
+    else {
+        bail!(outdated(project, &dir, old.is_some()));
+    };
+    for warning in outcome.warnings() {
+        warn!("{}", shown(warning));
+    }
+    let new = sorted(outcome.lock())?;
+    let unchanged = !outcome.should_write()
+        || old
+            .as_deref()
+            .is_some_and(|old| sorted(old).is_ok_and(|old| old == new));
+    let verb = match (request.mode, outcome.created()) {
+        _ if unchanged => {
+            info!("{name} is up to date");
+            return warn_untracked(project, &dir);
+        }
+        (LockMode::Check, _) => bail!(outdated(project, &dir, old.is_some())),
+        (LockMode::Preview, true) => "Would create",
+        (LockMode::Preview, false) => "Would update",
+        (LockMode::Write, true) => "Created",
+        (LockMode::Write, false) => "Updated",
+    };
+    if let Some(guard) = &guard {
+        publish(guard, &path, old.as_deref(), &new).wrap_err_with(|| format!("writing {name}"))?;
+    }
+    let mut message = format!("{verb} {name}");
+    for line in outcome.changes().iter().flat_map(|change| {
+        let change = change.to_string();
+        change.lines().map(shown).collect::<Vec<_>>()
+    }) {
+        message.push('\n');
+        message.push_str(&line);
+    }
+    info!("{message}");
+    if guard.is_some() {
+        warn_untracked(project, &dir)?;
+    }
+    Ok(())
+}
+
+/// Compute the new lock. `None` if [LockMode::Check] found that this needs a
+/// download, which an up-to-date lock never does.
+fn resolve(
+    locker: &FlakeLocker,
+    source: &LocalFlake,
+    mode: LockMode,
+) -> Result<Option<LockOutcome>> {
+    let offline = Settings::get().offline();
+    let refused = Cell::new(false);
+    let mut send = fetches::unlocked();
+    let result = locker.resolve_with_source(source, |request| {
+        if mode == LockMode::Check {
+            refused.set(true);
+            return Err(io::Error::other("--check downloads nothing"));
+        }
+        if offline {
+            return Err(io::Error::other(
+                "this input is not locked yet, and offline mode prevents its download",
+            ));
+        }
+        send(request)
+    });
+    match result {
+        Err(_) if refused.get() => Ok(None),
+        Err(error @ (BuildError::Unsupported(_) | BuildError::Invalid(_))) => {
+            // It calls everything it cannot use a derivation or build input.
+            // The rest of the text has any secret in a URL left out.
+            let text = error.to_string();
+            let reason = text.split_once(": ").map_or(&*text, |(_, reason)| reason);
+            Err(eyre!(printable_text(reason)))
+        }
+        result => Ok(Some(result?)),
+    }
+}
+
+/// `text` that can quote a flake, without the secrets in its URLs and without
+/// characters that would change what the terminal shows.
+fn shown(text: &str) -> String {
+    printable_text(&jdix_core::redact::text(text))
+}
+
+/// The lock with its keys sorted, as Nix writes them. jdix leaves that to
+/// serde_json, which keeps the order of insertion with the `preserve_order`
+/// feature that mise enables. Order alone is no reason to write a lock either.
+fn sorted(lock: &str) -> Result<String> {
+    let mut lock: serde_json::Value = serde_json::from_str(lock)?;
+    lock.sort_all_objects();
+    Ok(serde_json::to_string_pretty(&lock)? + "\n")
+}
+
+fn outdated(project: &Project, dir: &Path, exists: bool) -> String {
+    let name = display_path(dir.join("flake.lock"));
+    let write = command(project, dir);
+    if exists {
+        format!("{name} does not match the inputs in flake.nix. Run {write} to complete it")
+    } else {
+        format!("{name} is missing. Run {write} to create it")
+    }
+}
+
+/// The command that locks the flake of `project` in `dir`, from any directory.
+pub(super) fn command(project: &Project, dir: &Path) -> String {
+    let dir = dir.to_string_lossy();
+    let scheme = if project.explicit_path { "path:" } else { "" };
+    // A flake reference ends its path at either.
+    if dir.contains(['#', '?']) {
+        let here = if project.explicit_path { " path:." } else { "" };
+        return format!("`cd {} && mise nix lock{here}`", quoted(&dir));
+    }
+    format!("`mise nix lock {}`", quoted(&format!("{scheme}{dir}")))
+}
+
+/// A flake in Git sees only files in the index. mise leaves the index alone.
+fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
+    if project.is_untracked(&project.flake_dir.join("flake.lock"))? {
+        warn!(
+            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add flake.lock`",
+            display_path(dir.join("flake.lock")),
+            quoted(&dir.to_string_lossy())
+        );
+    }
+    Ok(())
+}
+
+/// The text of `flake.nix` in the snapshot that relative inputs come from.
+fn flake_nix(project: &Project, source: &LocalFlake) -> Result<String> {
+    let path = project.flake_dir.join("flake.nix");
+    let path = path
+        .to_str()
+        .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
+    let tree = source.source()?;
+    let text = std::str::from_utf8(tree.file(path)?).wrap_err("flake.nix is not valid UTF-8")?;
+    Ok(text.to_owned())
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).wrap_err_with(|| format!("reading {}", display_path(path))),
+    }
+}
+
+/// Open `dir` and lock it against other updates until the file is dropped, as
+/// `jdix lock` does. Where the filesystem has no such locks, only the check in
+/// [publish] is left.
+fn hold(dir: &Path) -> Result<File> {
+    use rustix::{
+        fs::{FlockOperation, flock},
+        io::Errno,
+    };
+    let context = || format!("locking {}", display_path(dir));
+    let file = File::open(dir).wrap_err_with(context)?;
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => return Ok(file),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(io::Error::from(error)).wrap_err_with(context),
+        }
+    }
+}
+
+/// Replace the lock at `path` with `text`, unless it no longer holds `old`. The
+/// new file is complete before it gets the name, so a failure keeps the old
+/// one. `dir` is the open directory of `path`.
+fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        Ok(_) => bail!("it is not a regular file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        read(path)?.as_deref() == old,
+        "it changed while the inputs were resolved. Run the command again"
+    );
+    let parent = path.parent().ok_or_else(|| eyre!("it has no directory"))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".flake.lock.")
+        // Less the umask, as for any new file.
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)?;
+    if let Some(mode) = mode {
+        temp.as_file().set_permissions(mode)?;
+    }
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_has_sorted_keys() -> Result<()> {
+        let lock = r#"{"version":7,"nodes":{"root":{"inputs":{"b":"b","a":"a"}}},"root":"root"}"#;
+        let expected = r#"{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "a": "a",
+        "b": "b"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+        assert_eq!(sorted(lock)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_replaces_only_the_lock_it_started_from() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("flake.lock");
+        let dir = hold(temp.path())?;
+        publish(&dir, &path, None, "one")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        publish(&dir, &path, Some("one"), "two")?;
+        assert_eq!(fs::read_to_string(&path)?, "two");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+        for old in [None, Some("one")] {
+            let error = publish(&dir, &path, old, "three").unwrap_err();
+            assert!(error.to_string().contains("changed"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&path)?, "two");
+
+        // A link can lead out of the project, so it is neither followed nor
+        // replaced.
+        let target = temp.path().join("target");
+        fs::rename(&path, &target)?;
+        symlink(&target, &path)?;
+        assert!(publish(&dir, &path, Some("two"), "three").is_err());
+        assert_eq!(fs::read_to_string(&target)?, "two");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
+}
