@@ -459,7 +459,9 @@ impl Install {
                 self.is_dry_run(),
             )
             .await?;
-            union.settle_backends(&install_config).await?;
+            union
+                .settle_backends(&install_config, &self.settle_options(true)?)
+                .await?;
         }
         let base_trs = match &monorepo_union {
             Some(union) => union.tool_request_set.clone(),
@@ -554,6 +556,11 @@ impl Install {
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
+        if let Some(union) = &monorepo_union {
+            tool_versions = union
+                .named_in_projects(&install_config, tool_versions, &self.settle_options(true)?)
+                .await?;
+        }
         tool_versions.extend(task_requests);
         dedup_tool_requests(&mut tool_versions);
         ensure_compatible_install_requests(&tool_versions)?;
@@ -695,6 +702,17 @@ impl Install {
         Ok(tools.map(|ba| root.join(ba.tool_dir_name())).collect())
     }
 
+    /// How to resolve what the projects of a monorepo ask for, to see what they would
+    /// share. Without `latest_versions` an installed version satisfies a request, as it
+    /// does for a bare `mise install`; `--force` and named tools look for a newer one.
+    fn settle_options(&self, latest_versions: bool) -> Result<ResolveOptions> {
+        Ok(ResolveOptions {
+            latest_versions,
+            before_date: self.get_before_date()?,
+            ..ResolveOptions::without_lockfile_warnings()
+        })
+    }
+
     fn install_opts(&self) -> Result<InstallOptions> {
         #[cfg(unix)]
         if self.system && crate::system_install::under_sudo() {
@@ -818,7 +836,9 @@ impl Install {
                 self.is_dry_run(),
             )
             .await?;
-            monorepo_union.settle_backends(&install_config).await?;
+            monorepo_union
+                .settle_backends(&install_config, &self.settle_options(self.force)?)
+                .await?;
         } else {
             Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
         }

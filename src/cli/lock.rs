@@ -270,6 +270,7 @@ async fn keep_locked_python_entries(
 /// lockfile choose.
 async fn settle_lock_backends(
     config: &Config,
+    projects: &crate::config::MonorepoUnion,
     lockfile: &Lockfile,
     lockfile_path: &Path,
     tools: &mut Vec<LockTool>,
@@ -279,7 +280,7 @@ async fn settle_lock_backends(
     let preference = BackendPreference::load(config).await?;
     let settled = std::mem::take(tools);
     let shared = SharedPlace::Lockfile(lockfile_path.to_path_buf());
-    let used: Vec<crate::args::BackendArg> = settled
+    let used: Vec<ToolRequest> = settled
         .iter()
         .map(|(ba, tv)| {
             let locked = lockfile.locked_backend(&ba.short, Some(&tv.version));
@@ -290,15 +291,51 @@ async fn settle_lock_backends(
                     let locked = locked.as_deref() == Some(other.stored_full().as_str());
                     preference.rank(other, &tv.version, locked)
                 })
-                .map_or_else(|| ba.clone(), |(other, _)| other.clone())
+                .map_or_else(
+                    || tv.request.clone(),
+                    |(_, other_tv)| other_tv.request.clone(),
+                )
         })
         .collect();
-    for ((ba, mut tv), used) in settled.into_iter().zip(used) {
-        if used.full_without_opts() != ba.full_without_opts() {
-            warn_other_backend_used(&tv.request, &tv.version, &used, &shared);
-            tv.request = tv.request.on_backend(Arc::new(used.clone()));
+    // Those that keep their backend come first: they have the artifacts locked for it.
+    let (kept, moved): (Vec<_>, Vec<_>) = settled
+        .into_iter()
+        .zip(used)
+        .partition(|((ba, _), used)| used.ba().full_without_opts() == ba.full_without_opts());
+    for (tool, _) in kept {
+        push_unique_lock_tool(tools, tool);
+    }
+    for ((_, tv), used) in moved {
+        warn_other_backend_used(
+            tv.request.ba(),
+            tv.request.source(),
+            &tv.version,
+            used.ba(),
+            &shared,
+        );
+        // What was resolved or locked for the other backend does not apply to this one.
+        let request = tv.request.provided_by(&used);
+        let tv = ToolVersion::new(request, tv.version);
+        push_unique_lock_tool(tools, (tv.ba().clone(), tv));
+    }
+    // A request that the lockfile already binds to another backend resolved to that one.
+    for request in projects.tool_request_set.tools.values().flatten() {
+        let wanted = request.ba();
+        let here = lockfile::lockfile_path_for_tool_source(config, request.source())
+            .is_some_and(|(path, _)| lockfile::same_file_path(&path, lockfile_path));
+        if wanted.project().is_none() || !here {
+            continue;
         }
-        push_unique_lock_tool(tools, (used, tv));
+        let provides = |ba: &crate::args::BackendArg, tv: &ToolVersion| {
+            ba == wanted.as_ref() && tv.request.version() == request.version()
+        };
+        if let Some((used, tv)) = tools.iter().find(|(ba, tv)| provides(ba, tv))
+            && !tools.iter().any(|(ba, tv)| {
+                provides(ba, tv) && ba.full_without_opts() == wanted.full_without_opts()
+            })
+        {
+            warn_other_backend_used(wanted, request.source(), &tv.version, used, &shared);
+        }
     }
     Ok(())
 }
@@ -4153,9 +4190,11 @@ impl Lock {
             )
             .await?;
 
-        if context.projects.is_some() {
+        // Version arguments change what a tool is locked at, so those settle below.
+        if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
             settle_lock_backends(
                 config,
+                projects,
                 &target_lockfile,
                 target_lockfile_path,
                 &mut all_tools,
@@ -4320,6 +4359,16 @@ impl Lock {
             }
             for tool in project_python {
                 push_unique_lock_tool(&mut unique_tools, tool);
+            }
+            if let Some(projects) = context.projects {
+                settle_lock_backends(
+                    config,
+                    projects,
+                    &target_lockfile,
+                    target_lockfile_path,
+                    &mut unique_tools,
+                )
+                .await?;
             }
             self.add_selected_python_locks(
                 config,

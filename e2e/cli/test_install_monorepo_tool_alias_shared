@@ -22,7 +22,27 @@ for dir in . packages/a packages/b; do
   assert_contains "cd $dir && mise lock 2>&1" "not from two:kit"
   assert "grep -c 'backend = ' mise.lock" "1"
   assert_contains "cat mise.lock" 'backend = "one:kit"'
+  # and says so again for the entry it finds
+  assert_contains "cd $dir && mise lock 2>&1" "not from two:kit"
+  # a version named on the command line is no different
+  reset_installs
+  assert_contains "cd $dir && mise install --monorepo kit@1.0.0 2>&1" "not from two:kit"
+  assert_kits "one 1.0.0" "one 1.0.0"
+  assert_not_contains "cd $dir && mise ls --monorepo kit" "missing"
+  assert "grep -c 'backend = ' mise.lock" "1"
 done
+# also when both projects get the tool from the root's `[tools]`
+printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+printf '[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  rm -f mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+done
+sed -i.bak '/^\[tools\]/,$d' mise.toml
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 # another version has an entry, and so a backend, of its own
 printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
 for dir in . packages/a packages/b; do
@@ -33,6 +53,9 @@ for dir in . packages/a packages/b; do
   assert_contains "cat mise.lock" 'backend = "two:kit"'
   assert_succeed "cd $dir && mise install --monorepo"
   assert_kits "one 1.0.0" "two 2.0.0"
+  # unless the command line gives both the same version
+  assert_contains "cd $dir && mise lock kit@1.0.0 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert_not_contains "cat mise.lock" 'backend = "two:kit"'
 done
 rm mise.lock
 cp ../root.toml mise.toml
@@ -48,6 +71,22 @@ for version in 1.0.0 1; do
     assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
   done
 done
+# the options that the project wrote for its own backend go with that
+printf '[tools]\nkit = { version = "1.0.0", flavor = "lime" }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_contains "mise install --monorepo 2>&1" "not from two:kit"
+assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+# naming a tool or --force installs the newest version, which can be the same one
+for args in "kit" "--force"; do
+  printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+  printf '[env]\nA = "1"\n' >packages/b/mise.toml
+  reset_installs
+  assert_succeed "mise install --monorepo"
+  printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
+  printf '[tools]\nkit = "2"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+  assert_contains "mise install --monorepo $args 2>&1" "kit@2.0.0 comes from one:kit for every project, not from two:kit"
+done
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 # another version has a directory of its own
 printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
 reset_installs
@@ -58,3 +97,17 @@ printf '[tools]\n"two:kit" = "1.0.0"\n' >packages/b/mise.toml
 reset_installs
 assert_not_contains "mise install --monorepo 2>&1" "WARN"
 assert_kits "one 1.0.0" "two 1.0.0"
+
+echo "=== a plugin that is not installed yet does not hide it ==="
+printf '[tools]\nkit = "1"\n[tool_alias]\nkit = "three:kit"\n[plugins]\n"vfox-backend:three" = "%s"\n' "$THREE" >packages/b/mise.toml
+for command in "install" "deps install"; do
+  reset_installs
+  rm -rf "$MISE_DATA_DIR/plugins/three"
+  assert_contains "mise $command --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from three:kit"
+  assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+done
+
+echo "=== one backend with other options in the same directory is an error ==="
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "one:kit[flavor=mint]"\n' >packages/b/mise.toml
+reset_installs
+assert_fail_contains "mise install --monorepo" "conflicting options for kit@1.0.0"

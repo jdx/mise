@@ -4,7 +4,7 @@ use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
-use crate::toolset::{ToolRequest, ToolRequestSet, ToolRequestSetBuilder};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder};
 use crate::{dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
@@ -438,8 +438,13 @@ impl Config {
         Ok(hierarchies)
     }
 
+    /// The requests of [`Self::monorepo_union`], with the backends installing uses.
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
-        Ok(self.monorepo_union().await?.tool_request_set)
+        let mut union = self.monorepo_union().await?;
+        union
+            .settle_backends(self, &ResolveOptions::without_lockfile_warnings())
+            .await?;
+        Ok(union.tool_request_set)
     }
 
     /// Loads the union plus the monorepo root directory's own effective
@@ -509,7 +514,7 @@ impl Config {
             }
             overlay_plugins(&mut repo_urls, load_plugins(&added)?);
 
-            let project = project_tools(root, &root_config_files)?;
+            let project = project_tools(self, root, &root_config_files)?;
             projects.push(Arc::clone(&project));
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
@@ -543,8 +548,11 @@ impl Config {
                     .entry(path.clone())
                     .or_insert_with(|| cf.clone());
             }
-            let project =
-                project_tools(self.monorepo_root().unwrap_or_default(), &root_config_files)?;
+            let project = project_tools(
+                self,
+                self.monorepo_root().unwrap_or_default(),
+                &root_config_files,
+            )?;
             projects.push(Arc::clone(&project));
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
@@ -573,6 +581,7 @@ impl Config {
             tool_request_set: union,
             repo_urls,
             projects,
+            unsettled: None,
         })
     }
 }
@@ -595,16 +604,29 @@ pub struct MonorepoUnion {
     pub repo_urls: HashMap<String, String>,
     /// The aliases and plugins of each project whose requests these are.
     projects: Vec<Arc<ProjectTools>>,
+    /// The requests as the projects make them, once [`Self::settle_backends`] changed
+    /// `tool_request_set`.
+    unsettled: Option<ToolRequestSet>,
 }
 
 /// What the project in `root`, whose hierarchy is `config_files`, says its tool names are.
-fn project_tools(root: PathBuf, config_files: &ConfigMap) -> Result<Arc<ProjectTools>> {
+fn project_tools(
+    config: &Config,
+    root: PathBuf,
+    config_files: &ConfigMap,
+) -> Result<Arc<ProjectTools>> {
     let aliases = load_aliases(config_files)?
         .into_iter()
         .filter_map(|(name, alias)| Some((name, alias.backend?)))
         .collect();
     let plugins = load_plugins(config_files)?;
-    Ok(Arc::new(ProjectTools::new(root, aliases, plugins)))
+    let config = config.with_config_files(config_files.clone());
+    Ok(Arc::new(ProjectTools::new(
+        root,
+        aliases,
+        plugins,
+        Some(config),
+    )))
 }
 
 /// `dir`'s full hierarchy (ancestors up to the filesystem ceiling, then global

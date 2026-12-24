@@ -300,24 +300,26 @@ impl ToolRequest {
 
     /// This request as `project` resolves its tool name. The options of the project's
     /// `[tool_alias]` replace those of the alias it was read with.
-    pub(crate) fn in_project(self, project: &Arc<ProjectTools>) -> Self {
+    pub(crate) fn in_project(mut self, project: &Arc<ProjectTools>) -> Self {
         let backend = self.ba().in_project(project, &self.version());
         if backend.project().is_none() {
             return self;
         }
-        self.on_backend(Arc::new(backend))
-    }
-
-    /// This request installed by `backend`, with the options that `backend`, its
-    /// `[tool_alias]` and the registry give it in place of those of its current one.
-    pub fn on_backend(mut self, backend: Arc<BackendArg>) -> Self {
         let written = |source| self.resolved_options().options_from_sources(&[source]);
         let options = backend.resolve_opts_with_config_and_request(
             Some(written(ToolOptionSource::Config)),
             Some(written(ToolOptionSource::Request)),
         );
         *self.resolved_options_mut() = options;
-        *self.ba_mut() = backend;
+        *self.ba_mut() = Arc::new(backend);
+        self
+    }
+
+    /// This request provided by the install of `other`: its backend, with its options,
+    /// since those written for another backend say nothing about this one.
+    pub fn provided_by(mut self, other: &Self) -> Self {
+        *self.resolved_options_mut() = other.resolved_options().clone();
+        *self.ba_mut() = Arc::clone(other.ba());
         self
     }
 

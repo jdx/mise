@@ -324,7 +324,8 @@ mise install --monorepo node
 ```
 
 Each project gets the backend that its own [`[tool_alias]`](/dev-tools/aliases.html)
-and `[plugins]` choose, as with `mise install` in its directory. When the root sets
+and `[plugins]` choose, as with `mise install` in its directory, also when you name a
+version, as in `mise install --monorepo terraform@1.9.0`. When the root sets
 `terraform = "aqua:hashicorp/terraform"` and `packages/legacy` sets
 `terraform = "asdf:mise-plugins/mise-hashicorp"`, both are installed.
 
@@ -333,7 +334,9 @@ would share an install directory, as in the default
 [install layout](/dev-tools/install-layout.html), or a lockfile. Every project then
 gets the same one, with a warning that names the project and the backend it does not
 get: the backend that the lockfile records, else the one that the monorepo root
-chooses, else that of the first config root that asks for the tool. To use both, do one of these:
+chooses, else that of the first config root that asks for the tool. The options that
+a project sets for its own backend do not apply to that one. To use both, do one of
+these:
 
 - Set [`install_layout = "identity"`](/dev-tools/install-layout.html) (experimental),
   which keeps the installs of each backend apart, and do not

@@ -21,6 +21,11 @@ for dir in . packages/a packages/b; do
   reset_installs
   assert_succeed "cd $dir && mise install --monorepo kit"
   assert_kits "one 1.0.0" "two 1.0.0"
+  # and so does a version, here also one that no config asks for
+  reset_installs
+  assert_succeed "cd $dir && mise install --monorepo kit@1.0.0"
+  assert_kits "one 1.0.0" "two 1.0.0"
+  assert_contains "cd $dir && mise install --monorepo kit@2.0.0 --dry-run 2>&1 | grep -c 'kit@2.0.0'" "2"
 done
 assert_contains "mise ls --monorepo kit" "packages/a/mise.toml"
 assert_contains "mise ls --monorepo kit" "packages/b/mise.toml"
@@ -85,3 +90,21 @@ assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
 assert_contains "cat packages/b/mise.lock" 'backend = "two:kit"'
 assert_kits "one 1.0.0" "two 1.0.0"
 rm packages/*/mise.lock
+
+echo "=== a lockfile keeps a tool on the backend the registry had before ==="
+# only one project's lockfile does
+printf '[tools]\nripgrep = "14.1.1"\n' | tee packages/a/mise.toml >packages/b/mise.toml
+cat >packages/b/mise.lock <<'TOML'
+[[tools.ripgrep]]
+version = "14.1.1"
+backend = "cargo:ripgrep"
+TOML
+assert_contains "mise install --monorepo --dry-run 2>&1" "ripgrep@14.1.1 (cargo:ripgrep)"
+# the lockfile of every project does, so no project differs
+sed -i.bak 's/^lockfile = false/lockfile = true/' mise.toml
+mv packages/b/mise.lock mise.lock
+for dir in . packages/a packages/b; do
+  assert_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "ripgrep@14.1.1"
+  assert_not_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "ripgrep)"
+  assert_not_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "comes from"
+done

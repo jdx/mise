@@ -669,13 +669,12 @@ impl BackendArg {
         if !config::is_loaded()
             || (self.resolution.explicit && self.full.is_some())
             || self.env_backend_override().is_some()
-            || self.effective_project().is_some()
         {
             return None;
         }
         let short = unalias_backend(&self.short);
         let locked = lockfile::get_locked_backend_for_version(
-            &Config::get_(),
+            self.lockfile_config().as_ref()?,
             &short,
             self.registry_version.as_deref(),
         )?;
@@ -771,20 +770,18 @@ impl BackendArg {
         {
             return backend_type;
         }
-        let has_source = match &project {
-            Some(project) => {
-                project.plugin_url(&self.short).is_some()
-                    || project.plugin_type(&self.short).is_some()
-            }
-            None => config::is_loaded() && Config::get_().get_repo_url(&self.short).is_some(),
-        };
-        if has_source {
-            return match install_state::get_plugin_type(&self.short).unwrap_or(PluginType::Asdf) {
-                PluginType::Vfox => BackendType::Vfox,
-                PluginType::VfoxBackend => BackendType::VfoxBackend(self.short.to_string()),
-                PluginType::Asdf => BackendType::Asdf,
-                PluginType::Package | PluginType::BootstrapSettings => BackendType::Unknown,
+        // The plugin may not be installed yet, but a prefixed entry says what it is.
+        let configured = (project.as_ref()).and_then(|project| project.plugin_type(&self.short));
+        let has_source = configured.is_some()
+            || match &project {
+                Some(project) => project.plugin_url(&self.short).is_some(),
+                None => config::is_loaded() && Config::get_().get_repo_url(&self.short).is_some(),
             };
+        if has_source {
+            let plugin_type = configured
+                .or_else(|| install_state::get_plugin_type(&self.short))
+                .unwrap_or(PluginType::Asdf);
+            return plugin_type_to_backend_type(&self.short, plugin_type);
         }
         BackendType::Unknown
     }
@@ -932,15 +929,13 @@ impl BackendArg {
             };
         }
 
-        // The current directory's lockfile says nothing about another project's tool.
-        if config::is_loaded() && self.effective_project().is_none() {
+        if let Some(config) = self.lockfile_config() {
             // A locked backend stays in use when the registry moves the tool to
             // another one, so re-resolving a version (`mise lock --bump`,
             // `mise upgrade`) cannot silently change where it installs from.
             // `mise backends switch` adopts the registry's backend. With
             // version-dependent registry backends, the lock only holds for
             // versions its backend can serve.
-            let config = Config::get_();
             if let Some(backend) = lockfile::get_locked_backend_for_version(
                 &config,
                 short,
@@ -1283,6 +1278,14 @@ impl BackendArg {
 
     fn effective_project(&self) -> Option<Arc<ProjectTools>> {
         self.project.clone().or_else(ProjectTools::current)
+    }
+
+    /// The config whose lockfiles say which backend this tool stays on.
+    fn lockfile_config(&self) -> Option<Arc<Config>> {
+        match self.effective_project() {
+            Some(project) => project.lockfile_config().cloned(),
+            None => config::is_loaded().then(Config::get_),
+        }
     }
 
     /// The backend a `[tool_alias]` gives this tool.

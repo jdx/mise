@@ -243,7 +243,7 @@ config_roots = ["apps/api", "apps/web"]
 
 #[tokio::test]
 async fn requests_carry_a_project_only_where_its_backend_differs() -> Result<()> {
-    let _config = Config::get().await?;
+    let config = Config::get().await?;
     let temp_dir = TempDir::new()?;
     let path = temp_dir.path().join(".test.mise.toml");
     fs::write(
@@ -264,7 +264,7 @@ pot = "aqua:owner/pot[flavor=mint]"
         path.clone(),
         Arc::new(config_file::mise_toml::MiseToml::from_file(&path)?),
     );
-    let project = project_tools(temp_dir.path().to_path_buf(), &config_files)?;
+    let project = project_tools(&config, temp_dir.path().to_path_buf(), &config_files)?;
     let requests = project
         .scope(|| config_files[&path].to_tool_request_set())?
         .in_project(&project);

@@ -4,7 +4,7 @@ use eyre::{Result, bail};
 
 use crate::config::Config;
 use crate::deps::{DepsEngine, DepsOptions, DepsProviderApplicability, DepsStepResult};
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 
 /// Install project dependencies
 ///
@@ -108,7 +108,21 @@ impl DepsInstall {
             None => config.clone(),
         };
         if let Some(union) = &mut monorepo_union {
-            union.settle_backends(&install_config).await?;
+            // Which version a request is, and so what it shares, is up to its backend.
+            if union.has_other_backends() && !self.explain {
+                Toolset::ensure_config_plugins_installed_from_urls(
+                    &install_config,
+                    &union.repo_urls,
+                    self.dry_run,
+                )
+                .await?;
+            }
+            union
+                .settle_backends(
+                    &install_config,
+                    &ResolveOptions::without_lockfile_warnings(),
+                )
+                .await?;
         }
         let mut ts = match &monorepo_union {
             Some(union) => {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::config::Config;
 use crate::plugins::PluginType;
 
 /// What a project's config says about where a short tool name comes from.
@@ -13,13 +14,15 @@ use crate::plugins::PluginType;
 /// config of the directory mise runs in. `mise install --monorepo` also installs the
 /// tools of other projects, which can give the same name another backend, so those
 /// carry the entries of their own project.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ProjectTools {
     root: PathBuf,
     /// The backend of each `[tool_alias]`.
     aliases: HashMap<String, String>,
     /// `[plugins]`, keyed as written.
     plugins: HashMap<String, String>,
+    /// The project's config files, which say where its lockfiles are.
+    config: Option<Arc<Config>>,
 }
 
 thread_local! {
@@ -40,11 +43,13 @@ impl ProjectTools {
         root: PathBuf,
         aliases: HashMap<String, String>,
         plugins: HashMap<String, String>,
+        config: Option<Arc<Config>>,
     ) -> Self {
         Self {
             root,
             aliases,
             plugins,
+            config,
         }
     }
 
@@ -54,6 +59,11 @@ impl ProjectTools {
 
     pub(super) fn alias(&self, short: &str) -> Option<&str> {
         self.aliases.get(short).map(String::as_str)
+    }
+
+    /// The config whose lockfiles hold this project's tools.
+    pub(super) fn lockfile_config(&self) -> Option<&Arc<Config>> {
+        self.config.as_ref()
     }
 
     /// The `[plugins]` entry written as `short`, without a type prefix.
@@ -92,6 +102,7 @@ mod tests {
                 root.into(),
                 Default::default(),
                 Default::default(),
+                None,
             ))
         };
         let root = || ProjectTools::current().map(|project| project.root().to_path_buf());

@@ -18,7 +18,7 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
-use crate::toolset::{ResolveOptions, ToolRequest, ToolRequestSet, ToolVersion};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion};
 
 /// What two backends would share if both provided one version of a tool.
 pub enum SharedPlace {
@@ -38,7 +38,7 @@ impl BackendPreference {
         let root = match config.monorepo_root() {
             Some(root) => {
                 let files = load_config_hierarchy(&root, &load_idiomatic_filenames().await).await?;
-                Some(project_tools(root, &files)?)
+                Some(project_tools(config, root, &files)?)
             }
             None => None,
         };
@@ -63,19 +63,21 @@ impl BackendPreference {
     }
 }
 
-/// Say that `request` gets the backend `used` instead of its own, and why.
+/// Say that a tool that `source` asks for gets the backend `used` instead of its own,
+/// `wanted`, and why.
 pub fn warn_other_backend_used(
-    request: &ToolRequest,
+    wanted: &BackendArg,
+    source: &ToolSource,
     version: &str,
     used: &BackendArg,
     shared: &SharedPlace,
 ) {
-    let short = &request.ba().short;
-    let wanted = request.ba().stored_full();
-    let project = match request.ba().project() {
+    let short = &wanted.short;
+    let project = match wanted.project() {
         Some(project) => display_path(project.root()),
-        None => request.source().to_string(),
+        None => source.to_string(),
     };
+    let wanted = wanted.stored_full();
     let (reason, remedy) = match shared {
         SharedPlace::InstallDir if resolver::enabled() => (
             "they would share one install directory".to_string(),
@@ -100,32 +102,51 @@ pub fn warn_other_backend_used(
     );
 }
 
-/// The lockfile that the tools of `request` are written to, if one is in use.
-fn lockfile_of(config: &Config, request: &ToolRequest) -> Option<PathBuf> {
+/// The lockfile that the tools of `source` are written to, if one is in use.
+fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
     if !Settings::get().lockfile_enabled() {
         return None;
     }
-    let (path, _) = lockfile::lockfile_path_for_tool_source(config, request.source())?;
+    let (path, _) = lockfile::lockfile_path_for_tool_source(config, source)?;
     (config.lockfile_creation_enabled() || path.exists()).then_some(path)
 }
 
 struct Candidate {
     request: ToolRequest,
+    /// Where a config asks for the tool, which for a version named on the command line
+    /// is not the source of `request`.
+    configured: ToolSource,
+    /// The lockfile that would hold it.
+    lockfile: Option<PathBuf>,
     /// `None` when the request could not be resolved, which installing it reports.
     tv: Option<ToolVersion>,
 }
 
 impl Candidate {
-    async fn new(config: &Arc<Config>, request: ToolRequest) -> Self {
-        let options = ResolveOptions::without_lockfile_warnings();
-        let tv = match request.resolve(config, &options).await {
+    async fn new(
+        config: &Arc<Config>,
+        request: ToolRequest,
+        configured: ToolSource,
+        options: &ResolveOptions,
+    ) -> Self {
+        let tv = match request.resolve(config, options).await {
             Ok(tv) => Some(tv),
             Err(err) => {
                 debug!("comparing the backends of {request}: {err:#}");
                 None
             }
         };
-        Self { request, tv }
+        Self {
+            lockfile: lockfile_of(config, &configured),
+            configured,
+            request,
+            tv,
+        }
+    }
+
+    fn warn(&self, used: &ToolVersion, shared: &SharedPlace) {
+        let wanted = self.request.ba();
+        warn_other_backend_used(wanted, &self.configured, &used.version, used.ba(), shared);
     }
 
     fn rank(&self, preference: &BackendPreference) -> u8 {
@@ -135,7 +156,7 @@ impl Candidate {
     }
 
     /// What this and `other` share, when they are one version from two backends.
-    fn shares_with(&self, config: &Config, other: &Self) -> Option<SharedPlace> {
+    fn shares_with(&self, other: &Self) -> Option<SharedPlace> {
         let (a, b) = (self.tv.as_ref()?, other.tv.as_ref()?);
         let installed = |tv: &ToolVersion| {
             !matches!(
@@ -150,11 +171,10 @@ impl Candidate {
         {
             return None;
         }
-        if let Some(path) = lockfile_of(config, &self.request)
-            && lockfile_of(config, &other.request)
-                .is_some_and(|other| lockfile::same_file_path(&path, &other))
+        if let (Some(path), Some(other)) = (&self.lockfile, &other.lockfile)
+            && lockfile::same_file_path(path, other)
         {
-            return Some(SharedPlace::Lockfile(path));
+            return Some(SharedPlace::Lockfile(path.clone()));
         }
         let own_dirs = resolver::governs(a) && resolver::governs(b);
         (!own_dirs && a.ba().installs_path() == b.ba().installs_path())
@@ -193,49 +213,97 @@ impl MonorepoUnion {
     /// Give every request a backend that can provide it: where two backends would share
     /// an install directory or a lockfile entry, all but one of them give way, with a
     /// warning. Plugins have to be installed first, since a version is compared as its
-    /// backend resolves it.
-    pub async fn settle_backends(&mut self, config: &Arc<Config>) -> Result<()> {
+    /// backend resolves it with `options`, which are those that installing it uses.
+    pub async fn settle_backends(
+        &mut self,
+        config: &Arc<Config>,
+        options: &ResolveOptions,
+    ) -> Result<()> {
         if !self.has_other_backends() {
             return Ok(());
         }
         let preference = BackendPreference::load(config).await?;
+        self.unsettled = Some(self.tool_request_set.clone());
         for requests in self.tool_request_set.tools.values_mut() {
             if requests.iter().all(|r| r.ba().project().is_none()) {
                 continue;
             }
             let mut candidates = vec![];
             for request in requests.drain(..) {
-                candidates.push(Candidate::new(config, request).await);
+                let source = request.source().clone();
+                candidates.push(Candidate::new(config, request, source, options).await);
             }
-            for request in settle(config, &preference, candidates) {
-                if !requests.iter().any(|other| same_install(other, &request)) {
-                    requests.push(request);
-                }
-            }
+            push_unique(requests, settle(&preference, candidates));
         }
         Ok(())
+    }
+
+    /// `requests`, with each version named on the command line, as in `kit@1.0.0`, from
+    /// the backend of every project that asks for the tool.
+    pub async fn named_in_projects(
+        &self,
+        config: &Arc<Config>,
+        requests: Vec<ToolRequest>,
+        options: &ResolveOptions,
+    ) -> Result<Vec<ToolRequest>> {
+        let Some(configured) = &self.unsettled else {
+            return Ok(requests);
+        };
+        let preference = BackendPreference::load(config).await?;
+        let mut named = vec![];
+        for request in requests {
+            let configured = configured.tools.get(request.ba());
+            let configured = configured.map(Vec::as_slice).unwrap_or_default();
+            if *request.source() != ToolSource::Argument
+                || configured.iter().all(|r| r.ba().project().is_none())
+            {
+                named.push(request);
+                continue;
+            }
+            let mut candidates: Vec<Candidate> = vec![];
+            for asked in configured {
+                let request = match asked.ba().project() {
+                    Some(project) => request.clone().in_project(project),
+                    None => request.clone(),
+                };
+                if !candidates
+                    .iter()
+                    .any(|c| same_install(&c.request, &request))
+                {
+                    candidates.push(
+                        Candidate::new(config, request, asked.source().clone(), options).await,
+                    );
+                }
+            }
+            push_unique(&mut named, settle(&preference, candidates));
+        }
+        Ok(named)
+    }
+}
+
+fn push_unique(requests: &mut Vec<ToolRequest>, more: Vec<ToolRequest>) {
+    for request in more {
+        if !requests.iter().any(|other| same_install(other, &request)) {
+            requests.push(request);
+        }
     }
 }
 
 /// The requests of `candidates`, which are for one tool name, in their order.
-fn settle(
-    config: &Config,
-    preference: &BackendPreference,
-    candidates: Vec<Candidate>,
-) -> Vec<ToolRequest> {
+fn settle(preference: &BackendPreference, candidates: Vec<Candidate>) -> Vec<ToolRequest> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].rank(preference));
     let mut kept: Vec<usize> = vec![];
-    let mut backends: Vec<Option<Arc<BackendArg>>> = vec![None; candidates.len()];
+    let mut providers: Vec<Option<ToolRequest>> = vec![None; candidates.len()];
     for i in order {
         let candidate = &candidates[i];
         let clash = kept.iter().find_map(|&other| {
             let other = &candidates[other];
-            Some((other.tv.as_ref()?, candidate.shares_with(config, other)?))
+            Some((other.tv.as_ref()?, candidate.shares_with(other)?))
         });
         if let Some((used, shared)) = clash {
-            warn_other_backend_used(&candidate.request, &used.version, used.ba(), &shared);
-            backends[i] = Some(Arc::clone(used.request.ba()));
+            candidate.warn(used, &shared);
+            providers[i] = Some(used.request.clone());
             continue;
         }
         kept.push(i);
@@ -243,18 +311,18 @@ fn settle(
         if let Some(tv) = &candidate.tv
             && tv.resolved_from_lockfile()
             && tv.ba().stored_full() != candidate.request.ba().stored_full()
-            && let Some(path) = lockfile_of(config, &candidate.request)
+            && let Some(path) = &candidate.lockfile
         {
-            let shared = SharedPlace::Lockfile(path);
-            warn_other_backend_used(&candidate.request, &tv.version, tv.ba(), &shared);
-            backends[i] = Some(Arc::clone(tv.request.ba()));
+            let shared = SharedPlace::Lockfile(path.clone());
+            candidate.warn(tv, &shared);
+            providers[i] = Some(tv.request.clone());
         }
     }
     candidates
         .into_iter()
-        .zip(backends)
-        .map(|(candidate, backend)| match backend {
-            Some(backend) => candidate.request.on_backend(backend),
+        .zip(providers)
+        .map(|(candidate, provider)| match provider {
+            Some(provider) => candidate.request.provided_by(&provider),
             None => candidate.request,
         })
         .collect()
