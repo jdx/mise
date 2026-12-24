@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+# While what a tool ships cannot be read, `mise skills sync` keeps the links to
+# its skills and still updates those of the other tools, whichever layout the
+# installs have.
+
+export MISE_EXPERIMENTAL=1
+
+mkdir -p plugin/bin
+cat >plugin/bin/list-all <<'SH'
+#!/usr/bin/env bash
+echo "1.0.0 2.0.0"
+SH
+# The skill is named after the plugin, `broken` or `sound`.
+cat >plugin/bin/install <<'SH'
+#!/usr/bin/env bash
+set -e
+name="$(basename "$ASDF_PLUGIN_PATH")"
+mkdir -p "$ASDF_INSTALL_PATH/bin" "$ASDF_INSTALL_PATH/$name"
+echo "# $name $ASDF_INSTALL_VERSION" >"$ASDF_INSTALL_PATH/$name/SKILL.md"
+printf '#!/bin/sh\n' >"$ASDF_INSTALL_PATH/bin/$name"
+chmod +x "$ASDF_INSTALL_PATH/bin/$name"
+digest="$(printf 'a%.0s' $(seq 64))"
+cat >"$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"tool.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/$name","version":"$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"tool.tar.gz","size":1,"format":"tar.gz","bin":["bin/$name"]}],"resources":[{"kind":"skill","name":"$name","archive":"$name"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/$name/.github/workflows/release.yml@refs/tags/v$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+SH
+chmod +x plugin/bin/list-all plugin/bin/install
+cp -R plugin broken
+cp -R plugin sound
+
+for layout in legacy identity; do
+  echo "=== $layout ==="
+  export MISE_INSTALL_LAYOUT="$layout" MISE_DATA_DIR="$PWD/data-$layout"
+  mise plugins link broken "$PWD/broken"
+  mise plugins link sound "$PWD/sound"
+  mkdir "$layout"
+  printf '[tools]\nbroken = "1.0.0"\nsound = "1.0.0"\n' >"$layout/mise.toml"
+  assert_succeed "cd $layout && mise install && mise skills sync"
+  assert "cat $layout/.agents/skills/broken/SKILL.md" "# broken 1.0.0"
+  assert "cat $layout/.agents/skills/sound/SKILL.md" "# sound 1.0.0"
+
+  echo "{" >"$(cd "$layout" && mise where broken)/.mise-packslip.json"
+  printf '[tools]\nbroken = "1.0.0"\nsound = "2.0.0"\n' >"$layout/mise.toml"
+  assert_succeed "cd $layout && mise install"
+  assert_contains "cd $layout && mise skills sync --prune 2>&1" "not pruning"
+  assert "cat $layout/.agents/skills/broken/SKILL.md" "# broken 1.0.0"
+  assert "cat $layout/.agents/skills/sound/SKILL.md" "# sound 2.0.0"
+done
