@@ -739,11 +739,19 @@ pub fn link_roots() -> Vec<PathBuf> {
         crate::dirs::INSTALL_STORE.to_path_buf(),
         declared::store_dir(),
         builtin::store_dir(),
-        // listed below only while it exists, and a link into it may outlive it
-        crate::dirs::system_installs_dir(&Settings::get()).to_path_buf(),
     ];
-    // a tool found in one of these is linked to there
-    roots.extend(crate::env::shared_install_dirs());
+    roots.extend(shared_roots());
+    roots
+}
+
+/// The shared directories a tool may be linked to in. The system installs
+/// directory is one even while it does not exist: a link into it outlives it.
+pub(crate) fn shared_roots() -> Vec<PathBuf> {
+    let mut roots = crate::env::shared_install_dirs();
+    let system = crate::dirs::system_installs_dir(&Settings::get()).to_path_buf();
+    if !roots.contains(&system) {
+        roots.push(system);
+    }
     roots
 }
 

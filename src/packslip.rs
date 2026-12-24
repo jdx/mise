@@ -1329,7 +1329,7 @@ pub(crate) fn skills_of_toolset(
                 let dir_name = ba.tool_dir_name();
                 skills.unread.push(crate::dirs::INSTALLS.join(&dir_name));
                 skills.unread.extend(
-                    crate::env::shared_install_dirs()
+                    crate::skills::shared_roots()
                         .into_iter()
                         .map(|root| root.join(&dir_name)),
                 );
