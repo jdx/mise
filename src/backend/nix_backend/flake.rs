@@ -527,10 +527,12 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         ensure!(dir.exists(), "no directory at {}", dir.display());
         return Ok(());
     }
-    if path == "nixpkgs"
-        || path.starts_with("nixpkgs/")
-        || path.to_lowercase().starts_with("github:nixos/nixpkgs")
-    {
+    // Either name can be followed by a branch or revision.
+    let lower = path.to_lowercase();
+    let after = lower
+        .strip_prefix("github:nixos/nixpkgs")
+        .or_else(|| lower.strip_prefix("nixpkgs"));
+    if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
         let tool = if output.is_empty() { "hello" } else { output };
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
