@@ -35,6 +35,16 @@ pub(super) enum BootstrapAccountsCommands {
 
 /// Create, update, or remove the configured Linux and macOS users and groups
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap accounts apply --dry-run",
+        help = "Preview user and group changes"
+    ),
+    example(
+        "mise bootstrap accounts apply --yes",
+        help = "Apply user and group changes without prompting"
+    )
+)]
 pub(super) struct BootstrapAccountsApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -51,6 +61,16 @@ pub(super) struct BootstrapAccountsApply {
 
 /// Show the state of the configured Linux and macOS users and groups
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap accounts status",
+        help = "Show the state of configured users and groups"
+    ),
+    example(
+        "mise bootstrap accounts status --missing",
+        help = "Exit with status 1 if any account differs from the config"
+    )
+)]
 pub(super) struct BootstrapAccountsStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -93,6 +113,16 @@ enum BootstrapFilesCommands {
 
 /// Create, update, or remove the configured system files and directories
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap files apply --dry-run",
+        help = "Show which system files and directories would change"
+    ),
+    example(
+        "mise bootstrap files apply --yes",
+        help = "Apply changes without a confirmation prompt"
+    )
+)]
 struct BootstrapFilesApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -113,6 +143,16 @@ struct BootstrapFilesApply {
 
 /// Show the state of the configured system files and directories
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap files status",
+        help = "Show the state of configured system files and directories"
+    ),
+    example(
+        "mise bootstrap files status --missing",
+        help = "Exit with status 1 if any file or directory differs"
+    )
+)]
 struct BootstrapFilesStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -166,6 +206,16 @@ pub(super) enum BootstrapSshCommands {
 
 /// Write the configured authorized keys and ~/.ssh/config Host entries
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap ssh apply --dry-run",
+        help = "Preview SSH authorized_keys and config changes"
+    ),
+    example(
+        "mise bootstrap ssh apply --yes",
+        help = "Apply SSH changes without prompting"
+    )
+)]
 pub(super) struct BootstrapSshApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -190,6 +240,16 @@ pub(super) struct BootstrapSshApply {
 
 /// Show the state of the configured authorized keys and ~/.ssh/config Host entries
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap ssh status",
+        help = "Show the state of configured SSH entries"
+    ),
+    example(
+        "mise bootstrap ssh status --missing",
+        help = "Exit with status 1 if any SSH entry differs"
+    )
+)]
 pub(super) struct BootstrapSshStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -301,6 +361,16 @@ struct BootstrapServicesRemove {
 
 /// Show the state of services from `[bootstrap.services]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap services status",
+        help = "Show the state of every declared service"
+    ),
+    example(
+        "mise bootstrap services status --missing",
+        help = "Exit with status 1 if any service differs from the config"
+    )
+)]
 struct BootstrapServicesStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -340,6 +410,16 @@ enum BootstrapFirewallCommands {
 
 /// Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap firewall apply --dry-run",
+        help = "Preview firewall policy and rule changes"
+    ),
+    example(
+        "mise bootstrap firewall apply",
+        help = "Apply the configured firewall rules after confirmation"
+    )
+)]
 struct BootstrapFirewallApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -352,6 +432,13 @@ struct BootstrapFirewallApply {
 
 /// Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example("mise bootstrap firewall status", help = "Show the firewall's state"),
+    example(
+        "mise bootstrap firewall status --missing",
+        help = "Exit with status 1 if the firewall differs from the config"
+    )
+)]
 struct BootstrapFirewallStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -391,6 +478,16 @@ enum BootstrapComposeCommands {
 
 /// Apply Docker Compose projects from `[bootstrap.compose]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap compose apply --dry-run",
+        help = "Preview Docker Compose project changes"
+    ),
+    example(
+        "mise bootstrap compose apply --yes",
+        help = "Apply Docker Compose projects without prompting"
+    )
+)]
 struct BootstrapComposeApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -403,6 +500,16 @@ struct BootstrapComposeApply {
 
 /// Show the state of Docker Compose projects from `[bootstrap.compose]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap compose status",
+        help = "Show the state of configured Docker Compose projects"
+    ),
+    example(
+        "mise bootstrap compose status --missing",
+        help = "Exit with status 1 if any Compose project differs"
+    )
+)]
 struct BootstrapComposeStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -432,6 +539,16 @@ enum BootstrapSecretsCommands {
 
 /// Show whether declared bootstrap secret inputs are available
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap secrets status",
+        help = "Show whether declared secret inputs are set"
+    ),
+    example(
+        "mise bootstrap secrets status --missing",
+        help = "Exit with status 1 if any secret input is missing"
+    )
+)]
 struct BootstrapSecretsStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]

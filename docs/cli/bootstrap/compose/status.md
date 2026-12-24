@@ -16,6 +16,20 @@ Show the state of Docker Compose projects from `[bootstrap.compose]`
 - **`--missing`** — Exit with status 1 if any Compose project differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured Docker Compose projects
+
+```
+mise bootstrap compose status
+```
+
+Exit with status 1 if any Compose project differs
+
+```
+mise bootstrap compose status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

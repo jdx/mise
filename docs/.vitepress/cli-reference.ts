@@ -51,6 +51,7 @@ const guides: Record<string, [string, string]> = {
     "Software bill of materials",
     "/security.html#software-bill-of-materials",
   ],
+  audit: ["Security overview", "/security.html"],
   "shell-alias": ["Shell aliases", "/shell-aliases.html"],
   vars: ["Config variables", "/configuration/vars.html"],
   env: ["Environment variables", "/environments/"],
@@ -77,6 +78,10 @@ const guides: Record<string, [string, string]> = {
     "/bootstrap/command-line-tools.html",
   ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
+  "bootstrap macos launchd-daemons": [
+    "LaunchDaemons",
+    "/bootstrap/launchd.html#launchdaemons",
+  ],
   "bootstrap mise-shell-activate": [
     "Shell activation and login shell",
     "/bootstrap/shell.html",
@@ -85,6 +90,10 @@ const guides: Record<string, [string, string]> = {
   "bootstrap packages brew": [
     "Homebrew formulae and taps",
     "/bootstrap/packages/brew.html#third-party-taps",
+  ],
+  "bootstrap packages where": [
+    "Locate an installed formula",
+    "/bootstrap/packages/brew.html#locate-an-installed-formula",
   ],
   "bootstrap settings": [
     "Bootstrap settings plugins",
@@ -131,6 +140,7 @@ const guides: Record<string, [string, string]> = {
   "bootstrap repos": ["Git repositories", "/bootstrap/repos.html"],
   "bootstrap secrets": ["Secret inputs", "/bootstrap/secrets.html"],
   "bootstrap services": ["Services", "/bootstrap/services.html"],
+  "bootstrap ssh": ["SSH keys and agents", "/bootstrap/ssh.html"],
   "bootstrap user": [
     "Login shell",
     "/bootstrap/shell.html#set-your-login-shell",
@@ -222,6 +232,7 @@ const guides: Record<string, [string, string]> = {
   ],
   oci: ["OCI images", "/dev-tools/mise-oci.html"],
   outdated: ["Upgrading tools", "/dev-tools/#upgrade-tools"],
+  packages: ["Configuration reference", "/configuration/reference.html"],
   packslip: ["Signer verification", "/dev-tools/packslip-verification.html"],
   patrons: ["Supporting mise", "/about.html#supporting-mise"],
   plugins: ["Plugins", "/plugins.html"],
@@ -238,6 +249,7 @@ const guides: Record<string, [string, string]> = {
   ],
   sponsors: ["Supporting mise", "/about.html#supporting-mise"],
   ssh: ["GitHub relay", "/bootstrap/github-relay.html"],
+  status: ["What mise covers in a project", "/agents.html#mise-status"],
   sync: ["Development tools", "/dev-tools/"],
   "sync node": [
     "Node.js",
@@ -280,7 +292,7 @@ const guides: Record<string, [string, string]> = {
 const categories = [
   [
     "Install and inspect tools",
-    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip nix",
+    "use install install-into installs uninstall unuse upgrade outdated lock sbom audit latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip packages nix",
   ],
   [
     "Shell and environment",
@@ -290,11 +302,34 @@ const categories = [
   ["Machine setup and images", "bootstrap dotfiles oci"],
   [
     "Configuration and diagnostics",
-    "config edit fmt settings trust untrust doctor cache version self-update implode",
+    "config edit fmt settings trust untrust doctor status cache version self-update implode",
   ],
   ["Plugins", "plugins test-tool"],
-  ["Integrations and community", "mcp skills patrons sponsors"],
+  ["Integrations and community", "mcp lsp skills patrons sponsors"],
 ];
+
+export function guideForCommand(name: string): [string, string] {
+  const parts = name.split(" ");
+  for (let i = parts.length; i > 0; i--) {
+    const guide = guides[parts.slice(0, i).join(" ")];
+    if (guide) return guide;
+  }
+  return ["Getting started", "/getting-started.html"];
+}
+
+export function rewriteSettingsLink(page: string): string {
+  return page.replace(
+    "- [Settings](/cli/configuration.html)",
+    "- [Settings](/configuration/settings.html)",
+  );
+}
+
+export function removeGeneratedConfigPage(cliDir: string): boolean {
+  const configPage = resolve(cliDir, "configuration.md");
+  if (!existsSync(configPage)) return false;
+  rmSync(configPage);
+  return true;
+}
 
 export function commandIndex(root: Command): string {
   const remaining = new Map(
@@ -434,10 +469,7 @@ function main(cliDir = resolve(docsDir, "cli")) {
     let page = readFileSync(file, "utf8").split(navigationMarker)[0].trimEnd();
     if (name) {
       const parts = name.split(" ");
-      let guide: [string, string] | undefined;
-      for (let i = parts.length; i > 0 && !guide; i--)
-        guide = guides[parts.slice(0, i).join(" ")];
-      guide ??= ["Getting started", "/getting-started.html"];
+      const guide = guideForCommand(name);
       let parent = parts.slice(0, -1);
       while (
         parent.length &&
@@ -465,6 +497,7 @@ function main(cliDir = resolve(docsDir, "cli")) {
         "## Global Flags",
         "## Global Flags\n\nThese flags provide shared context. A command can define its own flag with the same\nname, so consult that command's page for placement and meaning. Effect labels describe\nthe command's intended operation; configuration evaluation, caches, and required tool\ninstallation can still have side effects. They are not sandbox guarantees.\n",
       );
+      page = rewriteSettingsLink(page);
     }
     writeFileSync(
       file,
@@ -472,19 +505,9 @@ function main(cliDir = resolve(docsDir, "cli")) {
     );
     count++;
   }
-  // usage generates a page for the spec's `config` block; it has no command to
-  // take a description from.
-  const configPage = resolve(cliDir, "configuration.md");
-  if (existsSync(configPage)) {
-    const body = readFileSync(configPage, "utf8").replace(
-      /^---\r?\ndescription: [^\r\n]*\r?\n---\r?\n\r?\n/,
-      "",
-    );
-    writeFileSync(
-      configPage,
-      `---\ndescription: ${JSON.stringify("Settings that mise reads from CLI flags and environment variables")}\n---\n\n${body}`,
-    );
-  }
+  // usage generates a partial configuration.md from the spec's `config` block;
+  // remove it and point the CLI index at the full settings reference instead.
+  removeGeneratedConfigPage(cliDir);
   removeEmptyDirs(cliDir);
   console.log(
     `Added reference navigation to ${count} CLI pages; removed ${removed} under hidden commands`,

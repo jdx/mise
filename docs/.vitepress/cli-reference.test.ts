@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   commandIndex,
+  guideForCommand,
+  removeGeneratedConfigPage,
   replaceCommandIndex,
+  rewriteSettingsLink,
   underHiddenCommand,
   withCommandDescription,
   type Command,
@@ -88,4 +94,71 @@ test("pages under a hidden command are left out", () => {
   assert.ok(!underHiddenCommand("bootstrap dotfiles", commands));
   assert.ok(!underHiddenCommand("dotfiles add", commands));
   assert.ok(!underHiddenCommand("", commands));
+});
+
+test("replaces generated CLI configuration page and rewrites settings link", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mise-cli-ref-"));
+  try {
+    const configPage = join(dir, "configuration.md");
+    writeFileSync(configPage, "# Configuration\n");
+    assert.equal(removeGeneratedConfigPage(dir), true);
+    assert.equal(existsSync(configPage), false);
+    assert.equal(removeGeneratedConfigPage(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const index = "## Configuration\n\n- [Settings](/cli/configuration.html)\n";
+  assert.equal(
+    rewriteSettingsLink(index),
+    "## Configuration\n\n- [Settings](/configuration/settings.html)\n",
+  );
+});
+
+test("maps guide links and categories for audit, lsp, nix, packages, status, and bootstrap subcommands", () => {
+  assert.deepEqual(guideForCommand("bootstrap macos launchd-daemons apply"), [
+    "LaunchDaemons",
+    "/bootstrap/launchd.html#launchdaemons",
+  ]);
+  assert.deepEqual(guideForCommand("bootstrap ssh status"), [
+    "SSH keys and agents",
+    "/bootstrap/ssh.html",
+  ]);
+  assert.deepEqual(guideForCommand("bootstrap packages where"), [
+    "Locate an installed formula",
+    "/bootstrap/packages/brew.html#locate-an-installed-formula",
+  ]);
+  assert.deepEqual(guideForCommand("audit"), [
+    "Security overview",
+    "/security.html",
+  ]);
+  assert.deepEqual(guideForCommand("status"), [
+    "What mise covers in a project",
+    "/agents.html#mise-status",
+  ]);
+  assert.deepEqual(guideForCommand("packages add"), [
+    "Configuration reference",
+    "/configuration/reference.html",
+  ]);
+  assert.deepEqual(guideForCommand("nix build"), [
+    "Run standalone flake commands",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ]);
+
+  const root = command("", {
+    subcommands: {
+      audit: command("audit", { help: "Check vulnerabilities" }),
+      lsp: command("lsp", { help: "Run language server" }),
+      nix: command("nix", { help: "Manage flakes" }),
+      packages: command("packages", { help: "Manage native libraries" }),
+      status: command("status", { help: "Summarize project setup" }),
+    },
+  });
+  const output = commandIndex(root);
+  assert.ok(!output.includes("### Other commands"));
+  assert.ok(output.includes("/cli/audit.html"));
+  assert.ok(output.includes("/cli/lsp.html"));
+  assert.ok(output.includes("/cli/nix.html"));
+  assert.ok(output.includes("/cli/packages.html"));
+  assert.ok(output.includes("/cli/status.html"));
 });

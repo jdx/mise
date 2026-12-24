@@ -113,6 +113,6 @@ mise audit --format sarif > mise-audit.sarif
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Security overview](/security.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

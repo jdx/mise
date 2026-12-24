@@ -20,6 +20,20 @@ stays on the host either way.
 - **`--purge`** — Also delete the pull directory: the pin, state, log and checkout
 - **`-h --help`** — Print help
 
+## Examples
+
+Stop and remove the pull service while keeping the pull directory
+
+```
+sudo mise bootstrap pull uninstall
+```
+
+Remove the pull service and delete the pull directory
+
+```
+sudo mise bootstrap pull uninstall --purge
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

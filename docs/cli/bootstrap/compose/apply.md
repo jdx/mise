@@ -16,6 +16,20 @@ Apply Docker Compose projects from `[bootstrap.compose]`
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview Docker Compose project changes
+
+```
+mise bootstrap compose apply --dry-run
+```
+
+Apply Docker Compose projects without prompting
+
+```
+mise bootstrap compose apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

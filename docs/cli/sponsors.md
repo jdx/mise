@@ -11,8 +11,20 @@ description: "Show the companies sponsoring mise and the jdx.dev open source too
 
 Show the companies sponsoring mise and the jdx.dev open source tools
 
+Prints the list of corporate sponsors supporting mise and links to
+<https://jdx.dev/sponsors.html>. For individual Patron-tier supporters, see
+`mise patrons`.
+
 ## Flags
 - **`-h --help`** — Print help
+
+## Examples
+
+List mise's corporate sponsors
+
+```
+mise sponsors
+```
 
 <!-- generated reference navigation -->
 

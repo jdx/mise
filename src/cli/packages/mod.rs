@@ -44,8 +44,30 @@ enum Command {
     Why(Why),
 }
 
-/// Add or change native package requirements and install the group
+/// Add or update native package requirements in `[packages]` and install the group
+///
+/// Writes package requirements to `[packages]` in `mise.toml` (or to a task's
+/// `packages` table with `--task`), resolves the group together, and installs
+/// it into a private prefix.
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise packages add openssl zlib",
+        help = "Add OpenSSL and zlib to [packages] and install them"
+    ),
+    example(
+        "mise packages add 'conda:zlib@>=1.3'",
+        help = "Pin a provider and version constraint"
+    ),
+    example(
+        "mise packages add --task test sqlite",
+        help = "Add SQLite only to the test task"
+    ),
+    example(
+        "mise packages add --dry-run openssl",
+        help = "Preview changes without writing mise.toml or installing"
+    )
+)]
 struct Add {
     /// Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'
     #[usage(required = true)]
@@ -54,22 +76,53 @@ struct Add {
     options: Options,
 }
 
-/// Remove declarations from the selected scope
+/// Remove native package declarations from `[packages]` in `mise.toml`
+///
+/// Removes the named entries from `[packages]` (or from a task's `packages`
+/// table with `--task`) and re-resolves the remaining group.
 #[derive(Debug, usage_rs::Args)]
-#[usage(visible_alias = "rm")]
+#[usage(
+    visible_alias = "rm",
+    example(
+        "mise packages remove zlib",
+        help = "Remove zlib from [packages] in mise.toml"
+    ),
+    example(
+        "mise packages remove --task test sqlite",
+        help = "Remove sqlite from the test task's packages"
+    ),
+    example(
+        "mise packages remove --dry-run zlib",
+        help = "Preview the removal without modifying mise.toml"
+    )
+)]
 struct Remove {
-    /// Package names to remove
+    /// Package names to remove from `[packages]`
     #[usage(required = true)]
     packages: Vec<String>,
     #[usage(flatten)]
     options: Options,
 }
 
-/// Resolve the group again within its declared version requirements
+/// Re-resolve and upgrade native packages within their declared version requirements
 ///
-/// A named library and its dependencies share one solution. Other members
-/// of the same group can also change. Preview these changes with --dry-run.
+/// A named library and its dependencies share one solution, so other members
+/// of the same group can also change. Preview these changes with `--dry-run`.
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise packages upgrade",
+        help = "Re-resolve and upgrade all packages in the project group"
+    ),
+    example(
+        "mise packages upgrade openssl --dry-run",
+        help = "Preview upgrading openssl and its group"
+    ),
+    example(
+        "mise packages upgrade --task test",
+        help = "Upgrade packages for the test task"
+    )
+)]
 struct Upgrade {
     /// Require these direct dependencies to be present in the selected group
     packages: Vec<String>,
@@ -87,17 +140,40 @@ struct Options {
     dry_run: bool,
 }
 
-/// Show the requested and locked libraries in this scope
+/// List requested and locked native libraries in `[packages]`
+///
+/// Shows each declared package, its locked version (or `unlocked`), and where
+/// it was declared.
 #[derive(Debug, Default, usage_rs::Args)]
-#[usage(visible_alias = "list")]
+#[usage(
+    visible_alias = "list",
+    example("mise packages ls", help = "List the project's native packages"),
+    example(
+        "mise packages ls --task test",
+        help = "Include packages declared for the test task"
+    )
+)]
 struct List {
     /// Include packages visible to this task
     #[usage(long)]
     task: Option<String>,
 }
 
-/// Show where a library was requested and how the group was resolved
+/// Explain why a native library is in the resolved package group
+///
+/// Shows whether the library is a direct declaration in `[packages]` or a
+/// transitive dependency, along with the lockfile that pins it.
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise packages why openssl",
+        help = "Show where openssl is requested or pulled in"
+    ),
+    example(
+        "mise packages why --task test sqlite",
+        help = "Explain sqlite in the test task's package group"
+    )
+)]
 struct Why {
     /// Library to explain
     name: String,

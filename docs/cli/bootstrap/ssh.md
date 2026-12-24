@@ -55,6 +55,6 @@ mise bootstrap ssh apply --yes
 
 ## Related documentation
 
-- [Bootstrap workflow](/bootstrap.html).
+- [SSH keys and agents](/bootstrap/ssh.html).
 - [`mise bootstrap [FLAGS] [SUBCOMMAND]`](/cli/bootstrap.html).
 - [Global flags and argument syntax](/cli/#global-flags).

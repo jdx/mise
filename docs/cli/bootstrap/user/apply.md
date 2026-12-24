@@ -16,6 +16,20 @@ Set your login shell from `[bootstrap.user]`
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview login shell changes
+
+```
+mise bootstrap user apply --dry-run
+```
+
+Change the login shell without prompting
+
+```
+mise bootstrap user apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

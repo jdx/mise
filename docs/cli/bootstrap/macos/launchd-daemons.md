@@ -29,6 +29,6 @@ change. A loaded daemon whose plist matches is left alone.
 
 ## Related documentation
 
-- [macOS defaults](/bootstrap/macos-defaults.html).
+- [LaunchDaemons](/bootstrap/launchd.html#launchdaemons).
 - [`mise bootstrap macos <SUBCOMMAND>`](/cli/bootstrap/macos.html).
 - [Global flags and argument syntax](/cli/#global-flags).

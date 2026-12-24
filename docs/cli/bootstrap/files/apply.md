@@ -17,6 +17,20 @@ Create, update, or remove the configured system files and directories
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help
 
+## Examples
+
+Show which system files and directories would change
+
+```
+mise bootstrap files apply --dry-run
+```
+
+Apply changes without a confirmation prompt
+
+```
+mise bootstrap files apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

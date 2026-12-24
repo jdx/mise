@@ -127,6 +127,9 @@ export const pageRedirects = {
   "/cli/bootstrap/systemd/status.html": {
     to: "/cli/bootstrap/linux/systemd-units/status.html",
   },
+  "/cli/configuration.html": {
+    to: "/configuration/settings.html",
+  },
   "/cli/tasks/run.html": {
     to: "/cli/run.html",
   },

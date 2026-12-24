@@ -48,13 +48,46 @@ pub struct Providers {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum ProviderCommand {
-    /// [experimental] List shared servers
+    /// [experimental] List shared servers declared in global `[daemon_providers]`
+    ///
+    /// Shows each provider's name, preset, and current status, including stopped
+    /// providers whose saved state still exists on disk.
+    #[usage(
+        example(
+            "mise daemons providers ls",
+            help = "List shared servers and their status"
+        ),
+        example(
+            "mise daemons providers ls --json",
+            help = "Output providers with ports and data directories as JSON"
+        )
+    )]
     Ls(ProviderList),
-    /// [experimental] Start shared servers
+    /// [experimental] Start one or more shared servers
+    ///
+    /// Installs any missing tools, prepares the provider configuration, and starts
+    /// each named server from global `[daemon_providers]`.
+    #[usage(example(
+        "mise daemons providers start local-postgres",
+        help = "Start the shared server named local-postgres"
+    ))]
     Start(Names),
-    /// [experimental] Stop shared servers (data is kept)
+    /// [experimental] Stop one or more shared servers (data is kept)
+    ///
+    /// Stops each named server without deleting its data directory or databases.
+    #[usage(example(
+        "mise daemons providers stop local-postgres",
+        help = "Stop the shared server named local-postgres"
+    ))]
     Stop(Names),
-    /// [experimental] Restart shared servers with their current configuration
+    /// [experimental] Restart one or more shared servers with their current configuration
+    ///
+    /// Stops each named server, reapplies its declaration from global
+    /// `[daemon_providers]`, and starts it again.
+    #[usage(example(
+        "mise daemons providers restart local-postgres",
+        help = "Restart local-postgres to pick up configuration changes"
+    ))]
     Restart(Names),
 }
 #[derive(Debug, usage_rs::Args)]
@@ -65,6 +98,7 @@ struct ProviderList {
 }
 #[derive(Debug, usage_rs::Args)]
 struct Names {
+    /// Names of shared servers declared in global `[daemon_providers]`
     names: Vec<String>,
 }
 
