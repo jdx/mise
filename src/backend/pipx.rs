@@ -117,6 +117,27 @@ fn inherit_registry(entry: &mut ToolVersionOptions, tool: &ToolVersionOptions) {
     }
 }
 
+/// Lays the options of a request over the ones the config lookup found for it.
+/// Those are the first entry's when several entries share a selector, so a
+/// registry the request names does not keep their `registry_index`.
+fn apply_request_options(found: &mut ToolVersionOptions, request: &ToolVersionOptions) {
+    if request.opts.contains_key("registry_url") {
+        found.opts.shift_remove("registry_index");
+    }
+    found.apply_overrides(request);
+}
+
+/// The `UV_INDEX` a uv command for `tv` starts with: the tool's `install_env`
+/// decides, else `configured` from the config's environment, else mise's own.
+fn uv_index_of(tv: &ToolVersion, configured: Option<&String>) -> Option<String> {
+    match tv.install_env().get("UV_INDEX") {
+        Some(value) => value.clone().into_string(),
+        None => configured
+            .cloned()
+            .or_else(|| std::env::var("UV_INDEX").ok()),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PipxOptions<'a> {
     values: BackendOptions<'a>,
@@ -1230,8 +1251,10 @@ impl Backend for PIPXBackend {
                 // not held back by the cutoff that already let mise select it.
                 if ctx.before_date.is_some() {
                     let exemption = self.uv_exempt_undated_release(&ctx.config, &tv).await;
-                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx, &tv, index).await? {
-                        cmd = cmd.args(exemption);
+                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx).await {
+                        let env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+                        let uv_index = uv_index_of(&tv, env.get("UV_INDEX"));
+                        cmd = index.exempt(cmd, exemption, uv_index.as_deref());
                     }
                 }
             } else {
@@ -1378,6 +1401,21 @@ impl Backend for PIPXBackend {
             && registry != DEFAULT_REGISTRY_URL
         {
             options.insert("pypi.registry".to_string(), registry.clone());
+        }
+        // A later entry installs from the first entry's registry, so that one is
+        // part of what it is, under the keys it would have if the entry named it.
+        let own = tv.request.options().literal();
+        if PipxOptions::new(&own).registry_url().is_none() {
+            let mut inherited = own;
+            inherit_registry(
+                &mut inherited,
+                &Config::installed_tool_opts(&self.ba).literal(),
+            );
+            for (key, value) in inherited.opts_as_strings() {
+                if matches!(key.as_str(), "registry_url" | "registry_index") {
+                    options.entry(key).or_insert(value);
+                }
+            }
         }
         options
     }
@@ -1841,7 +1879,7 @@ impl PIPXBackend {
         request: &ToolRequest,
     ) -> Result<(Option<String>, bool)> {
         let mut own = config.get_tool_opts_for_request(&self.ba, request).await?;
-        own.apply_overrides(&request.options());
+        apply_request_options(&mut own, &request.options());
         let mut raw_options = own.literal();
         if PipxOptions::new(&raw_options).registry_url().is_none() {
             let tool = config.get_tool_opts_with_overrides(&self.ba).await?;
@@ -2061,38 +2099,12 @@ impl PIPXBackend {
 
     /// Whether uv takes `--exclude-newer-package <name>=false`. An older one would
     /// fail on the argument, so it keeps the cutoff instead.
-    async fn uv_can_exempt_package(
-        &self,
-        ctx: &InstallContext,
-        tv: &ToolVersion,
-        index: &ToolIndex,
-    ) -> Result<bool> {
-        // uv exempts a package whichever index it comes from. A registry that replaces
-        // the default index is searched after any other one, so the undated release
-        // mise selected there might not be the one uv installs.
-        if index.replaces_default() {
-            let env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
-            let install_env = tv.install_env();
-            let other = ["UV_INDEX", "UV_EXTRA_INDEX_URL"].into_iter().find(|key| {
-                let value = match install_env.get(*key) {
-                    Some(value) => value.clone().into_string(),
-                    None => env.get(*key).cloned().or_else(|| std::env::var(key).ok()),
-                };
-                value.is_some_and(|value| !value.trim().is_empty())
-            });
-            if let Some(key) = other {
-                warn!(
-                    "{} has a release with no upload time and {key} could supply it from another index, so minimum_release_age still applies; set registry_index = \"priority\" or unset {key}",
-                    self.ba.short
-                );
-                return Ok(false);
-            }
-        }
+    async fn uv_can_exempt_package(&self, ctx: &InstallContext) -> bool {
         let Some(version) =
             crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, "uv")
                 .await
         else {
-            return Ok(true);
+            return true;
         };
         let older =
             semver_is_older_than(&version, UV_EXCLUDE_NEWER_OPT_OUT_VERSION).unwrap_or(false);
@@ -2102,7 +2114,7 @@ impl PIPXBackend {
                 self.ba.short, UV_EXCLUDE_NEWER_OPT_OUT_VERSION
             );
         }
-        Ok(!older)
+        !older
     }
 
     async fn ensure_uv_supports_expose(
@@ -2722,8 +2734,8 @@ fn stamp_pep440_prerelease(mut version: VersionInfo) -> VersionInfo {
 mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
-        UV_EXCLUDE_NEWER_VERSION, inherit_registry, is_pypi_index, uv_args_select_python,
-        validate_pypi_version,
+        UV_EXCLUDE_NEWER_VERSION, apply_request_options, inherit_registry, is_pypi_index,
+        uv_args_select_python, validate_pypi_version,
     };
 
     #[test]
@@ -3838,17 +3850,42 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         );
     }
 
+    fn string_options(pairs: &[(&str, &str)]) -> ToolVersionOptions {
+        let mut options = ToolVersionOptions::default();
+        for (key, value) in pairs {
+            options
+                .opts
+                .insert(key.to_string(), toml::Value::String(value.to_string()));
+        }
+        options
+    }
+
+    #[test]
+    fn a_registry_the_request_names_does_not_borrow_an_index_mode() {
+        let first = string_options(&[
+            ("registry_url", "https://one.example.com/simple/{}/"),
+            ("registry_index", "priority"),
+        ]);
+        let other = "https://two.example.com/simple/{}/";
+
+        let mut found = first.clone();
+        apply_request_options(&mut found, &string_options(&[("registry_url", other)]));
+        assert_eq!(PipxOptions::new(&found).registry_url(), Some(other));
+        assert!(!PipxOptions::new(&found).registry_index_priority().unwrap());
+
+        let own = string_options(&[("registry_url", other), ("registry_index", "priority")]);
+        let mut found = first.clone();
+        apply_request_options(&mut found, &own);
+        assert!(PipxOptions::new(&found).registry_index_priority().unwrap());
+
+        let mut found = first;
+        apply_request_options(&mut found, &string_options(&[]));
+        assert!(PipxOptions::new(&found).registry_index_priority().unwrap());
+    }
+
     #[test]
     fn an_entry_inherits_the_registry_but_keeps_its_own_index_mode() {
-        let options = |pairs: &[(&str, &str)]| {
-            let mut options = ToolVersionOptions::default();
-            for (key, value) in pairs {
-                options
-                    .opts
-                    .insert(key.to_string(), toml::Value::String(value.to_string()));
-            }
-            options
-        };
+        let options = string_options;
         let url = "https://packages.example.com/simple/{}/";
         let tool = options(&[("registry_url", url), ("registry_index", "priority")]);
 

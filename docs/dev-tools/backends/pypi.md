@@ -254,10 +254,10 @@ the graph. A version-only install from a tool's own
 [`registry_url`](#registry-url) exempts an undated release the same way, with uv
 0.9.25 or newer.
 
-uv exempts a package whichever index it comes from. So without
-`registry_index = "priority"`, the cutoff also stays when `UV_INDEX` or
-`UV_EXTRA_INDEX_URL` adds an index, which uv searches before the registry. mise
-does not read `uv.toml`, so an index added there does not keep the cutoff.
+uv exempts a package whichever index it comes from. So when a tool is exempted,
+`mise lock` and a version-only install search its registry before the indexes in
+`UV_INDEX`, `UV_EXTRA_INDEX_URL` and, during installs, `uv.toml`. A package that
+both the registry and one of those host then comes from the registry.
 
 The exemption relies on the version list, which for a tool configured with
 several versions comes from the first entry's registry. A later entry with a
@@ -416,7 +416,9 @@ come from PyPI.
 `UV_INDEX` and `UV_EXTRA_INDEX_URL`, from the environment or `install_env`, ahead
 of the registry, and during installs also those in your user-level `uv.toml`. pip
 likewise still uses `PIP_EXTRA_INDEX_URL` and `extra-index-url` in `pip.conf`.
-Remove those if every package has to come from the registry.
+Remove those if every package has to come from the registry. The one exception is
+a release mise exempts from the [cutoff](#minimum-release-age), for which uv
+searches the registry first.
 
 A version-only install uses the registry only when `uvx_args` (`pipx_args` with
 pipx) is empty. When the tool has installer arguments, mise leaves the registry

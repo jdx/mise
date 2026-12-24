@@ -872,8 +872,15 @@ impl PIPXBackend {
             .uv_lock_command(config, tv, &uv, temp.path())
             .await?
             .args(["lock", "--no-build", "--no-config"])
-            .args(Self::uv_exclude_newer_args(tv.before_date))
-            .args(self.uv_exempt_undated_release(config, tv).await);
+            .args(Self::uv_exclude_newer_args(tv.before_date));
+        let exemption = self.uv_exempt_undated_release(config, tv).await;
+        if !exemption.is_empty() {
+            let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+            let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
+            let env = config.env().await?;
+            let uv_index = uv_index_of(tv, env.get("UV_INDEX"));
+            cmd = index.exempt(cmd, exemption, uv_index.as_deref());
+        }
         cmd = lock_python.apply(cmd);
         let raw = tv.request.options().literal();
         if let Some(uv_config) = PipxOptions::new(&raw).uv_config_file()? {
@@ -1279,6 +1286,27 @@ impl ToolIndex {
         self.fallback.is_none()
     }
 
+    /// Adds the release-age exemption to a uv command. uv exempts a package
+    /// whichever index supplies it, so the registry is searched for it first: a
+    /// registry that only replaces the default index would come after `uv_index`
+    /// and the indexes of `uv.toml`. `priority` already puts it first.
+    pub(super) fn exempt<'a>(
+        &self,
+        cmd: CmdLineRunner<'a>,
+        exemption: Vec<OsString>,
+        uv_index: Option<&str>,
+    ) -> CmdLineRunner<'a> {
+        let cmd = cmd.args(exemption);
+        if !self.replaces_default() {
+            return cmd;
+        }
+        cmd.env(
+            "UV_INDEX",
+            index_ahead_of(&index_with_login(&self.url), uv_index),
+        )
+        .env("UV_INDEX_STRATEGY", "first-index")
+    }
+
     pub(super) fn configure_uv<'a>(&self, cmd: CmdLineRunner<'a>) -> CmdLineRunner<'a> {
         match &self.fallback {
             // The registry is searched first and the global index (PyPI unless
@@ -1298,6 +1326,14 @@ impl ToolIndex {
             // come from it.
             None => cmd.env("UV_DEFAULT_INDEX", index_with_login(&self.url)),
         }
+    }
+}
+
+/// A `UV_INDEX` value that searches `index` before the indexes of `others`.
+fn index_ahead_of(index: &str, others: Option<&str>) -> String {
+    match others.map(str::trim).filter(|others| !others.is_empty()) {
+        Some(others) => format!("{index} {others}"),
+        None => index.to_string(),
     }
 }
 
@@ -1624,6 +1660,16 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
                     <a href=\"demo-1.0-py2-none-any.whl\" data-requires-python=\">=3.11\">b</a>";
         let err = simple_index_python_requirement("demo", "1.0", html).unwrap_err();
         assert!(err.downcast_ref::<InconsistentPythonMetadata>().is_some());
+    }
+
+    #[test]
+    fn an_exempted_release_is_searched_for_on_the_registry_first() {
+        assert_eq!(index_ahead_of("https://a/", None), "https://a/");
+        assert_eq!(index_ahead_of("https://a/", Some("  ")), "https://a/");
+        assert_eq!(
+            index_ahead_of("https://a/", Some("https://b/ https://c/")),
+            "https://a/ https://b/ https://c/"
+        );
     }
 
     #[test]

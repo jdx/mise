@@ -39,10 +39,48 @@ write_config mise-exposed "version = \"latest\", registry_url = \"$registry\"" "
 mise install
 assert_contains 'mise x -- exposed-cli' 'exposed'
 
-# uv exempts a package from the cutoff whichever index supplies it, and searches a
-# `UV_INDEX` before the registry, so the cutoff then stays.
+# `/other/` has its own copy of the release. uv exempts a package from the cutoff
+# whichever index supplies it, so the registry is searched before a `UV_INDEX`
+# or an index of `uv.toml` when it does.
+other="http://127.0.0.1:$port/other/simple/"
 write_config mise-exposed "version = \"latest\", registry_url = \"$registry\"" "$empty"
-UV_INDEX="http://127.0.0.1:$port/private/simple/" assert_fail 'mise install' 'minimum_release_age still applies'
+UV_INDEX="$other" mise install
+assert_contains 'mise x -- exposed-cli' 'exposed'
+mise uninstall -a pypi:mise-exposed
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/uv"
+cat >"${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml" <<EOF_UV
+[[index]]
+url = "$other"
+EOF_UV
+mise install
+assert_contains 'mise x -- exposed-cli' 'exposed'
+# Without a cutoff there is nothing to exempt, and uv's own order stands.
+mise uninstall -a pypi:mise-exposed
+MISE_MINIMUM_RELEASE_AGE=0s mise install
+assert_contains 'mise x -- exposed-cli' 'other'
+rm "${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml"
+
+# An entry without its own `registry_url` installs from the first entry's, so a
+# change of that registry gives it another identity too.
+cat >mise.toml <<EOF_IDENTITY
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:mise-exposed" = [{ version = "1.0.0", registry_url = "$registry" }, { version = "0.9.0" }]
+[settings]
+experimental = true
+install_layout = "identity"
+lockfile = false
+pypi.registry_url = "$empty"
+EOF_IDENTITY
+mise trust
+mise uninstall -a pypi:mise-exposed
+mise install
+assert_contains '"$(mise where pypi:mise-exposed@0.9.0)/bin/exposed-cli"' 'exposed'
+sed -i "s|$registry|$other{}/|" mise.toml
+mise trust
+mise install
+assert_contains '"$(mise where pypi:mise-exposed@0.9.0)/bin/exposed-cli"' 'other'
 
 # A registry URL that names only a user gets its password from `keyring`.
 cat >"$HOME/bin/keyring" <<'EOF_KEYRING'
