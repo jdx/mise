@@ -5,8 +5,7 @@ use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
 use crate::toolset::{
-    ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder,
-    reset_install_path_cache,
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache,
 };
 use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
@@ -41,7 +40,7 @@ use super::{
 
 mod backends;
 
-pub use backends::{BackendPreference, SharedPlace, warn_other_backend_used};
+pub use backends::{BackendPreference, SettleOptions, SharedPlace, warn_other_backend_used};
 
 /// Has [`Config::get_`] return `config`, a project's from
 /// [`Config::monorepo_project`], until it is dropped: a tool's short name stands
@@ -514,7 +513,14 @@ impl Config {
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
         let mut union = self.monorepo_union_to_settle().await?;
         union
-            .settle_requests(self, &ResolveOptions::without_lockfile_warnings(), false)
+            .settle_backends(
+                self,
+                &SettleOptions {
+                    resolve: ResolveOptions::without_lockfile_warnings(),
+                    ..Default::default()
+                },
+                &mut [],
+            )
             .await?;
         Ok(union.tool_request_set)
     }
@@ -700,7 +706,7 @@ pub struct MonorepoUnion {
     /// The requests as the projects make them, once [`Self::settle_backends`] changed
     /// `tool_request_set`.
     unsettled: Option<ToolRequestSet>,
-    settled: SettledVersions,
+    settled: backends::Settled,
 }
 
 /// What the project in `root`, whose hierarchy is `config_files`, says its tool names are.

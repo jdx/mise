@@ -1012,37 +1012,20 @@ impl Toolset {
             resolve_to_install(config, tr, opts, &resolve_options),
         )
         .await;
-        let kept = installed_version_newer_than_cutoff(
-            config,
-            tr,
-            resolved.as_ref().ok(),
-            &pre_resolve_backend,
-            opts,
-            &resolve_options,
-        )
-        .await;
         // `latest` under the cutoff names an older release than one already
         // installed, so installing it would only add a version that `mise prune`
         // removes. Keep the installed one, as every command that resolves
         // `latest` without asking the remote does, but only when that resolution
         // is itself installed: a graph-locked installation a fresh request cannot
         // reuse would otherwise be installed a second time.
-        let kept_tv = if kept.is_some() {
-            match tr
-                .resolve(
-                    config,
-                    &ResolveOptions {
-                        latest_versions: false,
-                        ..resolve_options.clone()
-                    },
-                )
-                .await
-            {
-                Ok(tv) if pre_resolve_backend.is_version_installed(config, &tv, true) => Some(tv),
-                _ => None,
-            }
-        } else {
+        let kept_tv = if opts.force || opts.install_dir.is_some() {
             None
+        } else {
+            let resolved = resolved.as_ref().ok();
+            let settled = opts.settled_versions.get(tr);
+            installed_version_to_keep(config, tr, resolved, &pre_resolve_backend, &resolve_options)
+                .await
+                .filter(|tv| settled.is_none_or(|settled| settled == tv.version))
         };
         let mut tv = if let Some(tv) = kept_tv {
             tv
@@ -1490,6 +1473,26 @@ fn ensure_safe_install_options(versions: &[ToolRequest]) -> Result<()> {
     Ok(())
 }
 
+/// `tr` at the version of [`installed_version_newer_than_cutoff`], when that is how it
+/// resolves without asking the remote.
+pub(crate) async fn installed_version_to_keep(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    resolved: Option<&ToolVersion>,
+    backend: &crate::backend::ABackend,
+    resolve_options: &ResolveOptions,
+) -> Option<ToolVersion> {
+    installed_version_newer_than_cutoff(config, tr, resolved, backend, resolve_options).await?;
+    let installed_only = ResolveOptions {
+        latest_versions: false,
+        ..resolve_options.clone()
+    };
+    let tv = tr.resolve(config, &installed_only).await.ok()?;
+    backend
+        .is_version_installed(config, &tv, true)
+        .then_some(tv)
+}
+
 /// The installed version to keep when a configured `latest` resolved under a
 /// release-age cutoff would install an older release (or none at all, when the
 /// cutoff hides every release) while an installed version is newer than the
@@ -1501,13 +1504,9 @@ async fn installed_version_newer_than_cutoff(
     tr: &ToolRequest,
     resolved: Option<&ToolVersion>,
     backend: &crate::backend::ABackend,
-    opts: &InstallOptions,
     resolve_options: &ResolveOptions,
 ) -> Option<String> {
-    if opts.force
-        || opts.install_dir.is_some()
-        || opts.settled_versions.get(tr).is_some()
-        || !resolve_options.latest_versions
+    if !resolve_options.latest_versions
         || matches!(tr.source(), ToolSource::Argument)
         || !matches!(tr, ToolRequest::Version { version, .. } if config.asks_for_latest(tr.ba(), version))
     {

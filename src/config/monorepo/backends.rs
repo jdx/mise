@@ -22,7 +22,7 @@ use crate::lockfile;
 use crate::plugins::PluginType;
 use crate::toolset::{
     ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset,
-    configured_options_for_runtime_request, install_resolve_options,
+    configured_options_for_runtime_request, install_resolve_options, installed_version_to_keep,
 };
 
 /// What two backends would share if both provided one version of a tool.
@@ -116,22 +116,41 @@ fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
     (config.lockfile_creation_enabled() || path.exists()).then_some(path)
 }
 
+/// How to find the version that a request is compared at, which is the one that the
+/// command goes on to use.
+#[derive(Default)]
+pub struct SettleOptions {
+    pub resolve: ResolveOptions,
+    /// Whether the version is installed next, which can fetch the version list again.
+    pub installing: bool,
+    /// Whether an installed version stays when a release-age cutoff hides it.
+    pub keeps_installed: bool,
+}
+
 struct Resolver<'a> {
     config: &'a Arc<Config>,
-    options: &'a ResolveOptions,
-    /// Whether the version is installed next, which can fetch the version list again.
-    installing: bool,
+    options: &'a SettleOptions,
 }
 
 impl Resolver<'_> {
     async fn resolve(&self, request: &ToolRequest) -> Option<ToolVersion> {
-        let options = match request.backend() {
-            Ok(backend) if self.installing => {
-                install_resolve_options(self.config, request, &backend, self.options)
+        let backend = request.backend().ok().filter(|_| self.options.installing);
+        let options = match &backend {
+            Some(backend) => {
+                install_resolve_options(self.config, request, backend, &self.options.resolve)
             }
-            _ => self.options.clone(),
+            None => self.options.resolve.clone(),
         };
-        match request.resolve(self.config, &options).await {
+        let resolved = request.resolve(self.config, &options).await;
+        if let Some(backend) = backend.filter(|_| self.options.keeps_installed) {
+            let resolved = resolved.as_ref().ok();
+            let kept =
+                installed_version_to_keep(self.config, request, resolved, &backend, &options).await;
+            if kept.is_some() {
+                return kept;
+            }
+        }
+        match resolved {
             Ok(tv) => Some(tv),
             Err(err) => {
                 debug!("comparing the backends of {request}: {err:#}");
@@ -139,6 +158,15 @@ impl Resolver<'_> {
             }
         }
     }
+}
+
+/// What settling decided besides the requests to install.
+#[derive(Default)]
+pub(super) struct Settled {
+    versions: SettledVersions,
+    /// The configured requests that were given another backend, with the options of their
+    /// own that a run in the project looks up its lockfile entry with.
+    recorded: Vec<ToolRequest>,
 }
 
 struct Candidate {
@@ -172,10 +200,17 @@ impl Candidate {
         warn_other_backend_used(wanted, &self.configured, &used.version, used.ba(), shared);
     }
 
-    fn rank(&self, preference: &BackendPreference) -> u8 {
-        self.tv.as_ref().map_or(u8::MAX, |tv| {
-            preference.rank(tv.ba(), &tv.version, tv.resolved_from_lockfile())
+    fn rank(&self, preference: &BackendPreference) -> (u8, bool) {
+        self.tv.as_ref().map_or((u8::MAX, false), |tv| {
+            let rank = preference.rank(tv.ba(), &tv.version, tv.resolved_from_lockfile());
+            // Before those that a lockfile entry gives the same backend.
+            (rank, self.locked_on_another(tv))
         })
+    }
+
+    /// Whether a lockfile entry decided on another backend than the project does.
+    fn locked_on_another(&self, tv: &ToolVersion) -> bool {
+        tv.resolved_from_lockfile() && tv.ba().stored_full() != self.request.ba().stored_full()
     }
 
     /// What this and `other` share, when they are one version from two backends.
@@ -266,32 +301,19 @@ impl MonorepoUnion {
     /// Give every request a backend that can provide it: where two backends would share
     /// an install directory or a lockfile entry, all but one of them give way, with a
     /// warning. Plugins have to be installed first, since a version is compared as
-    /// installing it with `options` resolves it.
+    /// installing it with `options` resolves it. `tasks` are the tools that tasks ask for,
+    /// where those are installed too.
     pub async fn settle_backends(
         &mut self,
         config: &Arc<Config>,
-        options: &ResolveOptions,
-    ) -> Result<()> {
-        self.settle_requests(config, options, true).await
-    }
-
-    /// [`Self::settle_backends`], where a command that is not `installing` keeps to the
-    /// version lists it has.
-    pub(super) async fn settle_requests(
-        &mut self,
-        config: &Arc<Config>,
-        options: &ResolveOptions,
-        installing: bool,
+        options: &SettleOptions,
+        tasks: &mut [ToolRequest],
     ) -> Result<()> {
         if !self.has_other_backends() {
             return Ok(());
         }
         let preference = BackendPreference::load(config).await?;
-        let resolver = Resolver {
-            config,
-            options,
-            installing,
-        };
+        let resolver = Resolver { config, options };
         self.unsettled = Some(self.tool_request_set.clone());
         for (ba, requests) in &mut self.tool_request_set.tools {
             // Installed with these, so they have a say, but nothing here asks for them.
@@ -305,7 +327,9 @@ impl MonorepoUnion {
                 let source = request.source().clone();
                 candidates.push(Candidate::new(&resolver, request, source).await);
             }
-            let mut settled = settle(&resolver, &preference, candidates, &mut self.settled).await;
+            let mut settled =
+                settle_with_tasks(&resolver, &preference, candidates, tasks, &mut self.settled)
+                    .await;
             settled.truncate(own);
             push_unique(requests, settled);
         }
@@ -315,32 +339,48 @@ impl MonorepoUnion {
     /// The version that each request compared by [`Self::settle_backends`] or
     /// [`Self::named_in_projects`] is to be installed at.
     pub fn settled_versions(&self) -> SettledVersions {
-        self.settled.clone()
+        self.settled.versions.clone()
+    }
+
+    /// `installed`, the requests to install, as their lockfiles record them. Projects whose
+    /// tool comes from one install have one set of options there and their own here.
+    pub fn recorded_requests(&self, mut installed: ToolRequestSet) -> ToolRequestSet {
+        for own in &self.settled.recorded {
+            let Some(requests) = installed.tools.get_mut(own.ba()) else {
+                continue;
+            };
+            let this = |r: &ToolRequest| r.source() == own.source() && r.version() == own.version();
+            match requests.iter_mut().find(|r| this(r)) {
+                Some(request) => *request = own.clone(),
+                None => requests.push(own.clone()),
+            }
+        }
+        installed
     }
 
     /// `requests`, with each version named on the command line, as in `kit@1.0.0`, from
-    /// the backend of every project that asks for the tool.
+    /// the backend of every project that asks for the tool. `tasks` are as for
+    /// [`Self::settle_backends`].
     pub async fn named_in_projects(
         &mut self,
         config: &Arc<Config>,
         requests: Vec<ToolRequest>,
-        options: &ResolveOptions,
+        options: &SettleOptions,
+        tasks: &mut [ToolRequest],
     ) -> Result<Vec<ToolRequest>> {
         let Some(configured) = &self.unsettled else {
             return Ok(requests);
         };
         let preference = BackendPreference::load(config).await?;
-        let resolver = Resolver {
-            config,
-            options,
-            installing: true,
-        };
+        let resolver = Resolver { config, options };
         let mut named = vec![];
         for request in requests {
             let configured = configured.tools.get(request.ba());
             let configured = configured.map(Vec::as_slice).unwrap_or_default();
-            // Those for other platforms count only where naming the tool overrides them all.
-            let here = |r: &&ToolRequest| r.is_os_supported();
+            // An `os` typed with the tool replaces what the projects set. Otherwise those for
+            // other platforms count only where naming the tool overrides them all.
+            let typed_os = (request.ba().explicit_opts()).is_some_and(|opts| opts.os.is_some());
+            let here = |r: &&ToolRequest| typed_os || r.is_os_supported();
             let any_here = configured.iter().any(|r| here(&r));
             let configured = (configured.iter())
                 .filter(|r| !any_here || here(r))
@@ -373,7 +413,8 @@ impl MonorepoUnion {
             }
             push_unique(
                 &mut named,
-                settle(&resolver, &preference, candidates, &mut self.settled).await,
+                settle_with_tasks(&resolver, &preference, candidates, tasks, &mut self.settled)
+                    .await,
             );
         }
         Ok(named)
@@ -388,57 +429,95 @@ fn push_unique(requests: &mut Vec<ToolRequest>, more: Vec<ToolRequest>) {
     }
 }
 
+/// [`settle`], where the requests of `tasks` for the same tool name take part and are
+/// changed in place.
+async fn settle_with_tasks(
+    resolver: &Resolver<'_>,
+    preference: &BackendPreference,
+    mut candidates: Vec<Candidate>,
+    tasks: &mut [ToolRequest],
+    settled: &mut Settled,
+) -> Vec<ToolRequest> {
+    let own = candidates.len();
+    let mut same_tool: Vec<&mut ToolRequest> = (tasks.iter_mut())
+        .filter(|task| candidates.iter().any(|c| c.request.ba() == task.ba()))
+        .collect();
+    for task in &same_tool {
+        let source = task.source().clone();
+        candidates.push(Candidate::new(resolver, (**task).clone(), source).await);
+    }
+    let mut requests = settle(resolver, preference, candidates, settled).await;
+    for (task, request) in same_tool.iter_mut().zip(requests.split_off(own)) {
+        **task = request;
+    }
+    requests
+}
+
 /// The requests of `candidates`, which are for one tool name, in their order.
 async fn settle(
     resolver: &Resolver<'_>,
     preference: &BackendPreference,
     candidates: Vec<Candidate>,
-    settled: &mut SettledVersions,
+    settled: &mut Settled,
 ) -> Vec<ToolRequest> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].rank(preference));
     let mut kept: Vec<usize> = vec![];
-    // What provides a candidate that gives way, and the version it does so at.
-    let mut providers: Vec<Option<(ToolRequest, String)>> = vec![None; candidates.len()];
+    // What a candidate that gives way installs, and the version it does so at. One install
+    // of a version has one set of options.
+    let mut moved: Vec<Option<(ToolRequest, String)>> = vec![None; candidates.len()];
     for i in order {
         let candidate = &candidates[i];
         let clash = kept.iter().find_map(|&other| {
-            let other = &candidates[other];
-            Some((other.tv.as_ref()?, candidate.shares_with(other)?))
+            let used = candidates[other].tv.as_ref()?;
+            Some((other, used, candidate.shares_with(&candidates[other])?))
         });
-        if let Some((used, shared)) = clash {
+        if let Some((other, used, shared)) = clash {
             candidate.warn(used, &shared);
-            providers[i] = Some((used.request.clone(), used.version.clone()));
+            let provider = moved[other].as_ref().map_or(&used.request, |(r, _)| r);
+            let request = candidate.request.clone().provided_by(provider);
+            moved[i] = Some((request, used.version.clone()));
             continue;
         }
-        kept.push(i);
-        // A lockfile entry already decided on another backend than the project does.
         if let Some(tv) = &candidate.tv
-            && tv.resolved_from_lockfile()
-            && tv.ba().stored_full() != candidate.request.ba().stored_full()
+            && candidate.locked_on_another(tv)
             && let Some(path) = &candidate.lockfile
         {
             let shared = SharedPlace::Lockfile(path.clone());
             candidate.warn(tv, &shared);
-            providers[i] = Some((tv.request.clone(), tv.version.clone()));
+            let provider = kept.iter().find_map(|&other| {
+                let used = candidates[other].tv.as_ref()?;
+                let same = used.version == tv.version
+                    && used.ba().full_without_opts() == tv.ba().full_without_opts();
+                same.then(|| moved[other].as_ref().map_or(&used.request, |(r, _)| r))
+            });
+            let request = match provider {
+                Some(provider) => candidate.request.clone().provided_by(provider),
+                None => tv.request.clone(),
+            };
+            moved[i] = Some((request, tv.version.clone()));
         }
+        kept.push(i);
     }
     let mut requests = vec![];
-    for (candidate, provider) in candidates.into_iter().zip(providers) {
-        let Some((provider, version)) = provider else {
+    for (candidate, moved) in candidates.into_iter().zip(moved) {
+        let Some((request, version)) = moved else {
             if let Some(tv) = &candidate.tv {
-                settled.insert(&candidate.request, &tv.version);
+                settled.versions.insert(&candidate.request, &tv.version);
             }
             requests.push(candidate.request);
             continue;
         };
-        let request = candidate.request.provided_by(&provider);
+        let own = (candidate.request).with_recorded_backend(&request.ba().stored_full());
         // `latest` or a prefix can be another version of the other backend.
-        let request = match resolver.resolve(&request).await {
-            Some(tv) if tv.version == version => request,
-            _ => request.at_version(&version),
+        let (request, own) = match resolver.resolve(&request).await {
+            Some(tv) if tv.version == version => (request, own),
+            _ => (request.at_version(&version), own.at_version(&version)),
         };
-        settled.insert(&request, &version);
+        settled.versions.insert(&request, &version);
+        if *own.source() != ToolSource::Argument && own.options() != request.options() {
+            settled.recorded.push(own);
+        }
         requests.push(request);
     }
     requests

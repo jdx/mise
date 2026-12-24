@@ -439,7 +439,7 @@ impl Install {
         config: Arc<Config>,
         runtimes: &[ToolArg],
         original_tool_args: Vec<ToolArg>,
-        task_requests: Vec<ToolRequest>,
+        mut task_requests: Vec<ToolRequest>,
     ) -> Result<()> {
         let mut monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
@@ -542,14 +542,23 @@ impl Install {
         }
         // Comparing backends needs their plugins, so only once the named tools are known
         // to be ones to install.
+        let mut ts: Toolset = trs.clone().filter_by_tool(tools.clone()).into();
+        extend_toolset(&mut ts, &task_requests);
+        let named = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
+        let anything = !named.is_empty() || !task_requests.is_empty();
         if let Some(union) = &mut monorepo_union
             && union.has_other_backends()
+            && anything
         {
             union
                 .ensure_plugins_installed(&install_config, self.is_dry_run())
                 .await?;
             union
-                .settle_backends(&install_config, &self.settle_options(true)?)
+                .settle_backends(
+                    &install_config,
+                    &self.settle_options(true)?,
+                    &mut task_requests,
+                )
                 .await?;
             base_trs = union.tool_request_set.clone();
             trs = extend_tool_request_set(base_trs.clone(), &task_requests);
@@ -559,7 +568,12 @@ impl Install {
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
         if let Some(union) = &mut monorepo_union {
             tool_versions = union
-                .named_in_projects(&install_config, tool_versions, &self.settle_options(true)?)
+                .named_in_projects(
+                    &install_config,
+                    tool_versions,
+                    &self.settle_options(true)?,
+                    &mut task_requests,
+                )
                 .await?;
         }
         tool_versions.extend(task_requests);
@@ -614,8 +628,11 @@ impl Install {
                 let rebuild_config = self.effective_config(&config, None).await?;
                 let ts_owned;
                 let ts = if self.monorepo {
-                    ts_owned =
-                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
+                    ts_owned = Self::resolved_toolset_from_trs(
+                        &rebuild_config,
+                        recorded(&monorepo_union, &base_trs),
+                    )
+                    .await?;
                     &ts_owned
                 } else {
                     rebuild_config
@@ -704,11 +721,15 @@ impl Install {
     /// How to resolve what the projects of a monorepo ask for, to see what they would
     /// share. Without `latest_versions` an installed version satisfies a request, as it
     /// does for a bare `mise install`; `--force`, `--verify` and named tools look for a newer one.
-    fn settle_options(&self, latest_versions: bool) -> Result<ResolveOptions> {
-        Ok(ResolveOptions {
-            latest_versions,
-            before_date: self.get_before_date()?,
-            ..ResolveOptions::without_lockfile_warnings()
+    fn settle_options(&self, latest_versions: bool) -> Result<config::SettleOptions> {
+        Ok(config::SettleOptions {
+            resolve: ResolveOptions {
+                latest_versions,
+                before_date: self.get_before_date()?,
+                ..ResolveOptions::without_lockfile_warnings()
+            },
+            installing: true,
+            keeps_installed: !self.force && self.destination()?.is_none(),
         })
     }
 
@@ -817,7 +838,7 @@ impl Install {
     async fn install_missing_runtimes(
         &self,
         config: Arc<Config>,
-        task_requests: Vec<ToolRequest>,
+        mut task_requests: Vec<ToolRequest>,
         packages_pending: bool,
     ) -> eyre::Result<()> {
         let mut monorepo_union = if self.monorepo {
@@ -841,6 +862,7 @@ impl Install {
                     &install_config,
                     &self
                         .settle_options(self.force || crate::install_tree::enabled(self.verify))?,
+                    &mut task_requests,
                 )
                 .await?;
         } else {
@@ -1018,9 +1040,11 @@ impl Install {
                     let rebuild_config = self.effective_config(&install_config, None).await?;
                     let ts_owned;
                     let ts = if self.monorepo {
-                        ts_owned =
-                            Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone())
-                                .await?;
+                        ts_owned = Self::resolved_toolset_from_trs(
+                            &rebuild_config,
+                            recorded(&monorepo_union, &base_trs),
+                        )
+                        .await?;
                         &ts_owned
                     } else {
                         rebuild_config
@@ -1147,6 +1171,15 @@ type ToolRequestIdentity = (String, String, ToolVersionOptions);
 
 fn tool_request_identity(request: &ToolRequest) -> ToolRequestIdentity {
     (request.ba().full(), request.version(), request.options())
+}
+
+/// The requests of a monorepo install as the lockfiles record them.
+fn recorded(union: &Option<config::MonorepoUnion>, installed: &ToolRequestSet) -> ToolRequestSet {
+    let installed = installed.clone();
+    match union {
+        Some(union) => union.recorded_requests(installed),
+        None => installed,
+    }
 }
 
 fn extend_tool_request_set(

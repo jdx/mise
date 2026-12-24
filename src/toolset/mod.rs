@@ -76,7 +76,7 @@ mod toolset_env;
 mod toolset_install;
 mod toolset_paths;
 
-pub(crate) use toolset_install::install_resolve_options;
+pub(crate) use toolset_install::{install_resolve_options, installed_version_to_keep};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ToolInfo {
