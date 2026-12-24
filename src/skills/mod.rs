@@ -189,6 +189,9 @@ struct SyncState {
     /// [started](sync_start).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wanted: BTreeMap<String, u64>,
+    /// As [`last_prune`], for a sync that has another state directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pruned_at: Option<u64>,
 }
 
 /// The time, in microseconds since the epoch. Taken before the skills are listed,
@@ -1092,7 +1095,9 @@ fn lock_syncs(dir: &Path) -> Option<Box<dyn std::any::Any>> {
 
 /// When the last sync that pruned `dir` started: a name without a link there is
 /// one it did not want. Kept in the state directory, as neither `dir` nor its
-/// [`SYNC_STATE`] need be there once nothing is linked.
+/// [`SYNC_STATE`] need be there once nothing is linked. While something is, that
+/// has the time too: only a prune that leaves no link goes unseen by a sync with
+/// another state directory, rather than leave a file behind for it.
 fn prune_record(dir: &Path) -> PathBuf {
     crate::dirs::STATE
         .join("skill-prunes")
@@ -1110,12 +1115,17 @@ fn last_prune(dir: &Path) -> Option<u64> {
 /// Record a prune of `dir`, unless one that started later is. It only settles
 /// which of two syncs at once comes first, so a failure does not matter much.
 fn record_prune(dir: &Path, start: u64) {
+    // Held from the read to the write, so that no other time written in between is
+    // lost. Not the lock of `dir`, which need not be there.
+    let _lock = LockFile::at(&prune_record(dir).with_file_name("lock"))
+        .lock()
+        .inspect_err(|err| debug!("could not lock the prune times: {err:#}"));
     if last_prune(dir).is_some_and(|at| is_later(at, start)) {
         return;
     }
     let path = prune_record(dir);
     let written = file::create_dir_all(path.parent().unwrap_or(&path))
-        .and_then(|()| file::write_atomic(&path, start.to_string()));
+        .and_then(|()| file::write_atomic_unsynced(&path, start.to_string()));
     if let Err(err) = written {
         debug!("could not write {}: {err:#}", file::display_path(&path));
     }
@@ -1246,7 +1256,8 @@ pub fn sync_listed_skills(
                 .get(name)
                 .is_some_and(|at| is_later(*at, start))
     };
-    let pruned = last_prune(dir).is_some_and(|at| is_later(at, start));
+    let pruned_since = |at: Option<u64>| at.is_some_and(|at| is_later(at, start));
+    let pruned = pruned_since(last_prune(dir)) || pruned_since(recorded.pruned_at);
     let is_unknown = |name: &str| {
         before
             .get(name)
@@ -1274,6 +1285,9 @@ pub fn sync_listed_skills(
         {
             current.wanted.insert(name.clone(), start);
         }
+    }
+    if prune && !pruned_since(recorded.pruned_at) {
+        current.pruned_at = Some(start);
     }
     for (name, skill) in &wanted {
         let link = dir.join(name);
@@ -1639,6 +1653,10 @@ mod tests {
         let report = sync(&newer, now - 4);
         assert_eq!((report.linked, report.pruned), (vec![], vec![]));
         assert_eq!(links_in(&target), ["a"]);
+        // nor for a sync with another state directory, which has the record there
+        std::fs::remove_file(prune_record(&target)).unwrap();
+        let report = sync(&newer, now - 4);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
         // nor when it leaves no link, and no record beside them
         sync(&[], now - 3);
         assert!(!target.join(SYNC_STATE).exists());
@@ -1665,6 +1683,26 @@ mod tests {
         assert_eq!(links_in(&target), ["a", "both", "old"]);
         sync(&newer, sync_start());
         is_newer();
+    }
+
+    #[test]
+    fn the_latest_of_several_prunes_at_once_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = sync_start();
+        for round in 0..20 {
+            let target = dir.path().join(round.to_string());
+            let ready = std::sync::Barrier::new(8);
+            std::thread::scope(|threads| {
+                for age in 0..8 {
+                    let (target, ready) = (&target, &ready);
+                    threads.spawn(move || {
+                        ready.wait();
+                        record_prune(target, now - age);
+                    });
+                }
+            });
+            assert_eq!(last_prune(&target), Some(now));
+        }
     }
 
     #[test]
