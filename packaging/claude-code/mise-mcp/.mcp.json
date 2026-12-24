@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "mise": {
-      "command": "mise",
-      "args": ["--cd", "${CLAUDE_PROJECT_DIR}", "mcp"]
-    }
-  }
-}

@@ -1,7 +1,10 @@
 {
   "name": "mise",
-  "description": "Plugins that connect Claude Code to mise",
-  "owner": { "name": "jdx", "url": "https://github.com/jdx" },
+  "description": "The mise plugin for Claude Code",
+  "owner": {
+    "name": "jdx",
+    "url": "https://github.com/jdx"
+  },
   "plugins": [
     {
       "name": "mise",
@@ -10,15 +13,6 @@
         "source": "git-subdir",
         "url": "https://github.com/jdx/mise.git",
         "path": "packaging/claude-code/mise"
-      }
-    },
-    {
-      "name": "mise-mcp",
-      "description": "Runs mise's MCP server for the project, so Claude can read its tools, tasks, environment and config, run its tasks and install tools",
-      "source": {
-        "source": "git-subdir",
-        "url": "https://github.com/jdx/mise.git",
-        "path": "packaging/claude-code/mise-mcp"
       }
     }
   ]

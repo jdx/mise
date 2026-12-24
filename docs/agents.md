@@ -38,9 +38,9 @@ afterwards, because the hook runs when a session starts.
 
 The plugin has two parts, and both use the mise you have installed:
 
-- The hook from [the next section](#claude-code-hook), in bash or zsh. It does
-  nothing when mise is not installed, and finds a mise in `~/.local/bin` that is
-  not on `PATH`.
+- The hook from [the next section](#claude-code-hook), for bash and zsh. It does
+  nothing when `mise` is not on the `PATH` of Claude's shell. In that case add
+  mise's directory to `PATH`, or set up the hook by hand with an absolute path.
 - A short skill that sends Claude to [the skill inside mise](#mise-skill), so
   the instructions match your version. If your global config puts another skill
   named `mise` in its place, Claude reads that one. You do not need
@@ -49,9 +49,6 @@ The plugin has two parts, and both use the mise you have installed:
 The plugin does not install mise or a project's tools, and does not trust
 config. Remove the hook from your `settings.json` if you added it by hand. On
 Windows, the hook needs Git Bash.
-
-The [MCP server](/mcp.html#claude-code-plugin) is a second plugin, `mise-mcp`,
-because most agents can do the same by running `mise`.
 
 Claude Code does not update plugins from this marketplace by itself unless you
 turn on auto-update for it in `/plugin`. `claude plugin update mise@mise`
