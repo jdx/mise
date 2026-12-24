@@ -909,7 +909,7 @@ impl Install {
                     let reporter = progress.as_ref().and_then(|p| p.start_tool(&tool_key(&tr)));
                     let satisfied = resolve_progress::scope(
                         reporter.as_ref().map(|p| p.reporter()),
-                        tr.is_install_satisfied(&install_config),
+                        tr.is_install_satisfied(&install_config, opts.settled_versions.get(&tr)),
                     )
                     .await;
                     // An installation that already satisfies the request is still recorded

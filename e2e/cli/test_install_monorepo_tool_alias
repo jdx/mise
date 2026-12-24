@@ -99,6 +99,17 @@ assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
 assert_contains "cat packages/b/mise.lock" 'backend = "two:kit"'
 assert_kits "one 1.0.0" "two 1.0.0"
 rm packages/*/mise.lock
+# also where the lockfile of the root has another version for the same request
+cp mise.toml ../lock.toml
+printf '\n[tools]\nkit = "latest"\n' >>mise.toml
+printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
+printf '[[tools.kit]]\nversion = "1.0.0"\nbackend = "one:kit"\n' >mise.lock
+printf '[[tools.kit]]\nversion = "2.0.0"\nbackend = "one:kit"\n' >packages/a/mise.lock
+reset_installs
+assert_succeed "mise deps install --monorepo"
+assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
+mv ../lock.toml mise.toml
+rm mise.lock packages/*/mise.lock
 
 echo "=== a lockfile keeps a tool on the backend the registry had before ==="
 # only one project's lockfile does

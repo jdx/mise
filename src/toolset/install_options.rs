@@ -3,26 +3,35 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::config::settings::Settings;
-use crate::toolset::ToolRequest;
 use crate::toolset::tool_version::ResolveOptions;
+use crate::toolset::{ToolRequest, ToolSource};
 
 /// The version that each request had when `mise install --monorepo` compared the backends
 /// that ask for a tool. A version list can change until the install reads it again, and
 /// another version could then share a directory with one from another backend.
 #[derive(Debug, Default, Clone)]
-pub struct SettledVersions(HashMap<(String, String, String), String>);
+pub struct SettledVersions(HashMap<SettledKey, String>);
+
+/// The tool's name, its backend, what is asked for and where. The lockfiles of two projects
+/// can have different versions for one `latest`.
+type SettledKey = (String, String, String, ToolSource);
 
 impl SettledVersions {
-    fn key(request: &ToolRequest) -> (String, String, String) {
+    fn key(request: &ToolRequest) -> SettledKey {
         let ba = request.ba();
-        (ba.short.clone(), ba.full_without_opts(), request.version())
+        (
+            ba.short.clone(),
+            ba.full_without_opts(),
+            request.version(),
+            request.source().clone(),
+        )
     }
 
     pub(crate) fn insert(&mut self, request: &ToolRequest, version: &str) {
         self.0.insert(Self::key(request), version.to_string());
     }
 
-    pub(super) fn get(&self, request: &ToolRequest) -> Option<&str> {
+    pub fn get(&self, request: &ToolRequest) -> Option<&str> {
         self.0.get(&Self::key(request)).map(String::as_str)
     }
 }

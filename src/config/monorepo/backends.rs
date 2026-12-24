@@ -146,16 +146,21 @@ struct Candidate {
     configured: ToolSource,
     /// The lockfile that would hold it.
     lockfile: Option<PathBuf>,
-    /// `None` when the request could not be resolved, which installing it reports.
+    /// `None` when the request could not be resolved, which installing it reports, or is
+    /// for other platforms than this one, where it shares nothing.
     tv: Option<ToolVersion>,
 }
 
 impl Candidate {
     async fn new(resolver: &Resolver<'_>, request: ToolRequest, configured: ToolSource) -> Self {
+        let tv = match request.is_os_supported() {
+            true => resolver.resolve(&request).await,
+            false => None,
+        };
         Self {
             lockfile: lockfile_of(resolver.config, &configured),
             configured,
-            tv: resolver.resolve(&request).await,
+            tv,
             request,
         }
     }
@@ -302,6 +307,12 @@ impl MonorepoUnion {
         for request in requests {
             let configured = configured.tools.get(request.ba());
             let configured = configured.map(Vec::as_slice).unwrap_or_default();
+            // Those for other platforms count only where naming the tool overrides them all.
+            let here = |r: &&ToolRequest| r.is_os_supported();
+            let any_here = configured.iter().any(|r| here(&r));
+            let configured = (configured.iter())
+                .filter(|r| !any_here || here(r))
+                .collect::<Vec<_>>();
             if *request.source() != ToolSource::Argument
                 || configured.iter().all(|r| r.ba().project().is_none())
             {
@@ -309,11 +320,11 @@ impl MonorepoUnion {
                 continue;
             }
             let mut candidates: Vec<Candidate> = vec![];
-            for asked in configured {
+            for asked in configured.iter() {
                 let mut request = request.clone();
                 if let Some(project) = asked.ba().project() {
                     request = request.in_project(project);
-                    let own = configured.iter().filter(|r| {
+                    let own = configured.iter().copied().filter(|r| {
                         (r.ba().project()).is_some_and(|other| Arc::ptr_eq(other, project))
                     });
                     if let Some(options) = configured_options_for_runtime_request(own, &request) {

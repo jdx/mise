@@ -446,6 +446,19 @@ impl ResolvedToolOptions {
         &mut self.options
     }
 
+    /// Take the `os` option of `other`, or go without one as it does.
+    pub(super) fn copy_os(&mut self, other: &Self) {
+        self.options.os.clone_from(&other.options.os);
+        match other.source_for_key("os") {
+            Some(source) => {
+                self.sources.insert("os".to_string(), source);
+            }
+            None => {
+                self.sources.shift_remove("os");
+            }
+        }
+    }
+
     pub(crate) fn into_effective(self) -> ToolVersionOptions {
         self.options
     }

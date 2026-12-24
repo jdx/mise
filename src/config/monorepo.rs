@@ -765,7 +765,8 @@ fn same_install(a: &ToolRequest, b: &ToolRequest) -> bool {
     let other_project = [a, b]
         .iter()
         .any(|request| request.ba().project().is_some());
-    a.version() == b.version()
+    a.ba() == b.ba()
+        && a.version() == b.version()
         && a.options() == b.options()
         && (!other_project || a.ba().full() == b.ba().full())
 }

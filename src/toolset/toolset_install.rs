@@ -1588,11 +1588,8 @@ async fn resolve_to_install(
         return Ok(tv);
     };
     debug!("installing {tr} as {settled}, not {}", tv.version);
-    let request = tr.clone().at_version(settled);
-    let mut tv = request.resolve(config, resolve_options).await?;
-    // The lockfile records what the config asks for.
-    tv.request = tr.clone();
-    Ok(tv)
+    // Not looked up again: `1` could be a release then and only a prefix now.
+    Ok(ToolVersion::new(tr.clone(), settled.to_string()).with_before_date(tv.before_date))
 }
 
 /// `opts` as installing `tr` resolves it, which can take fetching its version list again.

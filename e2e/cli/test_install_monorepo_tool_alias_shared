@@ -86,6 +86,23 @@ printf '[tools]\nkit = { version = "1.0.0", flavor = "lime" }\n[tool_alias]\nkit
 reset_installs
 assert_contains "mise install --monorepo 2>&1" "not from two:kit"
 assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+# a tool for other platforms only does not share the directory here
+printf '[tools]\nkit = { version = "1.0.0", os = ["windows"] }\n' >packages/a/mise.toml
+printf '[tools]\nkit = { version = "1.0.0", os = ["linux", "macos"] }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "--force" "kit" "kit@1.0.0"; do
+  reset_installs
+  assert_not_contains "mise install --monorepo $args 2>&1" "WARN"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "two 1.0.0"
+done
+# two tools named with the same version and options are two tools
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+sed -i.bak 's/^kit = .*/&\nother = "two:other"/' mise.toml
+reset_installs
+assert_succeed "mise install --monorepo other@1.0.0 kit@1.0.0"
+assert_contains "cat $MISE_DATA_DIR/installs/other/1.0.0/bin/kit" "two 1.0.0"
+assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+cp ../root.toml mise.toml
 # naming a tool or --force installs the newest version, which can be the same one
 for args in "kit" "--force"; do
   printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
@@ -133,27 +150,30 @@ assert_kits "one 1.0.0" "two 1.0.0"
 
 # the install keeps to the versions that were compared, whatever is released meanwhile
 printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
-printf '[tools]\nkit = "2"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
 list=../one/hooks/backend_list_versions.lua
 cp "$list" "$list.bak"
 rm -r ../one/bin
-cat >"$list" <<LUA
+# `2` is also a prefix of what is released
+for version in 1.0.0 2; do
+  cat >"$list" <<LUA
 function PLUGIN:BackendListVersions(ctx)
   local seen = io.open("$PWD/listed", "r")
   if seen then
     seen:close()
-    return { versions = { "1.0.0", "2.0.0" } }
+    return { versions = { "2.0.0" } }
   end
   io.open("$PWD/listed", "w"):close()
-  return { versions = { "1.0.0" } }
+  return { versions = { "$version" } }
 end
 LUA
-for args in "" "kit"; do
-  reset_installs
-  rm -f listed
-  assert_succeed "mise install --monorepo $args"
-  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
-  assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "two 2.0.0"
+  for args in "" "kit"; do
+    reset_installs
+    rm -f listed
+    assert_succeed "mise install --monorepo $args"
+    assert_contains "cat $MISE_DATA_DIR/installs/kit/$version/bin/kit" "one $version"
+    assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "two 2.0.0"
+  done
 done
 mv "$list.bak" "$list"
 # the root's own tools count, also where a command leaves them out

@@ -543,7 +543,7 @@ impl ToolVersion {
             && !matches!(request.source(), ToolSource::Argument)
     }
 
-    fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
+    pub(super) fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
         self.before_date = before_date;
         self
     }

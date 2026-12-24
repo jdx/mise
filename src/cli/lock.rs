@@ -314,7 +314,12 @@ async fn settle_lock_backends(
             &shared,
         );
         // What was resolved or locked for the other backend does not apply to this one.
-        let request = tv.request.provided_by(&used);
+        // The platforms to lock are still those that the project wants the tool on.
+        let request = tv
+            .request
+            .clone()
+            .provided_by(&used)
+            .with_os_of(&tv.request);
         let tv = ToolVersion::new(request, tv.version);
         push_unique_lock_tool(tools, (tv.ba().clone(), tv));
     }
@@ -5216,6 +5221,31 @@ mod tests {
         assert_eq!(tools[3].1.request.version(), "1");
         assert_eq!(tools[3].1.version, "1.0.0");
         assert_ne!(tools[0].1.request.options(), tools[1].1.request.options());
+    }
+
+    #[test]
+    fn a_request_moved_to_another_backend_keeps_its_platforms() {
+        let request = |backend: &str, options: &[(&str, &str)]| {
+            let mut request = lock_tool_with_options("dummy", backend, "1.0.0", "1.0.0", None)
+                .1
+                .request;
+            let mut parsed = crate::toolset::ToolVersionOptions::default();
+            for (key, value) in options {
+                let value = toml::Value::String(value.to_string());
+                parsed.insert_option(key.to_string(), value).unwrap();
+            }
+            request.set_options(parsed);
+            request
+        };
+        let used = request("http:one", &[("os", "linux"), ("exe", "one")]);
+        for os in [Some("macos"), None] {
+            let options: Vec<_> = os.map(|os| ("os", os)).into_iter().collect();
+            let own = request("http:two", &options);
+            let moved = own.clone().provided_by(&used).with_os_of(&own);
+            assert_eq!(moved.ba().full_without_opts(), "http:one");
+            assert_eq!(moved.os().as_deref(), own.os().as_deref());
+            assert!(moved.options().opts.contains_key("exe"));
+        }
     }
 
     #[test]

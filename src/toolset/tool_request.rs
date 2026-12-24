@@ -323,6 +323,13 @@ impl ToolRequest {
         self
     }
 
+    /// This request for the platforms that `other` is for.
+    pub fn with_os_of(mut self, other: &Self) -> Self {
+        let options = other.resolved_options();
+        self.resolved_options_mut().copy_os(options);
+        self
+    }
+
     /// This request for exactly `version`.
     pub(crate) fn at_version(self, version: &str) -> Self {
         Self::Version {
@@ -758,9 +765,12 @@ impl ToolRequest {
         Ok(())
     }
 
-    pub async fn is_install_satisfied(&self, config: &Arc<Config>) -> bool {
+    /// Whether an installed version is what this asks for. With `settled`, it has to be
+    /// that version: see [`crate::toolset::SettledVersions`].
+    pub async fn is_install_satisfied(&self, config: &Arc<Config>, settled: Option<&str>) -> bool {
         if let Some(backend) = backend::get(self.ba()) {
             match self.resolve(config, &Default::default()).await {
+                Ok(tv) if settled.is_some_and(|version| version != tv.version) => false,
                 Ok(tv) if tv.uv_lock.is_some() || tv.aube_lock.is_some() => {
                     if self.tool_config_locked(config, true) {
                         return false;
