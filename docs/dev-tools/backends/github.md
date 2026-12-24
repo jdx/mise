@@ -830,9 +830,11 @@ them: the one for the artifact, or if it has none, the one for the single file
 inside it. `mise lock` usually does not download the artifact to look inside, so
 an install looks for an attestation even when `mise.lock` records none. If that
 lookup cannot reach GitHub, mise warns and installs the artifact `mise.lock`
-pins. It fails instead when attestations are required, or when
+pins. It fails instead when attestations are required. It also fails when
 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance)
-or [paranoid mode](/paranoid.html) forces verification.
+or [paranoid mode](/paranoid.html) forces verification, unless
+[`provenance_api_failures_fatal`](/configuration/settings.html#provenance_api_failures_fatal)
+is `false`.
 
 ## GitHub Enterprise Server {#self-hosted-github}
 
