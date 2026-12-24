@@ -2824,17 +2824,14 @@ fn search_channel() -> Result<Channel> {
     CondaOptions::new(&ToolVersionOptions::default()).channel()
 }
 
-/// The URLs a search goes to, so cached results are not reused after they change:
-/// a relative `conda.channel` depends on the current directory, and
-/// `url_replacements` can send either request to a mirror.
+/// What a search's results depend on besides the query, so that cached ones are not
+/// reused after it changes: the channel, resolved because a relative `conda.channel`
+/// depends on the current directory, and `url_replacements`, whole because a rule can
+/// match any of the requests a search makes.
 pub(crate) fn search_registry() -> Result<String> {
     let channel = search_channel()?;
-    let mut urls = [
-        url::Url::clone(channel.base_url.url()),
-        url::Url::parse(ANACONDA_SEARCH_URL)?,
-    ];
-    urls.iter_mut().for_each(apply_url_replacements);
-    Ok(urls.iter().join(" "))
+    let replacements = &Settings::get().url_replacements;
+    Ok(format!("{} {replacements:?}", channel.base_url.url()))
 }
 
 /// The anaconda.org account that owns the channel at `url`, or `None` for one the

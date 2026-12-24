@@ -123,6 +123,15 @@ assert "mise search --match-type equal mytool" "mytool  Alias for ripgrep"
 assert "MISE_DISABLE_BACKENDS=aqua mise search --match-type equal mytool" "mytool  Alias for ripgrep"
 assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise search --match-type equal mytool" "not found in registry"
 
+# Search agrees with install, which does not follow an alias to another alias
+cat >mise.toml <<'EOF'
+[tool_alias]
+mytool = "ripgrep"
+ripgrep = "conda:ripgrep"
+EOF
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise ls-remote mytool" "none of its backends"
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise search --match-type equal mytool" "not found in registry"
+
 # Aliases cannot break out of their row
 cat >mise.toml <<'EOF'
 [tool_alias]

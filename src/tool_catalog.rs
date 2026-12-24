@@ -3,8 +3,9 @@ use std::path::Path;
 use futures_util::{StreamExt, future, stream};
 use itertools::Itertools;
 
-use crate::args::split_bracketed_opts;
+use crate::args::{BackendArg, split_bracketed_opts};
 use crate::backend::backend_type::BackendType;
+use crate::backend::is_disabled_backend_type;
 use crate::backend::{cargo, conda, dotnet, gem, npm_registry};
 use crate::cache::CacheManagerBuilder;
 use crate::config::{Config, Settings, SettingsExt};
@@ -169,22 +170,18 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
                 return None;
             }
             let backend = split_bracketed_opts(backend).map_or(backend, |(name, _)| name);
-            let allows = |full: &str| {
-                full.split_once(':')
-                    .is_none_or(|(prefix, _)| crate::backend::is_backend_name_allowed(prefix))
-            };
-            // A target with no prefix is a registry tool, which needs one usable backend
-            let allowed = match REGISTRY.get(backend) {
-                Some(tool) => tool.backends().into_iter().any(allows),
-                None => allows(backend),
-            };
+            let ba = BackendArg::from(short.as_str());
+            // The same lookup an install makes, so an alias shows up only if it can be used
+            let usable = ba
+                .backend()
+                .is_ok_and(|backend| !is_disabled_backend_type(&backend.get_type()));
             let enabled = tool_enabled_for_backend_in(
                 Some(&config),
                 enable_tools.as_ref(),
                 &disable_tools,
-                &short.as_str().into(),
+                &ba,
             );
-            (allowed && enabled).then(|| ToolCatalogEntry {
+            (usable && enabled).then(|| ToolCatalogEntry {
                 id: short.clone(),
                 name: short.clone(),
                 description: Some(single_line(&format!(
