@@ -61,6 +61,11 @@ exact code across teammates and CI, declare it in `[plugins]` with a full
 my-tool = "https://github.com/your-org/mise-my-tool#0123456789abcdef0123456789abcdef01234567"
 ```
 
+If `my-tool` is already installed at another revision (for example, on a
+teammate's machine or in a CI cache), `mise install` warns about the mismatch
+and leaves the existing checkout in place. Run
+`mise plugins install --force my-tool` to replace it with the pinned commit.
+
 See [Plugins](/plugins.html) to install, update and remove plugins. To write
 one, see [tool plugins](/tool-plugin-development.html).
 

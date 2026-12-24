@@ -61,8 +61,11 @@ mise matches release links by their display name on the Releases page, so write
 `asset_pattern` and `matching` against those labels rather than the target file
 name.
 
-The download itself is saved under the file name in the link's URL, which is
-also the name `mise.lock` and locked installs use:
+The download itself is saved under the file name in the link's direct asset URL
+(`direct_asset_url` in the GitLab API), which is also the name `mise.lock` and
+locked installs use. GitLab derives `direct_asset_url` from
+`direct_asset_path`, so that file name can differ from the file name in the
+link's `url`:
 
 - If a link labeled `for Linux x86_64` points to `tool-linux.tar.gz`, match the
   label and mise extracts the archive automatically:

@@ -179,12 +179,19 @@ function PLUGIN:SettingsWrite(ctx)
     data[change.key] = change.to
   end
 
-  local handle, err = io.open(path, "w")
+  local encoded = json.encode(data) .. "\n"
+  local tmp = path .. ".tmp"
+  local handle, open_err = io.open(tmp, "w")
   if not handle then
-    error("failed to open " .. path .. ": " .. tostring(err))
+    error("failed to open " .. tmp .. ": " .. tostring(open_err))
   end
-  handle:write(json.encode(data) .. "\n")
-  handle:close()
+  local ok, write_err = handle:write(encoded)
+  local closed, close_err = handle:close()
+  if not ok or not closed then
+    pcall(file.remove, tmp)
+    error("failed to write " .. path .. ": " .. tostring(write_err or close_err))
+  end
+  file.move(tmp, path)
 
   return { follow_up = { "log out and back in to apply the new theme" } }
 end
@@ -193,8 +200,12 @@ end
 After `SettingsWrite`, mise calls `SettingsRead` again and fails if a key still
 differs, listing the `follow_up` steps in the error. mise compares numbers by
 value, so `4` and `4.0` match; other values must have the same type, so `4` and
-`"4"` differ. Lua holds integers exactly only up to 2^53, so mise refuses to
-write a larger one.
+`"4"` differ. Lua 5.1 stores numbers as 64-bit floats and holds integers exactly
+only up to 2^53, so mise refuses to write a larger one. When a plugin decodes
+and rewrites a whole JSON file, unrelated integers in that file beyond 2^53 are
+also rounded during decode and are not caught by the post-write check, which
+inspects only changed keys; prefer targeted key-level commands when the target
+store holds large integers.
 
 ## Rules {#rules}
 

@@ -177,7 +177,7 @@ to another backend; see
 | `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                                           |
 | `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)                        |
 | `tree`                 | Experimental: digest of the unpacked installation files before `postinstall`, recorded with [`verify_installs`](/configuration/settings.html#verify_installs) ([details](/dev-tools/mise-lock.html#verifying-installed-tools)) |
-| `tree_source`          | `"mise-versions"` when `tree` was computed from a mise-versions file list rather than unpacked locally; cleared once an install confirms the digest                                                                            |
+| `tree_source`          | `"mise-versions"` when `tree` was computed from a mise-versions file list rather than unpacked locally; an unlocked install confirms or replaces the digest and clears this field (`--locked` leaves it unchanged)             |
 
 mise still reads some fields that it no longer writes. `size` is ignored.
 `provenance_verified` is kept unchanged on unchanged artifacts but no longer
