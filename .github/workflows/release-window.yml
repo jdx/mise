@@ -31,10 +31,20 @@ name: release-window
 on:
   pull_request:
     # Report required checks for stacked PRs targeting any base branch.
-    # The second line only matters on the release PR; the job skips it elsewhere.
+    # From `closed` down they only matter on the release PR; the job skips them
+    # elsewhere.
     types:
-      [opened, edited, synchronize, reopened, labeled, unlabeled,
-       closed, converted_to_draft, ready_for_review, auto_merge_enabled, auto_merge_disabled]
+      - opened
+      - edited
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+      - closed
+      - converted_to_draft
+      - ready_for_review
+      - auto_merge_enabled
+      - auto_merge_disabled
   push:
     tags: ["v[0-9]*"]
   schedule:
@@ -54,12 +64,14 @@ on:
 permissions: {}
 
 # Every run that can write the release PR's status shares one group, so the
-# newest run (which reads the latest labels and time) always posts last. A
-# fork's `release` branch gets its own group so it cannot cancel those runs.
-# Runs the job skips get one too: they would cancel a run that has work to do.
+# newest run (which reads the latest labels and time) always posts last. A run
+# is left to finish, so a newer one cannot stop it halfway through the open PRs.
+# A fork's `release` branch gets its own group so it cannot displace those runs.
+# Runs the job skips get one too: they would displace a waiting run that has
+# work to do.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository && 'release' || github.event.pull_request.number || 'release' }}${{ contains(fromJSON('["closed","converted_to_draft","ready_for_review","auto_merge_enabled","auto_merge_disabled"]'), github.event.action) && (github.event.pull_request.merged || github.event.pull_request.head.ref != 'release') && '-skipped' || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   status:
@@ -157,6 +169,8 @@ jobs:
               set_status "$2" "$STATE" "$DESCRIPTION" || return 1
               posted="$STATE"
             done
+            echo "::error::release-window for #$1 was still changing after 3 writes"
+            return 1
           }
 
           # Hold or let go of every open PR into main whose status is out of
