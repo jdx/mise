@@ -27,6 +27,6 @@ substitute and record a fresh receipt.
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Repair damaged objects and receipts](/dev-tools/backends/nix.html#repair).
 - [`mise nix store <SUBCOMMAND>`](/cli/nix/store.html).
 - [Global flags and argument syntax](/cli/#global-flags).

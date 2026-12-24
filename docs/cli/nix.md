@@ -33,6 +33,6 @@ own commands, pass --flake to mise exec, mise run or mise env.
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Nix backend and flakes](/dev-tools/backends/nix.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

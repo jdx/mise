@@ -56,6 +56,6 @@ mise nix eval '.#ci' --dev-shell --json
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Run standalone flake commands](/dev-tools/backends/nix.html#mise-nix-commands).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).
