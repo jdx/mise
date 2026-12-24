@@ -62,7 +62,8 @@ opens one pull request, on the `mise/upgrade` branch, that moves every tool in
 include the project's dependencies, and `--task test` to run a task before the
 pull request is opened. Later runs update the same pull request, close it once
 there is nothing left to update, and leave it alone if someone pushes their own
-commits to it. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
+commits to it. Close it to turn its versions down: the next one comes when
+something has a newer version. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
 without stopping those updates.
 
 The description lists the files changed and, where mise knows them, the old and
@@ -271,6 +272,7 @@ pushed to its branch, also while it has merge conflicts. See
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                           |
 | `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; a split-off breaking update is never merged automatically |
 | The rebase checkbox                      | The rebase box mise comments on each pull request                                                                                      |
+| Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/mise-lock.html) until something in it has a newer version                                |
 | `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)                           |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                    |
 

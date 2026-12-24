@@ -1174,15 +1174,19 @@ pub(in crate::cli) async fn run_updates(
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            if accepted.as_ref() == Some(&original)
-                && cargo_lock::only_repoints(&original, &updated)
+            let settled = lock.settle_cargo_lock(&cmd, &original, updated.clone(), execute);
+            let kept = if accepted.as_ref() == Some(&original)
+                && cargo_lock::only_repoints(&original, &settled)
             {
-                // Leave a lockfile that something else wrote meanwhile alone.
-                lock.check_files()?;
-                if std::fs::read_to_string(&lock.lockfile)? == updated {
-                    info!("cargo updated no package, keeping Cargo.lock as it was");
-                    crate::file::write_atomic(&lock.lockfile, &original)?;
-                }
+                info!("cargo updated no package, keeping Cargo.lock as it was");
+                original
+            } else {
+                settled
+            };
+            // Leave a lockfile that something else wrote meanwhile alone.
+            lock.check_files()?;
+            if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
+                crate::file::write_atomic(&lock.lockfile, &kept)?;
             }
         } else {
             execute(&cmd)?;

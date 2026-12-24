@@ -316,6 +316,13 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   so does one whose pull request also carries commits the base does not have.
   With [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request) on
   the branch, the files they changed have to be on the base too.
+- **Closed ones stay closed.** Close a pull request you do not want, and no run
+  opens another for the same versions. The next one comes when a newer version of
+  something is out, and has everything the run updates. Reopen the closed pull
+  request to have its updates after all. mise names the updates in a hidden line
+  of the description, so a pull request whose description was deleted does not
+  count, and neither does one with commits that are not mise's or
+  [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request).
 - **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
   `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
   example a fix you pushed or an amended commit with changed files, mise warns
@@ -534,9 +541,10 @@ Older versions of mise put the box in the description. To move to the comment,
 generate the workflow again; the next run that publishes a pull request
 comments the box on it. Until then, ticking the box in a description starts
 nothing. The comment has to come from the account that opened the pull request,
-so after changing the workflow's token, close the open pull requests and let the
-next run open new ones. mise leaves a branch with commits it did not make alone,
-so move those elsewhere and delete the branch too.
+so after changing the workflow's token, delete the descriptions of the open pull
+requests, close them and let the next run open new ones. mise leaves a branch
+with commits it did not make alone, so move those elsewhere and delete the
+branch too.
 
 #### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
 

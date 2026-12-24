@@ -181,6 +181,17 @@ fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
     (next != range).then_some((next, !compatible))
 }
 
+/// The newest of `versions` that is no prerelease, for a requirement to name.
+/// That leaves out build metadata, which a requirement ignores: toml's
+/// `1.1.2+spec-1.1.0` is its 1.1.2.
+fn newest(versions: impl Iterator<Item = String>) -> Option<Version> {
+    versions
+        .filter_map(|version| Version::parse(&version).ok())
+        .filter(|version| version.pre.is_empty())
+        .max()
+        .map(|version| Version::new(version.major, version.minor, version.patch))
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct Change {
     pub path: PathBuf,
@@ -403,7 +414,7 @@ impl ProjectLock {
                     npm_package_versions(env, removed, registry_root, &name).await
                 }
                 .wrap_err_with(|| format!("looking up {name}"))?;
-                let target = versions
+                let eligible = versions
                     .into_iter()
                     .filter(|v| {
                         self.cutoff.is_none_or(|cutoff| {
@@ -415,9 +426,8 @@ impl ProjectLock {
                                     .is_some_and(|d| d <= cutoff)
                         })
                     })
-                    .filter_map(|v| Version::parse(&v.version).ok())
-                    .filter(|v| v.pre.is_empty() && v.build.is_empty())
-                    .max();
+                    .map(|v| v.version);
+                let target = newest(eligible);
                 Ok::<_, eyre::Report>((name, target))
             })
             .buffer_unordered(8)
@@ -616,6 +626,16 @@ mod tests {
             Some(("0.2".into(), true))
         );
     }
+    #[test]
+    fn releases_with_build_metadata_count() {
+        let newest = |versions: &[&str]| newest(versions.iter().map(|v| v.to_string()));
+        let toml = newest(&["0.8.23", "0.9.12+spec-1.1.0", "1.1.2+spec-1.1.0"]).unwrap();
+        assert_eq!(bump("0.8", &toml, true).unwrap(), ("1".to_string(), true));
+        assert_eq!(bump("^0.8.2", &toml, true).unwrap().0, "^1.1.2");
+        assert_eq!(bump("1", &toml, true), None);
+        assert_eq!(newest(&["1.0.0", "2.0.0-rc.1+build"]).unwrap().major, 1);
+    }
+
     #[test]
     fn preserves_parallel_cargo_release_lines() {
         let text = "[dependencies]\ntera='2'\ntera1={package='tera', version='1'}";

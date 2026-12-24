@@ -27,6 +27,20 @@ pub(in crate::cli) struct LockChange {
     to: Vec<String>,
 }
 
+impl LockChange {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn to(&self) -> &[String] {
+        &self.to
+    }
+}
+
 /// The lockfiles this can read, by file name.
 pub(super) fn is_supported(path: &Path) -> bool {
     matches!(

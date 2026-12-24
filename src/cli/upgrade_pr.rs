@@ -33,6 +33,7 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
 
+mod closed;
 mod lock_changes;
 
 impl PrOptions {
@@ -1282,7 +1283,7 @@ where
                         .pull_commits(pull.number)
                         .await?
                         .iter()
-                        .all(|sha| ours.contains(sha.as_str())) =>
+                        .all(|commit| ours.contains(commit.sha.as_str())) =>
                 {
                     info!(
                         "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
@@ -1304,7 +1305,7 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                repo.set_state(pull.number, "closed").await?;
+                repo.close(pull).await?;
                 // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it. So does a
                 // failed look, since a later run only finds open ones.
@@ -1324,10 +1325,10 @@ where
                             "{} changed while its pull request was being closed, so #{} was reopened",
                             target.branch, pull.number
                         );
-                        repo.set_state(pull.number, "open").await?;
+                        repo.reopen(pull).await?;
                     }
                     Err(err) => {
-                        repo.set_state(pull.number, "open").await?;
+                        repo.reopen(pull).await?;
                         return Err(err.wrap_err(format!(
                             "could not check {} after closing #{}, so it was reopened",
                             target.branch, pull.number
@@ -1385,6 +1386,31 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    let updates = closed::Updates::new(
+        &git.root,
+        &files,
+        &start.project.locks,
+        &tools,
+        &changes,
+        &lock_changes,
+    );
+    // Someone who closes a pull request does not want its updates, so they
+    // wait for one that adds something. An open pull request is asked for.
+    if opts.rebase.is_none()
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .is_none()
+        && let Some(pull) = updates
+            .turned_down(repo, target, &opts.fixup_authors)
+            .await?
+    {
+        info!(
+            "pull request #{} with these updates was closed, so no other was opened; reopen it to have them after all, or wait for a newer version: {}",
+            pull.number, pull.html_url
+        );
+        return Ok(None);
+    }
     let body = pr_body(
         &tools,
         &changes,
@@ -1392,6 +1418,7 @@ where
         &advisories,
         &files,
         opts.command(),
+        &updates,
     );
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
@@ -2151,13 +2178,14 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
-pub(super) fn pr_body(
+fn pr_body(
     tools: &[ToolChange],
     changes: &[deps_upgrade::PlannedChange],
     lock_changes: &[lock_changes::LockChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
+    updates: &closed::Updates,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -2223,7 +2251,7 @@ pub(super) fn pr_body(
         body,
         "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
-    let _ = writeln!(body, "{BODY_MARKER}");
+    let _ = writeln!(body, "{updates}{BODY_MARKER}");
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
         let gap = if lock_at == 0 { "" } else { "\n" };
@@ -2371,6 +2399,10 @@ struct PullRequest {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
     /// The id GitHub's GraphQL API names the pull request by.
     #[serde(default)]
     node_id: Option<String>,
@@ -2391,6 +2423,35 @@ impl PullRequest {
             .as_deref()
             .is_some_and(|b| b.contains(BODY_MARKER))
     }
+}
+
+/// A commit as GitHub lists it for a pull request.
+#[derive(Debug, Deserialize)]
+struct PullCommit {
+    sha: String,
+    #[serde(default)]
+    commit: PullCommitDetails,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PullCommitDetails {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author: Option<PullCommitAuthor>,
+    #[serde(default)]
+    tree: Option<PullCommitTree>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullCommitAuthor {
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullCommitTree {
+    sha: String,
 }
 
 /// mise's own commit on a branch, and the fixup commits on top of it, the
@@ -2895,17 +2956,28 @@ impl GithubRepo {
         Ok(pull.commits)
     }
 
+    /// The pull requests from `branch` to `base` that were closed without
+    /// merging, the latest first, up to a page of them.
+    async fn closed_pulls(&self, branch: &str, base: &str) -> Result<Vec<PullRequest>> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "closed")
+            .append_pair("head", &format!("{}:{branch}", self.owner))
+            .append_pair("base", base)
+            .append_pair("sort", "created")
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "100");
+        let mut closed: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
+        closed.retain(|pull| pull.state == "closed" && pull.merged_at.is_none());
+        Ok(closed)
+    }
+
     /// The commits of pull request `number` that its base lacks, up to a
     /// page of them: more than mise's commit and its fixups can fill.
-    async fn pull_commits(&self, number: u64) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Commit {
-            sha: String,
-        }
+    async fn pull_commits(&self, number: u64) -> Result<Vec<PullCommit>> {
         let mut url = self.url(&format!("pulls/{number}/commits"))?;
         url.query_pairs_mut().append_pair("per_page", "100");
-        let commits: Vec<Commit> = self.request(Method::GET, url, None).await?;
-        Ok(commits.into_iter().map(|commit| commit.sha).collect())
+        self.request(Method::GET, url, None).await
     }
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its
@@ -3057,12 +3129,26 @@ impl GithubRepo {
         Ok(())
     }
 
-    /// Closes or reopens pull request `number`.
-    async fn set_state(&self, number: u64, state: &str) -> Result<()> {
+    /// Closes `pull`, which has nothing left to update. Its description no
+    /// longer names its updates, which would read as someone turning them down.
+    async fn close(&self, pull: &PullRequest) -> Result<()> {
+        let body = pull.body.as_deref().map(closed::without_updates);
+        self.set_state(pull.number, "closed", body.as_deref()).await
+    }
+
+    /// Reopens `pull` as it was before `close`.
+    async fn reopen(&self, pull: &PullRequest) -> Result<()> {
+        self.set_state(pull.number, "open", pull.body.as_deref())
+            .await
+    }
+
+    async fn set_state(&self, number: u64, state: &str, body: Option<&str>) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
-        let _: serde_json::Value = self
-            .request(Method::PATCH, url, Some(json!({ "state": state })))
-            .await?;
+        let mut change = json!({ "state": state });
+        if let Some(body) = body {
+            change["body"] = body.into();
+        }
+        let _: serde_json::Value = self.request(Method::PATCH, url, Some(change)).await?;
         Ok(())
     }
 
@@ -4027,6 +4113,7 @@ mod tests {
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
             "`mise upgrade --pr`",
+            &closed::Updates::default(),
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -4218,6 +4305,7 @@ mod tests {
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
+            &closed::Updates::default(),
         );
         assert!(body.starts_with("| Dependency | From | To | File |"));
         assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
