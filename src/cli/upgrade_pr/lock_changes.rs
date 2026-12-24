@@ -70,16 +70,22 @@ pub(super) fn is_supported(path: &Path) -> bool {
     )
 }
 
-/// The directory of the lockfile among `changes` that holds what the manifest
-/// at `manifest`, a Cargo or npm one, requires: the nearest one at or above it.
-/// Both name their files from the repository's root.
-pub(super) fn lock_dir<'a>(changes: &'a [LockChange], manifest: &Path) -> Option<&'a Path> {
-    changes
+/// The directory of the lockfile among `lockfiles`, those the update reads, that
+/// holds what the manifest at `manifest`, a Cargo or npm one, requires. That is
+/// the nearest at or above it, whether or not it changed. A workspace can also
+/// have members beside its directory, which only one lockfile leaves no doubt
+/// about. All name their files from the repository's root.
+pub(super) fn lock_dir<'a>(lockfiles: &'a BTreeSet<PathBuf>, manifest: &Path) -> Option<&'a Path> {
+    let dirs: BTreeSet<&Path> = lockfiles
         .iter()
-        .filter(|change| locks(&change.path, manifest))
-        .filter_map(|change| change.path.parent())
+        .filter(|lockfile| locks(lockfile, manifest))
+        .filter_map(|lockfile| lockfile.parent())
+        .collect();
+    dirs.iter()
+        .copied()
         .filter(|dir| manifest.starts_with(dir))
         .max_by_key(|dir| dir.components().count())
+        .or_else(|| dirs.iter().copied().exactly_one().ok())
 }
 
 /// Whether `requirement`, from the manifest at `manifest`, allows `version`.
@@ -377,7 +383,7 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
             .iter()
             .map(|v| match change.page(v) {
                 Some(page) => format!("[{}]({page})", code(v)),
-                None => code(v),
+                None => code(&shown(v)),
             })
             .join(", "),
     };

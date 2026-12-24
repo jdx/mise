@@ -1428,7 +1428,7 @@ where
     let body = pr_body(
         &tools,
         &located,
-        &lock_changes,
+        (&lock_changes, &start.project.locks),
         &advisories,
         &files,
         opts.command(),
@@ -1704,9 +1704,13 @@ where
         }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    let pull = repo
-        .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
-        .await?;
+    let known = opts.rebase.or(open.map(|pull| pull.number));
+    let Some(pull) = repo
+        .open_or_update(target, &title, &body, known, opts.rebase.is_some())
+        .await?
+    else {
+        return Ok(None);
+    };
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
@@ -2211,7 +2215,7 @@ fn cell(text: &str) -> String {
 fn pr_body(
     tools: &[ToolChange],
     changes: &[deps_upgrade::PlannedChange],
-    lock_changes: &[lock_changes::LockChange],
+    (lock_changes, lockfiles): (&[lock_changes::LockChange], &BTreeSet<PathBuf>),
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
@@ -2247,7 +2251,7 @@ fn pr_body(
         body.push_str(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
-        let rows = dependency_rows(changes, lock_changes);
+        let rows = dependency_rows(changes, lock_changes, lockfiles);
         // Half the description at most, so the rest of it fits.
         let limit = body.len() + BODY_LIMIT / 2;
         let mut written = 0;
@@ -2310,6 +2314,7 @@ const ROW_FILES: usize = 3;
 fn dependency_rows(
     changes: &[deps_upgrade::PlannedChange],
     lock_changes: &[lock_changes::LockChange],
+    lockfiles: &BTreeSet<PathBuf>,
 ) -> Vec<String> {
     let mut rows: IndexMap<_, IndexSet<&Path>> = IndexMap::new();
     for change in changes {
@@ -2322,7 +2327,7 @@ fn dependency_rows(
         .map(|((name, from, to, release), files)| {
             let releases = files
                 .iter()
-                .filter_map(|file| Some((*file, lock_changes::lock_dir(lock_changes, file)?)))
+                .filter_map(|file| Some((*file, lock_changes::lock_dir(lockfiles, file)?)))
                 .flat_map(|(file, dir)| {
                     lock_changes
                         .iter()
@@ -3293,7 +3298,6 @@ impl GithubRepo {
         Ok(())
     }
 
-    /// Updates the open pull request from `branch` to `base`, or opens one.
     /// Fails when `branch` is already the head of an open pull request
     /// against another base: pushing would change what that one shows.
     async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
@@ -3314,23 +3318,31 @@ impl GithubRepo {
         Ok(())
     }
 
+    /// Updates the target's open pull request, or opens one. None when `known`,
+    /// the one that was open before the push, closed since: it gets no other in
+    /// its place. A `rebase`, which redoes that one, fails then.
     async fn open_or_update(
         &self,
-        branch: &str,
-        base: &str,
+        target: &Target,
         title: &str,
         body: &str,
-        rebase: Option<u64>,
-    ) -> Result<PullRequest> {
+        known: Option<u64>,
+        rebase: bool,
+    ) -> Result<Option<PullRequest>> {
+        let Target { branch, base } = target;
         let existing = self.open_pull(branch, base).await?;
-        // A rebase redoes its own pull request: one that closed since the
-        // push gets no other in its place.
-        if let Some(number) = rebase
+        if let Some(number) = known
             && existing.as_ref().map(|pr| pr.number) != Some(number)
         {
-            bail!(
-                "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+            if rebase {
+                bail!(
+                    "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+                );
+            }
+            info!(
+                "pull request #{number} was closed while {branch} was pushed, so no other was opened"
             );
+            return Ok(None);
         }
         if let Some(existing) = existing {
             // A pull request someone else opened keeps its title and
@@ -3340,7 +3352,7 @@ impl GithubRepo {
                     "pull request #{} was not opened by mise, so its title and description were left as they are",
                     existing.number
                 );
-                return Ok(existing);
+                return Ok(Some(existing));
             }
             info!("updating pull request #{}", existing.number);
             let url = self.url(&format!("pulls/{}", existing.number))?;
@@ -3350,7 +3362,8 @@ impl GithubRepo {
                     url,
                     Some(json!({ "title": title, "body": body })),
                 )
-                .await;
+                .await
+                .map(Some);
         }
         info!("opening a pull request from {branch} to {base}");
         self.request(
@@ -3359,6 +3372,7 @@ impl GithubRepo {
             Some(json!({ "title": title, "body": body, "head": branch, "base": base })),
         )
         .await
+        .map(Some)
     }
 }
 
@@ -4235,7 +4249,7 @@ mod tests {
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
             &[],
-            &[],
+            (&[], &BTreeSet::new()),
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -4435,7 +4449,7 @@ mod tests {
         let body = pr_body(
             &[],
             &changes,
-            &[],
+            (&[], &BTreeSet::new()),
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
@@ -4460,7 +4474,7 @@ mod tests {
             release: links::page(links::Source::GitHub, "actions/cache/save", "v6.0.0"),
             ..planned("actions/cache/save", &commit('1'), &commit('2'))
         });
-        let rows = dependency_rows(&changes, &[]);
+        let rows = dependency_rows(&changes, &[], &BTreeSet::new());
         assert_eq!(
             rows,
             [
@@ -4502,20 +4516,32 @@ mod tests {
         .flatten()
         .collect_vec();
         assert_eq!(locked.len(), 4);
+        let lockfiles = |files: &[&str]| files.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let all = lockfiles(&[
+            "Cargo.lock",
+            "other/Cargo.lock",
+            "same/Cargo.lock",
+            "package-lock.json",
+        ]);
         assert_eq!(
-            dependency_rows(&[toml], &locked),
+            dependency_rows(&[toml], &locked, &all),
             ["| toml | 0.8 | 1 | [1.1.2](https://crates.io/crates/toml/1.1.2) | `Cargo.toml` |\n"]
         );
         // The nearest lockfile above a manifest is its own.
-        let release = |file: &str| {
+        let release = |file: &str, lockfiles: &BTreeSet<PathBuf>| {
             let toml = deps_upgrade::PlannedChange {
                 path: file.into(),
                 ..planned("toml", "0.8", "1")
             };
-            dependency_rows(&[toml], &locked).remove(0)
+            dependency_rows(&[toml], &locked, lockfiles).remove(0)
         };
-        assert!(release("crates/a/Cargo.toml").contains("| [1.1.2]("));
-        assert!(release("other/a/Cargo.toml").contains("| [1.4.0]("));
+        assert!(release("crates/a/Cargo.toml", &all).contains("| [1.1.2]("));
+        assert!(release("other/a/Cargo.toml", &all).contains("| [1.4.0]("));
+        // One that did not change does not give way to another above it.
+        assert!(release("same/Cargo.toml", &all).contains("| 1 |  |"));
+        // A workspace's member can be beside it.
+        let other = lockfiles(&["other/Cargo.lock"]);
+        assert!(release("sibling/Cargo.toml", &other).contains("| [1.4.0]("));
         // An npm requirement reads as npm does: a bare version is exact.
         assert!(!lock_changes::allows(
             Path::new("package.json"),

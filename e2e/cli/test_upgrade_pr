@@ -505,6 +505,13 @@ assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-verify close 
 assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
 assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
 rm "$MISE_CONFIG_DIR/config.toml"
+# Nor does one that someone closes as the push lands.
+python3 ../close.py open
+printf '#!/bin/sh\npython3 "%s/../close.py"\n' "$PWD" >"$REMOTE/hooks/post-receive"
+chmod +x "$REMOTE/hooks/post-receive"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr 2>&1" "pull request #1 was closed while mise/upgrade was pushed"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+rm "$REMOTE/hooks/post-receive"
 python3 ../close.py open
 
 # The rest of this test has no main on the remote.
