@@ -2278,6 +2278,9 @@ impl HttpBackend {
         }
 
         if paths.is_empty() {
+            paths = crate::backend::static_helpers::app_bundle_bin_paths(&install_path);
+        }
+        if paths.is_empty() {
             Ok(vec![install_path])
         } else {
             // By name, not in the order the filesystem lists them, so every host
@@ -2612,6 +2615,29 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&launcher).unwrap(),
             "@echo off\r\nnode \"%~dp0tool.js\" %*\r\n"
+        );
+    }
+
+    #[test]
+    fn app_bundles_are_bin_dirs_when_nothing_else_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("1.0.0");
+        let macos = install.join("Demo.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let mut tv = http_test_tv_with_installs("1.0.0", None);
+        tv.install_path = Some(install.clone());
+        tv.install_path_is_exact = true;
+        let raw_opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&raw_opts);
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            [macos]
+        );
+
+        std::fs::create_dir_all(install.join("cli").join("bin")).unwrap();
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            [install.join("cli").join("bin")]
         );
     }
 

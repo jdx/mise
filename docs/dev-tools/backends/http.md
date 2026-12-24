@@ -560,7 +560,8 @@ into `/Applications` or elsewhere on the system, and no installer scripts run.
 - A `.dmg` is mounted and its files are copied into the tool's directory,
   accepting the image's license if it has one. Links to absolute paths at the
   top of the image, such as the `Applications` link to drag an app onto, are
-  left out.
+  left out. If the image holds an app and no `bin` directory or executable at
+  its top, the app's `Contents/MacOS` is put on `PATH`.
 - A `.pkg` is expanded with `pkgutil --expand-full`, so its files are under the
   package's `Payload` directory. Set `bin_path` to the directory that holds the
   executable, such as `Payload`.
