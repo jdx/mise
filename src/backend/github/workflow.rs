@@ -474,7 +474,7 @@ impl Unwrap {
         let zip_based = Path::new(name.as_ref())
             .extension()
             .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
-        let dir = path.with_file_name("unwrapped");
+        let dir = dir_beside(path, "unwrapped");
 
         if let Some((index, inner)) = only_file(&mut zip)?
             && self.takes_out(&inner, named_zip)
@@ -530,8 +530,16 @@ pub(super) fn file_inside(path: &Path) -> Result<Option<PathBuf>> {
     let Some((index, name)) = only_file(&mut zip)? else {
         return Ok(None);
     };
-    let dest = path.with_file_name("attested").join(name);
+    let dest = dir_beside(path, "attested").join(name);
     take_out(path, &mut zip, index, &dest).map(Some)
+}
+
+/// A directory next to `path` that cannot have its name, whatever the artifact is called.
+fn dir_beside(path: &Path, purpose: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(purpose);
+    path.with_file_name(name)
 }
 
 /// `None` for a file that is not a zip.
@@ -654,6 +662,18 @@ mod tests {
         let content = Unwrap::default().artifact(&path).unwrap();
         assert!(content.is_file());
         content.file_name().unwrap().to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn an_artifact_can_have_any_name() {
+        for name in ["attested", "unwrapped"] {
+            assert_eq!(installed(name, &[("tool.tar.gz", b"x")]), "tool.tar.gz");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            zip_at(&path, &[("tool", b"x")]);
+            let inside = file_inside(&path).unwrap().unwrap();
+            assert_eq!(std::fs::read(inside).unwrap(), b"x");
+        }
     }
 
     #[test]
