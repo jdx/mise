@@ -1,6 +1,6 @@
 //! Verified apps and development environments share immutable store objects.
 //! Execution stays separate from cache publication and holds no writer lock.
-use super::super::{gc, install::NixCache, roots};
+use super::super::{gc, roots};
 use eyre::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -17,16 +17,7 @@ pub(super) use lease::Lease;
 pub(super) use lease::Running;
 pub use lease::{close_system_store, reopen_system_store, system_store_closed};
 
-pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
-    let mut cache = None;
-    move |key| {
-        let client = match cache.as_ref() {
-            Some(client) => client,
-            None => cache.insert(NixCache::new().map_err(io::Error::other)?),
-        };
-        client.fetch(key)
-    }
-}
+pub(super) use super::super::install::transport;
 
 /// The host that only reviewed public Go module approvals may reach.
 pub(super) const GO_PROXY_HOST: &str = "proxy.golang.org";
