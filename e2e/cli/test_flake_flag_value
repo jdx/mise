@@ -7,8 +7,8 @@ cat >mise.toml <<'TOML'
 [tasks.hi]
 run = "echo hi"
 TOML
-assert_fail_contains "mise x --flake .#ci -- true" "write --flake=.#ci"
+assert_fail_contains "mise x --flake .#ci -- true" "write --flake='.#ci'"
 assert_fail_contains "mise x --flake $PWD -- true" "write --flake=$PWD"
-assert_fail_contains "mise env --flake .#ci" "write --flake=.#ci"
-assert_fail_contains "mise run --flake .#ci hi" "write --flake=.#ci"
+assert_fail_contains "mise env --flake .#ci" "write --flake='.#ci'"
+assert_fail_contains "mise run --flake .#ci hi" "write --flake='.#ci'"
 assert_contains "mise run hi" "hi"
