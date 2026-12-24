@@ -57,7 +57,7 @@ assert_fail_contains "mise nix eval" "flake.nix uses an input that"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'
-cp -r flake.nix dep '../a {1,2}/'
+cp -R flake.nix dep '../a {1,2}/'
 cd '../a {1,2}' || exit
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_fail_contains "mise nix eval" "nix flake lock '$(pwd -P)'"
