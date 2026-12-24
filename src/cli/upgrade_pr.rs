@@ -2264,7 +2264,12 @@ fn pr_body(
         body,
         "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
-    let _ = writeln!(body, "{updates}{BODY_MARKER}");
+    // Without room for it, closing the pull request turns nothing down.
+    let updates = updates.to_string();
+    if body.len() + updates.len() + BODY_MARKER.len() < BODY_LIMIT {
+        body.push_str(&updates);
+    }
+    let _ = writeln!(body, "{BODY_MARKER}");
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
         let gap = if lock_at == 0 { "" } else { "\n" };
