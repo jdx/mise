@@ -99,12 +99,11 @@ cat >packages/b/mise.lock <<'TOML'
 version = "14.1.1"
 backend = "cargo:ripgrep"
 TOML
-assert_contains "mise install --monorepo --dry-run 2>&1" "ripgrep@14.1.1 (cargo:ripgrep)"
+assert "mise install --monorepo --dry-run 2>&1 | grep -c 'ripgrep@14.1.1'" "2"
 # the lockfile of every project does, so no project differs
 sed -i.bak 's/^lockfile = false/lockfile = true/' mise.toml
 mv packages/b/mise.lock mise.lock
 for dir in . packages/a packages/b; do
-  assert_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "ripgrep@14.1.1"
-  assert_not_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "ripgrep)"
+  assert "cd $dir && mise install --monorepo --dry-run 2>&1 | grep -c 'ripgrep@14.1.1'" "1"
   assert_not_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "comes from"
 done

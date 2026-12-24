@@ -323,7 +323,7 @@ async fn settle_lock_backends(
         let wanted = request.ba();
         let here = lockfile::lockfile_path_for_tool_source(config, request.source())
             .is_some_and(|(path, _)| lockfile::same_file_path(&path, lockfile_path));
-        if wanted.project().is_none() || !here {
+        if !here {
             continue;
         }
         let provides = |ba: &crate::args::BackendArg, tv: &ToolVersion| {
