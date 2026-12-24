@@ -167,9 +167,14 @@ cannot download itself, such as npm packages, are downloaded by their own
 builder and checked against their pinned hash. On Linux that needs the device
 `/dev/net/tun` and the `ip` command of iproute2. Containers often lack both: start
 Docker or Podman with `--device /dev/net/tun` and install the package `iproute2`
-(`iproute` on Fedora). Set
-[`nix.local_builds`](/configuration/settings.html#nix.local_builds) to `false`,
-or pass `--no-build`, to fail instead of building.
+(`iproute` on Fedora). These builders use your proxy variables, such as
+`https_proxy`, but cannot reach a proxy on this machine (`localhost`), so mise
+refuses to start one with such a proxy. It also refuses one that may run Go if
+your Go settings name private modules, for example with `GOPRIVATE`, because the
+builder could send their names to public servers.
+
+Set [`nix.local_builds`](/configuration/settings.html#nix.local_builds) to
+`false`, or pass `--no-build`, to fail instead of building.
 
 After one successful online run, the same command also works with
 `MISE_OFFLINE=1`.
