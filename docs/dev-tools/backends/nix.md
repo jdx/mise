@@ -56,13 +56,15 @@ mise exec nix:tree -- tree --version
 
 ### Versions
 
-A nixpkgs revision has one version of most packages, and each mise release pins
-the revision it uses. `mise ls-remote nix:jq` lists what you can install, which
-is often a single version. Asking for another one fails and names the version
-that is available.
+mise looks the package up in a signed index at `nix.jdx.dev`, which mise updates
+by itself. A package that is not in the index comes from the nixpkgs revision
+built into your mise release, which has one version of most packages.
 
-`"latest"` moves when a newer mise pins a newer revision. To keep the exact
-package, turn on the [lockfile](/dev-tools/mise-lock.html).
+`mise ls-remote nix:jq` lists the versions you can install, often a single one.
+Asking for another one fails and names the version that is available.
+
+`"latest"` follows the index, or your mise release for packages outside it. To
+keep the exact package, turn on the [lockfile](/dev-tools/mise-lock.html).
 
 ### Tools that do not work
 
@@ -110,6 +112,9 @@ review it. Give the directory, which also works without a mise config:
 mise trust .
 ```
 
+In [paranoid mode](/paranoid.html) for `config`, trusting a directory is not
+enough. Add a `mise.toml` to the project and trust that file instead.
+
 ### Add the development shell to your commands
 
 `--flake` adds the flake's development shell to one command, together with the
@@ -147,11 +152,14 @@ Shell activation never loads a flake.
 ```sh
 mise nix build -o result
 mise nix run . -- --help
-mise nix dev -- make test
+mise nix dev --snapshot -- make test
 ```
 
-`mise nix dev` gives the command a read-only checkout, a temporary home and no
-network. Use `mise exec --flake` for everyday work in the project.
+On Linux, `mise nix dev` gives the command a read-only checkout, a temporary
+home and no network. On macOS the command does not see your checkout. With
+`--snapshot`, on either system, it gets a writable copy of the flake's files,
+and its changes are discarded. Use `mise exec --flake` for everyday work in the
+project.
 
 mise downloads what the signed cache has and builds the rest in a sandbox. Set
 [`nix.local_builds`](/configuration/settings.html#nix.local_builds) to `false`,
