@@ -564,7 +564,7 @@ same project.
 
 To update project tools and packages together, use `mise upgrade --deps`.
 Add `--bump` to also update tool requests in `mise.toml`. To put the changes
-in [one GitHub pull request](/dev-tools/mise-lock.html#upgrade-pull-requests)
+in [one GitHub pull request](/dev-tools/upgrade-prs.html#single-pull-request)
 after the project's test task passes:
 
 ```sh
@@ -604,7 +604,10 @@ force-pushes the branch and updates the open pull request or closes it once
 everything its commit changed is already on the base branch, a branch with your
 own commits on it is left alone until you delete it,
 and `--pr-base`, `--pr-title` and `--pr-verify` work the same way. The command
-needs a clean working tree and a GitHub token.
+needs a clean working tree and a GitHub token. For scheduled updates across
+tools and multiple providers, configure
+[`[upgrade_prs]`](/dev-tools/upgrade-prs.html#split-updates-into-groups) with
+`mise upgrade --pr`.
 
 ### Docker images
 
