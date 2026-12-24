@@ -119,7 +119,9 @@ impl GitIgnored {
         // the source paths are in. Asking git to search from `dir` would
         // follow a symlink out of it, and would pass over a repository that
         // cannot be opened to one whose rules may ignore all of it.
-        let claimed = dir.ancestors().find(|dir| dir.join(".git").exists())?;
+        let claimed = dir
+            .ancestors()
+            .find(|dir| marks_a_repository(&dir.join(".git")))?;
         let mut repo = Self::open_at(claimed);
         let root = lexical_normalize(&absolute(root));
         if repo.relative(&root).is_none()
@@ -359,6 +361,16 @@ fn index_path(relative: &Path) -> Option<BString> {
     Some(gix::path::to_unix_separators_on_windows(bytes).into_owned())
 }
 
+/// Whether the `.git` entry at `path` stands for a repository, sound or
+/// damaged, rather than a stray file or directory that git treats as any other.
+fn marks_a_repository(path: &Path) -> bool {
+    if path.is_dir() {
+        path.join("HEAD").symlink_metadata().is_ok()
+    } else {
+        std::fs::read(path).is_ok_and(|content| content.starts_with(b"gitdir:"))
+    }
+}
+
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -519,6 +531,15 @@ mod tests {
             let ignored = GitIgnored::discover_within(&root.join(link), root).unwrap();
             assert!(ignored.is_ignored(&root.join(link).join("debug.log"), false));
         }
+        // A link to a work tree's root is that work tree, as it is to a walk
+        // from outside it.
+        write(&other.path().join(".gitignore"), "*.tmp\n");
+        std::os::unix::fs::symlink(other.path(), root.join("to-root")).unwrap();
+        let file = root.join("to-root/a.tmp");
+        for dir in [root.to_path_buf(), root.join("to-root")] {
+            let ignored = GitIgnored::discover_within(&dir, root).unwrap();
+            assert!(ignored.is_ignored(&file, false));
+        }
     }
 
     #[test]
@@ -595,6 +616,13 @@ mod tests {
         let ignored = GitIgnored::discover(root).unwrap();
         assert!(ignored.is_ignored(&root.join("pkg/out/generated.js"), false));
         assert!(!ignored.is_ignored(&root.join("pkg/src/a.js"), false));
+
+        // Nor does a task below the entry take it for a work tree.
+        fs::create_dir_all(root.join("empty/.git")).unwrap();
+        for dir in ["pkg", "empty"] {
+            let ignored = GitIgnored::discover_within(&root.join(dir), root).unwrap();
+            assert!(ignored.is_ignored(&root.join(dir).join("out/generated.js"), false));
+        }
     }
 
     // APFS refuses file names that are not UTF-8 (EILSEQ), so macOS cannot
