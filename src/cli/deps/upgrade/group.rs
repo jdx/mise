@@ -63,6 +63,10 @@ pub(in crate::cli) struct Package {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     pub breaking: bool,
+    /// `from` and `to` as a reader names them, where those are commits or
+    /// digests (see `PlannedChange::shown`).
+    #[serde(skip)]
+    pub shown: Option<(String, String)>,
 }
 
 /// What a provider's update for a group changes, and the update itself.
@@ -538,6 +542,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 from: Some(change.from),
                 to: Some(change.to),
                 breaking,
+                shown: change.shown,
             })
             .collect::<Vec<_>>()
     };
@@ -601,6 +606,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 from: Some(change.from),
                 to: Some(change.to),
                 breaking: change.breaking,
+                shown: None,
             })
             .collect::<Vec<_>>();
         if packages.is_empty() {
@@ -641,6 +647,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                     from: None,
                     to: None,
                     breaking: false,
+                    shown: None,
                 })
                 .collect()
         }
@@ -714,6 +721,7 @@ async fn plan_bump(
                 from: None,
                 to: None,
                 breaking: false,
+                shown: None,
             }));
         }
     }
@@ -758,6 +766,7 @@ async fn plan_bump(
                 from: Some(change.from.clone()),
                 to: Some(change.to.clone()),
                 breaking: change.breaking,
+                shown: None,
             }));
             upgrades.planned.push(Planned::bump(lock, plan));
         }
@@ -774,6 +783,7 @@ fn whole(provider: &str) -> Package {
         from: None,
         to: None,
         breaking: false,
+        shown: None,
     }
 }
 

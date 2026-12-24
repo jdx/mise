@@ -91,6 +91,14 @@ new versions. It also has a table of the packages whose versions moved in a
 changed `Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod` or JavaScript
 lockfile, so an update that touches only a lockfile still says what it updates.
 
+- An action or image is shown by its version or tag, with the first characters of
+  a digest, not by the commit the file names. The same update in several files is
+  one row.
+- New versions link to where you can read about them: the release on GitHub for an
+  action, the package's page on crates.io, npm, PyPI, RubyGems or pkg.go.dev, and
+  for a tool, its release notes where the backend knows them. A package from
+  another registry or from Git has no link.
+
 Pull requests made with the workflow's own token do not start CI. To have CI
 run on them, store a fine-grained personal access token as a repository secret
 and name it. A GitHub App's installation token expires after an hour, so it

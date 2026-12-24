@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
+use crate::cli::upgrade_pr::links;
 use crate::config::Config;
 use crate::toolset::ToolsetBuilder;
 
@@ -45,7 +46,7 @@ struct Finding {
 fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     static USE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*v?([0-9]+)\b)?"##
+        r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*(v?[0-9][\w.+-]*))?"##
     ).unwrap()
     });
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
@@ -54,19 +55,29 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     if before[1] != after[1] || before[2] != after[2] {
         bail!("{tool} changed an action name in {}", path.display());
     }
+    let is_commit = |reference: &str| reference.len() == 40;
     let major = |m: &regex::Captures<'_>| {
-        m.get(4).map(|c| c.as_str().to_owned()).or_else(|| {
-            let tag = &m[3];
-            if tag.len() == 40 {
-                return None;
-            }
-            let part = tag.trim_start_matches('v').split('.').next()?;
-            part.parse::<u64>().ok().map(|v| v.to_string())
-        })
+        let version = match (m.get(4), is_commit(&m[3])) {
+            (Some(comment), _) => comment.as_str(),
+            // A commit without a version says nothing about breaking changes.
+            (None, true) => return None,
+            (None, false) => &m[3],
+        };
+        let part = version.trim_start_matches('v').split('.').next()?;
+        part.parse::<u64>().ok()
+    };
+    // A commit reads as the version its comment gives.
+    let shown = |m: &regex::Captures<'_>| match (m.get(4), is_commit(&m[3])) {
+        (Some(comment), true) => comment.as_str().to_owned(),
+        (None, true) => m[3][..7].to_owned(),
+        (_, false) => m[3].to_owned(),
     };
     let breaking = major(&before)
         .zip(major(&after))
         .is_some_and(|(a, b)| a != b);
+    let release = (after.get(4).is_some() || !is_commit(&after[3]))
+        .then(|| links::page(links::Source::GitHub, &after[2], &shown(&after)))
+        .flatten();
     Ok(Change {
         path: path.to_owned(),
         name: before[2].to_owned(),
@@ -74,6 +85,8 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
         to: after[3].to_owned(),
         breaking,
         deferred: false,
+        shown: Some((shown(&before), shown(&after))),
+        release,
     })
 }
 
@@ -362,5 +375,20 @@ mod tests {
         .unwrap();
         assert_eq!(change.name, "a/b");
         assert!(change.breaking);
+        assert_eq!(change.shown, Some(("v1.2".into(), "v2.0.0".into())));
+        assert_eq!(
+            change.release.as_deref(),
+            Some("https://github.com/a/b/releases/tag/v2.0.0")
+        );
+        // A commit without a version is shown by its start.
+        let change = changed(
+            "arbitre",
+            path,
+            "      - uses: a/b@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "      - uses: a/b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v2.0.0\n",
+        )
+        .unwrap();
+        assert!(!change.breaking);
+        assert_eq!(change.shown, Some(("aaaaaaa".into(), "v2.0.0".into())));
     }
 }

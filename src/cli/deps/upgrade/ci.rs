@@ -20,6 +20,10 @@ struct Change {
     to: String,
     breaking: bool,
     deferred: bool,
+    #[serde(skip)]
+    shown: Option<(String, String)>,
+    #[serde(skip)]
+    release: Option<String>,
 }
 
 #[derive(Default)]
@@ -173,6 +177,8 @@ impl Change {
             name: self.name,
             from: self.from,
             to: self.to,
+            shown: self.shown,
+            release: self.release,
         }
     }
 }
