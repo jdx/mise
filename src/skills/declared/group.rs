@@ -290,7 +290,10 @@ impl Declaration {
 /// known. A skill declared on its own wins over one of a group, and a group of
 /// a file that ranks higher over a later one. With `by_project` each project of
 /// a monorepo has its own names. With `strict`, two groups of one file that
-/// hold the same name are an error, and without it each gives its skill.
+/// hold the same name are an error, and without it each gives its skill. So does
+/// each where one is of an npm package: what that holds changes without mise, and
+/// must not stop what has nothing to do with it. A sync links the first and says
+/// so.
 pub(super) fn expand(
     config: &Config,
     declarations: Vec<Declaration>,
@@ -303,8 +306,10 @@ pub(super) fn expand(
         .filter(|d| d.is_standalone())
         .map(|d| (d.name.clone(), project(&d.config)))
         .collect();
-    let mut taken: HashSet<(String, Option<PathBuf>)> = HashSet::new();
-    // the group of each file that holds a name, whether or not it gives it
+    // the file whose group gives a name
+    let mut taken: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
+    // the group of a repository that holds a name in each file, whether or not
+    // it gives it
     let mut held: HashMap<(String, PathBuf), String> = HashMap::new();
     let mut expanded = vec![];
     for declaration in declarations {
@@ -327,8 +332,10 @@ pub(super) fn expand(
             if own.contains(&key) {
                 continue;
             }
-            let in_file = (name.clone(), declaration.config.clone());
-            let clash = held.insert(in_file, declaration.name.clone());
+            let clash = pin.as_ref().and_then(|_| {
+                let in_file = (name.clone(), declaration.config.clone());
+                held.insert(in_file, declaration.name.clone())
+            });
             if let Some(group) = &clash
                 && strict
             {
@@ -339,7 +346,10 @@ pub(super) fn expand(
             }
             // not strict, only lock entries are being weighed, and either
             // group of a clashing file may hold one
-            if taken.insert(key) || clash.is_some() {
+            let giver = taken
+                .entry(key)
+                .or_insert_with(|| declaration.config.clone());
+            if *giver == declaration.config || clash.is_some() {
                 found.extend(match &pin {
                     Some(pin) => declaration.member(config, name, pin),
                     None => declaration.package_member(config, name),

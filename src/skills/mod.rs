@@ -85,6 +85,10 @@ impl std::fmt::Display for MissingSkill {
 pub struct DeclaredSkills {
     pub found: Vec<Skill>,
     pub missing: Vec<MissingSkill>,
+    /// Where skills `[skills]` declares are linked from while it cannot be told
+    /// which are there, such as in a package that is not installed now. A path
+    /// is a skill's or a directory of them.
+    pub unknown: Vec<PathBuf>,
 }
 
 impl DeclaredSkills {
@@ -99,6 +103,7 @@ impl DeclaredSkills {
         });
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
+        self.unknown.append(&mut other.unknown);
     }
 
     /// Add mise's own skills, each unless something already has its name:
@@ -625,7 +630,7 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
         if found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &found, &link_roots(), prune)
+        sync_skills(dir, &found, &skills.unknown, &link_roots(), prune)
     }
     .await;
     match result {
@@ -780,10 +785,13 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// it records in [`SYNC_STATE`] beside them and which point into one of
 /// `roots` (see [`link_roots`]), are ever
 /// replaced or, with `prune`, removed; anything else at a skill's name is
-/// left alone.
+/// left alone. A link mise made into one of `unknown` (see
+/// [`DeclaredSkills::unknown`]) is kept, and gives way only to a skill `[skills]`
+/// declares.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
+    unknown: &[PathBuf],
     roots: &[PathBuf],
     prune: bool,
 ) -> Result<SyncReport> {
@@ -817,6 +825,11 @@ pub fn sync_skills(
                 && (before_local.contains(name) || leads_into(link, roots))
         })
     };
+    let is_unknown = |name: &str| {
+        before
+            .get(name)
+            .is_some_and(|target| unknown.iter().any(|at| Path::new(target).starts_with(at)))
+    };
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
@@ -844,6 +857,16 @@ pub fn sync_skills(
         // one kept in `.agents/skills` and linked into other directories, has
         // nothing to link. Replacing a link there would point it at itself.
         if skill.local && is_in_place(&link, &skill.path) {
+            continue;
+        }
+        if !declared::is_declared(skill) && ours(name, &link) && is_unknown(name) {
+            report.skipped.push((
+                name.to_string(),
+                format!(
+                    "keeping the link to {}, which `[skills]` declares and is not available now",
+                    before[*name]
+                ),
+            ));
             continue;
         }
         // Already right, and mise's: a link a person made to the same place
@@ -892,7 +915,7 @@ pub fn sync_skills(
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !wanted.contains_key(name) && ours(name, &entry) {
+            if !wanted.contains_key(name) && ours(name, &entry) && !is_unknown(name) {
                 file::remove_all(&entry)?;
                 current.remove(name);
                 persist(&current, &local)?;
@@ -998,6 +1021,61 @@ fn is_recorded(link: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn sync_skills(
+        dir: &Path,
+        skills: &[Skill],
+        roots: &[PathBuf],
+        prune: bool,
+    ) -> Result<SyncReport> {
+        super::sync_skills(dir, skills, &[], roots, prune)
+    }
+
+    #[test]
+    fn a_link_to_a_skill_that_may_be_there_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let shipped = installs.join("tool/1/skills/web");
+        let unknown = dir.path().join("node_modules/kit/skills");
+        for p in [&shipped, &unknown.join("web"), &unknown.join("gone")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let skill = |name: &str, path: &Path, local: bool| Skill {
+            name: name.into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: path.to_path_buf(),
+            local,
+            dirs: vec![],
+            excluded: vec![],
+        };
+        let target = dir.path().join("skills");
+        let roots = [installs];
+        let packaged = ["web", "gone"].map(|name| skill(name, &unknown.join(name), true));
+        sync_skills(&target, &packaged, &roots, false).unwrap();
+        std::fs::remove_dir_all(dir.path().join("node_modules")).unwrap();
+
+        let tools = [skill("web", &shipped, false)];
+        let held = [unknown.clone()];
+        let report = super::sync_skills(&target, &tools, &held, &roots, true).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.linked.is_empty() && report.pruned.is_empty());
+        assert!(points_at(
+            &target.join("web"),
+            &unknown.join("web").display().to_string()
+        ));
+
+        // what `[skills]` declares by that name has it, and once nothing may be
+        // there any more, so has a tool's
+        let own = dir.path().join("own/web");
+        std::fs::create_dir_all(&own).unwrap();
+        let declared = [skill("web", &own, true)];
+        let report = super::sync_skills(&target, &declared, &held, &roots, true).unwrap();
+        assert_eq!(report.linked, ["web"]);
+        let report = sync_skills(&target, &tools, &roots, true).unwrap();
+        assert_eq!(report.linked, ["web"]);
+        assert_eq!(report.pruned, ["gone"]);
+    }
+
     #[test]
     fn a_missing_declared_skill_keeps_its_name() {
         let skill = |name: &str| Skill {
@@ -1018,10 +1096,12 @@ mod tests {
                 why: "not fetched".into(),
                 from_config: true,
             }],
+            unknown: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
+            unknown: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
     }

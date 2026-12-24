@@ -85,6 +85,11 @@ pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
 
+/// Whether `[skills]` declares a skill, rather than a tool shipping it.
+pub(super) fn is_declared(skill: &Skill) -> bool {
+    skill.local || skill.path.starts_with(store_dir())
+}
+
 /// What a skill linked where it is shows where a fetched one shows its commit.
 const LOCAL_VERSION: &str = "local";
 
@@ -270,14 +275,14 @@ impl Declaration {
 
     /// The directory to link for a skill that is not [remote](Self::is_remote),
     /// or why there is none.
-    fn local_skill(&self) -> std::result::Result<PathBuf, String> {
+    fn local_skill(&self) -> std::result::Result<PathBuf, Unusable> {
         let dir = match self.local_dir() {
             Some(dir) => dir,
             None => self.packaged_dir()?,
         };
         match local_problem(&dir) {
             None => Ok(dir),
-            Some(why) => Err(why),
+            Some(problem) => Err(problem),
         }
     }
 
@@ -1265,13 +1270,18 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     dirs,
                     excluded: vec![],
                 }),
-                Err(why) => skills.missing.push(MissingSkill {
-                    name: declaration.name,
-                    tool: declaration.decl.source,
-                    version: version.unwrap_or_default(),
-                    why,
-                    from_config: true,
-                }),
+                Err(problem) => {
+                    if problem.unknown {
+                        skills.unknown.extend(declaration.package_paths());
+                    }
+                    skills.missing.push(MissingSkill {
+                        name: declaration.name,
+                        tool: declaration.decl.source,
+                        version: version.unwrap_or_default(),
+                        why: problem.why,
+                        from_config: true,
+                    });
+                }
             }
             continue;
         }
@@ -1462,9 +1472,40 @@ fn ensure_locked(declarations: &[Declaration]) -> Result<()> {
     Ok(())
 }
 
-/// Why the directory a `path:` source names cannot be linked, if it cannot.
-fn local_problem(dir: &Path) -> Option<String> {
-    match source_obstacle(dir) {
+/// Why a local skill cannot be linked.
+struct Unusable {
+    why: String,
+    /// Whether the skill may be there all the same: its package is not
+    /// installed now, or something could not be read.
+    unknown: bool,
+}
+
+impl Unusable {
+    fn absent(why: String) -> Self {
+        Self {
+            why,
+            unknown: false,
+        }
+    }
+
+    fn unknown(why: String) -> Self {
+        Self { why, unknown: true }
+    }
+
+    fn unreadable(path: &Path, err: &std::io::Error) -> Self {
+        Self::unknown(format!("could not read {}: {err}", display_path(path)))
+    }
+}
+
+/// Whether nothing is at a path, as opposed to something that cannot be read.
+fn is_absent(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory)
+}
+
+/// Why the directory of a local skill cannot be linked, if it cannot.
+fn local_problem(dir: &Path) -> Option<Unusable> {
+    let obstacle = match source_obstacle(dir) {
         Some(Obstacle::MiseLink(link)) => Some(format!(
             "{} goes through {}, a link mise made; name the directory it leads to",
             display_path(dir),
@@ -1474,8 +1515,19 @@ fn local_problem(dir: &Path) -> Option<String> {
             "{} goes through too many links; name the directory they lead to",
             display_path(dir)
         )),
-        None => (!dir.join("SKILL.md").is_file())
-            .then(|| format!("{} holds no SKILL.md", display_path(dir))),
+        None => None,
+    };
+    if let Some(why) = obstacle {
+        return Some(Unusable::absent(why));
+    }
+    let skill_md = dir.join("SKILL.md");
+    match std::fs::metadata(&skill_md) {
+        Ok(found) if found.is_file() => None,
+        Err(err) if !is_absent(&err) => Some(Unusable::unreadable(&skill_md, &err)),
+        _ => Some(Unusable::absent(format!(
+            "{} holds no SKILL.md",
+            display_path(dir)
+        ))),
     }
 }
 
@@ -1489,7 +1541,7 @@ fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
         if declaration.is_remote() || declaration.package_members().is_some() {
             continue;
         }
-        let Err(why) = declaration.local_skill() else {
+        let Err(Unusable { why, .. }) = declaration.local_skill() else {
             continue;
         };
         let problem = format!(
