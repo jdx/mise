@@ -33,6 +33,12 @@ assert_contains "mise -C ../project run show" "from=picked"
 assert_contains "mise run -C ../project show" "from=picked"
 assert_contains "mise -C ../project show" "from=picked"
 
+# a `~` that the shell did not expand is a directory name, not the home directory
+cp -R ../project './~'
+echo 'env = ["other"]' >'./~/.miserc.toml'
+printf '[env]\nFROM = "literal"\n' >'./~/mise.other.toml'
+assert "MISE_TRUSTED_CONFIG_PATHS=\"\$PWD/~\" MISE_CD='~' mise env -s bash | grep FROM" "export FROM=literal"
+
 # a task's own `-C` belongs to the task
 cd ../project || exit 1
 assert_contains "mise run show -C ../elsewhere" "from=picked args= -C ../elsewhere"

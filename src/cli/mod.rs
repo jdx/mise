@@ -1069,10 +1069,11 @@ fn init_miserc(args: &[String]) -> Result<()> {
         } else {
             &[]
         };
+    // Taken as written, like the later change of directory: no `~` expansion.
     let cd = cd_flag(args).or_else(|| {
         std::env::var_os("MISE_CD")
             .filter(|cd| !cd.is_empty())
-            .map(crate::file::replace_path)
+            .map(PathBuf::from)
     });
     crate::config::miserc::init(cd.as_deref())
 }
