@@ -77,7 +77,10 @@ impl FlakeArgs {
             None => (word, false),
         };
         let dir = path.strip_prefix("path:").unwrap_or(path);
-        let is_path = named || dir != path || path.starts_with(['.', '/']);
+        let is_path = named
+            || dir != path
+            || path.starts_with('.')
+            || std::path::Path::new(path).is_absolute();
         let flake = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join("flake.nix");
         eyre::ensure!(
             !is_path || !flake.exists(),
