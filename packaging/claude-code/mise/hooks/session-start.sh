@@ -7,5 +7,6 @@ set -eu
 
 # SessionStart also fires on resume, /clear and compaction.
 if ! grep -qs '^# mise plugin for Claude Code' "$CLAUDE_ENV_FILE"; then
-	cat "$(dirname "$0")/env.sh" >>"$CLAUDE_ENV_FILE"
+	# start on a new line, in case another hook did not end its last one
+	{ echo && cat "$(dirname "$0")/env.sh"; } >>"$CLAUDE_ENV_FILE"
 fi

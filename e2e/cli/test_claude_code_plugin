@@ -26,12 +26,13 @@ PROBE = "sub"
 EOT
 
 # SessionStart adds the plugin's lines to CLAUDE_ENV_FILE once, however often it
-# fires, and keeps what other hooks wrote. Without the variable it does nothing.
+# fires, and keeps what other hooks wrote, here with no newline at the end.
+# Without the variable it does nothing.
 hook="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$plugins/mise/hooks/hooks.json")"
 export CLAUDE_PLUGIN_ROOT="$plugins/mise"
 assert "env -u CLAUDE_ENV_FILE sh -c '$hook'" ""
 export CLAUDE_ENV_FILE="$PWD/claude env.sh"
-echo "export OTHER=kept" >"$CLAUDE_ENV_FILE"
+printf 'export OTHER=kept' >"$CLAUDE_ENV_FILE"
 sh -c "$hook"
 sh -c "$hook"
 assert "grep -c '^# mise plugin for Claude Code' '$CLAUDE_ENV_FILE'" "1"
