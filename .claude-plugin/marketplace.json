@@ -1,0 +1,19 @@
+{
+  "name": "mise",
+  "description": "The mise plugin for Claude Code",
+  "owner": {
+    "name": "jdx",
+    "url": "https://github.com/jdx"
+  },
+  "plugins": [
+    {
+      "name": "mise",
+      "description": "Gives Claude Code's Bash commands a project's mise tools and environment variables, and points Claude at the skill in the installed mise",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/jdx/mise.git",
+        "path": "packaging/claude-code/mise"
+      }
+    }
+  ]
+}

@@ -54,6 +54,26 @@ Claude Code does not update plugins from this marketplace by itself unless you
 turn on auto-update for it in `/plugin`. `claude plugin update mise@mise`
 updates it by hand.
 
+### Use the plugin in cloud sessions {#claude-code-cloud}
+
+[Cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web) load
+plugins from your claude.ai account, not from your machine or from a
+marketplace in the repository's `.claude/settings.json`:
+
+1. On [claude.ai](https://claude.ai/customize/plugins), add `jdx/mise` as a
+   marketplace, then add the `mise` plugin from it. The address above does not
+   work here: claude.ai takes a repository, and `mise.jdx.dev` is not one of the
+   domains a cloud environment allows by default.
+2. In the cloud environment's setup script, install mise:
+
+   ```sh
+   npm install -g mise
+   ```
+
+3. Start a new session, and ask Claude to run `mise trust` if the project's
+   config [needs trust](/security.html#configuration-trust). Until then,
+   commands such as `node` can fail with a trust error.
+
 ### Set up the hook by hand {#claude-code-hook}
 
 Claude Code sources the file named by `$CLAUDE_ENV_FILE` before each Bash
