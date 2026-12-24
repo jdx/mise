@@ -13,9 +13,9 @@ use semver::Version;
 
 use super::{ProjectLock, group::planning_env};
 use crate::audit::{self, Advisory, OsvPackage};
-use crate::backend::npm_package_is_public;
+use crate::backend::{go_private_modules, npm_package_is_public};
 use crate::cli::upgrade_pr::links::Source;
-use crate::cli::upgrade_pr::lock_changes::public_packages;
+use crate::cli::upgrade_pr::lock_changes::{all_packages, public_packages};
 use crate::config::Settings;
 
 /// The most advisories a pull request lists.
@@ -40,19 +40,27 @@ type Locked = (OsvPackage, String);
 /// registries, whose names OSV can be asked about.
 async fn locked(path: &Path, contents: &str) -> Result<BTreeSet<(String, String, &'static str)>> {
     let packages = public_packages(path, contents)?;
-    let is_npm = packages.iter().any(|(_, _, source)| *source == Source::Npm);
-    let env = match is_npm {
+    let has = |wanted| packages.iter().any(|(_, _, source)| *source == wanted);
+    let env = match has(Source::Npm) || has(Source::Go) {
         true => planning_env().await?,
         false => Default::default(),
     };
-    let private = private_modules();
+    // Without an answer from Go, any module could be private.
+    let private = match has(Source::Go) {
+        true => go_private_modules(&env.0).await,
+        false => None,
+    };
+    let is_private = |module: &str| {
+        let patterns = private.as_deref();
+        patterns.is_none_or(|patterns| is_private_module(module, patterns))
+    };
     let mut locked = BTreeSet::new();
     for (name, version, source) in packages {
         let ecosystem = match source {
             Source::CratesIo => "crates.io",
             Source::PyPi => "PyPI",
             Source::RubyGems => "RubyGems",
-            Source::Go if !is_private_module(&name, &private) => "Go",
+            Source::Go if !is_private(&name) => "Go",
             Source::Npm => {
                 let root = path.parent().unwrap_or(Path::new("."));
                 if !npm_package_is_public(&env.0, &env.1, root, &name).await? {
@@ -67,17 +75,8 @@ async fn locked(path: &Path, contents: &str) -> Result<BTreeSet<(String, String,
     Ok(locked)
 }
 
-/// The modules Go is told are private, as it matches them: a glob for the
-/// first elements of a module's path.
-fn private_modules() -> Vec<String> {
-    let private = std::env::var("GOPRIVATE").unwrap_or_default();
-    let patterns = private.split(',').map(str::trim);
-    patterns
-        .filter(|pattern| !pattern.is_empty())
-        .map(|pattern| pattern.trim_end_matches('/').to_string())
-        .collect()
-}
-
+/// Whether one of `patterns` matches `module`, as Go does it: each is a glob for
+/// the first elements of a module's path.
 fn is_private_module(module: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
         let elements = pattern.split('/').count();
@@ -116,7 +115,13 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     }
     let old = locked(path, before).await?;
     let new = locked(path, after).await?;
-    let gone = old.difference(&new).cloned().collect_vec();
+    // One that now comes from elsewhere is still there.
+    let all = all_packages(path, after)?;
+    let gone = old
+        .difference(&new)
+        .filter(|(name, version, _)| !all.contains(&(name.clone(), version.clone())))
+        .cloned()
+        .collect_vec();
     if gone.is_empty() {
         return Ok(vec![]);
     }
@@ -197,9 +202,14 @@ impl ProjectLock {
         let known = details(&ids).await?;
         let mut fixes = Fixes::new();
         for ((package, version), ids) in locked.iter().zip(&ids) {
-            let advisories = ids.iter().filter_map(|id| known.get(id));
-            let fixed = advisories.map(|advisory| advisory.fixed_versions(package));
-            if let Some(fix) = first_fix(version, fixed) {
+            let advisories = ids.iter().filter_map(|id| known.get(id)).collect_vec();
+            let fix_after = |version: &Version| {
+                let advisories = advisories.iter();
+                advisories
+                    .filter_map(|a| a.fix_after(package, version))
+                    .max()
+            };
+            if let Some(fix) = first_fix(version, fix_after) {
                 debug!("{} {fix} fixes an advisory for {version}", package.name);
                 fixes.entry(package.name.clone()).or_default().insert(fix);
             }
@@ -230,17 +240,14 @@ impl ProjectLock {
 }
 
 /// The first release after `version` with every fix there is for it, given the
-/// releases each advisory for it names. An advisory names one for each release
-/// line it was fixed in.
-fn first_fix(version: &str, fixed: impl Iterator<Item = Vec<String>>) -> Option<Version> {
-    let version = Version::parse(version).ok()?;
-    fixed
-        .filter_map(|versions| {
-            let versions = versions.iter().filter_map(|v| Version::parse(v).ok());
-            versions.filter(|fix| *fix > version).min()
-        })
-        .max()
-        .map(plain)
+/// release that fixes a version, if one does. That release can need another.
+fn first_fix(version: &str, fix_after: impl Fn(&Version) -> Option<Version>) -> Option<Version> {
+    let version = plain(Version::parse(version).ok()?);
+    let mut fix = version.clone();
+    while let Some(next) = fix_after(&fix).filter(|next| *next > fix) {
+        fix = next;
+    }
+    (fix != version).then_some(fix)
 }
 
 /// `version` without its build metadata, which advisories leave out.
@@ -255,20 +262,32 @@ mod tests {
 
     #[test]
     fn the_first_fix_covers_every_advisory() {
-        let fix = |version: &str, fixed: &[&[&str]]| {
-            let fixed = fixed
-                .iter()
-                .map(|versions| versions.iter().map(|v| v.to_string()).collect());
-            first_fix(version, fixed).map(|fix| fix.to_string())
+        // Each advisory affects the versions from one to another, which fixes it.
+        let fix = |version: &str, advisories: &[(&str, &str)]| {
+            let fix_after = |version: &Version| {
+                let ranges = advisories.iter().map(|(from, to)| {
+                    let parse = |v: &str| Version::parse(v).unwrap();
+                    (parse(from), parse(to))
+                });
+                let mut inside = ranges.filter(|(from, to)| from <= version && version < to);
+                inside.next().map(|(_, to)| to)
+            };
+            first_fix(version, fix_after).map(|fix| fix.to_string())
         };
-        // Of the release lines a fix is in, the next one counts.
-        let lines: &[&str] = &["1.2.4", "2.0.1", "0.9.9"];
-        assert_eq!(fix("1.2.3", &[lines]).as_deref(), Some("1.2.4"));
-        assert_eq!(fix("1.2.3", &[lines, &["1.3.0"]]).as_deref(), Some("1.3.0"));
-        // One without a fix takes nothing from the others.
-        assert_eq!(fix("1.2.3", &[lines, &[]]).as_deref(), Some("1.2.4"));
-        assert_eq!(fix("3.0.0", &[lines]), None);
-        assert_eq!(fix("not semver", &[lines]), None);
+        let first = ("1.0.0", "1.2.4");
+        assert_eq!(fix("1.2.3", &[first]).as_deref(), Some("1.2.4"));
+        // One that is fixed later, or only starts with the first fix.
+        assert_eq!(
+            fix("1.2.3", &[first, ("1.1.0", "1.3.0")]).as_deref(),
+            Some("1.3.0")
+        );
+        assert_eq!(
+            fix("1.2.3", &[first, ("1.2.4", "1.2.6")]).as_deref(),
+            Some("1.2.6")
+        );
+        assert_eq!(fix("1.2.4", &[first]), None);
+        assert_eq!(fix("1.2.3+build", &[first]).as_deref(), Some("1.2.4"));
+        assert_eq!(fix("not semver", &[first]), None);
     }
 
     #[test]

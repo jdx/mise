@@ -190,6 +190,22 @@ pub(in crate::cli) fn public_packages(path: &Path, contents: &str) -> Result<Vec
         .collect())
 }
 
+/// Every package the lockfile at `path` holds and each version of it, wherever
+/// it came from.
+pub(in crate::cli) fn all_packages(
+    path: &Path,
+    contents: &str,
+) -> Result<BTreeSet<(String, String)>> {
+    let packages = packages(file_name(path), contents)?.into_iter();
+    Ok(packages
+        .flat_map(|(name, versions)| {
+            versions
+                .into_keys()
+                .map(move |version| (name.clone(), version))
+        })
+        .collect())
+}
+
 /// A package's name, a version of it and the registry it came from.
 type PublicPackage = (String, String, Source);
 
@@ -254,17 +270,21 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
 /// The `name (version)` lines of each `specs:` block. Deeper lines are a
 /// gem's requirements.
 fn gem_packages(contents: &str) -> Vec<Locked> {
-    let (mut revision, mut source) = (None, None);
+    let (mut revision, mut source, mut remotes) = (None, None, 0);
     contents
         .lines()
         .filter_map(|line| {
             // A section starts at the margin, and names its commit or registry.
             if !line.starts_with(' ') {
-                (revision, source) = (None, None);
+                (revision, source, remotes) = (None, None, 0);
             } else if let Some(commit) = line.strip_prefix("  revision: ") {
                 revision = Some(commit);
-            } else if line == "  remote: https://rubygems.org/" {
-                source = Some(Source::RubyGems);
+            } else if let Some(remote) = line.strip_prefix("  remote: ") {
+                // An older Bundler lists several remotes in one section, which
+                // does not say where each gem is from.
+                source =
+                    (remotes == 0 && remote == "https://rubygems.org/").then_some(Source::RubyGems);
+                remotes += 1;
             }
             let line = line.strip_prefix("    ").filter(|l| !l.starts_with(' '))?;
             let (name, version) = line.strip_suffix(')')?.split_once(" (")?;
@@ -553,6 +573,25 @@ mod tests {
         assert!(gems.contains("| `rack` | `3.0.0` | - |"));
         assert!(gems.contains("| `rake` | - | `13.0.0` |"));
         assert!(!gems.contains("webrick"));
+        // Which of several remotes a gem is from is not said.
+        for remotes in [
+            "https://gems.acme.dev/\n  remote: https://rubygems.org/",
+            "https://rubygems.org/\n  remote: https://gems.acme.dev/",
+        ] {
+            let lock = format!("GEM\n  remote: {remotes}\n  specs:\n    rake (13.0.0)\n");
+            assert!(
+                public_packages(Path::new("Gemfile.lock"), &lock)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.0.0)\n";
+        assert_eq!(
+            public_packages(Path::new("Gemfile.lock"), lock)
+                .unwrap()
+                .len(),
+            1
+        );
         let go = table(
             "go.mod",
             "module a\n\nrequire (\n\tx.dev/b v1.0.0 // indirect\n)\n",

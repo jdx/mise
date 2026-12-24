@@ -1747,6 +1747,26 @@ async fn effective_go_routing(
     answer
 }
 
+/// The patterns of the modules that Go, run with `env`, does not ask the public
+/// proxy about. None when it cannot say, or uses another proxy, which can serve
+/// private modules that no pattern names.
+pub async fn private_modules(env: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let routing = effective_go_routing(OsStr::new("go"), env, GO_ENV_DEADLINE).await?;
+    if routing.get("GOPROXY")? != DEFAULT_GOPROXY {
+        return None;
+    }
+    let patterns = ["GOPRIVATE", "GONOPROXY"]
+        .iter()
+        .filter_map(|key| routing.get(*key));
+    Some(
+        patterns
+            .flat_map(|patterns| patterns.split(','))
+            .map(|pattern| pattern.trim().trim_end_matches('/').to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect(),
+    )
+}
+
 /// The [`GO_ROUTING_SETTINGS`] from `go env -json` output, or `None` unless it
 /// names every one of them.
 fn parse_go_routing(json: &str) -> Option<BTreeMap<String, String>> {

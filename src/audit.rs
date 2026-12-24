@@ -666,9 +666,15 @@ pub struct Advisory {
 }
 
 impl Advisory {
-    /// Versions of `package` that fix it. Empty when it names none.
-    pub fn fixed_versions(&self, package: &OsvPackage) -> Vec<String> {
-        self.vuln.fixed_versions(package)
+    /// The release that ends the range of affected versions `version` of
+    /// `package` is in. None when it is in none, or when the advisory names no
+    /// fix for that range.
+    pub fn fix_after(
+        &self,
+        package: &OsvPackage,
+        version: &semver::Version,
+    ) -> Option<semver::Version> {
+        self.vuln.fix_after(package, version)
     }
 
     /// Whether `other` is about the same vulnerability, under any id.
@@ -838,7 +844,57 @@ struct OsvRange {
 
 #[derive(Debug, Deserialize)]
 struct OsvEvent {
+    introduced: Option<String>,
     fixed: Option<String>,
+    last_affected: Option<String>,
+}
+
+impl OsvRange {
+    /// See [`Advisory::fix_after`]. A range with a version that is not semver
+    /// names no fix.
+    fn fix_after(&self, version: &semver::Version) -> Option<semver::Version> {
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Event {
+            Introduced,
+            Fixed,
+            LastAffected,
+        }
+        let parse = |version: &str| match version {
+            "0" => Some(semver::Version::new(0, 0, 0)),
+            version => {
+                let mut version = semver::Version::parse(version).ok()?;
+                // Build metadata does not order releases.
+                version.build = semver::BuildMetadata::EMPTY;
+                Some(version)
+            }
+        };
+        let mut events = vec![];
+        for event in &self.events {
+            for (version, event) in [
+                (&event.introduced, Event::Introduced),
+                (&event.fixed, Event::Fixed),
+                (&event.last_affected, Event::LastAffected),
+            ] {
+                if let Some(version) = version {
+                    events.push((parse(version)?, event));
+                }
+            }
+        }
+        events.sort();
+        let mut affected = false;
+        for (at, event) in events {
+            match event {
+                Event::Introduced if at <= *version || at == semver::Version::new(0, 0, 0) => {
+                    affected = true;
+                }
+                Event::Fixed if at <= *version => affected = false,
+                Event::LastAffected if at < *version => affected = false,
+                Event::Fixed if affected => return Some(at),
+                _ => return None,
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -887,15 +943,29 @@ impl OsvVuln {
     /// The fixed versions the advisory lists for `package`. Fixes in a
     /// `GIT` range are commits, not versions, so those are left out.
     fn fixed_versions(&self, package: &OsvPackage) -> Vec<String> {
+        self.ranges(package)
+            .flat_map(|r| &r.events)
+            .filter_map(|e| e.fixed.clone())
+            .unique()
+            .collect()
+    }
+
+    /// The ranges of versions of `package` it affects.
+    fn ranges(&self, package: &OsvPackage) -> impl Iterator<Item = &OsvRange> {
         self.affected
             .iter()
             .filter(|a| a.package.as_ref().is_some_and(|p| same_package(p, package)))
             .flat_map(|a| &a.ranges)
             .filter(|r| r.r#type != "GIT")
-            .flat_map(|r| &r.events)
-            .filter_map(|e| e.fixed.clone())
-            .unique()
-            .collect()
+    }
+
+    fn fix_after(
+        &self,
+        package: &OsvPackage,
+        version: &semver::Version,
+    ) -> Option<semver::Version> {
+        let ranges = self.ranges(package);
+        ranges.filter_map(|range| range.fix_after(version)).max()
     }
 }
 
@@ -917,6 +987,39 @@ fn same_package(a: &OsvPackage, b: &OsvPackage) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_fix_ends_the_range_the_version_is_in() {
+        let package = OsvPackage::new("npm", "a");
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "X",
+            "affected": [{
+                "package": { "ecosystem": "npm", "name": "a" },
+                "ranges": [
+                    { "type": "GIT", "events": [{ "introduced": "0" }, { "fixed": "abc" }] },
+                    { "type": "SEMVER", "events": [
+                        { "introduced": "0" }, { "fixed": "1.2.4" },
+                        { "introduced": "2.0.0" }, { "fixed": "2.0.1" },
+                        { "introduced": "3.0.0" }, { "last_affected": "3.1.0" },
+                        { "introduced": "4.0.0" },
+                    ] },
+                ],
+            }],
+        }))
+        .unwrap();
+        let fix = |version: &str| {
+            let fix = vuln.fix_after(&package, &semver::Version::parse(version).unwrap());
+            fix.map(|fix| fix.to_string())
+        };
+        assert_eq!(fix("1.2.3").as_deref(), Some("1.2.4"));
+        assert_eq!(fix("2.0.0").as_deref(), Some("2.0.1"));
+        // In no range, or in one without a fix.
+        for version in [
+            "1.2.4", "1.9.0", "2.0.1", "3.0.5", "3.1.0", "3.2.0", "4.5.0",
+        ] {
+            assert_eq!(fix(version), None, "{version}");
+        }
+    }
 
     fn names(queries: &[AdvisoryQuery]) -> Vec<Vec<(String, String)>> {
         queries

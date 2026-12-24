@@ -2272,17 +2272,30 @@ fn pr_body(
     let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
-        for a in advisories {
+        // One package can be in several lockfiles.
+        let rows = advisories.iter().map(|a| {
             let summary = if a.summary.is_empty() {
                 String::new()
             } else {
                 format!(": {}", a.summary.replace('\n', " "))
             };
-            let _ = writeln!(
-                body,
-                "- [{}]({}) in {}@{}{summary}",
+            format!(
+                "- [{}]({}) in {}@{}{summary}\n",
                 a.id, a.url, a.tool, a.version
-            );
+            )
+        });
+        let rows = rows.unique().collect_vec();
+        let limit = body.len() + BODY_LIMIT / 4;
+        let mut written = 0;
+        for row in &rows {
+            if body.len() + row.len() > limit {
+                break;
+            }
+            body.push_str(row);
+            written += 1;
+        }
+        if rows.len() > written {
+            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
         }
     }
     body.push_str("\n### Files\n\n");
@@ -4486,6 +4499,33 @@ mod tests {
             shown: None,
             release: None,
         }
+    }
+
+    #[test]
+    fn many_advisories_leave_room_for_the_rest_of_the_body() {
+        let advisories = (0..300).map(|i| FixedAdvisory {
+            id: format!("GHSA-{}", i / 2),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            summary: "s".repeat(500),
+            url: "https://osv.dev/x".into(),
+        });
+        let body = pr_body(
+            &[],
+            &[],
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.len() < BODY_LIMIT / 3);
+        assert_eq!(body.matches("[GHSA-0]").count(), 1);
+        let listed = body.matches("- [GHSA-").count();
+        assert!(
+            body.contains(&format!("\nAnd {} more.\n", 150 - listed)),
+            "{body}"
+        );
     }
 
     #[test]

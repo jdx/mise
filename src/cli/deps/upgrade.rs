@@ -348,6 +348,9 @@ pub(in crate::cli) struct ProjectLock {
     command: DepsCommand,
 }
 
+/// The packages, or releases of them, that aube takes at any age.
+const AGE_EXCEPTIONS: &str = "AUBE_MINIMUM_RELEASE_AGE_EXCLUDE";
+
 impl ProjectLock {
     /// Refresh only the parts that need to move to satisfy new requirements,
     /// as a bump does. Ordinary lockfile maintenance stays separate.
@@ -453,23 +456,27 @@ impl ProjectLock {
         let root = self.manifest.parent().expect("absolute manifest path");
         let mut cmd = self.command.clone();
         if self.provider == "npm" && self.cutoff.is_some() && !self.fixes.is_empty() {
-            // The variable takes the place of the project's own exceptions.
-            let own = probe(
-                &cmd,
-                env,
-                remove,
-                root,
-                &[
-                    aube::embed::CLI_TRAMPOLINE_ARG,
-                    "config",
-                    "get",
-                    "minimumReleaseAgeExclude",
-                ],
-            )?;
-            let own = String::from_utf8_lossy(&own.stdout);
+            // The variable takes the place of the project's own exceptions,
+            // which it can set too.
+            let set = env.get(AGE_EXCEPTIONS).cloned().or_else(|| {
+                let inherits = !remove.contains(AGE_EXCEPTIONS);
+                std::env::var(AGE_EXCEPTIONS).ok().filter(|_| inherits)
+            });
+            let own = match set.filter(|set| !set.trim().is_empty()) {
+                Some(set) => set,
+                None => {
+                    let args = [
+                        aube::embed::CLI_TRAMPOLINE_ARG,
+                        "config",
+                        "get",
+                        "minimumReleaseAgeExclude",
+                    ];
+                    let own = probe(&cmd, env, remove, root, &args)?;
+                    String::from_utf8_lossy(&own.stdout).into_owned()
+                }
+            };
             let exceptions = self.aube_exceptions(own.trim());
-            cmd.env
-                .insert("AUBE_MINIMUM_RELEASE_AGE_EXCLUDE".into(), exceptions);
+            cmd.env.insert(AGE_EXCEPTIONS.into(), exceptions);
         }
         let query = |dir: &Path, args: &[&str]| -> Result<String> {
             let output = probe(&cmd, env, remove, dir, args)?;

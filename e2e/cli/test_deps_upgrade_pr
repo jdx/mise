@@ -472,3 +472,35 @@ touch "$API_LOG.advisory"
 assert_contains "$crates" "https://github.example/acme/app/pull/"
 assert_contains "git -C $REMOTE show mise/deps-cargo:crates/Cargo.lock" 'version = "1.0.1"'
 assert_contains "grep '\"POST\"' $API_LOG | tail -1" '[RUSTSEC-1](https://osv.dev/vulnerability/RUSTSEC-1) in demo-lib@1.0.0: It is bad'
+
+# Only public packages are looked up, and Go says which modules are private, as
+# its saved settings count too. Without an answer, none is looked up.
+mkdir -p gomod/bin
+cp crates/mise.toml gomod/
+cat >gomod/bin/go <<'SH'
+#!/bin/sh
+case "$*" in
+  "env -json"*)
+    [ ! -e "$(dirname "$0")/fails" ] || exit 1
+    echo '{"GOPROXY":"https://proxy.golang.org,direct","GOPRIVATE":"*.corp.example","GONOPROXY":"*.corp.example"}' ;;
+  *)
+    for arg; do case "$arg" in -modfile=*) mod=${arg#-modfile=} ;; esac; done
+    sed 's/v1.0.0/v1.1.0/' "$mod" >new && cat new >"$mod" && rm new ;;
+esac
+SH
+chmod +x gomod/bin/go
+printf 'module example.com/app\n\nrequire (\n\texample.com/open v1.0.0\n\tgit.corp.example/secret v1.0.0\n)\n' >gomod/go.mod
+touch gomod/go.sum
+git add gomod
+git commit -qm "add go project"
+git push -q "$REMOTE" HEAD:main
+mise trust -q gomod
+asked="grep querybatch $API_LOG | jq -r '.body.queries[] | .package.name + \"@\" + .version' | sort -u"
+: >"$API_LOG"
+echo gomod/bin/fails >>.git/info/exclude
+touch gomod/bin/fails
+assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_empty "$asked"
+rm gomod/bin/fails
+assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "$asked" "example.com/open@1.0.0"
