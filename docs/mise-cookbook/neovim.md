@@ -38,8 +38,14 @@ tools your project installs:
 
 2. Put mise's shims directory on `PATH` so language servers, formatters, and
    Neovim's terminal resolve project-pinned tools. See
-   [Editors and IDEs](/ide-integration.html#neovim) for the `vim.env.PATH`
-   snippet and `MISE_DATA_DIR` note.
+   [Editors and IDEs](/ide-integration.html#neovim) for the Unix `vim.env.PATH`
+   snippet (`~/.local/share/mise/shims` with `:`) and
+   [Windows](/ide-integration.html#windows) for `%LOCALAPPDATA%\mise\shims`
+   (with `;` as the `PATH` separator, or in Lua:
+   `vim.env.PATH = vim.env.LOCALAPPDATA .. "\\mise\\shims;" .. vim.env.PATH`).
+   Shims pick tool versions from the process's working directory, so start
+   Neovim in the project directory or configure your language server's working
+   directory to the project root.
 
 3. For an all-in-one community plugin that wires up language servers and
    formatters from `mise.toml` and runs mise tasks inside Neovim, try

@@ -55,15 +55,18 @@ depends = ["terraform:format-check", "terraform:validate"]
 
 [tasks."terraform:plan"]
 extends = "terraform"
-description = "Create an execution plan in terraform/tfplan"
+description = "Create an execution plan for the active workspace"
 depends = ["terraform:init"]
-run = "terraform plan -out=tfplan"
+run = 'terraform plan -out="tfplan-${TF_WORKSPACE:-default}"'
 
 [tasks."terraform:apply"]
 extends = "terraform"
 description = "Apply the saved execution plan"
-confirm = { message = "Apply terraform/tfplan?", default = "no" }
-run = ["terraform apply tfplan", "rm -f tfplan"]
+confirm = { message = "Apply the saved Terraform plan?", default = "no" }
+run = [
+  'terraform apply "tfplan-${TF_WORKSPACE:-default}"',
+  'rm -f "tfplan-${TF_WORKSPACE:-default}"',
+]
 
 [tasks."terraform:destroy"]
 extends = "terraform"
@@ -77,9 +80,10 @@ Because `sources` and `outputs` resolve relative to each task's `dir`,
 `terraform:init` checks `terraform/**/*.tf` and `terraform/.terraform.lock.hcl`
 against `terraform/.terraform` and skips re-running `terraform init` when
 nothing changed. Pass `mise run --force terraform:init` after upgrading
-providers or changing backend configuration outside `.tf` files. For CI jobs
-that run `terraform validate` without backend credentials, run
-`terraform init -backend=false` in a dedicated CI task.
+providers, after changing backend configuration outside `.tf` files, or if a
+previous `terraform:init` failed partway through and left a partial
+`.terraform` directory. For CI jobs that run `terraform validate` without
+backend credentials, run `terraform init -backend=false` in a dedicated CI task.
 
 Run a check, generate and inspect a plan, then apply that exact plan:
 
@@ -89,14 +93,16 @@ mise run terraform:plan
 mise run terraform:apply
 ```
 
-`terraform:plan` writes `terraform/tfplan`, and `terraform:apply` prompts with
+`terraform:plan` writes `terraform/tfplan-<workspace>` (defaulting to
+`terraform/tfplan-default` when `TF_WORKSPACE` is unset), keeping staging and
+production plans separate. `terraform:apply` prompts with
 [`confirm`](/tasks/task-configuration.html#confirm) (defaulting to `no`),
-applies that exact saved plan so nothing drifts between review and apply, and
-removes `tfplan` once applied. `terraform:destroy` sets
+applies that workspace's saved plan so nothing drifts between review and apply,
+and removes the plan file once applied. `terraform:destroy` sets
 [`interactive = true`](/tasks/task-configuration.html#interactive) so Terraform's
 own confirmation prompt gets the terminal.
 
-Add `terraform/.terraform/` and `terraform/tfplan` to `.gitignore`, because a
+Add `terraform/.terraform/` and `terraform/tfplan-*` to `.gitignore`, because a
 saved plan file can contain sensitive values.
 
 ## Use OpenTofu {#use-opentofu}
@@ -151,7 +157,7 @@ mise -E prod run terraform:plan
 Because `mise.toml` stays loaded underneath the environment file, the same
 `terraform:*` tasks target whichever environment you select.
 
-## Supply credentials and sensitive variables {#credentials-and-secrets}
+## Supply credentials and sensitive variables {#load-credentials-from-a-dotenv-file}
 
 For local development with an untracked dotenv file, load it with
 [`_.file`](/environments/#env-file) and enable `redact = true` so mise masks its

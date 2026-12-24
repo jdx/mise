@@ -33,7 +33,7 @@ directory. Save this script as `~/.config/mise/tasks/scaffold/python`:
 #USAGE flag "--force" help="Replace existing tasks with the same names"
 set -euo pipefail
 
-existing_tasks="$(mise tasks ls --no-global --hidden --name-only 2>/dev/null || true)"
+existing_tasks="$(mise tasks ls --no-global --hidden --name-only | sed 's|^//[^:]*:||; s|^:||')"
 
 add_task() {
   local name="$1"
@@ -54,8 +54,8 @@ mise use "python@${usage_version}" uv@latest ruff@latest
 add_task sync \
   --description "Sync locked dependencies" \
   --sources "pyproject.toml" --sources "uv.lock" \
-  --outputs ".venv" \
-  -- uv sync --locked
+  --outputs ".venv/.synced" \
+  -- sh -c 'uv sync --locked && touch .venv/.synced'
 
 add_task lint \
   --description "Lint with ruff" \
@@ -76,9 +76,13 @@ optional `version` argument (`$usage_version`) and `--force` flag
 (`$usage_force`).
 
 The `add_task` helper checks `mise tasks ls --no-global --hidden --name-only`
-first, so running the script in a repository that already defines `sync`,
-`lint`, or `test` leaves those tasks alone unless you pass `--force` explicitly.
-That avoids relying on `mise tasks add`'s deprecated implicit overwrite.
+(stripping any monorepo path prefix such as `//projects/api:`) before adding
+each task, and stops if `mise tasks ls` fails. Running the script in a
+repository that already defines `sync`, `lint`, or `test` leaves those tasks
+alone unless you pass `--force` explicitly, avoiding `mise tasks add`'s
+deprecated implicit overwrite. `tasks.sync` writes a `.venv/.synced` stamp file
+after `uv sync --locked` succeeds so an empty `.venv` directory does not make
+`sync` appear up to date.
 
 Make the script executable:
 
@@ -109,8 +113,8 @@ uv = "latest"
 [tasks.sync]
 description = "Sync locked dependencies"
 sources = ["pyproject.toml", "uv.lock"]
-outputs = [".venv"]
-run = "uv sync --locked"
+outputs = [".venv/.synced"]
+run = "sh -c 'uv sync --locked && touch .venv/.synced'"
 
 [tasks.lint]
 description = "Lint with ruff"
@@ -144,8 +148,11 @@ sync with one shared set of tasks instead:
 includes = [
   "git::https://github.com/myorg/shared-tasks.git//python?ref=v1.0.0",
   "mise-tasks",
+  ".mise/tasks",
 ]
 ```
 
-Listing `mise-tasks` after the `git::` entry lets a project override any shared
-task locally while inheriting the rest.
+Because `task_config.includes` replaces mise's
+[default task directories](/tasks/task-discovery.html#default-task-directories),
+list any local task directories your repository uses after the `git::` entry so
+existing local tasks stay loaded and can override shared ones.

@@ -29,15 +29,15 @@ CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
 [tasks.configure]
 description = "Configure the CMake build with Ninja"
 sources = ["CMakeLists.txt"]
-outputs = ["build/build.ninja", "build/compile_commands.json"]
-run = "cmake -S . -B build"
+outputs = ["build/CMakeCache.txt"]
+run = "cmake -S . -B build -DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}"
 
 [tasks.build]
 description = "Build the project"
 alias = "b"
 depends = ["configure"]
 sources = ["CMakeLists.txt", "src/**/*"]
-outputs = ["build/app"]
+outputs = ["build/app{% if os() == 'windows' %}.exe{% endif %}"]
 run = "cmake --build build"
 
 [tasks.test]
@@ -53,16 +53,25 @@ run = "cmake --build build --target clean"
 ```
 
 `CMAKE_BUILD_TYPE = { default = "Debug" }` sets a debug build unless the caller
-overrides it, for example with `CMAKE_BUILD_TYPE=Release mise run --force build`.
-When you switch build types often, use separate build directories or
-`CMakePresets.json` instead of reusing `build/`.
+overrides it. Because CMake caches `CMAKE_BUILD_TYPE` in `build/CMakeCache.txt`,
+`tasks.configure` passes <code v-pre>-DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}</code>
+explicitly so reconfiguring updates the cached value:
+
+```sh
+CMAKE_BUILD_TYPE=Release mise run --force configure
+CMAKE_BUILD_TYPE=Release mise run build
+```
+
+When you switch build types often, use separate build directories (such as
+`build/debug` and `build/release`) or `CMakePresets.json` instead of reusing
+`build/`.
 
 Because `configure` and `build` declare
 [`sources` and `outputs`](/tasks/task-configuration.html#sources), mise skips
 reconfiguring when `CMakeLists.txt` has not changed and skips recompiling when
-sources under `src/` are older than `build/app`. For larger projects, expand
-`sources` to cover subdirectories such as `**/CMakeLists.txt`, `cmake/**/*.cmake`,
-and `include/**/*`.
+sources under `src/` are older than the built binary. For larger projects,
+expand `sources` to cover subdirectories such as `**/CMakeLists.txt`,
+`cmake/**/*.cmake`, and `include/**/*`.
 
 For a runnable example, add `CMakeLists.txt` and `src/main.cpp` next to
 `mise.toml`. `cmake_minimum_required` states the oldest CMake the project
@@ -101,10 +110,12 @@ mise run test
 `build/` to `.gitignore`.
 
 On Windows, Ninja picks up the MSVC compiler when run from a Visual Studio
-Developer Command Prompt, or you can drop `CMAKE_GENERATOR = "Ninja"` to use
-CMake's default Visual Studio generator. With multi-configuration generators
-such as Visual Studio or Ninja Multi-Config, pass `--config Debug` (or
-`Release`) to `cmake --build` and `ctest -C Debug`. See
+Developer Command Prompt and writes `build/app.exe` (matching the conditional
+output path above). If you drop `CMAKE_GENERATOR = "Ninja"` to use a
+multi-configuration generator such as Visual Studio or Ninja Multi-Config, pass
+`--config Debug` (or `Release`) to `cmake --build` and `ctest -C Debug`, and
+update `build.outputs` to match that generator's configuration subdirectory
+(such as `build/Debug/app.exe`). See
 [CMake's command-line reference](https://cmake.org/cmake/help/latest/manual/cmake.1.html)
 for generator options.
 
@@ -124,8 +135,13 @@ os = ["linux", "macos"]
 
 [doctor.checks.openssl]
 description = "OpenSSL development headers are discoverable"
-run = "pkg-config --exists openssl"
-hint = "Run `mise bootstrap packages apply` to install the OpenSSL development package."
+run = """
+if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null; then
+  export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
+pkg-config --exists openssl
+"""
+hint = "Run `mise bootstrap packages apply` to install pkg-config and OpenSSL development files."
 os = ["linux", "macos"]
 
 [bootstrap.packages]
@@ -152,4 +168,9 @@ mise bootstrap packages apply
 
 `mise doctor project` checks requirements on demand and does not install
 packages on its own; `mise bootstrap packages apply` installs only the packages
-whose manager applies to the host.
+whose manager applies to the host. On macOS, make sure Homebrew's `bin`
+directory is on `PATH` (for example with `eval "$(/opt/homebrew/bin/brew shellenv)"`
+on Apple Silicon) so `pkg-config` is found, and export
+`PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"` (or
+`OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` for CMake's
+`find_package(OpenSSL)`) because Homebrew's `openssl@3` formula is keg-only.

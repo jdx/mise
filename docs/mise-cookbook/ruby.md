@@ -38,7 +38,7 @@ run = "bin/rails server"
 description = "Run the Rails test suite"
 alias = "t"
 depends = ["install"]
-env = { RAILS_ENV = "test" }
+env = { RAILS_ENV = "test", DATABASE_URL = "${TEST_DATABASE_URL:-postgres://localhost:5432/app_test}" }
 run = "bin/rails test"
 
 [tasks.lint]
@@ -57,7 +57,10 @@ stays declared in one file for teammates and CI. If the app has no
 Under `[env]`, `RAILS_ENV` and `DATABASE_URL` use
 [`default`](/environments/#defaults) so CI or your shell can override them, and
 [`_.file = ".env"`](/environments/#env-file) loads optional local overrides when
-a `.env` file exists (keep `.env` out of version control).
+a `.env` file exists (keep `.env` out of version control). Because Rails reads
+`DATABASE_URL` in the test environment too, `tasks.test` overrides
+`DATABASE_URL` with `TEST_DATABASE_URL` (falling back to `app_test`) so test
+runs never touch `app_development`.
 
 `tasks.install` uses [`skip_if = "bundle check"`](/tasks/task-configuration.html#skip-if),
 so `depends = ["install"]` skips `bundle install` whenever the active Ruby
@@ -79,9 +82,9 @@ source builds and the system libraries they need, see
 ## Manage gems automatically with `[deps.bundler]` {#manage-gems-with-deps-bundler}
 
 The experimental [`[deps.bundler]`](/dev-tools/deps.html) provider replaces the
-manual `install` task. It tracks `Gemfile`, `Gemfile.lock`, optional
-`vendor/bundle/`, and the resolved Ruby version, and runs `bundle install`
-automatically before `mise run` and `mise exec` whenever the bundle is stale:
+manual `install` task and runs `bundle install` automatically before `mise run`
+and `mise exec` whenever gems are out of date. By default it tracks `Gemfile`,
+`Gemfile.lock`, optional `vendor/bundle/`, and the resolved Ruby version:
 
 ```toml [mise.toml]
 [settings]
@@ -101,7 +104,7 @@ run = "bin/rails server"
 [tasks.test]
 description = "Run the Rails test suite"
 alias = "t"
-env = { RAILS_ENV = "test" }
+env = { RAILS_ENV = "test", DATABASE_URL = "${TEST_DATABASE_URL:-postgres://localhost:5432/app_test}" }
 run = "bin/rails test"
 
 [tasks.lint]
@@ -110,9 +113,13 @@ alias = "l"
 run = "bundle exec rubocop"
 ```
 
-Adding `skip_if = "bundle check --dry-run"` lets Bundler itself decide freshness
-even when gems live outside the project directory (for example across Git
-worktrees). Inspect provider freshness or run it manually with:
+Setting [`skip_if`](/dev-tools/deps.html#skip-if) replaces mise's file and
+Ruby-version tracking with Bundler's own check: the exit status of
+`bundle check --dry-run` alone decides freshness, which helps when gems live
+outside the project directory (for example across Git worktrees). Omit `skip_if`
+if you want mise to rerun `bundle install` whenever `Gemfile`, `Gemfile.lock`,
+or the active Ruby version changes. Inspect provider freshness or run it
+manually with:
 
 ```sh
 mise deps install bundler --explain
@@ -133,8 +140,12 @@ experimental = true
 idiomatic_version_file_enable_tools = ["ruby"]
 
 [daemons]
-postgres = "18"
 redis = "8"
+
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+options.database = "app_development"
 
 [tasks.server]
 description = "Start the Rails server with PostgreSQL and Redis"
@@ -147,12 +158,15 @@ run = "bin/rails server"
 description = "Run the Rails test suite with PostgreSQL and Redis"
 alias = "t"
 daemons = ["postgres", "redis"]
-env = { RAILS_ENV = "test" }
+env = { RAILS_ENV = "test", DATABASE_URL = "postgres://${PGUSER:-postgres}@${PGHOST:-127.0.0.1}:${PGPORT:-5432}/app_test" }
 run = "bin/rails test"
 ```
 
 When you run `mise run server` or `mise run test`, mise starts PostgreSQL and
 Redis if they are not already running and waits until both are ready. They stay
 running between task invocations so repeated test runs stay fast; stop them when
-you are done with `mise daemons stop`. Leave out any manual `DATABASE_URL` in
-`[env]` so the `postgres` preset's `DATABASE_URL` reaches Rails.
+you are done with `mise daemons stop`. Leave out any top-level `DATABASE_URL` in
+`[env]` so `tasks.server` receives the `postgres` preset's `DATABASE_URL`
+(`app_development`), while `tasks.test` overrides `DATABASE_URL` to use a
+separate `app_test` database on the same PostgreSQL server (create it once with
+`bin/rails db:prepare` using `RAILS_ENV=test` and that `DATABASE_URL`).

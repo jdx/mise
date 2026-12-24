@@ -12,7 +12,7 @@ your project.
 | -------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | [Tips and tricks](/tips-and-tricks.html)                 | Short recipes for everyday commands, scripts, configuration and the shell prompt             |
 | [Bazel](/mise-cookbook/bazel.html)                       | Bazelisk, buildifier and Bazel tasks, plus direct `.bazelversion` integration                |
-| [C++ and CMake](/mise-cookbook/cpp.html)                 | CMake and Ninja with cached configure, build and test tasks, plus project diagnostics        |
+| [C++ and CMake](/mise-cookbook/cpp.html)                 | CMake and Ninja with cached configure/build tasks, CTest, and project diagnostics            |
 | [Neovim](/mise-cookbook/neovim.html)                     | `mise lsp`, shims on `PATH`, Treesitter script highlighting, and scoped `otter.nvim` LSP     |
 | [Node.js](/mise-cookbook/nodejs.html)                    | npm scripts as tasks, pnpm or aube, and package managers without Corepack                    |
 | [Python](/mise-cookbook/python.html)                     | A cached `requirements.txt` virtualenv, a full uv project with `[deps.uv]`, and uv scripts   |

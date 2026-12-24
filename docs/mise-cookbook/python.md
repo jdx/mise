@@ -54,7 +54,8 @@ run = "ruff check ."
 `_.python.venv` creates the empty `.venv` directory before the task runs. With
 `depends = ["install"]`, running `mise run test` or `mise run app` installs
 missing or updated packages automatically and skips `uv pip install` when
-nothing changed. Pass `mise run --force install` to reinstall from scratch.
+nothing changed. To reinstall every package from scratch, remove `.venv` and run
+`mise run install`, or run `mise exec -- uv pip install --reinstall -r requirements.txt`.
 
 Add `.venv/` to `.gitignore`. See [`_.python.venv`](/lang/python.html#python-venv)
 for its other options.
@@ -81,8 +82,8 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 [tasks.sync]
 description = "Sync locked dependencies"
 sources = ["pyproject.toml", "uv.lock"]
-outputs = [".venv"]
-run = "uv sync --locked"
+outputs = [".venv/.synced"]
+run = "uv sync --locked && touch .venv/.synced"
 
 [tasks.test]
 description = "Run tests"
@@ -104,7 +105,9 @@ run = "uv run --locked ruff format ."
 
 `UV_PYTHON` with `tools = true` resolves after mise loads Python, so `uv sync`
 and `uv run` use the interpreter mise installed rather than downloading a
-separate copy.
+separate copy. `tasks.sync` tracks `.venv/.synced` instead of `.venv` itself so
+an empty `.venv` created by `python.uv_venv_auto = "create|source"` does not
+make `sync` appear up to date.
 
 For a brand-new repository without `uv.lock` yet, run `mise install` and then
 `mise exec -- uv sync` once to generate `uv.lock` and `.venv`. mise discovers
@@ -144,6 +147,7 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 
 [deps.uv]
 auto = true
+run = "uv sync --locked"
 
 [tasks.test]
 description = "Run tests"
@@ -160,7 +164,12 @@ description = "Format with ruff"
 run = "uv run --locked ruff format ."
 ```
 
-Check provider status or run a manual sync with:
+Setting `run = "uv sync --locked"` prevents the automatic provider from
+rewriting a stale `uv.lock` before `--locked` tasks run. On a fresh clone with
+no `.venv` yet, run `mise deps install uv` once before `mise exec -- python` so
+`python.uv_venv_auto = "source"` sees and activates `.venv` on the first
+command (`uv run --locked ...` tasks already run inside `.venv`). Check provider
+status or run a manual sync with:
 
 ```sh
 mise deps install uv --explain
