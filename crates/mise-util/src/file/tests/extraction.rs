@@ -1719,3 +1719,45 @@ fn test_resolve_in_archive() {
     assert_eq!(resolve("a", "../../c"), None);
     assert_eq!(resolve("a", "/c"), None);
 }
+
+#[test]
+fn test_macos_package_formats() -> Result<()> {
+    for (name, format) in [
+        ("tool-macos.dmg", ExtractionFormat::Dmg),
+        ("Tool.PKG", ExtractionFormat::Pkg),
+    ] {
+        assert_eq!(ExtractionFormat::from_file_name(name), format);
+        assert!(format.is_archive());
+        assert!(format.is_macos_package());
+        // Neither is inspected, so a lone `.app` is never stripped away.
+        assert!(!should_strip_components(Path::new(name), format)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_extract_archive_refuses_macos_packages_it_cannot_unpack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    for format in [ExtractionFormat::Dmg, ExtractionFormat::Pkg] {
+        let archive = tmp.path().join(format!("tool.{format}"));
+        let strip = ExtractOptions {
+            strip_components: 1,
+            ..Default::default()
+        };
+        let err = extract_archive(&archive, &dest, format, &strip).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("strip_components is not supported for .{format} files")
+        );
+        if cfg!(not(target_os = "macos")) {
+            let err =
+                extract_archive(&archive, &dest, format, &ExtractOptions::default()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("a .{format} file can only be unpacked on macOS")
+            );
+        }
+    }
+    assert!(!dest.exists());
+}

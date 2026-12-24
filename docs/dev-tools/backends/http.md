@@ -552,6 +552,34 @@ When neither `strip_components` nor `bin_path` is set, mise removes one level by
 itself if the archive holds a single top-level directory and no files, as
 ripgrep's archives do (`ripgrep-14.1.1-x86_64-unknown-linux-musl/rg`).
 
+### macOS disk images and installer packages {#dmg-pkg}
+
+On macOS, mise unpacks a `.dmg` or `.pkg` like an archive. Nothing is installed
+into `/Applications` or elsewhere on the system, and no installer scripts run.
+
+- A `.dmg` is mounted and its files are copied into the tool's directory,
+  accepting the image's license if it has one. Links to absolute paths at the
+  top of the image, such as the `Applications` link to drag an app onto, are
+  left out.
+- A `.pkg` is expanded with `pkgutil --expand-full`, so its files are under the
+  package's `Payload` directory. Set `bin_path` to the directory that holds the
+  executable, such as `Payload`.
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+platforms.macos-arm64.url = "https://example.com/releases/my-tool-1.0.0.pkg"
+platforms.macos-arm64.bin_path = "Payload"
+```
+
+`strip_components` does not apply to either format. Installing one on Linux or
+Windows fails. To keep the downloaded file as it is, for example to run the
+installer yourself in a `postinstall` script, set `format = "raw"`.
+
+The `github`, `gitlab`, `forgejo`, `s3` and `aqua` backends unpack these the same
+way. Automatic asset selection never picks a `.dmg` or `.pkg`, so name one with
+`asset_pattern`.
+
 ### Windows Installer packages {#msi}
 
 Some tools ship for Windows only as an `.msi` package. mise unpacks one like an

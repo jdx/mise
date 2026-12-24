@@ -409,7 +409,8 @@ pub(super) fn extract_archive_into(
         file::un_dmg(archive, extract_dir, pr)?;
     } else {
         let format = ExtractionFormat::detect(archive, filename)?;
-        if format == ExtractionFormat::Raw {
+        // A `.pkg` is not unpacked here: the installer runs the file itself.
+        if format == ExtractionFormat::Raw || format == ExtractionFormat::Pkg {
             // A direct pkg download may have an opaque URL path while the response's
             // Content-Disposition and the cask artifact supply its real name. Stage
             // XAR installers under the declared artifact name; other raw downloads

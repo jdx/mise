@@ -3435,6 +3435,12 @@ pub enum ExtractionFormat {
     /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
     #[strum(serialize = "msi")]
     Msi,
+    /// A macOS disk image, unpacked as what the mounted volume holds.
+    #[strum(serialize = "dmg")]
+    Dmg,
+    /// A macOS installer package, expanded without installing it.
+    #[strum(serialize = "pkg")]
+    Pkg,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -3509,6 +3515,12 @@ impl ExtractionFormat {
                     | ExtractionFormat::Rar
                     | ExtractionFormat::Msi
             )
+            || self.is_macos_package()
+    }
+
+    /// A format only macOS's own tools can unpack.
+    pub fn is_macos_package(&self) -> bool {
+        matches!(self, ExtractionFormat::Dmg | ExtractionFormat::Pkg)
     }
 
     pub fn is_tar_archive(&self) -> bool {
@@ -3579,6 +3591,9 @@ pub fn extract_archive(
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
         ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            unpack_macos_package(archive, dest, format, opts)
+        }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3590,6 +3605,51 @@ pub fn extract_archive(
         }
         ExtractionFormat::Rar => bail!("rar format not supported"),
     }
+}
+
+/// Unpacks a `.dmg` or `.pkg` into `dest`, which may already hold files.
+fn unpack_macos_package(
+    archive: &Path,
+    dest: &Path,
+    format: ExtractionFormat,
+    opts: &ExtractOptions,
+) -> Result<()> {
+    if opts.strip_components > 0 {
+        bail!("strip_components is not supported for .{format} files");
+    }
+    if !cfg!(target_os = "macos") {
+        bail!("a .{format} file can only be unpacked on macOS");
+    }
+    if let Some(pr) = opts.pr {
+        pr.set_message(format!(
+            "extract {}",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    if format == ExtractionFormat::Dmg {
+        create_dir_all(dest)?;
+        // The link to drag an app onto, `Applications -> /Applications`, and its
+        // like are part of the window the image opens, not of the tool.
+        return un_dmg_detaching_with(
+            archive,
+            dest,
+            opts.pr,
+            diskutil_replaces_hdiutil_detach(),
+            true,
+        );
+    }
+    // `pkgutil` creates its destination and refuses one that exists.
+    if !dest.exists() {
+        return un_pkg(archive, dest);
+    }
+    if fs::read_dir(dest)?.next().is_none() {
+        fs::remove_dir(dest)?;
+        return un_pkg(archive, dest);
+    }
+    let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
+    let expanded = tmp.path().join("pkg");
+    un_pkg(archive, &expanded)?;
+    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None)
 }
 
 pub fn untar(
@@ -4155,6 +4215,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
         ExtractionFormat::Msi => bail!("msi format not supported"),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => bail!("{format} is not a tar archive"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -4426,10 +4487,37 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+fn copy_dmg_volume(
+    volume: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    skip_absolute_links: bool,
+) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
     let progress = pr.map(|pr| (pr, "from disk image"));
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
+    let links = if skip_absolute_links {
+        absolute_root_links(volume)?
+    } else {
+        vec![]
+    };
+    let mut skip = DMG_VOLUME_METADATA.to_vec();
+    skip.extend(links.iter().map(String::as_str));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress)
+}
+
+/// The names of the links at the root of `dir` that point to an absolute path.
+fn absolute_root_links(dir: &Path) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink()
+            && fs::read_link(entry.path())?.has_root()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(target_os = "macos")]
@@ -4543,7 +4631,7 @@ fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
 }
 
 pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
-    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach(), false)
 }
 
 fn un_dmg_detaching_with(
@@ -4551,6 +4639,7 @@ fn un_dmg_detaching_with(
     dest: &Path,
     pr: Option<&dyn SingleReport>,
     use_diskutil: bool,
+    skip_absolute_links: bool,
 ) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
@@ -4587,7 +4676,7 @@ fn un_dmg_detaching_with(
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
+        let copy_result = copy_dmg_volume(tmp.path(), dest, pr, skip_absolute_links);
         let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
@@ -5565,6 +5654,9 @@ pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 /// Determines if strip_components=1 should be applied based on archive structure
 pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Result<bool> {
     let top_level_entries = match format {
+        // A lone directory here is an `.app` bundle or a package component,
+        // which keeps its name.
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => return Ok(false),
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
         ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
@@ -5633,6 +5725,9 @@ pub fn archive_content_files(
         }
         ExtractionFormat::Msi => {
             bail!("content-level SLSA verification does not support msi packages")
+        }
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            bail!("content-level SLSA verification does not support .{format} files")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz

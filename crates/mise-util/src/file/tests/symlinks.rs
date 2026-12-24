@@ -622,7 +622,7 @@ fn test_copy_dmg_volume_preserves_app_directory_xattrs() -> Result<()> {
 
     create_dir_all(app.join("Contents"))?;
     cmd!("/usr/bin/xattr", "-wx", attr, value, &app).run()?;
-    copy_dmg_volume(&volume, &dest, None)?;
+    copy_dmg_volume(&volume, &dest, None, false)?;
 
     // Parallels' preflight fails if the attribute is absent on the staged bundle.
     cmd!("/usr/bin/xattr", "-d", attr, dest.join("Example.app")).run()?;
@@ -647,7 +647,7 @@ fn test_copy_dmg_volume_skips_unreadable_volume_metadata() {
     fs::create_dir(volume.join(".Trashes")).unwrap();
     fs::set_permissions(volume.join(".Trashes"), fs::Permissions::from_mode(0o333)).unwrap();
 
-    let result = copy_dmg_volume(&volume, &dest, None);
+    let result = copy_dmg_volume(&volume, &dest, None, false);
     fs::set_permissions(volume.join(".Trashes"), fs::Permissions::from_mode(0o755)).unwrap();
     result.unwrap();
 
@@ -1216,4 +1216,30 @@ fn test_check_symlink_creation_leaves_no_trace() {
     let probe = link.with_file_name(format!("{prefix}probe-1"));
     restore_symlink(Path::new("target"), &probe).unwrap();
     assert!(!symlink_was_interrupted(&link));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_copy_dmg_volume_can_skip_absolute_root_links() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let volume = tmp.path().join("volume");
+    fs::create_dir_all(volume.join("Example.app/Contents"))?;
+    make_symlink(Path::new("/Applications"), &volume.join("Applications"))?;
+    make_symlink(Path::new("Example.app"), &volume.join("Current.app"))?;
+    make_symlink(
+        Path::new("/usr/lib"),
+        &volume.join("Example.app/Contents/lib"),
+    )?;
+
+    let dest = tmp.path().join("skipped");
+    copy_dmg_volume(&volume, &dest, None, true)?;
+    assert!(fs::symlink_metadata(dest.join("Applications")).is_err());
+    // Only absolute links at the root of the volume are left out.
+    assert!(fs::symlink_metadata(dest.join("Current.app"))?.is_symlink());
+    assert!(fs::symlink_metadata(dest.join("Example.app/Contents/lib"))?.is_symlink());
+
+    let dest = tmp.path().join("kept");
+    copy_dmg_volume(&volume, &dest, None, false)?;
+    assert!(fs::symlink_metadata(dest.join("Applications"))?.is_symlink());
+    Ok(())
 }
