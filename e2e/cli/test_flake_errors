@@ -25,6 +25,8 @@ assert_fail_contains "mise nix run 'nixpkgs#hello; echo extra'" "mise use 'nix:h
 # A nix: tool has no output set, system or selected outputs.
 assert_fail_contains "mise nix run 'nixpkgs#legacyPackages.$system.python3Packages.black^out'" 'mise use nix:python3Packages.black`'
 assert_fail_contains "mise nix build 'nixpkgs#hello^*'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#packages.$system.default'" 'mise use nix:hello`'
+assert_fail_contains "mise nix build 'nixpkgs#default'" 'mise use nix:hello`'
 assert_fail_contains "mise nix build path:nixpkgs" "no directory at nixpkgs"
 assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
 assert_fail_contains "mise nix build './absent:dir#cli'" "no directory at ./absent:dir"

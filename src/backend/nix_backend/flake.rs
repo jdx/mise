@@ -538,8 +538,11 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         .strip_prefix("github:nixos/nixpkgs")
         .or_else(|| lower.strip_prefix("nixpkgs"));
     if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-        let tool = nixpkgs_attribute(output);
-        let tool = if tool.is_empty() { "hello" } else { tool };
+        let tool = match nixpkgs_attribute(output) {
+            // The default package of the nixpkgs flake.
+            "" | "default" => "hello",
+            tool => tool,
+        };
         let tool = quoted(&format!("nix:{tool}"));
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
