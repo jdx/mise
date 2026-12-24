@@ -165,7 +165,7 @@ impl Project {
     }
 
     /// Query a source-relative entry during a walk that does not follow symlinks.
-    fn includes(&self, relative: &Path) -> bool {
+    pub(super) fn includes(&self, relative: &Path) -> bool {
         self.tracked
             .as_ref()
             .is_none_or(|paths| paths.contains(relative))

@@ -1307,7 +1307,10 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                let bodies = repo.close(pull.number).await?;
+                let Some(bodies) = repo.close(pull.number).await? else {
+                    info!("pull request #{} was closed already", pull.number);
+                    return Ok(None);
+                };
                 // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it. So does a
                 // failed look, since a later run only finds open ones.
@@ -1409,11 +1412,9 @@ where
     );
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
+    let open = repo.open_pull(&target.branch, &target.base).await?;
     if opts.rebase.is_none()
-        && repo
-            .open_pull(&target.branch, &target.base)
-            .await?
-            .is_none()
+        && open.is_none()
         && let Some(pull) = updates
             .turned_down(repo, target, &opts.fixup_authors)
             .await?
@@ -1426,8 +1427,8 @@ where
     }
     let body = pr_body(
         &tools,
-        &changes,
-        &lock_changes,
+        &located,
+        (&lock_changes, &start.project.locks),
         &advisories,
         &files,
         opts.command(),
@@ -1645,6 +1646,21 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
+    // Verification can take a while, and someone can close the pull request in
+    // the meantime: that turns its updates down too.
+    if opts.rebase.is_none()
+        && let Some(open) = &open
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .is_none()
+    {
+        info!(
+            "pull request #{} was closed during the run, so nothing was pushed to {}",
+            open.number, target.branch
+        );
+        return Ok(None);
+    }
     if let Some(number) = opts.rebase {
         // The box was checked on this pull request: redo it only while it is
         // still the branch's open one, rather than open another, and replace
@@ -1688,9 +1704,13 @@ where
         }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    let pull = repo
-        .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
-        .await?;
+    let known = opts.rebase.or(open.map(|pull| pull.number));
+    let Some(pull) = repo
+        .open_or_update(target, &title, &body, known, opts.rebase.is_some())
+        .await?
+    else {
+        return Ok(None);
+    };
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
@@ -2195,7 +2215,7 @@ fn cell(text: &str) -> String {
 fn pr_body(
     tools: &[ToolChange],
     changes: &[deps_upgrade::PlannedChange],
-    lock_changes: &[lock_changes::LockChange],
+    (lock_changes, lockfiles): (&[lock_changes::LockChange], &BTreeSet<PathBuf>),
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
@@ -2231,7 +2251,7 @@ fn pr_body(
         body.push_str(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
-        let rows = dependency_rows(changes, lock_changes);
+        let rows = dependency_rows(changes, lock_changes, lockfiles);
         // Half the description at most, so the rest of it fits.
         let limit = body.len() + BODY_LIMIT / 2;
         let mut written = 0;
@@ -2294,6 +2314,7 @@ const ROW_FILES: usize = 3;
 fn dependency_rows(
     changes: &[deps_upgrade::PlannedChange],
     lock_changes: &[lock_changes::LockChange],
+    lockfiles: &BTreeSet<PathBuf>,
 ) -> Vec<String> {
     let mut rows: IndexMap<_, IndexSet<&Path>> = IndexMap::new();
     for change in changes {
@@ -2304,20 +2325,20 @@ fn dependency_rows(
     }
     rows.into_iter()
         .map(|((name, from, to, release), files)| {
-            let releases = lock_changes
+            let releases = files
                 .iter()
-                .filter(|change| {
-                    change.name() == name
-                        && files
-                            .iter()
-                            .any(|file| lock_changes::locks(change.path(), file))
-                })
-                .flat_map(|change| change.to().iter().map(move |v| (v, change.page(v))))
-                // Another release line of the package can move next to it.
-                .filter(|(version, _)| {
-                    let version = semver::Version::parse(version);
-                    let requirement = semver::VersionReq::parse(to);
-                    matches!((requirement, version), (Ok(r), Ok(v)) if r.matches(&v))
+                .filter_map(|file| Some((*file, lock_changes::lock_dir(lockfiles, file)?)))
+                .flat_map(|(file, dir)| {
+                    lock_changes
+                        .iter()
+                        .filter(move |change| {
+                            change.name() == name
+                                && change.path().parent() == Some(dir)
+                                && lock_changes::locks(change.path(), file)
+                        })
+                        .flat_map(|change| change.to().iter().map(move |v| (v, change.page(v))))
+                        // Another release line of the package can move next to it.
+                        .filter(move |(version, _)| lock_changes::allows(file, to, version))
                 })
                 .filter_map(|(version, page)| Some(format!("[{}]({})", cell(version), page?)))
                 .chain(release.map(|url| format!("[{}]({url})", cell(to))))
@@ -2511,6 +2532,8 @@ struct PullCommit {
     sha: String,
     #[serde(default)]
     commit: PullCommitDetails,
+    #[serde(default)]
+    parents: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3219,26 +3242,39 @@ impl GithubRepo {
 
     /// Closes pull request `number`, which has nothing left to update. Its
     /// description no longer names its updates, which would read as someone
-    /// turning them down. Returns the description before and after.
-    async fn close(&self, number: u64) -> Result<(String, String)> {
+    /// turning them down. Returns the description before and after, or none
+    /// when someone closed it first, which does turn them down.
+    async fn close(&self, number: u64) -> Result<Option<(String, String)>> {
         let url = self.url(&format!("pulls/{number}"))?;
         // Read now: another run may have updated it since this one looked. An
         // edit between the two requests is still lost, as GitHub takes no
         // condition on one.
         let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        if pull.state == "closed" {
+            return Ok(None);
+        }
         let before = pull.body.unwrap_or_default();
         let after = closed::without_updates(&before);
         let body = (after != before).then_some(after.as_str());
         self.set_state(number, "closed", body).await?;
-        Ok((before, after))
+        Ok(Some((before, after)))
     }
 
     /// Reopens pull request `number`, and gives it back the description it had
     /// before `close`, unless someone changed it since.
     async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
-        let pull: PullRequest = self.request(Method::GET, url, None).await?;
-        let ours = before != after && pull.body.as_ref() == Some(after);
+        // Opening it again matters more than its description.
+        let ours = before != after
+            && match self.request::<PullRequest>(Method::GET, url, None).await {
+                Ok(pull) => pull.body.as_ref() == Some(after),
+                Err(err) => {
+                    warn!(
+                        "could not read the description of #{number}, leaving it as it is: {err:#}"
+                    );
+                    false
+                }
+            };
         self.set_state(number, "open", ours.then_some(before.as_str()))
             .await
     }
@@ -3262,7 +3298,6 @@ impl GithubRepo {
         Ok(())
     }
 
-    /// Updates the open pull request from `branch` to `base`, or opens one.
     /// Fails when `branch` is already the head of an open pull request
     /// against another base: pushing would change what that one shows.
     async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
@@ -3283,23 +3318,31 @@ impl GithubRepo {
         Ok(())
     }
 
+    /// Updates the target's open pull request, or opens one. None when `known`,
+    /// the one that was open before the push, closed since: it gets no other in
+    /// its place. A `rebase`, which redoes that one, fails then.
     async fn open_or_update(
         &self,
-        branch: &str,
-        base: &str,
+        target: &Target,
         title: &str,
         body: &str,
-        rebase: Option<u64>,
-    ) -> Result<PullRequest> {
+        known: Option<u64>,
+        rebase: bool,
+    ) -> Result<Option<PullRequest>> {
+        let Target { branch, base } = target;
         let existing = self.open_pull(branch, base).await?;
-        // A rebase redoes its own pull request: one that closed since the
-        // push gets no other in its place.
-        if let Some(number) = rebase
+        if let Some(number) = known
             && existing.as_ref().map(|pr| pr.number) != Some(number)
         {
-            bail!(
-                "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+            if rebase {
+                bail!(
+                    "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+                );
+            }
+            info!(
+                "pull request #{number} was closed while {branch} was pushed, so no other was opened"
             );
+            return Ok(None);
         }
         if let Some(existing) = existing {
             // A pull request someone else opened keeps its title and
@@ -3309,7 +3352,7 @@ impl GithubRepo {
                     "pull request #{} was not opened by mise, so its title and description were left as they are",
                     existing.number
                 );
-                return Ok(existing);
+                return Ok(Some(existing));
             }
             info!("updating pull request #{}", existing.number);
             let url = self.url(&format!("pulls/{}", existing.number))?;
@@ -3319,7 +3362,8 @@ impl GithubRepo {
                     url,
                     Some(json!({ "title": title, "body": body })),
                 )
-                .await;
+                .await
+                .map(Some);
         }
         info!("opening a pull request from {branch} to {base}");
         self.request(
@@ -3328,6 +3372,7 @@ impl GithubRepo {
             Some(json!({ "title": title, "body": body, "head": branch, "base": base })),
         )
         .await
+        .map(Some)
     }
 }
 
@@ -4204,7 +4249,7 @@ mod tests {
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
             &[],
-            &[],
+            (&[], &BTreeSet::new()),
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -4404,7 +4449,7 @@ mod tests {
         let body = pr_body(
             &[],
             &changes,
-            &[],
+            (&[], &BTreeSet::new()),
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
@@ -4429,7 +4474,7 @@ mod tests {
             release: links::page(links::Source::GitHub, "actions/cache/save", "v6.0.0"),
             ..planned("actions/cache/save", &commit('1'), &commit('2'))
         });
-        let rows = dependency_rows(&changes, &[]);
+        let rows = dependency_rows(&changes, &[], &BTreeSet::new());
         assert_eq!(
             rows,
             [
@@ -4458,6 +4503,8 @@ mod tests {
         let locked = [
             locked,
             lock_changes::changes(path, &lock("0.9.1"), &lock("0.9.2")).unwrap(),
+            lock_changes::changes(Path::new("other/Cargo.lock"), &lock("0.8.2"), &lock("1.4.0"))
+                .unwrap(),
             lock_changes::changes(
                 Path::new("package-lock.json"),
                 r#"{"lockfileVersion":3,"packages":{}}"#,
@@ -4468,10 +4515,48 @@ mod tests {
         .into_iter()
         .flatten()
         .collect_vec();
-        assert_eq!(locked.len(), 3);
+        assert_eq!(locked.len(), 4);
+        let lockfiles = |files: &[&str]| files.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let all = lockfiles(&[
+            "Cargo.lock",
+            "other/Cargo.lock",
+            "same/Cargo.lock",
+            "package-lock.json",
+        ]);
         assert_eq!(
-            dependency_rows(&[toml], &locked),
+            dependency_rows(&[toml], &locked, &all),
             ["| toml | 0.8 | 1 | [1.1.2](https://crates.io/crates/toml/1.1.2) | `Cargo.toml` |\n"]
         );
+        // The nearest lockfile above a manifest is its own.
+        let release = |file: &str, lockfiles: &BTreeSet<PathBuf>| {
+            let toml = deps_upgrade::PlannedChange {
+                path: file.into(),
+                ..planned("toml", "0.8", "1")
+            };
+            dependency_rows(&[toml], &locked, lockfiles).remove(0)
+        };
+        assert!(release("crates/a/Cargo.toml", &all).contains("| [1.1.2]("));
+        assert!(release("other/a/Cargo.toml", &all).contains("| [1.4.0]("));
+        // One that did not change does not give way to another above it.
+        assert!(release("same/Cargo.toml", &all).contains("| 1 |  |"));
+        // A workspace's member can be beside it.
+        let other = lockfiles(&["other/Cargo.lock"]);
+        assert!(release("sibling/Cargo.toml", &other).contains("| [1.4.0]("));
+        // An npm requirement reads as npm does: a bare version is exact.
+        assert!(!lock_changes::allows(
+            Path::new("package.json"),
+            "1.0.0",
+            "1.5.0"
+        ));
+        assert!(lock_changes::allows(
+            Path::new("package.json"),
+            "^1.0.0 || 2.x",
+            "2.5.0"
+        ));
+        assert!(lock_changes::allows(
+            Path::new("Cargo.toml"),
+            "1.0.0",
+            "1.5.0"
+        ));
     }
 }

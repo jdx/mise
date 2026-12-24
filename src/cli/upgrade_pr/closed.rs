@@ -108,14 +108,20 @@ impl Updates {
 }
 
 /// Whether a pull request for `branch` had mise's commit and its fixups alone.
+/// A merge brings in other commits, whoever made it.
 fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> bool {
     !commits.is_empty()
-        && commits.iter().all(|PullCommit { commit, .. }| {
-            let tree = commit.tree.as_ref().map_or("", |tree| &tree.sha);
-            let author = commit.author.as_ref().map_or("", |author| &author.email);
-            has_trailers(&commit.message, branch, tree)
-                || is_fixup(&commit.message, author, branch, fixup_authors)
-        })
+        && commits.iter().all(
+            |PullCommit {
+                 commit, parents, ..
+             }| {
+                let tree = commit.tree.as_ref().map_or("", |tree| &tree.sha);
+                let author = commit.author.as_ref().map_or("", |author| &author.email);
+                parents.len() <= 1
+                    && (has_trailers(&commit.message, branch, tree)
+                        || is_fixup(&commit.message, author, branch, fixup_authors))
+            },
+        )
 }
 
 /// The hidden line that names the updates, or nothing without any to name.
@@ -222,6 +228,9 @@ mod tests {
         assert!(only_own(&[mise()]));
         assert!(only_own(&[mise(), commit("def", &bot[0], "Relock")]));
         assert!(!only_own(&[mise(), commit("def", "me@example.com", "Fix")]));
+        let mut merge = commit("def", &bot[0], "Merge");
+        merge.parents = serde_json::from_str("[{}, {}]").unwrap();
+        assert!(!only_own(&[mise(), merge]));
         // An amended commit no longer has the tree it names.
         assert!(!only_own(&[commit("def", "me@example.com", own)]));
         assert!(!only_own(&[]));
