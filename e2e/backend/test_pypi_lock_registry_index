@@ -56,6 +56,22 @@ rm -rf mise.lock .mise
 write_config ', registry_index = "default"'
 assert_contains 'mise lock 2>&1' 'leaving the lock entry as it is'
 
+# Without a `registry_url` there is nothing to rank, so `priority` leaves an extra
+# index in place.
+cat >mise.toml <<EOF_CONFIG
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:mise-lock-cli" = { version = "1.0.0", registry_index = "priority" }
+[settings]
+lockfile = true
+minimum_release_age = "0"
+pypi.registry_url = "http://127.0.0.1:$port/private/simple/{}/"
+EOF_CONFIG
+rm -rf mise.lock .mise
+UV_EXTRA_INDEX_URL="http://127.0.0.1:$port/simple/" mise lock
+assert_contains "grep -A3 '^name = \"mise-lock-dep\"' $graph" "registry = \"http://127.0.0.1:$port/simple/\""
+
 # `install_env` cannot loosen the strategy: with `unsafe-best-match` uv would take the
 # newest dependency from either index, but the registry hosts the dependency (at 1.0.0
 # only), so it has to stay the one the registry has even though PyPI has 2.0.0.
@@ -65,3 +81,19 @@ write_config ', registry_index = "priority", install_env = { UV_INDEX_STRATEGY =
 mise lock
 assert_contains "grep -A3 '^name = \"mise-lock-dep\"' $graph" 'version = "1.0.0"'
 assert_contains "grep -A3 '^name = \"mise-lock-dep\"' $graph" "registry = \"http://127.0.0.1:$port/private/simple/\""
+
+# Two spellings of one index are one registry, so a later entry that writes it
+# another way than the first still has its undated release exempted and locked.
+cat >mise.toml <<EOF_SPELLING
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:mise-exposed" = [{ version = "1.0.0", registry_url = "http://127.0.0.1:$port/simple/{}/" }, { version = "0.9.0", registry_url = "http://127.0.0.1:$port/simple/{}" }]
+[settings]
+lockfile = true
+pypi.registry_url = "http://127.0.0.1:$port/empty/{}/json"
+EOF_SPELLING
+mise trust
+rm -rf mise.lock .mise
+assert_not_contains 'mise lock 2>&1' 'dependency graph unavailable'
+assert_contains 'cat mise.lock' 'path = ".mise/locks/pypi-mise-exposed/0.9.0"'

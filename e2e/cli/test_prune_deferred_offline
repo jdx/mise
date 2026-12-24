@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# The deferred removal runs on whatever command comes next, so it must not wait on the
+# network: configured tools that are not installed are not looked up, and since they
+# then have no version, the lockfile is left as it was.
+
+start_http_server --handler - <<'PY'
+import http.server
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open("requests.log", "a") as log:
+            log.write(self.path + "\n")
+        body = b"3.0.0\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+PY
+
+export MISE_FETCH_REMOTE_VERSIONS_CACHE=0
+echo '[tools]
+tiny = "1"' >mise.toml
+assert "mise install tiny@1.0.0"
+assert "mise upgrade tiny"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"
+
+cat >>mise.toml <<EOF
+
+[tools."http:foo"]
+version = "latest"
+url = "http://127.0.0.1:$HTTP_PORT/foo-{{version}}"
+version_list_url = "http://127.0.0.1:$HTTP_PORT/versions"
+EOF
+cat >mise.lock <<'EOF'
+[[tools."http:bar"]]
+version = "1.0.0"
+backend = "http:bar"
+EOF
+cp mise.lock before.lock
+
+# The server does see a lookup of the missing tool.
+assert "mise latest http:foo" "3.0.0"
+assert_contains "cat requests.log" "/versions"
+rm requests.log
+
+jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
+mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
+# A bare `mise version` exits before the cleanup runs.
+assert_succeed "mise -C . version"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"
+assert_fail "test -e requests.log"
+assert_succeed "cmp before.lock mise.lock"

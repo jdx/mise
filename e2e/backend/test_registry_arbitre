@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+
+# jdx/arbitre still holds the 2.x releases it made as jactionlint, signed under
+# that name. The registry entry starts every backend at 3.0.0, so a release-age
+# cutoff that excludes all of 3.x must not send `latest` back to them, where the
+# signer check fails.
+export MISE_EXPERIMENTAL=0
+export MISE_REGISTRY_FLOATING=0
+
+assert_contains "mise ls-remote arbitre" "3.0.0"
+assert_not_contains "mise ls-remote arbitre" "2.7.2"
+assert_fail_contains "mise latest arbitre@2" "none of its backends"
+
+# 3.0.0 was released 2026-12-17, so only 2.x is older than this: no version
+# matches, which `latest` reports by succeeding with no output
+assert_empty "mise latest --minimum-release-age 2026-12-15 arbitre 2>&1"

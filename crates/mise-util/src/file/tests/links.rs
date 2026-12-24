@@ -182,6 +182,7 @@ exec "$hdiutil" detach "$2"
         &dest,
         Some(&report),
         detach != Detach::Hdiutil,
+        false,
     )?;
     // Neither the symlink nor the volume metadata counts toward the bytes.
     assert_eq!(

@@ -352,6 +352,23 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> Result<()> {
     fs::remove_file(path).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
 }
 
+/// Like [`remove_file`], but a file that is not there is not an error.
+///
+/// Only the removal's own result is consulted, so a file another process writes
+/// to the path just afterwards does not turn this into a failure. Windows
+/// denies access to a file that another process is still removing, so that is
+/// retried until the file is gone.
+pub fn remove_file_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
+    let path = path.as_ref();
+    trace!("rm {}", display_path(path));
+    match retry_transient_lock(|| fs::remove_file(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn remove_file_async_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     trace!("rm {}", display_path(path));
@@ -545,17 +562,22 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None, false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
 /// descending into top-level entries of `from` named in `skip_top_level`.
+///
+/// With `contained`, nothing is written through a link found in `to`: a file
+/// replaces it, and a directory fails. Such a link may predate the copy, or be
+/// one `from` holds under a name that differs only in case.
 fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
     progress: Option<(&dyn SingleReport, &str)>,
+    contained: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -588,7 +610,16 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
+        // Parents come before their children, so checking each entry as it
+        // is reached covers every directory on the way to it.
+        let dest_is_link = contained && dest.is_symlink();
         if entry.file_type().is_dir() {
+            if dest_is_link {
+                bail!(
+                    "refusing to write through the link at {}",
+                    display_path(&dest)
+                );
+            }
             create_dir_all(&dest)?;
             #[cfg(target_os = "macos")]
             if preserve_directory_xattrs {
@@ -606,6 +637,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
+            if dest_is_link {
+                fs::remove_file(&dest)?;
+            }
             copy_tree_file(entry.path(), &dest)?;
             if let Some((pr, _)) = progress {
                 pr.inc(entry.metadata()?.len());
@@ -1625,6 +1659,213 @@ pub fn make_symlink(target: &Path, link: &Path) -> Result<(PathBuf, PathBuf)> {
     }
     .wrap_err_with(|| format!("failed to ln -sf {} {}", target.display(), link.display()))?;
     Ok((target.to_path_buf(), link.to_path_buf()))
+}
+
+/// Recreates a symlink the user made, keeping `target` as recorded.
+///
+/// [`make_symlink`] is for mise's own directory links: on Windows it writes a junction, which
+/// can only point at a directory and resolves a relative target against the current directory.
+/// This writes a symbolic link instead. Nothing may exist at `link`.
+#[cfg(unix)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    make_symlink(target, link)?;
+    Ok(())
+}
+
+/// Windows links are typed: a directory link when `target` is a directory now, else a file
+/// link. A caller that may write the target afterwards calls [`retype_symlink`] once it has.
+#[cfg(windows)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    // Windows does not resolve a relative link target written with `/`
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let is_dir = resolve_relative_link_target(link, target.clone()).is_dir();
+    let result = if is_dir {
+        symlink_dir(&target, link)
+    } else {
+        symlink_file(&target, link)
+    };
+    let Err(err) = result else {
+        return Ok(());
+    };
+    let denied = err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
+    // an absolute directory target reads back the same from a junction, which needs no privilege
+    if denied && is_dir && target.is_absolute() && !is_unc_path(&target) {
+        make_symlink(&target, link)?;
+        return Ok(());
+    }
+    let hint = if denied {
+        ". Creating symlinks on Windows requires Developer Mode or an elevated shell"
+    } else {
+        ""
+    };
+    Err(err).wrap_err_with(|| {
+        format!(
+            "failed to link {} to {}{hint}",
+            display_path(link),
+            display_path(&target)
+        )
+    })
+}
+
+/// Puts a link to `target` at `link`, replacing a file or link there. The new link is made
+/// beside `link` first, so a failure to create it leaves what was there, and a process that
+/// stops between removing and renaming leaves a trace: see [`symlink_was_interrupted`].
+pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let before = fs::read_link(link).ok();
+    let staged = unused_staged_symlink_path(link);
+    restore_symlink(target, &staged)?;
+    // only now: an earlier trace must outlast a failure to make this one
+    for earlier in staged_symlinks(link) {
+        if earlier != staged {
+            let _ = remove_symlink_or_junction(&earlier);
+        }
+    }
+    let replaced = (|| {
+        // the path is opened again below: keep a link that has changed since
+        if fs::read_link(link).ok() != before {
+            bail!("link changed while being recreated: {}", display_path(link));
+        }
+        // Windows cannot rename over a directory link, nor a directory link over a file
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let staged_is_dir = fs::symlink_metadata(&staged)?.file_type().is_symlink_dir();
+            if let Ok(meta) = fs::symlink_metadata(link) {
+                if meta.is_symlink() {
+                    remove_symlink_or_junction(link)?;
+                } else if staged_is_dir && meta.is_file() {
+                    remove_file(link)?;
+                }
+            }
+        }
+        rename(&staged, link)
+            .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
+    })();
+    if replaced.is_err() {
+        // put back what was there, so that recovery still finds the prior state; a path left
+        // empty keeps the staged link as the trace
+        let kept = fs::symlink_metadata(link).is_ok()
+            || before
+                .as_deref()
+                .is_some_and(|before| restore_symlink(before, link).is_ok());
+        if kept {
+            remove_staged_symlinks(link);
+        }
+    }
+    replaced
+}
+
+// a hash, not the name itself: a name near the length limit leaves no room to add to it
+fn staged_symlink_prefix(link: &Path) -> String {
+    let name = crate::hash::hash_to_str(&link.file_name());
+    format!(".mise-link-{name}-")
+}
+
+/// Where this process first tries to make the replacement for `link`.
+pub fn staged_symlink_path(link: &Path) -> PathBuf {
+    numbered_staged_symlink_path(link, std::process::id())
+}
+
+fn numbered_staged_symlink_path(link: &Path, number: u32) -> PathBuf {
+    link.with_file_name(format!("{}{number}", staged_symlink_prefix(link)))
+}
+
+fn unused_staged_symlink_path(link: &Path) -> PathBuf {
+    let mut number = std::process::id();
+    loop {
+        let path = numbered_staged_symlink_path(link, number);
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        number = number.wrapping_add(1);
+    }
+}
+
+fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
+    let prefix = staged_symlink_prefix(link);
+    let Some(entries) = link.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Fails when a link to `target` cannot be made at `link`, by making one beside it. For a
+/// caller that has to clear the way first.
+pub fn check_symlink_creation(target: &Path, link: &Path) -> Result<()> {
+    // not a staged name: a probe left behind must not look like an interrupted replacement
+    let prefix = staged_symlink_prefix(link);
+    let probe = link.with_file_name(format!("{prefix}probe-{}", std::process::id()));
+    restore_symlink(target, &probe)?;
+    remove_symlink_or_junction(&probe)?;
+    Ok(())
+}
+
+/// Whether [`replace_symlink`] stopped partway through replacing `link`, which tells a path it
+/// left empty from one that was deleted.
+pub fn symlink_was_interrupted(link: &Path) -> bool {
+    !staged_symlinks(link).is_empty()
+}
+
+/// Removes what an interrupted [`replace_symlink`] left beside `link`.
+pub fn remove_staged_symlinks(link: &Path) {
+    for staged in staged_symlinks(link) {
+        let _ = remove_symlink_or_junction(&staged);
+    }
+}
+
+/// Recreates the link at `link` when its kind no longer suits its target: one written before
+/// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
+/// anything else, a missing target included.
+#[cfg(windows)]
+pub fn retype_symlink(link: &Path) -> Result<()> {
+    if symlink_needs_retype(link) {
+        let target = fs::read_link(link)
+            .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
+        replace_symlink(&target, link)?;
+    } else if symlink_was_interrupted(link) && fs::symlink_metadata(link).is_err() {
+        // an earlier attempt failed, which a later pass must not take for success
+        bail!("link was left missing: {}", display_path(link));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn retype_symlink(_link: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Whether [`retype_symlink`] would recreate `link`.
+#[cfg(windows)]
+pub fn symlink_needs_retype(link: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
+        return false;
+    };
+    if !file_type.is_symlink() {
+        return false;
+    }
+    fs::read_link(link)
+        .and_then(|target| fs::metadata(resolve_relative_link_target(link, target)))
+        .is_ok_and(|meta| meta.is_dir() != file_type.is_symlink_dir())
+}
+
+#[cfg(unix)]
+pub fn symlink_needs_retype(_link: &Path) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -3211,6 +3452,12 @@ pub enum ExtractionFormat {
     /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
     #[strum(serialize = "msi")]
     Msi,
+    /// A macOS disk image, unpacked as what the mounted volume holds.
+    #[strum(serialize = "dmg")]
+    Dmg,
+    /// A macOS installer package, expanded without installing it.
+    #[strum(serialize = "pkg")]
+    Pkg,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -3285,6 +3532,12 @@ impl ExtractionFormat {
                     | ExtractionFormat::Rar
                     | ExtractionFormat::Msi
             )
+            || self.is_macos_package()
+    }
+
+    /// A format only macOS's own tools can unpack.
+    pub fn is_macos_package(&self) -> bool {
+        matches!(self, ExtractionFormat::Dmg | ExtractionFormat::Pkg)
     }
 
     pub fn is_tar_archive(&self) -> bool {
@@ -3355,6 +3608,9 @@ pub fn extract_archive(
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
         ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            unpack_macos_package(archive, dest, format, opts)
+        }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3366,6 +3622,111 @@ pub fn extract_archive(
         }
         ExtractionFormat::Rar => bail!("rar format not supported"),
     }
+}
+
+/// Unpacks a `.dmg` or `.pkg` into `dest`, which may already hold files.
+fn unpack_macos_package(
+    archive: &Path,
+    dest: &Path,
+    format: ExtractionFormat,
+    opts: &ExtractOptions,
+) -> Result<()> {
+    if opts.strip_components > 0 {
+        bail!("strip_components is not supported for .{format} files");
+    }
+    if !cfg!(target_os = "macos") {
+        bail!("a .{format} file can only be unpacked on macOS");
+    }
+    if let Some(pr) = opts.pr {
+        pr.set_message(format!(
+            "extract {}",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    if format == ExtractionFormat::Dmg {
+        create_dir_all(dest)?;
+        un_dmg_detaching_with(
+            archive,
+            dest,
+            opts.pr,
+            diskutil_replaces_hdiutil_detach(),
+            true,
+        )?;
+    } else {
+        unpack_pkg(archive, dest)?;
+    }
+    if !opts.preserve_mtime {
+        reset_dir_mtime_to_now(dest)?;
+    }
+    Ok(())
+}
+
+/// Expands the `.pkg` at `archive` into `dest`, which may already hold files.
+fn unpack_pkg(archive: &Path, dest: &Path) -> Result<()> {
+    // `pkgutil` creates its destination and refuses one that exists.
+    if dest.exists() && fs::read_dir(dest)?.next().is_none() {
+        fs::remove_dir(dest)?;
+    }
+    if !dest.exists() {
+        return un_pkg_within_limit(archive, dest);
+    }
+    let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
+    let expanded = tmp.path().join("pkg");
+    un_pkg_within_limit(archive, &expanded)?;
+    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None, true)
+}
+
+/// [`un_pkg`], stopped once `dest` outgrows what `archive` may unpack to.
+/// `pkgutil` writes the files itself, so they are measured while it runs, and it
+/// may get somewhat past the limit before it is stopped.
+fn un_pkg_within_limit(archive: &Path, dest: &Path) -> Result<()> {
+    let limit = extract_limit(archive)?;
+    debug!(
+        "pkgutil --expand-full {} {}",
+        archive.display(),
+        dest.display()
+    );
+    run_blocking(|| -> Result<()> {
+        let pkgutil = cmd!("pkgutil", "--expand-full", archive, dest).start()?;
+        while pkgutil.try_wait()?.is_none() {
+            let started = std::time::Instant::now();
+            // Files come and go under the walk, so what cannot be read is
+            // left for the check of the finished tree.
+            if regular_file_bytes(WalkDir::new(dest).into_iter()) > limit {
+                pkgutil.kill()?;
+                // Nothing may still be writing when the caller cleans up. The
+                // wait reports the kill as a failure, which the limit explains.
+                let _ = pkgutil.wait();
+                return Err(extract_limit_error(limit).into());
+            }
+            // A big tree takes a while to walk: do not spend the time on that.
+            let pause = (started.elapsed() * 4).max(Duration::from_millis(50));
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    })?;
+    ensure_tree_within_extract_limit(archive, dest, &[])
+}
+
+/// Fails when the files of `tree`, apart from the entries at its root named in
+/// `skip`, take more than `archive` may unpack to. For the formats that mise
+/// cannot meter while they are written.
+fn ensure_tree_within_extract_limit(archive: &Path, tree: &Path, skip: &[&str]) -> Result<()> {
+    let mut limit = ExtractLimit::for_inputs([archive])?;
+    let entries = WalkDir::new(tree).into_iter().filter_entry(|entry| {
+        entry.depth() != 1
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| skip.contains(&name))
+    });
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            limit.take(entry.metadata()?.len())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn untar(
@@ -3931,6 +4292,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
         ExtractionFormat::Msi => bail!("msi format not supported"),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => bail!("{format} is not a tar archive"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -4202,10 +4564,37 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+fn copy_dmg_volume(
+    volume: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    tool_archive: bool,
+) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
     let progress = pr.map(|pr| (pr, "from disk image"));
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
+    let links = if tool_archive {
+        absolute_root_links(volume)?
+    } else {
+        vec![]
+    };
+    let mut skip = DMG_VOLUME_METADATA.to_vec();
+    skip.extend(links.iter().map(String::as_str));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress, tool_archive)
+}
+
+/// The names of the links at the root of `dir` that point to an absolute path.
+fn absolute_root_links(dir: &Path) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink()
+            && fs::read_link(entry.path())?.has_root()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(target_os = "macos")]
@@ -4319,7 +4708,7 @@ fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
 }
 
 pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
-    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach(), false)
 }
 
 fn un_dmg_detaching_with(
@@ -4327,6 +4716,9 @@ fn un_dmg_detaching_with(
     dest: &Path,
     pr: Option<&dyn SingleReport>,
     use_diskutil: bool,
+    // Unpacking a tool: the size limit applies, and the links out of the image
+    // that its window shows, such as `Applications`, stay behind.
+    tool_archive: bool,
 ) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
@@ -4363,7 +4755,13 @@ fn un_dmg_detaching_with(
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
+        let copy_result = if tool_archive {
+            // Before anything is copied out of the image.
+            ensure_tree_within_extract_limit(archive, tmp.path(), DMG_VOLUME_METADATA)
+                .and_then(|()| copy_dmg_volume(tmp.path(), dest, pr, true))
+        } else {
+            copy_dmg_volume(tmp.path(), dest, pr, false)
+        };
         let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
@@ -5341,6 +5739,9 @@ pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 /// Determines if strip_components=1 should be applied based on archive structure
 pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Result<bool> {
     let top_level_entries = match format {
+        // A lone directory here is an `.app` bundle or a package component,
+        // which keeps its name.
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => return Ok(false),
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
         ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
@@ -5409,6 +5810,9 @@ pub fn archive_content_files(
         }
         ExtractionFormat::Msi => {
             bail!("content-level SLSA verification does not support msi packages")
+        }
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            bail!("content-level SLSA verification does not support .{format} files")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz

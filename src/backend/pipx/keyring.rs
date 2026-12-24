@@ -7,6 +7,11 @@ use eyre::Result;
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
+/// Whether `pypi.keyring_provider` asks for passwords from `keyring`.
+pub(super) fn enabled() -> bool {
+    Settings::get().pypi.keyring_provider.as_deref() == Some("subprocess")
+}
+
 /// The URL to request and the headers to send with it. A URL with a username
 /// and no password gets a Basic `Authorization` header from the keyring, and its
 /// userinfo is dropped so the empty password is not sent as well. The keyring is
@@ -15,10 +20,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 pub(super) async fn index_request(registry: &str, url: &str) -> Result<(Url, HeaderMap)> {
     let mut url = Url::parse(url)?;
     let mut headers = crate::http::with_host_auth(&url, &HeaderMap::new())?;
-    if Settings::get().pypi.keyring_provider.as_deref() != Some("subprocess")
-        || url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !enabled() || url.username().is_empty() || url.password().is_some() {
         return Ok((url, headers));
     }
     let username = percent_decode(url.username());

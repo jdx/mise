@@ -175,3 +175,22 @@ EOF
 
 # Command inputs receive the task's sandbox-filtered environment.
 BLOCKED_SECRET=secret mise run sandboxed
+
+# A command input stopped by another task's failure counts as cancelled, not failed.
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[tasks.guarded]
+run = "true"
+sources = ["input.txt"]
+outputs = []
+cache = { enabled = true, command_inputs = ["sleep 10"] }
+
+[tasks.failing]
+run = "sleep 1; false"
+EOF
+
+assert_fail "mise run --report-file report.json failing ::: guarded"
+assert "jq -r '.tasks[] | .name + \" \" + .status' report.json | sort" "failing failed
+guarded cancelled"

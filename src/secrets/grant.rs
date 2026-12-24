@@ -1059,17 +1059,28 @@ impl EnvView {
         task: &Task,
         skip_scripts: bool,
     ) -> Self {
-        let Some(task_cf) = task.cf.as_ref().filter(|_| !task.is_remote()) else {
+        let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
+        if task_cf.is_none() && task.mise_env().is_none() {
             return self.clone();
-        };
-        let overlay = async {
+        }
+        // boxed: a task run's future is close to what a worker's stack holds
+        let overlay = Box::pin(async {
             let (all, own) = ctx.source_toolsets(config, task, task_cf).await?;
             ctx.config_env_for_source(config, task, &all, &own, skip_scripts)
                 .await
-        };
+        });
         match overlay.await {
             Ok(Some(env)) => {
-                let mut view = self.with_config_env(env.values, env.unset);
+                // `mise_env` replaces the invocation's config, so what only that declares
+                // is not set for this task
+                let mut view = match task.mise_env() {
+                    Some(_) => Self {
+                        base: crate::env::PRISTINE_ENV.clone().into_iter().collect(),
+                        ..Self::default()
+                    }
+                    .with_config_env(env.values, env.unset),
+                    None => self.with_config_env(env.values, env.unset),
+                };
                 view.defer_defaults = env.skipped_scripts;
                 view
             }

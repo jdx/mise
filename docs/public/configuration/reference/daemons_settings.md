@@ -9,6 +9,7 @@ Project-wide daemon options.
 
 - `daemons_settings.namespace` (`string`): Fixed pitchfork namespace for this project, replacing the hashed default so other projects can refer to its daemons by qualified ID.
 - `daemons_settings.namespace_per_worktree` (`boolean`): Append a worktree-specific suffix to an explicit namespace when the project root is a linked git worktree. Default: `true`.
+- `daemons_settings.label` (`string`): Project component of this project's proxy hostnames, shared with other projects that set the same label, so their daemons are served as one project. Daemon IDs still use the namespace. Needs pitchfork 2.41.0 or later.
 
 ## Examples
 
@@ -18,4 +19,5 @@ Project-wide daemon options.
 [daemons_settings]
 namespace = "my-app"
 namespace_per_worktree = true
+label = "my-system"
 ```

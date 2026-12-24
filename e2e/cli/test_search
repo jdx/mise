@@ -73,6 +73,15 @@ assert_fail "mise search --match-type equal gorename" "not found in registry"
 assert_contains "mise search npm:typescript-language-server" "npm:typescript-language-server"
 assert_contains "mise search --match-type equal cargo:ripgrep" "cargo:ripgrep"
 assert_contains "mise search --match-type equal gem:rubocop" "gem:rubocop"
+assert "mise search --match-type equal conda:nvtop" "conda:nvtop  Neat Videocard TOP"
+# A mirrored channel is asked itself, since anaconda.org may list what it lacks
+assert "MISE_URL_REPLACEMENTS='{\"https://conda.anaconda.org/conda-forge\":\"https://repo.prefix.dev/conda-forge\"}' mise search --match-type equal conda:nvtop" "conda:nvtop  conda:nvtop"
+# Cached results are not reused once url_replacements sends the search elsewhere
+assert_not_contains "MISE_URL_REPLACEMENTS='{\"https://api.anaconda.org\":\"http://127.0.0.1:9\"}' mise search --match-type equal conda:nvtop 2>&1 || true" "Neat Videocard TOP"
+# anaconda.org leaves conda-forge's python out of its 100 results for that word
+assert_contains "mise search --match-type equal conda:python" "conda:python"
+# A channel anaconda.org does not host is still checked for the exact name
+assert_contains "MISE_CONDA_CHANNEL=https://repo.prefix.dev/conda-forge mise search --match-type equal conda:nvtop" "conda:nvtop"
 assert_contains "mise search --match-type equal dotnet:GitVersion.Tool" "dotnet:GitVersion.Tool"
 
 # Shell completion and offline mode never query package registries
@@ -82,6 +91,52 @@ assert_fail "MISE_OFFLINE=1 mise search --match-type equal npm:typescript-langua
 # --all searches every backend, including every package registry, for an unprefixed query
 assert_contains "mise search --all --match-type equal typescript-language-server" "npm:typescript-language-server"
 assert_contains "mise search --all --match-type equal rubocop" "gem:rubocop"
+assert_contains "mise search --all --match-type equal nvtop" "conda:nvtop"
 assert_contains "mise search --all --match-type equal jq" "aqua:jqlang/jq"
 assert_contains "mise search --all --match-type equal tokei" "cargo:tokei"
 assert_not_contains "mise search --match-type equal tokei" "cargo:tokei"
+
+# When nothing matches, the error says where else to look
+assert_fail "mise search --match-type equal nvtop" "mise search --all nvtop"
+assert_fail "mise search --match-type equal pipx:nosuchpackage" "mise ls-remote pipx:nosuchpackage"
+assert_not_contains "MISE_OFFLINE=1 mise search --match-type equal nvtop 2>&1 || true" "--all"
+
+# [tool_alias] tools are found by name, and replace the registry tool they take over
+cat >mise.toml <<'EOF'
+[tool_alias]
+nvtop = "conda:nvtop[channel=conda-forge]"
+jq = "github:jqlang/jq"
+EOF
+assert "mise search --match-type equal nvtop" "nvtop  Alias for conda:nvtop"
+assert "mise search --match-type equal jq" "jq  Alias for github:jqlang/jq"
+assert_fail "MISE_DISABLE_TOOLS=nvtop mise search --match-type equal nvtop" "not found in registry"
+assert_fail "MISE_DISABLE_BACKENDS=conda mise search --match-type equal nvtop" "not found in registry"
+# An alias that cannot be used does not bring back the registry tool it replaced
+assert "MISE_DISABLE_BACKENDS=github mise search --match-type equal jq" "aqua:jqlang/jq  Command-line JSON processor. https://github.com/jqlang/jq"
+
+# An alias for a registry tool needs one of that tool's backends to be enabled
+cat >mise.toml <<'EOF'
+[tool_alias]
+mytool = "ripgrep"
+EOF
+assert "mise search --match-type equal mytool" "mytool  Alias for ripgrep"
+assert "MISE_DISABLE_BACKENDS=aqua mise search --match-type equal mytool" "mytool  Alias for ripgrep"
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise search --match-type equal mytool" "not found in registry"
+
+# Search agrees with install, which does not follow an alias to another alias
+cat >mise.toml <<'EOF'
+[tool_alias]
+mytool = "ripgrep"
+ripgrep = "conda:ripgrep"
+EOF
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise ls-remote mytool" "none of its backends"
+assert_fail "MISE_DISABLE_BACKENDS=aqua,cargo mise search --match-type equal mytool" "not found in registry"
+
+# Aliases cannot break out of their row
+cat >mise.toml <<'EOF'
+[tool_alias]
+multiline = "conda:a\nfake  row\u001b[31m"
+"bad\nname" = "conda:nvtop"
+EOF
+assert "mise search --match-type equal multiline" "multiline  Alias for conda:a fake row[31m"
+assert_not_contains "mise search --match-type contains bad" "Alias for conda:nvtop"

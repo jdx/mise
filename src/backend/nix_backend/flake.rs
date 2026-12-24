@@ -35,12 +35,13 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure, eyre};
+use crate::file::display_path;
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Command-line selection and the only allowed generated inputs.
@@ -164,14 +165,20 @@ pub async fn resolve(
 fn trust_on_prompt(root: &Path) -> Result<bool> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
-    if Settings::get().paranoid.config() {
+    // Nobody is asked to undo an ignore, as for config, nor when mise acts for
+    // someone other than the user who typed the command.
+    if Settings::get().paranoid.config()
+        || config_file::requires_explicit_trust()
+        || config_file::is_ignored(root)
+    {
         return Ok(false);
     }
     let answer = prompt::confirm_on_terminal(
         format!(
             "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
          development shell in this command's environment. Trust {path}, as `mise trust` \
-         does? That also trusts its mise config files and tasks.",
+         does? That also trusts, now and after they change, its mise config files and \
+         tasks, and the shellHook that --hook runs on this host with your permissions.",
             style::eyellow("mise"),
             path = style::epath(root)
         ),
@@ -184,9 +191,182 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Refuse the flake in `flake_dir` when the user ignored that directory or one
+/// above it in the same project, which reaches up to the Git worktree root.
+/// Trust in the project does not undo that, nor does a trust record below the
+/// ignored directory: `mise exec` writes one for any config it loads there.
+/// `named` is the path the user gave, which `ignored_config_paths` also
+/// matches.
+///
+/// As for config, `ignored_config_paths` is a hard block wherever it matches,
+/// `trusted_config_paths` overrides what `mise trust --ignore` recorded, and
+/// a directory in a linked worktree is ignored when the same one in the main
+/// checkout is, also when that branch does not have it. Only the worktree's
+/// root can be trusted by itself while the main checkout is ignored, and not
+/// against `ignored_config_paths`.
+fn refuse_ignored_flake(named: &Path, root: &Path, flake_dir: &Path) -> Result<()> {
+    let named = as_named(named);
+    let project = flake_dir
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(root);
+    // Every directory is mapped, for a repository cloned inside a worktree.
+    let places: Vec<PathBuf> = std::iter::once(flake_dir.to_path_buf())
+        .chain(named)
+        .chain(flake_dir.ancestors().filter_map(in_main_checkout))
+        .collect();
+    for dir in places.iter().flat_map(|place| place.ancestors()) {
+        ensure!(
+            !config_file::is_ignored_via_setting(dir),
+            "untrusted flake in {}: {} is ignored by the ignored_config_paths setting",
+            display_path(flake_dir),
+            display_path(dir)
+        );
+    }
+    let mut in_project = flake_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(project));
+    // trusted_config_paths overrides an ignore in the checkout it covers, so
+    // the main checkout's trust leaves an ignore in the worktree alone.
+    let here = config_file::is_trusted_via_config_paths(flake_dir);
+    let in_main = here || trusted_by_setting(flake_dir);
+    let ignored = in_project.find_map(|dir| {
+        if !here && config_file::is_canonical_path_persisted_ignored(dir) {
+            return Some(dir.to_path_buf());
+        }
+        in_main_checkout(dir)
+            .filter(|_| !in_main)
+            .filter(|_| dir != project || !config_file::has_own_trust_record(project))
+            .filter(|main| config_file::is_canonical_path_persisted_ignored(main))
+    });
+    match ignored {
+        Some(ignored) => bail!(
+            "untrusted flake in {}: {ignored} is ignored. Review it, then undo that with \
+             `mise trust {ignored}` outside paranoid mode",
+            display_path(flake_dir),
+            ignored = display_path(&ignored)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a trusted `root` below an ignored directory when nothing trusts it
+/// but a CI or a monorepo root on the other side of that directory. An ignored
+/// home directory therefore does not stop a project trusted in it. For a linked
+/// worktree, neither it nor its main checkout may lie below such a directory:
+/// a monorepo root above one does not undo an ignore above the other. Paranoid
+/// mode has no such trust.
+fn refuse_trust_across_ignored(root: &Path) -> Result<()> {
+    let main = crate::git::main_checkout_equivalent;
+    let trusted_itself = |dir: &Path| {
+        config_file::has_own_trust_record(dir)
+            || main(dir).is_some_and(|main| config_file::has_own_trust_record(&main))
+            || config_file::is_trusted_in_worktrees(dir)
+    };
+    if Settings::get().paranoid.config() || trusted_by_setting(root) || trusted_itself(root) {
+        return Ok(());
+    }
+    let mut ignored = None;
+    for place in std::iter::once(root.to_path_buf()).chain(main(root)) {
+        for dir in place.ancestors() {
+            let monorepo = is_real_path(dir) && config_file::has_monorepo_marker(dir);
+            // A directory's own answer comes before the main checkout's.
+            if config_file::is_canonical_path_persisted_ignored(dir) {
+                ignored.get_or_insert_with(|| dir.to_path_buf());
+                break;
+            }
+            if monorepo && config_file::has_own_trust_record(dir) {
+                break;
+            }
+            if let Some(main) = in_main_checkout(dir)
+                .filter(|main| config_file::is_canonical_path_persisted_ignored(main))
+            {
+                ignored.get_or_insert(main);
+                break;
+            }
+            if monorepo && trusted_itself(dir) {
+                break;
+            }
+        }
+    }
+    match ignored {
+        Some(ignored) => bail!(
+            "untrusted flake project at {}: it, or its main checkout, lies in {}, which is \
+             ignored. Review the project, then {}",
+            display_path(root),
+            display_path(&ignored),
+            config_file::project_dir_trust_hint(root)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The path of `dir` in the main checkout of the linked worktree it is in, to
+/// look up ignores by. [crate::git::main_checkout_equivalent] has no answer
+/// where the main checkout has a symlink, so that no trust is borrowed through
+/// it; an ignore still counts there, so the rest is joined by name.
+fn in_main_checkout(dir: &Path) -> Option<PathBuf> {
+    for above in dir.ancestors() {
+        if let Some(main) = crate::git::main_checkout_equivalent(above) {
+            // Collected again, since joining an empty rest adds a slash.
+            return Some(
+                main.join(dir.strip_prefix(above).ok()?)
+                    .components()
+                    .collect(),
+            );
+        }
+        // A repository of its own, as main_checkout_equivalent has it.
+        if above.join(".git").is_dir() {
+            break;
+        }
+    }
+    None
+}
+
+/// Whether `trusted_config_paths` covers `dir`, or the same directory in the
+/// main checkout of a linked worktree, which lends the worktree its trust. If
+/// the main checkout lacks the directory, the nearest one above it counts,
+/// unless a symlink leads there: it would lend the trust of its target.
+fn trusted_by_setting(dir: &Path) -> bool {
+    let main = crate::git::main_checkout_equivalent(dir);
+    let main = main
+        .iter()
+        .flat_map(|main| main.ancestors())
+        .find(|dir| dir.exists())
+        .filter(|dir| is_real_path(dir));
+    std::iter::once(dir)
+        .chain(main)
+        .any(config_file::is_trusted_via_config_paths)
+}
+
+/// Whether `dir` exists and no symlink leads to it. Trust looked up for a path
+/// through a symlink would be that of the target.
+fn is_real_path(dir: &Path) -> bool {
+    dir.canonicalize().is_ok_and(|real| real == dir)
+}
+
+/// The absolute path the user named, with symlinks kept and `..` taken out.
+/// Where leaving out `..` that way leads somewhere else, only the last name is
+/// kept as given, below the directory that really holds it.
+fn as_named(path: &Path) -> Option<PathBuf> {
+    let mut named = PathBuf::new();
+    for part in std::path::absolute(path).ok()?.components() {
+        if part == std::path::Component::ParentDir {
+            named.pop();
+        } else {
+            named.push(part);
+        }
+    }
+    let real = path.canonicalize().ok()?;
+    if named.canonicalize().is_ok_and(|named| named == real) {
+        return Some(named);
+    }
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+}
+
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
 /// can call and the launch defines before it, and the shell's variables that
-/// carry code (see [jdix_core::is_code_bearing]), which only a session
+/// carry code (see [crate::toolset::flake_layer::held_back]), which only a session
 /// that runs the hook applies. Each part is length-prefixed, so moving text
 /// from one into another changes the digest.
 fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> String {
@@ -206,21 +386,25 @@ fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> 
     hex::encode(sha.finalize())
 }
 
-/// The shell's variables that carry code, which a hook approval covers.
+/// The shell's variables that carry code, which apply only with the hook.
 pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    variables
-        .iter()
-        .filter(|(name, _)| jdix_core::is_code_bearing(name))
-        .map(|(name, value)| (name.clone(), value.clone()))
+    crate::toolset::flake_layer::held_back(variables)
+        .into_iter()
+        .map(|name| (name.to_string(), variables[name].clone()))
         .collect()
 }
 
 /// Approve running `hook`, the shell hook of `attribute` in the flake
 /// directory `dir`, on the host with stdenv's `functions` and the shell's
-/// `code` variables: the second trust step, after evaluation. Trusting the
-/// directory covers its sandboxed setup but not this. A recorded approval
-/// covers only this attribute of this flake, with this exact hook, these
-/// functions and these variables: a change to any of them asks again. It is asked only when stdin and stderr are a terminal, showing the
+/// `code` variables. The project is trusted by now: [evaluate_with_trees]
+/// refuses one that is not. Trusting a project trusts its code, now and after
+/// it changes, so that is enough.
+///
+/// In paranoid mode's `config` category trust covers only contents the user
+/// approved, and the hook is not part of any config file they did. There a
+/// second question approves this attribute of this flake with this exact
+/// hook, these functions and these variables: a change to any of them asks
+/// again. It is asked only when stdin and stderr are a terminal, showing the
 /// hook's size and digest: neither a piped stdin, which belongs to the
 /// command, nor the `yes` setting answers it.
 pub fn approve_hook(
@@ -233,6 +417,9 @@ pub fn approve_hook(
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
     use sha2::{Digest, Sha256};
+    if !Settings::get().paranoid.config() {
+        return Ok(());
+    }
     let digest = hook_digest(hook, functions, code);
     let dir = dir.canonicalize()?;
     let mut identity = dir.as_os_str().as_encoded_bytes().to_vec();
@@ -381,7 +568,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "expected a local flake directory with an optional #name"
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
-        let project = project::Project::discover(dir, explicit.is_some(), |root| {
+        let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
+            refuse_ignored_flake(dir, root, flake_dir)?;
             ensure!(
                 config_file::is_project_dir_trusted(&config, root)
                     || (prompt_trust && trust_on_prompt(root)?),
@@ -389,7 +577,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 root.display(),
                 config_file::project_dir_trust_hint(root)
             );
-            Ok(())
+            refuse_trust_across_ignored(root)
         })?;
         let system = system()?;
         let profile = if large_eval {
@@ -524,10 +712,20 @@ mod hook_tests {
 
     #[test]
     fn only_variables_that_carry_code_are_pinned() {
-        let shell = vars(&[("PROMPT_COMMAND", "true"), ("GOROOT", "/go")]);
+        let shell = vars(&[
+            ("PROMPT_COMMAND", "true"),
+            ("GOROOT", "/go"),
+            ("MISE_PARANOID", "0"),
+            // Numbers of the shell: a plain one is data.
+            ("columns", "1+1"),
+            ("seconds", "5"),
+            // Never applied, so not pinned either.
+            ("LINES", "1+1"),
+            ("OPTIND", "1"),
+        ]);
         assert_eq!(
             code_bearing(&shell).keys().collect::<Vec<_>>(),
-            ["PROMPT_COMMAND"]
+            ["MISE_PARANOID", "PROMPT_COMMAND", "columns"]
         );
     }
 }

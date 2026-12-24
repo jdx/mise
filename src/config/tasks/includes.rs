@@ -714,6 +714,8 @@ pub(super) async fn load_tasks_includes(
                 match render_str(&mut tera, dir, &tera_ctx) {
                     Ok(rendered) => {
                         task.dir_rendered = true;
+                        // kept for a `[tasks.<name>]` block that sets `mise_env`
+                        task.set_raw_dir(Some(dir.as_str().into()));
                         rendered
                     }
                     Err(err) => {
@@ -748,11 +750,35 @@ pub(crate) fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> b
 
 pub(super) static SKIP_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
 
+pub(super) static CACHED_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
+
 /// Makes task loading skip, from now on in this process, the includes it would fetch from a
-/// remote source. For a command that promises to read only local files, such as
-/// `mise lock --check`.
+/// remote source. For a command that reads only the project's own files, such as
+/// `mise status`.
 pub fn skip_remote_task_includes() {
     SKIP_REMOTE_TASK_INCLUDES.store(true, Ordering::Relaxed);
+}
+
+/// Makes task loading read, from now on in this process, only the cached copy of each
+/// include it would fetch from a remote source, and skip one that has none. For a command
+/// that makes no network requests but must see the tasks a run would, such as
+/// `mise lock --check`.
+pub fn use_cached_remote_task_includes() {
+    CACHED_REMOTE_TASK_INCLUDES.store(true, Ordering::Relaxed);
+}
+
+/// The cached copy of a remote task include. There is none with `task.remote_no_cache`,
+/// since a run then fetches a fresh one and never reads what an earlier run cached.
+pub(super) fn cached_remote_task_include(include: &str) -> Option<TaskFileArtifact> {
+    if Settings::get().task.remote_no_cache.unwrap_or(false) {
+        return None;
+    }
+    TaskFileProvidersBuilder::new()
+        .with_cache(true)
+        .build()
+        .get_provider(include)?
+        .cached_path(include)
+        .map(TaskFileArtifact::persistent)
 }
 
 /// Includes that are fetched from a remote source instead of read from disk.

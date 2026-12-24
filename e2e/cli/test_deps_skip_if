@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A deps provider's `skip_if` command alone decides whether it is fresh: with no
+# previous state, and however its sources and outputs look. `installed` stands in
+# for packages kept outside the project, such as gems under BUNDLE_PATH.
+
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+auto = true
+sources = ["Gemfile.lock"]
+outputs = ["vendor"]
+env = { STORE = "installed" }
+skip_if = 'echo check >>checks.log && test -f "$STORE"'
+run = 'echo run >>runs.log && mkdir -p vendor && touch "$STORE"'
+EOF
+echo one >Gemfile.lock
+
+# Already installed, but never run here: nothing to do.
+touch installed
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+assert_fail "test -f runs.log"
+assert_contains "mise deps install gems --explain" "Status: fresh (skip_if condition met)"
+assert_contains "mise deps install gems --explain" "Skip if: echo check"
+
+# A changed source and a missing output do not matter while the check passes.
+echo two >Gemfile.lock
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+assert_fail "test -d vendor"
+
+# The packages are removed: the check fails, so the provider runs.
+rm installed
+assert_fail_contains "mise deps install gems --explain" "Status: stale (skip_if condition not met)"
+assert_contains "mise deps --dry-run 2>&1" "Would install: gems (skip_if condition not met)"
+assert_fail "test -f runs.log"
+assert_contains "mise deps 2>&1" "Installed: gems"
+assert "cat runs.log" "run"
+
+# Sources and outputs are now recorded as fresh, and the check still decides.
+rm installed
+assert "mise exec -- echo ok" "ok"
+assert "cat runs.log" $'run\nrun'
+assert "mise exec -- echo ok" "ok"
+assert "cat runs.log" $'run\nrun'
+
+# `--force` runs without checking.
+rm checks.log
+assert_contains "mise deps --force 2>&1" "Installed: gems"
+assert_fail "test -f checks.log"
+
+# The shell prompt does not run the check, so it says nothing about the provider.
+rm installed
+# Without `skip_if`, the changed source and missing output would warn.
+echo three >Gemfile.lock
+rm -rf vendor
+eval "$(mise activate bash)"
+# The first call after activation does nothing: activation already ran the hook.
+_mise_hook_prompt_command || true
+_mise_hook_prompt_command 2>prompt.log || true
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+assert_fail "test -f checks.log"
+mise deactivate
+
+# A check that does not finish says nothing either way, so it is an error.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+skip_if = "sleep 10"
+timeout = "1s"
+run = "touch ran"
+EOF
+assert_fail "mise deps" "deps provider 'gems' skip_if failed"
+assert_fail "test -f ran"
+
+# A shell reports a check ended by Ctrl-C as 130: that is not "stale".
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+skip_if = "exit 130"
+run = "touch ran"
+EOF
+assert_fail "mise deps" "interrupted"
+assert_fail "test -f ran"
+
+# A check is asked after the providers it depends on have run.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.app]
+depends = ["base"]
+dir = "sub"
+skip_if = "test -f built"
+run = "touch built && echo app >>../order.log"
+
+[deps.base]
+skip_if = "test -d sub"
+run = "cp -r template sub && echo base >>order.log"
+EOF
+mkdir template
+assert_contains "mise deps --dry-run 2>&1" "Would install: app (skip_if is checked after its dependencies run)"
+assert_contains "mise deps 2>&1" "Installed: app"
+assert "cat order.log" $'base\napp'
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+# The dependency runs again, and the dependent then finds nothing to do.
+rm -r sub
+touch template/built
+assert_contains "mise deps 2>&1" "Installed: base"
+assert "cat order.log" $'base\napp\nbase'
+
+# `--explain` installs no tools, and says the check may differ without them.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[tools]
+dummy = "1.0.0"
+
+[deps.gems]
+skip_if = "true"
+run = "touch ran"
+EOF
+assert_contains "mise deps install gems --explain 2>&1" "some tools are not installed"
+
+# A task dry run asks the same checks, so it warns too.
+cat >>mise.toml <<'EOF'
+auto = true
+
+[tasks.noop]
+run = "true"
+EOF
+assert_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+# A run that does not select the inactive dependency still asks the dependent.
+cp mise.toml mise.toml.asked
+cat >>mise.toml <<'EOF'
+
+# No package-lock.json here, so npm is inactive.
+[deps.npm]
+
+[deps.gems-blocked]
+auto = true
+depends = ["npm"]
+skip_if = "true"
+run = "true"
+EOF
+sed -i.bak '/^\[deps.gems\]/,/^auto = true/s/^auto = true/auto = false/' mise.toml
+assert_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+# A selected inactive dependency blocks the check, so there is nothing to warn about.
+# BSD sed writes a `\n` in a replacement as `n`, so add lines with awk.
+awk '{ print } $0 == "[deps.npm]" { print "auto = true" }' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+assert_not_contains "mise run --dry-run noop 2>&1" "some tools are not installed"
+cp mise.toml.asked mise.toml
+
+# A check that fails in a preview still gets the warning.
+awk '/^\[/ { gems = ($0 == "[deps.gems]") }
+  gems && $0 == "skip_if = \"true\"" { print "skip_if = \"sleep 10\""; print "timeout = \"1s\""; next }
+  { print }' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+assert_fail_contains "mise deps --dry-run" "some tools are not installed"
+assert_fail_contains "mise run --dry-run noop" "some tools are not installed"
+mv mise.toml.asked mise.toml
+
+# An excluded provider is not explained, so its check does not run.
+assert_fail_contains "mise deps install gems --explain --skip gems" "excluded by --skip"

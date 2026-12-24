@@ -563,10 +563,8 @@ fn source_env(
         base.remove(key);
     }
     base.retain(|k, _| !k.starts_with("__MISE_"));
-    if let Some(path) = base.get_mut(&*env::PATH_KEY) {
-        *path = file::strip_dispatch_dirs_from_path(&file::strip_shims_from_path(path));
-    }
-    // the subproject's own `_.path`, in front, after the shim stripping (it never holds shims)
+    // the subproject's own `_.path`, in front, before the stripping below: command
+    // wrappers declared by that config are among these entries
     if !extra_paths.is_empty() {
         let current = base.get(&*env::PATH_KEY).cloned().unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
@@ -582,6 +580,9 @@ fn source_env(
                 joined.to_string_lossy().to_string(),
             );
         }
+    }
+    if let Some(path) = base.get_mut(&*env::PATH_KEY) {
+        *path = file::strip_dispatch_dirs_from_path(&file::strip_shims_from_path(path));
     }
     base
 }
@@ -1353,6 +1354,16 @@ mod tests {
         );
         let path: Vec<PathBuf> = env::split_paths(&out[&env::PATH_KEY.clone()]).collect();
         assert_eq!(path, [PathBuf::from("/sub/bin"), PathBuf::from("/usr/bin")]);
+    }
+
+    #[test]
+    fn source_env_strips_wrappers_from_extra_paths() {
+        let wrappers = crate::dirs::COMMAND_WRAPPERS.to_path_buf();
+        let paths = [wrappers.clone(), PathBuf::from("helpers")];
+        let out = source_env(EnvMap::new(), EnvMap::new(), &[].into(), &paths);
+        let path: Vec<PathBuf> = env::split_paths(&out[&*env::PATH_KEY]).collect();
+        assert!(!path.contains(&wrappers), "{path:?}");
+        assert!(path.contains(&PathBuf::from("helpers")), "{path:?}");
     }
 
     #[test]

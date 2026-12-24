@@ -1,7 +1,7 @@
 //! Network settings that also depend on the command being run: `--offline`,
 //! prefer-offline commands, and the remote-version lookup budget.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mise_settings::Settings;
@@ -89,8 +89,40 @@ pub fn http_retries(settings: &Settings) -> i64 {
     }
 }
 
-/// Returns true if offline mode is enabled via setting or CLI flag/env var.
+/// While held, mise makes no network requests: [`offline`] is true. The deferred
+/// cleanup holds it, since it runs inside an unrelated command that must not wait on
+/// the network for it.
+///
+/// It leaves [`prefer_offline`] alone. Caches take their lifetime from that and keep
+/// it for the rest of the process, so the command itself would never refresh them.
+pub struct Suspended(());
+
+static SUSPENDED: AtomicUsize = AtomicUsize::new(0);
+
+pub fn suspend() -> Suspended {
+    SUSPENDED.fetch_add(1, Ordering::SeqCst);
+    Suspended(())
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        SUSPENDED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a [`Suspended`] is held. A lookup that offline mode would answer with a guess
+/// fails instead, so that the cleanup keeps what it cannot tell apart.
+pub fn is_suspended() -> bool {
+    SUSPENDED.load(Ordering::SeqCst) > 0
+}
+
+/// Returns true if offline mode is enabled via setting or CLI flag/env var, or while
+/// the network is [`suspend`]ed.
 pub fn offline(settings: &Settings) -> bool {
+    offline_configured(settings) || is_suspended()
+}
+
+fn offline_configured(settings: &Settings) -> bool {
     settings.offline || *crate::env::OFFLINE
 }
 
@@ -98,7 +130,7 @@ pub fn offline(settings: &Settings) -> bool {
 /// because the current command is a "fast" command (hook-env, activate, etc.).
 /// Also returns true if offline mode is enabled (offline implies prefer-offline).
 pub fn prefer_offline(settings: &Settings) -> bool {
-    offline(settings)
+    offline_configured(settings)
         || settings.prefer_offline
         || crate::env::PREFER_OFFLINE.load(Ordering::Relaxed)
 }

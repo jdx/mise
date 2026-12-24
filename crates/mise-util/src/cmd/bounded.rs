@@ -19,7 +19,8 @@ impl CmdLineRunner<'_> {
     /// Return the exit status and bounded output without replaying command output.
     pub async fn output_isolated(mut self, limit: usize) -> Result<std::process::Output> {
         let _read_lock = super::raw_read_lock().await;
-        let timeout = self.timeout.unwrap_or(Duration::from_secs(5));
+        // Set on the runner so it also bounds the wait for a busy executable.
+        let timeout = *self.timeout.get_or_insert(Duration::from_secs(5));
         self.kill_on_drop = true;
         // Through the runner, which applies them at spawn over any set earlier.
         self.stdio.stdin = Some(Stdio::null());
@@ -30,16 +31,27 @@ impl CmdLineRunner<'_> {
             self.cmd.env(TASK_PGID_MANAGED_ENV, "1");
             self.cmd.process_group(0);
         }
-        let mut child = self.spawn_async_with_etxtbsy_retry().await?;
+        // Time spent waiting to spawn is time the command does not get.
+        let started = Instant::now();
+        let mut child = self.spawn_async_with_etxtbsy_retry().await.map_err(|err| {
+            // Still busy at the deadline is this deadline's doing, and callers name the
+            // setting behind it.
+            if is_etxtbsy(&err) && started.elapsed() >= timeout {
+                eyre!(err).wrap_err(format!("timed out after {timeout:?}"))
+            } else {
+                err.into()
+            }
+        })?;
         let _running = RunningPidGuard::new(child.id());
         let tree = ChildTree::new(&mut child)?;
+        self.stop_if_asked(child.id());
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         // One budget for both pipes: judging them only once both reach EOF
         // would let each hold the whole limit first, so a command could
         // allocate twice what was asked before anyone objected.
         let budget = AtomicUsize::new(limit);
-        let result = tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
             tokio::try_join!(
                 child.wait(),
                 capture(stdout, &budget, limit),

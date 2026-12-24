@@ -333,6 +333,11 @@ fn list_symlinks_for_dir(
                 let requested = global.list_versions_by_plugin().iter().any(|(b, tvl)| {
                     b.ba() == backend.ba() && tvl.os_supported_requests().next().is_some()
                 });
+                // A request that did not resolve, such as a channel looked up offline, does
+                // not say that the link is wrong.
+                let unresolved = global.list_versions_by_plugin().iter().any(|(b, tvl)| {
+                    b.ba() == backend.ba() && tvl.versions.len() < tvl.requests.len()
+                });
                 selected
                     .iter()
                     .find_map(|tv| {
@@ -345,7 +350,7 @@ fn list_symlinks_for_dir(
                     // selects loses the link, unless this user cannot write the
                     // dir: only someone who can may take it away.
                     .or_else(|| {
-                        (shared && (requested || !writable_by_us(installs_dir)))
+                        (unresolved || shared && (requested || !writable_by_us(installs_dir)))
                             .then(|| runtime_symlink_target(&global_link))
                             .flatten()
                     })

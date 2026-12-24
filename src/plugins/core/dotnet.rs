@@ -424,15 +424,24 @@ impl Backend for DotnetPlugin {
         #[cfg(not(target_os = "macos"))]
         let script_install_dir = install_dir.as_path();
 
-        // Refresh the upstream script. Shared macOS installs keep their own
-        // copy outside the payload, even when different roots share a cache.
+        // Refresh the upstream script. Each install needs its own copy: installs
+        // run in parallel, and a shared path could be replaced by one between
+        // another's `chmod` and `exec`. Shared macOS installs keep it beside
+        // their staged payload, on the .NET root's filesystem.
+        let script_dir;
         #[cfg(target_os = "macos")]
-        let script_path = staged.as_ref().map_or_else(install_script_path, |staged| {
-            staged.path().with_file_name(INSTALL_SCRIPT_NAME)
-        });
+        let script_path = match &staged {
+            Some(staged) => staged.path().with_file_name(INSTALL_SCRIPT_NAME),
+            None => {
+                script_dir = install_script_dir()?;
+                script_dir.path().join(INSTALL_SCRIPT_NAME)
+            }
+        };
         #[cfg(not(target_os = "macos"))]
-        let script_path = install_script_path();
-        file::create_dir_all(script_path.parent().unwrap())?;
+        let script_path = {
+            script_dir = install_script_dir()?;
+            script_dir.path().join(INSTALL_SCRIPT_NAME)
+        };
         ctx.pr
             .set_message("Downloading dotnet-install script".into());
         HTTP.download_file(install_script_url(), &script_path, Some(ctx.pr.as_ref()))
@@ -631,8 +640,13 @@ fn dotnet_root_with_source() -> (PathBuf, &'static str) {
     }
 }
 
-fn install_script_path() -> PathBuf {
-    dirs::CACHE.join("dotnet").join(INSTALL_SCRIPT_NAME)
+/// A private directory for one install's copy of the script, removed on drop.
+fn install_script_dir() -> Result<tempfile::TempDir> {
+    let cache = dirs::CACHE.join("dotnet");
+    file::create_dir_all(&cache)?;
+    Ok(tempfile::Builder::new()
+        .prefix("install-script-")
+        .tempdir_in(cache)?)
 }
 
 #[cfg(unix)]

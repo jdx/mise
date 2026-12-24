@@ -57,7 +57,17 @@ for checkout in "$PWD" "$PWD/../other"; do
     assert "test ! -f proof"
     url=$(mise env --json | jq -r .API_URL)
     database=$(mise env --json | jq -r .PGDATABASE)
-    assert_contains "curl --noproxy '*' -fsS --max-time 60 --resolve '${url#http://}:127.0.0.1' '$url/proof'" "$database"
+    # pitchfork's proxy caches its hostnames for 2s, so a checkout registered
+    # just after another request answers 404 for a moment. Retry only that:
+    # the first request it routes has to start the daemons and succeed.
+    for _ in $(seq 20); do
+      # The harness runs with -e: a refused connection must not abort here.
+      status=$(curl --noproxy '*' -s -o "$TMPDIR/response" -w '%{http_code}' --max-time 60 --resolve "${url#http://}:127.0.0.1" "$url/proof") || status=000
+      [[ $status == 404 ]] || break
+      sleep 1
+    done
+    assert "echo $status" "200"
+    assert_contains "cat '$TMPDIR/response'" "$database"
   )
 done
 first=$(mise env --json | jq -r .PGDATABASE)

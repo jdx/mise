@@ -74,6 +74,8 @@ pub(crate) struct DirView {
     pub(crate) cwd: Option<PathBuf>,
     /// The `no_env` setting.
     pub(crate) no_env: bool,
+    /// The `lockfile` setting.
+    pub(crate) lockfile: Option<bool>,
     /// The `env_file` setting's entries, as configured.
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
@@ -81,16 +83,28 @@ pub(crate) struct DirView {
     /// Warn about a missing required variable instead of failing, so that the rest
     /// of the env still resolves.
     pub(crate) tolerate_missing_required: bool,
+    /// The environments of the task whose `mise_env` this view is for.
+    pub(crate) environments: Option<crate::env::TaskEnvironments>,
 }
 
 impl DirView {
+    /// The env that config is resolved on top of.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.environments {
+            Some(envs) => envs.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
     fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
         Self {
             cwd,
             no_env: settings.no_env.unwrap_or(false),
+            lockfile: settings.lockfile,
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
             tolerate_missing_required: false,
+            environments: None,
         }
     }
 

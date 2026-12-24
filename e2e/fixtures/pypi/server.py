@@ -95,7 +95,14 @@ wheels = dict([
     wheel('mise-exposed', '1.0.0', script=True, command='exposed-cli', output='exposed'),
     wheel('mise-prerelease', '1.0.0rc1'),
     wheel('mise-data-cli', '1.0.0', data_script=True, command='data-cli', output='data-script'),
+    wheel('mise-exposed', '0.9.0', script=True, command='exposed-cli', output='exposed-0.9'),
     sdist('mise-source-cli', '1.0.0'),
+])
+# `/other/` serves its own copies under the same names, to show which index an
+# install took them from.
+other_wheels = dict([
+    wheel('mise-exposed', version, script=True, command='exposed-cli', output='other')
+    for version in ('0.9.0', '1.0.0')
 ])
 
 
@@ -108,6 +115,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split('?')[0]
+        # Everything under `/auth/` needs tester:s3cret.
+        if path.startswith('/auth/'):
+            expected = 'Basic ' + base64.b64encode(b'tester:s3cret').decode()
+            if self.headers.get('Authorization') != expected:
+                self.send_response(401)
+                self.end_headers()
+                return
+            path = path[len('/auth'):]
         if path.startswith('/pypi/') and path.endswith('/json'):
             package = path.strip('/').split('/')[1].replace('-', '_')
             requires_python = python_requirements.get(package, '>=3.10')
@@ -119,6 +134,17 @@ class Handler(BaseHTTPRequestHandler):
             releases = {version: [{}] for version in prereleases} or {'1.0.0': [{}]}
             body = json.dumps({'info': {'requires_python': requires_python}, 'releases': releases}).encode()
             content_type = 'application/json'
+        elif path.startswith('/other/simple/'):
+            package = path.strip('/').split('/')[-1].replace('-', '_')
+            body = ''.join(
+                f'<a href="/other/files/{name}#sha256={hashlib.sha256(data).hexdigest()}">{name}</a>\n'
+                for name, data in other_wheels.items()
+                if name.startswith(package + '-')
+            ).encode()
+            content_type = 'text/html'
+        elif path.startswith('/other/files/') and path.split('/')[-1] in other_wheels:
+            body = other_wheels[path.split('/')[-1]]
+            content_type = 'application/octet-stream'
         elif path.startswith('/simple/') or path.startswith('/private/simple/'):
             package = path.strip('/').split('/')[-1].replace('-', '_')
             # A registry that hosts only its own package and 404s for the rest.

@@ -6,7 +6,7 @@ name: release-windows
 # job ran on a non-GitHub-hosted runner. The rest of the release builds on Namespace runners, so a
 # real release dispatches this workflow as a run of its own (see `sign-windows` in release.yml) and
 # downloads the signed zips from it. The release PR's dry run calls it in-run instead: nothing is
-# signed there, so the self-hosted Windows runner is allowed.
+# signed there, so it can share a run with the Namespace jobs.
 run-name: release-windows ${{ inputs.request_id }}
 
 on:
@@ -48,15 +48,13 @@ jobs:
     name: build-tarball-windows-${{matrix.arch}}
     # Each arch builds on a native runner. Cross-compiling arm64 on the x64 runner
     # with fat LTO and panic=unwind ran past the 150-minute timeout.
-    # The release PR's dry run builds x64 on the shared trusted self-hosted runner (repository variable
-    # WINDOWS_SELF_HOSTED=true; unset falls back to the hosted runner). A real release always builds on
-    # a GitHub-hosted runner, because SignPath Foundation requires every job of a run it signs to run
-    # on GitHub-hosted runners.
-    runs-on: ${{ matrix.arch == 'x64' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev') && vars.WINDOWS_SELF_HOSTED == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || matrix.runner }}
-    # Matches the Linux tarball job. Fat LTO's link varied from ~65 minutes to
-    # past this timeout on windows-latest depending on memory pressure, so
-    # scripts/build-tarball.ps1 builds with thin LTO on hosted runners and with
-    # the profile's fat LTO on the self-hosted runner, which has the RAM for it.
+    # Use GitHub-hosted runners only: SignPath Foundation requires them for every job of a run it
+    # signs, and the release PR's dry run builds here too so that it tests the build that ships.
+    # On the shared self-hosted machine, the dry run's x64 build could run past the timeout below
+    # while other CI jobs kept the machine busy.
+    runs-on: ${{ matrix.runner }}
+    # Matches the Linux tarball job. scripts/build-tarball.ps1 builds with thin LTO, because fat
+    # LTO's link could run past this timeout on windows-latest.
     timeout-minutes: 150
     strategy:
       fail-fast: false

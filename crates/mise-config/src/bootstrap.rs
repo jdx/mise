@@ -51,8 +51,8 @@ pub struct BootstrapTomlConfig {
     pub compose: IndexMap<String, Templated<compose::ComposeTomlConfig>>,
     /// package manager plugins to install with `mise bootstrap plugins apply`, keyed by manager name
     #[serde(default)]
-    #[schemars(schema_with = "plugin_urls")]
-    pub plugins: IndexMap<String, String>,
+    #[schemars(schema_with = "plugin_sources")]
+    pub plugins: IndexMap<String, BootstrapPlugin>,
     /// system packages to install with `mise bootstrap packages apply`, keyed by "manager:package", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel")
     // String-keyed so configs using managers from newer mise versions (dnf, pacman, winget, ...)
     // parse fine on older ones.
@@ -466,10 +466,75 @@ fn defaults_domain_identity(domain: &str) -> &str {
     }
 }
 
-fn plugin_urls(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+/// One `[bootstrap.plugins]` entry: a plugin source, or a source and the
+/// version whose git tag to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapPlugin {
+    pub url: String,
+    pub version: Option<PluginVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginVersion {
+    /// `latest`, or a version or version prefix such as `0.3`
+    pub version: String,
+    /// What the tags put before the version, such as `ps5-config-v`
+    pub version_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionedPluginDecl {
+    url: String,
+    version: String,
+    version_prefix: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for BootstrapPlugin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(url) => Ok(Self { url, version: None }),
+            value @ toml::Value::Table(_) => {
+                let decl: VersionedPluginDecl = value.try_into().map_err(D::Error::custom)?;
+                if decl.version.is_empty() {
+                    return Err(D::Error::custom("`version` cannot be empty"));
+                }
+                Ok(Self {
+                    url: decl.url,
+                    version: Some(PluginVersion {
+                        version: decl.version,
+                        version_prefix: decl.version_prefix,
+                    }),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "a plugin is a git URL, or a table with `url` and `version`",
+            )),
+        }
+    }
+}
+
+fn plugin_sources(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let versions = crate::experimental::PLUGIN_VERSIONS;
+    let mut table = schemars::json_schema!({
+        "description": "a plugin installed from the newest git tag `version` selects",
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "plugin git URL, without a ref"},
+            "version": {"type": "string", "minLength": 1, "description": "`latest`, or a version or version prefix such as `0.3`, matched against the repository's git tags"},
+            "version_prefix": {"type": "string", "description": "what the tags put before the version, such as `ps5-config-v`"}
+        },
+        "required": ["url", "version"],
+        "additionalProperties": false
+    });
+    schemars::transform::Transform::transform(&mut versions.labels(), &mut table);
     schemars::json_schema!({
         "type": "object",
-        "additionalProperties": {"type": "string", "description": "plugin git URL"}
+        "additionalProperties": {"anyOf": [
+            {"type": "string", "description": "plugin git URL"},
+            table
+        ]}
     })
 }
 

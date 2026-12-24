@@ -296,7 +296,7 @@ so a restored cache does not save version lookups the way a lockfile does. See
 
 ## Trust and untrusted branches {#safe-mode}
 
-When mise detects a CI environment, it trusts every config file without
+When mise [detects a CI environment](/security.html#ci-and-yes), it trusts every config file without
 prompting unless [paranoid mode](/paranoid.html) is on, so tasks, hooks and
 `[env]` from the checked-out branch run normally. A job that reads branches you
 did not write while holding secrets, such as a bot that resolves versions from

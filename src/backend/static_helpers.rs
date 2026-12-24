@@ -651,6 +651,34 @@ pub(crate) fn windows_extensions_are_default() -> bool {
     set == *DEFAULT_WINDOWS_EXTENSIONS
 }
 
+/// The `Contents/MacOS` directories of the macOS app bundles of an install: the
+/// one at its root, left by stripping the `.app` wrapper, or those of the
+/// `*.app` directories in it, as a disk image unpacks. None when the root holds
+/// an executable itself, which keeps the root on `PATH`.
+pub(crate) fn app_bundle_bin_paths(install_path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(install_path) else {
+        return vec![];
+    };
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    if entries.iter().any(|p| p.is_file() && is_executable(p)) {
+        return vec![];
+    }
+    let macos_dir = |bundle: &Path| {
+        let dir = bundle.join("Contents").join("MacOS");
+        (exists(&dir) && dir.is_dir()).then_some(dir)
+    };
+    if let Some(dir) = macos_dir(install_path) {
+        return vec![dir];
+    }
+    let mut paths: Vec<PathBuf> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .filter_map(|p| macos_dir(p))
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// Whether `path` exists, as the install steps that pick a layout by name ask
 /// it. Windows finds a file whatever the case of its name, and Linux does not,
 /// so when laying out an install for Windows on such a host, a missing `path`

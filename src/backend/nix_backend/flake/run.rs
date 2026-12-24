@@ -14,7 +14,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
-#[cfg(any(test, target_os = "macos"))]
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -113,6 +112,20 @@ fn guard_foreground_exec(command: &mut Command) {
     }
 }
 
+/// How long an interrupted app and its workers have to exit. A test that
+/// expects them to finish sets a longer one in its disposable process, so a
+/// loaded runner cannot use up the time first.
+#[cfg(test)]
+static TEST_INTERRUPT_GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+fn interrupt_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(&grace) = TEST_INTERRUPT_GRACE.get() {
+        return grace;
+    }
+    Duration::from_millis(500)
+}
+
 fn run_foreground(
     mut command: Command,
     dir: &mut Prefix,
@@ -144,7 +157,7 @@ fn run_foreground(
     // Leave time for reaping and prefix cleanup inside main's one-second
     // runtime shutdown window, including when the async caller was dropped.
     #[cfg(target_os = "macos")]
-    let (status, deadline) = watch.wait(&mut child, Duration::from_millis(500))?;
+    let (status, deadline) = watch.wait(&mut child, interrupt_grace())?;
     #[cfg(not(target_os = "macos"))]
     let (status, deadline) = workers.wait(&mut child).wrap_err_with(|| {
         let _ = child.try_wait();

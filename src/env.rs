@@ -1,12 +1,13 @@
 use crate::Result;
 use crate::config::miserc;
+use crate::env_diff::EnvMap;
 use crate::file;
 use crate::shell::ShellType;
 use crate::{args::ToolArg, file::display_path};
 use eyre::Context;
 use indexmap::IndexSet;
 pub use mise_util::env::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 use std::sync::RwLock;
@@ -119,6 +120,13 @@ pub(crate) fn env_conf_d() -> bool {
 pub(crate) fn env_conf_d_default() -> bool {
     static DEFAULT: Lazy<bool> = Lazy::new(|| env_conf_d_default_for_version(&crate::version::V));
     *DEFAULT
+}
+
+/// [`env_conf_d`] as a run from `dir` would resolve it.
+pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
+    MISE_ENV_CONF_D
+        .or_else(|| miserc::env_conf_d_in(dir))
+        .unwrap_or_else(env_conf_d_default)
 }
 
 /// [`env_conf_d_setting`] for the global and system config directories, which
@@ -252,8 +260,78 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
         .collect()
 });
 
+/// The environments a task's `mise_env` selects, which stand in for the invocation's
+/// while mise builds that task's environment, as `-E` would.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TaskEnvironments {
+    /// The names as written in `mise_env`.
+    selected: Vec<String>,
+    /// `selected` with env sets expanded: what `MISE_ENV` holds.
+    pub(crate) names: Vec<String>,
+    /// Auto platform environments followed by `names`; see [`MISE_ENV_WITH_AUTO`].
+    pub(crate) with_auto: Vec<String>,
+}
+
+impl TaskEnvironments {
+    pub(crate) fn new(mise_env: &str) -> Self {
+        let selected = split_env_names(mise_env);
+        let names = miserc::expand_env_sets(selected.clone());
+        let auto_env =
+            auto_env_setting().unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
+        let auto = if auto_env {
+            platform_env_names()
+        } else {
+            vec![]
+        };
+        let with_auto = auto
+            .into_iter()
+            .filter(|name| !names.contains(name))
+            .chain(names.iter().cloned())
+            .collect();
+        Self {
+            selected,
+            names,
+            with_auto,
+        }
+    }
+
+    /// The auto platform environments these leave unnamed, least specific first. Not
+    /// [`AUTO_ENV_NAMES`], which leaves out what the invocation names.
+    pub(crate) fn auto_names(&self) -> &[String] {
+        &self.with_auto[..self.with_auto.len() - self.names.len()]
+    }
+
+    /// Set the `mise_env` template variable to these environments.
+    pub(crate) fn apply_to(&self, tera_ctx: &mut tera::Context) {
+        if self.names.is_empty() {
+            // as with `-E`, the variable is only defined when something is selected
+            tera_ctx.remove("mise_env");
+        } else {
+            tera_ctx.insert("mise_env", &self.names);
+        }
+    }
+
+    /// The process env as a command run with these environments would inherit it.
+    pub(crate) fn base_env(&self) -> EnvMap {
+        let mut env = PRISTINE_ENV.clone();
+        self.insert_child_vars(&mut env);
+        env
+    }
+
+    pub(crate) fn insert_child_vars(&self, env: &mut EnvMap) {
+        for (key, value) in self.env_for_child() {
+            env.insert(key.to_string(), value);
+        }
+    }
+
+    /// [`mise_env_for_child`] for a command that runs with these environments.
+    pub(crate) fn env_for_child(&self) -> Vec<(&'static str, String)> {
+        child_env_vars(&self.names, &self.selected)
+    }
+}
+
 pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| miserc::get_ignored_config_paths().map(|paths| paths.iter().cloned().collect()))
         .unwrap_or_default()
 });
@@ -261,42 +339,66 @@ pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
 /// over every tracked config whose result must not depend on the working directory,
 /// and for global and system config, which a project must not be able to hide.
 pub(crate) static MISE_GLOBAL_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| {
             miserc::get_global_ignored_config_paths().map(|paths| paths.iter().cloned().collect())
         })
         .unwrap_or_default()
 });
-fn env_ignored_config_paths() -> Option<Vec<PathBuf>> {
-    let invocation_cwd = miserc::invocation_cwd()
+/// `ignored_config_paths` as a run from `dir` would see it.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Vec<PathBuf> {
+    env_ignored_config_paths(dir)
+        .or_else(|| miserc::ignored_config_paths_in(dir).map(|paths| paths.into_iter().collect()))
+        .unwrap_or_default()
+}
+fn invocation_dir() -> PathBuf {
+    miserc::invocation_cwd()
         .map(Path::to_path_buf)
         .or_else(|| current_dir().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+/// The env var's entries, relative ones resolved against `cwd`.
+fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
     var_os("MISE_IGNORED_CONFIG_PATHS").map(|v| {
         split_paths(&v)
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| miserc::resolve_ignored_config_path(p, &invocation_cwd))
+            .map(|p| miserc::resolve_ignored_config_path(p, cwd))
             .collect()
     })
 }
-pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
+pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
+    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths(), Path::to_path_buf));
+
+/// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
+    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref(), |p| {
+        dir.join(file::replace_path(p))
+    })
+}
+
+/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`, each
+/// resolved by `from` as the run would from its working directory.
+fn ceiling_paths(
+    from_miserc: Option<&BTreeSet<PathBuf>>,
+    from: impl Fn(&Path) -> PathBuf,
+) -> HashSet<PathBuf> {
     var_os("MISE_CEILING_PATHS")
         .map(|v| {
             split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
-                .flat_map(|p| file::ceiling_path_forms(&p))
+                .flat_map(|p| file::ceiling_path_forms(&from(&p)))
                 .collect()
         })
         .or_else(|| {
-            miserc::get_ceiling_paths().map(|paths| {
+            from_miserc.map(|paths| {
                 paths
                     .iter()
-                    .flat_map(|p| file::ceiling_path_forms(p))
+                    .flat_map(|p| file::ceiling_path_forms(&from(p)))
                     .collect()
             })
         })
         .unwrap_or_default()
-});
+}
 
 #[cfg(feature = "self_update")]
 pub(crate) static MISE_SELF_UPDATE_AVAILABLE: Lazy<Option<bool>> =

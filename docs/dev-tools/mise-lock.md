@@ -772,8 +772,10 @@ The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-
 `mise skills upgrade`, move them.
 
 It also records the commit of each
-[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags),
-which `mise bootstrap plugins apply` writes.
+[`[bootstrap.plugins]` entry that pins a tag](/bootstrap/packages/plugins.html#locked-tags)
+or has a [`version`](/bootstrap/packages/plugins.html#versioned-plugins), which
+`mise bootstrap plugins apply` writes. `mise upgrade` without a tool argument
+moves the ones with a `version`.
 
 ### Switching to a new registry backend {#registry-backend-changes}
 
@@ -1021,10 +1023,15 @@ object per platform entry with its `provenance` and `problems`, and still exits
 non-zero when there are any problems.
 
 Remote [task includes](/tasks/task-discovery.html#remote-git-includes)
-(`git::`, `oci::` and `zip::`) are skipped with a warning, because fetching
-them is a network request, so the tools their tasks declare are not checked.
+(`git::`, `oci::` and `zip::`) are read from their cached copy, so the check
+covers the tools their tasks declare. One that was never fetched is skipped
+with a warning, because fetching it is a network request, and so are all of
+them with [`task.remote_no_cache`](/configuration/settings.html#task.remote_no_cache).
+On a fresh checkout such as CI, run `mise tasks ls --all` first to cache them. In a
+[monorepo](/tasks/monorepo.html) with `[monorepo] lockfile = true`, `--all` also fetches the includes of sibling
+projects, which the check reads too.
 A remote config [include](/configuration.html#include) is read from its
-cached copy, and the check fails when it was never fetched. Naming a tool that
+cached copy too, and the check fails when it was never fetched. Naming a tool that
 is not configured fails, as it does for `mise lock`.
 
 ## Backend support

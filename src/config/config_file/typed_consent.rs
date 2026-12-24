@@ -5,8 +5,8 @@
 //! [`super::trust_typed_task_source`] under the same conditions: safe mode, `hook-env`, strict
 //! trust, explicit-trust callers and ignored paths have already been decided.
 //! What is left to decide here is whether a person typed this command in this project, which
-//! everything other than a terminal on all three descriptors, run by the owner of the config,
-//! fails to show.
+//! everything other than a terminal on all three descriptors, in a process the shell started as a
+//! job of its own, run by the owner of the config, fails to show.
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -23,6 +23,9 @@ pub(super) struct Signals {
     pub(super) stdin_tty: bool,
     pub(super) stdout_tty: bool,
     pub(super) stderr_tty: bool,
+    /// The terminal's foreground job is this process, not a program that started it: see
+    /// [`leads_foreground_job`].
+    pub(super) leads_foreground_job: bool,
     /// Paranoid mode's `config` category, or settings that could not be read.
     pub(super) paranoid_config: bool,
     /// mise runs as a shim, or as the `mise x` a shim starts.
@@ -40,10 +43,14 @@ pub(super) struct Signals {
 /// stdout is a terminal too, not only stdin and stderr: `$(mise ...)` in a prompt segment and
 /// `eval "$(mise env)"` in an rc file run with the terminal on stdin and stderr, but nobody typed
 /// them in this project.
+///
+/// Three terminals are not enough either: a script or `make` hands its own on to the mise it runs.
+/// Its mise is not the foreground job, though: the script or `make` is.
 pub(super) fn consents(signals: Signals) -> bool {
     signals.stdin_tty
         && signals.stdout_tty
         && signals.stderr_tty
+        && signals.leads_foreground_job
         && !signals.paranoid_config
         && !signals.shim
         && !signals.run_by_shell
@@ -103,6 +110,7 @@ fn read_signals(path: &Path, config_root: &Path) -> Signals {
         stdin_tty: std::io::stdin().is_terminal(),
         stdout_tty: console::user_attended(),
         stderr_tty: console::user_attended_stderr(),
+        leads_foreground_job: leads_foreground_job(std::io::stdin()),
         // Settings that are not loaded yet cannot say paranoid mode is off.
         paranoid_config: !settings::is_loaded()
             || !Settings::try_get().is_ok_and(|settings| !settings.paranoid.config()),
@@ -112,6 +120,45 @@ fn read_signals(path: &Path, config_root: &Path) -> Signals {
         run_by_shell: run_by_shell(),
         owned_by_user: root_owned_by_user(path, config_root),
     }
+}
+
+/// Whether this process leads the foreground process group of `tty`, its controlling terminal.
+///
+/// A shell with job control makes each command typed at its prompt the leader of a process group
+/// and gives that group the terminal. What the command starts stays in its group without leading
+/// it, so this is false for a mise that a script, `make` or a Git hook runs. `env` and `nice`
+/// replace themselves with the command they run, which then leads; a wrapper that starts a child,
+/// such as `/usr/bin/time`, leads itself, and the mise below it asks.
+///
+/// This cannot see who wrote the command line. A mise that a script `exec`s takes the script's
+/// place as leader, a script that turns job control on gives each command a group, and a shell
+/// function, a sourced file or a prompt hook starts commands as the prompt does. A program can
+/// also hand its child a foreground group, as `mise x` does with flake inputs, or a terminal of
+/// its own, as script(1) and sudo do. A shell without job control starts typed commands in its
+/// own group, so those ask.
+#[cfg(unix)]
+fn leads_foreground_job(tty: impl std::os::fd::AsFd) -> bool {
+    nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group == nix::unistd::getpid())
+}
+
+/// Whether another process group has the foreground of `tty`, this process's controlling terminal,
+/// so that the system stops this process when it reads an answer from there.
+#[cfg(unix)]
+pub(super) fn in_background_job(tty: impl std::os::fd::AsFd) -> bool {
+    nix::unistd::tcgetpgrp(tty).is_ok_and(|group| group != nix::unistd::getpgrp())
+}
+
+/// Windows stops no process for reading the console.
+#[cfg(not(unix))]
+pub(super) fn in_background_job<T>(_tty: T) -> bool {
+    false
+}
+
+/// Windows has no process groups that say which program has the console, so there the three
+/// terminals decide.
+#[cfg(not(unix))]
+fn leads_foreground_job<T>(_tty: T) -> bool {
+    true
 }
 
 /// Whether the user owns `path`, its trust root, and every other config file the record for that
@@ -482,6 +529,7 @@ mod tests {
         stdin_tty: true,
         stdout_tty: true,
         stderr_tty: true,
+        leads_foreground_job: true,
         paranoid_config: false,
         shim: false,
         run_by_shell: false,
@@ -518,6 +566,13 @@ mod tests {
                 },
             ),
             (
+                "started by a script or make",
+                Signals {
+                    leads_foreground_job: false,
+                    ..CONSENTING
+                },
+            ),
+            (
                 "paranoid config",
                 Signals {
                     paranoid_config: true,
@@ -549,6 +604,21 @@ mod tests {
         for (name, signals) in failing {
             assert!(!consents(signals), "{name} must not consent");
         }
+    }
+
+    /// The kernel names no foreground group for a descriptor that is not this process's
+    /// controlling terminal, so neither a pipe nor somebody else's terminal shows a typed command.
+    /// `e2e/config/test_trust_typed_on_terminal` covers the cases that need a shell.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_controlling_terminal_has_a_foreground_job() {
+        let (reader, _writer) = nix::unistd::pipe().unwrap();
+        assert!(!leads_foreground_job(reader));
+        let pty = nix::pty::openpty(None, None).unwrap();
+        assert!(nix::unistd::isatty(&pty.slave).unwrap());
+        assert!(!leads_foreground_job(&pty.slave));
+        // Nor is there a job to be in the background of, so the prompt is left as it was.
+        assert!(!in_background_job(pty.slave));
     }
 
     // Unix only: there the `~` form comes from `display_path`, which spells separators as the

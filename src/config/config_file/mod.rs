@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -260,7 +260,13 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// The `cwd` and `vars` this file's templates render with, instead of those
     /// of the current directory. For a file loaded to see another directory's
     /// config. Only the first call takes effect.
-    fn set_template_view(&self, _cwd: &Path, _vars: &IndexMap<String, String>) {}
+    fn set_template_view(
+        &self,
+        _cwd: &Path,
+        _vars: &IndexMap<String, String>,
+        _envs: Option<&crate::env::TaskEnvironments>,
+    ) {
+    }
     /// The resolved `[env]` that the tool templates of a file given
     /// [`Self::set_template_view`] render with. Only the first call takes effect.
     fn set_template_env(&self, _env: &EnvResults) {}
@@ -755,7 +761,8 @@ pub(super) async fn parse_detected(
     }
 }
 
-/// Whether a tool version string only takes effect once the config is trusted.
+/// Whether a tool version string only takes effect once the config is trusted, whichever tool
+/// it is for. A config is checked with [`tool_version_requires_trust`], which knows the tool.
 ///
 /// A `path:<dir>` version names a directory that is already on disk, so it needs
 /// no install step: its `bin` is put on PATH as soon as the config loads, which
@@ -771,6 +778,15 @@ pub fn version_requires_trust(version: &str) -> bool {
     is_path_version(version) || matches!(version.split_once([':', '-']), Some(("ref" | "rev", _)))
 }
 
+/// Whether `version` of the tool a config calls `tool` only takes effect once the config is
+/// trusted: for any tool (see [`version_requires_trust`]), or because this tool is installed
+/// from a git repository, where a version without a prefix is a git ref as well and can name
+/// the same commits as a `ref:` one.
+pub fn tool_version_requires_trust(tool: &str, version: &str) -> bool {
+    version_requires_trust(version)
+        || crate::backend::git_refs::names_unpublished_commit(tool, version)
+}
+
 /// Whether a tool version is a `path:` version, which safe mode ignores in project config.
 pub(crate) fn is_path_version(version: &str) -> bool {
     version.starts_with("path:")
@@ -783,7 +799,8 @@ pub(crate) fn is_path_version(version: &str) -> bool {
 /// that host's API from the name and send it the user's forge token, as an
 /// `api_url` option would. An `npm:` tarball or `npm:`/`pipx:` git source on a
 /// host other than a public forge gets the user's netrc and git
-/// credential-helper logins for that host when mise or git fetches it.
+/// credential-helper logins for that host when mise or git fetches it. An `npm:` git source
+/// can name a commit nobody published after its `#`, as a version can.
 ///
 /// The key is checked as `BackendArg` reads it, after `unalias_backend` drops
 /// leading `core:` prefixes, so `core:spm:<url>` is the same `spm:` key.
@@ -792,6 +809,7 @@ pub fn tool_key_requires_trust(tool: &str) -> bool {
     tool.contains('[')
         || crate::backend::spm::tool_key_selects_api_host(&tool)
         || crate::backend::url_logins::tool_key_login_url(&tool).is_some()
+        || crate::backend::git_refs::key_names_unpublished_commit(&tool)
 }
 
 /// Whether a detected config requires trust before tracked loading may parse it.
@@ -1272,6 +1290,30 @@ fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> eyre::Result<()
     Ok(())
 }
 
+static NEW_TRUST_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`refuse_new_trust`].
+pub struct NewTrustRefused(());
+
+impl Drop for NewTrustRefused {
+    fn drop(&mut self) {
+        NEW_TRUST_REFUSED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Until the returned guard is dropped, nothing is trusted and nothing is asked: a file that
+/// is not trusted already fails to load. For work on another project that nobody ran a
+/// command in, such as generating its lockfile, where neither the command typed nor a `yes`
+/// setting speaks for that project.
+pub fn refuse_new_trust() -> NewTrustRefused {
+    NEW_TRUST_REFUSED.fetch_add(1, Ordering::Relaxed);
+    NewTrustRefused(())
+}
+
+fn new_trust_refused() -> bool {
+    NEW_TRUST_REFUSED.load(Ordering::Relaxed) > 0
+}
+
 /// Checks whether a config may load, prompting for trust when appropriate.
 /// Automatic yes decisions cannot grant trust in paranoid mode.
 pub fn trust_check(path: &Path) -> eyre::Result<()> {
@@ -1301,6 +1343,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
     // Global config is trusted without a record; its root is the home directory,
     // so a record would trust a project in `~` and clear an ignore for it.
     if implicitly_trusts_active_config()
+        && !new_trust_refused()
         && !config::is_global_config(path)
         && !*mise_util::env::IS_CI
         && Settings::try_get().is_ok_and(|settings| !settings.paranoid.config())
@@ -1334,7 +1377,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
     if decided(path) || mise_util::testing::in_tests() {
         return Ok(());
     }
-    if *REQUIRE_EXPLICIT_TRUST {
+    if *REQUIRE_EXPLICIT_TRUST || new_trust_refused() {
         Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
     }
     ensure_trust_can_approve(path)?;
@@ -1362,6 +1405,10 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
             && Settings::try_get().is_ok_and(|settings| settings.yes && !settings.paranoid.config())
         {
             Confirmation::Yes
+        } else if typed_consent::in_background_job(std::io::stdin()) {
+            // Reading the answer would stop this process, and a script that runs `timeout 60
+            // mise env` would wait for it without end: `timeout` leaves the foreground group.
+            Confirmation::Unavailable
         } else {
             prompt::confirm_with_all(format!(
                 "{} config files in {} are not trusted. Trust them?",
@@ -1394,6 +1441,7 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
         && env::ARGS.read().unwrap().get(1).map(String::as_str) == Some("hook-env");
     if Settings::safe_mode()
         || *REQUIRE_EXPLICIT_TRUST
+        || new_trust_refused()
         || STRICT_TRUST.load(Ordering::Relaxed)
         || hook_env
         || mise_util::testing::in_tests()
@@ -1723,7 +1771,7 @@ fn trusted_monorepo_ancestor(canonical: &Path) -> bool {
 
 /// Whether `dir`, resolved, is marked as a monorepo root, under the current record name or an
 /// older one.
-fn has_monorepo_marker(dir: &Path) -> bool {
+pub(crate) fn has_monorepo_marker(dir: &Path) -> bool {
     let record = dirs::TRUSTED_CONFIGS.join(record_name(dir));
     with_appended_extension(&record, "monorepo").exists() || has_legacy_monorepo_marker(dir)
 }
@@ -1947,6 +1995,20 @@ pub(crate) fn is_ignored_via_setting(path: &Path) -> bool {
     }
 }
 
+/// Tells whether `ignored_config_paths` hides a project's config file, found in
+/// `config_dir`, from this run and from a run in `dir`, in that order.
+pub(crate) fn ignored_here_and_in(dir: &Path) -> impl Fn(&Path, &Path) -> (bool, bool) {
+    let there = IgnoredConfigPathMatcher::new(&env::ignored_config_paths_in(dir));
+    move |config_dir, path| {
+        let root = config_trust_root(path);
+        let paths = [config_dir, root.as_path(), path];
+        (
+            paths.iter().any(|p| is_ignored_via_setting(p)),
+            paths.iter().any(|p| there.is_match(p)),
+        )
+    }
+}
+
 /// Whether the config file at `path`, or its trust root, is ignored by the
 /// `ignored_config_paths` setting.
 ///
@@ -2000,7 +2062,7 @@ pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
 }
 
 /// [`is_persisted_ignored`] for a path that is already canonical.
-fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
+pub(crate) fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         if !dirs::IGNORED_CONFIGS.exists() {

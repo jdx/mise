@@ -38,6 +38,12 @@ enum DotfilesOriginCommands {
 
 /// Connect an origin repository
 ///
+/// `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in
+/// `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO`
+/// also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for
+/// the path, or the full URL for GitHub. A relative local path is saved as an
+/// absolute one, so later syncs find it from any directory.
+///
 /// Use a private repository: every saved checkpoint is shared, including those
 /// saved before you connect. mise prints the sync mode and the tracked files,
 /// then connects and runs the first sync: it fetches in every mode, and pushes
@@ -56,12 +62,18 @@ enum DotfilesOriginCommands {
         help = "Connect and choose a sync mode at the prompt"
     ),
     example(
+        "mise dot origin set you/dotfiles --sync fetch-only",
+        help = "Name a GitHub repository by `OWNER/REPO`"
+    ),
+    example(
         "mise dot origin set git@github.com:you/dotfiles.git --sync manual",
         help = "Connect, then sync only when you run `mise dot sync`"
     )
 )]
 pub(crate) struct DotfilesOriginSet {
-    /// The repository URL (any Git URL; use a private repository)
+    /// The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a
+    /// private repository)
+    #[usage(value_name = "GIT_URL|OWNER/REPO")]
     url: String,
 
     /// The branch to sync (default: the repository's default branch)
@@ -123,6 +135,8 @@ impl DotfilesOriginSet {
         if !crate::config::Settings::get().history.enabled {
             bail!("history is disabled (history.enabled = false)");
         }
+        // before the prompt, so a value that names nothing fails without one
+        let url = origin::absolute_local_path(&crate::github_relay::expand_repository(&self.url)?)?;
         // only `--yes` without `--sync` takes the mode from the settings;
         // a mode named here or answered at the prompt is this connection's
         let mut mode_chosen = true;
@@ -158,7 +172,7 @@ impl DotfilesOriginSet {
             &store,
             &tracked,
             &origin::SetOptions {
-                url: self.url.clone(),
+                url,
                 branch: self.branch.clone(),
                 mode,
                 mode_chosen,

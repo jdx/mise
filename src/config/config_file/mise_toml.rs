@@ -57,6 +57,14 @@ use template::tool_has_template;
 const LEGACY_ENV_KEYS_DEPRECATED_WARN_AT: &str = "2026.4.17";
 const LEGACY_ENV_KEYS_DEPRECATED_REMOVE_AT: &str = "2027.4.0";
 
+/// What a file seen from another directory renders with. See [`ConfigFile::set_template_view`].
+#[derive(Debug, Clone)]
+struct TemplateView {
+    cwd: PathBuf,
+    vars: IndexMap<String, String>,
+    environments: Option<crate::env::TaskEnvironments>,
+}
+
 /// A loaded `mise.toml`: what it declares, deserialized through
 /// [`MiseTomlDecl`](mise_config::mise_toml::MiseTomlDecl), plus the state loading adds (its path,
 /// template context, hash and editable document).
@@ -66,7 +74,7 @@ pub struct MiseToml {
     min_version: Option<MinVersionSpec>,
     context: TeraContext,
     /// See [`ConfigFile::set_template_view`].
-    template_view: std::sync::OnceLock<(PathBuf, IndexMap<String, String>)>,
+    template_view: std::sync::OnceLock<TemplateView>,
     /// See [`ConfigFile::set_template_env`].
     template_env: std::sync::OnceLock<EnvResults>,
     path: PathBuf,
@@ -316,8 +324,17 @@ impl ConfigFile for MiseToml {
         ToolSource::MiseToml(self.path.clone())
     }
 
-    fn set_template_view(&self, cwd: &Path, vars: &IndexMap<String, String>) {
-        let _ = self.template_view.set((cwd.to_path_buf(), vars.clone()));
+    fn set_template_view(
+        &self,
+        cwd: &Path,
+        vars: &IndexMap<String, String>,
+        envs: Option<&crate::env::TaskEnvironments>,
+    ) {
+        let _ = self.template_view.set(TemplateView {
+            cwd: cwd.to_path_buf(),
+            vars: vars.clone(),
+            environments: envs.cloned(),
+        });
     }
 
     fn set_template_env(&self, env: &EnvResults) {

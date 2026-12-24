@@ -77,10 +77,13 @@ impl HookEnv {
         let watch_files = if Settings::get().env_cache {
             if let Ok(Some(cached)) = ts.try_load_env_cache_full(&config).await {
                 trace!("env_cache: using cached watch_files for early exit check");
+                // The cache lists files that existed; the label patterns also
+                // catch one that is created later.
                 cached
                     .watch_files
                     .iter()
                     .map(|p| WatchFilePattern::from(p.as_path()))
+                    .chain(config.daemon_label_watches())
                     .collect()
             } else {
                 config.watch_files().await?

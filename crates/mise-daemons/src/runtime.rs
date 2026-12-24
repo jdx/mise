@@ -82,12 +82,15 @@ pub struct ExternalConfig {
     /// `pitchfork config add --label` exists, so a registration can say what
     /// hostname label the project is served under.
     pub label: bool,
+    /// `pitchfork config add --shared` exists (2.41.0), so other directories
+    /// can serve under the same label.
+    pub shared: bool,
 }
 
-/// Whether the `config add` command in pitchfork's `usage` output declares a
-/// `--label` flag. Detected rather than versioned so a build that gains the flag
-/// is used as soon as it is installed.
-fn config_add_takes_label(usage: &str) -> bool {
+/// Whether the `config add` command in pitchfork's `usage` output declares
+/// `wanted`, such as `--label`. Detected rather than versioned so a build that
+/// gains the flag is used as soon as it is installed.
+fn config_add_takes(usage: &str, wanted: &str) -> bool {
     fn indent(line: &str) -> usize {
         line.len() - line.trim_start().len()
     }
@@ -140,7 +143,7 @@ fn config_add_takes_label(usage: &str) -> bool {
                 Some(quoted) => quoted.split('"').next().unwrap_or_default(),
                 None => flag.split_whitespace().next().unwrap_or_default(),
             };
-            spec.split_whitespace().any(|name| name == "--label")
+            spec.split_whitespace().any(|name| name == wanted)
         })
 }
 
@@ -191,8 +194,12 @@ pub struct State {
     /// keeps naming the project after the namespace, as it always did.
     #[serde(default)]
     pub label_registered: bool,
+    /// Whether the label is registered with `--shared`, because the
+    /// configuration names it in `[daemons_settings] label`.
+    #[serde(default)]
+    pub label_shared: bool,
     /// Identity of the pitchfork executable that could not take the wanted
-    /// label, so the registration is retried when that executable changes, even
+    /// label or share it, so the registration is retried when that executable changes, even
     /// in place at the same path. Empty when the label was registered, was not
     /// wanted, or the executable could not be examined.
     #[serde(default)]
@@ -631,7 +638,8 @@ impl Runtime {
             );
         }
         Ok(ExternalConfig {
-            label: config_add_takes_label(&usage),
+            label: config_add_takes(&usage, "--label"),
+            shared: config_add_takes(&usage, "--shared"),
         })
     }
 
@@ -984,6 +992,8 @@ impl Runtime {
                 project_label(set, root)
             },
             label_registered: false,
+            label_shared: !set.daemons.is_empty()
+                && root_labels(set, root).is_some_and(|l| l.shared),
             label_unsupported_by: String::new(),
             label_detach_pending: false,
             move_refused_by: String::new(),
@@ -1147,8 +1157,18 @@ impl Runtime {
         let plan = plan_label(stale, removing, running);
         state.label_registered = label.is_some() || plan.pending;
         state.label_detach_pending = plan.pending;
-        if !state.label.is_empty() && !external.label {
+        let shared = state.label_shared && external.shared;
+        let unsupported = !state.label.is_empty()
+            && (!external.label || (state.label_shared && !external.shared));
+        if unsupported {
             state.label_unsupported_by = bin_stamp.clone();
+        }
+        if unsupported && state.label_shared {
+            warn!(
+                "this pitchfork cannot share the hostname label {:?} between projects, so the URLs of {} may not work: upgrade to pitchfork 2.41.0 or later",
+                state.label,
+                root.display(),
+            );
         }
         if removing || plan.detach {
             self.output(
@@ -1182,6 +1202,9 @@ impl Runtime {
                 if let Some(label) = &label {
                     args.push("--label".into());
                     args.push(label.clone());
+                    if shared {
+                        args.push("--shared".into());
+                    }
                 }
                 args
             };
@@ -1318,10 +1341,14 @@ impl Runtime {
 /// package manager upgrade does, not only when its path changes.
 fn label_is_current(previous: &State, wanted: &State, bin_stamp: &str) -> bool {
     wanted.label == previous.label
+        && wanted.label_shared == previous.label_shared
         && !previous.label_detach_pending
-        && (previous.label_registered
-            || wanted.label.is_empty()
-            || (!bin_stamp.is_empty() && previous.label_unsupported_by == bin_stamp))
+        && (wanted.label.is_empty()
+            || if previous.label_unsupported_by.is_empty() {
+                previous.label_registered
+            } else {
+                !bin_stamp.is_empty() && previous.label_unsupported_by == bin_stamp
+            })
 }
 
 /// Path, size and modification time of the executable, following symlinks.
@@ -1361,6 +1388,12 @@ fn plan_label(stale: bool, removing: bool, running: bool) -> LabelPlan {
     }
 }
 
+fn root_labels<'a>(set: &'a DaemonSet, root: &Path) -> Option<&'a crate::urls::RootLabels> {
+    set.labels
+        .get(root)
+        .or_else(|| root.canonicalize().ok().and_then(|r| set.labels.get(&r)))
+}
+
 /// The hostname label mise advertises for a project, empty when it has none.
 ///
 /// Pitchfork treats a registered namespace as the project's hostname label, and
@@ -1369,9 +1402,7 @@ fn plan_label(stale: bool, removing: bool, running: bool) -> LabelPlan {
 /// prints and exports `web.shop.localhost`, so the registration says what the
 /// label is.
 fn project_label(set: &DaemonSet, root: &Path) -> String {
-    set.labels
-        .get(root)
-        .or_else(|| root.canonicalize().ok().and_then(|r| set.labels.get(&r)))
+    root_labels(set, root)
         .and_then(|labels| labels.project.clone())
         .unwrap_or_default()
 }
@@ -1408,12 +1439,7 @@ pub fn resolve_namespace(root: &Path, settings: Option<&DaemonSettings>) -> Resu
 pub fn namespace(root: &Path) -> Result<String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut has_native = false;
-    for name in [
-        "pitchfork.local.toml",
-        "pitchfork.toml",
-        ".config/pitchfork.local.toml",
-        ".config/pitchfork.toml",
-    ] {
+    for name in crate::urls::PITCHFORK_CONFIGS {
         let path = root.join(name);
         if path.exists() {
             let doc: toml::Value = toml::from_str(&std::fs::read_to_string(path)?)?;
@@ -1489,6 +1515,14 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
         header.push_str(&format!(
             "# Hostname routing (per-daemon proxy labels) needs pitchfork {}.\n",
             crate::urls::REQUIRED_PITCHFORK
+        ));
+    }
+    if set.daemons.values().any(|d| {
+        d.table.get("proxy").and_then(toml::Value::as_str) == Some(crate::urls::APEX_LABEL)
+    }) {
+        header.push_str(&format!(
+            "# proxy = \"@\" needs pitchfork {}.\n",
+            crate::urls::APEX_PITCHFORK
         ));
     }
     for daemon in set.daemons.values() {
@@ -1974,21 +2008,47 @@ cmd config help="Attach externally generated configuration to a project." {
 
     #[test]
     fn config_add_label_is_detected_from_usage() {
-        assert!(!config_add_takes_label(""));
+        assert!(!config_add_takes("", "--label"));
         // `--label` on `daemons add` and on `config remove` is not the flag.
-        assert!(!config_add_takes_label(USAGE_WITHOUT_LABEL));
+        assert!(!config_add_takes(USAGE_WITHOUT_LABEL, "--label"));
         let with = USAGE_WITHOUT_LABEL.replace(
             "        flag --namespace {\n            arg <NAMESPACE>\n        }\n",
             "        flag --namespace {\n            arg <NAMESPACE>\n        }\n        flag --label {\n            arg <LABEL>\n        }\n",
         );
         assert_ne!(with, USAGE_WITHOUT_LABEL);
-        assert!(config_add_takes_label(&with));
+        assert!(config_add_takes(&with, "--label"));
         // A short-and-long spelling counts too.
         let quoted = with.replace(
             "flag --label {\n            arg <LABEL>\n        }\n        arg <FILE>",
             "flag \"-l --label\" {\n            arg <LABEL>\n        }\n        arg <FILE>",
         );
-        assert!(config_add_takes_label(&quoted));
+        assert!(config_add_takes(&quoted, "--label"));
+        assert!(!config_add_takes(&with, "--shared"));
+        let shared = with.replace(
+            "        flag --namespace {\n",
+            "        flag --shared\n        flag --namespace {\n",
+        );
+        assert!(config_add_takes(&shared, "--shared"));
+    }
+
+    #[test]
+    fn sharing_a_label_is_registered_again() {
+        let own = label_state("billing", true, "");
+        let shared = State {
+            label_shared: true,
+            ..own.clone()
+        };
+        assert!(!label_is_current(&own, &shared, ""));
+        assert!(!label_is_current(&shared, &own, ""));
+        assert!(label_is_current(&shared, &shared, ""));
+        // Registered without `--shared` by an older pitchfork: retried once it
+        // is replaced.
+        let unshared = State {
+            label_unsupported_by: "/pf:100:1".into(),
+            ..shared.clone()
+        };
+        assert!(label_is_current(&unshared, &shared, "/pf:100:1"));
+        assert!(!label_is_current(&unshared, &shared, "/pf:100:2"));
     }
 
     fn label_state(label: &str, registered: bool, unsupported_by: &str) -> State {
@@ -2131,6 +2191,7 @@ cmd config help="Attach externally generated configuration to a project." {
             super::super::urls::RootLabels {
                 project: Some("shop".into()),
                 worktree: Some("feature".into()),
+                ..Default::default()
             },
         );
         // The worktree component never becomes part of the registered label.
@@ -2220,6 +2281,7 @@ cmd config help="Attach externally generated configuration to a project." {
         DaemonSettings {
             namespace: Some(namespace.to_string()),
             namespace_per_worktree: Some(per_worktree),
+            ..Default::default()
         }
     }
 
@@ -2684,6 +2746,7 @@ cmd config help="Attach externally generated configuration to a project." {
             super::super::urls::RootLabels {
                 project: Some("shop".into()),
                 worktree: None,
+                ..Default::default()
             },
         );
         let rendered = render(&unrouted, &state, false).unwrap();

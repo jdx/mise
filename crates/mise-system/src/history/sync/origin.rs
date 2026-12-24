@@ -19,6 +19,51 @@ use crate::history::tracked::TrackedSet;
 use mise_ui::prompt;
 use mise_util::file::display_path;
 
+/// Each sync runs git from whatever directory mise is in, so a relative path
+/// to a local repository is saved as an absolute one.
+pub fn absolute_local_path(url: &str) -> Result<String> {
+    let path = std::path::Path::new(url);
+    // to git, a `:` before the first `/` makes it a URL or `host:path`, and a
+    // leading `~` is a home directory
+    let remote = url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if remote || url.starts_with('~') || path.is_absolute() || !path.exists() {
+        return Ok(url.to_string());
+    }
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
+}
+
+/// Whether the saved origin `stored` may name `url`. An older mise saved a
+/// relative path as typed, without the directory it was typed in, so when the
+/// two differ only [`holds_synced_history`] says whether they are one
+/// repository. The deadline for reading those paths is `relative-origin-path`
+/// in mise's `src/migrate.rs`.
+pub(super) fn may_be_saved_as(stored: &str, url: &str) -> Result<bool> {
+    Ok(absolute_local_path(stored)? == url)
+}
+
+/// Whether the branch just fetched into `store` holds the upstream commit this
+/// machine last synced. The record is asked rather than [`UPSTREAM_REF`], which
+/// also moves on a fetch that nothing came of. It is read after the fetch, which
+/// may have converted the history's object format.
+pub(super) fn holds_synced_history(store: &Store) -> Result<bool> {
+    let repo = store
+        .repo()
+        .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
+    let (Some(synced), Some(fetched)) = (
+        run::read_status(store.state_dir())?.upstream_commit,
+        repo.ref_oid(UPSTREAM_REF)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(repo.rev_list(&fetched, usize::MAX)?.contains(&synced))
+}
+
 pub struct SetOptions {
     pub url: String,
     /// The branch asked for; `None` takes the repository's own default branch.
@@ -104,12 +149,32 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let connected = (!status_before.disconnected
-        && status_before.origin_url.as_deref() == Some(opts.url.as_str()))
-    .then_some(status_before.origin_branch.as_deref())
-    .flatten();
+    let exact = status_before.origin_url.as_ref() == Some(&opts.url);
+    // a path an older mise saved as relative, which may be this one
+    let relative = match &status_before.origin_url {
+        Some(stored) if !exact => may_be_saved_as(stored, &opts.url)?.then_some(stored),
+        _ => None,
+    };
+    let connected = (!status_before.disconnected && (exact || relative.is_some()))
+        .then_some(status_before.origin_branch.as_deref())
+        .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
-    if !crate::history::convert::fetch(store, &remote, &branch, false)? {
+    let found = crate::history::convert::fetch(store, &remote, &branch, false)?;
+    // only the history can tell whether this is the connected repository, so
+    // without it neither answer may be assumed
+    let confirmed = relative.is_some() && found && holds_synced_history(store)?;
+    if let Some(stored) = relative
+        && !confirmed
+        && !status_before.disconnected
+    {
+        bail!(
+            "cannot confirm that {} is the repository connected as {stored}: its branch `{branch}` does not hold the history last synced. \
+             `mise dot origin --remove` disconnects, so that it can be connected as another repository (local checkpoints are kept)",
+            opts.url
+        );
+    }
+    let same_url = exact || confirmed;
+    if !found {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
         if repo.ref_oid(UPSTREAM_REF)?.is_some() {
             repo.delete_ref(UPSTREAM_REF)?;
@@ -122,8 +187,7 @@ async fn set_inner(
     run::capture_now(store, tracked);
     let shared = share::current(repo, tracked)?;
     let connected_before = status_before.origin_url.is_some();
-    let same_origin = status_before.origin_url.as_deref() == Some(opts.url.as_str())
-        && status_before.origin_branch.as_deref() == Some(branch.as_str());
+    let same_origin = same_url && status_before.origin_branch.as_deref() == Some(branch.as_str());
     miseprintln!("Every committed tracked-file version is eligible for origin synchronization.");
     // disclosure
     miseprintln!("Setup repository: {} (branch {})", opts.url, branch);

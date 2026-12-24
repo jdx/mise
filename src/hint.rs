@@ -58,10 +58,9 @@ pub(crate) static DISPLAYED_HINTS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| {
 /// as Buildkite runs jobs in a pseudo-terminal, so the terminal checks alone let
 /// them through into every job's log.
 ///
-/// CI is the `ci` setting, read from `CI` as a boolean, rather than
-/// `ci_info`'s detection: that counts `CI=0` as CI, and a vendor variable
-/// such as `GITHUB_ACTIONS` even when `CI` says otherwise, which would leave
-/// no way to ask for hints back.
+/// CI is the `ci` setting, read from `CI` as a boolean, rather than `IS_CI`:
+/// that counts a vendor variable such as `GITHUB_ACTIONS` even when `CI` says
+/// otherwise, which would leave no way to ask for hints back.
 fn hints_allowed() -> bool {
     !(mise_util::testing::in_tests()
         || *mise_util::env::AI_AGENT

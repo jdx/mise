@@ -670,7 +670,9 @@ impl AssetPicker {
             }
         }
 
-        if format.is_archive() {
+        // A `.dmg` or `.pkg` is only installed when named, so it earns no
+        // preference.
+        if format.is_archive() && !format.is_macos_package() {
             return match format {
                 // Prefer zstd over xz over other tarballs: zstd decompresses
                 // faster, which usually beats xz's slightly smaller download.
@@ -811,9 +813,9 @@ pub(crate) fn asset_pattern_hint(pattern: &str) -> &'static str {
     }
 }
 
-/// Assets that cannot become a runnable tool through mise's normal extraction
-/// path. Keep them out of automatic selection while still allowing an explicit
-/// `asset_pattern` or URL to select one for custom installation logic.
+/// Packages and installers, which seldom unpack into a runnable tool. Keep them
+/// out of automatic selection while still allowing an explicit `asset_pattern`
+/// or URL to select one.
 fn is_non_executable_asset(asset: &str) -> bool {
     let asset = asset.to_lowercase();
     let is_package_or_installer = asset.split('.').any(|extension| {

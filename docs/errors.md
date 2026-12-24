@@ -76,7 +76,7 @@ mise trust ~/src/app/mise.toml
 A command you type in a terminal trusts the project for you, as described in
 [Typed in a terminal](/security.html#typed-in-a-terminal). Where that does not
 apply, mise asks before it fails when it can. This error appears where it cannot
-ask, such as in a script, an editor extension, or a command without a terminal,
+ask, such as in an editor extension, a background job, or a script without a terminal,
 and after you answer No. Once you answer No, or run `mise trust --ignore`, later
 commands skip that config without an error until you run `mise trust` on it.
 

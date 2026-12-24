@@ -927,7 +927,8 @@ pub(crate) fn get_watch_files(
     Ok(watches)
 }
 
-/// gets a hash of all MISE_ environment variables
+/// gets a hash of all MISE_ environment variables, and of pitchfork's variables
+/// that the exported daemon URLs are built from
 fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
@@ -935,7 +936,10 @@ fn get_mise_env_vars_hashed() -> String {
         .filter(|(k, _)| k.starts_with("MISE_"))
         .sorted()
         .collect();
-    hash_to_str(&env_vars)
+    // Read as the URLs are built, from the process environment: the pristine
+    // one leaves out a variable that mise's own `[env]` exported.
+    let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
+    hash_to_str(&(env_vars, proxy_env))
 }
 
 pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {

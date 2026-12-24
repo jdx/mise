@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+
+# In CI mise trusts every config. An empty CI, CI=0 and CI=false say it is not
+# CI, unless the variable of a CI service is set too.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset MISE_YES CI GITHUB_ACTIONS GITHUB_ACTION BUILD_NUMBER RUN_ID 2>/dev/null || true
+
+cat <<'EOF' >mise.toml
+[env]
+FROM_CONFIG = "loaded"
+EOF
+
+assert_fail_contains "mise env -s bash </dev/null" "not trusted"
+for off in "" 0 false False; do
+  assert_fail_contains "CI=$off mise env -s bash </dev/null" "not trusted"
+  assert_contains "CI=$off GITHUB_ACTIONS=true mise env -s bash </dev/null" "FROM_CONFIG=loaded"
+  assert_contains "CI=$off BUILD_NUMBER=7 mise env -s bash </dev/null" "FROM_CONFIG=loaded"
+done
+for on in 1 true; do
+  assert_contains "CI=$on mise env -s bash </dev/null" "FROM_CONFIG=loaded"
+done

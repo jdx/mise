@@ -325,6 +325,16 @@ fn backend_override_env_keys(short: &str) -> Arc<[String]> {
     found
 }
 
+/// The backend a `MISE_BACKENDS_<TOOL>` variable gives the tool `short`.
+pub(crate) fn env_backend_override(short: &str) -> Option<String> {
+    if !crate::env::backend_override_vars_set() {
+        return None;
+    }
+    backend_override_env_keys(short)
+        .iter()
+        .find_map(|key| env::var(key).ok())
+}
+
 fn parse_backend_components(
     short: &str,
     full: Option<&String>,
@@ -1046,7 +1056,10 @@ impl BackendArg {
         self.registry_version.as_deref()
     }
 
-    fn locked_backend_serves_registry_version(&self, backend: &str) -> bool {
+    /// Whether a lock entry's `backend` can still serve the version this tool
+    /// was requested at: the registry moves some tools between backends by
+    /// version, and then the lock does not keep the old one.
+    pub(crate) fn locked_backend_serves_registry_version(&self, backend: &str) -> bool {
         let Some(version) = self.registry_version.as_deref() else {
             return true;
         };
@@ -1242,12 +1255,7 @@ impl BackendArg {
     }
 
     fn env_backend_override(&self) -> Option<String> {
-        if !crate::env::backend_override_vars_set() {
-            return None;
-        }
-        backend_override_env_keys(&self.short)
-            .iter()
-            .find_map(|key| env::var(key).ok())
+        env_backend_override(&self.short)
     }
 
     fn backend_alias_opts_from_loaded_config(&self) -> Option<ToolVersionOptions> {
@@ -1513,6 +1521,19 @@ mod tests {
             assert!(locked.with_registry_version("1.57.0").is_none());
             assert_eq!(locked.full(), full);
         }
+    }
+
+    #[test]
+    fn test_locked_backend_serves_registry_version() {
+        let ba: BackendArg = "protoc-gen-connect-go".into();
+        let old = "go:connectrpc.com/connect/cmd/protoc-gen-connect-go";
+        let serves = |version| {
+            ba.with_registry_version(version)
+                .unwrap()
+                .locked_backend_serves_registry_version(old)
+        };
+        assert!(serves("1.19.0"));
+        assert!(!serves("2.0.0"));
     }
 
     #[test]

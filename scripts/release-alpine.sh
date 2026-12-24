@@ -36,11 +36,13 @@ if [ -n "${ALPINE_GITLAB_SSH_KEY:-}" ]; then
 	echo "$ALPINE_GITLAB_SSH_KEY" >/home/packager/.ssh/gitlab_alpine
 	set -x
 	chmod 600 /home/packager/.ssh/gitlab_alpine
-	echo "gitlab.alpinelinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA3AxnPM+Cquq/2QXWWmuHdgmfMIU+v/7kV/k3p+KpBd" >/home/packager/.ssh/known_hosts
+	# Published with its fingerprint at
+	# https://alpinelinux.org/posts/gitlab-reopened-after-security-incident/
+	echo "gitlab.alpinelinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK4/XEEdwtUWR6lvyC9XfefskSmWuvxeUK6byjxSAzsa" >/home/packager/.ssh/known_hosts
 	export GIT_SSH_COMMAND="ssh -i /home/packager/.ssh/gitlab_alpine -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/packager/.ssh/known_hosts -o StrictHostKeyChecking=yes"
-	git remote add jdxcode "git@gitlab.alpinelinux.org:jdxcode/aports.git"
+	git remote add jdx "git@gitlab.alpinelinux.org:jdx/aports.git"
 else
-	git remote add jdxcode "https://jdxcode:$GITLAB_TOKEN@gitlab.alpinelinux.org/jdxcode/aports.git/"
+	git remote add jdx "https://jdxcode:$GITLAB_TOKEN@gitlab.alpinelinux.org/jdx/aports.git/"
 fi
 git checkout -mb mise
 cd community/mise
@@ -63,7 +65,7 @@ git commit -m "community/mise: upgrade to ${MISE_VERSION#v}"
 if [ "$DRY_RUN" == 0 ]; then
 	# Keep a copy of the bump on GitHub first. gitlab.alpinelinux.org may answer
 	# the push below with an HTTP 418 anti-bot challenge from CI IP ranges; the
-	# build takes ~40 minutes, so this lets someone finish the push from a
+	# build takes up to an hour, so this lets someone finish the push from a
 	# machine GitLab accepts instead of re-running the whole job. Best effort:
 	# a failure here must not block the real push.
 	{ set +x; } 2>/dev/null
@@ -79,7 +81,7 @@ if [ "$DRY_RUN" == 0 ]; then
 
 	pushed=0
 	for attempt in 1 2 3; do
-		if git push jdxcode -f; then
+		if git push jdx -f; then
 			pushed=1
 			break
 		fi
@@ -89,19 +91,19 @@ if [ "$DRY_RUN" == 0 ]; then
 		fi
 	done
 	if [ "$pushed" == 0 ]; then
-		echo "::error::could not push to gitlab.alpinelinux.org/jdxcode/aports (likely an HTTP 418 bot challenge on CI IPs)."
+		echo "::error::could not push to gitlab.alpinelinux.org/jdx/aports (likely an HTTP 418 bot challenge on CI IPs)."
 		if [ "$backup_ok" == 1 ]; then
 			cat <<EOF
 The bump is committed at github.com/$ALPINE_BACKUP_REPO branch $backup_branch. To finish by hand:
   git clone --branch $backup_branch --single-branch https://github.com/$ALPINE_BACKUP_REPO.git aports
   cd aports && git checkout -b mise
-  git push git@gitlab.alpinelinux.org:jdxcode/aports.git mise -f
-  GITLAB_HOST=gitlab.alpinelinux.org glab mr create --fill --yes -H jdxcode/aports -R alpine/aports
+  git push git@gitlab.alpinelinux.org:jdx/aports.git mise -f
+  GITLAB_HOST=gitlab.alpinelinux.org glab mr create --fill --yes -H jdx/aports -R alpine/aports
 EOF
 		else
 			cat <<EOF
 The GitHub backup push also failed, so the commit only existed in this job. Re-run the job, or
-bump community/mise/APKBUILD (pkgver, then abuild checksum) by hand and push it to jdxcode/aports.
+bump community/mise/APKBUILD (pkgver, then abuild checksum) by hand and push it to jdx/aports.
 EOF
 		fi
 		exit 1
@@ -111,7 +113,7 @@ fi
 open_mr="$(glab mr list -R alpine/aports --author=@me)"
 if [[ $open_mr != "Showing"* ]]; then
 	if [ "$DRY_RUN" == 0 ]; then
-		DEBUG=1 glab mr create --fill --yes -H jdxcode/aports -R alpine/aports
+		DEBUG=1 glab mr create --fill --yes -H jdx/aports -R alpine/aports
 	fi
 fi
 #git show

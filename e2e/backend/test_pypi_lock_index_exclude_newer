@@ -38,3 +38,34 @@ assert_not_contains "mise lock 2>&1" "dependency graph unavailable"
 sidecar=$(find .mise/locks/pypi-mise-exposed -mindepth 1 -maxdepth 1)
 assert_contains "grep -A3 '^name = \"mise-lock-extra\"' $sidecar/uv.lock" "registry = \"http://127.0.0.1:$port/private/simple/\""
 assert_contains "cat $sidecar/pyproject.toml" "exclude-newer = false"
+
+# The tool itself pinned to that index keeps the cutoff: the registry listing its
+# version without an upload time says nothing about the index it comes from.
+write_pinned_root() {
+  local index_path=${2:-private/simple} login=${3:-}
+  cat >mise.toml <<EOF_PINNED
+[tools]
+uv = "0.12.10"
+python = "3.12.11"
+"pypi:mise-lock-extra" = { version = "1.0.0", indexes = [{ name = "private", url = "http://127.0.0.1:$port/$index_path/", explicit = true$1 }], sources = { mise-lock-extra = { index = "private" } } }
+[settings]
+lockfile = true
+minimum_release_age = "7d"
+pypi.registry_url = "http://${login}127.0.0.1:$port/pypi/{}/json"
+EOF_PINNED
+  mise trust
+  rm -rf mise.lock .mise
+}
+
+write_pinned_root ""
+assert_contains "mise lock 2>&1" "dependency graph unavailable"
+
+write_pinned_root ", exclude-newer = false"
+assert_not_contains "mise lock 2>&1" "dependency graph unavailable"
+assert_contains "cat mise.lock" 'path = ".mise/locks/pypi-mise-lock-extra/1.0.0~'
+
+# An index that is the registry's own stays exempt, whatever login the registry URL
+# carries: an index entry's URL cannot carry one.
+write_pinned_root "" simple "tester@"
+assert_not_contains "mise lock 2>&1" "dependency graph unavailable"
+assert_contains "cat mise.lock" 'path = ".mise/locks/pypi-mise-lock-extra/1.0.0~'

@@ -349,6 +349,8 @@ pub(super) mod tests {
                     let mut read = String::new();
                     body.read_to_string(&mut read).unwrap();
                     assert_eq!(read, "xxxxxxxx");
+                    // Reading to the end must not release the permit.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }

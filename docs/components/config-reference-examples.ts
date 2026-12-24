@@ -592,6 +592,13 @@ run = "cargo build"
 output = "interleave"
 run = "npm run watch"
 `,
+  "tasks.<name>.mise_env": toml`
+[tasks.test]
+# Loads mise.test.toml for this task
+mise_env = "test"
+run = "rspec"
+`,
+
   "tasks.<name>.quiet": toml`
 # Do not print the \`[task] $ command\` line
 [tasks.version]
@@ -1291,6 +1298,7 @@ full = ["default", "worker"]
 [daemons_settings]
 namespace = "my-app"
 namespace_per_worktree = true
+label = "my-system"
 `,
   doctor: toml`
 [doctor.checks.openssl]
@@ -1549,6 +1557,24 @@ submodules = true
   "bootstrap.plugins": toml`
 [bootstrap.plugins]
 brew = "https://github.com/my-org/mise-package-plugin"
+`,
+  "bootstrap.plugins.<name>.url": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+`,
+  "bootstrap.plugins.<name>.version": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+`,
+  "bootstrap.plugins.<name>.version_prefix": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
 `,
   "bootstrap.files": toml`
 [bootstrap.files."/etc/ssh/sshd_config.d/10-hardening.conf"]

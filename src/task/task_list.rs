@@ -13,7 +13,7 @@ use demand::{DemandOption, MultiSelect, Select};
 use eyre::{Result, bail, ensure, eyre};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -683,7 +683,7 @@ pub async fn get_task_lists(
                 {
                     context
                         .path_hints
-                        .push(relative.to_string_lossy().into_owned());
+                        .insert(relative.to_string_lossy().into_owned());
                 }
                 let tasks = match config.tasks_with_context(Some(&context)).await {
                     Ok(tasks) => Some(tasks),
@@ -822,7 +822,7 @@ pub async fn get_task_lists(
 pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<Vec<Task>> {
     // Iteratively discover all path hints by loading tasks and their dependencies
     // This handles chains like: //A:B -> :C -> :D -> //E:F where we need to discover E
-    let mut all_path_hints = HashSet::new();
+    let mut all_path_hints = BTreeSet::new();
     let mut tasks_to_process: Vec<Task> = tasks.clone();
     let mut processed_tasks = HashSet::new();
 
@@ -855,7 +855,7 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
 
         // Load tasks with current path hints to discover dependencies
         let ctx = Some(TaskLoadContext {
-            path_hints: all_path_hints.iter().cloned().collect(),
+            path_hints: all_path_hints.clone(),
             load_all: false,
             ..Default::default()
         });
@@ -873,7 +873,7 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
     // Now load all tasks with the complete set of path hints
     let ctx = if !all_path_hints.is_empty() {
         Some(TaskLoadContext {
-            path_hints: all_path_hints.into_iter().collect(),
+            path_hints: all_path_hints,
             load_all: false,
             ..Default::default()
         })

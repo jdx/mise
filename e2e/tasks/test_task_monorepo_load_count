@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# `mise run` must not load the monorepo task list again for every task in the run
+# https://github.com/jdx/mise/discussions/17414
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["app*", "lib*"]
+TOML
+
+# Every app task depends on a library that is not requested on the command line, so each
+# task asks for its own paths as well as those of the whole run.
+for i in 1 2 3 4 5 6 7 8; do
+  mkdir -p "app$i" "lib$i"
+  cat <<TOML >"app$i/mise.toml"
+[tasks.test]
+run = 'echo tested app$i'
+depends = ["//lib$i:build"]
+TOML
+  cat <<TOML >"lib$i/mise.toml"
+[tasks.build]
+run = 'echo built lib$i'
+TOML
+done
+
+assert_contains "mise run '//...:test'" "built lib8"
+assert_contains "mise run '//...:test'" "tested app8"
+
+loads="$(MISE_LOG_LEVEL=trace mise run -n '//...:test' 2>&1 | grep -c 'load_all_tasks_with_context start')"
+# 16 tasks: a fixed handful of loads, not one per task
+if [[ $loads -lt 1 || $loads -gt 4 ]]; then
+  fail "expected the task list to be loaded at most 4 times, got $loads"
+fi
+ok "task list was loaded $loads times"

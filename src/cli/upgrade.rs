@@ -189,9 +189,10 @@ pub(crate) struct Upgrade {
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
     /// With --pr, include project updates (including go.mod) in the same PR. With
     /// --dry-run, list the package manager commands without running them.
-    /// --bump also moves the `version` of each `[skills]` entry, but only when
-    /// no tool is named. It does not apply to project packages. An explicit --minimum-release-age also
-    /// applies to them within their manifest ranges.
+    /// --bump also moves the `version` of each `[skills]` and `[bootstrap.plugins]`
+    /// entry, but only when no tool is named. It does not apply to project
+    /// packages. An explicit --minimum-release-age also applies to them within
+    /// their manifest ranges.
     ///
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
@@ -286,6 +287,11 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     skip_skills: bool,
 
+    /// Leave `[bootstrap.plugins]` alone, as an `[upgrade_prs]` group or a
+    /// bootstrap that skips plugins does.
+    #[usage(skip)]
+    skip_plugins: bool,
+
     /// Fail when a tool could not be checked for updates, as an `[upgrade_prs]`
     /// group does: its pull request would otherwise look up to date.
     #[usage(skip)]
@@ -378,6 +384,12 @@ impl Upgrade {
             installed_only: true,
             ..Default::default()
         }
+    }
+
+    /// Leaves `[bootstrap.plugins]` alone, for a bootstrap that skips them.
+    pub(super) fn skip_plugins(mut self, skip: bool) -> Self {
+        self.skip_plugins = skip;
+        self
     }
 
     pub(super) fn is_dry_run(&self) -> bool {
@@ -544,6 +556,54 @@ impl Upgrade {
         Ok(upgrade)
     }
 
+    /// Move the installed `[bootstrap.plugins]` entries that have a `version`,
+    /// on the runs that move skills, except those that open a pull request: the
+    /// installed plugin is shared, and could not be put back. Returns how many moved, or would have,
+    /// and the ones that failed.
+    async fn upgrade_plugins(&self, config: &Arc<Config>) -> Result<(usize, Vec<String>)> {
+        let mut upgraded = 0;
+        let mut failed = vec![];
+        if !self.tool.is_empty()
+            || self.interactive
+            || self.vulnerable
+            || self.for_auto_update
+            || self.skip_skills
+            || self.skip_plugins
+            || self.pr
+        {
+            return Ok((upgraded, failed));
+        }
+        let global = match self.scope() {
+            ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
+            ConfigScope::LocalOnly => Some(false),
+            ConfigScope::All => None,
+        };
+        let checked = crate::cli::bootstrap::plugin_updates(config, global, self.bump).await?;
+        failed.extend(checked.unchecked);
+        for update in checked.updates {
+            let change = format!(
+                "plugin {} from {} to {}",
+                update.name, update.current, update.latest.tag
+            );
+            if self.is_dry_run() {
+                miseprintln!("Would upgrade {change}");
+                upgraded += 1;
+                continue;
+            }
+            match crate::cli::bootstrap::upgrade_plugin(config, &update).await {
+                Ok(()) => {
+                    info!("upgraded {change}");
+                    upgraded += 1;
+                }
+                Err(err) => {
+                    error!("failed to upgrade {change}: {err:#}");
+                    failed.push(format!("plugin:{}", update.name));
+                }
+            }
+        }
+        Ok((upgraded, failed))
+    }
+
     fn scope(&self) -> ConfigScope {
         if self.for_auto_update || self.global {
             ConfigScope::GlobalOnly
@@ -563,6 +623,7 @@ impl Upgrade {
             pin: group.pin,
             requirement_only: group.requirement_only,
             skip_skills: !group.skills,
+            skip_plugins: true,
             jobs: group.jobs,
             raw: group.raw,
             fail_unchecked: true,
@@ -836,6 +897,7 @@ impl Upgrade {
             crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let skills = self.upgrade_skills(&mut config).await?;
+        let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())
@@ -1312,7 +1374,10 @@ impl Upgrade {
         if !skills.failed.is_empty() {
             eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }
-        if skills.upgraded > 0 && self.dry_run_code {
+        if !plugins_failed.is_empty() {
+            eyre::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
+        }
+        if (skills.upgraded > 0 || plugins_upgraded > 0) && self.dry_run_code {
             return Err(exit::request(1));
         }
 

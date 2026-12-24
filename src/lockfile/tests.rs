@@ -990,8 +990,28 @@ fn untrusted_lockfile_may_not_pin_a_version_that_needs_trust() {
         "cargo:o/s".to_string(),
         vec![basic_tool("tag:v1.0.0", "cargo:o/s")],
     );
+    // The version of these is a git ref without a prefix.
+    lockfile.tools.insert(
+        "npm:github:o/r".to_string(),
+        vec![basic_tool("5a457dc2a9", "npm:github:o/r")],
+    );
+    lockfile.tools.insert(
+        "pipx:psf/black".to_string(),
+        vec![
+            basic_tool("refs/pull/1/head", "pipx:psf/black"),
+            basic_tool("24.3.0", "pipx:psf/black"),
+        ],
+    );
     lockfile.drop_what_needs_trust(Path::new("mise.lock"));
-    assert_eq!(lockfile.tools.keys().collect::<Vec<_>>(), vec!["cargo:o/s"]);
+    let kept = lockfile
+        .tools
+        .iter()
+        .flat_map(|(tool, entries)| entries.iter().map(move |e| (&**tool, &*e.version)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept,
+        vec![("cargo:o/s", "tag:v1.0.0"), ("pipx:psf/black", "24.3.0")]
+    );
 }
 
 #[test]

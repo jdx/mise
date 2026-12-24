@@ -269,7 +269,7 @@ impl Config {
     /// `MISE_LOCKFILE=1` predates automatic creation and continues to mean
     /// "read and maintain existing lockfiles" for backwards compatibility.
     pub fn lockfile_creation_enabled(&self) -> bool {
-        Settings::get().lockfile_creation_enabled()
+        self.lockfile_setting() == Some(true)
             && self.config_files.values().any(|cf| {
                 cf.settings()
                     .is_some_and(|settings| settings.lockfile == Some(true))
@@ -723,6 +723,29 @@ pub(crate) fn monorepo_lockfile_root_from_dir(dir: &Path) -> Option<PathBuf> {
     if let Some(root) = MONOREPO_LOCKFILE_ROOT_FROM_DIR.lock().unwrap().get(dir) {
         return root.clone();
     }
+    let root = monorepo_lockfile_root_for(&declaring_configs_from_dir(dir));
+    MONOREPO_LOCKFILE_ROOT_FROM_DIR
+        .lock()
+        .unwrap()
+        .insert(dir.to_path_buf(), root.clone());
+    root
+}
+
+/// The directories whose configs share the monorepo lockfile that applies to
+/// `dir`: the root and each of `[monorepo].config_roots`. None outside one.
+pub(crate) fn monorepo_lockfile_sharing_dirs(dir: &Path) -> Vec<PathBuf> {
+    let config_files = declaring_configs_from_dir(dir);
+    let Some(root) = monorepo_lockfile_root_for(&config_files) else {
+        return vec![];
+    };
+    std::iter::once(root)
+        .chain(monorepo_config_root_dirs_for(&config_files, None).unwrap_or_default())
+        .collect()
+}
+
+/// The project configs in `dir` and its ancestors that can declare a monorepo
+/// root, read without evaluating anything.
+fn declaring_configs_from_dir(dir: &Path) -> ConfigMap {
     let paranoid = Settings::try_get().is_ok_and(|settings| settings.paranoid.config());
     let mut config_files = ConfigMap::new();
     for ancestor in all_dirs_from(dir).unwrap_or_default() {
@@ -751,12 +774,7 @@ pub(crate) fn monorepo_lockfile_root_from_dir(dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let root = monorepo_lockfile_root_for(&config_files);
-    MONOREPO_LOCKFILE_ROOT_FROM_DIR
-        .lock()
-        .unwrap()
-        .insert(dir.to_path_buf(), root.clone());
-    root
+    config_files
 }
 
 /// The workspace projects of the monorepo `config_files` are in, as the workspace providers

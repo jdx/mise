@@ -1350,6 +1350,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
                 long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -1372,8 +1374,9 @@ How to sync with the repository: sync, fetch-only, or manual
                 }
                 flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
                 flag "-h --help" help="Print help" action=help builtin=#true
-                arg <URL> help="The repository URL (any Git URL; use a private repository)"
+                arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
                 example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+                example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
                 example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
             }
             example "mise dot origin" help="Show the connected repository"
@@ -3143,7 +3146,7 @@ place.
 
 It asks before removing anything unless `--yes`, `MISE_YES`, or the `yes`
 setting is set, and fails when there is no terminal to ask. mise turns on
-the `yes` setting when `CI` is set.
+the `yes` setting when `CI` is set and not empty, `0`, `no` or `false`.
 
 Packages, repositories, and Compose projects are not removed; the output
 says how to clean them up. Accounts, system services, the firewall, and
@@ -4189,6 +4192,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
             long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -4211,8 +4216,9 @@ How to sync with the repository: sync, fetch-only, or manual
             }
             flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg <URL> help="The repository URL (any Git URL; use a private repository)"
+            arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
             example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+            example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
             example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
         }
         example "mise dot origin" help="Show the connected repository"
@@ -4649,8 +4655,10 @@ Only `mise x` runs the hook. For tasks, use
 `mise x --flake --hook -- mise run TASK`, which runs them
 inside the shell, below the project's tools and [env]. The hook is
 project code. It runs with your permissions, files and network, in
-bash, after you approve its exact text, and what it exports
-reaches the command.
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -4781,8 +4789,10 @@ Only `mise x` runs the hook. For tasks, use
 `mise x --flake --hook -- mise run TASK`, which runs them
 inside the shell, below the project's tools and [env]. The hook is
 project code. It runs with your permissions, files and network, in
-bash, after you approve its exact text, and what it exports
-reaches the command.
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -5877,13 +5887,15 @@ platform entry without the URL or checksum the install needs, or a
 dependency graph that is missing, was edited, or does not describe the
 locked package. It checks the platforms `mise lock` would lock (see
 `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-and writes nothing: remote task includes are skipped, and a remote
-config include is read from its cache, failing when it was never
-fetched. Each platform entry lists the provenance type recorded when
-the lockfile was generated (such as `github-attestations`), `checksum
-only`, or `none`. A locked install may check only the recorded checksum
-(see `locked_verify_provenance`). Combine with `--json` for one object
-per platform entry.
+and writes nothing: remote task and config includes are read from
+their cache. A task include that was never fetched is skipped with a
+warning, as is every remote task include with `task.remote_no_cache`,
+and a config include that was never fetched fails. Each platform entry
+lists the provenance type recorded when the lockfile was generated
+(such as `github-attestations`), `checksum only`, or `none`. A locked
+install may check only the recorded checksum (see
+`locked_verify_provenance`). Combine with `--json` for one object per
+platform entry.
 """#
     }
     flag --verify help="Record a digest of each tool's installed files for verifying installs" {
@@ -7145,7 +7157,7 @@ run before `mise exec` and `mise run` unless you pass --no-deps.
     after_long_help "\u{1b}[1m\u{1b}[4mConfiguration:\u{1b}[22m\u{1b}[24m\n\n```toml\n# Built-in npm provider; needs package.json and package-lock.json\n[deps.npm]\nauto = true              # run before mise exec and mise run\n\n# Custom provider\n[deps.codegen]\nauto = true\nsources = [\"schema/*.graphql\"]\noutputs = [\"src/generated/\"]\nrun = \"npm run codegen\"\n```\n\nSee https://mise.jdx.dev/dev-tools/deps.html."
     flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
     flag "-f --force" help="Run providers even when their outputs are up to date"
-    flag "-n --dry-run" help="Show which providers would run, without running them"
+    flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
     flag --list help="List configured providers with their status, sources, and outputs"
     flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
         long_help #"""
@@ -7188,11 +7200,12 @@ Install project dependencies
 Runs each provider whose inputs changed or whose outputs are missing. Pass
 PROVIDER to run only that one, --force to run regardless, or
 `--explain PROVIDER` to see why it would or would not run. With --explain,
-mise runs nothing and exits non-zero unless the provider is fresh.
+the only thing mise runs is the provider's `skip_if` check, if it has one, and
+it exits non-zero unless the provider is fresh.
 """#
         flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
         flag "-f --force" help="Run providers even when their outputs are up to date"
-        flag "-n --dry-run" help="Show which providers would run, without running them"
+        flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
         flag --list help="List configured providers with their status, sources, and outputs"
         flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
             long_help #"""
@@ -7570,7 +7583,7 @@ Values below 1 are treated as 1.
 """#
         arg <JOBS>
     }
-    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
     flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
         long_help #"""
 [experimental] Run the tasks' commands on another machine over SSH
@@ -7820,8 +7833,10 @@ Only `mise x` runs the hook. For tasks, use
 `mise x --flake --hook -- mise run TASK`, which runs them
 inside the shell, below the project's tools and [env]. The hook is
 project code. It runs with your permissions, files and network, in
-bash, after you approve its exact text, and what it exports
-reaches the command.
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
     }
     mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -7881,14 +7896,15 @@ cmd search help="Search for available tools" effect=read {
 Search for available tools
 
 Searches the registry and the tool lists of installed backend plugins for
-tools matching NAME. When nothing matches, it also searches the aqua
-registry. Prefix NAME with `npm:`, `cargo:`, `gem:`, or `dotnet:` to also
-search that package registry, or pass `--all` to search every source.
+tools matching NAME, and the tools `[tool_alias]` defines. When nothing
+matches, it also searches the aqua registry. Prefix NAME with `npm:`,
+`cargo:`, `conda:`, `gem:`, or `dotnet:` to also search that package
+registry, or pass `--all` to search every source.
 
 Matching is fuzzy by default. Use `--match-type equal` or
 `--match-type contains` for stricter matches.
 """#
-    flag "-a --all" help="Search every source: the registry, aqua, installed backend plugins, and the npm, cargo, gem, and dotnet package registries"
+    flag "-a --all" help="Search every source: the registry, aqua, installed backend plugins, and the npm, cargo, conda, gem, and dotnet package registries"
     flag "-i --interactive" help="Show an interactive search menu" {
         conflicts "--match-type" "--no-header"
     }
@@ -9237,7 +9253,7 @@ Values below 1 are treated as 1.
 """#
             arg <JOBS>
         }
-        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
         flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
             long_help #"""
 [experimental] Run the tasks' commands on another machine over SSH
@@ -9487,8 +9503,10 @@ Only `mise x` runs the hook. For tasks, use
 `mise x --flake --hook -- mise run TASK`, which runs them
 inside the shell, below the project's tools and [env]. The hook is
 project code. It runs with your permissions, files and network, in
-bash, after you approve its exact text, and what it exports
-reaches the command.
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
         }
         mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -10163,7 +10181,7 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
         long_help #"""
 Also run dependency upgrade providers in the current directory (experimental)
 
-Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump also moves the `version` of each `[skills]` entry, but only when no tool is named. It does not apply to project packages. An explicit --minimum-release-age also applies to them within their manifest ranges.
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump also moves the `version` of each `[skills]` and `[bootstrap.plugins]` entry, but only when no tool is named. It does not apply to project packages. An explicit --minimum-release-age also applies to them within their manifest ranges.
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
@@ -11171,13 +11189,15 @@ platform entry without the URL or checksum the install needs, or a
 dependency graph that is missing, was edited, or does not describe the
 locked package. It checks the platforms `mise lock` would lock (see
 `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-and writes nothing: remote task includes are skipped, and a remote
-config include is read from its cache, failing when it was never
-fetched. Each platform entry lists the provenance type recorded when
-the lockfile was generated (such as `github-attestations`), `checksum
-only`, or `none`. A locked install may check only the recorded checksum
-(see `locked_verify_provenance`). Combine with `--json` for one object
-per platform entry.
+and writes nothing: remote task and config includes are read from
+their cache. A task include that was never fetched is skipped with a
+warning, as is every remote task include with `task.remote_no_cache`,
+and a config include that was never fetched fails. Each platform entry
+lists the provenance type recorded when the lockfile was generated
+(such as `github-attestations`), `checksum only`, or `none`. A locked
+install may check only the recorded checksum (see
+`locked_verify_provenance`). Combine with `--json` for one object per
+platform entry.
 """# {
         cli "--check"
     }

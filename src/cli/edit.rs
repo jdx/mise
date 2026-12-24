@@ -7,7 +7,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use indoc::formatdoc;
 use mise_interactive_config::{
     BackendInfo, BackendProvider, ConfigResult, InteractiveConfig, ToolInfo, ToolProvider,
-    VERSION_CUSTOM_MARKER, VersionProvider, version_variants,
+    VersionProvider,
 };
 
 use strum::IntoEnumIterator;
@@ -87,6 +87,10 @@ impl VersionProvider for MiseVersionProvider {
         let latest = backend.latest_version(&config, None, None).await.ok()??;
         offerable_version(&ba, latest)
     }
+
+    fn offers(&self, tool: &str, choice: &str) -> bool {
+        is_offerable_choice(&Arc::new(BackendArg::from(tool)), choice)
+    }
 }
 
 /// Keeps a version a backend reported only if the editor can save it into `[tools]` as written.
@@ -98,9 +102,10 @@ impl VersionProvider for MiseVersionProvider {
 /// could run commands with exec(), every time the saved config loads, and control characters
 /// would reach the terminal the choices are drawn on. Nor is a selector that needs trust, such
 /// as `path:`, offered: the editor may save into global config, which is trusted, and the
-/// version was not the user's choice. Each choice must also read back from `[tools]` as a
+/// version was not the user's choice. The version must also read back from `[tools]` as a
 /// request for `ba`: an install accepts a name such as `release:1.2` that a config cannot
-/// declare. Without a version the editor asks for one in its text field.
+/// declare. Without a version the editor asks for one in its text field. Each choice is checked
+/// again by [`is_offerable_choice`].
 fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
     if crate::tera::contains_template_syntax(&version)
         || config_file::version_requires_trust(&version)
@@ -108,11 +113,18 @@ fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
         return None;
     }
     validate_installable_version(&version).ok()?;
-    version_variants(&version)
-        .iter()
-        .filter(|choice| *choice != VERSION_CUSTOM_MARKER)
-        .all(|choice| ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok())
+    ToolRequest::new(ba.clone(), &version, ToolSource::Unknown)
+        .is_ok()
         .then_some(version)
+}
+
+/// Whether the editor may offer `choice`, a version or a prefix it cuts from one. The version of
+/// a tool from git needs trust if it may be a commit id: the latest version of an `npm:` git
+/// source without tags is one, and `20260901`, cut from the tag `20260901.1`, may be. The editor
+/// still offers the other choices, such as `latest`.
+fn is_offerable_choice(ba: &Arc<BackendArg>, choice: &str) -> bool {
+    !config_file::tool_version_requires_trust(&ba.short, choice)
+        && ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok()
 }
 
 /// Keeps a version read from a file such as `.nvmrc` only if it holds no template syntax or
@@ -591,6 +603,7 @@ fn extract_version(tool: &str, path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mise_interactive_config::VERSION_CUSTOM_MARKER;
 
     #[cfg(unix)]
     #[test]
@@ -663,6 +676,30 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_version_that_needs_trust_is_left_out_of_the_choices() {
+        let provider = MiseVersionProvider {
+            path: PathBuf::from("mise.toml"),
+        };
+        let git = "npm:github:o/r";
+        let ba = Arc::new(BackendArg::from(git));
+        assert!(offerable_version(&ba, "20260901.1".to_string()).is_some());
+        assert_eq!(
+            provider.version_choices(git, "20260901.1"),
+            ["latest", "20260901.1", VERSION_CUSTOM_MARKER]
+        );
+        // the tip of the default branch is not offered as a pin, but following it is
+        assert!(offerable_version(&ba, "5a457dc2a9".to_string()).is_some());
+        assert_eq!(
+            provider.version_choices(git, "5a457dc2a9"),
+            ["latest", VERSION_CUSTOM_MARKER]
+        );
+        assert_eq!(
+            provider.version_choices("dummy", "20260901.1"),
+            ["latest", "20260901", "20260901.1", VERSION_CUSTOM_MARKER]
+        );
+    }
+
+    #[test]
     fn offerable_version_keeps_a_plain_version() {
         let ba = Arc::new(BackendArg::from("dummy"));
         for v in [
@@ -707,6 +744,8 @@ mod tests {
         ] {
             assert_eq!(offerable_version(&ba, v.to_string()), None, "{v:?}");
         }
+        let ba = Arc::new(BackendArg::from("npm:github:o/r"));
+        assert!(offerable_version(&ba, "v1.2.0".to_string()).is_some());
     }
 
     #[test]

@@ -231,6 +231,37 @@ impl MiseToml {
         Ok(true)
     }
 
+    /// Replace `old` with `version` as the version of the
+    /// `[bootstrap.plugins]` entry `name`. Returns whether it had `old`.
+    pub fn set_bootstrap_plugin_version(
+        &mut self,
+        name: &str,
+        old: &str,
+        version: &str,
+    ) -> eyre::Result<bool> {
+        let mut found = false;
+        self.edit_doc(|doc| {
+            let value = doc
+                .get_mut("bootstrap")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|bootstrap| bootstrap.get_mut("plugins"))
+                .and_then(Item::as_table_like_mut)
+                .and_then(|plugins| plugins.get_mut(name))
+                .and_then(Item::as_table_like_mut)
+                .and_then(|plugin| plugin.get_mut("version"))
+                .and_then(Item::as_value_mut)
+                .filter(|value| value.as_str() == Some(old));
+            if let Some(value) = value {
+                let decor = value.decor().clone();
+                *value = version.into();
+                *value.decor_mut() = decor;
+                found = true;
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
     /// Remove `[skills.<name>]`, and `[skills]` when that leaves it empty.
     /// Returns whether there was an entry.
     pub fn remove_skill(&mut self, name: &str) -> eyre::Result<bool> {

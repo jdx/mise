@@ -107,7 +107,7 @@ impl Workers {
         let mut reported = None;
         crate::cmd::RunningPidGuard::wait_reported(
             child,
-            Duration::from_millis(500),
+            super::interrupt_grace(),
             || {
                 if reported.is_none() && self.ready()? {
                     let mut raw = [0; 4];

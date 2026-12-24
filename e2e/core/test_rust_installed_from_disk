@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# mise confirms an installed toolchain from rustup's files and only starts
+# rustup when those files do not settle the question.
+
+export MISE_RUSTUP_HOME="$PWD/rustup"
+export MISE_CARGO_HOME="$PWD/cargo"
+
+# Naming the host keeps the layout the same whatever this mise was built for.
+host=x86_64-unknown-linux-gnu
+rustlib="$MISE_RUSTUP_HOME/toolchains/1.81.0-$host/lib/rustlib"
+
+mkdir -p "$rustlib" "$MISE_CARGO_HOME/bin"
+cat >"$MISE_RUSTUP_HOME/settings.toml" <<EOF2
+version = "12"
+default_host_tuple = "$host"
+profile = "minimal"
+EOF2
+printf 3 >"$rustlib/rust-installer-version"
+printf 'manifest-version = "2"\n' >"$rustlib/multirust-channel-manifest.toml"
+printf '%s\n' "cargo-$host" "rust-std-$host" "rustc-$host" \
+  "clippy-preview-$host" rust-std-wasm32-unknown-unknown >"$rustlib/components"
+{
+  echo 'config_version = "1"'
+  while read -r component; do
+    printf '[[components]]\npkg = "%s"\ntarget = "*"\n' "$component"
+  done <"$rustlib/components"
+} >"$rustlib/multirust-config.toml"
+
+cat >"$MISE_CARGO_HOME/bin/cargo" <<'EOF2'
+#!/usr/bin/env bash
+echo "cargo"
+EOF2
+
+cat >"$MISE_CARGO_HOME/bin/rustc" <<'EOF2'
+#!/usr/bin/env bash
+echo "rustc ${RUSTUP_TOOLCHAIN:-unknown}"
+EOF2
+
+# Answers as rustup would, from the same files.
+cat >"$MISE_CARGO_HOME/bin/rustup" <<'EOF2'
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "$*" >>"$MISE_CARGO_HOME/rustup.log"
+
+case "$1 $2" in
+	"show profile")
+		echo minimal
+		;;
+	"component list")
+		sed 's/-preview//' "$MISE_RUSTUP_HOME"/toolchains/*/lib/rustlib/components
+		;;
+	"target list")
+		sed -n 's/^rust-std-//p' "$MISE_RUSTUP_HOME"/toolchains/*/lib/rustlib/components
+		;;
+	"toolchain install") ;;
+	*)
+		echo "unexpected rustup args: $*" >&2
+		exit 1
+		;;
+esac
+EOF2
+
+chmod +x "$MISE_CARGO_HOME/bin/cargo" "$MISE_CARGO_HOME/bin/rustc" "$MISE_CARGO_HOME/bin/rustup"
+
+cat >mise.toml <<EOF2
+[tools]
+rust = "1.81.0"
+EOF2
+
+mise install
+: >"$MISE_CARGO_HOME/rustup.log"
+
+assert_contains "mise install rust --dry-run-code 2>&1" "already installed"
+assert_succeed "test ! -s '$MISE_CARGO_HOME/rustup.log'"
+
+# A `-preview` name is the same component as its short name.
+cat >mise.toml <<EOF2
+[tools]
+rust = { version = "1.81.0", components = ["clippy-preview"], targets = ["wasm32-unknown-unknown"] }
+EOF2
+assert_contains "mise install rust --dry-run-code 2>&1" "already installed"
+assert_succeed "test ! -s '$MISE_CARGO_HOME/rustup.log'"
+
+# Something the files do not show is left to rustup to decide.
+cat >mise.toml <<EOF2
+[tools]
+rust = { version = "1.81.0", components = ["rust-src"] }
+EOF2
+assert_fail_contains "mise install rust --dry-run-code 2>&1" "would install"
+assert_contains "cat '$MISE_CARGO_HOME/rustup.log'" "component list --installed"

@@ -35,7 +35,8 @@ impl InteractiveConfig {
                         let _ = self.render_current_mode();
                         if let Some(latest) = self.version_provider.latest_version(&tool_name).await
                         {
-                            let variants = version_variants(&latest);
+                            let variants =
+                                self.version_provider.version_choices(&tool_name, &latest);
                             // Find which variant matches the current value, if any
                             let mut vs = VersionSelectState::new(
                                 tool_name,

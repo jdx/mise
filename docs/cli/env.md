@@ -51,8 +51,10 @@ missing tools from the config are reported, not installed.
   `mise x --flake --hook -- mise run TASK`, which runs them
   inside the shell, below the project's tools and [env]. The hook is
   project code. It runs with your permissions, files and network, in
-  bash, after you approve its exact text, and what it exports
-  reaches the command.
+  bash, and what it exports reaches the command. Trusting the project
+  is enough to run it, also after it changes, and `mise x` trusts the
+  project's mise config by itself. In paranoid mode's config category
+  mise asks you to approve its exact text first.
 - **`-h --help`** — Print help
 
 ## Examples

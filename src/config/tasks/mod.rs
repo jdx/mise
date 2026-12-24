@@ -36,9 +36,10 @@ use definitions::{
 };
 use include_glob::expand_bounded_task_include;
 use includes::{
-    LoadTaskIncludesOptions, SKIP_REMOTE_TASK_INCLUDES, default_task_includes,
-    is_remote_task_include, load_tasks_includes, resolve_git_url_to_path, resolve_oci_url_to_path,
-    resolve_task_excludes, user_global_task_includes,
+    CACHED_REMOTE_TASK_INCLUDES, LoadTaskIncludesOptions, SKIP_REMOTE_TASK_INCLUDES,
+    cached_remote_task_include, default_task_includes, is_remote_task_include, load_tasks_includes,
+    resolve_git_url_to_path, resolve_oci_url_to_path, resolve_task_excludes,
+    user_global_task_includes,
 };
 use merge::{merge_file_and_config_tasks, strip_task_extension, tasks_have_same_source};
 use trust::{
@@ -155,6 +156,19 @@ impl Config {
         Ok(visible)
     }
 
+    /// The tasks whose tools this config's lockfiles hold: those of the directory
+    /// it is seen from, or else of the current command.
+    pub async fn tasks_for_lock(
+        self: &Arc<Self>,
+        ctx: &crate::task::TaskLoadContext,
+    ) -> Result<Arc<BTreeMap<String, Task>>> {
+        if self.dir_view.is_some() {
+            self.tasks_seen_from_here(Some(ctx)).await
+        } else {
+            self.tasks_with_context(Some(ctx)).await
+        }
+    }
+
     /// The tasks `mise run` finds in the directory this config is seen from (see
     /// [`Config::seen_from`]). [`Config::tasks_with_context`] instead loads what the current
     /// command sees, whichever config it is called on.
@@ -181,9 +195,11 @@ impl Config {
         let path_aliases = self.monorepo_path_aliases()?;
         Ok(ctx.map(|ctx| {
             let mut ctx = ctx.clone();
-            for hint in &mut ctx.path_hints {
-                *hint = expand_monorepo_path_alias(hint, &path_aliases);
-            }
+            ctx.path_hints = ctx
+                .path_hints
+                .iter()
+                .map(|hint| expand_monorepo_path_alias(hint, &path_aliases))
+                .collect();
             ctx
         }))
     }
@@ -226,11 +242,7 @@ impl Config {
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<Arc<BTreeMap<String, Task>>> {
-        let path_aliases = self.monorepo_path_aliases()?;
-        let mut cache_key = ctx.cloned().unwrap_or_default();
-        for hint in &mut cache_key.path_hints {
-            *hint = expand_monorepo_path_alias(hint, &path_aliases);
-        }
+        let cache_key = self.expand_path_hints(ctx)?.unwrap_or_default();
         self.tasks_cache.remove(&cache_key);
         self.tasks_with_context(ctx).await
     }
@@ -1676,7 +1688,20 @@ async fn load_task_sources_from_configs(
         if remote_source.is_some() && !is_global {
             ensure_remote_task_source_pinned(include)?;
         }
-        let artifacts = if include.starts_with("git::") {
+        let artifacts = if remote_source.is_some()
+            && CACHED_REMOTE_TASK_INCLUDES.load(Ordering::Relaxed)
+        {
+            let cached = cached_remote_task_include(include);
+            if cached.is_none() {
+                let reason = if Settings::get().task.remote_no_cache.unwrap_or(false) {
+                    "`task.remote_no_cache` is set and this command does not fetch a fresh copy, so it does not see the tasks it defines"
+                } else {
+                    "it has no cached copy and this command does not fetch one, so it does not see the tasks it defines. `mise tasks ls --all` in this project fetches and caches it"
+                };
+                warn_once!("skipping remote task include `{include}`: {reason}");
+            }
+            cached.into_iter().collect()
+        } else if include.starts_with("git::") {
             vec![resolve_git_url_to_path(include).await?]
         } else if include.starts_with(OCI_INCLUDE_PREFIX) || include.starts_with(ZIP_INCLUDE_PREFIX)
         {
