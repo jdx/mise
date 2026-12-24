@@ -107,6 +107,17 @@ pub(super) async fn found(
             }
             Err(err) => {
                 debug!("reading [deps.{name}.upgrade]: {err:#}");
+                // Its files can be fine where its command is not.
+                let mut provider = provider;
+                match &mut provider.upgrade {
+                    Some(DepsUpgradeDecl::Run { run, .. }) => run.clear(),
+                    Some(DepsUpgradeDecl::Plugin { plugin, .. }) => plugin.clear(),
+                    Some(DepsUpgradeDecl::Scripts { plan, apply, .. }) => {
+                        plan.clear();
+                        apply.clear();
+                    }
+                    None => {}
+                }
                 let rendered = provider.rendered_upgrade(&env, &removed).ok().flatten();
                 let Some(upgrade) = rendered.or(provider.upgrade) else {
                     continue;
