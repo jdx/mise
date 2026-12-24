@@ -75,6 +75,35 @@ impl Drop for SettingsGuard {
         crate::testing::reset_settings(None);
     }
 }
+/// Points the store at `root`, with the pin lock wait `wait` and no stuck pin
+/// lock remembered. On drop, even when the test panics, all of that and the
+/// clock the pin lock's shortcut is read against go back to normal, so a later
+/// test doesn't inherit them. Hold it after the settings guard, which
+/// serializes the tests that set them.
+struct CasOverrides;
+impl CasOverrides {
+    fn new(root: &std::path::Path, wait: Duration) -> Self {
+        *cas::TEST_ROOT.lock().unwrap() = Some(root.to_path_buf());
+        *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+        cas::forget_stuck_pin_lock();
+        CasOverrides
+    }
+}
+impl Drop for CasOverrides {
+    fn drop(&mut self) {
+        use std::sync::PoisonError;
+        *cas::TEST_PIN_LOCK_WAIT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *cas::TEST_PIN_NOW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *cas::TEST_ROOT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        cas::forget_stuck_pin_lock();
+    }
+}
 fn set_test_http_retries(retries: i64) -> SettingsGuard {
     let lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     let mut settings = mise_settings::SettingsPartial::empty();
@@ -851,11 +880,15 @@ async fn test_download_reuses_pinned_file_without_a_request() {
 
 /// Downloads of the same file from different URLs, kept at the same time,
 /// each add their URL to the pin entry; none is lost to another's write.
+///
+/// The wait for the pin lock is short, as a slow Windows runner makes the real
+/// one: threads of one process take turns without spending it, so it runs out
+/// only on a lock another process holds.
 #[test]
 fn test_concurrent_pinned_keeps_record_every_url() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let _cas = CasOverrides::new(cache.path(), Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let hello = dir.path().join("hello");
     std::fs::write(&hello, b"hello").unwrap();
@@ -899,8 +932,6 @@ fn test_concurrent_pinned_keeps_record_every_url() {
     for url in &urls {
         assert!(cas::lookup_pin(&pin, url).is_some(), "{url} was lost");
     }
-
-    *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
 /// The pin index keeps no part of a URL's login or token on disk, and still
@@ -1076,8 +1107,7 @@ fn test_an_unreadable_pin_entry_keeps_its_urls() {
 fn test_a_stuck_pin_lock_keeps_the_download() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(Duration::from_millis(100));
+    let _cas = CasOverrides::new(cache.path(), Duration::from_millis(100));
     let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
         .lock()
         .unwrap();
@@ -1111,9 +1141,151 @@ fn test_a_stuck_pin_lock_keeps_the_download() {
     assert!(kept, "the download was not kept");
     assert!(cas::lookup_pin(&pin, url).is_none());
     drop(held);
+}
 
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
-    *cas::TEST_ROOT.lock().unwrap() = None;
+/// Keep a copy of `hello` (the bytes "hello") under `pin` as a download of `url`.
+fn keep_pinned(dir: &std::path::Path, url: &str, pin: &str) {
+    let path = dir.join(url_hash(url)).join("artifact");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"hello").unwrap();
+    let kept = cas::store(
+        &path,
+        cas::Keep {
+            request_hash: &url_hash(url),
+            url,
+            pin: Some(pin),
+            validator: None,
+            effective_filename: None,
+        },
+    )
+    .unwrap();
+    assert!(kept.is_some(), "{url} was not kept");
+}
+
+fn hello_pin(dir: &std::path::Path) -> String {
+    let hello = dir.join("hello");
+    std::fs::write(&hello, b"hello").unwrap();
+    format!(
+        "sha256:{}",
+        crate::hash::file_hash_prog::<sha2::Sha256>(&hello, None).unwrap()
+    )
+}
+
+/// Keeping a download the store already holds marks the stored file as just
+/// used, so another process's eviction leaves it while the install that kept
+/// it still has to place it.
+#[test]
+fn test_keeping_a_stored_download_marks_it_used() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    let _cas = CasOverrides::new(cache.path(), Duration::from_secs(5));
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
+    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
+    let blob = stored_blob(cache.path());
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+
+    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
+    let used = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    assert!(used > an_hour_ago + Duration::from_secs(60));
+}
+
+/// Record a pin for `url` that can't take the pin lock, and return the error,
+/// which names the wait it gave the lock.
+fn failed_pin_record(cache: &std::path::Path, url: &str) -> String {
+    let keep = cas::Keep {
+        request_hash: url,
+        url,
+        pin: None,
+        validator: None,
+        effective_filename: None,
+    };
+    let hex = "0".repeat(64);
+    cas::record_pin(cache, "sha256", &hex, "blake3".into(), &keep)
+        .unwrap_err()
+        .to_string()
+}
+
+/// Downloads queued behind one that gave up on a stuck pin lock try it once
+/// instead of each sitting out the whole wait, and once the lock is free a
+/// URL is recorded again. The shortcut is timed by a clock the test holds
+/// still, so however late a thread gets its turn, exactly one waits the lock
+/// out and the rest try it once.
+#[test]
+fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(100);
+    let _cas = CasOverrides::new(cache.path(), wait);
+    *cas::TEST_PIN_NOW.lock().unwrap() = Some(std::time::Instant::now());
+    let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
+        .lock()
+        .unwrap();
+
+    let root = cache.path();
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let records: Vec<_> = (0..10)
+            .map(|i| {
+                let url = format!("https://queued-{i}.example.com/artifact");
+                scope.spawn(move || failed_pin_record(root, &url))
+            })
+            .collect();
+        records.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let waited_out = format!("{wait:?}");
+    let tried_once = format!("{:?}", Duration::ZERO);
+    let full_waits = errors.iter().filter(|e| e.ends_with(&waited_out)).count();
+    let single_tries = errors.iter().filter(|e| e.ends_with(&tried_once)).count();
+    assert_eq!((full_waits, single_tries), (1, 9), "{errors:#?}");
+
+    drop(held);
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
+    let url = "https://after.example.com/artifact";
+    keep_pinned(dir.path(), url, &pin);
+    assert!(
+        cas::lookup_pin(&pin, url).is_some(),
+        "{url} was not recorded"
+    );
+}
+
+/// A download that tried a stuck pin lock only once doesn't extend the time
+/// in which others only try once: a wait after the lock was found stuck, the
+/// next download waits for the lock again. Recording a pin that can't take the
+/// lock fails naming the wait it gave the lock, so that is what is compared,
+/// not how long anything took.
+#[test]
+fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(100);
+    let _cas = CasOverrides::new(cache.path(), wait);
+    let _held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
+        .lock()
+        .unwrap();
+    let record = |url: &str| failed_pin_record(cache.path(), url);
+
+    // The shortcut is timed by a clock the test sets; only the waits take real
+    // time. Found stuck by a download that waited it out, then tried once
+    // halfway through the shortcut.
+    let set_now = |now| *cas::TEST_PIN_NOW.lock().unwrap() = Some(now);
+    let found_stuck = std::time::Instant::now();
+    set_now(found_stuck);
+    let waited_out = record("https://first.example.com/artifact");
+    set_now(found_stuck + wait / 2);
+    let tried_once = record("https://second.example.com/artifact");
+    assert_ne!(tried_once, waited_out);
+
+    // Past the shortcut counted from when the lock was found stuck, though not
+    // from the single try, the next download waits the lock out again.
+    set_now(found_stuck + wait + wait / 5);
+    assert_eq!(record("https://third.example.com/artifact"), waited_out);
 }
 
 fn stored_blob(cache: &std::path::Path) -> PathBuf {
