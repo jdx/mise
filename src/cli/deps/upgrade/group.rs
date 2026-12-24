@@ -144,7 +144,7 @@ pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<Stri
             .map(|(key, value)| (key.to_string(), value))
             .collect();
         program = crate::env::MISE_BIN.to_string_lossy().into_owned();
-        args = vec!["exec", "--", "cargo", "--version"];
+        args = vec!["exec", "--no-deps", "--", "cargo", "--version"];
     }
     let cargo = DepsCommand {
         inline: false,
