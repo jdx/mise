@@ -63,6 +63,17 @@ reset_installs
 assert_succeed "mise install --monorepo"
 assert_kits "one 1.0.0" "three 1.0.0"
 
+echo "=== an os on the command line replaces that of each project ==="
+printf '[tools]\nkit = { version = "1.0.0", os = ["%s"] }\n' windows >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+os=linux
+[[ $(uname) != Darwin ]] || os=macos
+assert_succeed "mise install --monorepo 'kit[os=$os]@1.0.0'"
+assert_contains "mise ls --installed 2>&1" "1.0.0"
+assert "grep -rlE 'echo (one|two) 1.0.0' $MISE_DATA_DIR/installs --include=kit | wc -l | tr -d ' '" "2"
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+
 echo "=== the options of an alias stay with it ==="
 sed -i.bak 's/one:kit/one:kit[flavor=salt]/' mise.toml
 printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml

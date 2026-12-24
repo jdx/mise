@@ -108,6 +108,7 @@ struct LockCollectionContext<'a> {
     config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
     resolve_options: &'a ResolveOptions,
+    after_install: bool,
 }
 
 /// Whether `resolved` is strictly older than `locked`. Only versions that both
@@ -267,12 +268,15 @@ async fn keep_locked_python_entries(
 
 /// Lock one version of a tool from one backend. A lockfile has one entry for it, which
 /// would otherwise mix the artifacts of the backends that the projects sharing the
-/// lockfile choose.
+/// lockfile choose. A tool that none of `platforms`, those being locked, wants gets no
+/// entry and so has no say. The platform mise runs on does not matter, or the lockfile
+/// would depend on who writes it.
 async fn settle_lock_backends(
     config: &Config,
     projects: &crate::config::MonorepoUnion,
     lockfile: &Lockfile,
     lockfile_path: &Path,
+    platforms: &[Platform],
     tools: &mut Vec<LockTool>,
 ) -> Result<()> {
     use crate::config::{BackendPreference, SharedPlace, warn_other_backend_used};
@@ -280,13 +284,21 @@ async fn settle_lock_backends(
     let preference = BackendPreference::load(config).await?;
     let settled = std::mem::take(tools);
     let shared = SharedPlace::Lockfile(lockfile_path.to_path_buf());
+    let gets_entry = |request: &ToolRequest| {
+        (platforms.iter()).any(|platform| request.is_os_supported_on(platform))
+    };
     let used: Vec<ToolRequest> = settled
         .iter()
         .map(|(ba, tv)| {
+            if !gets_entry(&tv.request) {
+                return tv.request.clone();
+            }
             let locked = lockfile.locked_backend(&ba.short, Some(&tv.version));
             settled
                 .iter()
-                .filter(|(other, other_tv)| other == ba && other_tv.version == tv.version)
+                .filter(|(other, other_tv)| {
+                    other == ba && other_tv.version == tv.version && gets_entry(&other_tv.request)
+                })
                 .min_by_key(|(other, _)| {
                     let locked = locked.as_deref() == Some(other.stored_full().as_str());
                     preference.rank(other, &tv.version, locked)
@@ -313,8 +325,9 @@ async fn settle_lock_backends(
             used.ba(),
             &shared,
         );
-        // What was resolved or locked for the other backend does not apply to this one.
-        let request = tv.request.provided_by(&used);
+        // What was resolved or locked for the other backend does not apply to this one. The
+        // options stay, since a run in the project looks its entry up with them.
+        let request = tv.request.with_recorded_backend(&used.ba().stored_full());
         let tv = ToolVersion::new(request, tv.version);
         push_unique_lock_tool(tools, (tv.ba().clone(), tv));
     }
@@ -1661,6 +1674,7 @@ impl Lock {
             config_files: run.setup.effective_config_files,
             tasks: run.setup.tasks,
             resolve_options: run.resolve_options,
+            after_install: installed.is_some(),
         };
         let mut prepared_targets = Vec::with_capacity(run.inputs.lockfile_targets.len());
         for (lockfile_path, config_paths) in &run.inputs.lockfile_targets {
@@ -1863,12 +1877,8 @@ impl Lock {
         }
         outcome.has_lock_targets = true;
 
-        let mut target_platforms = self.determine_target_platforms(&target.lockfile_path)?;
-        // An install records its own artifact, so a lockfile written elsewhere
-        // still gains an entry for this platform.
-        if run.setup.installed.is_some() && self.platform.is_empty() {
-            target_platforms = with_platform(target_platforms, Platform::current());
-        }
+        let target_platforms =
+            self.target_platforms(&target.lockfile_path, run.setup.installed.is_some())?;
         self.announce_target(&target, &target_platforms)?;
 
         if self.dry_run {
@@ -3900,6 +3910,17 @@ impl Lock {
         targets
     }
 
+    fn target_platforms(&self, lockfile_path: &Path, after_install: bool) -> Result<Vec<Platform>> {
+        let platforms = self.determine_target_platforms(lockfile_path)?;
+        // An install records its own artifact, so a lockfile written elsewhere
+        // still gains an entry for this platform.
+        Ok(if after_install && self.platform.is_empty() {
+            with_platform(platforms, Platform::current())
+        } else {
+            platforms
+        })
+    }
+
     fn determine_target_platforms(&self, lockfile_path: &Path) -> Result<Vec<Platform>> {
         if !self.platform.is_empty() {
             // User specified platforms explicitly
@@ -4213,6 +4234,7 @@ impl Lock {
             )
             .await?;
 
+        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
         // Version arguments change what a tool is locked at, so those settle below.
         if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
             settle_lock_backends(
@@ -4220,6 +4242,7 @@ impl Lock {
                 projects,
                 &target_lockfile,
                 target_lockfile_path,
+                &platforms,
                 &mut all_tools,
             )
             .await?;
@@ -4363,6 +4386,7 @@ impl Lock {
                         projects,
                         &target_lockfile,
                         target_lockfile_path,
+                        &platforms,
                         tools,
                     )
                     .await

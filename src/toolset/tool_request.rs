@@ -18,6 +18,7 @@ use crate::env;
 use crate::lockfile::LockfileTool;
 use crate::path::PathExt;
 use crate::runtime_symlinks::is_runtime_symlink;
+use crate::toolset::install_state;
 use crate::toolset::tool_version::ResolveOptions;
 use crate::toolset::{
     ResolvedToolOptions, ToolOptionSource, ToolSource, ToolVersion, ToolVersionOptions,
@@ -315,12 +316,36 @@ impl ToolRequest {
         self
     }
 
+    /// This request with the backend `full` of a lockfile entry. It keeps its own options,
+    /// which select the entry.
+    pub fn with_recorded_backend(self, full: &str) -> Self {
+        // A lock names a URL backend without its credentials. When it is
+        // the request's own backend, the request's spelling, credentials
+        // included, is what an install uses.
+        let backend = BackendArg::new(
+            self.ba().short.clone(),
+            Some(install_state::with_request_credentials(
+                &self.ba().full(),
+                full.to_string(),
+            )),
+        );
+        // The registry's options are for the backend it chose; the lock's
+        // backend would read them as its own settings and record them.
+        let mut request = if self.registry_options_are_not_for(full) {
+            self.without_registry_options()
+        } else {
+            self
+        };
+        *request.ba_mut() = Arc::new(backend);
+        request
+    }
+
     /// This request provided by the install of `other`: its backend, with its options,
-    /// since those written for another backend say nothing about this one. The platforms
-    /// are still those that this request is for.
+    /// since those written for another backend say nothing about this one. This request
+    /// still decides on which platforms it wants the tool and whether it is lazy.
     pub fn provided_by(mut self, other: &Self) -> Self {
         let mut options = other.resolved_options().clone();
-        options.copy_os(self.resolved_options());
+        options.copy_eligibility(self.resolved_options());
         *self.resolved_options_mut() = options;
         *self.ba_mut() = Arc::clone(other.ba());
         self

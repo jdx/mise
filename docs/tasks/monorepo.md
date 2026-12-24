@@ -334,9 +334,10 @@ would share an install directory, as in the default
 [install layout](/dev-tools/install-layout.html), or a lockfile. Every project then
 gets the same one, with a warning that names the project and the backend it does not
 get: the backend that the lockfile records, else the one that the monorepo root
-chooses, else that of the first config root that asks for the tool. The options that
-a project sets for its own backend do not apply to that one. To use both, do one of
-these:
+chooses, else that of the first config root that asks for the tool. The install uses
+the options of the project whose backend it is. The lockfile has an entry for the
+options of each project, so that `mise install` in any of them finds its own. To use
+both backends, do one of these:
 
 - Set [`install_layout = "identity"`](/dev-tools/install-layout.html) (experimental),
   which keeps the installs of each backend apart, and do not

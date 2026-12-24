@@ -94,7 +94,8 @@ pub use global_config::{
 };
 pub(crate) use monorepo::{ActingConfig, monorepo_lockfile_root_from_dir};
 pub use monorepo::{
-    BackendPreference, MonorepoUnion, SharedPlace, monorepo_lockfile_dir, warn_other_backend_used,
+    BackendPreference, MonorepoUnion, SettleOptions, SharedPlace, monorepo_lockfile_dir,
+    warn_other_backend_used,
 };
 use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,

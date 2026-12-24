@@ -87,6 +87,38 @@ for order in "a b" "b a"; do
 done
 rm -r packages/c
 sed -i.bak 's/"pipx:yamllint"/"one:kit"/' mise.toml
+# whether a project's tool is lazy does not matter to the lockfile
+for lazy in a b; do
+  printf '[tools]\nkit = "1.0.0"\n' | tee packages/a/mise.toml >packages/b/mise.toml
+  printf '[tools]\nkit = { version = "1.0.0", lazy = true, lazy_bins = ["kit"] }\n' >"packages/$lazy/mise.toml"
+  printf '[tool_alias]\nkit = "two:kit"\n' >>packages/b/mise.toml
+  rm mise.lock
+  assert_contains "mise lock 2>&1" "comes from one:kit for every project, not from two:kit"
+  assert "grep -c '^\[\[tools.kit' mise.lock" "1"
+  for dir in . packages/a packages/b; do
+    assert_contains "cd $dir && mise lock --check" "is up to date"
+  done
+done
+# a tool that no locked platform wants does not decide on the backend
+cp mise.toml ../shared.toml
+printf 'lockfile_platforms = ["linux-x64", "macos-arm64"]\n' >>mise.toml
+printf '[tools]\nkit = { version = "1.0.0", os = ["windows"] }\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "kit"; do
+  rm mise.lock
+  touch mise.lock
+  assert_not_contains "mise lock $args 2>&1" "WARN"
+  assert "grep 'backend = ' mise.lock" 'backend = "two:kit"'
+done
+# but one for another platform than this does, so that everyone writes the same lockfile
+for os in linux macos; do
+  printf '[tools]\nkit = { version = "1.0.0", os = ["%s"] }\n' "$os" >packages/a/mise.toml
+  rm mise.lock
+  touch mise.lock
+  assert_contains "mise lock 2>&1" "comes from one:kit for every project, not from two:kit"
+  assert "grep 'backend = ' mise.lock" 'backend = "one:kit"'
+done
+cp ../shared.toml mise.toml
 printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 # a global config's tools have a lockfile of their own
 printf '[tools]\nkit = "2.0.0"\n' >"$MISE_CONFIG_DIR/config.toml"

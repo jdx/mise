@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# The Claude Code plugin in packaging/claude-code: what Claude Code runs from it,
+# run without Claude Code.
+plugin="$ROOT/packaging/claude-code/mise"
+marketplace="$ROOT/docs/public/claude-code/marketplace.json"
+
+# The marketplace on the docs site names the plugin and its directory.
+assert "jq -r '.plugins[] | .name + \" \" + .source.path' '$marketplace'" "mise packaging/claude-code/mise"
+assert "jq -r .name '$plugin/.claude-plugin/plugin.json'" "mise"
+
+# The tool has completions, which mise loads with commands only bash or zsh has.
+mkdir -p project/sub empty tool/bin
+printf '#!/bin/sh\n' >tool/bin/probe
+chmod +x tool/bin/probe
+mise link "http:probe@1.0.0" "$PWD/tool"
+cat >project/mise.toml <<'EOT'
+[env]
+PROBE = "root"
+
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "probe completion {shell}"
+EOT
+cat >project/sub/mise.toml <<'EOT'
+[env]
+PROBE = "sub"
+EOT
+
+# SessionStart adds the plugin's line to CLAUDE_ENV_FILE once, however often it
+# fires, and keeps what other hooks wrote, here with no newline at the end.
+# Without the variable it does nothing.
+hook="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$plugin/hooks/hooks.json")"
+export CLAUDE_PLUGIN_ROOT="$plugin"
+assert "env -u CLAUDE_ENV_FILE sh -c '$hook'" ""
+export CLAUDE_ENV_FILE="$PWD/claude env.sh"
+printf 'export OTHER=kept' >"$CLAUDE_ENV_FILE"
+sh -c "$hook"
+sh -c "$hook"
+assert "grep -c 'mise hook-env' '$CLAUDE_ENV_FILE'" "1"
+
+# Each command gets the environment of the directory it starts in.
+probe='. "$CLAUDE_ENV_FILE"; echo "$OTHER $PROBE"'
+for shell in "bash" "zsh -f"; do
+  assert "cd project && $shell -c '$probe' 2>&1" "kept root"
+  assert "cd project/sub && $shell -c '$probe' 2>&1" "kept sub"
+done
+
+# With no mise on PATH it is silent.
+assert "env -i HOME='$PWD/empty' PATH='$PWD/empty' CLAUDE_ENV_FILE='$CLAUDE_ENV_FILE' $(command -v bash) -c '$probe' 2>&1" "kept "
+
+# The skill is offered for the same work as the one in mise, and the command it
+# gives finds that one, also in a project mise does not trust.
+skill="$plugin/skills/mise/SKILL.md"
+assert "grep '^description:' '$skill'" "$(grep '^description:' "$ROOT/skills/mise/SKILL.md")"
+list="$(grep -o 'mise --cd / skills[^`]*' "$skill" | head -1)"
+assert "echo '$list'" "mise --cd / skills ls --json"
+path="$(cd project && MISE_TRUSTED_CONFIG_PATHS='' $list | jq -r '.[] | select(.name == "mise").path')"
+assert "test -s '$path/SKILL.md' && test -s '$path/docs/index.md' && echo ok" "ok"

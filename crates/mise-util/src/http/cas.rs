@@ -263,11 +263,17 @@ impl Hit {
             }
             return None;
         }
-        // Marks the blob as recently used for eviction.
-        if let Ok(f) = std::fs::File::options().write(true).open(&self.blob) {
-            let _ = f.set_modified(SystemTime::now());
-        }
+        mark_used(&self.blob);
         Some(self.blob.clone())
+    }
+}
+
+/// Mark `blob` as recently used, so later passes of [`evict`] leave it to the
+/// install about to place it. A hint, not a lease: a pass that already read
+/// the old time can still remove it.
+fn mark_used(blob: &Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(blob) {
+        let _ = f.set_modified(SystemTime::now());
     }
 }
 
@@ -384,6 +390,9 @@ fn keep_file(path: &Path, keep: Keep<'_>, move_in: bool) -> Result<Option<PathBu
     });
     let blob = match existing {
         Some(blob) => {
+            // The caller places it after recording the pin, which may wait its
+            // turn; this keeps later eviction passes from taking it meanwhile.
+            mark_used(&blob);
             if move_in {
                 let _ = file::remove_file(path);
             }
@@ -441,8 +450,19 @@ fn keep_file(path: &Path, keep: Keep<'_>, move_in: bool) -> Result<Option<PathBu
 /// lock that is stuck.
 const PIN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The threads of this process take turns at the pin index here before any of
+/// them polls its file lock, so [`PIN_LOCK_WAIT`] is spent waiting only on
+/// other processes. Were each thread to poll, the wait would run out for the
+/// last of many: polls 10ms apart let about one through per poll, and a slow
+/// Windows runner's read and replace take longer still. Its value is when a
+/// turn last gave up on a stuck lock, so for one wait after that the turns
+/// queued behind it try the lock once instead of each sitting out the whole
+/// wait again.
+static PIN_TURN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 /// A shorter wait for a test that holds the lock on purpose, so it doesn't sit
-/// out the whole of [`PIN_LOCK_WAIT`].
+/// out the whole of [`PIN_LOCK_WAIT`], or that shows waiting on this process's
+/// own threads doesn't spend it.
 #[cfg(test)]
 pub(super) static TEST_PIN_LOCK_WAIT: std::sync::Mutex<Option<std::time::Duration>> =
     std::sync::Mutex::new(None);
@@ -455,22 +475,63 @@ fn pin_lock_wait() -> std::time::Duration {
     PIN_LOCK_WAIT
 }
 
+/// A time for a test to set in place of the clock that [`PIN_TURN`] is read
+/// against, so it decides when the shortcut after a stuck lock has run out.
+/// Waiting for the lock itself still takes real time.
+#[cfg(test)]
+pub(super) static TEST_PIN_NOW: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Forget that the pin lock was found stuck, so a test starts with the full
+/// wait whatever an earlier one left.
+#[cfg(test)]
+pub(super) fn forget_stuck_pin_lock() {
+    *PIN_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+fn pin_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = *TEST_PIN_NOW.lock().unwrap() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
 /// Record `keep.url`, with the file name it gave, among the URLs the pin
 /// `algo:hex` was kept from, replacing that URL's earlier record. Locked across
 /// the read and the write, or two downloads of the same file from different
 /// URLs would each write their own list and one URL would be lost.
-fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_>) -> Result<()> {
+pub(super) fn record_pin(
+    root: &Path,
+    algo: &str,
+    hex: &str,
+    blake3: String,
+    keep: &Keep<'_>,
+) -> Result<()> {
     let lock_path = root.join("pins.lock");
+    let mut gave_up = PIN_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut wait = pin_lock_wait();
+    if gave_up.is_some_and(|at| pin_now().saturating_duration_since(at) < wait) {
+        wait = std::time::Duration::ZERO;
+    }
     let started = std::time::Instant::now();
-    let wait = pin_lock_wait();
     let _lock = loop {
         if let Some(lock) = crate::lock_file::LockFile::at(&lock_path).try_lock()? {
+            *gave_up = None;
             break lock;
         }
-        eyre::ensure!(
-            started.elapsed() < wait,
-            "the pin index stayed locked for {wait:?}"
-        );
+        if started.elapsed() >= wait {
+            // Only a turn that sat out the whole wait marks the lock stuck; one
+            // that tried once would keep the shortcut going past its time.
+            if !wait.is_zero() {
+                *gave_up = Some(pin_now());
+            }
+            eyre::bail!("another process held the pin index for {wait:?}");
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     let path = pin_path(root, algo, hex);

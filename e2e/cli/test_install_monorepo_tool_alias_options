@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+# Projects that share a lockfile get a version of a tool from one backend. The lockfile has
+# an entry for the options of each project, which is how a run in the project finds it.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+export MISE_PYPI_UVX=0
+
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = true/; s/"one:kit"/"pipx:yamllint"/' mise.toml
+printf '[tools]\nkit = { version = "1.38.0", extras = "dev" }\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.38.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+touch mise.lock
+assert_contains "mise lock 2>&1" "kit@1.38.0 comes from pipx:yamllint for every project, not from two:kit"
+assert_not_contains "cat mise.lock" "two:kit"
+for dir in . packages/a packages/b; do
+  assert_contains "cd $dir && mise lock --check" "is up to date"
+  assert_succeed "cd $dir && mise install --monorepo --locked --dry-run"
+done
+assert_succeed "cd packages/b && mise install --locked --dry-run"
+
+echo "=== a locked install ==="
+export MISE_INSTALL_LAYOUT=identity
+cp mise.lock ../before.lock
+assert_succeed "mise install --monorepo --locked"
+assert_succeed "cd packages/b && mise install --locked"
+assert "sort mise.lock" "$(sort ../before.lock)"
+
+echo "=== an install that writes the lockfile ==="
+export MISE_INSTALL_LAYOUT=legacy
+reset_installs
+rm mise.lock
+assert_succeed "mise install --monorepo"
+assert_not_contains "cat mise.lock" "two:kit"
+for dir in . packages/a packages/b; do
+  assert_contains "cd $dir && mise lock --check" "is up to date"
+  assert_succeed "cd $dir && mise install --monorepo --locked --dry-run"
+done
+assert_succeed "cd packages/b && mise install --locked"

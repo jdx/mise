@@ -117,7 +117,12 @@ impl DepsInstall {
             union
                 .settle_backends(
                     &install_config,
-                    &ResolveOptions::without_lockfile_warnings(),
+                    &crate::config::SettleOptions {
+                        resolve: ResolveOptions::without_lockfile_warnings(),
+                        installing: true,
+                        keeps_installed: true,
+                    },
+                    &mut [],
                 )
                 .await?;
         }
