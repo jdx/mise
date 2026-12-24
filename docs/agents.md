@@ -147,12 +147,12 @@ script.
 
 What mise takes over in a project that uses it:
 
-| Instead of                                    | Use                                                                   |
-| --------------------------------------------- | --------------------------------------------------------------------- |
-| nvm, pyenv, asdf                              | `[tools]` and [`mise use`](/cli/use.html)                             |
-| direnv and `.envrc`                           | `[env]` and [`mise set`](/cli/set.html)                               |
-| Makefile targets, `justfile` recipes, scripts | `[tasks]` and [`mise run`](/cli/run.html)                             |
-| Renovate or Dependabot                        | [`mise upgrade --bump --pr --deps`](/cli/upgrade.html) (experimental) |
+| Instead of                                    | Use                                                               |
+| --------------------------------------------- | ----------------------------------------------------------------- |
+| nvm, pyenv, asdf                              | `[tools]` and [`mise use`](/cli/use.html)                         |
+| direnv and `.envrc`                           | `[env]` and [`mise set`](/cli/set.html)                           |
+| Makefile targets, `justfile` recipes, scripts | `[tasks]` and [`mise run`](/cli/run.html)                         |
+| Renovate or Dependabot                        | [`mise upgrade --pr`](/dev-tools/upgrade-prs.html) (experimental) |
 
 npm, uv, cargo and the other package managers still install a project's
 packages; mise provides the tools that run them. With `--deps`, `mise upgrade`

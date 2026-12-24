@@ -7613,12 +7613,13 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
 
-With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-bump \-\-pr` every
-Monday and on manual dispatch, which keeps one pull request open with the
-newest versions of the project's tools; \-\-task then names a task that must
-pass before the pull request is opened or updated. When mise.toml has
-`[upgrade_prs]` groups, it runs `mise upgrade \-\-pr`, which opens one pull
-request per group, and \-\-daily\-group runs some groups on the other days too.
+With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-pr` every Monday
+and on manual dispatch. That opens pull requests for the project's tools, each
+package manager's dependencies, GitHub Actions and Docker images, or for the
+`[upgrade_prs]` groups when mise.toml has some, and \-\-daily\-group runs some
+groups on the other days too. With \-\-task, it keeps one pull request open
+with the newest versions of the tools instead, and of the dependencies with
+\-\-deps, which the task must pass before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
@@ -7631,7 +7632,7 @@ https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 \fB\-t, \-\-task\fR \fI<TASK>\fR
 The task to run when the workflow is triggered [default: ci]
 
-With \-\-upgrade\-pr, the task that verifies the upgrade, and no task by default.
+With \-\-upgrade\-pr, the task that verifies the upgrade, which then goes into one pull request, and no task by default.
 .TP
 \fB\-w, \-\-write\fR
 Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
@@ -7640,12 +7641,12 @@ Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
 Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrade\-pr]
 .TP
 \fB\-\-upgrade\-pr\fR
-Generate a scheduled workflow that opens a pull request upgrading the project's tools
+Generate a scheduled workflow that opens pull requests upgrading the project's tools and dependencies
 .TP
 \fB\-\-deps\fR
-Include project dependency updates in the upgrade pull request
+With \-\-task, include project dependency updates in the upgrade pull request
 
-The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
+Without \-\-task, the pull requests cover them already. The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
 .TP
 \fB\-\-token\-secret\fR \fI<SECRET>\fR
 The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
@@ -7677,7 +7678,7 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 mise generate github\-action \-\-task lint \-\-name lint \-\-write
 .RE
 .PP
-Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise\-upgrade.yml
+Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise\-upgrade.yml
 .PP
 .RS 4
 mise generate github\-action \-\-upgrade\-pr \-\-write
@@ -14481,7 +14482,9 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-All upgrades go into one pull request. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+On its own, `\-\-pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges to releases at least 7 days old, and gives each breaking package update a pull request of its own. `\-\-dry\-run` lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+
+With tool names, `\-\-bump`, `\-\-deps` or another flag that says what to upgrade, all upgrades go into one pull request instead. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-request\-groups. A group that fails is reported and the others still run.
 
@@ -14579,6 +14582,12 @@ Upgrade claude within the global config's request, leaving project config alone
 .PP
 .RS 4
 mise upgrade \-\-global claude
+.RE
+.PP
+Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+.PP
+.RS 4
+mise upgrade \-\-pr
 .RE
 .PP
 Open a GitHub pull request that upgrades every tool and relocks mise.lock
