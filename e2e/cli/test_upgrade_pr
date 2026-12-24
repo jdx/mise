@@ -1003,6 +1003,12 @@ tools = ["*"]
 TOML
 assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",null]
 ["mise/upgrade-b",true]'
+# A fragment's skills are its directory's too.
+mkdir -p a/mise/conf.d/skills
+mv a/mise.toml a/mise/conf.d/skills/mise.toml
+mise trust -q a/mise/conf.d/skills/mise.toml
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",null]
+["mise/upgrade-b",true]'
 rm -r a b
 mv ../skills.toml mise.toml
 skill two
