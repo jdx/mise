@@ -9,9 +9,9 @@ cat >>"$CLAUDE_ENV_FILE" <<'EOF'
 
 if command -v mise >/dev/null 2>&1; then
   if [ -n "${ZSH_VERSION-}" ]; then
-    __mise_env="$(mise hook-env -s zsh)"
+    __mise_env="$(mise hook-env -s zsh)" || true
   else
-    __mise_env="$(mise hook-env -s bash)"
+    __mise_env="$(mise hook-env -s bash)" || true
   fi
   eval "$__mise_env"
   unset __mise_env
