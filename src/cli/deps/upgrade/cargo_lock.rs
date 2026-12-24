@@ -194,11 +194,19 @@ struct Id {
     source: Option<String>,
 }
 
+impl Id {
+    /// The source as a dependency names it, without the commit of a Git one.
+    fn origin(&self) -> Option<&str> {
+        self.source.as_deref()?.split('#').next()
+    }
+}
+
+/// How a dependency names the package.
 impl std::fmt::Display for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.name, self.version)?;
-        match &self.source {
-            Some(source) => write!(f, " ({source})"),
+        match self.origin() {
+            Some(origin) => write!(f, " ({origin})"),
             None => Ok(()),
         }
     }
@@ -278,12 +286,17 @@ fn packages(lock: &toml::Table) -> Option<Vec<Package>> {
         let source = parts
             .next()
             .and_then(|source| source.strip_prefix('(')?.strip_suffix(')'));
-        let mut found = named.get(name)?.iter().filter(|id| {
+        let found = named.get(name)?.iter().copied().filter(|id| {
             version.is_none_or(|version| id.version == version)
-                && source.is_none_or(|source| id.source.as_deref() == Some(source))
+                && source.is_none_or(|source| id.origin() == Some(source))
         });
-        let id = found.next()?;
-        found.next().is_none().then(|| (*id).clone())
+        let one = |ids: Vec<&Id>| match ids.as_slice() {
+            [id] => Some((*id).clone()),
+            _ => None,
+        };
+        // A package of the project has no source to tell it from one that has.
+        let own = found.clone().filter(|id| id.source.is_none());
+        one(found.collect()).or_else(|| one(own.collect()))
     };
     entries
         .iter()
@@ -408,6 +421,22 @@ checksum = "cc"
         // Nothing was shuffled.
         let plain = update("1.0.1", "3.0.0", "3.0.0");
         assert_eq!(settle(&before, plain.clone(), |_| panic!()), plain);
+    }
+
+    #[test]
+    fn dependencies_name_one_package_each() {
+        let source = "git+https://example.com/same?branch=main";
+        let lock = format!(
+            "[[package]]\nname = \"same\"\nversion = \"1.0.0\"\nsource = \"{source}#{}\"\n\n\
+             [[package]]\nname = \"same\"\nversion = \"1.0.0\"\n\n\
+             [[package]]\nname = \"user\"\nversion = \"0.1.0\"\n\
+             dependencies = [\"same 1.0.0 ({source})\", \"same 1.0.0\"]\n",
+            "a".repeat(40)
+        );
+        let packages = packages(&lock.parse().unwrap()).unwrap();
+        let user = &packages[2].dependencies;
+        assert_eq!(user, &[packages[0].id.clone(), packages[1].id.clone()]);
+        assert_eq!(user[0].to_string(), format!("same 1.0.0 ({source})"));
     }
 
     #[test]

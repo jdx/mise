@@ -1386,8 +1386,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    let (lock_changes, commits) =
-        lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
     let project = project.strip_prefix(&root).unwrap_or(Path::new(""));
@@ -1405,7 +1404,7 @@ where
         &start.project.locks,
         &tools,
         &located,
-        (&lock_changes, &commits),
+        &lock_changes,
     );
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
@@ -2300,46 +2299,44 @@ fn has_rebase_box(body: &str) -> bool {
 /// GitHub refuses a longer pull request description.
 const BODY_LIMIT: usize = 65_536;
 
-/// The packages each changed project lockfile moved since `base`, and the Git
-/// commits it now names. It only describes the pull request, so a lockfile that
-/// cannot be read is left out.
+/// The packages each changed project lockfile moved since `base`. It only
+/// describes the pull request, so a lockfile that cannot be read is left out.
 fn lockfile_changes(
     git: &GitRepo,
     base: &str,
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
-) -> (Vec<lock_changes::LockChange>, BTreeSet<String>) {
-    let mut changes = vec![];
-    let mut commits = BTreeSet::new();
-    for file in files
+) -> Vec<lock_changes::LockChange> {
+    files
         .iter()
         .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
-    {
-        let mut read = || -> Result<()> {
-            // A path in a tree is written with `/` on every platform.
-            let path = file.iter().map(|c| c.to_string_lossy()).join("/");
-            let blob = git
-                .cmd()
-                .args(["cat-file", "blob", &format!("{base}:{path}")])
-                .output()?;
-            // A lockfile the update created has nothing to compare with.
-            if !blob.status.success() {
-                return Ok(());
-            }
-            let before = std::str::from_utf8(&blob.stdout)?;
-            let after = std::fs::read_to_string(git.root.join(file))?;
-            commits.extend(lock_changes::new_commits(before, &after));
-            changes.extend(lock_changes::changes(file, before, &after)?);
-            Ok(())
-        };
-        if let Err(err) = read() {
-            warn!(
-                "could not list the versions changed in {}: {err:#}",
-                file.display()
-            );
-        }
-    }
-    (changes, commits)
+        .flat_map(|file| {
+            let read = || -> Result<_> {
+                // A path in a tree is written with `/` on every platform.
+                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+                let blob = git
+                    .cmd()
+                    .args(["cat-file", "blob", &format!("{base}:{path}")])
+                    .output()?;
+                // A lockfile the update created has nothing to compare with.
+                if !blob.status.success() {
+                    return Ok(vec![]);
+                }
+                lock_changes::changes(
+                    file,
+                    std::str::from_utf8(&blob.stdout)?,
+                    &std::fs::read_to_string(git.root.join(file))?,
+                )
+            };
+            read().unwrap_or_else(|err| {
+                warn!(
+                    "could not list the versions changed in {}: {err:#}",
+                    file.display()
+                );
+                vec![]
+            })
+        })
+        .collect()
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -3162,7 +3159,9 @@ impl GithubRepo {
     /// turning them down. Returns the description before and after.
     async fn close(&self, number: u64) -> Result<(String, String)> {
         let url = self.url(&format!("pulls/{number}"))?;
-        // Read now: another run may have updated it since this one looked.
+        // Read now: another run may have updated it since this one looked. An
+        // edit between the two requests is still lost, as GitHub takes no
+        // condition on one.
         let pull: PullRequest = self.request(Method::GET, url, None).await?;
         let before = pull.body.unwrap_or_default();
         let after = closed::without_updates(&before);

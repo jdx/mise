@@ -87,16 +87,10 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
         .collect())
 }
 
-/// The Git commits `after` names and `before` does not. A package from Git can
-/// move to another commit and keep its version.
-pub(super) fn new_commits(before: &str, after: &str) -> BTreeSet<String> {
-    let commits = |text: &str| -> BTreeSet<String> {
-        text.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|word| word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_string)
-            .collect()
-    };
-    &commits(after) - &commits(before)
+/// `version` of a package that came from Git at `commit`: it can move to
+/// another commit and keep its version.
+fn at_commit(version: &str, commit: &str) -> String {
+    format!("{version} ({})", commit.get(..7).unwrap_or(commit))
 }
 
 fn packages(file: &str, contents: &str) -> Result<Packages> {
@@ -131,19 +125,43 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
         .into_iter()
         // Cargo gives the project's own crates no source.
         .filter(|p| file != "Cargo.lock" || p.source.is_some())
-        .filter_map(|p| Some((p.name, p.version?)))
+        .filter_map(|p| {
+            let version = p.version?;
+            // Cargo writes `git+<url>#<commit>`, and uv `{ git = "<url>#<commit>" }`.
+            let git = match &p.source {
+                Some(toml::Value::String(source)) => source.strip_prefix("git+"),
+                Some(source) => source.get("git").and_then(|git| git.as_str()),
+                None => None,
+            };
+            let version = match git.and_then(|git| git.rsplit_once('#')) {
+                Some((_, commit)) => at_commit(&version, commit),
+                None => version,
+            };
+            Some((p.name, version))
+        })
         .collect())
 }
 
 /// The `name (version)` lines of each `specs:` block. Deeper lines are a
 /// gem's requirements.
 fn gem_packages(contents: &str) -> Vec<(String, String)> {
+    let mut revision = None;
     contents
         .lines()
         .filter_map(|line| {
+            // A section starts at the margin, and a GIT one names its commit.
+            if !line.starts_with(' ') {
+                revision = None;
+            } else if let Some(commit) = line.strip_prefix("  revision: ") {
+                revision = Some(commit);
+            }
             let line = line.strip_prefix("    ").filter(|l| !l.starts_with(' '))?;
             let (name, version) = line.strip_suffix(')')?.split_once(" (")?;
-            Some((name.to_string(), version.to_string()))
+            let version = match revision {
+                Some(commit) => at_commit(version, commit),
+                None => version.to_string(),
+            };
+            Some((name.to_string(), version))
         })
         .collect()
 }
@@ -202,6 +220,7 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
                 .contains_key(aube_lockfile::EXTRA_UNKNOWN_VERSION);
             let version = match &p.local_source {
                 Some(source) if unknown => source.specifier(),
+                Some(aube_lockfile::LocalSource::Git(git)) => at_commit(&p.version, &git.resolved),
                 _ => p.version,
             };
             (p.name, version)
@@ -298,21 +317,37 @@ mod tests {
     }
 
     #[test]
-    fn finds_new_git_commits() {
-        let lock = |commit: &str| {
+    fn names_the_commit_of_a_package_from_git() {
+        let (old, new) = ("1".repeat(40), "2".repeat(40));
+        let cargo = |commit: &str| {
             format!(
                 "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
-                 source = \"git+https://example.com/dep?branch=main#{commit}\"\n\
-                 checksum = \"{}\"\n",
-                "a".repeat(64)
+                 source = \"git+https://example.com/dep?branch=main#{commit}\"\n"
             )
         };
-        let (old, new) = ("1".repeat(40), "2".repeat(40));
-        assert_eq!(
-            new_commits(&lock(&old), &lock(&new)),
-            BTreeSet::from([new.clone()])
-        );
-        assert!(new_commits(&lock(&old), &lock(&old)).is_empty());
+        let uv = |commit: &str| {
+            format!(
+                "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+                 source = {{ git = \"https://example.com/dep?rev=main#{commit}\" }}\n"
+            )
+        };
+        let gems = |commit: &str| {
+            format!(
+                "GIT\n  remote: https://example.com/dep\n  revision: {commit}\n  specs:\n    dep (1.0.0)\n\n\
+                 GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.0.0)\n"
+            )
+        };
+        for table in [
+            table("Cargo.lock", &cargo(&old), &cargo(&new)),
+            table("uv.lock", &uv(&old), &uv(&new)),
+            table("Gemfile.lock", &gems(&old), &gems(&new)),
+        ] {
+            assert!(
+                table.contains("| `dep` | `1.0.0 (1111111)` | `1.0.0 (2222222)` |"),
+                "{table}"
+            );
+            assert!(!table.contains("rack"));
+        }
     }
 
     #[test]

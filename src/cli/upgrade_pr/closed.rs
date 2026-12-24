@@ -38,7 +38,7 @@ impl Updates {
         locks: &BTreeSet<PathBuf>,
         tools: &[ToolChange],
         changes: &[PlannedChange],
-        (lock_changes, commits): (&[LockChange], &BTreeSet<String>),
+        lock_changes: &[LockChange],
     ) -> Self {
         let mut updates = BTreeSet::new();
         for tool in tools {
@@ -52,10 +52,6 @@ impl Updates {
         for change in lock_changes {
             named.insert(change.path());
             updates.extend(each(Some(change.path()), change.name(), change.to()));
-        }
-        // A package from Git can move to another commit and keep its version.
-        for commit in commits {
-            updates.insert(update(None, "", commit));
         }
         let nothing_named = updates.is_empty();
         for file in files {
@@ -176,15 +172,7 @@ mod tests {
                 to: to.to_string(),
             })
             .collect_vec();
-        let none = BTreeSet::new();
-        Updates::new(
-            Path::new(""),
-            &[],
-            &BTreeSet::new(),
-            &[],
-            &changes,
-            (&[], &none),
-        )
+        Updates::new(Path::new(""), &[], &BTreeSet::new(), &[], &changes, &[])
     }
 
     #[test]
@@ -249,10 +237,9 @@ mod tests {
     fn a_file_that_names_no_version_counts_by_its_content() {
         let dir = tempfile::tempdir().unwrap();
         let files = [PathBuf::from("mix.lock")];
-        let commits = BTreeSet::new();
         let read = || {
             let locks = BTreeSet::new();
-            Updates::new(dir.path(), &files, &locks, &[], &[], (&[], &commits)).0
+            Updates::new(dir.path(), &files, &locks, &[], &[], &[]).0
         };
         std::fs::write(dir.path().join("mix.lock"), "one").unwrap();
         let one = read();
