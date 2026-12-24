@@ -580,7 +580,7 @@ impl PIPXBackend {
     ) -> Result<String> {
         // JSON release metadata supplies the Python constraint without running a
         // build backend. Simple-only indexes expose it on wheel links.
-        if registry.ends_with("/json") {
+        if is_json_api(registry) {
             let url = registry.replace("{}", &format!("{package}/{version}"));
             let (url, headers) = keyring::index_request(registry, &url).await?;
             let metadata: Value = HTTP_FETCH.json_with_headers(url, &headers).await?;
@@ -1253,7 +1253,7 @@ impl std::error::Error for InconsistentPythonMetadata {}
 
 /// The `pypi.registry_url` setting, PyPI unless set: the index every tool without its own
 /// `registry_url` uses.
-fn global_registry_url() -> String {
+pub(super) fn global_registry_url() -> String {
     Settings::get()
         .pypi
         .registry_url
@@ -1262,17 +1262,25 @@ fn global_registry_url() -> String {
 }
 
 pub(super) fn uv_index_url(registry: &str) -> Result<String> {
-    let base = registry.split("{}").next().unwrap_or(registry);
+    let (base, template) = match registry.split_once("{}") {
+        Some((base, _)) => (base, true),
+        None => (registry, false),
+    };
     let mut url = url::Url::parse(base)?;
     if url
         .host_str()
         .is_some_and(|host| host == "pypi.org" || host.ends_with(".pypi.org"))
     {
         url.set_path("/simple/");
+    } else if template && !is_json_api(registry) {
+        // A simple-index template such as `<index>/{}/` names the index itself,
+        // whatever its path is called (devpi's `+simple`, for one).
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
     } else {
         let path = url.path().trim_end_matches('/');
         // A JSON API at `<root>/pypi/{}/json` serves its simple index at `<root>/simple/`.
-        let path = if registry.ends_with("/json") {
+        let path = if is_json_api(registry) {
             path.strip_suffix("/pypi").unwrap_or(path)
         } else {
             path
@@ -1281,6 +1289,13 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
         url.set_path(&format!("{path}/simple/"));
     }
     Ok(url.into())
+}
+
+/// Whether a registry URL names the JSON API: its path ends in `/json`, whatever trailing
+/// slash, query or fragment follows.
+fn is_json_api(registry: &str) -> bool {
+    let path = registry.split(['?', '#']).next().unwrap_or(registry);
+    path.trim_end_matches('/').ends_with("/json")
 }
 
 /// Whether two paths name one directory: the same path, or the same place once links
@@ -1585,6 +1600,10 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
                 "https://packages.example.com/simple/",
             ),
             (
+                "https://packages.example.com/pypi/{}/json/",
+                "https://packages.example.com/simple/",
+            ),
+            (
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/pypi/{}/json",
                 "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/simple/",
             ),
@@ -1595,6 +1614,14 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             (
                 "https://packages.example.com/pypi/simple/{}/",
                 "https://packages.example.com/pypi/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
             ),
         ] {
             assert_eq!(uv_index_url(registry).unwrap(), index);
