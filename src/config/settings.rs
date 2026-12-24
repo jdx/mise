@@ -74,6 +74,8 @@ pub(crate) struct DirView {
     pub(crate) cwd: Option<PathBuf>,
     /// The `no_env` setting.
     pub(crate) no_env: bool,
+    /// The `lockfile` setting.
+    pub(crate) lockfile: Option<bool>,
     /// The `env_file` setting's entries, as configured.
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
@@ -98,6 +100,7 @@ impl DirView {
         Self {
             cwd,
             no_env: settings.no_env.unwrap_or(false),
+            lockfile: settings.lockfile,
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
             tolerate_missing_required: false,

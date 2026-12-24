@@ -1056,7 +1056,10 @@ impl BackendArg {
         self.registry_version.as_deref()
     }
 
-    fn locked_backend_serves_registry_version(&self, backend: &str) -> bool {
+    /// Whether a lock entry's `backend` can still serve the version this tool
+    /// was requested at: the registry moves some tools between backends by
+    /// version, and then the lock does not keep the old one.
+    pub(crate) fn locked_backend_serves_registry_version(&self, backend: &str) -> bool {
         let Some(version) = self.registry_version.as_deref() else {
             return true;
         };
@@ -1518,6 +1521,19 @@ mod tests {
             assert!(locked.with_registry_version("1.57.0").is_none());
             assert_eq!(locked.full(), full);
         }
+    }
+
+    #[test]
+    fn test_locked_backend_serves_registry_version() {
+        let ba: BackendArg = "protoc-gen-connect-go".into();
+        let old = "go:connectrpc.com/connect/cmd/protoc-gen-connect-go";
+        let serves = |version| {
+            ba.with_registry_version(version)
+                .unwrap()
+                .locked_backend_serves_registry_version(old)
+        };
+        assert!(serves("1.19.0"));
+        assert!(!serves("2.0.0"));
     }
 
     #[test]

@@ -46,6 +46,10 @@ This writes the following to `mise.toml`. Add `-g` for your global config.
 "conda:ffmpeg" = "latest"
 ```
 
+Run `mise search conda:ffmpeg` to look for packages by name in the
+[`conda.channel`](/dev-tools/backends/conda.html#conda.channel) channel. For a channel that anaconda.org does
+not host, or one fetched through a [mirror](#mirrors), only a package with exactly that name is found.
+
 <span id="specifying-a-version"></span>
 
 Run `mise ls-remote conda:ffmpeg` to list versions, and pin one with

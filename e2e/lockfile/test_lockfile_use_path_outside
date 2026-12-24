@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+
+# `mise use --path` and `mise unuse --path` update the lockfile of the file they
+# edit, even when the current directory does not load it.
+# https://github.com/jdx/mise/issues/17419
+
+export MISE_LOCKFILE_MODE=generate
+export MISE_EXPERIMENTAL=1
+
+# A lockfile that exists is updated without the project asking for one.
+mkdir -p plain elsewhere
+printf '[tools]\ntiny = "1.0.0"\n' >plain/mise.toml
+touch plain/mise.lock
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../plain/mise.toml tiny@1.1.0"
+assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
+assert_succeed "mise -C ../plain install --locked"
+cd .. || exit 1
+
+mkdir -p project
+
+cat <<EOF >project/mise.toml
+[settings]
+lockfile = true
+
+[tools]
+tiny = "1.0.0"
+
+[tasks.build]
+tools = { dummy = "1.0.0" }
+run = "true"
+EOF
+
+# A project that has no lockfile yet gets one.
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../project/mise.toml tiny@1.1.0"
+assert_contains "cat ../project/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+
+# The one it has is updated, and keeps the tools of the project's tasks.
+assert_succeed "mise use --path ../project/mise.toml tiny@2.0.0"
+assert_contains "cat ../project/mise.lock" 'version = "2.0.0"'
+assert_not_contains "cat ../project/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+assert_succeed "mise -C ../project install --locked"
+assert_fail "test -e mise.lock"
+
+# The lockfile of an environment that is not active is left alone, and mise says
+# how to update it.
+assert_succeed "mise use --path ../project/mise.prod.toml tiny@3.0.0"
+assert_fail "test -e ../project/mise.prod.lock"
+assert_succeed "mise -C ../project -E prod lock"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.0.0"'
+assert_contains "mise use --path ../project/mise.prod.toml tiny@3.0.1 2>&1" "the prod environment is not active"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.0.0"'
+# With it active, it is updated.
+assert_succeed "mise -E prod use --path ../project/mise.prod.toml tiny@3.1.0"
+assert_contains "cat ../project/mise.prod.lock" 'version = "3.1.0"'
+assert_contains "cat ../project/mise.lock" 'version = "2.0.0"'
+
+assert_succeed "mise unuse --path ../project/mise.toml tiny"
+assert_not_contains "cat ../project/mise.lock" "[[tools.tiny]]"
+assert_contains "cat ../project/mise.lock" "[[tools.dummy]]"
+
+# A `conf.d` file loads whatever it is called, unless `env_conf_d` is on.
+cd .. || exit 1
+mkdir -p frag/.mise/conf.d
+printf '[tools]\ntiny = "1.0.0"\n' >frag/.mise/conf.d/mise.prod.toml
+touch frag/.mise/mise.prod.lock
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+assert_contains "MISE_ENV_CONF_D=1 mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1" "the prod environment is not active"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Without `env_conf_d` the fragment needs no environment, so the command names none.
+mkdir ../nolock
+printf '[settings]\nlockfile = false\n' >../nolock/mise.toml
+cd ../nolock || exit 1
+out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "lockfiles are disabled here"
+assert_not_contains "echo '$out'" "-E prod"
+cd ../elsewhere || exit 1
+# The environment's own config shares that lockfile, and its tools would be
+# dropped without the environment.
+mkdir -p ../shared/.mise/conf.d
+printf '[tools]\ntiny = "1.0.0"\n' >../shared/.mise/conf.d/mise.prod.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../shared/.mise/config.prod.toml
+touch ../shared/.mise/mise.prod.lock
+out="$(mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "-E prod lock"
+assert_not_contains "cat ../shared/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Unless loading ignores that config.
+MISE_IGNORED_CONFIG_PATHS="$(cd ../shared && pwd)/.mise/config.prod.toml" \
+  assert_succeed "mise use --path ../shared/.mise/conf.d/mise.prod.toml tiny@2.1.0"
+assert_contains "cat ../shared/.mise/mise.prod.lock" 'version = "2.1.0"'
+# The project's own `.miserc.toml` turns it on, which only a run there reads.
+printf 'env_conf_d = true\n' >../frag/.miserc.toml
+out="$(mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "-E prod lock"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "1.1.0"'
+# Its template sees the project as `cwd`, as a run there would.
+printf 'env_conf_d = {%% if cwd == config_root %%}false{%% else %%}true{%% endif %%}\n' >../frag/.miserc.toml
+assert_succeed "mise use --path ../frag/.mise/conf.d/mise.prod.toml tiny@2.0.0"
+assert_contains "cat ../frag/.mise/mise.prod.lock" 'version = "2.0.0"'
+# `env_conf_d` on here but not there: a fragment that loads there is not seen from
+# here, so the lockfile it shares is left alone, whichever config was edited.
+mkdir -p ../differs/.config/mise/conf.d ../confon
+printf '[tools]\ntiny = "1.0.0"\n' >../differs/.config/mise/config.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../differs/.config/mise/conf.d/foo.prod.toml
+touch ../differs/.config/mise/mise.lock
+printf 'env_conf_d = true\n' >../confon/.miserc.toml
+cd ../confon || exit 1
+out="$(mise use --path ../differs/.config/mise/config.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is set differently there"
+assert_not_contains "cat ../differs/.config/mise/mise.lock" "version"
+cd ../elsewhere || exit 1
+assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@2.0.0"
+assert_contains "cat ../differs/.config/mise/mise.lock" "[[tools.dummy]]"
+# A fragment that loading ignores does not hold the lockfile back.
+cd ../confon || exit 1
+MISE_IGNORED_CONFIG_PATHS="$(cd ../differs && pwd)/.config/mise/conf.d/foo.prod.toml" \
+  assert_succeed "mise use --path ../differs/.config/mise/config.toml tiny@3.0.0"
+assert_contains "cat ../differs/.config/mise/mise.lock" 'version = "3.0.0"'
+cd ../elsewhere || exit 1
+
+# An ignore rule of the directory you run in does not apply there, and one of
+# that project does not apply here: the lockfile is left alone either way.
+mkdir -p ../kept ../selfignore ../ignorer
+for d in kept selfignore; do
+  printf '[tools]\ntiny = "1.0.0"\n' >"../$d/mise.toml"
+  printf '[tools]\ndummy = "1.0.0"\n' >"../$d/.mise.toml"
+done
+assert_succeed "mise -C ../kept lock"
+printf 'ignored_config_paths = ["../kept/.mise.toml"]\n' >../ignorer/.miserc.toml
+cd ../ignorer || exit 1
+out="$(mise use --path ../kept/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is ignored here but not there"
+assert_contains "cat ../kept/mise.lock" "[[tools.dummy]]"
+cd ../elsewhere || exit 1
+printf 'ignored_config_paths = [".mise.toml"]\n' >../selfignore/.miserc.toml
+touch ../selfignore/mise.lock
+out="$(mise use --path ../selfignore/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "is ignored there but not here"
+assert_not_contains "cat ../selfignore/mise.lock" "version"
+
+# A task's tool with options needs trust. An edit from outside neither asks for it
+# nor takes it for the user, though `yes` is set.
+mkdir ../tasktrust
+printf '[tools]\ntiny = "1.0.0"\n' >../tasktrust/mise.toml
+printf '[tasks.t]\nrun = "true"\ntools = { dummy = { version = "1.0.0", foo = "bar" } }\n' >../tasktrust/.mise.toml
+touch ../tasktrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  assert_contains "mise use --path ../tasktrust/mise.toml tiny@1.1.0 2>&1" ".mise.toml are not trusted"
+  assert_contains "mise -C ../tasktrust trust --show" "tasktrust: untrusted"
+)
+assert_not_contains "cat ../tasktrust/mise.lock" "version"
+
+# Nor does a task file it includes, which needs trust for its template.
+mkdir -p ../includetrust/mise-tasks
+printf '[tools]\ntiny = "1.0.0"\n' >../includetrust/mise.toml
+printf '[t]\nrun = "echo {{ 1 }}"\n' >../includetrust/mise-tasks/t.toml
+touch ../includetrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  assert_contains "mise use --path ../includetrust/mise.toml tiny@1.1.0 2>&1" "not trusted"
+  assert_contains "mise -C ../includetrust trust --show" "includetrust: untrusted"
+)
+assert_not_contains "cat ../includetrust/mise.lock" "version"
+
+# Nor does another package of a monorepo, whose configs load for the root lockfile.
+mkdir -p ../monotrust/packages/a ../monotrust/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >../monotrust/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monotrust/packages/a/mise.toml
+printf '[env]\nB = "1"\n' >../monotrust/packages/b/mise.toml
+touch ../monotrust/mise.lock
+(
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  MISE_TRUSTED_CONFIG_PATHS="$(cd ../monotrust && pwd)/mise.toml"
+  export MISE_TRUSTED_CONFIG_PATHS
+  assert_contains "mise use --path ../monotrust/packages/a/mise.toml tiny@1.1.0 2>&1" "not trusted"
+  assert_contains "mise -C ../monotrust/packages/b trust --show" "b: untrusted"
+)
+assert_not_contains "cat ../monotrust/mise.lock" "version"
+
+# A config between a monorepo root and a package loads for the root lockfile, and
+# the root's own config says there is one: ignoring either holds it back.
+mkdir -p ../monoanc/packages/group/a ../ignoreanc ../ignoreroot
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/group/*"]\n' >../monoanc/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../monoanc/packages/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoanc/packages/group/a/mise.toml
+touch ../monoanc/mise.lock
+assert_succeed "mise -C ../monoanc/packages/group/a install"
+assert_contains "cat ../monoanc/mise.lock" "[[tools.dummy]]"
+printf 'ignored_config_paths = ["../monoanc/packages/mise.toml"]\n' >../ignoreanc/.miserc.toml
+printf 'ignored_config_paths = ["../monoanc/mise.toml"]\n' >../ignoreroot/.miserc.toml
+for d in ignoreanc ignoreroot; do
+  cd "../$d" || exit 1
+  out="$(mise use --path ../monoanc/packages/group/a/mise.toml tiny@1.1.0 2>&1)"
+  assert_contains "echo '$out'" "is ignored here but not there"
+  assert_contains "cat ../monoanc/mise.lock" "[[tools.dummy]]"
+  assert_not_contains "cat ../monoanc/mise.lock" 'version = "1.1.0"'
+done
+cd ../elsewhere || exit 1
+
+# A run there fails on a `.miserc.toml` it cannot read, so nothing is guessed at.
+mkdir ../badrc
+printf '[tools]\ntiny = "1.0.0"\n' >../badrc/mise.toml
+printf '[broken\n' >../badrc/.miserc.toml
+touch ../badrc/mise.lock
+assert_contains "mise use --path ../badrc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
+assert_not_contains "cat ../badrc/mise.lock" "version"
+
+# What loads in neither run does not hold the lockfile back: an inactive
+# environment's config above the project, or a config above a ceiling.
+mkdir -p ../inactive/app ../ignoreinactive ../ceil/projects/app ../ignoreceil
+printf '[tools]\ndummy = "1.0.0"\n' >../inactive/mise.prod.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../inactive/app/mise.toml
+touch ../inactive/app/mise.lock
+printf 'ignored_config_paths = ["../inactive/mise.prod.toml"]\n' >../ignoreinactive/.miserc.toml
+cd ../ignoreinactive || exit 1
+assert_succeed "mise use --path ../inactive/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../inactive/app/mise.lock" 'version = "1.1.0"'
+printf '[tools]\ndummy = "1.0.0"\n' >../ceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../ceil/projects/app/mise.toml
+touch ../ceil/projects/app/mise.lock
+printf 'ignored_config_paths = ["../ceil/mise.toml"]\n' >../ignoreceil/.miserc.toml
+cd ../ignoreceil || exit 1
+assert_succeed "MISE_CEILING_PATHS='$(cd ../ceil/projects && pwd)' mise use --path ../ceil/projects/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../ceil/projects/app/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+
+# A project's own `ceiling_paths` hiding a config that loads here is not guessed at.
+mkdir -p ../ownceil/projects/app
+printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../ownceil/projects/app/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../ownceil/projects && pwd)" >../ownceil/projects/app/.miserc.toml
+touch ../ownceil/projects/app/mise.lock
+assert_contains "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../ownceil/projects/app/mise.lock" "version"
+# Hiding nothing changes nothing.
+rm ../ownceil/mise.toml
+assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.1.0"
+assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.1.0"'
+
+# A ceiling on the project's own folder hides its configs from a run there.
+mkdir -p ../selfceil/app
+printf '[tools]\ntiny = "1.0.0"\n' >../selfceil/app/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../selfceil/app && pwd)" >../selfceil/app/.miserc.toml
+touch ../selfceil/app/mise.lock
+assert_contains "mise use --path ../selfceil/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../selfceil/app/mise.lock" "version"
+
+# An inactive environment's config that a project's ceiling hides loads in neither run.
+printf '[tools]\ndummy = "1.0.0"\n' >../ownceil/mise.prod.toml
+assert_succeed "mise use --path ../ownceil/projects/app/mise.toml tiny@1.0.0"
+assert_contains "cat ../ownceil/projects/app/mise.lock" 'version = "1.0.0"'
+
+# A relative ceiling is resolved where a run starts, so it stops elsewhere there.
+mkdir -p ../relceil/app
+printf '[tools]\ndummy = "1.0.0"\n' >../relceil/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../relceil/app/mise.toml
+touch ../relceil/app/mise.lock
+assert_contains "MISE_CEILING_PATHS=.. mise use --path ../relceil/app/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../relceil/app/mise.lock" "version"
+
+# A fragment above the project loads here by a name that selects an environment there.
+mkdir -p ../fragabove/.config/mise/conf.d ../fragabove/app
+printf '[tools]\ndummy = "1.0.0"\n' >../fragabove/.config/mise/conf.d/mise.prod.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../fragabove/app/mise.toml
+printf 'env_conf_d = true\n' >../fragabove/app/.miserc.toml
+touch ../fragabove/app/mise.lock
+assert_contains "mise use --path ../fragabove/app/mise.toml tiny@1.1.0 2>&1" '`env_conf_d` is set differently there'
+assert_not_contains "cat ../fragabove/app/mise.lock" "version"
+
+# Another package sharing a monorepo lockfile is walked from its own directory.
+mkdir -p ../monoceil/packages/a ../monoceil/libs/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/a", "libs/b"]\n' >../monoceil/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >../monoceil/libs/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoceil/libs/b/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >../monoceil/packages/a/mise.toml
+printf 'ceiling_paths = ["%s"]\n' "$(cd ../monoceil/libs && pwd)" >../monoceil/packages/a/.miserc.toml
+touch ../monoceil/mise.lock
+assert_contains "mise use --path ../monoceil/packages/a/mise.toml tiny@1.1.0 2>&1" "stops at another directory there"
+assert_not_contains "cat ../monoceil/mise.lock" "version"
+
+# A short name that means another backend here than there is not guessed at.
+mkdir -p ../backends ../aliased
+printf '[tools]\ndummy = "1.0.0"\ntiny = "1.0.0"\n' >../backends/mise.toml
+touch ../backends/mise.lock
+assert_succeed "mise use --path ../backends/mise.toml tiny@1.1.0"
+assert_contains "cat ../backends/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../backends/mise.lock" "[[tools.dummy]]"
+printf '[tool_alias]\ndummy = "asdf:mise-plugins/mise-tiny"\n' >../aliased/mise.toml
+cd ../aliased || exit 1
+assert_contains "mise use --path ../backends/mise.toml tiny@1.0.0 2>&1" "resolve to other backends here"
+assert_contains "cat ../backends/mise.lock" 'version = "1.1.0"'
+# An alias for a tool that only the global config declares changes nothing there.
+printf '[tools]\ndummy = "1.0.0"\n' >../global.toml
+mkdir ../onlytiny
+printf '[tools]\ntiny = "1.0.0"\n' >../onlytiny/mise.toml
+touch ../onlytiny/mise.lock
+assert_succeed "MISE_GLOBAL_CONFIG_FILE=$PWD/../global.toml mise use --path ../onlytiny/mise.toml tiny@1.1.0"
+assert_contains "cat ../onlytiny/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+# Nor is one that only a task uses.
+mkdir ../tasktools
+printf '[tools]\ntiny = "1.0.0"\n\n[tasks.t]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >../tasktools/mise.toml
+touch ../tasktools/mise.lock
+assert_succeed "mise use --path ../tasktools/mise.toml tiny@1.1.0"
+assert_contains "cat ../tasktools/mise.lock" "[[tools.dummy]]"
+cd ../aliased || exit 1
+assert_contains "mise use --path ../tasktools/mise.toml tiny@1.0.0 2>&1" "resolve to other backends here"
+assert_contains "cat ../tasktools/mise.lock" 'version = "1.1.0"'
+cd ../elsewhere || exit 1
+
+# A config below the current directory.
+cd ../project || exit 1
+mkdir sub
+assert_succeed "mise use --path sub/mise.toml tiny@3.1.0"
+assert_contains "cat sub/mise.lock" 'version = "3.1.0"'
+assert_not_contains "cat mise.lock" 'version = "3.1.0"'
+
+# `lockfile = false` over there holds from here too.
+mkdir ../unlocked
+printf '[settings]\nlockfile = false\n' >../unlocked/mise.toml
+assert_succeed "mise use --path ../unlocked/mise.toml tiny@1.0.0"
+assert_fail "test -e ../unlocked/mise.lock"
+
+# A config of a monorepo updates the root lockfile and keeps what its other
+# packages lock there.
+cd .. || exit 1
+mkdir -p mono/packages/a mono/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >mono/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >mono/packages/a/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >mono/packages/b/mise.toml
+touch mono/mise.lock
+assert_succeed "mise -C mono/packages/b install"
+cd elsewhere || exit 1
+assert_succeed "mise use --path ../mono/packages/a/mise.toml tiny@1.1.0"
+assert_contains "cat ../mono/mise.lock" 'version = "1.1.0"'
+assert_contains "cat ../mono/mise.lock" "[[tools.dummy]]"
+assert_fail "test -e ../mono/packages/a/mise.lock"
+# So is the root lockfile of an environment that is not active.
+printf '# version: 1\n' >../mono/mise.prod.lock
+assert_contains "mise use --path ../mono/packages/a/mise.prod.toml tiny@1.0.0 2>&1" "mono/mise.prod.lock: the prod environment is not active"
+
+# In a monorepo the environment's own config may be another package's, and it
+# shares the root lockfile with a fragment all the same.
+cd .. || exit 1
+mkdir -p monoenv/packages/a/.mise/conf.d monoenv/packages/b
+printf 'monorepo_root = true\n\n[monorepo]\nlockfile = true\nconfig_roots = ["packages/*"]\n' >monoenv/mise.toml
+printf '[tools]\ntiny = "1.0.0"\n' >monoenv/packages/a/.mise/conf.d/mise.prod.toml
+printf '[tools]\ndummy = "1.0.0"\n' >monoenv/packages/b/mise.prod.toml
+printf '# version: 1\n' >monoenv/mise.prod.lock
+assert_succeed "mise -C monoenv/packages/b -E prod install"
+assert_succeed "mise -C monoenv/packages/a -E prod install"
+assert_contains "cat monoenv/mise.prod.lock" "[[tools.dummy]]"
+cd elsewhere || exit 1
+out="$(mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "echo '$out'" "monoenv/packages/a -E prod lock"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
+# The command named there updates it and keeps the other package's tools.
+assert_succeed "mise -C ../monoenv/packages/a -E prod lock"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_contains "cat ../monoenv/mise.prod.lock" 'version = "1.1.0"'
+# A ceiling on that package hides its config from this run, not from the lockfile.
+out="$(MISE_CEILING_PATHS="$(cd ../monoenv/packages/b && pwd)" mise use --path ../monoenv/packages/a/.mise/conf.d/mise.prod.toml tiny@2.1.0 2>&1)"
+assert_contains "echo '$out'" "the prod environment is not active"
+assert_contains "cat ../monoenv/mise.prod.lock" "[[tools.dummy]]"
+assert_not_contains "cat ../monoenv/mise.prod.lock" 'version = "2.1.0"'
+
+# `lockfile = false` where you run turns off reading lockfiles, so the other one
+# is left as it is, and mise says so.
+cd .. || exit 1
+mkdir off
+printf '[settings]\nlockfile = false\n' >off/mise.toml
+cd off || exit 1
+assert_contains "mise use --path ../plain/mise.toml tiny@2.0.0 2>&1" "lockfiles are disabled here"
+assert_contains "cat ../plain/mise.lock" 'version = "1.1.0"'
+# The command names the environment of the file, which `-E` set for this run only.
+touch ../plain/mise.prod.lock
+assert_contains "mise -E prod use --path ../plain/mise.prod.toml tiny@2.0.0 2>&1" "plain -E prod lock"
+# A project that cannot be read is named too.
+mkdir ../unreadable
+printf '[tools]\ntiny = "1.0.0"\n' >../unreadable/mise.toml
+printf '[tools\n' >../unreadable/mise.local.toml
+touch ../unreadable/mise.lock
+out="$(mise use --path ../unreadable/mise.toml tiny@1.1.0 2>&1)"
+assert_contains "echo '$out'" "could not be read"
+assert_contains "echo '$out'" "unreadable lock"
+# Nothing to say about a project that turns them off too.
+assert_not_contains "mise use --path ../unlocked/mise.toml tiny@1.1.0 2>&1" "lockfiles are disabled here"
+
+# Working out that warning can fail, here on a monorepo package that does not
+# parse, and the edit is saved by then.
+cd .. || exit 1
+mkdir -p broken/packages/a
+cat <<EOF >broken/mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+lockfile = true
+
+[settings]
+lockfile = false
+EOF
+printf '[tools\n' >broken/packages/a/mise.toml
+cd broken || exit 1
+assert_succeed "mise use --path ../plain/mise.toml tiny@3.0.0"
+assert_succeed "mise unuse --no-prune --path ../plain/mise.toml tiny"
+
+# A lockfile that cannot be updated does not fail the edit that is already saved.
+cd .. || exit 1
+mkdir taskinc
+printf '[tools]\ntiny = "1.0.0"\n\n[task_config]\nincludes = ["tasks.toml"]\n' >taskinc/mise.toml
+printf '[broken\n' >taskinc/tasks.toml
+touch taskinc/mise.lock
+cd elsewhere || exit 1
+assert_contains "mise use --path ../taskinc/mise.toml tiny@1.1.0 2>&1" "not updating the lockfile of"
+assert_contains "cat ../taskinc/mise.toml" 'tiny = "1.1.0"'
+touch ../taskinc/mise.prod.lock
+assert_contains "mise -E prod use --path ../taskinc/mise.prod.toml tiny@1.1.0 2>&1" "taskinc -E prod lock"

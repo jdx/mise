@@ -1819,42 +1819,10 @@ impl PIPXBackend {
         .build()
     }
 
+    /// The simple index that installs take from `pypi.registry_url`. Dependency
+    /// locking converts the setting the same way, so the two ask one index.
     fn get_index_url() -> eyre::Result<String> {
-        let registry_url = Settings::get()
-            .pypi
-            .registry_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_string());
-
-        // Remove {} placeholders and trailing slashes
-        let mut url = registry_url
-            .replace("{}", "")
-            .trim_end_matches('/')
-            .to_string();
-
-        // Handle different URL formats and convert to simple format
-        if url.contains("pypi.org") {
-            // For pypi.org, convert any format to simple format
-            if url.contains("/pypi/") {
-                // Replace /pypi/*/json or /pypi/*/simple with /simple
-                let re = Regex::new(r"/pypi/[^/]*/(?:json|simple)$").unwrap();
-                url = re.replace(&url, "/simple").to_string();
-            } else if !url.ends_with("/simple") {
-                // If it's pypi.org but doesn't already end with /simple, make it /simple
-                let base_url = url.split("/simple").next().unwrap_or(&url);
-                url = format!("{}/simple", base_url.trim_end_matches('/'));
-            }
-        } else {
-            // For custom registries, ensure they end with /simple
-            if url.ends_with("/json") {
-                // Replace /json with /simple
-                url = url.replace("/json", "/simple");
-            } else if !url.ends_with("/simple") {
-                // If it doesn't end with /simple, append it
-                url = format!("{url}/simple");
-            }
-        }
-
+        let url = lock::uv_index_url(&lock::global_registry_url())?;
         debug!("Converted registry URL to index URL: {}", url);
         Ok(url)
     }
@@ -4153,6 +4121,66 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             internal,
             identity(Some("https://pypi.other.example/simple/{}/"))
         );
+        Settings::reset(None);
+    }
+
+    #[test]
+    fn installs_and_locking_derive_the_same_index_from_the_global_registry() {
+        use crate::config::settings::SettingsPartial;
+        use crate::config::{Settings, SettingsExt};
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        for (registry, index) in [
+            // PyPI
+            ("https://pypi.org/pypi/{}/json", "https://pypi.org/simple/"),
+            ("https://pypi.org/simple/{}/", "https://pypi.org/simple/"),
+            // JSON API templates
+            (
+                "https://packages.example.com/pypi/{}/json",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://packages.example.com/pypi/{}/json/",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://packages.example.com/pypi/{}/json?token=x",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/pypi/{}/json",
+                "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/simple/",
+            ),
+            (
+                "https://nexus.example.com/repository/pypi-proxy/pypi/{}/json",
+                "https://nexus.example.com/repository/pypi-proxy/simple/",
+            ),
+            // simple-index templates
+            (
+                "https://packages.example.com/simple/{}/",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
+            ),
+            // not a template: still read as the root above `simple`
+            (
+                "https://packages.example.com/root",
+                "https://packages.example.com/root/simple/",
+            ),
+        ] {
+            let mut partial = SettingsPartial::empty();
+            partial.pypi.registry_url = Some(registry.to_string());
+            Settings::reset(Some(partial));
+            assert_eq!(PIPXBackend::get_index_url().unwrap(), index, "{registry}");
+            assert_eq!(super::lock::uv_index_url(registry).unwrap(), index);
+        }
         Settings::reset(None);
     }
 

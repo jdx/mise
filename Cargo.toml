@@ -194,7 +194,7 @@ hyper-util = { version = "0.1", features = [
 indenter = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 indoc = "2"
-itertools = "0.15"
+itertools = "0.16"
 jdx-tar = "1"
 jiff = "1"
 # Rattler still exposes jiff 0.2 timestamps.

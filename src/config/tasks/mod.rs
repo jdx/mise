@@ -156,6 +156,19 @@ impl Config {
         Ok(visible)
     }
 
+    /// The tasks whose tools this config's lockfiles hold: those of the directory
+    /// it is seen from, or else of the current command.
+    pub async fn tasks_for_lock(
+        self: &Arc<Self>,
+        ctx: &crate::task::TaskLoadContext,
+    ) -> Result<Arc<BTreeMap<String, Task>>> {
+        if self.dir_view.is_some() {
+            self.tasks_seen_from_here(Some(ctx)).await
+        } else {
+            self.tasks_with_context(Some(ctx)).await
+        }
+    }
+
     /// The tasks `mise run` finds in the directory this config is seen from (see
     /// [`Config::seen_from`]). [`Config::tasks_with_context`] instead loads what the current
     /// command sees, whichever config it is called on.
