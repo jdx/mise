@@ -778,7 +778,7 @@ fn changed_sources(
     sources: &[String],
     changes: &BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
-    let matcher = build_source_matcher(match_root, task_cwd, sources);
+    let matcher = build_source_matcher(match_root, task_cwd, sources).without_gitignore();
     changes
         .iter()
         .filter(|path| is_source(&matcher, &match_root.join(path)))
