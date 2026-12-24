@@ -12,3 +12,5 @@ schema/miserc.json linguist-generated=true
 # Compiled into the binary as mise's own skill: the same bytes on every
 # platform, whatever a Windows checkout does to line endings.
 skills/** text eol=lf
+# Sourced by Claude Code from its plugin cache, where a CR would break the shell.
+packaging/claude-code/** text eol=lf

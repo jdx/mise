@@ -42,6 +42,23 @@ take the same command and arguments, such as Claude Code:
 claude mcp add mise -- mise --cd /absolute/path/to/project mcp
 ```
 
+### Claude Code plugin {#claude-code-plugin}
+
+In Claude Code, the `mise-mcp` plugin configures the server once for every
+project. It passes the directory the session started in as `--cd`, so there is
+no path to write:
+
+```text
+/plugin marketplace add https://mise.jdx.dev/claude-code/marketplace.json
+/plugin install mise-mcp@mise
+```
+
+`mise` must be on the `PATH` Claude Code runs with. The `mise` plugin from the
+same marketplace is separate and gives Claude's shell commands the
+[project's tools and environment](/agents.html#claude-code-plugin).
+
+### After a change
+
 Restart or reconnect the server after changing its configuration or switching
 projects.
 

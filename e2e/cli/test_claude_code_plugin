@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+
+# The Claude Code plugins in packaging/claude-code: what Claude Code runs from
+# them, run without Claude Code.
+plugins="$ROOT/packaging/claude-code"
+marketplace="$ROOT/docs/public/claude-code/marketplace.json"
+
+# The marketplace on the docs site names both plugin directories.
+assert "jq -r '.plugins[].source.path' '$marketplace'" "packaging/claude-code/mise
+packaging/claude-code/mise-mcp"
+while IFS=$'\t' read -r name path; do
+  assert "jq -r .name '$ROOT/$path/.claude-plugin/plugin.json'" "$name"
+done < <(jq -r '.plugins[] | [.name, .source.path] | @tsv' "$marketplace")
+
+mkdir -p project/sub empty "installed home/.local/bin"
+cat >project/mise.toml <<'EOT'
+[env]
+PROBE = "root"
+
+[tasks.hi]
+run = "echo hi"
+EOT
+cat >project/sub/mise.toml <<'EOT'
+[env]
+PROBE = "sub"
+EOT
+
+# SessionStart adds the plugin's lines to CLAUDE_ENV_FILE once, however often it
+# fires, and keeps what other hooks wrote. Without the variable it does nothing.
+hook="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$plugins/mise/hooks/hooks.json")"
+export CLAUDE_PLUGIN_ROOT="$plugins/mise"
+assert "env -u CLAUDE_ENV_FILE sh -c '$hook'" ""
+export CLAUDE_ENV_FILE="$PWD/claude env.sh"
+echo "export OTHER=kept" >"$CLAUDE_ENV_FILE"
+sh -c "$hook"
+sh -c "$hook"
+assert "grep -c '^# mise plugin for Claude Code' '$CLAUDE_ENV_FILE'" "1"
+
+# Each command gets the environment of the directory it starts in.
+probe='. "$CLAUDE_ENV_FILE"; echo "$OTHER $PROBE"'
+for shell in "bash" "zsh -f"; do
+  assert "cd project && $shell -c '$probe'" "kept root"
+  assert "cd project/sub && $shell -c '$probe'" "kept sub"
+done
+
+# With no mise it is silent. One in ~/.local/bin is found when PATH lacks it.
+bash="$(command -v bash)"
+assert "env -i HOME='$PWD/empty' PATH='$PWD/empty' CLAUDE_ENV_FILE='$CLAUDE_ENV_FILE' $bash -c '$probe' 2>&1" "kept "
+ln -s "$(command -v mise)" "installed home/.local/bin/mise"
+assert "cd project && env -i HOME='$PWD/installed home' PATH=/usr/bin:/bin MISE_TRUSTED_CONFIG_PATHS='$PWD' CLAUDE_ENV_FILE='$CLAUDE_ENV_FILE' $bash -c '$probe; mise hook-env --help >/dev/null && echo found'" "kept root
+found"
+
+# The skill is offered for the same work as the one in mise, and the command it
+# gives finds that one, also in a project mise does not trust.
+skill="$plugins/mise/skills/mise/SKILL.md"
+assert "grep '^description:' '$skill'" "$(grep '^description:' "$ROOT/skills/mise/SKILL.md")"
+list="$(grep -o 'mise --cd / skills[^`]*' "$skill" | head -1)"
+assert "echo '$list'" "mise --cd / skills ls --json"
+path="$(cd project && MISE_TRUSTED_CONFIG_PATHS='' $list | jq -r '.[] | select(.name == "mise").path')"
+assert "test -s '$path/SKILL.md' && test -s '$path/docs/index.md' && echo ok" "ok"
+
+# The MCP server serves the project, not the directory it is started in.
+cat >mcp.py <<'EOT'
+import json, os, subprocess, sys
+
+server = json.load(open(sys.argv[1]))["mcpServers"]["mise"]
+args = [a.replace("${CLAUDE_PROJECT_DIR}", sys.argv[2]) for a in server["args"]]
+proc = subprocess.Popen([server["command"], *args], cwd="/", text=True,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def send(message):
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+    proc.stdin.flush()
+
+
+send({"id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-03-26", "capabilities": {},
+    "clientInfo": {"name": "test", "version": "1"}}})
+proc.stdout.readline()
+send({"method": "notifications/initialized"})
+send({"id": 2, "method": "tools/call",
+      "params": {"name": "run_task", "arguments": {"task": "hi"}}})
+print(json.loads(proc.stdout.readline())["result"]["content"][0]["text"])
+proc.kill()
+EOT
+assert_contains "python3 mcp.py '$plugins/mise-mcp/.mcp.json' '$PWD/project'" "hi"
