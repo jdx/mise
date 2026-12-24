@@ -139,6 +139,15 @@ EOF
 assert_contains "mise install --monorepo 2>&1" "removed skill link there from"
 assert "links" "$(grep -v '/there ' <<<"$first")"
 
+echo "=== a tool whose skills cannot be read keeps its link ==="
+statement="$(mise where skilled@1.0.0)/.mise-packslip.json"
+cp "$statement" statement.json
+echo "{" >"$statement"
+assert_not_contains "mise install --monorepo 2>&1" "removed skill link"
+assert_contains "cd packages/a && mise skills sync --prune 2>&1" "not pruning"
+assert "cat packages/a/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
+mv statement.json "$statement"
+
 # The home directory's sync writes an absolute directory too, so mise's own skill
 # is among them.
 echo "=== projects that share one directory do not prune each other's links ==="

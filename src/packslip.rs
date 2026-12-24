@@ -1299,6 +1299,7 @@ pub(crate) fn skills_of(
     DeclaredSkills {
         found: chosen.into_iter().map(|(_, skill)| skill).collect(),
         missing,
+        unread: false,
     }
 }
 
@@ -1322,6 +1323,7 @@ pub(crate) fn skills_of_toolset(
             Ok(None) => continue,
             Err(err) => {
                 warn!("{}: {err}", tv.style());
+                skills.unread = true;
                 continue;
             }
         };

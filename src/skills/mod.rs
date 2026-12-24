@@ -16,6 +16,7 @@ use path_absolutize::Absolutize;
 use crate::config::settings::{self, ActingSettings};
 use crate::config::{Config, Settings};
 use crate::file;
+use crate::lock_file::LockFile;
 use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
@@ -84,6 +85,9 @@ impl std::fmt::Display for MissingSkill {
 pub struct DeclaredSkills {
     pub found: Vec<Skill>,
     pub missing: Vec<MissingSkill>,
+    /// What some installed tool ships could not be read, so a skill that is not
+    /// here may still be wanted.
+    pub unread: bool,
 }
 
 impl DeclaredSkills {
@@ -98,6 +102,7 @@ impl DeclaredSkills {
         });
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
+        self.unread |= other.unread;
     }
 
     /// Add mise's own skills, each unless something already has its name:
@@ -791,7 +796,15 @@ async fn planned_skills(plan: &Plan) -> Result<(Vec<Skill>, bool)> {
     let Plan { config, sync, .. } = plan;
     let PlannedSync { target, scope } = sync;
     let (skills, complete) = match scoped_skills(config, *scope).await {
-        Ok(skills) => (skills, true),
+        Ok(mut skills) => {
+            // As below: the tool that could not be read may be the one whose
+            // skill is there.
+            if skills.unread && builtin::name_is_taken_in(&target.dir) {
+                skills.found.retain(|skill| !builtin::is_builtin(skill));
+            }
+            let complete = !skills.unread;
+            (skills, complete)
+        }
         // Declared skills depend on no tool, so they are linked even when
         // the tools' cannot be listed. Nothing is pruned then.
         Err(err) => {
@@ -946,12 +959,21 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// `roots` (see [`link_roots`]), are ever
 /// replaced or, with `prune`, removed; anything else at a skill's name is
 /// left alone.
+///
+/// One sync at a time writes `dir`: two that each read the record before the
+/// other wrote it would leave a link no record holds.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
     roots: &[PathBuf],
     prune: bool,
 ) -> Result<SyncReport> {
+    // Without the lock, as where the cache cannot be written, it syncs all the same.
+    let _lock = LockFile::new(&resolved(dir, 0))
+        .with_callback(|path| debug!("waiting for lock on {}", file::display_path(path)))
+        .lock()
+        .inspect_err(|err| debug!("could not lock {}: {err:#}", file::display_path(dir)))
+        .ok();
     let mut report = SyncReport::default();
     let SyncState {
         links: before,
@@ -1183,12 +1205,49 @@ mod tests {
                 why: "not fetched".into(),
                 from_config: true,
             }],
+            unread: false,
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
+            unread: false,
         });
         assert_eq!(skills.found, vec![skill("other")]);
+    }
+
+    #[test]
+    fn syncs_at_the_same_time_record_every_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        for round in 0..5 {
+            let target = dir.path().join(format!("project{round}/skills"));
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    let (target, installs) = (&target, &installs);
+                    scope.spawn(move || {
+                        let name = format!("s{n}");
+                        let path = installs.join(&name);
+                        std::fs::create_dir_all(&path).unwrap();
+                        let skill = Skill {
+                            name,
+                            tool: "tool".into(),
+                            version: "1".into(),
+                            path,
+                            local: false,
+                            dirs: vec![],
+                            excluded: vec![],
+                        };
+                        sync_skills(target, &[skill], std::slice::from_ref(installs), false)
+                            .unwrap();
+                    });
+                }
+            });
+            let recorded = read_sync_state(&target).unwrap().links;
+            assert_eq!(
+                recorded.keys().collect::<Vec<_>>(),
+                ["s0", "s1", "s2", "s3"]
+            );
+        }
     }
 
     #[test]

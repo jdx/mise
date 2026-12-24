@@ -160,9 +160,9 @@ impl SkillsSync {
                 None => crate::skills::skills_for(&sync.target, skills.found),
             };
             left_out |= found.len() < all;
-            collected.push((sync.target, found));
+            collected.push((sync.target, found, skills.unread));
         }
-        if !prune && collected.iter().all(|(_, skills)| skills.is_empty()) {
+        if !prune && collected.iter().all(|(_, skills, _)| skills.is_empty()) {
             if left_out {
                 miseprintln!("no skills for these directories, going by `dirs`; nothing to link");
             } else if warned.is_empty() {
@@ -175,7 +175,14 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
-        for (target, skills) in collected {
+        for (target, skills, unread) in collected {
+            if prune && unread {
+                warn!(
+                    "not pruning {}: the skills of some tools could not be read",
+                    display_path(&target.dir)
+                );
+            }
+            let prune = prune && !unread;
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
             if skills.is_empty() && !prune
