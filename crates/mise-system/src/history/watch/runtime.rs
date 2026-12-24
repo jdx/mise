@@ -1595,10 +1595,12 @@ async fn follow_tracked_paths(
     }
     apply_intervals(capture, intervals, next_reconcile);
     refresh_sync_plan(capture, Instant::now());
-    let outcome = if found == Found::Replaced {
-        reinstall(debouncer, installed, &state.plan.anchors, capture)
-    } else {
+    // The check cannot tell whether a watched directory was replaced while
+    // its events were lost, so it does not keep any watch either.
+    let outcome = if found == Found::Event {
         install(debouncer, installed, &state.plan.anchors, capture)
+    } else {
+        reinstall(debouncer, installed, &state.plan.anchors, capture)
     };
     *installed = match outcome {
         Ok(installed) => installed,
