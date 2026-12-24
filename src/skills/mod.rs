@@ -13,10 +13,12 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr};
 use path_absolutize::Absolutize;
 
-use crate::config::{Config, Settings};
+use crate::config::settings::{self, ActingSettings};
+use crate::config::{ActingConfig, Config, Settings};
 use crate::file;
+use crate::lock_file::LockFile;
 use crate::packslip::skills_of_toolset;
-use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
+use crate::toolset::{ConfigScope, ResolveOptions, ToolSource, ToolsetBuilder};
 
 pub use declared::{
     AddRequest, DeclaredBump, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets,
@@ -61,6 +63,8 @@ pub struct MissingSkill {
     pub why: String,
     /// Declared by `[skills]` rather than shipped by a tool.
     pub from_config: bool,
+    /// The only directories it goes in, as for a [`Skill`]. Empty for all.
+    pub dirs: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for MissingSkill {
@@ -161,12 +165,16 @@ impl DeclaredSkills {
     }
 }
 
-/// Where `sync_skills` records which links in a directory it made, so
+/// Where [`sync_skills`] records which links in a directory it made, so
 /// only those are ever replaced or pruned. A link's target alone would not
 /// tell a link mise made from one a person pointed into mise's installs.
 pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+/// The file in a directory that a sync of it holds on Windows.
+#[cfg(windows)]
+const SYNC_LOCK: &str = ".mise-skills.lock";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SyncState {
     /// Each link mise made, by name, with the target it was made with. A
     /// link at that name pointing anywhere else is somebody else's, even
@@ -177,6 +185,21 @@ struct SyncState {
     /// targets are outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
+    /// When the last sync that wanted each of `links`, or had a reason to keep it,
+    /// [started](sync_start).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wanted: BTreeMap<String, u64>,
+    /// As [`last_prune`], for a sync that has another state directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pruned_at: Option<u64>,
+}
+
+/// The time, in microseconds since the epoch. Taken before the skills are listed,
+/// it is the start of a sync for [`sync_skills`].
+pub fn sync_start() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
 }
 
 /// A missing state file means nothing was linked yet. A malformed one is
@@ -273,6 +296,12 @@ impl SkillsTarget {
             alias: None,
             create_alias: false,
         }
+    }
+
+    /// Whether a skill that goes in `dirs` alone, or anywhere if there are
+    /// none, goes in this target.
+    fn takes(&self, dirs: &[PathBuf]) -> bool {
+        dirs.is_empty() || dirs.iter().any(|dir| self.writes(dir))
     }
 
     /// Whether a sync of this target writes what `dir` names: its directory,
@@ -408,10 +437,7 @@ pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
     skills
         .into_iter()
         .filter(|skill| {
-            if named.insert(skill.name.clone())
-                && !skill.dirs.is_empty()
-                && !skill.dirs.iter().any(|dir| target.writes(dir))
-            {
+            if named.insert(skill.name.clone()) && !target.takes(&skill.dirs) {
                 left_out.insert(skill.name.clone());
             }
             !left_out.contains(&skill.name)
@@ -423,7 +449,7 @@ pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
 pub fn unknown_for(target: &SkillsTarget, unknown: Vec<UnknownSkills>) -> Vec<UnknownSkills> {
     unknown
         .into_iter()
-        .filter(|at| at.dirs.is_empty() || at.dirs.iter().any(|dir| target.writes(dir)))
+        .filter(|at| target.takes(&at.dirs))
         .collect()
 }
 
@@ -505,23 +531,111 @@ pub async fn auto_sync_skills(config: &Arc<Config>) {
     // both the project and the home directory use (a project rooted at home,
     // or an absolute `skills.dir`) is planned twice, each time with the tools
     // of both, and written once.
-    let mut syncs = project_root_syncs(config);
-    syncs.extend(global_syncs(config));
-    auto_sync(config, syncs, None).await;
+    auto_sync(config, own_syncs(config), None).await;
 }
 
-/// [`auto_sync_skills`] for the [local](Skill::local) skills in `dirs` alone, once an install
-/// is over. The install's own sync runs before the project's hooks and the
-/// runtime symlinks, so it may have found a directory missing and left out, or
-/// pruned, its link. Links of other skills are left as they are, with none
-/// pruned: a source may be gone for now that the first sync still saw.
-pub async fn auto_sync_local_skills(config: &Arc<Config>, dirs: &[PathBuf]) {
+/// The directories [`auto_sync_skills`] writes for `config`.
+fn own_syncs(config: &Config) -> Vec<PlannedSync> {
+    let mut syncs = project_root_syncs(config);
+    syncs.extend(global_syncs(config));
+    syncs
+}
+
+/// [`auto_sync_skills`] in every project of the monorepo `config` is in, for an
+/// install of all their tools. Each project gets the links it would get if mise
+/// had run there, going by its own settings.
+pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
+    auto_sync_monorepo(config, None).await;
+}
+
+/// [`auto_sync_skills`], or with `monorepo` [`auto_sync_monorepo_skills`], for the
+/// [local](Skill::local) skills in `dirs` alone, once an install is over. The
+/// install's own sync runs before the project's hooks and the runtime symlinks, so
+/// it may have found a directory missing and left out, or pruned, its link. Links
+/// of other skills are left as they are, with none pruned: a source may be gone
+/// for now that the first sync still saw.
+pub async fn auto_sync_local_skills(config: &Arc<Config>, dirs: &[PathBuf], monorepo: bool) {
     if dirs.is_empty() {
         return;
     }
-    let mut syncs = project_root_syncs(config);
-    syncs.extend(global_syncs(config));
-    auto_sync(config, syncs, Some(dirs)).await;
+    if monorepo {
+        auto_sync_monorepo(config, Some(dirs)).await;
+    } else {
+        auto_sync(config, own_syncs(config), Some(dirs)).await;
+    }
+}
+
+/// As [`auto_sync`], for the directories of every project. An install may sync
+/// twice, so each problem is reported once.
+async fn auto_sync_monorepo(config: &Arc<Config>, only: Option<&[PathBuf]>) {
+    let dirs = match config.monorepo_project_dirs() {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            warn_once!("could not sync the skills of the monorepo: {err:#}");
+            return;
+        }
+    };
+    let mut plans = vec![];
+    // the directories of projects whose skills are not known here
+    let mut unknown = vec![];
+    // no project's directories are unknown themselves, nor any project
+    let mut readable = config
+        .readable_monorepo_config_roots()
+        .inspect_err(|err| warn_once!("not pruning skill links: {err:#}"))
+        .is_ok();
+    let mut roots = BTreeSet::new();
+    for dir in dirs {
+        let failed = |err| {
+            warn_once!(
+                "could not sync the skills of {}: {err:#}",
+                file::display_path(&dir)
+            );
+        };
+        let settings = match settings::of_project(&dir) {
+            Ok(settings) => settings,
+            Err(err) => {
+                failed(err);
+                readable = false;
+                continue;
+            }
+        };
+        let _acting = ActingSettings::new(&settings);
+        if !settings.skills.auto_sync {
+            unknown.extend(project_targets(&dir));
+            unknown.extend(global_targets());
+            continue;
+        }
+        match config.monorepo_project(&dir).await {
+            // a directory with no config of its own is part of the project
+            // above it
+            Ok(project) if roots.insert(project.project_root.clone()) => {
+                plans.extend(own_syncs(&project).into_iter().map(|sync| Plan {
+                    config: project.clone(),
+                    settings: settings.clone(),
+                    sync,
+                    acts: true,
+                }));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                failed(err);
+                unknown.extend(project_targets(&dir));
+                unknown.extend(global_targets());
+            }
+        }
+    }
+    if plans.is_empty() {
+        // Nothing to link, or no project that wants it: only the hint is left.
+        builtin::refresh();
+        if !Settings::get().skills.auto_sync {
+            hint_syncs(config, &own_syncs(config)).await;
+        }
+        return;
+    }
+    sync_plans(plans, only, |target| {
+        readable && !any_meets(&unknown, target)
+    })
+    .await;
 }
 
 fn project_root_syncs(config: &Config) -> Vec<PlannedSync> {
@@ -627,25 +741,86 @@ const MAX_LINKS: u8 = 64;
 /// Sync the directories of `syncs`, with every skill of their scopes or `only`
 /// the local skills in some directories.
 async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>, only: Option<&[PathBuf]>) {
-    // whatever is synced below, a link made earlier shows this mise's skill
-    builtin::refresh();
     let settings = Settings::get();
     if !settings.skills.auto_sync {
-        if let Some(scope) = hint_scope(&syncs) {
-            hint_skills(config, scope).await;
-        }
+        // a link made earlier shows this mise's skill all the same
+        builtin::refresh();
+        hint_syncs(config, &syncs).await;
         return;
     }
+    let plans = syncs
+        .into_iter()
+        .map(|sync| Plan {
+            config: config.clone(),
+            settings: settings.clone(),
+            sync,
+            acts: false,
+        })
+        .collect();
+    sync_plans(plans, only, |_| true).await;
+}
+
+/// A directory to sync for one project.
+struct Plan {
+    config: Arc<Config>,
+    /// The project's own, which decide the skills it has.
+    settings: Arc<Settings>,
+    sync: PlannedSync,
+    /// Whether `config` and `settings` are to stand in for this run's own, which
+    /// every thread sees. Only for an install of a whole monorepo: another one may
+    /// be for a task that is injected while others run.
+    acts: bool,
+}
+
+/// Sync each planned directory with the skills its config has for it. One that
+/// several projects of a monorepo share, such as an absolute `skills.dir`, is
+/// written once with the skills of all of them: a pass for each would prune the
+/// links of the one before. It is pruned only if each of them has
+/// `skills.prune` on, and `may_prune` accepts it: it may also belong to a
+/// project whose skills are not among these.
+async fn sync_plans(
+    plans: Vec<Plan>,
+    only: Option<&[PathBuf]>,
+    may_prune: impl Fn(&SkillsTarget) -> bool,
+) {
+    // whatever is synced below, a link made earlier shows this mise's skill
+    builtin::refresh();
     let mut done: Vec<PathBuf> = vec![];
-    for PlannedSync { target, scope } in syncs {
+    for plan in &plans {
+        let target = &plan.sync.target;
         // two plans can name one directory, perhaps through a link. After one
         // that failed, the other is still tried.
         if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        if auto_sync_into(config, &target, scope, only).await {
+        if auto_sync_into(target, &sharing(&plans, plan), may_prune(target), only).await {
             done.push(target.dir.clone());
         }
+    }
+}
+
+/// `plan` and the others that write the same directory with skills of their
+/// own. The global skills come last: where a project selects another version of
+/// a global tool, its directory takes that one.
+fn sharing<'a>(plans: &'a [Plan], plan: &'a Plan) -> Vec<&'a Plan> {
+    let mut sharing = vec![plan];
+    for other in plans {
+        let known = sharing.iter().any(|known| {
+            known.sync.scope == other.sync.scope && Arc::ptr_eq(&known.config, &other.config)
+        });
+        if !known && other.sync.target.meets(&plan.sync.target) {
+            sharing.push(other);
+        }
+    }
+    sharing.sort_by_key(|plan| plan.sync.scope == SkillsScope::Global);
+    sharing
+}
+
+/// Mention the skills that a sync of `syncs` would link, with `skills.auto_sync`
+/// off.
+async fn hint_syncs(config: &Arc<Config>, syncs: &[PlannedSync]) {
+    if let Some(scope) = hint_scope(syncs) {
+        hint_skills(config, scope).await;
     }
 }
 
@@ -657,44 +832,88 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
         .find(|scope| syncs.iter().any(|sync| sync.scope == *scope))
 }
 
-/// Sync one directory, reporting problems, and say whether it worked. An install
-/// may sync twice, so each problem is reported once.
+/// Sync `target`, the one directory all of `sharing` write, reporting problems,
+/// and say whether it worked. An install may sync twice, so each problem is
+/// reported once.
 async fn auto_sync_into(
-    config: &Arc<Config>,
     target: &SkillsTarget,
-    scope: SkillsScope,
+    sharing: &[&Plan],
+    may_prune: bool,
     only: Option<&[PathBuf]>,
 ) -> bool {
-    let settings = Settings::get();
     let dir = &target.dir;
     let result = async {
-        let (skills, prune) = match scoped_skills(config, scope).await {
-            Ok(skills) => (skills, settings.skills.prune),
-            // Declared skills depend on no tool, so they are linked even when
-            // the tools' cannot be listed. Nothing is pruned then.
-            Err(err) => {
-                let mut known = declared::skills(config, scope)?;
-                // mise's own skill depends on no tool either. A tool's skill
-                // of the same name comes before it, and which tools have one
-                // is what could not be listed: a link to another skill there
-                // is left as it is.
-                if scope != SkillsScope::Project && !builtin::name_is_taken_in(dir) {
-                    known.append_builtin(builtin::skills());
+        let start = sync_start();
+        let mut found: Vec<Skill> = vec![];
+        let mut own: Vec<Skill> = vec![];
+        let mut unread: Vec<PathBuf> = vec![];
+        let mut unknown: Vec<UnknownSkills> = vec![];
+        // the names of declared skills that are missing: as within one
+        // project, no skill that comes later is what the config asked for
+        let mut reserved: Vec<String> = vec![];
+        // the skills left out by `only` are wanted all the same
+        let mut prune = may_prune && only.is_none();
+        let mut failed = vec![];
+        for plan in sharing {
+            match planned_skills(plan, only.is_some()).await {
+                Ok(mut skills) => {
+                    // Projects of a monorepo inherit the same skill, and one
+                    // may override a global one.
+                    let global = plan.sync.scope == SkillsScope::Global;
+                    // what the projects before this one have comes first
+                    let taken = found.iter().map(|skill| &skill.name).chain(&reserved);
+                    for at in &mut skills.unknown {
+                        at.outranked.extend(taken.clone().cloned());
+                    }
+                    unknown.append(&mut skills.unknown);
+                    for skill in skills.found {
+                        if builtin::is_builtin(&skill) {
+                            own.push(skill);
+                        } else if reserved.contains(&skill.name) {
+                            debug!("skill {} is declared by another project", skill.name);
+                        } else if !found.iter().any(|other| {
+                            other.name == skill.name && (global || other.path == skill.path)
+                        }) {
+                            found.push(skill);
+                        }
+                    }
+                    reserved.extend(
+                        skills
+                            .missing
+                            .into_iter()
+                            .filter(|missing| {
+                                missing.from_config && plan.sync.target.takes(&missing.dirs)
+                            })
+                            .map(|missing| missing.name),
+                    );
+                    unread.append(&mut skills.unread);
+                    prune &= plan.settings.skills.prune;
                 }
-                if known.found.is_empty() {
-                    return Err(err);
+                Err(err) => {
+                    // nor is it known what it declares
+                    prune = false;
+                    unread.extend(tool_roots());
+                    failed.push(err);
                 }
-                warn_once!("could not list the skills of the tools: {err:#}");
-                (known, false)
             }
-        };
-        // Reported, not warned: this runs after every install, and a skill
-        // that is missing on purpose must not nag on each one. `mise skills
-        // ls` is where someone asks the question, and it warns.
-        for missing in &skills.missing {
-            debug!("{missing}");
         }
-        let mut found = skills_for(target, skills.found);
+        // mise's own skill comes after those of every project
+        for skill in own {
+            if !reserved.contains(&skill.name)
+                && !found.iter().any(|other| other.name == skill.name)
+            {
+                found.push(skill);
+            }
+        }
+        if let Some(err) = failed.pop() {
+            if found.is_empty() {
+                return Err(err);
+            }
+            warn_once!(
+                "could not list every skill for {}: {err:#}",
+                file::display_path(dir)
+            );
+        }
         if let Some(dirs) = only {
             // The first skill of a name is the one to link, so where that is not
             // among these, no later one takes its place.
@@ -704,18 +923,19 @@ async fn auto_sync_into(
                 *first.entry(skill.name.clone()).or_insert(settled) && settled
             });
         }
-        let prune = prune && only.is_none();
-        if found.is_empty() && !prune {
+        let keeps = only.is_none() && !(unknown.is_empty() && unread.is_empty());
+        if found.is_empty() && !prune && !keeps {
             return Ok(SyncReport::default());
         }
-        let unknown = unknown_for(target, skills.unknown);
-        sync_skills(dir, &found, &unknown, &skills.unread, &link_roots(), prune)
+        sync_skills(dir, &found, &unknown, &unread, &link_roots(), prune, start)
     }
     .await;
     match result {
         Ok(report) => {
-            if let Err(err) = target.link_alias() {
-                warn_once!("could not link .claude/skills: {err}");
+            for plan in sharing {
+                if let Err(err) = plan.sync.target.link_alias() {
+                    warn_once!("could not link .claude/skills: {err}");
+                }
             }
             for name in &report.linked {
                 info!("linked skill {name} into {}", file::display_path(dir));
@@ -736,6 +956,55 @@ async fn auto_sync_into(
             false
         }
     }
+}
+
+/// The skills `plan` has for its directory. Any other link is stale, unless it is
+/// to one that is `unknown` or `unread`. With `again`, as an earlier sync of this
+/// install listed them, what that warned of is not repeated.
+async fn planned_skills(plan: &Plan, again: bool) -> Result<DeclaredSkills> {
+    let _acting = plan.acts.then(|| ActingSettings::new(&plan.settings));
+    let Plan { config, sync, .. } = plan;
+    let PlannedSync { target, scope } = sync;
+    let listed = async {
+        crate::backend::load_tools().await?;
+        let _acting = match plan.acts {
+            true => Some(ActingConfig::new(config).await?),
+            false => None,
+        };
+        if again {
+            // Kept in the config, for the listing to take. Where it cannot be
+            // resolved, that is reported there.
+            let quiet = ResolveOptions::without_lockfile_warnings();
+            let _ = config.get_toolset_with_opts(&quiet).await;
+        }
+        scoped_skills(config, *scope).await
+    };
+    let mut skills = match listed.await {
+        Ok(skills) => skills,
+        // Declared skills depend on no tool, and neither does mise's own, so
+        // they are linked even when the tools' cannot be listed.
+        Err(err) => {
+            let mut known = declared::skills(config, *scope)?;
+            if *scope != SkillsScope::Project {
+                known.append_builtin(builtin::skills());
+            }
+            if known.found.is_empty() {
+                return Err(err);
+            }
+            warn_once!("could not list the skills of the tools: {err:#}");
+            known.unread = tool_roots();
+            known
+        }
+    };
+    // Reported, not warned: this runs after every install, and a skill
+    // that is missing on purpose must not nag on each one. `mise skills
+    // ls` is where someone asks the question, and it warns.
+    for missing in &skills.missing {
+        debug!("{missing}");
+    }
+    skills.found = skills_for(target, skills.found);
+    skills.unknown = unknown_for(target, skills.unknown);
+    Ok(skills)
 }
 
 /// A tool may ship an agent skill that nothing links anywhere until
@@ -766,11 +1035,16 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
 /// The directories whose contents mise links to as skills. A link into
 /// anywhere else is never taken for one of mise's.
 pub fn link_roots() -> Vec<PathBuf> {
+    let mut roots = tool_roots();
+    roots.extend([declared::store_dir(), builtin::store_dir()]);
+    roots
+}
+
+/// Those of [`link_roots`] that hold what the tools ship.
+fn tool_roots() -> Vec<PathBuf> {
     let mut roots = vec![
         crate::dirs::INSTALLS.to_path_buf(),
         crate::dirs::INSTALL_STORE.to_path_buf(),
-        declared::store_dir(),
-        builtin::store_dir(),
     ];
     roots.extend(shared_roots());
     roots
@@ -873,6 +1147,121 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
     (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
 }
 
+/// Keep other syncs from writing `dir` until the result is dropped. The lock is
+/// on the directory itself or in it, which every sync of it shares whatever its
+/// settings. Where that fails, it is a file in the state directory: not in the
+/// cache, which can be cleared while a lock is held. Without either, as where
+/// the state cannot be written, a sync runs all the same.
+fn lock_syncs(dir: &Path) -> Option<Box<dyn std::any::Any>> {
+    match lock_dir(dir) {
+        Ok(lock) => return Some(Box::new(lock)),
+        Err(err) => debug!("could not lock {}: {err}", file::display_path(dir)),
+    }
+    let path = crate::dirs::STATE
+        .join("skill-locks")
+        .join(crate::hash::hash_to_str(&resolved(dir, 0)));
+    match LockFile::at(&path)
+        .with_callback(|path| debug!("waiting for lock on {}", file::display_path(path)))
+        .lock()
+    {
+        Ok(lock) => Some(Box::new(lock)),
+        Err(err) => {
+            debug!("could not lock {}: {err:#}", file::display_path(&path));
+            None
+        }
+    }
+}
+
+/// When the last sync that pruned `dir` started: a name without a link there is
+/// one it did not want. Kept in the state directory, as neither `dir` nor its
+/// [`SYNC_STATE`] need be there once nothing is linked. While something is, that
+/// has the time too: only a prune that leaves no link goes unseen by a sync with
+/// another state directory, rather than leave a file behind for it.
+fn prune_record(dir: &Path) -> PathBuf {
+    crate::dirs::STATE
+        .join("skill-prunes")
+        .join(crate::hash::hash_to_str(&resolved(dir, 0)))
+}
+
+fn last_prune(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(prune_record(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Record a prune of `dir`, unless one that started later is. It only settles
+/// which of two syncs at once comes first, so a failure does not matter much.
+fn record_prune(dir: &Path, start: u64) {
+    // Held from the read to the write, so that no other time written in between is
+    // lost. Not the lock of `dir`, which need not be there.
+    let _lock = LockFile::at(&prune_record(dir).with_file_name("lock"))
+        .lock()
+        .inspect_err(|err| debug!("could not lock the prune times: {err:#}"));
+    if last_prune(dir).is_some_and(|at| is_later(at, start)) {
+        return;
+    }
+    let path = prune_record(dir);
+    let written = file::create_dir_all(path.parent().unwrap_or(&path))
+        .and_then(|()| file::write_atomic_unsynced(&path, start.to_string()));
+    if let Err(err) = written {
+        debug!("could not write {}: {err:#}", file::display_path(&path));
+    }
+}
+
+/// Whether `at`, the start of another sync, is after `start`. Of two that started
+/// at once, either may count as the first: the one that writes last then has all
+/// of its say. A time still to come is from a clock that was wrong, and says
+/// nothing.
+fn is_later(at: u64, start: u64) -> bool {
+    at > start && at <= sync_start()
+}
+
+#[cfg(not(windows))]
+fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    let handle = std::fs::File::open(dir)?;
+    match handle.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            debug!("waiting for lock on {}", file::display_path(dir));
+            handle.lock()?;
+        }
+        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+    }
+    Ok(handle)
+}
+
+/// Windows locks no directory, so this holds a file in it that no one else can
+/// open, and that Windows removes when the handle goes, even with the process.
+#[cfg(windows)]
+fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let path = dir.join(SYNC_LOCK);
+    let mut denied = 0;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&path);
+        match opened {
+            Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
+            // also what a file that is just being removed gives
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) && denied < 50 => {
+                denied += 1;
+            }
+            opened => return opened,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Link each skill into `dir` under its name. Only links mise made, which
 /// it records in [`SYNC_STATE`] beside them and which point into one of
 /// `roots` (see [`link_roots`]), are ever
@@ -881,6 +1270,13 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 /// gives way only to a skill that [outranks](UnknownSkills::outranked) it. One
 /// into a directory in `unread`, whose skills are not known, is kept too, and
 /// gives way only to a skill `[skills]` declares, which comes before any tool's.
+///
+/// One sync at a time writes `dir`: two that each read the record before the
+/// other wrote it would leave a link no record holds. Syncs that overlap leave
+/// what they would one after another, in the order they [started](sync_start) to
+/// list their skills, whichever writes first: one that started after `start`
+/// knew more, so a link it wanted is neither replaced nor removed, and with
+/// pruning on, one it did not want is not made.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
@@ -888,12 +1284,23 @@ pub fn sync_skills(
     unread: &[PathBuf],
     roots: &[PathBuf],
     prune: bool,
+    start: u64,
 ) -> Result<SyncReport> {
+    if prune {
+        // Before looking for `dir`: a sync that makes it after that reads this,
+        // and what one made before is pruned below.
+        record_prune(dir, start);
+    }
+    if !skills.is_empty() {
+        file::create_dir_all(dir)?;
+    } else if !dir.is_dir() {
+        // no link to remove either, and nothing that every sync could lock
+        return Ok(SyncReport::default());
+    }
+    let _lock = lock_syncs(dir);
     let mut report = SyncReport::default();
-    let SyncState {
-        links: before,
-        local: before_local,
-    } = read_sync_state(dir)?;
+    let recorded = read_sync_state(dir)?;
+    let before = &recorded.links;
     let mut wanted: BTreeMap<&str, &Skill> = BTreeMap::new();
     for skill in skills {
         match wanted.get(skill.name.as_str()) {
@@ -916,9 +1323,19 @@ pub fn sync_skills(
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
                 && points_at(link, target)
-                && (before_local.contains(name) || leads_into(link, roots))
+                && (recorded.local.contains(name) || leads_into(link, roots))
         })
     };
+    // wanted or pruned by a sync that started after this one
+    let newer = |name: &str| {
+        before.contains_key(name)
+            && recorded
+                .wanted
+                .get(name)
+                .is_some_and(|at| is_later(*at, start))
+    };
+    let pruned_since = |at: Option<u64>| at.is_some_and(|at| is_later(at, start));
+    let pruned = pruned_since(last_prune(dir)) || pruned_since(recorded.pruned_at);
     let is_unknown = |name: &str| {
         before
             .get(name)
@@ -928,23 +1345,27 @@ pub fn sync_skills(
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
-    let mut current = before.clone();
-    let mut local = before_local.clone();
-    let persist = |links: &BTreeMap<String, String>, local: &BTreeSet<String>| {
-        write_sync_state(
-            dir,
-            &SyncState {
-                links: links.clone(),
-                local: local
-                    .iter()
-                    .filter(|name| links.contains_key(*name))
-                    .cloned()
-                    .collect(),
-            },
-        )
+    let mut current = recorded.clone();
+    let persist = |state: &SyncState| {
+        let SyncState { links, .. } = state;
+        let mut state = state.clone();
+        state.local.retain(|name| links.contains_key(name));
+        state.wanted.retain(|name, _| links.contains_key(name));
+        write_sync_state(dir, &state)
     };
-    if !wanted.is_empty() {
-        file::create_dir_all(dir)?;
+    // Whether a link stays or is replaced below, one that started earlier is to
+    // leave the outcome alone.
+    for name in before.keys() {
+        let link = dir.join(name);
+        if (wanted.contains_key(name.as_str()) || is_unknown(name) || is_unread(&link))
+            && ours(name, &link)
+            && !newer(name)
+        {
+            current.wanted.insert(name.clone(), start);
+        }
+    }
+    if prune && !pruned_since(recorded.pruned_at) {
+        current.pruned_at = Some(start);
     }
     for (name, skill) in &wanted {
         let link = dir.join(name);
@@ -974,8 +1395,12 @@ pub fn sync_skills(
                 file::is_symlink_to(&link, &skill.path)
             }
         };
-        if ours(name, &link) && right() {
+        if ours(name, &link) && (right() || newer(name)) {
             report.unchanged.push(name.to_string());
+            continue;
+        }
+        if !before.contains_key(*name) && pruned {
+            debug!("skill {name} is not wanted by a sync that started later and pruned");
             continue;
         }
         if ours(name, &link) && !skill.is_declared() && is_unread(&link) {
@@ -1005,13 +1430,16 @@ pub fn sync_skills(
             }
             file::remove_all(&link)?;
         }
-        current.insert(name.to_string(), skill.path.display().to_string());
+        current
+            .links
+            .insert(name.to_string(), skill.path.display().to_string());
         if skill.local {
-            local.insert(name.to_string());
+            current.local.insert(name.to_string());
         } else {
-            local.remove(*name);
+            current.local.remove(*name);
         }
-        persist(&current, &local)?;
+        current.wanted.insert(name.to_string(), start);
+        persist(&current)?;
         file::make_symlink(&skill.path, &link)?;
         report.linked.push(name.to_string());
     }
@@ -1024,10 +1452,11 @@ pub fn sync_skills(
                 && ours(name, &entry)
                 && !is_unknown(name)
                 && !is_unread(&entry)
+                && !newer(name)
             {
                 file::remove_all(&entry)?;
-                current.remove(name);
-                persist(&current, &local)?;
+                current.links.remove(name);
+                persist(&current)?;
                 report.pruned.push(name.to_string());
             }
         }
@@ -1036,20 +1465,24 @@ pub fn sync_skills(
     // not this run recognised it: one run that sees the installs somewhere
     // else must not make mise forget its links. An unchanged one keeps the
     // target it was made with, however the source is spelled now.
-    let made: BTreeMap<String, String> = current
-        .iter()
-        .filter(|(name, target)| {
-            let link = dir.join(name);
-            report.linked.contains(*name)
-                || file::is_symlink_or_junction(&link) && points_at(&link, target)
-        })
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
-    if made != current {
-        persist(&made, &local)?;
+    let links = current.links.len();
+    current.links.retain(|name, target| {
+        let link = dir.join(name);
+        report.linked.contains(name)
+            || file::is_symlink_or_junction(&link) && points_at(&link, target)
+    });
+    if current.links.len() != links {
+        persist(&current)?;
+    } else if current != recorded
+        && let Err(err) = persist(&current)
+    {
+        // every link is as it should be, so a directory that cannot be written
+        // is no reason to fail
+        debug!("could not record the sync of the skill links: {err:#}");
     }
     if dir.is_dir()
-        && let Err(err) = exclude::exclude_links(dir, made.keys().map(String::as_str), SYNC_STATE)
+        && let Err(err) =
+            exclude::exclude_links(dir, current.links.keys().map(String::as_str), SYNC_STATE)
     {
         warn!("could not keep the skill links out of git: {err:#}");
     }
@@ -1136,7 +1569,22 @@ mod tests {
         roots: &[PathBuf],
         prune: bool,
     ) -> Result<SyncReport> {
-        super::sync_skills(dir, skills, &[], &[], roots, prune)
+        sync_with_unknown(dir, skills, &[], roots, prune)
+    }
+
+    fn sync_with_unknown(
+        dir: &Path,
+        skills: &[Skill],
+        unknown: &[UnknownSkills],
+        roots: &[PathBuf],
+        prune: bool,
+    ) -> Result<SyncReport> {
+        super::sync_skills(dir, skills, unknown, &[], roots, prune, sync_start())
+    }
+
+    /// The names mise has a link of in `dir`.
+    fn links_in(dir: &Path) -> Vec<String> {
+        read_sync_state(dir).unwrap().links.into_keys().collect()
     }
 
     #[test]
@@ -1170,7 +1618,7 @@ mod tests {
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
         };
-        let report = super::sync_skills(&target, &tools, &[held(&[])], &[], &roots, true).unwrap();
+        let report = sync_with_unknown(&target, &tools, &[held(&[])], &roots, true).unwrap();
         assert_eq!(report.skipped.len(), 1);
         assert!(report.linked.is_empty() && report.pruned.is_empty());
         assert!(points_at(
@@ -1183,11 +1631,10 @@ mod tests {
         let own = dir.path().join("own/web");
         std::fs::create_dir_all(&own).unwrap();
         let declared = [skill("web", &own, true)];
-        let report =
-            super::sync_skills(&target, &declared, &[held(&[])], &[], &roots, true).unwrap();
+        let report = sync_with_unknown(&target, &declared, &[held(&[])], &roots, true).unwrap();
         assert_eq!(report.skipped.len(), 1);
         let report =
-            super::sync_skills(&target, &declared, &[held(&["web"])], &[], &roots, true).unwrap();
+            sync_with_unknown(&target, &declared, &[held(&["web"])], &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
         assert!(report.pruned.is_empty());
         let report = sync_skills(&target, &tools, &roots, true).unwrap();
@@ -1223,7 +1670,8 @@ mod tests {
         let declared = skill("b", dir.path().join("own/b"), true);
         let skills = [other.clone(), declared];
         let unread = [installs.join("broken")];
-        let report = super::sync_skills(&target, &skills, &[], &unread, &roots, true).unwrap();
+        let report =
+            super::sync_skills(&target, &skills, &[], &unread, &roots, true, sync_start()).unwrap();
         assert_eq!(report.linked, ["b"]);
         assert_eq!(report.pruned, ["gone"]);
         assert_eq!(report.skipped.len(), 1);
@@ -1274,6 +1722,7 @@ mod tests {
                 version: "main".into(),
                 why: "not fetched".into(),
                 from_config: true,
+                dirs: vec![],
             }],
             unread: vec![],
             unknown: vec![],
@@ -1285,6 +1734,224 @@ mod tests {
             unknown: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
+    }
+
+    #[test]
+    fn syncs_that_overlap_end_as_if_run_in_the_order_they_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let target = dir.path().join("project/skills");
+        let roots = std::slice::from_ref(&installs);
+        let skill = |name: &str, version: &str| {
+            let path = installs.join(version).join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Skill {
+                name: name.into(),
+                tool: "tool".into(),
+                version: version.into(),
+                path,
+                local: false,
+                dirs: vec![],
+                excluded: vec![],
+            }
+        };
+        let sync = |skills: &[Skill], start: u64| {
+            super::sync_skills(&target, skills, &[], &[], roots, true, start).unwrap()
+        };
+        let older = [skill("a", "1"), skill("old", "1"), skill("both", "1")];
+        let newer = [skill("a", "2"), skill("new", "2"), skill("both", "1")];
+        let is_newer = || {
+            for skill in &newer {
+                assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));
+            }
+            assert!(!target.join("old").is_symlink());
+        };
+        let now = sync_start();
+
+        // the one that started first writes first
+        sync(&older, now - 20);
+        let report = sync(&newer, now - 10);
+        assert_eq!(report.pruned, ["old"]);
+        is_newer();
+        // and last: it neither makes what was pruned nor takes anything back
+        let report = sync(&older, now - 20);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        is_newer();
+        // one that starts later still does both
+        let report = sync(&older, now - 5);
+        assert_eq!(report.linked, ["a", "old"]);
+        assert_eq!(report.pruned, ["new"]);
+
+        // one that starts later and does not want what is not there yet
+        sync(&older[..1], now - 3);
+        let report = sync(&newer, now - 4);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        assert_eq!(links_in(&target), ["a"]);
+        // nor for a sync with another state directory, which has the record there
+        std::fs::remove_file(prune_record(&target)).unwrap();
+        let report = sync(&newer, now - 4);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        // nor when it leaves no link, and no record beside them
+        sync(&[], now - 3);
+        assert!(!target.join(SYNC_STATE).exists());
+        assert_eq!(sync(&newer, now - 4).linked, Vec::<String>::new());
+        // or finds no directory at all
+        std::fs::remove_dir_all(&target).unwrap();
+        sync(&[], now - 3);
+        assert!(!target.exists());
+        assert_eq!(sync(&newer, now - 4).linked, Vec::<String>::new());
+        // of two that start at once, the one that writes last has all of its say
+        sync(&older, now - 2);
+        sync(&newer, now - 2);
+        is_newer();
+
+        // a time still to come, as after a clock was set back, holds nothing up
+        let mut state = read_sync_state(&target).unwrap();
+        let ahead = now + 60 * 60 * 1_000_000;
+        std::fs::write(prune_record(&target), ahead.to_string()).unwrap();
+        for at in state.wanted.values_mut() {
+            *at = ahead;
+        }
+        write_sync_state(&target, &state).unwrap();
+        sync(&older, sync_start());
+        assert_eq!(links_in(&target), ["a", "both", "old"]);
+        sync(&newer, sync_start());
+        is_newer();
+    }
+
+    #[test]
+    fn the_latest_of_several_prunes_at_once_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = sync_start();
+        for round in 0..20 {
+            let target = dir.path().join(round.to_string());
+            let ready = std::sync::Barrier::new(8);
+            std::thread::scope(|threads| {
+                for age in 0..8 {
+                    let (target, ready) = (&target, &ready);
+                    threads.spawn(move || {
+                        ready.wait();
+                        record_prune(target, now - age);
+                    });
+                }
+            });
+            assert_eq!(last_prune(&target), Some(now));
+        }
+    }
+
+    #[test]
+    fn a_link_kept_by_a_sync_that_started_later_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let target = dir.path().join("project/skills");
+        let roots = std::slice::from_ref(&installs);
+        let skill = |name: &str, version: &str| {
+            let path = installs.join(version).join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Skill {
+                name: name.into(),
+                tool: "tool".into(),
+                version: version.into(),
+                path,
+                local: false,
+                dirs: vec![],
+                excluded: vec![],
+            }
+        };
+        let linked = [
+            skill("unread", "1"),
+            skill("unlisted", "1"),
+            skill("gone", "2"),
+        ];
+        let now = sync_start();
+        super::sync_skills(&target, &linked, &[], &[], roots, true, now - 30).unwrap();
+        // It cannot tell what install 1 ships, nor what is at `gone`.
+        let unknown = [UnknownSkills {
+            path: linked[2].path.clone(),
+            name: Some("gone".into()),
+            dirs: vec![],
+            outranked: Default::default(),
+        }];
+        let wanted = [skill("unread", "3")];
+        let unread = [installs.join("1")];
+        super::sync_skills(&target, &wanted, &unknown, &unread, roots, true, now - 10).unwrap();
+        // One that started before it neither replaces nor prunes what it kept.
+        let older = [skill("unread", "0")];
+        let report = super::sync_skills(&target, &older, &[], &[], roots, true, now - 20).unwrap();
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        for skill in &linked {
+            assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_itself_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_syncs(dir.path()).unwrap();
+        let other = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_is_in_the_directory_while_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SYNC_LOCK);
+        let lock = lock_syncs(dir.path()).unwrap();
+        assert!(std::fs::File::open(&path).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(lock);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_sync_with_nothing_to_link_makes_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("skills");
+        let report = sync_skills(&target, &[], &[], true).unwrap();
+        assert_eq!(report, SyncReport::default());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn syncs_at_the_same_time_record_every_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        for round in 0..5 {
+            let target = dir.path().join(format!("project{round}/skills"));
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    let (target, installs) = (&target, &installs);
+                    scope.spawn(move || {
+                        let name = format!("s{n}");
+                        let path = installs.join(&name);
+                        std::fs::create_dir_all(&path).unwrap();
+                        let skill = Skill {
+                            name,
+                            tool: "tool".into(),
+                            version: "1".into(),
+                            path,
+                            local: false,
+                            dirs: vec![],
+                            excluded: vec![],
+                        };
+                        sync_skills(target, &[skill], std::slice::from_ref(installs), false)
+                            .unwrap();
+                    });
+                }
+            });
+            let recorded = read_sync_state(&target).unwrap().links;
+            assert_eq!(
+                recorded.keys().collect::<Vec<_>>(),
+                ["s0", "s1", "s2", "s3"]
+            );
+        }
     }
 
     #[test]

@@ -81,10 +81,16 @@ typed="$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line "mise -
 assert_contains_text "$typed" "fake:spotify-bin"
 assert_not_contains_text "$typed" "fake:elsewhere"
 
-# .miserc.toml is read where the command starts, not in the -C directory
+# .miserc.toml is read in the -C directory, as it is when the command runs
 echo 'env = ["work"]' >.miserc.toml
 echo 'env = ["personal"]' >other/.miserc.toml
-assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise -C other bootstrap packages upgrade ')" "fake:work-only"
+cat >other/mise.personal.toml <<'TOML'
+[bootstrap.packages]
+"fake:personal-only" = "latest"
+TOML
+chosen="$(mise __complete_word__ --shell fish --line 'mise -C other bootstrap packages upgrade ')"
+assert_contains_text "$chosen" "fake:personal-only"
+assert_not_contains_text "$chosen" "fake:work-only"
 
 # --manager on the line narrows the candidates to that manager's packages
 for flags in '--manager fake' '-m fake' '--manager=fake'; do

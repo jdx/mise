@@ -37,8 +37,9 @@ use path_absolutize::Absolutize;
 static INSTALL_PATH_CACHE: LazyLock<DashMap<ToolVersion, PathBuf>> = LazyLock::new(DashMap::new);
 
 /// Clear the install_path cache. Called when install state is reset
-/// to avoid stale paths (e.g. shared dir paths after a new install).
-pub(super) fn reset_install_path_cache() {
+/// to avoid stale paths (e.g. shared dir paths after a new install), and when
+/// another project's config decides which backend a tool has.
+pub(crate) fn reset_install_path_cache() {
     INSTALL_PATH_CACHE.clear();
     crate::install_layout::resolver::reset_cache();
 }

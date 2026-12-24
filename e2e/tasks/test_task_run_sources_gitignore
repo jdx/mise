@@ -54,3 +54,25 @@ assert_contains "mise -q run --force srcs" "pkg/src/a.txt"
 assert_contains "mise -q run --force srcs" "pkg/out/generated.js"
 assert_not_contains "mise -q run --force srcs" "pkg/out/other.js"
 assert_not_contains "mise -q run --force srcs" "pkg/dist/bundle.js"
+
+# A worktree in a folder the main checkout ignores uses its own rules, even
+# though the main checkout's config is the outermost one mise finds.
+mkdir "$HOME/nested" && cd "$HOME/nested"
+git init -q .
+mkdir src
+echo ok >src/file
+echo trees/ >.gitignore
+cat <<'EOF' >mise.toml
+[tasks.check]
+sources = ["src/**", "!@gitignore"]
+outputs = { auto = true }
+run = "! grep fault src/file"
+EOF
+git add -A
+git -c user.name=t -c user.email=t@t commit -qm init
+git worktree add -q trees/wt -b wt
+cd trees/wt
+mise trust
+assert_succeed "mise run check"
+echo fault >src/file
+assert_fail "mise run check"

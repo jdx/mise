@@ -9,14 +9,44 @@ name: release-window
 # 03:00, when an armed auto-merge completes on its own.
 # The status is keyed by commit, so only the release PR's own events and the
 # schedule write the `release` branch commit's status; other PRs never touch
-# it, and every other commit gets success.
+# it.
 #
 # To release now anyway, add the `release-now` label to the release PR.
+#
+# Every merge to main rebuilds the release PR and restarts its checks, so other
+# PRs into main are held (the same status, pending) while a release goes out:
+# - from 00:00 Central if the release PR is armed. Refreshing it takes 10-15
+#   minutes and its checks 2h-2h40m, so they finish at about 03:00.
+# - at any time while the release PR has the `release-now` label.
+# The hold protects the release PR's checks, so runs after that PR merges let
+# PRs go. Pushing the release tag starts one that lifts the hold everywhere, and
+# PRs with auto-merge on then merge by themselves. The hold also ends when the
+# release PR is closed, made a draft or disarmed. If the release has not merged
+# by 08:00 Central it ends anyway, with a comment on the release PR;
+# `release-now` there restores it.
+#
+# To merge a held PR anyway, such as a fix for the release, add `release-now`
+# to that PR. Dispatch this workflow to apply any other change right away.
 
 on:
   pull_request:
     # Report required checks for stacked PRs targeting any base branch.
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    # From `closed` down they only matter on the release PR; the job skips them
+    # elsewhere.
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+      - closed
+      - converted_to_draft
+      - ready_for_review
+      - auto_merge_enabled
+      - auto_merge_disabled
+  push:
+    tags: ["v[0-9]*"]
   schedule:
     # UTC times cover both CDT and CST. The :00 runs refresh the status at
     # 15:00 local time in each offset; :07 runs provide later best-effort
@@ -27,26 +57,36 @@ on:
     - cron: "0 20,21 * * *"
     - cron: "7 20,21,22 * * *"
     - cron: "7 8,9,10 * * *"
+    # 00:00 and 08:00 Central, when the hold on other PRs starts and ends.
+    - cron: "0,10,25 5,6,13,14 * * *"
   workflow_dispatch:
 
 permissions: {}
 
 # Every run that can write the release PR's status shares one group, so the
-# newest run (which reads the latest labels and time) always posts last. A
-# fork's `release` branch gets its own group so it cannot cancel those runs.
+# newest run (which reads the latest labels and time) always posts last. A run
+# is left to finish, so a newer one cannot stop it halfway through the open PRs.
+# A fork's `release` branch gets its own group so it cannot displace those runs.
+# Runs the job skips get one too: they would displace a waiting run that has
+# work to do.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository && 'release' || github.event.pull_request.number || 'release' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref == 'release' && github.event.pull_request.head.repo.full_name == github.repository && 'release' || github.event.pull_request.number || 'release' }}${{ contains(fromJSON('["closed","converted_to_draft","ready_for_review","auto_merge_enabled","auto_merge_disabled"]'), github.event.action) && (github.event.pull_request.merged || github.event.pull_request.head.ref != 'release') && '-skipped' || '' }}
+  cancel-in-progress: false
 
 jobs:
   status:
     # A fork's pull_request run has a read-only token and cannot set statuses.
-    if: github.repository == 'jdx/mise' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A merged release PR needs no run either: pushing its tag starts one.
+    if: >-
+      github.repository == 'jdx/mise' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      !(contains(fromJSON('["closed","converted_to_draft","ready_for_review","auto_merge_enabled","auto_merge_disabled"]'), github.event.action) &&
+        (github.event.pull_request.merged || github.event.pull_request.head.ref != 'release'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write # comment on a release PR that missed its window
       statuses: write
     steps:
       - name: Set release-window status
@@ -57,12 +97,13 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
           set_status() {
             gh api "repos/$REPO/statuses/$1" \
-              -f context=release-window -f state="$2" -f description="$3" >/dev/null
+              -f context=release-window -f state="$2" -f description="$3" >/dev/null || return 1
             echo "$1: $2 ($3)"
           }
 
@@ -83,6 +124,112 @@ jobs:
             fi
           }
 
+          # Sets HOLDER to the release PR that other PRs must wait for, or to
+          # nothing. The `owner:release` head filter only matches this
+          # repository's branch.
+          find_holder() {
+            local pr number draft armed now hour
+            HOLDER=""
+            pr=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:release&base=main&state=open" \
+              --jq '.[0] // empty | [.number, .draft, .auto_merge != null, any(.labels[]; .name == "release-now")] | @tsv') || return 1
+            [ -n "$pr" ] || return 0
+            read -r number draft armed now <<<"$pr"
+            [ "$draft" = false ] || return 0
+            hour=$(TZ=America/Chicago date +%-H)
+            if [ "$now" = true ] || { [ "$armed" = true ] && [ "$hour" -lt 8 ]; }; then
+              HOLDER="$number"
+            fi
+          }
+
+          # Sets STATE and DESCRIPTION for a PR other than the release PR, from
+          # its base branch and whether it has the release-now label.
+          other_state() {
+            if [ -z "$HOLDER" ] || [ "$1" != main ]; then
+              STATE=success DESCRIPTION="Not a release PR"
+            elif [ "$2" = true ]; then
+              STATE=success DESCRIPTION="Overridden by the release-now label"
+            else
+              STATE=pending DESCRIPTION="Held while release #$HOLDER goes out; label release-now to merge anyway"
+            fi
+          }
+
+          # Writes commit $2's status for PR $1. Runs for different PRs are not
+          # serialized, so a label, base branch or the hold itself can change
+          # while this runs and another run may already have written the status.
+          # Read everything again after writing, until what was written is right.
+          settle_pr() {
+            local pr base now posted=""
+            for _ in 1 2 3; do
+              find_holder || return 1
+              pr=$(gh api "repos/$REPO/pulls/$1" \
+                --jq '[.base.ref, any(.labels[]; .name == "release-now")] | @tsv') || return 1
+              read -r base now <<<"$pr"
+              other_state "$base" "$now"
+              [ "$STATE" != "$posted" ] || return 0
+              set_status "$2" "$STATE" "$DESCRIPTION" || return 1
+              posted="$STATE"
+            done
+            echo "::error::release-window for #$1 was still changing after 3 writes"
+            return 1
+          }
+
+          # Hold or let go of every open PR into main whose status is out of
+          # date, except one whose head is the release commit $1: that status
+          # belongs to the release PR.
+          update_other_prs() {
+            local prs number sha now current lifted=0 failed=0
+            find_holder
+            prs=$(gh api --paginate "repos/$REPO/pulls?base=main&state=open&per_page=100" \
+              --jq ".[] | select(.head.repo.full_name == \"$REPO\" and .head.ref != \"release\")
+                | [.number, .head.sha, any(.labels[]; .name == \"release-now\")] | @tsv")
+            while read -r number sha now; do
+              [ -n "$number" ] && [ "$sha" != "$1" ] || continue
+              other_state main "$now"
+              if ! current=$(gh api "repos/$REPO/commits/$sha/status?per_page=100" \
+                --jq '[.statuses[] | select(.context == "release-window")][0].state // empty'); then
+                failed=1
+                continue
+              fi
+              [ "$current" != "$STATE" ] || continue
+              echo "#$number:"
+              settle_pr "$number" "$sha" || { failed=1; continue; }
+              if [ "$current" = pending ] && [ "$STATE" = success ]; then lifted=$((lifted + 1)); fi
+            done <<<"$prs"
+
+            if [ "$EVENT_NAME" = schedule ] && [ -z "$HOLDER" ] && [ "$lifted" -gt 0 ]; then
+              # A release PR that is not armed was not due out overnight.
+              number=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:release&base=main&state=open" \
+                --jq '.[0] // empty | select(.auto_merge != null and (.draft | not)) | .number')
+              if [ -n "$number" ]; then
+                gh api "repos/$REPO/issues/$number/comments" >/dev/null \
+                  -f body="This release did not go out overnight, so the $lifted pull requests held for it can merge again. Each merge restarts the checks here. To hold them until this is released, add the \`release-now\` label to this pull request."
+              fi
+            fi
+            return "$failed"
+          }
+
+          update_release_pr() {
+            local release_sha="$1" labels state description
+            if [ -z "$release_sha" ]; then
+              echo "No release branch"
+              return 0
+            fi
+            if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_SHA" != "$release_sha" ]; then
+              echo "Release branch has moved past $HEAD_SHA; a newer run will set its status"
+              return 0
+            fi
+
+            labels=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:release&base=main&state=open" \
+              --jq '.[0].labels // [] | map(.name) | join(",")')
+            if [[ ",$labels," == *",release-now,"* ]]; then
+              set_status "$release_sha" success "Overridden by the release-now label"
+              return 0
+            fi
+
+            read -r state description < <(release_state)
+            set_status "$release_sha" "$state" "$description"
+          }
+
           # Only this repository's `release` branch, never a fork's branch of the
           # same name, identifies the release PR. Only a 404 means there is no
           # release branch; any other failure must not fall through to success.
@@ -95,37 +242,17 @@ jobs:
             release_sha=""
           fi
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            sha="$HEAD_SHA"
-            if [ "$HEAD_REF" != "release" ] || [ "$HEAD_REPO" != "$REPO" ]; then
-              # Runs for other PRs are not serialized with the release runs, so
-              # they must never write the release commit's status.
-              if [ "$sha" = "$release_sha" ]; then
-                echo "Head is the release commit; its status belongs to the release PR"
-              else
-                set_status "$sha" success "Not a release PR"
-              fi
-              exit 0
-            fi
-            if [ "$sha" != "$release_sha" ]; then
-              echo "Release branch has moved past $sha; a newer run will set its status"
-              exit 0
-            fi
-          else
-            sha="$release_sha"
-            if [ -z "$sha" ]; then
-              echo "No release branch"
-              exit 0
-            fi
-          fi
-
-          # The `owner:release` head filter only matches this repository's branch.
-          labels=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:release&base=main&state=open" \
-            --jq '.[0].labels // [] | map(.name) | join(",")')
-          if [[ ",$labels," == *",release-now,"* ]]; then
-            set_status "$sha" success "Overridden by the release-now label"
+          if [ "$EVENT_NAME" != "pull_request" ] || { [ "$HEAD_REF" = "release" ] && [ "$HEAD_REPO" = "$REPO" ]; }; then
+            update_release_pr "$release_sha"
+            update_other_prs "$release_sha"
             exit 0
           fi
 
-          read -r state description < <(release_state)
-          set_status "$sha" "$state" "$description"
+          # Runs for other PRs are not serialized with the release runs, so
+          # they must never write the release commit's status.
+          if [ "$HEAD_SHA" = "$release_sha" ]; then
+            echo "Head is the release commit; its status belongs to the release PR"
+            exit 0
+          fi
+
+          settle_pr "$PR_NUMBER" "$HEAD_SHA"
