@@ -321,8 +321,9 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   something is out, and has everything the run updates. Reopen the closed pull
   request to have its updates after all. mise names the updates in a hidden line
   of the description, so a pull request whose description was deleted does not
-  count, and neither does one with commits that are not mise's or
-  [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request).
+  count. Neither does one with commits that are not mise's or
+  [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request), or with
+  so many updates (over 4,000) that its description has no room to name them.
 - **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
   `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
   example a fix you pushed or an amended commit with changed files, mise warns
