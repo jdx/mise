@@ -69,6 +69,9 @@ assert_fail_contains "mise nix eval" "flake.nix uses an input that"
 sed -i.bak -e 's/"root":"root"/"root":"top"/' -e 's/"nodes":{"root":/"nodes":{"top":/' flake.lock
 assert_contains "cat flake.lock" '"root":"top","nodes":{"top":'
 assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+# Outside the Git index, the lock and its names are not used.
+git rm -qf --cached flake.lock
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
 
 # A copied command must name this directory in any shell.
 mkdir '../a {1,2}'

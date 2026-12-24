@@ -603,8 +603,15 @@ fn explain(
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
     let text = format!("{error:#}");
     let lock = dir.join("flake.lock");
+    // The snapshot has no lock that is missing from the Git index.
+    let lock_is_used = project.includes(&project.flake_dir.join("flake.lock"));
+    let root = if lock_is_used {
+        root_node(&lock)
+    } else {
+        "root".to_string()
+    };
     // An input's own flake is not the user's to change.
-    let lacks_input = text.contains(&format!("flake node {:?}", root_node(&lock)))
+    let lacks_input = text.contains(&format!("flake node {root:?}"))
         && (text.contains("implicit flake inputs")
             || text.contains("does not match its lock declaration"));
     if lacks_input {
@@ -613,10 +620,9 @@ fn explain(
         let write =
             format!("`mise x jdix -- jdix lock {shell_dir}` or `cd {shell_dir} && nix flake lock`");
         let lock_name = display_path(&lock);
-        // The snapshot has no lock that is missing from the Git index.
         return error.wrap_err(if !lock.exists() {
             format!("{lock_name} is missing. mise does not write it. Run {write}")
-        } else if !project.includes(&project.flake_dir.join("flake.lock")) {
+        } else if !lock_is_used {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
                  `git -C {shell_dir} add flake.lock`"
