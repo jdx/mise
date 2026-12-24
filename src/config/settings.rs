@@ -76,8 +76,6 @@ pub(crate) struct DirView {
     pub(crate) no_env: bool,
     /// The `lockfile` setting.
     pub(crate) lockfile: Option<bool>,
-    /// The `skills` settings.
-    pub(crate) skills: SettingsSkills,
     /// The `env_file` setting's entries, as configured.
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
@@ -103,7 +101,6 @@ impl DirView {
             cwd,
             no_env: settings.no_env.unwrap_or(false),
             lockfile: settings.lockfile,
-            skills: settings.skills.clone(),
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
             tolerate_missing_required: false,
@@ -126,6 +123,43 @@ impl DirView {
             Some(dir.to_path_buf()),
             settings.env_files_from(dir),
         ))
+    }
+}
+
+/// This run's settings, with the ones that decide which tools and skills a
+/// project has taken from what mise would use if it ran in `dir`.
+pub(crate) fn of_project(dir: &Path) -> Result<Arc<Settings>> {
+    let own = Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+    let mut settings = Settings::clone(&Settings::get());
+    settings.disable_backends = own.disable_backends;
+    settings.disable_tools = own.disable_tools;
+    settings.enable_backends = own.enable_backends;
+    settings.enable_tools = own.enable_tools;
+    settings.lockfile = own.lockfile;
+    settings.locked = own.locked;
+    settings.locked_scopes = own.locked_scopes;
+    settings.skills = own.skills;
+    Ok(Arc::new(settings))
+}
+
+/// Has [`Settings::get`] return other settings until it is dropped, for work on
+/// another project once nothing else of this run is under way: every thread
+/// sees them.
+pub(crate) struct ActingSettings {
+    previous: Arc<Settings>,
+}
+
+impl ActingSettings {
+    pub(crate) fn new(settings: &Arc<Settings>) -> Self {
+        let previous = Settings::get();
+        mise_settings::store(settings.clone());
+        Self { previous }
+    }
+}
+
+impl Drop for ActingSettings {
+    fn drop(&mut self) {
+        mise_settings::store(self.previous.clone());
     }
 }
 

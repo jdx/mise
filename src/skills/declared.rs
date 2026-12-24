@@ -228,10 +228,10 @@ impl Declaration {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default()
         };
-        let settings = config.skills_settings();
         // `skills.global_dirs` replaces `skills.dirs` for the home directory
         let setting = if global
-            && settings
+            && Settings::get()
+                .skills
                 .global_dirs
                 .as_ref()
                 .is_some_and(|dirs| !dirs.is_empty())
@@ -241,9 +241,9 @@ impl Declaration {
             "skills.dirs"
         };
         let targets = if global {
-            super::global_targets(&settings)
+            super::global_targets()
         } else {
-            super::project_targets(&root, &settings)
+            super::project_targets(&root)
         };
         self.decl
             .dirs

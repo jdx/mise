@@ -11,9 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr};
-use mise_settings::SettingsSkills;
 use path_absolutize::Absolutize;
 
+use crate::config::settings::{self, ActingSettings};
 use crate::config::{Config, Settings};
 use crate::file;
 use crate::packslip::skills_of_toolset;
@@ -301,13 +301,15 @@ impl SkillsTarget {
 /// are used as written. With neither set, an existing `.agents/skills` wins,
 /// then an existing `.claude/skills`; with neither, `.agents/skills` is used
 /// and `.claude/skills` is linked to it.
-pub fn project_targets(root: &Path, skills: &SettingsSkills) -> Vec<SkillsTarget> {
+pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
+    let skills = &Settings::get().skills;
     targets_in(root, skills.dirs.as_deref(), skills.dir.as_deref())
 }
 
 /// [`project_targets`] for the home directory, where `skills.global_dirs`
 /// comes before the settings a project uses too.
-pub fn global_targets(skills: &SettingsSkills) -> Vec<SkillsTarget> {
+pub fn global_targets() -> Vec<SkillsTarget> {
+    let skills = &Settings::get().skills;
     let dirs = non_empty(skills.global_dirs.as_deref()).or(skills.dirs.as_deref());
     targets_in(&crate::dirs::HOME, dirs, skills.dir.as_deref())
 }
@@ -382,9 +384,9 @@ pub struct PlannedSync {
 /// The directories a sync of the project at `root` writes. Each takes the
 /// project's own skills, except one the home directory's sync writes too,
 /// which takes every active one: a second pass would undo or prune the first.
-pub fn project_syncs(root: &Path, skills: &SettingsSkills) -> Vec<PlannedSync> {
-    let home = global_targets(skills);
-    project_targets(root, skills)
+pub fn project_syncs(root: &Path) -> Vec<PlannedSync> {
+    let home = global_targets();
+    project_targets(root)
         .into_iter()
         .map(|target| PlannedSync {
             scope: if any_meets(&home, &target) {
@@ -400,13 +402,12 @@ pub fn project_syncs(root: &Path, skills: &SettingsSkills) -> Vec<PlannedSync> {
 /// The directories under home that the automatic sync of the global skills
 /// writes. One the project's sync writes too takes every active skill.
 pub fn global_syncs(config: &Config) -> Vec<PlannedSync> {
-    let skills = config.skills_settings();
     let project = config
         .project_root
         .as_deref()
-        .map(|root| project_targets(root, &skills))
+        .map(project_targets)
         .unwrap_or_default();
-    global_targets(&skills)
+    global_targets()
         .into_iter()
         .map(|target| PlannedSync {
             scope: if any_meets(&project, &target) {
@@ -464,7 +465,7 @@ fn own_syncs(config: &Config) -> Vec<PlannedSync> {
 
 /// [`auto_sync_skills`] in every project of the monorepo `config` is in, for an
 /// install of all their tools. Each project gets the links it would get if mise
-/// had run there, going by its own `skills` settings.
+/// had run there, going by its own settings.
 pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
     let dirs = match config.monorepo_project_dirs() {
         Ok(dirs) => dirs,
@@ -478,39 +479,39 @@ pub async fn auto_sync_monorepo_skills(config: &Arc<Config>) {
     let mut unknown = vec![];
     let mut roots = BTreeSet::new();
     for dir in dirs {
-        let skills = match Config::skills_settings_in(&dir) {
-            Ok(skills) => skills,
+        let failed = |err| {
+            warn!(
+                "could not sync the skills of {}: {err:#}",
+                file::display_path(&dir)
+            );
+        };
+        let settings = match settings::of_project(&dir) {
+            Ok(settings) => settings,
             Err(err) => {
-                warn!(
-                    "could not sync the skills of {}: {err:#}",
-                    file::display_path(&dir)
-                );
-                unknown.extend(project_targets(&dir, &config.skills_settings()));
+                failed(err);
+                unknown.extend(project_targets(&dir));
                 continue;
             }
         };
-        if !skills.auto_sync {
-            unknown.extend(project_targets(&dir, &skills));
+        let _acting = ActingSettings::new(&settings);
+        if !settings.skills.auto_sync {
+            unknown.extend(project_targets(&dir));
             continue;
         }
         match config.monorepo_project(&dir).await {
-            Ok(project) => {
-                // a directory with no config of its own is part of the project
-                // above it
-                if roots.insert(project.project_root.clone()) {
-                    plans.extend(
-                        own_syncs(&project)
-                            .into_iter()
-                            .map(|sync| (project.clone(), sync)),
-                    );
-                }
+            // a directory with no config of its own is part of the project
+            // above it
+            Ok(project) if roots.insert(project.project_root.clone()) => {
+                plans.extend(own_syncs(&project).into_iter().map(|sync| Plan {
+                    config: project.clone(),
+                    settings: settings.clone(),
+                    sync,
+                }));
             }
+            Ok(_) => {}
             Err(err) => {
-                warn!(
-                    "could not sync the skills of {}: {err:#}",
-                    file::display_path(&dir)
-                );
-                unknown.extend(project_targets(&dir, &skills));
+                failed(err);
+                unknown.extend(project_targets(&dir));
             }
         }
     }
@@ -529,7 +530,7 @@ fn project_root_syncs(config: &Config) -> Vec<PlannedSync> {
     config
         .project_root
         .as_deref()
-        .map(|root| project_syncs(root, &config.skills_settings()))
+        .map(project_syncs)
         .unwrap_or_default()
 }
 
@@ -626,7 +627,8 @@ fn resolved(path: &Path, links: u8) -> PathBuf {
 const MAX_LINKS: u8 = 64;
 
 async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
-    if !config.skills_settings().auto_sync {
+    let settings = Settings::get();
+    if !settings.skills.auto_sync {
         // a link made earlier shows this mise's skill all the same
         builtin::refresh();
         hint_syncs(config, &syncs).await;
@@ -634,59 +636,61 @@ async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
     }
     let plans = syncs
         .into_iter()
-        .map(|sync| (config.clone(), sync))
+        .map(|sync| Plan {
+            config: config.clone(),
+            settings: settings.clone(),
+            sync,
+        })
         .collect();
     sync_plans(plans, &[]).await;
+}
+
+/// A directory to sync for one project.
+struct Plan {
+    config: Arc<Config>,
+    /// The project's own, which decide the skills it has.
+    settings: Arc<Settings>,
+    sync: PlannedSync,
 }
 
 /// Sync each planned directory with the skills its config has for it. One that
 /// several projects of a monorepo share, such as an absolute `skills.dir`, is
 /// written once with the skills of all of them: a pass for each would prune the
-/// links of the one before. Nothing is pruned from a directory in `unknown`,
-/// which also belongs to a project whose skills are not among these.
-async fn sync_plans(plans: Vec<(Arc<Config>, PlannedSync)>, unknown: &[SkillsTarget]) {
+/// links of the one before. It is pruned only if each of them has
+/// `skills.prune` on, and not if it is in `unknown`, the directories that also
+/// belong to a project whose skills are not among these.
+async fn sync_plans(plans: Vec<Plan>, unknown: &[SkillsTarget]) {
     // whatever is synced below, a link made earlier shows this mise's skill
     builtin::refresh();
     let mut done: Vec<PathBuf> = vec![];
-    for (config, sync) in &plans {
+    for plan in &plans {
+        let target = &plan.sync.target;
         // two plans can name one directory, perhaps through a link. After one
         // that failed, the other is still tried.
-        if done.iter().any(|dir| same_dir(dir, &sync.target.dir)) {
+        if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        let sharing = sharing(&plans, config, sync);
-        let may_prune = !any_meets(unknown, &sync.target);
-        if auto_sync_into(&sharing, may_prune).await {
-            done.push(sync.target.dir.clone());
+        let may_prune = !any_meets(unknown, target);
+        if auto_sync_into(target, &sharing(&plans, plan), may_prune).await {
+            done.push(target.dir.clone());
         }
     }
 }
 
-/// `sync` of `config`, then the other plans that write the same directory with
-/// skills it does not have already.
-fn sharing<'a>(
-    plans: &'a [(Arc<Config>, PlannedSync)],
-    config: &'a Arc<Config>,
-    sync: &'a PlannedSync,
-) -> Vec<(&'a Arc<Config>, &'a PlannedSync)> {
-    let mut sharing = vec![(config, sync)];
-    for (config, other) in plans {
-        // the global skills are the same from every project
-        let known = sharing.iter().any(|(at, sync)| {
-            sync.scope == other.scope
-                && (other.scope == SkillsScope::Global || Arc::ptr_eq(at, config))
+/// `plan` and the others that write the same directory with skills of their
+/// own. The global skills come last: where a project selects another version of
+/// a global tool, its directory takes that one.
+fn sharing<'a>(plans: &'a [Plan], plan: &'a Plan) -> Vec<&'a Plan> {
+    let mut sharing = vec![plan];
+    for other in plans {
+        let known = sharing.iter().any(|known| {
+            known.sync.scope == other.sync.scope && Arc::ptr_eq(&known.config, &other.config)
         });
-        if !known && other.target.meets(&sync.target) {
-            sharing.push((config, other));
+        if !known && other.sync.target.meets(&plan.sync.target) {
+            sharing.push(other);
         }
     }
-    // every active skill of a project includes the global ones it goes with
-    if sharing
-        .iter()
-        .any(|(_, sync)| sync.scope == SkillsScope::Active)
-    {
-        sharing.retain(|(_, sync)| sync.scope != SkillsScope::Global);
-    }
+    sharing.sort_by_key(|plan| plan.sync.scope == SkillsScope::Global);
     sharing
 }
 
@@ -706,28 +710,27 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
         .find(|scope| syncs.iter().any(|sync| sync.scope == *scope))
 }
 
-/// Sync the one directory all of `sharing` write, reporting problems, and say
-/// whether it worked.
-async fn auto_sync_into(sharing: &[(&Arc<Config>, &PlannedSync)], may_prune: bool) -> bool {
-    let Some((_, PlannedSync { target, .. })) = sharing.first() else {
-        return false;
-    };
+/// Sync `target`, the one directory all of `sharing` write, reporting problems,
+/// and say whether it worked.
+async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: bool) -> bool {
     let dir = &target.dir;
     let result = async {
         let mut found: Vec<Skill> = vec![];
         let mut prune = may_prune;
         let mut failed = vec![];
-        for (config, sync) in sharing {
-            match planned_skills(config, sync).await {
+        for plan in sharing {
+            match planned_skills(plan).await {
                 Ok((mut skills, complete)) => {
-                    // projects of a monorepo inherit the same skill
+                    // Projects of a monorepo inherit the same skill, and one
+                    // may override a global one.
+                    let global = plan.sync.scope == SkillsScope::Global;
                     skills.retain(|skill| {
-                        !found
-                            .iter()
-                            .any(|other| other.name == skill.name && other.path == skill.path)
+                        !found.iter().any(|other| {
+                            other.name == skill.name && (global || other.path == skill.path)
+                        })
                     });
                     found.append(&mut skills);
-                    prune &= complete && config.skills_settings().prune;
+                    prune &= complete && plan.settings.skills.prune;
                 }
                 Err(err) => {
                     prune = false;
@@ -752,8 +755,8 @@ async fn auto_sync_into(sharing: &[(&Arc<Config>, &PlannedSync)], may_prune: boo
     .await;
     match result {
         Ok(report) => {
-            for (_, sync) in sharing {
-                if let Err(err) = sync.target.link_alias() {
+            for plan in sharing {
+                if let Err(err) = plan.sync.target.link_alias() {
                     warn!("could not link .claude/skills: {err}");
                 }
             }
@@ -778,9 +781,11 @@ async fn auto_sync_into(sharing: &[(&Arc<Config>, &PlannedSync)], may_prune: boo
     }
 }
 
-/// The skills `config` has for the directory of `sync`, and whether those are
-/// all of them, so that any other link is stale.
-async fn planned_skills(config: &Arc<Config>, sync: &PlannedSync) -> Result<(Vec<Skill>, bool)> {
+/// The skills `plan` has for its directory, and whether those are all of them,
+/// so that any other link is stale.
+async fn planned_skills(plan: &Plan) -> Result<(Vec<Skill>, bool)> {
+    let _acting = ActingSettings::new(&plan.settings);
+    let Plan { config, sync, .. } = plan;
     let PlannedSync { target, scope } = sync;
     let (skills, complete) = match scoped_skills(config, *scope).await {
         Ok(skills) => (skills, true),

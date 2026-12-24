@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use eyre::{Result, bail};
 
 use super::agents_md::Outcome;
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
 
@@ -112,7 +112,6 @@ impl SkillsSync {
                 }
             }
         }
-        let skills_settings = config.skills_settings();
         let syncs = match (&self.dir, self.global) {
             (Some(dir), _) => vec![PlannedSync {
                 target: SkillsTarget::at(dir.clone()),
@@ -120,7 +119,7 @@ impl SkillsSync {
             }],
             // asking for the global skills gets those, whatever the project
             // shares the directory with
-            (None, true) => crate::skills::global_targets(&skills_settings)
+            (None, true) => crate::skills::global_targets()
                 .into_iter()
                 .map(|target| PlannedSync {
                     target,
@@ -137,10 +136,10 @@ impl SkillsSync {
                     .clone()
                     .map(Ok)
                     .unwrap_or_else(std::env::current_dir)?,
-                &skills_settings,
             ),
         };
-        let prune = self.prune || skills_settings.prune;
+        let settings = Settings::get();
+        let prune = self.prune || settings.skills.prune;
         let mut collected = vec![];
         let mut warned = BTreeSet::new();
         // some skill was there to link, and `dirs` kept it out of a directory

@@ -1096,19 +1096,6 @@ impl Config {
         }
     }
 
-    /// The `skills` settings of the directory this config is seen from.
-    pub fn skills_settings(&self) -> settings::SettingsSkills {
-        match &self.dir_view {
-            Some(view) => view.skills.clone(),
-            None => Settings::get().skills.clone(),
-        }
-    }
-
-    /// The `skills` settings mise would use if it ran in `dir`.
-    pub(crate) fn skills_settings_in(dir: &Path) -> Result<settings::SettingsSkills> {
-        Ok(settings::DirView::resolve_from(dir)?.skills)
-    }
-
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
     /// from the current directory: its vars, env, dotenv files and aliases.
     /// With `best_effort`, vars or env that do not resolve are left out with a warning.

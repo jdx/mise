@@ -387,10 +387,12 @@ there:
 - A project's directory takes the skills of its own config and of the configs
   above it, so a skill the root declares is linked in every project. The root's
   directory takes only the root's.
-- Each project's own `skills` settings apply. One project can choose another
-  `dir`, or stay out with `auto_sync = false`.
-- Projects that share a directory, such as an absolute `skills.dir`, get the
-  skills of all of them there, and `prune` removes only links that none of them
+- Each project's own settings apply: `skills`, `lockfile`, `locked`, and which
+  tools and backends are enabled. One project can choose another `dir`, or stay
+  out with `auto_sync = false`.
+- Projects that share a directory, such as an absolute `skills.dir` or the one
+  under your home directory, get the skills of all of them there. mise prunes it
+  only if each of them has `prune` on, and removes only links that none of them
   wants. If two of them have different skills of one name, the first is linked
   and mise warns about the other.
 

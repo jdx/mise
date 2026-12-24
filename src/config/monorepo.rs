@@ -449,7 +449,8 @@ impl Config {
 
     /// The config as mise run in `dir`, a project of the monorepo, sees it, but
     /// without the tools named on this command line, which are no project's
-    /// choice. A var or env that does not resolve is left out.
+    /// choice. A var or env that does not resolve is left out. Which tools are
+    /// left out goes by the current settings: see `settings::ActingSettings`.
     pub(crate) async fn monorepo_project(&self, dir: &Path) -> Result<Arc<Self>> {
         let idiomatic_filenames = load_idiomatic_filenames().await;
         let config_files = load_config_hierarchy(dir, &idiomatic_filenames).await?;

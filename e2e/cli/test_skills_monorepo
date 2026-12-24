@@ -161,3 +161,73 @@ there"
 assert_succeed "cd packages/d && MISE_SKILLS_PRUNE=0 mise skills sync"
 assert_succeed "mise install --monorepo"
 assert "cat all-skills/quiet/SKILL.md" "# quiet"
+
+echo "=== each project's own settings decide which skills it has ==="
+unset MISE_SKILLS_DIR MISE_SKILLS_PRUNE
+mise use -g skilled@1.0.0
+mkdir -p ../own/packages/{a,b,c}
+cd ../own || exit 1
+git init -q .
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+lockfile = false
+
+[settings]
+lockfile = false
+
+[settings.skills]
+auto_sync = true
+prune = true
+builtin = false
+EOF
+# mise's own skill, where a directory takes the global ones too.
+cat >packages/a/mise.toml <<EOF
+[settings.skills]
+builtin = true
+dir = "$PWD/a-skills"
+EOF
+# A tool the project leaves out, though the root installs it.
+cat >packages/b/mise.toml <<'EOF'
+[settings]
+disable_tools = ["skilled"]
+
+[tools]
+skilled = "2.0.0"
+EOF
+# A skill that is not what the project's lockfile says is not linked.
+cat >packages/c/mise.toml <<'EOF'
+[settings]
+lockfile = true
+
+[settings.skills]
+prune = false
+
+[tools]
+dummy = "1.0.0"
+
+[skills.mermaid]
+source = "github:spillwavesolutions/design-doc-mermaid"
+path = "."
+ref = "c36d83503d2ba9c1e51638dc2d8a34758a377dea"
+EOF
+assert_succeed "cd packages/c && mise lock"
+assert_succeed "mise install --monorepo"
+assert "test -f packages/c/.agents/skills/mermaid/SKILL.md"
+assert "cat a-skills/mise/SKILL.md | head -2 | tail -1" "name: mise"
+assert_fail "test -e packages/b/.agents/skills/skilled"
+rm -r packages/c/.agents
+sed -i.bak 's/^checksum = "blake3:....../checksum = "blake3:000000/' packages/c/mise.lock
+assert_succeed "mise install --monorepo"
+assert_fail "test -e packages/c/.agents/skills/mermaid"
+
+echo "=== a shared directory is pruned only when every project prunes ==="
+assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
+mise unuse -g skilled
+assert_succeed "mise install --monorepo"
+assert "cat $HOME/.agents/skills/skilled/SKILL.md" "# skilled 1.0.0"
+sed -i.bak '/prune = false/d' packages/c/mise.toml
+assert_contains "mise install --monorepo 2>&1" "removed skill link skilled from"
+assert_fail "test -e $HOME/.agents/skills/skilled"
