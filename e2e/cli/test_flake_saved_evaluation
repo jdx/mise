@@ -87,6 +87,10 @@ hide_inputs
 assert "mise nix eval path:. --json >../second"
 assert_succeed "cmp ../first ../second"
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS= mise nix eval path:." "untrusted flake project"
+assert_fail_contains "MISE_IGNORED_CONFIG_PATHS=$PWD mise nix eval path:." "ignored_config_paths"
+mise trust --ignore .
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS= mise nix eval path:." "is ignored"
+mise trust --untrust .
 
 # Only what evaluation read matters.
 printf 'still not read' >notes
