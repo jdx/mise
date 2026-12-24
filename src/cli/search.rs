@@ -22,9 +22,10 @@ pub(crate) enum MatchType {
 /// Search for available tools
 ///
 /// Searches the registry and the tool lists of installed backend plugins for
-/// tools matching NAME. When nothing matches, it also searches the aqua
-/// registry. Prefix NAME with `npm:`, `cargo:`, `gem:`, or `dotnet:` to also
-/// search that package registry, or pass `--all` to search every source.
+/// tools matching NAME, and the tools `[tool_alias]` defines. When nothing
+/// matches, it also searches the aqua registry. Prefix NAME with `npm:`,
+/// `cargo:`, `conda:`, `gem:`, or `dotnet:` to also search that package
+/// registry, or pass `--all` to search every source.
 ///
 /// Matching is fuzzy by default. Use `--match-type equal` or
 /// `--match-type contains` for stricter matches.
@@ -56,7 +57,7 @@ pub(crate) struct Search {
     name: Option<String>,
 
     /// Search every source: the registry, aqua, installed backend plugins, and
-    /// the npm, cargo, gem, and dotnet package registries
+    /// the npm, cargo, conda, gem, and dotnet package registries
     #[usage(long, short)]
     all: bool,
 
@@ -93,7 +94,8 @@ impl Search {
             crate::tool_catalog::search(query),
             crate::tool_catalog::search_package_registry(query, self.all),
         );
-        let tools = catalog
+        let tools = crate::tool_catalog::with_aliases(catalog)
+            .await
             .into_iter()
             .chain(package_registry)
             .unique_by(|tool| tool.id.clone())
@@ -143,10 +145,13 @@ impl Search {
             .map(|(short, description)| vec![short, description])
             .collect_vec();
         if tools.is_empty() {
-            bail!(
-                "tool {} not found in registry or installed backend catalogs",
-                self.name.as_ref().unwrap()
-            );
+            let name = self.name.as_deref().unwrap_or_default();
+            let mut message =
+                format!("tool {name} not found in registry or installed backend catalogs");
+            if let Some(hint) = self.not_found_hint(name) {
+                message = format!("{message}\n{hint}");
+            }
+            bail!(message);
         }
 
         let mut table = MiseTable::new(self.no_header, &["Tool", "Description"]);
@@ -154,6 +159,27 @@ impl Search {
             table.add_row(row);
         }
         table.print()
+    }
+
+    /// Where else to look for a tool no source had.
+    fn not_found_hint(&self, name: &str) -> Option<String> {
+        let searchable = crate::tool_catalog::searchable_package_registries();
+        if let Some((backend, _)) = name.split_once(':') {
+            let unsearchable = crate::tool_catalog::has_no_search(backend);
+            return unsearchable.then(|| {
+                format!(
+                    "mise cannot search {backend} packages; run `mise ls-remote {name}` to check for that exact name"
+                )
+            });
+        }
+        if searchable.is_empty() || self.all {
+            return None;
+        }
+        let example = searchable.first()?;
+        Some(format!(
+            "Run `mise search --all {name}` to also search packages from {}, or `mise search {example}:{name}` for just one of them",
+            searchable.join(", "),
+        ))
     }
 
     fn get_matches(&self, catalog: &[ToolCatalogEntry]) -> Vec<(String, String)> {
