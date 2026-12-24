@@ -656,10 +656,10 @@ skills in `mise skills upgrade` moves the whole entry.
   `patches`, but its [`frontmatter`](#skill-frontmatter) changes apply to each
   of its skills.
 - Two directory entries of one config file cannot hold a skill of the same
-  name. Across files, the file that ranks higher wins. Where one of the two is
-  an [npm package's](#node-modules-skills), `mise skills sync` links the skill of
-  the entry written first and warns instead, so that updating a package cannot
-  break `mise install`.
+  name, unless one of the two is an [npm package's](#node-modules-skills): then
+  `mise skills sync` links the skill of the entry written first and warns, so that
+  updating a package cannot break `mise install`. Across files, the file that ranks
+  higher wins, without a warning.
 - `ref`, `version` and `exclude` work as for a single skill.
 - Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
   take the same directory with the same `ref` or `version`, they stand at one
@@ -926,8 +926,10 @@ the project's dependencies then needs mise on `PATH`:
 
 A link leads through `node_modules`, so it follows the package when you upgrade
 it. Sync again when the package gains, renames or loses a skill. While the
-package is not installed, a sync keeps the links made for it, even with
-`--prune`, and no tool's skill takes their names.
+package is not installed or cannot be read, a sync keeps the links made for it,
+even with `--prune`, and no tool's skill takes their names. That holds in the
+directories the entry still links into: `--prune` removes the links in one that
+its `dirs` no longer names.
 
 #### Locking declared skills {#locking-declared-skills}
 

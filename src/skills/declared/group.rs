@@ -292,8 +292,9 @@ impl Declaration {
 /// a monorepo has its own names. With `strict`, two groups of one file that
 /// hold the same name are an error, and without it each gives its skill. So does
 /// each where one is of an npm package: what that holds changes without mise, and
-/// must not stop what has nothing to do with it. A sync links the first and says
-/// so.
+/// must not stop what has nothing to do with it. Nor does it take a name from a
+/// repository's group of a lower file, whose skills are locked the same whether or
+/// not the package is installed. [`super::skills`] picks the one to link.
 pub(super) fn expand(
     config: &Config,
     declarations: Vec<Declaration>,
@@ -306,13 +307,15 @@ pub(super) fn expand(
         .filter(|d| d.is_standalone())
         .map(|d| (d.name.clone(), project(&d.config)))
         .collect();
-    // the file whose group gives a name
+    // the file whose group gives a name, and the one whose group of a repository
+    // does
     let mut taken: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
+    let mut fetched: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
     // the group of a repository that holds a name in each file, whether or not
     // it gives it
     let mut held: HashMap<(String, PathBuf), String> = HashMap::new();
     let mut expanded = vec![];
-    for declaration in declarations {
+    for mut declaration in declarations {
         // skills of a group are made anew from what it stands at now
         if declaration.member.is_some() {
             continue;
@@ -320,7 +323,9 @@ pub(super) fn expand(
         let members = if declaration.is_group() {
             declaration.members().map(|(pin, names)| (Some(pin), names))
         } else {
-            declaration.package_members().map(|names| (None, names))
+            declaration.list_package();
+            let names = declaration.package_members();
+            names.map(|names| (None, names.to_vec()))
         };
         let Some((pin, names)) = members else {
             expanded.push(declaration);
@@ -346,9 +351,15 @@ pub(super) fn expand(
             }
             // not strict, only lock entries are being weighed, and either
             // group of a clashing file may hold one
-            let giver = taken
-                .entry(key)
+            let first = taken
+                .entry(key.clone())
                 .or_insert_with(|| declaration.config.clone());
+            let giver = match &pin {
+                Some(_) => fetched
+                    .entry(key)
+                    .or_insert_with(|| declaration.config.clone()),
+                None => first,
+            };
             if *giver == declaration.config || clash.is_some() {
                 found.extend(match &pin {
                     Some(pin) => declaration.member(config, name, pin),

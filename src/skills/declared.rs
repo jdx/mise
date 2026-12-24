@@ -2,8 +2,8 @@
 //! listing them beside the ones tools ship, and the commits `mise.lock` pins
 //! them to.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,6 +110,9 @@ struct Declaration {
     member: Option<group::Member>,
     /// The skills a group has just been listed with.
     settled: Option<group::Listed>,
+    /// The skills found in the directory of an npm package that the entry
+    /// declares every skill of, or why there are none.
+    packaged: Option<std::result::Result<Vec<String>, Unusable>>,
     /// Where it stood before this run rewrote or resolved anything.
     was: Option<Was>,
 }
@@ -202,6 +205,7 @@ impl Declaration {
             in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
             member: None,
             settled: None,
+            packaged: None,
             was: None,
         }
     }
@@ -1250,24 +1254,34 @@ fn every_declaration(
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     let declarations = declarations(config, scope)?;
-    // the names that come before any group's, and then those of the groups so far
-    let mut names: BTreeSet<String> = declarations
+    // The names that come before any group's, and then those of the groups so
+    // far, with the file that gives each.
+    let mut names: BTreeMap<String, PathBuf> = declarations
         .iter()
         .filter(|d| d.is_standalone())
-        .map(|d| d.name.clone())
+        .map(|d| (d.name.clone(), d.config.clone()))
         .collect();
     for declaration in declarations {
         let dirs = declaration.link_dirs(config);
         // whether no entry before this one has the name
-        let first = declaration.is_standalone()
-            || declaration.member.is_some() && names.insert(declaration.name.clone());
-        // One that does keeps it, whether or not its skill can be linked. Where
-        // it can, both are listed, for a sync to say so.
-        if declaration.member.is_some()
-            && !first
-            && !skills.found.iter().any(|s| s.name == declaration.name)
-        {
-            continue;
+        let mut first = declaration.is_standalone();
+        if declaration.member.is_some() {
+            match names.get(&declaration.name) {
+                None => {
+                    names.insert(declaration.name.clone(), declaration.config.clone());
+                    first = true;
+                }
+                // One that does keeps it, whether or not its skill can be
+                // linked. Where it can and is of the same file, both are listed,
+                // for a sync to say so.
+                Some(giver) => {
+                    if *giver != declaration.config
+                        || !skills.found.iter().any(|s| s.name == declaration.name)
+                    {
+                        continue;
+                    }
+                }
+            }
         }
         if !declaration.is_remote() {
             // as below, an entry whose skills are known is only them
@@ -1291,7 +1305,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                 }),
                 Err(problem) => {
                     if problem.unknown {
-                        let mut outranked = names.clone();
+                        let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
                         if first {
                             outranked.remove(&declaration.name);
                         }
@@ -1501,6 +1515,7 @@ fn ensure_locked(declarations: &[Declaration]) -> Result<()> {
 }
 
 /// Why a local skill cannot be linked.
+#[derive(Clone, Debug)]
 struct Unusable {
     why: String,
     /// Whether the skill may be there all the same: its package is not
@@ -1533,20 +1548,21 @@ fn is_absent(err: &std::io::Error) -> bool {
 
 /// Why the directory of a local skill cannot be linked, if it cannot.
 fn local_problem(dir: &Path) -> Option<Unusable> {
-    let obstacle = match source_obstacle(dir) {
-        Some(Obstacle::MiseLink(link)) => Some(format!(
-            "{} goes through {}, a link mise made; name the directory it leads to",
-            display_path(dir),
-            display_path(&link)
-        )),
-        Some(Obstacle::TooManyLinks) => Some(format!(
-            "{} goes through too many links; name the directory they lead to",
-            display_path(dir)
-        )),
-        None => None,
-    };
-    if let Some(why) = obstacle {
-        return Some(Unusable::absent(why));
+    match source_obstacle(dir) {
+        Some(Obstacle::MiseLink(link)) => {
+            return Some(Unusable::absent(format!(
+                "{} goes through {}, a link mise made; name the directory it leads to",
+                display_path(dir),
+                display_path(&link)
+            )));
+        }
+        Some(Obstacle::TooManyLinks) => {
+            return Some(Unusable::unknown(format!(
+                "{} goes through too many links; name the directory they lead to",
+                display_path(dir)
+            )));
+        }
+        None => {}
     }
     let skill_md = dir.join("SKILL.md");
     match std::fs::metadata(&skill_md) {
@@ -1579,10 +1595,10 @@ fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
         if declaration.decl.node_package().is_none() {
             warn!("{problem}");
             absent.push(declaration.name.clone());
-        } else if declaration.package_dir().is_some() {
-            warn!("{problem}");
-        } else {
+        } else if matches!(declaration.package_dir(), Ok(None)) {
             debug!("{problem}");
+        } else {
+            warn!("{problem}");
         }
     }
     absent
@@ -2689,10 +2705,10 @@ async fn upgrade_group(
         return Ok(true);
     }
     let pr = MultiProgressReport::get().add(&format!("skills {label}"));
-    // the group's skills, and those of another group that now take the place of
-    // one it dropped
+    // the group's skills, and those of another repository's group that now take
+    // the place of one it dropped
     let effective = group::expand_scopes(config, all.to_vec(), false)?;
-    let needed = proposed.iter().filter(|d| {
+    let needed = proposed.iter().filter(|d| d.is_remote()).filter(|d| {
         d.member.as_ref().is_some_and(|member| {
             (d.config == group.config && member.group == *label)
                 || !effective.iter().any(|e| {
