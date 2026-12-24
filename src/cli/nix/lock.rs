@@ -32,24 +32,12 @@ pub(super) struct Lock {
     /// Write nothing, and fail if flake.lock is missing or lacks an input
     /// that flake.nix declares. Downloads nothing, so it also works offline.
     /// It does not look for newer revisions.
-    #[usage(long, setting = "offline", conflicts = ["override_input"])]
+    #[usage(long, setting = "offline")]
     check: bool,
-
-    /// Lock INPUT to the flake reference REF instead of the one flake.nix
-    /// declares. Name an input of an input as a/b. Can be repeated.
-    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
-    override_input: Vec<String>,
 
     /// Set by the root -n.
     #[usage(skip)]
     preview: bool,
-}
-
-/// The values of `--override-input`, which come in pairs.
-#[cfg(nix_store)]
-pub(super) fn overrides(values: Vec<String>) -> Vec<(String, String)> {
-    let mut values = values.into_iter();
-    std::iter::from_fn(|| Some((values.next()?, values.next()?))).collect()
 }
 
 impl Lock {
@@ -68,7 +56,6 @@ impl Lock {
         let request = LockRequest {
             reference: self.flake.unwrap_or_default(),
             update: None,
-            overrides: overrides(self.override_input),
             mode: match (self.check, self.preview) {
                 (true, _) => LockMode::Check,
                 (false, true) => LockMode::Preview,

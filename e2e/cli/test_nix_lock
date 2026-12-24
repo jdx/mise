@@ -82,9 +82,6 @@ assert_succeed "cmp saved.lock flake.lock"
 assert_contains "cd dep && mise nix lock --check .. 2>&1 || true" "does not match"
 assert_contains "mise nix lock . 2>&1" "Updated"
 assert_contains "mise nix eval" "changed"
-assert_contains "mise nix lock --override-input dep 'path:$project/dep' 2>&1" "Updated"
-assert "jq -r .nodes.dep.original.path flake.lock" "$project/dep"
-assert_fail "mise nix lock --check --override-input dep 'path:$project/dep'"
 
 # An undeclared or registry input has no address to lock.
 write_flake nixpkgs
@@ -151,13 +148,6 @@ cp ../saved.nix flake.nix
 assert_contains "mise nix lock 2>&1" "Updated"
 first=$(hash_of dep)
 assert "jq -r .nodes.extra.locked.narHash flake.lock" "$first"
-
-# --override-input repeats, each time with its own pair.
-cp flake.lock saved.lock
-assert_succeed "mise nix lock --override-input dep 'path:$project/dep' --override-input extra 'path:$project/other'"
-assert "jq -r .nodes.dep.original.path flake.lock" "$project/dep"
-assert "jq -r .nodes.extra.original.path flake.lock" "$project/other"
-mv saved.lock flake.lock
 
 # flake.nix can be a link to another file of the project.
 cp flake.lock saved.lock

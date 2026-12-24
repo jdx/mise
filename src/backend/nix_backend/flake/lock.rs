@@ -18,8 +18,6 @@ pub struct LockRequest {
     /// `None` keeps every input that still matches its declaration. An empty
     /// list resolves all of them again, and names only those.
     pub update: Option<Vec<String>>,
-    /// Input paths, each with the reference to use instead of its declaration.
-    pub overrides: Vec<(String, String)>,
     pub mode: LockMode,
 }
 
@@ -66,9 +64,6 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     let mut locker = FlakeLocker::new(&declared, old.as_deref());
     if let Some(inputs) = &request.update {
         locker = locker.update_inputs(inputs);
-    }
-    for (input, reference) in &request.overrides {
-        locker = locker.override_input(input, reference);
     }
     let Some(outcome) = resolve(&locker, &source, request.mode).wrap_err_with(|| {
         format!(

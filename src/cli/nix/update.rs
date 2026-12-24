@@ -25,11 +25,6 @@ pub(super) struct Update {
     #[usage(long, value_name = "FLAKE")]
     flake: Option<String>,
 
-    /// Lock INPUT to the flake reference REF instead of the one flake.nix
-    /// declares. Name an input of an input as a/b. Can be repeated.
-    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
-    override_input: Vec<String>,
-
     /// Set by the root -n.
     #[usage(skip)]
     preview: bool,
@@ -47,7 +42,6 @@ impl Update {
         let request = LockRequest {
             reference: self.flake.unwrap_or_default(),
             update: Some(self.inputs),
-            overrides: super::lock::overrides(self.override_input),
             mode: if self.preview {
                 LockMode::Preview
             } else {

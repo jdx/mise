@@ -6363,10 +6363,7 @@ URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
 names in the flake registry. It uses HTTPS without credentials and, unless
 a proxy is configured, connects only to public hosts.
 """#
-        flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions." conflicts=--override-input
-        flag --override-input help="Lock INPUT to the flake reference REF instead of the one flake.nix declares. Name an input of an input as a/b. Can be repeated." {
-            arg "<INPUT> <REF>" var=#true var_min=2 var_max=2
-        }
+        flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions."
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local flake directory (defaults to the nearest flake)" required=#false
         example "mise nix lock" help="Lock the nearest flake"
@@ -6526,9 +6523,6 @@ on Linux or macOS, and a network connection for remote inputs.
 """#
         flag --flake help="Local flake directory (defaults to the nearest flake)" {
             arg <FLAKE>
-        }
-        flag --override-input help="Lock INPUT to the flake reference REF instead of the one flake.nix declares. Name an input of an input as a/b. Can be repeated." {
-            arg "<INPUT> <REF>" var=#true var_min=2 var_max=2
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[INPUTS]…" help="Inputs to update, or all without any. Name an input of an input as a/b." required=#false var=#true

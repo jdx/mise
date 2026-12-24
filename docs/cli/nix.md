@@ -24,10 +24,10 @@ own commands, pass --flake to mise exec, mise run or mise env.
 - [`mise nix build [FLAGS] [FLAKE]`](/cli/nix/build.html)
 - [`mise nix dev [FLAGS] [FLAKE] <-- COMMAND>…`](/cli/nix/dev.html)
 - [`mise nix eval [FLAGS] [FLAKE]`](/cli/nix/eval.html)
-- [`mise nix lock [--check] [--override-input <INPUT> <REF>] [FLAKE]`](/cli/nix/lock.html)
+- [`mise nix lock [--check] [FLAKE]`](/cli/nix/lock.html)
 - [`mise nix run [FLAGS] [FLAKE] [-- ARGS]…`](/cli/nix/run.html)
 - [`mise nix store <SUBCOMMAND>`](/cli/nix/store.html)
-- [`mise nix update [--flake <FLAKE>] [--override-input <INPUT> <REF>] [INPUTS]…`](/cli/nix/update.html)
+- [`mise nix update [--flake <FLAKE>] [INPUTS]…`](/cli/nix/update.html)
 
 <!-- generated reference navigation -->
 

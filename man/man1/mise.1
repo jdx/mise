@@ -9370,9 +9370,6 @@ a proxy is configured, connects only to public hosts.
 \fB\-\-check\fR
 Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions.
 .TP
-\fB\-\-override\-input\fR \fI<INPUT>\fR
-Lock INPUT to the flake reference REF instead of the one flake.nix declares. Name an input of an input as a/b. Can be repeated.
-.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -9631,9 +9628,6 @@ on Linux or macOS, and a network connection for remote inputs.
 .TP
 \fB\-\-flake\fR \fI<FLAKE>\fR
 Local flake directory (defaults to the nearest flake)
-.TP
-\fB\-\-override\-input\fR \fI<INPUT>\fR
-Lock INPUT to the flake reference REF instead of the one flake.nix declares. Name an input of an input as a/b. Can be repeated.
 .TP
 \fB\-h, \-\-help\fR
 Print help
