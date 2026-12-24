@@ -589,8 +589,9 @@ impl PIPXBackend {
     /// graph lock then rejects. Only that package is exempt: a dated release, or
     /// a dependency, keeps the cutoff, and an undated dependency stays held back.
     ///
-    /// Versions are listed from the tool's first entry, so an entry with another
-    /// registry has nothing that says its release is undated and keeps the cutoff.
+    /// The version list says nothing about any other index, so the tool keeps the
+    /// cutoff when it comes from one: another `registry_url` than the list was read
+    /// from, or a named index that `sources` pins it to.
     pub(super) async fn uv_exempt_undated_release(
         &self,
         config: &Arc<Config>,
@@ -610,11 +611,12 @@ impl PIPXBackend {
         };
         // Compare the indexes, as one can be written as more than one URL.
         let same_index = Self::registry_url_or_global(own.as_deref())
-            .and_then(|own| Ok(uv_index_url(&own)? == uv_index_url(&listed)?))
+            .and_then(|own| self.root_registry(tv, &own))
+            .and_then(|root| Ok(uv_index_url(&root)? == uv_index_url(&listed)?))
             .unwrap_or(false);
         if !same_index {
             debug!(
-                "not exempting {package} {} from the release-age cutoff: its registry is not the one versions are listed from",
+                "not exempting {package} {} from the release-age cutoff: it does not come from the registry versions are listed from",
                 tv.version
             );
             return vec![];
@@ -652,6 +654,26 @@ impl PIPXBackend {
             "--exclude-newer-package".into(),
             format!("{package}=false").into(),
         ]
+    }
+
+    /// The registry template the tool itself comes from: that of the named index
+    /// `sources` pins it to, else `registry`.
+    fn root_registry(&self, tv: &ToolVersion, registry: &str) -> Result<String> {
+        let tool_options = tv.request.options().literal();
+        let options = PipxOptions::new(&tool_options);
+        let sources = options.sources()?;
+        let Some((_, index)) = sources.get(&super::normalize_package_name(&self.tool_name()))
+        else {
+            return Ok(registry.to_string());
+        };
+        let url = options
+            .indexes()?
+            .iter()
+            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
+            .and_then(|table| table.get("url").and_then(toml::Value::as_str))
+            .ok_or_else(|| eyre!("index {index} is not defined"))?
+            .to_string();
+        Ok(format!("{}/{{}}/", url.trim_end_matches('/')))
     }
 
     /// The installed interpreter a tool's `python` option selects when none was bound
@@ -768,20 +790,7 @@ impl PIPXBackend {
         let sources = PipxOptions::new(&tv.request.options().literal()).sources()?;
         // A tool pinned to its own index is looked up there: its name must never
         // reach the registry, which may not host it at all.
-        let root_registry = match sources.get(&super::normalize_package_name(&self.tool_name())) {
-            Some((_, index)) => {
-                let tool_options = tv.request.options().literal();
-                let url = PipxOptions::new(&tool_options)
-                    .indexes()?
-                    .iter()
-                    .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
-                    .and_then(|table| table.get("url").and_then(toml::Value::as_str))
-                    .ok_or_else(|| eyre!("index {index} is not defined"))?
-                    .to_string();
-                format!("{}/{{}}/", url.trim_end_matches('/'))
-            }
-            None => registry.clone(),
-        };
+        let root_registry = self.root_registry(tv, &registry)?;
         let root_pinned = root_registry != registry;
         let root_package = if root_pinned {
             super::normalize_package_name(&self.tool_name())
