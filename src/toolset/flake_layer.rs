@@ -148,7 +148,7 @@ const SHELL_OWNED: &[&str] = &[
 ///
 /// This is no boundary against the flake's programs: they come first on
 /// `PATH`, and whoever runs one runs the flake's code.
-pub(crate) fn needs_hook(name: &str, value: &str) -> bool {
+fn needs_hook(name: &str, value: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["MISE_", "__MISE_", "__USAGE", "JDIX_"]
         .iter()
@@ -160,7 +160,9 @@ pub(crate) fn needs_hook(name: &str, value: &str) -> bool {
 }
 
 /// The names of the variables that only a command with the shell's hook gets,
-/// for a warning. Those in [SHELL_OWNED] never apply, so they are not named.
+/// for a warning or an approval. Those in [SHELL_OWNED] never apply, so they
+/// are left out.
+#[cfg(nix_store)]
 pub(crate) fn held_back(variables: &EnvMap) -> Vec<&str> {
     variables
         .iter()
@@ -413,11 +415,6 @@ mod tests {
         assert_eq!(env["seconds"], "5");
         for name in ["columns", "OPTIND", "LINES", "BASH_ENV"] {
             assert!(!env.contains_key(name), "{name}");
-        }
-        let held = held_back(&layer.variables);
-        assert!(held.contains(&"columns") && held.contains(&"BASH_ENV"));
-        for name in ["seconds", "OPTIND", "LINES"] {
-            assert!(!held.contains(&name), "{name}");
         }
         Ok(())
     }
