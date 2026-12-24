@@ -66,7 +66,7 @@ cd ../large || exit
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 {
   echo '{ outputs = { self }: let unused = ['
-  yes '((((((((1))))))))' | head -n 65536
+  printf '((((((((1)))))))) %.0s' {1..65536}
   echo ']; in { }; }'
 } >flake.nix
 assert_fail_contains "mise nix eval" "Retry with --large-eval"
