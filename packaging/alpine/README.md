@@ -34,5 +34,5 @@ and store it in the `ALPINE_GITLAB_TOKEN` secret. The workflow uses it to open
 the merge request.
 
 When the `ALPINE_GITLAB_SSH_KEY` secret is set, the workflow pushes the branch
-to `jdxcode/aports` over SSH with that key instead of over HTTPS with the
+to `jdx/aports` over SSH with that key instead of over HTTPS with the
 token.
