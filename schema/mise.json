@@ -14486,6 +14486,10 @@
           "type": "boolean",
           "description": "Append a worktree-specific suffix to an explicit namespace when the project root is a linked git worktree.",
           "default": true
+        },
+        "label": {
+          "type": "string",
+          "description": "Project component of this project's proxy hostnames, shared with other projects that set the same label, so their daemons are served as one project. Daemon IDs still use the namespace. Needs pitchfork 2.41.0 or later."
         }
       }
     },

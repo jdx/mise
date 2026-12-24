@@ -1298,6 +1298,7 @@ full = ["default", "worker"]
 [daemons_settings]
 namespace = "my-app"
 namespace_per_worktree = true
+label = "my-system"
 `,
   doctor: toml`
 [doctor.checks.openssl]

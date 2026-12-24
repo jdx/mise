@@ -49,7 +49,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 - [`oci`](https://mise.jdx.dev/configuration/reference/oci.md): configuration for `mise oci build` (16 keys). Guide: [OCI images](https://mise.jdx.dev/dev-tools/mise-oci.html)
 - [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (39 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
 - [`daemon_groups`](https://mise.jdx.dev/configuration/reference/daemon_groups.md): Named groups of project daemons. Members are daemon names or other group names declared in the same project. (2 keys). Guide: [Daemon groups](https://mise.jdx.dev/daemons.html#groups)
-- [`daemons_settings`](https://mise.jdx.dev/configuration/reference/daemons_settings.md): Project-wide daemon options. (2 keys). Guide: [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.html#namespaces)
+- [`daemons_settings`](https://mise.jdx.dev/configuration/reference/daemons_settings.md): Project-wide daemon options. (3 keys). Guide: [Ports, URLs, and worktrees](https://mise.jdx.dev/daemons/worktrees.html#namespaces)
 - [`daemon_providers`](https://mise.jdx.dev/configuration/reference/daemon_providers.md): Shared servers owned by the user. Only allowed in global configuration. (16 keys). Guide: [Share daemons across projects](https://mise.jdx.dev/daemons/sharing.html)
 
 ## Machine setup

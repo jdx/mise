@@ -332,6 +332,7 @@ export const values: Record<string, string> = {
     '{ "org.opencontainers.image.source" = "https://github.com/my-org/my-app" }',
   "oci.labels.<key>": '"https://github.com/my-org/my-app"',
   "daemon_groups.<name>.daemons": '["postgres", "redis"]',
+  "daemons_settings.label": '"my-system"',
   "daemons_settings.namespace": '"my-app"',
   "daemons_settings.namespace_per_worktree": "false",
   "daemons.<name>.init": '"createdb app || true"',

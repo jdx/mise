@@ -458,8 +458,8 @@ A daemon gets a hostname when it has a `port` and has not set `proxy = false`:
 ```
 
 The daemon component is the daemon's name. The project component is the
-`[daemons_settings] namespace` when set, otherwise the primary checkout's
-directory name (see [Choose hostname labels](#choose-hostname-labels)). A
+[`[daemons_settings] label`](#share-a-label-between-projects) or `namespace` when
+set, otherwise the primary checkout's directory name (see [Choose hostname labels](#choose-hostname-labels)). A
 linked worktree adds a component of its own. A project with `namespace = "shop"`
 checked out at `~/src/shop` serves its `api` daemon at
 `https://api.shop.localhost`, and a linked worktree at `~/src/shop-pr-42`
@@ -488,6 +488,38 @@ A daemon without a `port`, or with `proxy = false`, gets no hostname and no
 `<NAME>_URL` of this kind. `mise daemons urls` still lists it, without a URL,
 and shows its port when it has one. A daemon can declare the URL it answers on
 instead, as described in [Declare a URL](#declare-a-url).
+
+### Share a label between projects
+
+A system split over several repositories can serve its daemons under one name,
+such as `api.billing.localhost` and `web.billing.localhost`. Set the same
+`label` in each project:
+
+```toml
+# billing-api/mise.toml; billing-web sets namespace = "billing-web"
+[daemons_settings]
+namespace = "billing-api" # daemon IDs: billing-api/api
+label = "billing"         # hostname: api.billing.localhost
+```
+
+`label` replaces only the project component of the hostname and `<NAME>_URL`.
+Daemon IDs still use the namespace, so give the projects different namespaces or
+leave `namespace` unset. This needs pitchfork 2.41.0 or later.
+
+mise registers the project with `pitchfork config add --label billing --shared`.
+Every project under the label has to share it, so set `label` in each rather than
+registering one by hand. Start a project's daemons once after you add or change
+its label to register it.
+
+The projects share one set of hostnames. If two daemons take the same daemon
+component, from their names or their `proxy` keys, pitchfork routes neither.
+mise reads one project at a time, so it still prints the URL; `pitchfork proxy
+status` lists the conflict. Set a different `proxy` label on one of them. If any
+project sets [`primary_label`](#choose-hostname-labels), set the same one in all
+of them, or the URLs mise prints for some of them do not route.
+
+Projects that inherit one namespace from a parent config have one label: set
+`label` beside that `namespace`.
 
 ### Per-daemon proxy settings
 
@@ -584,11 +616,12 @@ templates but exports no `<NAME>_URL`, and mise warns. `url` needs pitchfork
 
 ### Choose hostname labels
 
-The project label is the `[daemons_settings] namespace` without its worktree
-suffix, or the primary checkout's directory name if you set none. A namespace
-read from a pitchfork file is not used. mise passes the project label to
-pitchfork when it registers the project. If the installed pitchfork cannot take
-a label, set `namespace` explicitly, or the URLs mise prints do not route.
+The project label is `[daemons_settings] label` if set, otherwise the
+`namespace` without its worktree suffix, otherwise the primary checkout's
+directory name. A namespace read from a pitchfork file is not used. mise passes
+the project label to pitchfork when it registers the project. If the installed
+pitchfork cannot take a label, set `namespace` explicitly and leave `label`
+unset, or the URLs mise prints do not route.
 
 The worktree label is the linked worktree's directory name. To choose it
 yourself, set `worktree_label` in a pitchfork config file inside that worktree,

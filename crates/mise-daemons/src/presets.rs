@@ -1475,6 +1475,7 @@ mod tests {
         super::super::urls::RootLabels {
             project: Some("shop".into()),
             worktree: Some("main".into()),
+            ..Default::default()
         }
     }
 

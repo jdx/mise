@@ -40,6 +40,9 @@ pub struct RootLabels {
     /// primary checkout has none, and its daemons sit directly under the
     /// project label.
     pub worktree: Option<String>,
+    /// The project label comes from `[daemons_settings] label`, which other
+    /// projects may serve under too.
+    pub shared: bool,
 }
 
 impl RootLabels {
@@ -617,8 +620,9 @@ pub fn label_inputs(root: &Path) -> Vec<(PathBuf, &'static str)> {
 /// The hostname components for a project root, derived the way pitchfork
 /// derives them so the two always name the same host.
 ///
-/// The project label is the explicit `[daemons_settings] namespace` before any
-/// per-worktree suffix, otherwise the repository's directory name. The
+/// The project label is `[daemons_settings] label`, otherwise the explicit
+/// `namespace` before any per-worktree suffix, otherwise the repository's
+/// directory name. The
 /// worktree label is present only in a linked worktree; in the primary checkout
 /// a daemon sits directly under the project, as `api.shop.localhost`.
 ///
@@ -651,7 +655,13 @@ fn namespace_reaches_siblings<'a>(
 pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let checkout = mise_util::git::checkout_of(&root);
-    let project = match settings.namespace.as_deref() {
+    let shared = settings.label.as_deref();
+    if let Some(label) = shared {
+        validate_label("[daemons_settings] label", label)?;
+    }
+    // What a checkout's siblings inherit, and so name their hostnames after.
+    let explicit = shared.or(settings.namespace.as_deref());
+    let project = match explicit {
         Some(explicit) => sanitize_label(explicit),
         // Not the hashed default namespace: that is derived from the root path,
         // so every checkout would produce a different project label and the
@@ -695,16 +705,18 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
     // them. Each runs in its own process, so no load ever sees the pair and
     // the usual collision warning cannot fire; say it here, where the shape is
     // visible, rather than leave two daemons racing for one route in silence.
-    if let Some(checkout_dir) = namespace_reaches_siblings(
-        &root,
-        &checkout,
-        worktree.as_deref(),
-        settings.namespace.as_deref(),
-    ) {
+    if let Some(checkout_dir) =
+        namespace_reaches_siblings(&root, &checkout, worktree.as_deref(), explicit)
+    {
         warn_once!(
-            "[daemons] {} is a worktree of a repository with no main checkout, so its hostnames carry no worktree component and every sibling worktree inheriting namespace {} resolves to the same one, which pitchfork cannot route. Give each checkout its own [daemons_settings] namespace in a gitignored mise.local.toml.",
+            "[daemons] {} is a worktree of a repository with no main checkout, so its hostnames carry no worktree component and every sibling worktree inheriting {} resolves to the same one, which pitchfork cannot route. Give each checkout its own [daemons_settings] {} in a gitignored mise.local.toml.",
             checkout_dir.display(),
-            settings.namespace.as_deref().unwrap_or_default()
+            explicit.unwrap_or_default(),
+            if shared.is_some() {
+                "label"
+            } else {
+                "namespace"
+            }
         );
     }
     // Added after the warning above, which is about linked worktrees only.
@@ -717,7 +729,11 @@ pub fn labels(root: &Path, settings: &DaemonSettings) -> Result<RootLabels> {
         };
         label
     };
-    Ok(RootLabels { project, worktree })
+    Ok(RootLabels {
+        project,
+        worktree,
+        shared: shared.is_some(),
+    })
 }
 
 /// What a daemon's `proxy` declaration resolved to.
@@ -910,6 +926,7 @@ mod tests {
         DaemonSettings {
             namespace: namespace.map(str::to_string),
             namespace_per_worktree: None,
+            ..Default::default()
         }
     }
 
@@ -989,6 +1006,7 @@ mod tests {
         let labels = RootLabels {
             project: Some("shop".into()),
             worktree: Some("feature".into()),
+            ..Default::default()
         };
         let settings = ProxySettings::default();
         assert_eq!(
@@ -1112,6 +1130,7 @@ mod tests {
         let labels = RootLabels {
             project: Some("shop".into()),
             worktree: None,
+            ..Default::default()
         };
         let parse = |text: &str| -> Result<(Option<String>, toml::Table)> {
             let mut table: toml::Table = toml::from_str(text)?;
@@ -1177,6 +1196,7 @@ mod tests {
             let labels = RootLabels {
                 project: Some("shop".into()),
                 worktree: None,
+                ..Default::default()
             };
             apply("api", &mut table, &labels, "localhost").map(|_| table)
         };
@@ -1216,6 +1236,7 @@ mod tests {
         let labels = RootLabels {
             project: Some("a".repeat(MAX_LABEL_LEN)),
             worktree: Some("b".repeat(MAX_LABEL_LEN)),
+            ..Default::default()
         };
         let mut table: toml::Table = toml::from_str("port = 3000").unwrap();
         let long = "c".repeat(MAX_LABEL_LEN);
