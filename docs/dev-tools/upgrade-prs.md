@@ -707,7 +707,8 @@ token, the workflow rejects any other base branch. The default generated
 workflow also checks that the head branch starts with `mise/upgrade-` (or your
 configured `branch_prefix`), so a single-PR pull request on `mise/upgrade`
 requires the `--task` workflow (which matches `mise/upgrade` exactly) or a
-local rerun with the original flags (or `--pr-rebase`).
+local rerun with the original flags. To rebase locally, keep those flags and add
+`--pr-rebase <number>`, for example `mise upgrade --bump --pr --pr-rebase 123`.
 
 Before planning anything, mise verifies that the pull request is open, on a
 branch of this repository, opened by mise, with the box ticked in a comment by
