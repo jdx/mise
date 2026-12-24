@@ -472,17 +472,3 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 debug = 1
-
-# Test only: jdix main. Replaced by the 1.5.0 release.
-[patch.crates-io]
-jdix-brew = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-conda = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-core = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-env = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-index = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-lib = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-nix-build = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-nix-eval = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-nix-runtime = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-relocate = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
-jdix-store = { git = "https://github.com/jdx/jdix", rev = "4c85a4225ebc223a348b570ad3e702faa83d2505" }
