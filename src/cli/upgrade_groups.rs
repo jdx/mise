@@ -63,8 +63,10 @@ pub(super) struct Declared {
 impl Declared {
     /// What a project without an `[upgrade_prs]` table declares.
     pub(super) fn nothing(config: &Config) -> Result<Self> {
-        let root = match &config.project_root {
-            Some(root) => root.clone(),
+        // The project's own config can be in a directory of it, `.config/mise`.
+        let mut paths = config.config_files.values().map(|cf| cf.get_path());
+        let root = match paths.find(|path| !crate::config::is_global_config(path)) {
+            Some(path) => spelled_project(path),
             None => std::env::current_dir()?,
         };
         Ok(Self {
@@ -109,14 +111,20 @@ impl Declared {
                 minimum_release_age: (!found.release_age).then(|| "0s".to_string()),
                 ..Default::default()
             };
-            // A provider's name can have a slash, which a group's cannot.
-            let name = branch_part(&found.provider);
-            if self.config.groups.contains_key(&name) {
-                bail!(
-                    "the {} provider needs a group in [upgrade_prs]: mise's own groups already have one named {name}",
+            // A provider named like a key of a group, such as `tools`, cannot
+            // be written in one.
+            let written = serde_json::to_value(&group)?;
+            if !serde_json::from_value::<UpgradePrGroup>(written)
+                .is_ok_and(|group| group.providers.contains_key(&found.provider))
+            {
+                warn!(
+                    "the {} provider is not updated: `{0}` is a key of [upgrade_prs] groups, so rename [deps.{0}]",
                     found.provider
                 );
+                continue;
             }
+            // A provider's name can have a slash, which a group's cannot.
+            let name = branch_key(&found.provider);
             self.config.groups.insert(name, group);
         }
         Ok(self)

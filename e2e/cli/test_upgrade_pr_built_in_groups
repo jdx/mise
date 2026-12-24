@@ -17,8 +17,14 @@ dummy = "1.0.0"
 [deps.mix.upgrade]
 files = ["mix.lock"]
 run = "true"
+
+# A group cannot take one named like a key of its own, so it is left out.
+[deps.tools.upgrade]
+files = ["tools.lock"]
+run = "true"
 TOML
 echo start >mix.lock
+echo start >tools.lock
 cat >bin/cargo <<'SH'
 #!/bin/sh
 case "$*" in
@@ -73,6 +79,7 @@ mise/upgrade-cargo serde
 mise/upgrade-cargo--cargo/itoa itoa@1
 mise/upgrade-go *
 mise/upgrade-mix *"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
 assert_contains "mise upgrade --pr --dry-run 2>&1" 'run `mise use arbitre`'
 assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
 
@@ -96,6 +103,13 @@ mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/c
 # From a subdirectory, it is still the project's groups that run.
 mkdir sub
 assert_contains "cd sub && mise upgrade --pr --dry-run --group tools" "mise/upgrade-tools"
+
+# Nor does it matter where in the project its config is.
+mkdir -p .config/mise
+mv mise.toml .config/mise/config.toml
+assert_contains "$plan" "mise/upgrade-tools dummy
+mise/upgrade-cargo serde"
+mv .config/mise/config.toml mise.toml
 
 # [upgrade_prs] without groups sets what they share.
 cat >>mise.toml <<'TOML'

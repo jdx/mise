@@ -533,7 +533,10 @@ mod tests {
         let moves = |text: &str| image(text, 0).unwrap().reference.moves();
         assert!(moves("python:3.12"));
         assert!(moves("debian:bookworm-20260101"));
-        assert!(moves(&format!("ghcr.io/org/app:v1@sha256:{}", "a".repeat(64))));
+        assert!(moves(&format!(
+            "ghcr.io/org/app:v1@sha256:{}",
+            "a".repeat(64)
+        )));
         assert!(!moves("alpine:edge"));
         assert!(!moves("postgres"));
         assert!(!moves("ghcr.io/org/app:1.2"));
