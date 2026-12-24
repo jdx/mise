@@ -524,6 +524,13 @@ fn locked_provenance_satisfies(
     required.is_none_or(|required| locked == Some(required))
 }
 
+/// Whether an entry `mise lock` wrote without provenance means that `asset` has none. The build of
+/// a workflow artifact can attest the file inside it, whose digest `mise lock` does not know
+/// without downloading it, so the install looks for that itself.
+fn lock_looks_for_provenance(asset: &ReleaseAsset) -> bool {
+    !workflow::is_artifact_url(&asset.url)
+}
+
 /// Fail `mise lock` when verification settled on anything other than the
 /// required provenance (SLSA, or nothing at all).
 fn ensure_required_provenance(
@@ -3014,7 +3021,11 @@ impl UnifiedGitBackend {
             // Still check that the recorded provenance type's setting is enabled —
             // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if !force_verify && locked_provenance.is_none() && lockfile_vouches {
+        } else if !force_verify
+            && locked_provenance.is_none()
+            && lockfile_vouches
+            && lock_looks_for_provenance(asset)
+        {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -3137,6 +3148,7 @@ impl UnifiedGitBackend {
         } else if !Settings::get().force_provenance_verify()
             && expected_provenance.is_none()
             && lockfile_vouches
+            && lock_looks_for_provenance(asset)
         {
             debug!(
                 "skipping provenance detection for additional asset {} \

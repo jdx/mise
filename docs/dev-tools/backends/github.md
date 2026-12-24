@@ -824,7 +824,9 @@ installed, so `format = "zip"` always unpacks the zip itself.
 
 The download is checked against the digest GitHub records for the artifact.
 [Artifact attestations](#github-attestations) are checked when the build has
-them, for the artifact and for the one file inside it.
+them, for the artifact and for the one file inside it. `mise lock` does not
+download the artifact to look inside, so an install checks this even when
+`mise.lock` records no attestation.
 
 ## GitHub Enterprise Server {#self-hosted-github}
 

@@ -4,7 +4,7 @@
 # Served from a local stand-in for the GitHub API, which like GitHub serves the
 # artifacts themselves only with a token.
 
-export RERUN="$PWD/rerun"
+export RERUN="$PWD/rerun" NO_RUNS="$PWD/no-runs" TAMPERED="$PWD/tampered"
 start_http_server --handler - <<'PY'
 import hashlib
 import http.server
@@ -97,7 +97,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0].removeprefix("/api/v3/repos/acme/tool")
         parts = path.strip("/").split("/")
-        if path == "":
+        if os.path.exists(os.environ["NO_RUNS"]) and parts[:2] != ["actions", "artifacts"]:
+            self.reply({"message": "Not Found"}, 404)
+        elif path == "":
             self.reply({"default_branch": "main"})
         elif path == "/actions/workflows/build.yml/runs":
             # A busy repository: the first page is all pull requests.
@@ -130,7 +132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif int(parts[2]) in EXPIRED:
                 self.reply({"message": "Artifact has expired"}, 410)
             else:
-                self.reply(IDS[int(parts[2])][2])
+                tampered = os.path.exists(os.environ["TAMPERED"])
+                self.reply(IDS[int(parts[2])][2] + (b"tampered" if tampered else b""))
         else:
             self.reply({"message": "Not Found"}, 404)
 PY
@@ -172,9 +175,17 @@ assert "mise x -- tool" "tool three"
 # The lockfile pins the artifact, and installs it again.
 assert_contains "cat mise.lock" "/actions/artifacts/4/zip#tool-1.2-three-linux-x64"
 assert_contains "cat mise.lock" 'workflow = "build.yml"'
+# Nothing but the artifact is asked for, and it has to be the same one. The
+# download cache would serve the right one by its checksum.
 mise uninstall github:acme/tool@3-3333333
+touch no-runs tampered
+export MISE_DOWNLOAD_CACHE=0
+assert_fail_contains "mise install --locked" "hecksum mismatch"
+rm tampered
 mise install --locked
+unset MISE_DOWNLOAD_CACHE
 assert "mise x -- tool" "tool three"
+rm no-runs
 
 # An artifact that is the archive itself, picked by a pattern.
 : >mise.lock
