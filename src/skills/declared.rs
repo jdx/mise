@@ -17,6 +17,7 @@ mod add;
 mod frontmatter;
 mod git;
 mod group;
+mod node_modules;
 mod patch;
 
 pub use add::{AddRequest, add_declared};
@@ -84,7 +85,7 @@ pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
 
-/// What a `path:` skill shows where a fetched one shows its commit.
+/// What a skill linked where it is shows where a fetched one shows its commit.
 const LOCAL_VERSION: &str = "local";
 
 /// One entry of `[skills]`, by the name it is linked under.
@@ -167,8 +168,8 @@ struct Fetched {
 
 impl Declaration {
     fn new(config: &Config, path: &Path, name: String, decl: SkillDecl) -> Self {
-        // a `path:` skill is linked where it is, with nothing to pin
-        let lockfile = (decl.local_dir().is_none() && Settings::get().lockfile_enabled())
+        // a local skill is linked where it is, with nothing to pin
+        let lockfile = (!decl.is_local() && Settings::get().lockfile_enabled())
             .then(|| {
                 lockfile::lockfile_path_for_tool_source(
                     config,
@@ -264,13 +265,26 @@ impl Declaration {
     /// Whether mise fetches the skill, which is what there is to lock and
     /// upgrade.
     fn is_remote(&self) -> bool {
-        self.decl.local_dir().is_none()
+        !self.decl.is_local()
+    }
+
+    /// The directory to link for a skill that is not [remote](Self::is_remote),
+    /// or why there is none.
+    fn local_skill(&self) -> std::result::Result<PathBuf, String> {
+        let dir = match self.local_dir() {
+            Some(dir) => dir,
+            None => self.packaged_dir()?,
+        };
+        match local_problem(&dir) {
+            None => Ok(dir),
+            Some(why) => Err(why),
+        }
     }
 
     /// Whether the skill is declared on its own, neither a group nor one of a
     /// group's skills, so that it takes its name from the project's groups.
     fn is_standalone(&self) -> bool {
-        self.member.is_none() && !self.is_group()
+        self.member.is_none() && !self.is_group() && !self.is_package_group()
     }
 
     /// Why safe mode keeps `mise lock` from fetching this skill, which it
@@ -396,7 +410,7 @@ impl Declaration {
     /// without asking.
     fn resolved(&self) -> Option<Pin> {
         if let Some(member) = &self.member {
-            return Some(member.pin.clone());
+            return member.pin.clone();
         }
         if let Some(git_ref) = &self.decl.git_ref
             && github::is_full_commit_sha(git_ref)
@@ -418,7 +432,7 @@ impl Declaration {
             .settled
             .as_ref()
             .map(|listed| &listed.pin)
-            .or(self.member.as_ref().map(|m| &m.pin))
+            .or(self.member.as_ref().and_then(|m| m.pin.as_ref()))
         {
             return Some(pin.clone());
         }
@@ -1235,21 +1249,26 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
     let mut skills = DeclaredSkills::default();
     for declaration in declarations(config, scope)? {
         let dirs = declaration.link_dirs(config);
-        if let Some(dir) = declaration.local_dir() {
-            match local_problem(&dir) {
-                None => skills.found.push(Skill {
+        if !declaration.is_remote() {
+            // as below, an entry whose skills are known is only them
+            if declaration.package_members().is_some() {
+                continue;
+            }
+            let version = declaration.package_version();
+            match declaration.local_skill() {
+                Ok(path) => skills.found.push(Skill {
                     name: declaration.name,
                     tool: declaration.decl.source,
-                    version: LOCAL_VERSION.to_string(),
-                    path: dir,
+                    version: version.unwrap_or_else(|| LOCAL_VERSION.to_string()),
+                    path,
                     local: true,
                     dirs,
                     excluded: vec![],
                 }),
-                Some(why) => skills.missing.push(MissingSkill {
+                Err(why) => skills.missing.push(MissingSkill {
                     name: declaration.name,
                     tool: declaration.decl.source,
-                    version: LOCAL_VERSION.to_string(),
+                    version: version.unwrap_or_default(),
                     why,
                     from_config: true,
                 }),
@@ -1461,16 +1480,29 @@ fn local_problem(dir: &Path) -> Option<String> {
 }
 
 /// The `path:` skills with nothing to link, each reported. They fail an install
-/// as a skill that cannot be fetched does.
+/// as a skill that cannot be fetched does. One of a `node_modules:` source does
+/// not: what is in there is up to the package manager, which often runs after
+/// mise has installed it.
 fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
     let mut absent = vec![];
     for declaration in declarations {
-        if let Some(why) = declaration.local_dir().and_then(|dir| local_problem(&dir)) {
-            warn!(
-                "could not use skill {} from {}: {why}",
-                declaration.name, declaration.decl.source
-            );
+        if declaration.is_remote() || declaration.package_members().is_some() {
+            continue;
+        }
+        let Err(why) = declaration.local_skill() else {
+            continue;
+        };
+        let problem = format!(
+            "could not use skill {} from {}: {why}",
+            declaration.name, declaration.decl.source
+        );
+        if declaration.decl.node_package().is_none() {
+            warn!("{problem}");
             absent.push(declaration.name.clone());
+        } else if declaration.package_dir().is_some() {
+            warn!("{problem}");
+        } else {
+            debug!("{problem}");
         }
     }
     absent

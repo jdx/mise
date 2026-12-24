@@ -28,8 +28,9 @@ use crate::{file, github, hash, packslip};
 pub(super) struct Member {
     /// The label of the group's entry.
     pub(super) group: String,
-    /// The commit the whole group stands at.
-    pub(super) pin: Pin,
+    /// The commit the whole group stands at, which a group of an npm package
+    /// has none of.
+    pub(super) pin: Option<Pin>,
 }
 
 /// A group's skills at a commit it has just been listed at.
@@ -155,7 +156,7 @@ fn recorded_members(record: &str) -> Option<Vec<String>> {
 
 /// The `[skills]` entry a skill of the group would have on its own, or `None`
 /// for a name that cannot be linked.
-fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
+pub(super) fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
     let path = match dir {
         ROOT_PATH => name.to_string(),
         _ => format!("{dir}/{name}"),
@@ -171,11 +172,14 @@ fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
 }
 
 impl Declaration {
-    /// The directory a group's entry names, or `None` for one skill.
+    /// The directory of the repository a group's entry names, or `None` for one
+    /// skill. A group of an [npm package](Self::is_package_group) is not one of
+    /// these, as it has no commit to list, pin or move.
     pub(super) fn group_dir(&self) -> Option<String> {
         self.decl
             .path
             .as_deref()
+            .filter(|_| self.is_remote())
             .and_then(group_dir)
             .map(str::to_string)
     }
@@ -276,7 +280,7 @@ impl Declaration {
         };
         member.member = Some(Member {
             group: self.name.clone(),
-            pin: pin.clone(),
+            pin: Some(pin.clone()),
         });
         Some(member)
     }
@@ -296,7 +300,7 @@ pub(super) fn expand(
     let project = |path: &Path| by_project.then(|| config_root(path));
     let own: HashSet<(String, Option<PathBuf>)> = declarations
         .iter()
-        .filter(|d| d.member.is_none() && !d.is_group())
+        .filter(|d| d.is_standalone())
         .map(|d| (d.name.clone(), project(&d.config)))
         .collect();
     let mut taken: HashSet<(String, Option<PathBuf>)> = HashSet::new();
@@ -308,10 +312,11 @@ pub(super) fn expand(
         if declaration.member.is_some() {
             continue;
         }
-        let members = declaration
-            .is_group()
-            .then(|| declaration.members())
-            .flatten();
+        let members = if declaration.is_group() {
+            declaration.members().map(|(pin, names)| (Some(pin), names))
+        } else {
+            declaration.package_members().map(|names| (None, names))
+        };
         let Some((pin, names)) = members else {
             expanded.push(declaration);
             continue;
@@ -335,7 +340,10 @@ pub(super) fn expand(
             // not strict, only lock entries are being weighed, and either
             // group of a clashing file may hold one
             if taken.insert(key) || clash.is_some() {
-                found.extend(declaration.member(config, name, &pin));
+                found.extend(match &pin {
+                    Some(pin) => declaration.member(config, name, pin),
+                    None => declaration.package_member(config, name),
+                });
             }
         }
         expanded.push(declaration);

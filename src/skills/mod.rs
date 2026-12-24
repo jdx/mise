@@ -26,15 +26,16 @@ pub use declared::{
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
 /// `version` are the exact version that is active here; for one `[skills]`
-/// declares, its source and commit, or `local` for a `path:` source.
+/// declares, its source and commit, or for one linked where it is, the version
+/// of its npm package or `local`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Skill {
     pub name: String,
     pub tool: String,
     pub version: String,
     pub path: PathBuf,
-    /// Declared with a `path:` source, so `path` is wherever the config says
-    /// and not under one of [`link_roots`].
+    /// Declared with a `path:` or `node_modules:` source, so `path` is wherever
+    /// that leads and not under one of [`link_roots`].
     #[serde(skip)]
     pub local: bool,
     /// The directories `[skills]` limits the skill to, under the same root as
@@ -54,6 +55,7 @@ pub struct Skill {
 pub struct MissingSkill {
     pub name: String,
     pub tool: String,
+    /// Empty where there is none to name.
     pub version: String,
     /// Why it is not there.
     pub why: String,
@@ -64,11 +66,11 @@ pub struct MissingSkill {
 impl std::fmt::Display for MissingSkill {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.from_config {
-            return write!(
-                f,
-                "skill {} from {}@{} is not installed: {}",
-                self.name, self.tool, self.version, self.why
-            );
+            write!(f, "skill {} from {}", self.name, self.tool)?;
+            if !self.version.is_empty() {
+                write!(f, "@{}", self.version)?;
+            }
+            return write!(f, " is not installed: {}", self.why);
         }
         write!(
             f,
@@ -128,8 +130,8 @@ struct SyncState {
     /// if it points into mise's installs.
     #[serde(default)]
     links: BTreeMap<String, String>,
-    /// The names in `links` made for a `path:` source, whose targets are
-    /// outside [`link_roots`].
+    /// The names in `links` made for a [local](Skill::local) skill, whose
+    /// targets are outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
 }
@@ -807,7 +809,7 @@ pub fn sync_skills(
     }
     // Mise's own link: recorded under this name, still a link, still
     // pointing exactly where mise pointed it, and that is inside installs or
-    // recorded as made for a `path:` source.
+    // recorded as made for a local skill.
     let ours = |name: &str, link: &Path| {
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
