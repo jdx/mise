@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
 use crate::args::ToolArg;
-use crate::cli::upgrade_pr::links;
+use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
 use crate::toolset::{Toolset, ToolsetBuilder};
 
@@ -200,16 +200,12 @@ async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
 /// the project's hooks and leaves its lockfiles and linked skills as they are.
 fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<()> {
     let monorepo_root = config.monorepo_lockfile_root();
-    let lockfiles = config
-        .config_files
-        .keys()
+    let lockfiles = config.config_files.keys();
+    let lockfiles = lockfiles
         .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
-        .unique()
-        .map(|path| {
-            let contents = path.is_file().then(|| std::fs::read(&path)).transpose()?;
-            Ok((path, contents))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
+    let sidecars = sidecar_dirs(&lockfiles);
+    let saved = SavedFiles::read(lockfiles, sidecars)?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.args(["--no-hooks", "install"])
         .args(tools)
@@ -222,14 +218,7 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     // One that fails is reported there, and is missing afterwards.
     let status = cmd.status().wrap_err("running mise install");
     // The lockfile chooses the version, and the install can add to it.
-    for (path, before) in lockfiles {
-        let now = path.is_file().then(|| std::fs::read(&path)).transpose()?;
-        match before {
-            before if before == now => {}
-            Some(before) => std::fs::write(&path, before)?,
-            None => std::fs::remove_file(&path)?,
-        }
-    }
+    saved.restore()?;
     debug!("mise install: {}", status?);
     Ok(())
 }

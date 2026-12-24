@@ -316,7 +316,7 @@ struct Candidates {
 /// The dependency graph sidecar directories of the lockfiles among `paths`.
 /// One reached through a symlink, which can lead out of the checkout, is left
 /// out: mise writes no graphs there, so there is nothing to commit or restore.
-fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+pub(super) fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
         .filter(|p| {
@@ -1785,7 +1785,7 @@ fn read_dir_links(entries: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, PathB
 }
 
 /// Files and directories as they were, to compare with and put back afterwards.
-struct SavedFiles {
+pub(super) struct SavedFiles {
     files: Vec<SavedFile>,
     /// Each directory's files, or none when the directory was not there.
     dirs: Vec<(PathBuf, Option<SavedDir>)>,
@@ -1831,7 +1831,7 @@ fn read_dir_files(dir: &Path) -> Result<Option<DirFiles>> {
 }
 
 impl SavedFiles {
-    fn read(
+    pub(super) fn read(
         files: impl IntoIterator<Item = PathBuf>,
         dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
@@ -1945,7 +1945,7 @@ impl SavedFiles {
     }
 
     /// Puts every file back, and returns what could not be.
-    fn restore(&self) -> Result<()> {
+    pub(super) fn restore(&self) -> Result<()> {
         let mut failures = vec![];
         // `link` says whether the path was a symlink. One that has become a
         // symlink is removed rather than written through, so its target is
