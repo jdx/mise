@@ -574,7 +574,7 @@ platforms.macos-arm64.bin_path = "Payload"
 ```
 
 With `http` and `s3`, an app's `Contents/MacOS` is put on `PATH` only when
-`bin_path` is not set, no directory is named `bin` at the top or one level down,
+`bin_path` is not set, nothing is named `bin` at the top or one level down,
 and no file at the top is executable. Set `bin_path` otherwise.
 
 As with other archives, [`extract_max_ratio`](/configuration/settings.html#extract_max_ratio)

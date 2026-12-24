@@ -1764,6 +1764,8 @@ fn test_extract_archive_refuses_macos_packages_it_cannot_unpack() {
 
 #[test]
 fn test_tree_extract_limit_counts_files_outside_the_skipped_entries() {
+    // Another test turns the limit off for a moment.
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("tool.dmg");
     fs::write(&archive, b"x").unwrap();
@@ -1843,4 +1845,31 @@ fn test_pkg_unpacks_over_files_and_resets_their_mtime() {
         .modified()
         .unwrap();
     assert!(modified > std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_contained_copy_does_not_write_through_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    let from = dir.path().join("from");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("tool"), "tool").unwrap();
+    let to = dir.path().join("to");
+    fs::create_dir(&to).unwrap();
+    std::os::unix::fs::symlink(outside.join("file"), to.join("tool")).unwrap();
+    let copy = || copy_dir_all_preserve_symlinks_skipping(&from, &to, &[], false, None, true);
+
+    copy().unwrap();
+    assert!(!to.join("tool").is_symlink());
+    assert_eq!(fs::read_to_string(to.join("tool")).unwrap(), "tool");
+
+    fs::create_dir(from.join("lib")).unwrap();
+    fs::write(from.join("lib").join("file"), "tool").unwrap();
+    std::os::unix::fs::symlink(&outside, to.join("lib")).unwrap();
+    let err = copy().unwrap_err();
+    assert!(err.to_string().contains("refusing to write"), "{err:#}");
+    assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
 }

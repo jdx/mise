@@ -562,17 +562,22 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None, false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
 /// descending into top-level entries of `from` named in `skip_top_level`.
+///
+/// With `contained`, nothing is written through a link found in `to`: a file
+/// replaces it, and a directory fails. Such a link may predate the copy, or be
+/// one `from` holds under a name that differs only in case.
 fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
     progress: Option<(&dyn SingleReport, &str)>,
+    contained: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -605,7 +610,16 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
+        // Parents come before their children, so checking each entry as it
+        // is reached covers every directory on the way to it.
+        let dest_is_link = contained && dest.is_symlink();
         if entry.file_type().is_dir() {
+            if dest_is_link {
+                bail!(
+                    "refusing to write through the link at {}",
+                    display_path(&dest)
+                );
+            }
             create_dir_all(&dest)?;
             #[cfg(target_os = "macos")]
             if preserve_directory_xattrs {
@@ -623,6 +637,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
+            if dest_is_link {
+                fs::remove_file(&dest)?;
+            }
             copy_tree_file(entry.path(), &dest)?;
             if let Some((pr, _)) = progress {
                 pr.inc(entry.metadata()?.len());
@@ -3645,22 +3662,47 @@ fn unpack_macos_package(
 }
 
 /// Expands the `.pkg` at `archive` into `dest`, which may already hold files.
-/// `pkgutil` writes the whole package before its size is known, so the limit
-/// on it is checked afterwards.
 fn unpack_pkg(archive: &Path, dest: &Path) -> Result<()> {
     // `pkgutil` creates its destination and refuses one that exists.
     if dest.exists() && fs::read_dir(dest)?.next().is_none() {
         fs::remove_dir(dest)?;
     }
     if !dest.exists() {
-        un_pkg(archive, dest)?;
-        return ensure_tree_within_extract_limit(archive, dest, &[]);
+        return un_pkg_within_limit(archive, dest);
     }
     let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
     let expanded = tmp.path().join("pkg");
-    un_pkg(archive, &expanded)?;
-    ensure_tree_within_extract_limit(archive, &expanded, &[])?;
-    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None)
+    un_pkg_within_limit(archive, &expanded)?;
+    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None, true)
+}
+
+/// [`un_pkg`], stopped once `dest` outgrows what `archive` may unpack to.
+/// `pkgutil` writes the files itself, so they are measured while it runs, and it
+/// may get somewhat past the limit before it is stopped.
+fn un_pkg_within_limit(archive: &Path, dest: &Path) -> Result<()> {
+    let limit = extract_limit(archive)?;
+    debug!(
+        "pkgutil --expand-full {} {}",
+        archive.display(),
+        dest.display()
+    );
+    run_blocking(|| -> Result<()> {
+        let pkgutil = cmd!("pkgutil", "--expand-full", archive, dest).start()?;
+        while pkgutil.try_wait()?.is_none() {
+            let started = std::time::Instant::now();
+            // Files come and go under the walk, so what cannot be read is
+            // left for the check of the finished tree.
+            if regular_file_bytes(WalkDir::new(dest).into_iter()) > limit {
+                pkgutil.kill()?;
+                return Err(extract_limit_error(limit).into());
+            }
+            // A big tree takes a while to walk: do not spend the time on that.
+            let pause = (started.elapsed() * 4).max(Duration::from_millis(50));
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    })?;
+    ensure_tree_within_extract_limit(archive, dest, &[])
 }
 
 /// Fails when the files of `tree`, apart from the entries at its root named in
@@ -4523,18 +4565,18 @@ fn copy_dmg_volume(
     volume: &Path,
     dest: &Path,
     pr: Option<&dyn SingleReport>,
-    skip_absolute_links: bool,
+    tool_archive: bool,
 ) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
     let progress = pr.map(|pr| (pr, "from disk image"));
-    let links = if skip_absolute_links {
+    let links = if tool_archive {
         absolute_root_links(volume)?
     } else {
         vec![]
     };
     let mut skip = DMG_VOLUME_METADATA.to_vec();
     skip.extend(links.iter().map(String::as_str));
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress)
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress, tool_archive)
 }
 
 /// The names of the links at the root of `dir` that point to an absolute path.
