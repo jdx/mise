@@ -62,6 +62,16 @@ check() {
   assert_succeed "MISE_SKILLS_AUTO_SYNC=1 mise install"
   assert "cat $link/SKILL.md" "# skilled 1.0.0"
 
+  # while what the tool ships cannot be read, its link may still be wanted
+  local statement
+  statement="$(mise where skilled)/.mise-packslip.json"
+  mv "$statement" statement.json
+  echo "{" >"$statement"
+  assert_contains "mise skills sync --prune 2>&1" "not pruning"
+  assert_succeed "MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_PRUNE=1 mise install"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  mv statement.json "$statement"
+
   echo >mise.toml
   assert_succeed "mise skills sync --prune"
   assert_fail "test -L $link"
@@ -90,3 +100,25 @@ mise settings unset shared_install_dirs
 
 export MISE_SYSTEM_INSTALLS_DIR="$root/shared-legacy/installs"
 check system "$root/shared-legacy/installs"
+
+echo "=== a system installs directory that is gone ==="
+mkdir gone
+cd gone || exit 1
+link=.agents/skills/skilled
+select_version 1.0.0
+assert_succeed "mise skills sync"
+assert_contains "readlink $link" "$root/shared-legacy/installs/"
+mv "$root/shared-legacy" "$root/moved"
+assert_succeed "mise install"
+assert_not_contains "mise skills sync 2>&1" "skipped"
+assert "cat $link/SKILL.md" "# skilled 1.0.0"
+assert_contains "readlink $link" "$root/data-system/installs/"
+
+mv "$root/moved" "$root/shared-legacy"
+rm -rf "$root/data-system/installs"
+assert_succeed "mise skills sync"
+assert_contains "readlink $link" "$root/shared-legacy/installs/"
+mv "$root/shared-legacy" "$root/moved"
+echo >mise.toml
+assert_succeed "mise skills sync --prune"
+assert_fail "test -L $link"

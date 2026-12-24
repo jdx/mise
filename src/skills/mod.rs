@@ -88,6 +88,9 @@ pub struct DeclaredSkills {
     /// The skills `[skills]` declares of which it cannot be told whether they
     /// are there.
     pub unknown: Vec<UnknownSkills>,
+    /// Where the tools are installed whose skills could not be read. A link into
+    /// one may still be wanted, so nothing is pruned.
+    pub unread: Vec<PathBuf>,
 }
 
 /// Where a `[skills]` entry links from while what is there cannot be told, such
@@ -130,6 +133,7 @@ impl DeclaredSkills {
         });
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
+        self.unread.append(&mut other.unread);
         self.unknown.append(&mut other.unknown);
     }
 
@@ -636,7 +640,10 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
     let dir = &target.dir;
     let result = async {
         let (skills, prune) = match scoped_skills(config, scope).await {
-            Ok(skills) => (skills, settings.skills.prune),
+            Ok(skills) => {
+                let prune = settings.skills.prune && skills.unread.is_empty();
+                (skills, prune)
+            }
             // Declared skills depend on no tool, so they are linked even when
             // the tools' cannot be listed. Nothing is pruned then.
             Err(err) => {
@@ -728,6 +735,8 @@ pub fn link_roots() -> Vec<PathBuf> {
         crate::dirs::INSTALL_STORE.to_path_buf(),
         declared::store_dir(),
         builtin::store_dir(),
+        // listed below only while it exists, and a link into it may outlive it
+        crate::dirs::system_installs_dir(&Settings::get()).to_path_buf(),
     ];
     // a tool found in one of these is linked to there
     roots.extend(crate::env::shared_install_dirs());
@@ -1161,11 +1170,13 @@ mod tests {
                 why: "not fetched".into(),
                 from_config: true,
             }],
+            unread: vec![],
             unknown: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
+            unread: vec![],
             unknown: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
