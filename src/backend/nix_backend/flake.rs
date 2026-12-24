@@ -519,12 +519,18 @@ pub fn approve_hook(
 }
 
 /// Refuse a reference that names no local directory. Nix also takes remote
-/// flakes and registry names, so say what works here instead.
-fn check_local(reference: &str, path: &str, output: &str, dir: &Path) -> Result<()> {
-    if dir.exists() {
+/// flakes and registry names, so say what works here instead. `path:` is
+/// always local.
+fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Result<()> {
+    if explicit || path.is_empty() || Path::new(path).exists() {
+        let dir = Path::new(if path.is_empty() { "." } else { path });
+        ensure!(dir.exists(), "no directory at {}", dir.display());
         return Ok(());
     }
-    if path == "nixpkgs" || path.starts_with("github:NixOS/nixpkgs") {
+    if path == "nixpkgs"
+        || path.starts_with("nixpkgs/")
+        || path.to_lowercase().starts_with("github:nixos/nixpkgs")
+    {
         let tool = if output.is_empty() { "hello" } else { output };
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
@@ -538,47 +544,58 @@ fn check_local(reference: &str, path: &str, output: &str, dir: &Path) -> Result<
         "mise takes flakes from local directories, not {reference}. Clone the repository and \
          pass its directory"
     );
-    bail!("no directory at {}", dir.display())
+    bail!("no directory at {path}")
 }
 
-/// Add what the user can do about a failed evaluation of `project`'s flake.
-/// jdix reports a lock that lacks inputs and exceeded limits only as text.
+/// Quote a path in a command to copy into a shell.
+fn quoted(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@%,".contains(c);
+    if path.chars().all(plain) {
+        path.into_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Add what the user can do about a flake of `project` that failed. jdix
+/// reports a lock that lacks inputs and exceeded limits only as text.
 fn explain(
-    error: jdix_nix_build::BuildError,
+    error: eyre::Report,
     project: &project::Project,
     can_raise_limits: bool,
 ) -> eyre::Report {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
-    let text = error.to_string();
-    let error = eyre::Report::new(error);
-    if text.contains("implicit flake inputs")
-        || text.contains("does not match its lock declaration")
-    {
+    let text = format!("{error:#}");
+    // An input's own flake is not the user's to change.
+    let lacks_input = text.contains("flake node \"root\"")
+        && (text.contains("implicit flake inputs")
+            || text.contains("does not match its lock declaration"));
+    if lacks_input {
         let lock = dir.join("flake.lock");
-        // Quoted for a shell, since the messages hold commands to copy.
-        let quote = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
         let write = format!(
-            "mise does not write it. Run `mise x jdix -- jdix lock {dir}` or `nix flake lock {dir}`",
-            dir = quote(&dir)
+            "`mise x jdix -- jdix lock {dir}` or `nix flake lock {dir}`",
+            dir = quoted(&dir)
         );
+        let lock_name = display_path(&lock);
         // The snapshot has no lock that is missing from the Git index.
-        return if !lock.exists() {
-            error.wrap_err(format!("{} is missing. {write}", display_path(&lock)))
+        return error.wrap_err(if !lock.exists() {
+            format!("{lock_name} is missing. mise does not write it. Run {write}")
         } else if !project.includes(&project.flake_dir.join("flake.lock")) {
-            error.wrap_err(format!(
-                "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add flake.lock`",
-                display_path(&lock),
-                quote(&dir)
-            ))
+            format!(
+                "{lock_name} is not in the Git index, so the flake cannot use it. Run \
+                 `git -C {} add flake.lock`",
+                quoted(&dir)
+            )
         } else {
-            error.wrap_err(format!(
-                "{} does not match the inputs in flake.nix. {write}",
-                display_path(&lock)
-            ))
-        };
+            format!(
+                "flake.nix uses an input that {lock_name} does not have. Check that `inputs` \
+                 in flake.nix declares every input that `outputs` takes, then run {write}"
+            )
+        });
     }
-    if can_raise_limits && text.contains("exceeds evaluator limits") {
+    if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
             "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
              over 2 GiB of memory",
@@ -641,7 +658,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "expected a local flake directory with an optional #name"
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
-        check_local(&reference, path, output, dir)?;
+        check_local(&reference, path, output, explicit.is_some())?;
         let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
             refuse_ignored_flake(dir, root, flake_dir)?;
             ensure!(
@@ -659,7 +676,9 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         } else {
             ClosureProfile::Standard
         };
-        let root = project.snapshot(profile)?;
+        // `--flake` has no --large-eval, and it alone prompts for trust.
+        let explained = |error| explain(error, &project, !large_eval && !prompt_trust);
+        let root = project.snapshot(profile).map_err(explained)?;
         if let Some(grants) = &grants {
             grants.check_root(&root)?;
         }
@@ -686,8 +705,6 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             Target::App => Installable::App((!output.is_empty()).then_some(output)),
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
-        // `--flake` has no --large-eval, and it alone prompts for trust.
-        let explained = |error| explain(error, &project, !large_eval && !prompt_trust);
         let resolved = if let Some(grants) = grants {
             let offline = Settings::get().offline();
             let resolved = root.resolve_with_sources_trusted_with_fetches(
@@ -714,7 +731,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     )))
                 },
             );
-            Selection::Git(resolved.map_err(explained)?)
+            Selection::Git(resolved.map_err(|error| explained(error.into()))?)
         } else {
             #[cfg(target_os = "linux")]
             let resolved = root.resolve_with_imports_trusted_with_fetches(
@@ -735,7 +752,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             #[cfg(not(target_os = "linux"))]
             let resolved =
                 root.resolve_installable_with_fetches(&inputs, system, selection, &fetched);
-            Selection::Plain(resolved.map_err(explained)?)
+            Selection::Plain(resolved.map_err(|error| explained(error.into()))?)
         };
         let ignored = &resolved.resolved().ignored_nix_config;
         if !ignored.is_empty() {

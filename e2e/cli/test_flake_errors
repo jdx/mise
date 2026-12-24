@@ -18,6 +18,8 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_fail_contains "mise nix run 'nixpkgs#hello'" "mise use nix:hello"
 assert_fail_contains "mise nix build 'github:example/tool#cli'" "Clone the repository"
 assert_fail_contains "mise nix build 'tools#cli'" "Clone the repository"
+assert_fail_contains "mise nix run 'nixpkgs/nixos-unstable#hello'" "mise use nix:hello"
+assert_fail_contains "mise nix build path:nixpkgs" "no directory at nixpkgs"
 assert_fail_contains "mise nix build ./absent" "no directory at ./absent"
 
 mkdir dep
@@ -49,4 +51,23 @@ git add flake.lock
 assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
 write_flake path:./other
-assert_fail_contains "mise nix eval" "flake.lock does not match the inputs in flake.nix"
+assert_fail_contains "mise nix eval" "flake.nix uses an input that"
+
+# A copied command must name this directory in any shell.
+mkdir '../a {1,2}'
+cp -r flake.nix dep '../a {1,2}/'
+cd '../a {1,2}' || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_fail_contains "mise nix eval" "nix flake lock '$(pwd -P)'"
+
+# A flake.nix over the default limits fails while the project is read.
+mkdir ../large
+cd ../large || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+{
+  echo '{ outputs = { self }: let unused = ['
+  yes '((((((((1))))))))' | head -n 65536
+  echo ']; in { }; }'
+} >flake.nix
+assert_fail_contains "mise nix eval" "Retry with --large-eval"
+assert_not_contains "mise nix eval --large-eval 2>&1 || true" "Retry with --large-eval"
