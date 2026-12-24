@@ -177,13 +177,12 @@ impl SkillsSync {
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
         for (target, skills, unread, seen) in collected {
-            if prune && unread {
+            if prune && !unread.is_empty() {
                 warn!(
                     "not pruning {}: the skills of some tools could not be read",
                     display_path(&target.dir)
                 );
             }
-            let prune = prune && !unread;
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
             if skills.is_empty() && !prune
@@ -193,7 +192,7 @@ impl SkillsSync {
             {
                 continue;
             }
-            match seen.and_then(|seen| sync_one(&target, &skills, prune, &seen)) {
+            match seen.and_then(|seen| sync_one(&target, &skills, prune, &seen, &unread)) {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -217,10 +216,11 @@ fn sync_one(
     skills: &[Skill],
     prune: bool,
     seen: &BTreeMap<String, String>,
+    unread: &[PathBuf],
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report = crate::skills::sync_listed_skills(dir, skills, &roots, prune, seen)?;
+    let report = crate::skills::sync_listed_skills(dir, skills, &roots, prune, seen, unread)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

@@ -167,6 +167,15 @@ assert "ls all-skills" "mise
 shared
 skilled
 there"
+# mise's own skill gives way to one of its name that any of them declares.
+skill packages/b/skills/mise "not mise's"
+cat >>packages/b/mise.toml <<'EOF'
+
+[skills.mise]
+source = "path:skills/mise"
+EOF
+assert_not_contains "mise install --monorepo 2>&1" "skipped skill"
+assert "cat all-skills/mise/SKILL.md" "# not mise's"
 # Nor is anything pruned while one of them keeps its links by hand.
 assert_succeed "cd packages/d && MISE_SKILLS_PRUNE=0 mise skills sync"
 assert_succeed "mise install --monorepo"
