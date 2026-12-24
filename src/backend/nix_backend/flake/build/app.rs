@@ -15,7 +15,7 @@ pub(in super::super) fn sandbox_program<R: Read>(
     client: &Client,
     offline: bool,
     local: Option<Local<'_>>,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<(SandboxedProgram, Arc<runtime::Lease>)> {
     let app = AppProgram::new(resolved)?;
     let prepared = local
@@ -44,7 +44,7 @@ pub(in super::super) fn sandbox_program<R: Read>(
             "missing signed sandboxed app receipt for {path} in offline mode"
         );
     } else if let Some((program, receipt)) =
-        app.stage_recorded(&cache.store, &[client], |_, key| {
+        app.stage_recorded_concurrent(&cache.store, &[client], |_, key| {
             fetch(key).map_err(|err| output::cache_error(key, err))
         })?
     {

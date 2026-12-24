@@ -81,7 +81,7 @@ impl<'a> Generator<'a> {
         (data, path): (&Path, &Path),
         (client, fetched): (&Client, &Fetches<'_>),
         offline: bool,
-        mut fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(String, SourceSnapshot)> {
         let Self {
             producer,
@@ -136,7 +136,7 @@ impl<'a> Generator<'a> {
                 e
             })
         };
-        let recorded = RecordedPlan::for_source(
+        let recorded = RecordedPlan::for_source_concurrent(
             snapshot,
             producer,
             client,

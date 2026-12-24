@@ -8622,14 +8622,15 @@ Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
 at the directory of the tool version that is active here, at the fetched
-copy of a skill `[skills]` declares, or at the directory of its `path:`
-source. DIR defaults to each directory of the `skills.dirs` setting, or to
-the `skills.dir` setting, under the project root: the directory of the
-nearest mise config. With both unset, that is `.agents/skills` if it
-exists, then `.claude/skills` if it exists. When neither exists, mise
-creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
-after `mise use` changes a version and the links follow, or set
-`skills.auto_sync` to have mise do that after every install and `mise use`.
+copy of a skill `[skills]` declares, or at the directory its `path:` or
+`node_modules:` source leads to. DIR defaults to each directory of the
+`skills.dirs` setting, or to the `skills.dir` setting, under the project
+root: the directory of the nearest mise config. With both unset, that is
+`.agents/skills` if it exists, then `.claude/skills` if it exists. When
+neither exists, mise creates `.agents/skills` and a `.claude/skills` symlink
+to it. Run it again after `mise use` changes a version and the links follow,
+or set `skills.auto_sync` to have mise do that after every install and
+`mise use`.
 
 mise replaces only the links it made, which it records in
 `.mise-skills.json` beside them, and removes them only with --prune or the
