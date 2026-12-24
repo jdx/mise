@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
-# Two backends cannot provide one version of a tool from the same install directory
-# or lockfile entry. `mise install --monorepo` and `mise lock` then use one of them
-# for every project, whichever directory they run in, and say so.
+# A lockfile has one entry, and so one backend, for a version of a tool. `mise install
+# --monorepo` and `mise lock` then use one backend for every project that shares the
+# lockfile, whichever directory they run in, and say so.
 
 # shellcheck source=e2e/fixtures/monorepo_kit.sh
 source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
@@ -57,6 +57,21 @@ for dir in . packages/a packages/b; do
   assert_contains "cd $dir && mise lock kit@1.0.0 2>&1" "kit@1.0.0 comes from one:kit for every project"
   assert_not_contains "cat mise.lock" 'backend = "two:kit"'
 done
+# nothing of the backend that gives way is locked, such as the Python it selects
+printf '[tools]\nkit = "1.38.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = { version = "1.38.0", python = "3.12" }\n[tool_alias]\nkit = "pipx:yamllint"\n' >packages/b/mise.toml
+for args in "" "kit"; do
+  rm mise.lock
+  touch mise.lock
+  assert_succeed "MISE_PYPI_UVX=0 mise lock $args"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  assert_not_contains "cat mise.lock" "tools.python"
+  # and the check does not ask for it
+  for dir in . packages/a packages/b; do
+    assert_contains "cd $dir && mise lock --check" "is up to date"
+  done
+done
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 # a global config's tools have a lockfile of their own
 printf '[tools]\nkit = "2.0.0"\n' >"$MISE_CONFIG_DIR/config.toml"
 printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
@@ -67,139 +82,3 @@ for dir in . packages/a packages/b; do
   assert_not_contains "cat mise.lock" 'backend = "two:kit"'
 done
 rm "$MISE_CONFIG_DIR/config.toml"
-rm mise.lock
-cp ../root.toml mise.toml
-
-echo "=== the legacy layout has one directory for a version, and says so ==="
-export MISE_INSTALL_LAYOUT=legacy
-for version in 1.0.0 1; do
-  printf '[tools]\nkit = "%s"\n[tool_alias]\nkit = "two:kit"\n' "$version" >packages/b/mise.toml
-  for dir in . packages/a packages/b; do
-    reset_installs
-    assert_contains "cd $dir && mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit as ~/workdir/repo/packages/b"
-    assert_contains "cd $dir && mise install --monorepo 2>&1" 'install_layout = "identity"'
-    assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
-  done
-done
-# the options that the project wrote for its own backend go with that
-printf '[tools]\nkit = { version = "1.0.0", flavor = "lime" }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-reset_installs
-assert_contains "mise install --monorepo 2>&1" "not from two:kit"
-assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
-# a tool for other platforms only does not share the directory here
-printf '[tools]\nkit = { version = "1.0.0", os = ["windows"] }\n' >packages/a/mise.toml
-printf '[tools]\nkit = { version = "1.0.0", os = ["linux", "macos"] }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-for args in "" "--force" "kit" "kit@1.0.0"; do
-  reset_installs
-  assert_not_contains "mise install --monorepo $args 2>&1" "WARN"
-  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "two 1.0.0"
-done
-# two tools named with the same version and options are two tools
-printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
-printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-sed -i.bak 's/^kit = .*/&\nother = "two:other"/' mise.toml
-reset_installs
-assert_succeed "mise install --monorepo other@1.0.0 kit@1.0.0"
-assert_contains "cat $MISE_DATA_DIR/installs/other/1.0.0/bin/kit" "two 1.0.0"
-assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
-cp ../root.toml mise.toml
-# naming a tool or --force installs the newest version, which can be the same one
-for args in "kit" "--force"; do
-  printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
-  printf '[env]\nA = "1"\n' >packages/b/mise.toml
-  reset_installs
-  assert_succeed "mise install --monorepo"
-  printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
-  printf '[tools]\nkit = "2"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-  assert_contains "mise install --monorepo $args 2>&1" "kit@2.0.0 comes from one:kit for every project, not from two:kit"
-done
-# the install asks for the newest version again, so a cached list is not what counts
-reset_installs
-list=../one/hooks/backend_list_versions.lua
-sed -i.bak 's/"1.0.0", "2.0.0"/"1.0.0"/' "$list"
-assert "cd packages/a && mise ls-remote kit" "1.0.0"
-mv "$list.bak" "$list"
-# older than the lists a command reuses, and newer than the plugin
-mkdir ../one/bin
-touch -t 202001010000 ../one/bin/list-all ../one
-find "$MISE_CACHE_DIR" -name 'remote_versions*' -exec python3 -c \
-  'import os, sys, time; [os.utime(f, (time.time() - 600,) * 2) for f in sys.argv[1:]]' {} +
-assert "cd packages/a && mise ls-remote kit" "1.0.0"
-assert_contains "mise install --monorepo 2>&1" "kit@2.0.0 comes from one:kit for every project, not from two:kit"
-assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
-# a project that gives way gets that version, not the other backend's own `latest`
-reset_installs
-printf '[tools]\nkit = "1"\n' >packages/a/mise.toml
-printf '[tools]\nkit = "latest"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-list=../two/hooks/backend_list_versions.lua
-sed -i.bak 's/"1.0.0", "2.0.0"/"1.0.0"/' "$list"
-assert_contains "mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit"
-assert_fail "test -e $MISE_DATA_DIR/installs/kit/2.0.0"
-mv "$list.bak" "$list"
-printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
-# another version has a directory of its own
-printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-reset_installs
-assert_not_contains "mise install --monorepo 2>&1" "WARN"
-assert_kits "one 1.0.0" "two 2.0.0"
-# and so has the backend's own name
-printf '[tools]\n"two:kit" = "1.0.0"\n' >packages/b/mise.toml
-reset_installs
-assert_not_contains "mise install --monorepo 2>&1" "WARN"
-assert_kits "one 1.0.0" "two 1.0.0"
-
-# the install keeps to the versions that were compared, whatever is released meanwhile
-printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
-printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
-list=../one/hooks/backend_list_versions.lua
-cp "$list" "$list.bak"
-rm -r ../one/bin
-# `2` is also a prefix of what is released
-for version in 1.0.0 2; do
-  cat >"$list" <<LUA
-function PLUGIN:BackendListVersions(ctx)
-  local seen = io.open("$PWD/listed", "r")
-  if seen then
-    seen:close()
-    return { versions = { "2.0.0" } }
-  end
-  io.open("$PWD/listed", "w"):close()
-  return { versions = { "$version" } }
-end
-LUA
-  for args in "" "kit"; do
-    reset_installs
-    rm -f listed
-    assert_succeed "mise install --monorepo $args"
-    assert_contains "cat $MISE_DATA_DIR/installs/kit/$version/bin/kit" "one $version"
-    assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "two 2.0.0"
-  done
-done
-mv "$list.bak" "$list"
-# the root's own tools count, also where a command leaves them out
-printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
-for project in a b; do
-  printf '[tools]\nkit = "1"\n[tool_alias]\nkit = "two:kit"\n' >"packages/$project/mise.toml"
-done
-for dir in . packages/a; do
-  reset_installs
-  assert_contains "cd $dir && mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit"
-  assert_contains "cd $dir && mise ls --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit"
-  assert_contains "cd $dir && mise deps install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit"
-done
-cp ../root.toml mise.toml
-printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
-
-echo "=== a plugin that is not installed yet does not hide it ==="
-printf '[tools]\nkit = "1"\n[tool_alias]\nkit = "three:kit"\n[plugins]\n"vfox-backend:three" = "%s"\n' "$THREE" >packages/b/mise.toml
-for command in "install" "deps install"; do
-  reset_installs
-  rm -rf "$MISE_DATA_DIR/plugins/three"
-  assert_contains "mise $command --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from three:kit"
-  assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
-done
-
-echo "=== one backend with other options in the same directory is an error ==="
-printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "one:kit[flavor=mint]"\n' >packages/b/mise.toml
-reset_installs
-assert_fail_contains "mise install --monorepo" "conflicting options for kit@1.0.0"

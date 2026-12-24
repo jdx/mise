@@ -5,6 +5,7 @@
 //! has one entry for it. One backend is used there for every project, with a warning,
 //! since the other project would otherwise run the wrong backend's tool unnoticed.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,8 +19,9 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
+use crate::plugins::PluginType;
 use crate::toolset::{
-    ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
+    ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset,
     configured_options_for_runtime_request, install_resolve_options,
 };
 
@@ -212,6 +214,36 @@ impl MonorepoUnion {
             .flat_map(|requests| requests.tools.values())
             .flatten()
             .any(|request| request.ba().project().is_some())
+    }
+
+    /// Install the plugins that the projects declare. A plugin is installed once for all of
+    /// them, so where two declare another source for one name, say which is used.
+    pub async fn ensure_plugins_installed(
+        &self,
+        config: &Arc<Config>,
+        dry_run: bool,
+    ) -> Result<()> {
+        let used: HashMap<&str, &str> = (self.repo_urls.iter())
+            .map(|(key, url)| (PluginType::from_plugin_entry(key, url).1, url.as_str()))
+            .collect();
+        for project in &self.projects {
+            for (key, url) in project.plugins() {
+                let (_, name) = PluginType::from_plugin_entry(key, url);
+                if let Some(used) = used.get(name)
+                    && *used != url
+                {
+                    warn_once!(
+                        "plugin {name} comes from {used} for every project, not from {url} as {} \
+                         chooses: a plugin is installed once for each name. To use both, give \
+                         one of them another name in `[plugins]`",
+                        display_path(project.root()),
+                    );
+                }
+            }
+        }
+        Toolset::ensure_config_plugins_installed_from_urls(config, &self.repo_urls, dry_run)
+            .await?;
+        Ok(())
     }
 
     /// The tools of the config file `cf`, as the closest project to it resolves them.

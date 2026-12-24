@@ -46,6 +46,28 @@ fn provenance(entry: Option<&PlatformInfo>) -> String {
     }
 }
 
+/// Give each of `requests` the backend that its lockfile entry has, where that is the one
+/// of another project: `mise lock` settled on it for both, with that project's options.
+fn use_locked_backends(config: &Config, requests: &mut [ToolRequest]) -> Result<()> {
+    let asked = requests.to_vec();
+    for request in requests {
+        let Some(locked) = request
+            .lockfile_resolve(config)?
+            .and_then(|entry| entry.backend)
+            .filter(|locked| *locked != request.ba().stored_full())
+        else {
+            continue;
+        };
+        let used = asked
+            .iter()
+            .find(|other| other.ba() == request.ba() && other.ba().stored_full() == locked);
+        if let Some(used) = used {
+            *request = request.clone().provided_by(used).with_os_of(request);
+        }
+    }
+    Ok(())
+}
+
 /// What checking one lockfile found.
 struct LockfileCheck {
     path: PathBuf,
@@ -284,6 +306,7 @@ impl Lock {
                 requests.push(request);
             }
         };
+        let mut declared_here: Vec<ToolRequest> = Vec::new();
         for (path, cf) in setup.effective_config_files.iter() {
             let source = cf.source();
             let idiomatic_here = source.is_idiomatic_version_file()
@@ -295,13 +318,19 @@ impl Lock {
             if !(config_paths.contains(path) || idiomatic_here) {
                 continue;
             }
-            for (ba, tool_requests, _) in cf.to_tool_request_set()?.iter() {
-                for request in tool_requests {
-                    select_python(ba, request)?;
-                }
-                if named(ba) {
-                    tool_requests.iter().cloned().for_each(&mut push);
-                }
+            let declared = match setup.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref())?,
+                None => cf.to_tool_request_set()?,
+            };
+            declared_here.extend(declared.tools.into_values().flatten());
+        }
+        if setup.projects.is_some() {
+            use_locked_backends(config, &mut declared_here)?;
+        }
+        for request in declared_here {
+            select_python(request.ba(), &request)?;
+            if named(request.ba()) {
+                push(request);
             }
         }
         for task in setup.tasks.values() {

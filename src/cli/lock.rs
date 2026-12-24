@@ -4234,11 +4234,6 @@ impl Lock {
                     })
                     .map(|t| t.tvr.clone())
             };
-            let mut python_requests = selected_python_requests(
-                all_tools
-                    .iter()
-                    .filter(|(ba, _)| specified_request(ba).is_some()),
-            )?;
             // The Pythons that the tools, stubs and task tools this run does not
             // name select.
             let mut other_python_requests = selected_python_requests(
@@ -4248,30 +4243,11 @@ impl Lock {
             )?;
             other_python_requests.extend(stub_python_requests);
             other_python_requests.extend(task_python_requests);
-            // The python entries are rebuilt from the returned set, so once it
-            // holds any python, the Pythons that other tools select must be in
-            // it too. `mise lock python` locks them; otherwise they keep the
-            // entry they have, as the tools that select them are not locked.
-            let kept_python_requests = if python_named {
-                python_requests.append(&mut other_python_requests);
-                Vec::new()
-            } else if python_requests.is_empty() {
-                Vec::new()
-            } else {
-                other_python_requests
-            };
-            // Generate rebuilds every tool in the returned set from scratch, so a
-            // pipx tool's Python would replace the project's own Python entries.
-            let project_python: Vec<LockTool> =
-                if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
-                    all_tools
-                        .iter()
-                        .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let project_python: Vec<LockTool> = all_tools
+                .iter()
+                .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
+                .cloned()
+                .collect();
             // For `tool@latest`, we want upgrade semantics: resolve "latest" to an
             // installed concrete version and lock that. Writing the literal "latest"
             // string to the lockfile would be a bug. Use the backend's own resolver so
@@ -4362,18 +4338,41 @@ impl Lock {
             for tool in tools {
                 push_unique_lock_tool(&mut unique_tools, tool);
             }
-            for tool in project_python {
-                push_unique_lock_tool(&mut unique_tools, tool);
-            }
-            if let Some(projects) = context.projects {
-                settle_lock_backends(
-                    config,
-                    projects,
-                    &target_lockfile,
-                    target_lockfile_path,
-                    &mut unique_tools,
-                )
-                .await?;
+            let settle = async |tools: &mut Vec<LockTool>| match context.projects {
+                Some(projects) => {
+                    settle_lock_backends(
+                        config,
+                        projects,
+                        &target_lockfile,
+                        target_lockfile_path,
+                        tools,
+                    )
+                    .await
+                }
+                None => Ok(()),
+            };
+            settle(&mut unique_tools).await?;
+            // A tool that now comes from another backend selects no Python there.
+            let mut python_requests = selected_python_requests(&unique_tools)?;
+            // The python entries are rebuilt from the returned set, so once it
+            // holds any python, the Pythons that other tools select must be in
+            // it too. `mise lock python` locks them; otherwise they keep the
+            // entry they have, as the tools that select them are not locked.
+            let kept_python_requests = if python_named {
+                python_requests.append(&mut other_python_requests);
+                Vec::new()
+            } else if python_requests.is_empty() {
+                Vec::new()
+            } else {
+                other_python_requests
+            };
+            // Generate rebuilds every tool in the returned set from scratch, so a
+            // pipx tool's Python would replace the project's own Python entries.
+            if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
+                for tool in project_python {
+                    push_unique_lock_tool(&mut unique_tools, tool);
+                }
+                settle(&mut unique_tools).await?;
             }
             self.add_selected_python_locks(
                 config,

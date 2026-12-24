@@ -344,6 +344,9 @@ these:
 - Use the backend's full name in the project that differs, such as
   `"asdf:mise-plugins/mise-hashicorp" = "1.9.0"` in its `[tools]`.
 
+A plugin is installed once for each name. When two projects declare different sources
+for one name in `[plugins]`, every project gets the same one, with a warning.
+
 With `skills.auto_sync` on, the install also links each project's agent skills in
 that project; see
 [Keep project links up to date](/dev-tools/packslip-resources.html#auto-sync-monorepo).

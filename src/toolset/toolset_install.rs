@@ -1506,6 +1506,7 @@ async fn installed_version_newer_than_cutoff(
 ) -> Option<String> {
     if opts.force
         || opts.install_dir.is_some()
+        || opts.settled_versions.get(tr).is_some()
         || !resolve_options.latest_versions
         || matches!(tr.source(), ToolSource::Argument)
         || !matches!(tr, ToolRequest::Version { version, .. } if config.asks_for_latest(tr.ba(), version))

@@ -69,6 +69,11 @@ impl ProjectTools {
         &self.root
     }
 
+    /// Its `[plugins]`: their names as written, and their sources.
+    pub(crate) fn plugins(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.plugins.iter()).map(|(name, url)| (name.as_str(), url.as_str()))
+    }
+
     pub(super) fn alias(&self, short: &str) -> Option<&str> {
         self.aliases.get(short).map(String::as_str)
     }

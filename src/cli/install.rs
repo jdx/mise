@@ -450,24 +450,11 @@ impl Install {
             .effective_config(&config, monorepo_union.as_ref())
             .await?;
         crate::lockfile::warn_outdated_lockfiles(&install_config);
-        if let Some(union) = monorepo_union.as_mut()
-            && union.has_other_backends()
-        {
-            Toolset::ensure_config_plugins_installed_from_urls(
-                &install_config,
-                &union.repo_urls,
-                self.is_dry_run(),
-            )
-            .await?;
-            union
-                .settle_backends(&install_config, &self.settle_options(true)?)
-                .await?;
-        }
-        let base_trs = match &monorepo_union {
+        let mut base_trs = match &monorepo_union {
             Some(union) => union.tool_request_set.clone(),
             None => config.get_tool_request_set().await?.clone(),
         };
-        let trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let mut trs = extend_tool_request_set(base_trs.clone(), &task_requests);
 
         // Expand wildcards (e.g., "pipx:*") to actual ToolArgs from config
         let mut has_unmatched_wildcard = false;
@@ -553,6 +540,20 @@ impl Install {
             };
             check_named_os(ta, configured)?;
         }
+        // Comparing backends needs their plugins, so only once the named tools are known
+        // to be ones to install.
+        if let Some(union) = &mut monorepo_union
+            && union.has_other_backends()
+        {
+            union
+                .ensure_plugins_installed(&install_config, self.is_dry_run())
+                .await?;
+            union
+                .settle_backends(&install_config, &self.settle_options(true)?)
+                .await?;
+            base_trs = union.tool_request_set.clone();
+            trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        }
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
@@ -571,12 +572,9 @@ impl Install {
             (vec![], Ok(()))
         } else {
             if let Some(monorepo_union) = &monorepo_union {
-                Toolset::ensure_config_plugins_installed_from_urls(
-                    &install_config,
-                    &monorepo_union.repo_urls,
-                    self.is_dry_run(),
-                )
-                .await?;
+                monorepo_union
+                    .ensure_plugins_installed(&install_config, self.is_dry_run())
+                    .await?;
             }
             let opts = self.install_opts(monorepo_union.as_ref())?;
             split_install_result(
@@ -835,12 +833,9 @@ impl Install {
         // Install plugins from [plugins] config section first
         // This must happen before checking for missing tools so env-only plugins get installed
         if let Some(monorepo_union) = &mut monorepo_union {
-            Toolset::ensure_config_plugins_installed_from_urls(
-                &install_config,
-                &monorepo_union.repo_urls,
-                self.is_dry_run(),
-            )
-            .await?;
+            monorepo_union
+                .ensure_plugins_installed(&install_config, self.is_dry_run())
+                .await?;
             monorepo_union
                 .settle_backends(
                     &install_config,
