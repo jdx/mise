@@ -568,6 +568,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "expected a local flake directory with an optional #name"
         );
         let dir = Path::new(if path.is_empty() { "." } else { path });
+        // Everything below runs for a trusted project only, also the builders
+        // that [runtime::plan_options] gives network access.
         let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
             refuse_ignored_flake(dir, root, flake_dir)?;
             ensure!(

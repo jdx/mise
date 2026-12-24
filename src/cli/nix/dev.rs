@@ -19,7 +19,9 @@ use eyre::Result;
 /// Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
 /// never built. mise lists what it will download and build first. Uncached
 /// fixed outputs, such as source tarballs, are downloaded over HTTPS and
-/// checked against their pinned hashes. Later runs, including offline,
+/// checked against their pinned hashes. For those mise cannot download itself,
+/// such as npm dependencies, their own builder runs in the sandbox with network
+/// access, and its result is checked too. Later runs, including offline,
 /// verify and reuse the result. Use --no-build or nix.local_builds = false to
 /// only substitute: a missing input then fails and is named.
 ///

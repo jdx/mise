@@ -23,7 +23,7 @@ impl Local<'_> {
     /// locked fetches, plus Go module approvals or, without them, shallow
     /// Git trees.
     fn plan_options(&self) -> PlanOptions<'_> {
-        let options = PlanOptions::new().with_fetches(self.fetched);
+        let options = super::super::runtime::plan_options(self.fetched);
         match (self.go, self.trees) {
             (Some(go), _) => options.with_public_go_proxy(&go.policy),
             (None, Some(trees)) => options.with_shallow_git(trees),
