@@ -323,8 +323,8 @@ jobs:
             dist/mise-*.tar.gz
             dist/mise-*.tar.zst
           if-no-files-found: error
-  # The release PR's dry run builds the Windows zips in this run. Nothing is signed there, so the
-  # self-hosted runner is fine.
+  # The release PR's dry run builds the Windows zips in this run. Nothing is signed there, so
+  # sharing a run with the Namespace jobs is fine.
   build-windows:
     needs: [gate]
     if: needs.gate.outputs.build == 'true' && !startsWith(github.ref, 'refs/tags/v')
