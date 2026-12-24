@@ -5,7 +5,7 @@
 # artifacts themselves only with a token.
 
 export RERUN="$PWD/rerun" NO_RUNS="$PWD/no-runs" TAMPERED="$PWD/tampered"
-export RACED="$PWD/raced" REBUILT="$PWD/rebuilt"
+export RACED="$PWD/raced" REBUILT="$PWD/rebuilt" OLD="$PWD/old"
 start_http_server --handler - <<'PY'
 import hashlib
 import http.server
@@ -128,6 +128,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "id": artifact_id,
                             "name": name,
                             "expired": False,
+                            "expires_at": "2026-02-01T00:00:00Z"
+                            if run_id == 103 and os.path.exists(os.environ["OLD"])
+                            else None,
                             "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
                         }
                         for artifact_id, (run_id, name, body) in IDS.items()
@@ -265,3 +268,10 @@ config latest "minimum_release_age = '0s'
 artifact_version_regex = '^tool-(\d+\.\d+)-'"
 mise install
 assert "mise x -- tool" "tool five"
+
+# Once the artifacts of the first build have expired, only the later one counts.
+touch old
+mise cache clear
+config latest "minimum_release_age = '1d'
+artifact_version_regex = '^tool-(\d+\.\d+)-'"
+assert "mise latest github:acme/tool" "1.1"

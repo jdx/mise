@@ -812,6 +812,7 @@ mod tests {
             id: 12,
             name: "tool 1.2#x.tar.gz".to_string(),
             expired: false,
+            expires_at: None,
             digest: None,
         });
         assert!(is_artifact_url(&url), "{url}");

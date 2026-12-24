@@ -64,6 +64,8 @@ pub struct WorkflowArtifact {
     pub name: String,
     #[serde(default)]
     pub expired: bool,
+    #[serde(default)]
+    pub expires_at: Option<jiff::Timestamp>,
     /// `sha256:` of what the download serves. An older GitHub Enterprise Server has none.
     #[serde(default)]
     pub digest: Option<String>,
@@ -84,8 +86,24 @@ struct RepositoryBranch {
     default_branch: String,
 }
 
+/// The artifacts a run had when they were listed, each with the time it expires.
 #[derive(Serialize, Deserialize, Clone)]
-struct ArtifactNames(Vec<String>);
+struct ArtifactNames(Vec<(String, Option<jiff::Timestamp>)>);
+
+impl ArtifactNames {
+    fn new(artifacts: Vec<WorkflowArtifact>) -> Self {
+        let available = artifacts.into_iter().filter(|a| !a.expired);
+        Self(available.map(|a| (a.name, a.expires_at)).collect())
+    }
+
+    fn available_at(&self, now: jiff::Timestamp) -> Vec<String> {
+        let available = self
+            .0
+            .iter()
+            .filter(|(_, expires)| expires.is_none_or(|expires| now < expires));
+        available.map(|(name, _)| name.clone()).collect()
+    }
+}
 
 pub async fn default_branch(api_url: &str, repo: &str) -> Result<String> {
     let url = format!("{api_url}/repos/{repo}");
@@ -155,8 +173,8 @@ fn newest_of_each_name(mut artifacts: Vec<WorkflowArtifact>) -> Vec<WorkflowArti
     artifacts
 }
 
-/// The names of a finished run's artifacts. They only change with another attempt, so each
-/// attempt's names are requested once and kept.
+/// The names of a finished run's artifacts that have not expired. They only change with another
+/// attempt, so each attempt's names are requested once and kept with their expiry.
 pub async fn run_artifact_names(
     api_url: &str,
     repo: &str,
@@ -172,12 +190,10 @@ pub async fn run_artifact_names(
     let names = cache
         .get_or_try_init_async(async || {
             let artifacts = list_run_artifacts(api_url, repo, run.id).await?;
-            Ok(ArtifactNames(
-                artifacts.into_iter().map(|a| a.name).collect(),
-            ))
+            Ok(ArtifactNames::new(artifacts))
         })
         .await?;
-    Ok(names.0.clone())
+    Ok(names.available_at(jiff::Timestamp::now()))
 }
 
 #[cfg(test)]
@@ -212,11 +228,27 @@ mod tests {
     }
 
     #[test]
+    fn expired_artifacts_have_no_names() {
+        let artifacts: Vec<WorkflowArtifact> = serde_json::from_value(serde_json::json!([
+            {"id": 1, "name": "gone", "expired": true, "expires_at": "2026-01-01T00:00:00Z"},
+            {"id": 2, "name": "short", "expired": false, "expires_at": "2026-02-01T00:00:00Z"},
+            {"id": 3, "name": "long", "expired": false, "expires_at": "2026-04-01T00:00:00Z"},
+            {"id": 4, "name": "unknown", "expired": false, "expires_at": null},
+        ]))
+        .unwrap();
+        let names = ArtifactNames::new(artifacts);
+        let at = |time: &str| names.available_at(time.parse().unwrap());
+        assert_eq!(at("2026-01-15T00:00:00Z"), ["short", "long", "unknown"]);
+        assert_eq!(at("2026-03-01T00:00:00Z"), ["long", "unknown"]);
+    }
+
+    #[test]
     fn a_rerun_replaces_the_artifact_of_the_same_name() {
         let artifact = |id, name: &str| WorkflowArtifact {
             id,
             name: name.to_string(),
             expired: false,
+            expires_at: None,
             digest: None,
         };
         let newest = newest_of_each_name(vec![
