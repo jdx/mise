@@ -10,30 +10,38 @@ servers, and other commands that teammates and CI should run the same way.
 
 ## Run your first task
 
-Add a task to `mise.toml` in a project directory:
+Add tools, environment variables, and a task to `mise.toml` in a project directory:
 
 ```mise-toml [mise.toml]
-[tasks.hello]
-description = "Check that task execution works"
-run = "echo hello from mise"
+[tools]
+node = "24"
+
+[env]
+APP_ENV = "development"
+
+[tasks.check-env]
+description = "Print the active Node version and APP_ENV"
+run = "node --version && echo APP_ENV=$APP_ENV"
 ```
 
 Run it with [`mise run`](/cli/run.html):
 
 ```sh
-mise run hello
+mise run check-env
 ```
 
 ```text
-[hello] $ echo hello from mise
-hello from mise
+[check-env] $ node --version && echo APP_ENV=$APP_ENV
+v24.x.x
+APP_ENV=development
 ```
 
 mise prints the command it runs, then the command's output. Shell activation is
-not required: `mise run` loads the project's configuration and, unless
+not required: `mise run` loads the project's configuration, injects `[tools]`
+and `[env]` into the task's environment, and unless
 [`task.run_auto_install`](/configuration/settings.html#task.run_auto_install) is
 off, installs missing tools before the task starts. Run `mise tasks ls` to list
-tasks and `mise tasks info hello` to see where a task is defined.
+tasks and `mise tasks info check-env` to see where a task is defined.
 
 ## Choose a task format
 
@@ -48,16 +56,17 @@ settings from a [task template](/tasks/templates.html).
 
 ## Write a task as a script
 
-Save a script as `mise-tasks/hello`:
+Save a script as `mise-tasks/check-env`:
 
-```sh [mise-tasks/hello]
+```sh [mise-tasks/check-env]
 #!/usr/bin/env bash
-#MISE description="Check that task execution works"
-echo "hello from a file task"
+#MISE description="Print the active Node version and APP_ENV"
+set -euo pipefail
+printf 'node %s (APP_ENV=%s)\n' "$(node --version)" "$APP_ENV"
 ```
 
-On Linux and macOS, make it executable with `chmod +x mise-tasks/hello`, then
-run `mise run hello`. Define the name `hello` either in this file or in the TOML
+On Linux and macOS, make it executable with `chmod +x mise-tasks/check-env`, then
+run `mise run check-env`. Define `check-env` either in this file or in the TOML
 task above, not both. [File tasks](/tasks/file-tasks.html#windows) explains how
 Windows decides which files are tasks.
 
@@ -67,19 +76,24 @@ A task with only `depends` runs other tasks. The prerequisites can run in
 parallel; their order in `depends` does not set a sequence:
 
 ```mise-toml [mise.toml]
-[tasks.check]
-depends = ["format", "test"]
+[tools]
+node = "24"
 
-[tasks.format]
-run = "echo checking formatting"
+[tasks.check]
+description = "Run linting and tests"
+depends = ["lint", "test"]
+
+[tasks.lint]
+run = "npx eslint ."
 
 [tasks.test]
-run = "echo running tests"
+env = { NODE_ENV = "test" }
+run = "node --test"
 ```
 
-`mise run check` runs `format` and `test`. Replace the `echo` commands with your
-project's checks. When one step must finish before the next starts, use
-[run steps](/tasks/architecture.html#run-steps-in-order) instead.
+`mise run check` runs `lint` and `test` in parallel, each with Node 24 on `PATH`
+and `test` with `NODE_ENV=test`. When one step must finish before the next
+starts, use [run steps](/tasks/architecture.html#run-steps-in-order) instead.
 
 ## Build a task workflow
 
@@ -94,11 +108,23 @@ project's checks. When one step must finish before the next starts, use
   tasks and which definition wins.
 - [Task templates](/tasks/templates.html): share tools, environment variables,
   and arguments across tasks.
+- [Built-in shell](/tasks/builtin-shell.html): run portable inline commands
+  across Linux, macOS, and Windows with `shell = "mise"` (experimental).
+- [Matrix runs](/tasks/matrix.html): run a task once per combination of tool
+  versions, locally or as one CI job per cell (experimental).
 - [Task caching](/tasks/caching.html): skip or restore work whose inputs have
   not changed.
+- [Remote task cache](/tasks/remote-cache.html): share artifact cache entries
+  between CI and developer machines (experimental).
+- [Remote task execution](/tasks/remote-execution.html): run tasks on another
+  machine over SSH with `mise run --on` and sync declared outputs back
+  (experimental).
 - [Monorepo tasks](/tasks/monorepo.html): run tasks across several project
   roots.
+- [Workspace project graph](/tasks/workspace-graph.html): infer projects and
+  dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces for
+  `--affected` and upstream tasks.
 - [OpenTelemetry](/tasks/opentelemetry.html): export a trace of each run to
-  see which tasks are slow or failing.
+  see which tasks are slow or failing (experimental).
 - [Task configuration reference](/tasks/task-configuration.html): every task
   property and `task.*` setting.

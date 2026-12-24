@@ -180,7 +180,7 @@ export const sidebar: SidebarItem[] = [
         collapsed: true,
         items: [
           {
-            text: "Workspace project graph (experimental)",
+            text: "Workspace project graph",
             link: "/tasks/workspace-graph",
           },
         ],

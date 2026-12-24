@@ -256,44 +256,39 @@ Use `--affected-committed` for a reproducible run that ignores whatever is in
 your working tree. `--affected-uncommitted` and `--affected-untracked` fail when
 the head revision is not the current checkout.
 
-mise selects:
+How mise maps each changed file to affected projects:
 
-- the project that owns each changed file (the deepest project root that
-  contains it);
-- every project whose config [`include`s](/configuration.html#include) a changed
-  file, as if the file were inside it, so a shared `toolsets/go.toml` selects
-  only the projects that include it, even when it belongs to no project. A
-  config also applies to projects nested below its directory, so those are
-  selected too. A file outside every project still selects every project when
-  no project includes it, when a config outside every project (such as the
-  root `mise.toml`) includes it, or when mise could not read every config;
-- every project, when a changed file belongs to no project or matches
-  [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task),
-  except for the files below;
-- no project, for a changed file that matches
-  [`monorepo.affected_ignore`](#affected-ignore);
-- only the projects of the matching provider, for a changed root workspace
-  manifest that belongs to no project
-  ([details](#affected-root-manifests));
-- for a changed `pnpm-lock.yaml`, `uv.lock`, or `Cargo.lock`, only the projects
-  whose lockfile entries changed, comparing the merge base with your working
-  tree when it counts. For `uv.lock` and `Cargo.lock`, that is each workspace
-  member that depends, directly or through other packages, on a package whose
-  entry was added, removed, or changed. If the change cannot be attributed (the
-  lockfile does not parse, it is new or deleted, a workspace member was added
-  or removed, something outside the package list changed, or no member depends
-  on the changed package), every project of that ecosystem is selected. The
-  last case is how a uv workspace root without a `[project]` table behaves: uv
-  installs its `[dependency-groups]` into the environment every member shares,
-  so a change to one of those packages selects every uv project. Declare a
-  group in the members that use it to have it select only them. pnpm 11 and
-  later can write `pnpm-lock.yaml` as two YAML documents, the first locking
-  pnpm itself and the config dependencies: a change to that one selects every
-  Node project. Other lockfiles count as ordinary files;
-- every project that depends on a selected project, directly or through others.
+| Changed file                                                                                                                            | Projects selected                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| File inside a project                                                                                                                   | The deepest project root containing the file.                                                                                                                                                                                                                                                                                                                                          |
+| File matching [`monorepo.affected_ignore`](#affected-ignore)                                                                            | None, unless the file also matches `task_config.global_inputs`.                                                                                                                                                                                                                                                                                                                        |
+| File included via [`include`](/configuration.html#include)                                                                              | Every project whose config includes it, plus projects nested below that config's directory (so a shared `toolsets/go.toml` selects only the projects that include it). A file outside every project still selects every project when no project includes it, when a config outside every project (such as the root `mise.toml`) includes it, or when mise could not read every config. |
+| Root workspace manifest belonging to no project                                                                                         | Only the projects of the matching provider ([details](#affected-root-manifests)).                                                                                                                                                                                                                                                                                                      |
+| `pnpm-lock.yaml`, `uv.lock`, or `Cargo.lock`                                                                                            | Only the projects whose lockfile entries changed ([details](#affected-lockfiles)).                                                                                                                                                                                                                                                                                                     |
+| Any other file outside every project, or a file matching [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task) | Every project.                                                                                                                                                                                                                                                                                                                                                                         |
 
-Then mise runs the matching tasks in those projects. Their dependencies run as
-usual, so a selected task can still run a prerequisite in an unchanged project.
+For every selected project, mise also selects every project that depends on it,
+directly or through other projects. It then runs the matching tasks in those
+projects. Their dependencies run as usual, so a selected task can still run a
+prerequisite in an unchanged project.
+
+### Lockfile attribution {#affected-lockfiles}
+
+For `pnpm-lock.yaml`, `uv.lock`, and `Cargo.lock`, mise compares the lockfile at
+the merge base with the target revision (or your working tree when it counts)
+and selects only the projects affected by changed entries:
+
+| Lockfile         | Attribution rule                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Cargo.lock`     | Each Cargo workspace member that depends, directly or transitively, on a package whose entry was added, removed, or changed.                                                                                                                                                                                                                                           |
+| `uv.lock`        | Each uv workspace member that depends, directly or transitively, on a package whose entry was added, removed, or changed. A virtual uv workspace root without `[project]` installs its `[dependency-groups]` into the shared environment, so changes to those packages select every uv project; declare a group in the members that use it to scope selection to them. |
+| `pnpm-lock.yaml` | Each Node.js workspace package whose lockfile entries changed. pnpm 11 and later can write `pnpm-lock.yaml` as two YAML documents, the first locking pnpm itself and config dependencies; a change to that first document selects every Node.js project.                                                                                                               |
+
+If a change cannot be attributed to specific projects, mise falls back to
+selecting every project of that ecosystem. This happens when the lockfile does
+not parse, is newly added or deleted, adds or removes a workspace member,
+changes fields outside the package list, or changes a package no workspace
+member depends on. Other lockfiles count as ordinary files.
 
 ### Tasks that depend on or read another project {#affected-task-edges}
 

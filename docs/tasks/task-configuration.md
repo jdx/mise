@@ -5,25 +5,14 @@ socialDescription: "Look up every task property, task_config option, and setting
 
 # Task configuration reference
 
-Find every property a task accepts, the `[task_config]` options that set
-defaults for a config root, the environment variables mise gives each task, and
-the settings that change how tasks run. New to tasks? Start with
+Reference for `[tasks.<name>]` properties, `[task_config]` options, and the
+settings that change how tasks run. For an introduction, start with
 [TOML tasks](/tasks/toml-tasks.html) or [file tasks](/tasks/file-tasks.html).
 
-Set properties in a `[tasks.<name>]` table in `mise.toml`, in a
-[TOML task file](/tasks/task-discovery.html#included-toml-files), or in `#MISE`
-comments at the top of a file task. File-task headers accept the same
-properties and values, except `run`, `run_windows` and `file`, since the script
-is the command, and `usage`, since arguments use `#USAGE` lines. mise warns
-about those four and ignores them. A header that sets a property to a value of
-the wrong type gets a warning and that property is ignored, so one broken
-script does not stop the other tasks loading. A bad `confirm`, `lock`, `cache`,
-`extends`, `deny_*` or `allow_*` value is an error instead, so a typo cannot
-remove a confirmation prompt, a lock, or a sandbox restriction such as
-`cache.sandbox` or an allow list, which turns on its matching deny.
-A header line that is not valid TOML, such as `#MISE deny_net=` with no value,
-is an error for every property.
-To share properties between tasks, use [task templates](/tasks/templates.html).
+Set task properties in a `[tasks.<name>]` table in `mise.toml`, in an
+[included TOML task file](/tasks/task-discovery.html#included-toml-files), or in
+`#MISE` comments at the top of a file task. To share properties across tasks,
+use [task templates](/tasks/templates.html).
 
 ::: warning Experimental
 Properties and options marked experimental require this setting. Without it,
@@ -38,27 +27,43 @@ experimental = true
 
 ## Task properties
 
-| Group                                                     | Properties                                                                                                                                                                                                                     |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [Command](#command)                                       | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends) |
-| [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                      |
-| [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                               |
-| [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools), [`enable_tools`](/tasks/task-configuration.html#enable-tools)                                                     |
-| [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                          |
-| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                         |
-| [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                    |
-| [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                            |
-| [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                      |
+| Group                                                     | Properties                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Command](#command)                                       | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends)                                                       |
+| [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                                                                            |
+| [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                                                                                     |
+| [Environment and tools](#environment-and-tools)           | [`mise_env`](/tasks/task-configuration.html#mise-env), [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools), [`enable_tools`](/tasks/task-configuration.html#enable-tools), [`matrix`](/tasks/task-configuration.html#matrix) |
+| [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                                                                                |
+| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                                               |
+| [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                                                                          |
+| [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                                                                                  |
+| [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                                                                            |
 
 The rest of the page covers [`[task_config]` options](#task-config-options),
-[environment variables mise sets](#environment-variables-mise-sets), and
-[settings](#settings).
+[related references](#related-reference), and [settings](#settings).
+
+### File-task headers
+
+`#MISE` headers in a file task accept the same properties and values as a
+`[tasks.<name>]` table, with these rules:
+
+- `run`, `run_windows`, `file`, and `usage` have no effect in a header (the
+  script is the command, and arguments use `#USAGE` lines); mise warns and
+  ignores them.
+- A header value of the wrong type warns and skips that property, so one broken
+  script does not prevent other tasks from loading.
+- A bad value for `confirm`, `lock`, `cache`, `extends`, `deny_*`, or `allow_*`
+  is an error instead, so a typo cannot drop a prompt, lock, or sandbox
+  restriction (including `cache.sandbox` or an allow list that enables its
+  matching deny).
+- A header line that is not valid TOML, such as `#MISE deny_net=` with no value,
+  is an error for every property.
 
 ## Command
 
 ### `run`
 
-- **Type**: `string | (string | { task: string, args?: string[], env?: { [key]: string } } | { tasks: string[] } | { parallel: string[] })[]`
+Type: `string | (string | { task: string, args?: string[], env?: { [key]: string } } | { tasks: string[] } | { parallel: string[] })[]`.
 
 The command to run. A string runs one script. An array runs its entries in
 order and stops at the first one that fails.
@@ -71,9 +76,11 @@ run = "cargo test"
 run = ["cargo fmt --check", "cargo clippy", "cargo test"]
 ```
 
-An array entry can also run other tasks. `{ task = "name" }` runs one task,
-with optional `args` and `env`, and `{ tasks = [...] }` runs several in
-parallel. Each referenced task runs with its own dependencies.
+An array entry can also run other tasks: `{ task = "name" }` runs one task with
+optional `args` and `env`, and `{ tasks = [...] }` runs several in parallel.
+Each referenced task runs with its own dependencies. See
+[run steps in order](/tasks/architecture.html#run-steps-in-order) for how steps
+differ from `depends` in scheduling and `mise tasks deps`.
 
 ```mise-toml
 [tasks.release]
@@ -84,13 +91,12 @@ run = [
 ]
 ```
 
-These steps are not [`depends`](#depends) edges, so
-[`mise tasks deps`](/cli/tasks/deps.html) does not show them. They also don't
-change the [default output style](/tasks/running-tasks.html#output-in-run-groups),
-so tasks running in parallel here can print unlabelled lines.
+Run steps do not change the
+[default output style](/tasks/running-tasks.html#output-in-run-groups), so tasks
+running in parallel here can print unlabelled lines.
 
-`{ parallel = [...] }` runs scripts in parallel without giving each one a task
-of its own:
+`{ parallel = [...] }` runs inline scripts in parallel without giving each one a
+task of its own:
 
 ```mise-toml
 [tasks.check]
@@ -100,27 +106,23 @@ run = [
 ]
 ```
 
-Each script runs as the task's own scripts do: in its directory, with its
-`env`, `tools`, `shell`, `secrets` and [`usage`](#usage) values, and in its
-[`cache.sandbox`](/tasks/caching.html#cache-sandbox). The task's `sources`
-check and cache entry cover its parallel scripts too. Each is named after the
-task with a number, such as `[check#1]`; its output lines carry that label only
-in [output styles](/tasks/running-tasks.html#output-in-run-groups) that label
-lines, such as `prefix`. As with `{ tasks = [...] }`,
-the step finishes when all of its scripts have, a failing script stops the
-others, and [`jobs`](/configuration/settings.html#jobs) limits how many run at
-once. With `--continue-on-error`, the other scripts finish instead of being
-stopped, and the task still fails once they have. A task without a `usage` spec appends its arguments to its last script;
-it does not append them to parallel scripts.
+Each parallel script inherits the task's directory, `env`, `tools`, `shell`,
+`secrets`, [`usage`](#usage) values, and
+[`cache.sandbox`](/tasks/caching.html#cache-sandbox), and shares the task's
+`sources` check and cache entry. Scripts are labelled with a number (such as
+`[check#1]`) in output styles that label lines, bounded by
+[`jobs`](/configuration/settings.html#jobs), and stopped together on failure
+unless `--continue-on-error` is set. A task without a `usage` spec does not
+append extra CLI arguments to parallel scripts.
 
 A task can use [`file`](#file) instead of `run`, inherit `run` from a template
-with [`extends`](#extends), or have only `depends` to group other tasks. A task
-that needs nothing but `run` can be written in one line, such as
+with [`extends`](#extends), or omit `run` and use only `depends` or `daemons`.
+A task that needs nothing but `run` can be written on one line, such as
 `tasks.lint = "eslint ."` or `tasks.ci = ["cargo fmt --check", "cargo test"]`.
 
 ### `run_windows`
 
-- **Type**: same as [`run`](#run)
+Type: same as [`run`](#run).
 
 On Windows, mise runs this instead of `run`. It accepts the same forms as
 `run`. Without it, Windows runs `run`.
@@ -144,7 +146,7 @@ for pairing a script with a Windows version.
 
 ### `file`
 
-- **Type**: `string`
+Type: `string`.
 
 Run a script file instead of an inline `run` command. mise resolves a relative
 path from the task's config root, the same directory used as the default
@@ -163,11 +165,12 @@ file = "scripts/release.sh"
 
 ### `shell`
 
-- **Type**: `string`
-- **Default**: [`task_config.shell`](#task_config.shell) if set, otherwise the
-  [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
-  or [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
-  setting
+Type: `string`. Default: [`task_config.shell`](#task_config.shell) if set,
+otherwise the
+[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
+or
+[`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
+setting.
 
 The interpreter command, with its arguments, that runs the task's `run`
 scripts:
@@ -201,10 +204,9 @@ set to `true`.
 
 ### `dir`
 
-- **Type**: `string`
-- **Default**: [`task_config.dir`](#task_config.dir) if set, otherwise
-  <code v-pre>{{ config_root }}</code>, the project directory (for
-  `~/src/myproj/.config/mise.toml`, that is `~/src/myproj`)
+Type: `string`. Default: [`task_config.dir`](#task_config.dir) if set,
+otherwise <code v-pre>{{ config_root }}</code>, the project directory (for
+`~/src/myproj/.config/mise.toml`, that is `~/src/myproj`).
 
 The directory the task runs in. The value supports Tera templates. Set it to
 <code v-pre>{{ cwd }}</code> to run the task in the directory you called mise
@@ -221,7 +223,7 @@ The directory you called mise from is also available to every task as
 
 ### `usage`
 
-- **Type**: `string`
+Type: `string`.
 
 A [usage spec](/tasks/task-arguments.html) that declares the task's arguments
 and flags. mise parses them, shows them in `--help` and completions, and
@@ -242,8 +244,7 @@ An argument or flag can take its value from an environment variable with
 
 ### `raw_args`
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 When `true`, mise does not parse the task's arguments at all. Every argument,
 including `--help` and `-h`, goes to the command unchanged. Use it for a task
@@ -268,7 +269,7 @@ and `-h`. Arguments after that separator belong to the task, so
 
 ### `extends`
 
-- **Type**: `string`
+Type: `string`.
 
 The name of a [task template](/tasks/templates.html) to inherit properties
 from. Properties set on the task override the template's, following the
@@ -290,7 +291,7 @@ A file task names its template with `#MISE extends="python:test"`.
 
 ### `description`
 
-- **Type**: `string`
+Type: `string`.
 
 Shown by `mise tasks ls`, the `mise run` picker, the task's `--help`, and shell
 completions.
@@ -303,7 +304,7 @@ run = "cargo build"
 
 ### `alias`
 
-- **Type**: `string | string[]`
+Type: `string | string[]`.
 
 Other names that run the task:
 
@@ -319,7 +320,7 @@ config.
 
 ### `tags`
 
-- **Type**: `string | string[]`
+Type: `string | string[]`.
 
 Words that say what kind of task this is, such as `build`, `test`, `lint`,
 `format`, or `slow`. `mise run --tag lint` runs every task tagged `lint`,
@@ -344,8 +345,7 @@ to those of every task that extends it. See
 
 ### `hide`
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 Hide the task from help output, completions, and `mise tasks ls`, for example
 for internal or deprecated tasks. `mise tasks ls --hidden` lists hidden tasks,
@@ -359,7 +359,7 @@ run = "echo my internal task"
 
 ### `confirm`
 
-- **Type**: `string | { message: string, default?: "yes" | "no", yes?: string, no?: string }`
+Type: `string | { message: string, default?: "yes" | "no", yes?: string, no?: string }`.
 
 A prompt shown before the task's own command runs, for tasks that are
 destructive or slow. The task's [`depends`](#depends) have already run by
@@ -393,30 +393,22 @@ run = "./deploy.sh ${usage_environment}"
 
 ## Ordering
 
-For how mise schedules tasks from these properties, see
+For how mise schedules tasks, deduplicates shared prerequisites, and inspects
+the dependency graph, see
 [Dependencies and execution order](/tasks/architecture.html).
 
 ### `depends`
 
-- **Type**: `string | (string | string[] | { task?: string, tag?: string | string[], args?: string[], env?: { [key]: string }, optional?: bool })[]`.
-  A table entry needs `task`, `tag`, or both.
+Type: `string | (string | string[] | { task?: string, tag?: string | string[], args?: string[], env?: { [key]: string }, optional?: bool })[]`
+(a table entry requires `task`, `tag`, or both).
 
-Tasks that must finish before this task runs. When several tasks share a
-dependency, it runs once. Two entries share a dependency only when the task
-name, arguments, and `env` all match: `build` and `build --release` are two
-separate runs, including when you run `mise run build --release` and another
-task depends on plain `build`. To get one run, give every dependent the same
-arguments, for example by forwarding them with
-`depends = ['build {% if usage.release %}--release{% endif %}']`. mise runs
-whatever it can in parallel, up to [`jobs`](/configuration/settings.html#jobs)
-tasks at a time.
-
-Each entry is a task name, an alias, or a
-[pattern](/tasks/running-tasks.html#wildcards) such as `lint:*`, optionally
-followed by arguments. Write it as one string (`"build --release"`), as an
+Tasks that must succeed before this task runs. Each entry is a task name, an
+alias, or a [pattern](/tasks/running-tasks.html#wildcards) such as `lint:*`,
+optionally with arguments. Write it as one string (`"build --release"`), as an
 array (`["build", "--release"]`), or as a table
 (`{ task = "build", args = ["--release"] }`). In a monorepo, use `//path:task`
-names; see [Monorepo tasks](/tasks/monorepo.html).
+or `^task` names; see [Monorepo tasks](/tasks/monorepo.html) and
+[Upstream task dependencies](/tasks/workspace-graph.html#upstream-task-dependencies).
 
 ```mise-toml
 [tasks.build]
@@ -427,8 +419,11 @@ depends = ["build", "lint:*"]
 run = "cargo test"
 ```
 
-[`mise tasks deps`](/cli/tasks/deps.html) shows the graph that `depends`,
-`depends_post`, and `wait_for` declare.
+Two entries share a single run only when the task name, arguments, and `env` all
+match. To deduplicate across dependents, pass the same arguments to each
+reference (for example
+`depends = ['build {% if usage.release %}--release{% endif %}']`). See
+[How mise schedules a run](/tasks/architecture.html#how-mise-schedules-a-run).
 
 #### Passing environment variables to dependencies
 
@@ -514,15 +509,14 @@ With a `task` as well, the entry keeps only the matching tasks that have the
 tag, like `mise run --tag lint 'check:*'`. It fails when no task is selected,
 unless `optional = true`. A task never depends on itself, so a task tagged
 `lint` can sit in a `{ tag = "lint" }` entry of its own. `tag` also works in
-[`depends_post`](/tasks/task-configuration.html#depends-post) and
-[`wait_for`](/tasks/task-configuration.html#wait-for).
+[`depends_post`](/tasks/task-configuration.html#depends-post) and [`wait_for`](/tasks/task-configuration.html#wait-for).
 
 ### `depends_post`
 
-- **Type**: same as [`depends`](#depends)
+Type: same as [`depends`](#depends).
 
-Like `depends`, but these tasks run after this task finishes. Use it for
-cleanup or reporting that must follow the task:
+Tasks that run after this task finishes, using the same entry forms (arguments,
+environment variables, tags, and `optional`) as [`depends`](#depends):
 
 ```mise-toml
 [tasks.test]
@@ -531,24 +525,20 @@ depends_post = ["stop-services"]
 ```
 
 Post-dependencies run whether this task succeeds or fails, as long as it
-started. If one of its `depends` fails first, they are skipped. Their own
-dependencies also wait for this task, so a whole cleanup chain runs after the
-main work. A post-dependency's own `depends` work like any other: if one of
-them fails, that post-dependency is skipped, and the others still run. With
-`--continue-on-error`, it still runs, as any task does after a failed
-dependency (see
+started. If one of this task's `depends` fails first, they are skipped. Their
+own `depends` also wait for this task, and if one of those fails, that
+post-dependency is skipped unless `--continue-on-error` is set (see
 [When a task fails](/tasks/running-tasks.html#when-a-task-fails)). A task
 listed in both `depends` and `depends_post` runs twice, once before and once
-after. Entries accept the same arguments, environment variables, and
-`optional` flag as `depends`.
+after. See [`depends_post`](/tasks/architecture.html#depends-post).
 
 ### `wait_for`
 
-- **Type**: same as [`depends`](#depends)
+Type: same as [`depends`](#depends).
 
-Like `depends`, this waits for the listed tasks to finish before running.
-Unlike `depends`, it does not add them to the run; it only waits for them when
-they are already scheduled.
+Wait for the listed tasks to finish before running, without adding them to the
+run. Entries accept the same forms (`args`, `env`, `tag`, `optional`) as
+[`depends`](#depends). See [`wait_for`](/tasks/architecture.html#wait-for).
 
 ```mise-toml
 [tasks.lint]
@@ -556,29 +546,24 @@ wait_for = ["render"] # render writes JS files; if it is running, wait for it
 run = "eslint ."
 ```
 
-Entries accept the same arguments, environment variables, and `optional` flag
-as `depends`. Use `optional = true` to allow a name or pattern that matches no
-configured task. Matching depends on what the entry specifies:
+Matching depends on what the entry specifies:
 
 - `wait_for = ["setup"]` matches `setup` by name, whatever its arguments or
-  environment. It waits for a `setup` started by `depends = ["DEBUG=1 setup"]`.
+  environment (including a `setup` started by `depends = ["DEBUG=1 setup"]`).
 - `wait_for = ["setup arg1"]` or `wait_for = ["DEBUG=1 setup"]` matches only a
   `setup` running with those exact arguments or environment variables.
+- Use `optional = true` to allow a name or pattern that matches no configured
+  task.
 
 ### `daemons` <Badge type="warning" text="experimental" />
 
-- **Type**: `bool | string | table | (string | table)[]`
+Type: `bool | string | { name: string, stop?: "after" } | (string | { name: string, stop?: "after" })[]`.
+Default: `false`.
 
-[Project daemons](/daemons.html) that must be running and ready before the task
-runs. Requires pitchfork 2.25.0 or later.
-
-| Value                   | Requirement                                      |
-| ----------------------- | ------------------------------------------------ |
-| `"postgres"`            | One named daemon.                                |
-| `["postgres", "redis"]` | Each named daemon.                               |
-| `{ name, stop }`        | One named daemon, with options.                  |
-| `true`                  | All daemons in the task's project configuration. |
-| `false` or omitted      | No daemon requirement.                           |
+[Project daemons](/daemons.html#tasks-that-require-daemons) that must be running
+and ready before the task starts. Requires pitchfork 2.25.0 or later. Pass one
+name (`"postgres"`), a list of names or `{ name, stop = "after" }` tables,
+`true` for all daemons in the project's config, or `false` for none:
 
 ```mise-toml
 [daemons]
@@ -589,47 +574,24 @@ daemons = "postgres"
 run = "npm test"
 ```
 
-mise starts missing daemons and waits until they are ready before the task
-runs. They keep running afterwards; stop them with
-[`mise daemons stop`](/cli/daemons/stop.html).
-
-A table entry with `stop = "after"` instead stops the daemon when the run ends,
-if the run started it. It can stand alone or sit in a list with names:
-
-```mise-toml
-[daemons]
-postgres = "18"
-
-[daemons.api]
-run = "cargo run --bin api-server"
-
-[tasks."test:api"]
-daemons = [{ name = "api", stop = "after" }, "postgres"]
-run = "cargo test --test api"
-```
-
-See [Stop a daemon after the run](/daemons.html#stop-after-the-run) for when the
-daemon is left running.
+See [Start daemons before a task](/daemons.html#tasks-that-require-daemons) and
+[Stop a daemon after the run](/daemons.html#stop-after-the-run) for lifecycle
+rules and `stop = "after"` examples.
 
 Names must match `[daemons]` entries in the task's own project configuration
-hierarchy, including inherited declarations. In a monorepo, a dependency task
-in another project resolves its names there, not in the calling project's
-config. An unknown name fails the run.
-
-`--skip-deps` and the `task.skip_depends` setting skip daemon requirements.
-`--dry-run` still checks the names and the experimental setting but starts
-nothing. Safe mode blocks task daemon startup.
-
-A subtask reached through a `run = [{ task = "..." }]` entry is resolved after
-the run has started, so its own `daemons` are not started. Declare the
-requirement on the task you invoke. For setup and readiness checks, see the
-[daemon guide](/daemons.html#tasks-that-require-daemons).
+hierarchy (or a [shared daemon](/daemons/sharing.html#use-a-daemon-from-another-project));
+in a monorepo, a dependency task in another project resolves its names there,
+not in the calling project's config, and an unknown name fails the run.
+`--skip-deps` and `task.skip_depends` skip daemon startup. `--dry-run` validates
+names and the experimental setting without starting daemons. Safe mode blocks
+task daemon startup. A subtask called through `run = [{ task = "..." }]` does
+not start its own `daemons`; declare them on the task you invoke.
 
 ## Environment and tools
 
 ### `mise_env`
 
-- **Type**: `string`
+Type: `string`.
 
 The [config environments](/configuration/environments.html) whose files give this
 task its `env`, `vars` and `tools`, so you don't need to pass `-E` to run it:
@@ -671,9 +633,9 @@ loads, such as `description` and `sources`, keep the invocation's values.
 
 ### `env`
 
-- **Type**: `{ [key]: string | int | bool | directive }`, the same value forms
-  as top-level [`[env]`](/environments/), including directive tables such as
-  `{ required = true }` and `_.file` or `_.path` directives
+Type: `{ [key]: string | int | bool | directive }`, using the same value forms
+as top-level [`[env]`](/environments/), including directive tables such as
+`{ required = true }` and `_.file` or `_.path` directives.
 
 Environment variables for this task's commands. They are not passed to its
 `depends` tasks. A task started from `run`, as `mise run other-task` is here,
@@ -696,7 +658,7 @@ values in task output, see [redaction](/environments/secrets/#redaction).
 
 ### `vars` {#task-vars}
 
-- **Type**: `{ [key]: string | int | bool | directive }`
+Type: `{ [key]: string | int | bool | directive }`.
 
 Values available as <code v-pre>{{ vars.NAME }}</code> when mise renders this
 task. Top-level [`[vars]`](/configuration/vars.html) are available in every
@@ -727,7 +689,7 @@ see [configuration variables](/configuration/vars.html#value-directives).
 
 ### `secrets` <Badge type="warning" text="experimental" />
 
-- **Type**: `string | string[]`
+Type: `string | string[]`.
 
 Secret keys this task receives when it starts, resolved from the project's
 [secrets source](/environments/secrets/fnox.html) (`[secrets.fnox]`). Only this
@@ -759,7 +721,7 @@ daemons, or `mise bootstrap`. Grant secrets to a remote task for one run with
 
 ### `tools`
 
-- **Type**: `{ [key]: string | { version | path | prefix | ref: string, ...tool options } }`
+Type: `{ [key]: string | { version | path | prefix | ref: string, ...tool options } }`.
 
 Tools to install and activate for this task only. They do not apply to its
 dependencies.
@@ -783,7 +745,7 @@ container images; add `--monorepo` to include every configured monorepo root.
 
 ### `enable_tools`
 
-- **Type**: `string[]`
+Type: `string[]`.
 
 Run the task with only these tools of the config, instead of every tool in
 `[tools]`. The others are not on the task's `PATH` and are not part of its
@@ -819,7 +781,7 @@ it is not part of the key.
 
 ### `matrix` <Badge type="warning" text="experimental" />
 
-- **Type**: `{ [tool]: string[] }`
+Type: `{ [tool]: string[] }`.
 
 Run the task once per combination of these tool versions. Each run uses the
 task's `tools` with that combination's versions in place.
@@ -837,7 +799,7 @@ and starting one CI job per combination.
 
 ### `skip_if`
 
-- **Type**: `string`
+Type: `string`.
 
 A shell command mise runs before the task. If it exits 0, mise skips the task,
 prints `skip_if condition met, skipping`, and counts the task as successful;
@@ -853,13 +815,13 @@ run = "examplectl workspace init"
 The command runs in the task's directory with the task's shell, environment,
 and sandbox, after its [`depends`](#depends) and before
 [`confirm`](#confirm). Its output is discarded and it gets no stdin, so it
-cannot prompt. It does not receive the task's
-[`secrets`](/tasks/task-configuration.html#secrets), which mise resolves only
-for a task that runs. A command that cannot start, times out (it shares the
-task's [`timeout`](#timeout)), or is killed by a signal fails the task. It supports
-Tera templates and the task's arguments, like `confirm`, and works in file
-tasks as `#MISE skip_if="..."`. `mise run --force` runs the task without
-checking, and `mise run --dry-run` prints the command without running it.
+cannot prompt. It does not receive the task's [`secrets`](/tasks/task-configuration.html#secrets), which mise
+resolves only for a task that runs. A command that cannot start, times out (it
+shares the task's [`timeout`](#timeout)), or is killed by a signal fails the
+task. It supports Tera templates and the task's arguments, like `confirm`, and
+works in file tasks as `#MISE skip_if="..."`. `mise run --force` runs the task
+without checking, and `mise run --dry-run` prints the command without running
+it.
 
 A skipped task does not count as having done work, so a dependent task with
 fresh [`sources`](#sources) still skips. To make a task fail rather than skip
@@ -868,19 +830,14 @@ when something is missing, check for it in `run`, for example
 
 ### `sources`
 
-- **Type**: `string | string[]`
+Type: `string | string[]`.
 
-Files the task reads. When `sources` is set, mise skips the task if the newest
-source file is older than the newest output (outputs default to
-`{ auto = true }`), and the set of source files, with their sizes and
-timestamps, matches what mise recorded after the last successful run. A missing
-output always makes the task run, and so does `mise run --force`. To compare
-file contents instead of timestamps, set
-[`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents).
-To treat equal timestamps as up to date, set
-[`task.source_freshness_equal_mtime_is_fresh`](/configuration/settings.html#task.source_freshness_equal_mtime_is_fresh).
-See [what makes a task stale](/tasks/caching.html#what-makes-a-task-stale) for
-the full rules.
+Paths or glob patterns for the files the task reads. Used by freshness checks,
+the [artifact cache](/tasks/caching.html), [`mise watch`](/cli/watch.html),
+[`mise run --affected`](/tasks/workspace-graph.html#affected-tasks), and
+[`task_source_files()`](/templates.html#task-source-files). See
+[What makes a task stale](/tasks/caching.html#what-makes-a-task-stale) for
+freshness rules, hash-based checks, and `--force`.
 
 ```mise-toml
 [tasks.build]
@@ -889,22 +846,12 @@ sources = ["Cargo.toml", "src/**/*.rs"]
 outputs = ["target/debug/mycli"]
 ```
 
-This runs `cargo build` only when `mise.toml`, `Cargo.toml`, or a `.rs` file
-under `src` changed since the last build. The files that define the task, such
-as its config file or script, always count as sources, so editing the task
-definition also makes it run.
+Entries accept globs (`src/**/*.rs`) and brace alternatives (`src/**/*.{js,ts}`).
+When patterns match no files, mise prints a warning. Keep globs narrow so
+freshness checks do not scan large directories.
 
-Entries are paths or glob patterns such as `src/**/*.rs`. Brace alternatives
-such as `src/**/*.{js,ts}` work in freshness checks, in
-[`mise watch`](/cli/watch.html), which uses `sources` to decide what to watch,
-and in [`task_source_files()`](/templates.html#task-source-files). mise checks
-the timestamp of every matched file, so very broad globs slow down every run.
-When the patterns match no files, mise warns that the task has sources defined
-but no matching files were found. This usually means a pattern has a typo.
-
-Relative entries resolve from the task's directory (its [`dir`](#dir), or the
-project root when it has none) and may use `..` to reach files above it, such
-as a `node_modules` directory at the root of a monorepo:
+Relative entries resolve from the task's [`dir`](#dir) (or config root when
+unset) and may use `..` to reach files above it:
 
 ```mise-toml
 [tasks.build]
@@ -914,9 +861,8 @@ sources = ["src/**/*.ts", "../../node_modules/**"]
 outputs = ["dist"]
 ```
 
-`sources` and `outputs` can use the task's parsed [usage](#usage) arguments.
-mise renders them for each invocation before it checks freshness or the
-artifact cache:
+`sources` and `outputs` can use the task's parsed [`usage`](#usage) arguments,
+rendered before freshness or cache checks:
 
 ```mise-toml
 [tasks.compile]
@@ -926,29 +872,22 @@ sources = ["src/{{ usage.target }}/**"]
 outputs = ["dist/{{ usage.target }}"]
 ```
 
-Entries can also reference a named group with `@group:<name>`; see
-[`task_config.input_groups`](#task_config.input_groups).
-[`task_config.global_inputs`](#task_config.global_inputs) adds sources to every
+Entries can reference a named group with `@group:<name>`
+([`task_config.input_groups`](#task_config.input_groups)), and
+[`task_config.global_inputs`](#task_config.global_inputs) adds patterns to every
 task under a config root.
 
 #### Sources of upstream projects {#upstream-sources}
 
-In a [workspace graph](/tasks/workspace-graph.html), prefix a glob with `^` to
-apply it to every project the task's project depends on, directly or through
-other projects:
+In a [workspace project graph](/tasks/workspace-graph.html), prefix a glob with
+`^` (or exclude with `!^`) to apply it to every upstream project the task's
+project depends on. See
+[Upstream sources](/tasks/workspace-graph.html#upstream-sources).
 
-```toml
-[tasks.test]
-run = "uv run --frozen pytest"
-sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
-```
-
-See [upstream sources](/tasks/workspace-graph.html#upstream-sources).
-
-`mise run --affected` matches changed files against these patterns the way
-gitignore does. In a task at the monorepo root, a bare name such as `go.mod`
-also matches that name in every subdirectory. A path such as `./go.mod`, or
-`../../go.mod` from a project, names that file alone.
+`mise run --affected` matches changed files against `sources` using gitignore
+rules: at the monorepo root, a bare name such as `go.mod` matches in any
+subdirectory, whereas `./go.mod` (or `../../go.mod` from a project) matches only
+that file.
 
 #### Excluding sources
 
@@ -995,15 +934,16 @@ run = "npm run build"
 Here a file under `pkg/` is a source unless git ignores it, and every file
 under `pkg/dist/` is a source even though `.gitignore` lists `dist/`. A file git
 tracks stays a source even when an ignore rule matches it. That includes a
-deleted file for [`--affected`](running-tasks.md#affected-tasks): a task whose
-`sources` match it is still affected.
+deleted file for [`--affected`](/tasks/running-tasks.html#affected-tasks): a
+task whose `sources` match it is still affected.
 
 mise reads the repository's own rules: every `.gitignore` in the work tree and
 `.git/info/exclude`. It leaves out your global excludes file
 (`core.excludesFile`), so the same files count as sources on every machine.
 Inside a submodule, that submodule's own rules and tracked files apply, as in
 git. A task that runs in a git worktree or a cloned repository uses that
-repository's rules, even when it sits in a folder an outer repository ignores. Files inside `.git` are always excluded. Outside a git work tree, the entry
+repository's rules, even when it sits in a folder an outer repository ignores.
+Files inside `.git` are always excluded. Outside a git work tree, the entry
 excludes nothing.
 
 When no positive entry follows `!@gitignore`, mise does not walk into a
@@ -1021,17 +961,12 @@ depends on it runs too; see [Dependencies](/tasks/caching.html#dependencies).
 
 ### `outputs`
 
-- **Type**: `string | string[] | { auto: true }`
-- **Default**: `{ auto = true }`
+Type: `string | string[] | { auto: true }`. Default: `{ auto = true }`.
 
-The files or directories the task creates. They are the other half of the
-[`sources`](#sources) freshness check, and the files the
-[artifact cache](/tasks/caching.html) stores and restores.
-
-Entries that start with `!` exclude matching outputs. As with `sources`, mise
-evaluates entries in order, a later entry can include a path again, and `\!`
-escapes a literal leading `!`. Output globs support brace alternatives such as
-`dist/{client,server}/**`.
+The files or directories the task creates, used by freshness checks and the
+[artifact cache](/tasks/caching.html). Entries accept globs, brace alternatives
+(`dist/{client,server}/**`), `!` exclusions evaluated in order, and `\!` to
+escape a leading `!`:
 
 ```mise-toml
 [tasks.build]
@@ -1040,20 +975,16 @@ sources = ["src/**"]
 outputs = ["dist", "!dist/**/*.map", "!dist/.vite/**"]
 ```
 
-Excluded files take no part in freshness checks and are not stored in
-artifact-cache entries. When mise restores a cached artifact, it keeps excluded
-files that already exist under an output directory.
-
-With the default, `outputs = { auto = true }`, you can use `sources` without
-naming an output file, and `outputs = []` declares that the task writes no
-files. See [Outputs](/tasks/caching.html#outputs) for how each form affects
-freshness checks, and [Requirements](/tasks/caching.html#requirements) for the
-outputs the artifact cache needs.
+Excluded files are ignored by freshness checks, omitted from artifact-cache
+entries, and left untouched on disk when mise restores a cached artifact. See
+[Outputs](/tasks/caching.html#outputs) for how `{ auto = true }`, explicit
+paths, and `outputs = []` behave, and
+[Requirements](/tasks/caching.html#requirements) for artifact-cache output
+rules.
 
 ### `watch`
 
-- **Type**: `{ no_vcs_ignore: bool }`
-- **Default**: `{ no_vcs_ignore = false }`
+Type: `{ no_vcs_ignore: bool }`. Default: `{ no_vcs_ignore = false }`.
 
 Options for running the task through [`mise watch`](/cli/watch.html). By
 default, `mise watch` respects VCS ignore files such as `.gitignore`, even for
@@ -1075,9 +1006,9 @@ directories without VCS ignores can add a lot of filesystem scanning.
 
 ### `cache` <Badge type="warning" text="experimental" />
 
-- **Type**: `{ enabled?: bool, audit?: bool, sandbox?: bool, env?: string[], command_inputs?: string[] }`
-- **Default**: [`task_config.cache`](#task_config.cache) if set, otherwise
-  `{ enabled = false, audit = false, sandbox = false, env = [], command_inputs = [] }`
+Type: `{ enabled?: bool, audit?: bool, sandbox?: bool, env?: string[], command_inputs?: string[] }`.
+Default: [`task_config.cache`](#task_config.cache) if set, otherwise
+`{ enabled = false, audit = false, sandbox = false, env = [], command_inputs = [] }`.
 
 Cache a successful run's outputs and logs, and restore them when the same
 inputs come back. See [Task caching](/tasks/caching.html) for requirements,
@@ -1106,8 +1037,7 @@ cache = { enabled = true, env = ["NODE_ENV"], command_inputs = ["node --version"
 
 ### `timeout`
 
-- **Type**: `string`
-- **Default**: unset
+Type: `string`. Default: unset.
 
 Maximum execution time for each command the task runs, as a duration such as
 `30s`, `5m`, or `1h`. The value supports Tera templates. The task fails if any
@@ -1136,8 +1066,7 @@ Windows at once. The run-wide timeout does not stop the processes of
 
 ### `retry` <Badge type="warning" text="experimental" />
 
-- **Type**: `integer`
-- **Default**: `0`
+Type: `integer`. Default: `0`.
 
 How many times to run the task's commands again after they fail. A test suite
 with a flaky test can pass on its second try instead of failing the CI job:
@@ -1180,8 +1109,7 @@ output of every attempt.
 
 ### `shard` <Badge type="warning" text="experimental" />
 
-- **Type**: `string | string[]`
-- **Default**: `[]`
+Type: `string | string[]`. Default: `[]`.
 
 The files [`mise run --shard K/N`](/tasks/running-tasks.html#sharding) splits
 between N CI jobs. The patterns are matched like [`sources`](#sources),
@@ -1202,8 +1130,8 @@ that can hold one.
 
 ### `lock`
 
-- **Type**: `bool | string | { name, count?, if_pool? } | (string | { name, count?, if_pool? })[]`
-- **Default**: unset
+Type: `bool | string | { name, count?, if_pool? } | (string | { name, count?, if_pool? })[]`.
+Default: unset.
 
 Resources the task holds while its commands run. A run that needs a lock
 another run holds waits until it is free, so tasks that share something take
@@ -1335,8 +1263,7 @@ the smaller number between them.
 
 ### `raw`
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 Connect each of the task's commands directly to your terminal's stdin, stdout,
 and stderr. mise does not prefix, capture, or
@@ -1352,8 +1279,7 @@ exclusive lock across the task's script commands. The lock is released while a
 
 ### `interactive`
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 Give the task your terminal for its whole run. Like [`raw`](#raw), it connects
 stdin, stdout, and stderr directly, but mise holds an exclusive lock from the
@@ -1367,9 +1293,8 @@ further: it makes every task raw and runs one task at a time.
 
 ### `output`
 
-- **Type**: `"prefix" | "interleave" | "keep-order" | "replacing" | "summary" | "timed" | "quiet" | "silent"`
-- **Default**: the [`task.output`](/configuration/settings.html#task.output)
-  setting
+Type: `"prefix" | "interleave" | "keep-order" | "replacing" | "summary" | "timed" | "quiet" | "silent"`.
+Default: the [`task.output`](/configuration/settings.html#task.output) setting.
 
 The output style for this task, the per-task form of `task.output`. Styles
 combine freely with the [`quiet`](#quiet) and [`silent`](#silent) properties,
@@ -1386,8 +1311,7 @@ and `task.quiet = true` under `[settings]`.
 
 ### `quiet`
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 Hide mise's own output for the task, such as the command line it prints
 (`[build] $ cargo build`), and show only what the task prints. To hide the
@@ -1396,8 +1320,7 @@ task's own output too, use [`silent`](#silent). `quiet` does not change the
 
 ### `silent`
 
-- **Type**: `bool | "stdout" | "stderr"`
-- **Default**: `false`
+Type: `bool | "stdout" | "stderr"`. Default: `false`.
 
 Hide all output from the task. With `"stdout"` or `"stderr"`, hide only that
 stream.
@@ -1440,16 +1363,15 @@ allow_env = ["NODE_*"]
 through `deny_env`, `deny_all`, `allow_env`, or an equivalent CLI flag or
 setting. Use it for values such as short-lived credentials that must not affect
 the cache key, and not for values that change generated outputs or logs. Use
-[`cache.env`](/tasks/task-configuration.html#cache) when a change to a variable
-should invalidate the cache. See
+[`cache.env`](/tasks/task-configuration.html#cache) when a change to a variable should invalidate the cache.
+See
 [environment variables and cache keys](/tasks/caching.html#environment-variables-and-cache-keys).
 
 ## Deprecated
 
 ### `rust_cache` <Badge type="danger" text="deprecated" />
 
-- **Type**: `bool | { enabled?: bool, verify?: bool }`
-- **Default**: `false`
+Type: `bool | { enabled?: bool, verify?: bool }`. Default: `false`.
 
 No longer does anything. An enabled value prints a migration warning, and mise
 2027.8.14 removes the field. Remove it and run Cargo through
@@ -1470,8 +1392,7 @@ descendant config roots too.
 
 ### `task_config.cascade` {#task_config.cascade}
 
-- **Type**: `bool`
-- **Default**: `false`
+Type: `bool`. Default: `false`.
 
 Apply this config's `[task_config]` values to descendant config roots.
 Descendant values override individual inherited fields, and a descendant can
@@ -1496,8 +1417,7 @@ config root that defined it.
 
 ### `task_config.dir` {#task_config.dir}
 
-- **Type**: `string`
-- **Default**: <code v-pre>{{ config_root }}</code>
+Type: `string`. Default: <code v-pre>{{ config_root }}</code>.
 
 The default [`dir`](#dir) for tasks under this config root. A task's own `dir`,
 or one from its template, takes precedence.
@@ -1509,11 +1429,11 @@ dir = "{{ cwd }}"
 
 ### `task_config.shell` {#task_config.shell}
 
-- **Type**: `string`
-- **Default**: the
-  [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
-  or [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
-  setting
+Type: `string`. Default: the
+[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
+or
+[`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
+setting.
 
 The default [`shell`](#shell) for tasks under this config root. A task's own
 `shell`, including one inherited from a task template, takes precedence.
@@ -1532,6 +1452,8 @@ installation, or tasks from another config root.
 macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
 
 ### `task_config.project_tools_only` {#task_config.project_tools_only}
+
+Type: `bool`. Default: `false`.
 
 Give tasks only the tools that project config files and the task's own `tools` declare, leaving out
 those declared only in global or system config. A script that calls a tool you have globally, but the
@@ -1566,14 +1488,12 @@ Only tools are limited:
 - A tool that needs another to run, such as an `npm:` tool needing `node`, needs the project to declare
   that one too.
 
-To limit a single task to a list of tools, see
-[`enable_tools`](/tasks/task-configuration.html#enable-tools).
+To limit a single task to a list of tools, see [`enable_tools`](/tasks/task-configuration.html#enable-tools).
 
 ### `task_config.includes` {#task_config.includes}
 
-- **Type**: `string[]`
-- **Default**: the
-  [default task directories](/tasks/task-discovery.html#default-task-directories)
+Type: `string[]`. Default: the
+[default task directories](/tasks/task-discovery.html#default-task-directories).
 
 The TOML task files and task directories to load for this config root. The
 list replaces the default task directories rather than adding to them. Entries
@@ -1596,8 +1516,7 @@ for which list applies, how to override included tasks, and
 
 ### `task_config.excludes` {#task_config.excludes}
 
-- **Type**: `string[]`
-- **Default**: `[]`
+Type: `string[]`. Default: `[]`.
 
 Paths or glob patterns, relative to the config root, that task discovery skips.
 Exclusions apply to the default task directories and to paths selected by
@@ -1613,8 +1532,7 @@ The closest config that sets `excludes` replaces inherited exclusions. See
 
 ### `task_config.cache` <Badge type="warning" text="experimental" /> {#task_config.cache}
 
-- **Type**: same as [`cache`](/tasks/task-configuration.html#cache)
-- **Default**: unset
+Type: same as [`cache`](/tasks/task-configuration.html#cache). Default: unset.
 
 The default artifact-cache configuration for tasks under this config root.
 Only cache-eligible tasks inherit it: tasks with sources and either explicit
@@ -1630,8 +1548,7 @@ command_inputs = ["node --version"]
 
 ### `task_config.global_inputs` <Badge type="warning" text="experimental" /> {#task_config.global_inputs}
 
-- **Type**: `string[]`
-- **Default**: `[]`
+Type: `string[]`. Default: `[]`.
 
 Source paths and glob patterns, relative to the config root, that mise adds to
 every task under this config root. Use it for repository-wide configuration and
@@ -1653,8 +1570,7 @@ unchanged. Use `mise run --force` to run it anyway.
 
 ### `task_config.input_groups` <Badge type="warning" text="experimental" /> {#task_config.input_groups}
 
-- **Type**: `{ [name]: string[] }`
-- **Default**: `{}`
+Type: `{ [name]: string[] }`. Default: `{}`.
 
 Named lists of source patterns that tasks reference from `sources` or
 `global_inputs` with `@group:<name>`. Groups can reference other groups;
@@ -1683,13 +1599,11 @@ nothing the task defines.
 
 ### `task_config.global_env` <Badge type="warning" text="experimental" /> {#task_config.global_env}
 
-- **Type**: `string[]`
-- **Default**: `[]`
+Type: `string[]`. Default: `[]`.
 
 Names of inherited environment variables that mise adds to the cache key of
-every task under this config root that has a
-[`cache`](/tasks/task-configuration.html#cache) configuration. They add to each
-task's `cache.env` rather than replacing it.
+every task under this config root that has a [`cache`](/tasks/task-configuration.html#cache) configuration.
+They add to each task's `cache.env` rather than replacing it.
 
 ```toml
 [task_config]
@@ -1698,8 +1612,7 @@ global_env = ["CI", "NODE_ENV"]
 
 ### `task_config.global_pass_through_env` <Badge type="warning" text="experimental" /> {#task_config.global_pass_through_env}
 
-- **Type**: `string[]`
-- **Default**: `[]`
+Type: `string[]`. Default: `[]`.
 
 Inherited environment variables to keep for every task under this config root
 when environment inheritance is denied, without adding their values to cache
@@ -1712,26 +1625,29 @@ global_pass_through_env = ["CI_JOB_TOKEN"]
 
 ### `task_config.rust_cache` <Badge type="danger" text="deprecated" /> {#task_config.rust_cache}
 
+Type: `bool | { enabled?: bool, verify?: bool }`. Default: `false`.
+
 No longer does anything. Remove it and
 [share Cargo builds with Mr Boxington](/lang/rust.html#share-cargo-builds-with-mr-boxington)
 instead; see [`rust_cache`](/tasks/task-configuration.html#rust-cache).
 
-## Monorepo tasks {#monorepo-support}
+## Related reference
 
-Task names such as `//projects/frontend:build` need a monorepo root: set
-`monorepo_root = true` and list the project directories in
-`[monorepo].config_roots` in the root `mise.toml`. See
-[Monorepo tasks](/tasks/monorepo.html).
+### Monorepo tasks {#monorepo-support}
 
-## Environment variables mise sets
+Task paths such as `//projects/frontend:build` require `monorepo_root = true`
+and `[monorepo].config_roots` in the repository root `mise.toml`. See
+[Monorepo tasks](/tasks/monorepo.html) and
+[Workspace project graph](/tasks/workspace-graph.html).
 
-mise adds variables such as `MISE_TASK_NAME`, `MISE_CONFIG_ROOT`, and
-`MISE_TASK_COLOR` to every task's environment, alongside the variables from
-[`[env]`](/environments/) and the task's own [`env`](#env). See
-[Task environment](/tasks/running-tasks.html#task-environment) for the full
-list. When [OpenTelemetry](/tasks/opentelemetry.html) export is on, tasks also
-receive their trace context in `TRACEPARENT` and `TRACESTATE`, as described in
-[trace propagation](/tasks/opentelemetry.html#trace-propagation).
+### Environment variables mise sets {#environment-variables-mise-sets}
+
+mise sets variables such as `MISE_TASK_NAME`, `MISE_CONFIG_ROOT`, and
+`MISE_TASK_COLOR` for every task alongside `[env]` and the task's own `env`,
+plus `TRACEPARENT` and `TRACESTATE` when
+[OpenTelemetry](/tasks/opentelemetry.html#trace-propagation) export is enabled.
+See [Task environment](/tasks/running-tasks.html#task-environment) for the full
+list.
 
 ## Settings
 
