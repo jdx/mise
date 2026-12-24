@@ -189,10 +189,6 @@ struct SyncState {
     /// [started](sync_start).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wanted: BTreeMap<String, u64>,
-    /// When the last sync that pruned started: a name without a link is one it
-    /// did not want. Forgotten with the last link, when this file goes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pruned_at: Option<u64>,
 }
 
 /// The time, in microseconds since the epoch. Taken before the skills are listed,
@@ -1094,6 +1090,45 @@ fn lock_syncs(dir: &Path) -> Option<Box<dyn std::any::Any>> {
     }
 }
 
+/// When the last sync that pruned `dir` started: a name without a link there is
+/// one it did not want. Kept in the state directory, as neither `dir` nor its
+/// [`SYNC_STATE`] need be there once nothing is linked.
+fn prune_record(dir: &Path) -> PathBuf {
+    crate::dirs::STATE
+        .join("skill-prunes")
+        .join(crate::hash::hash_to_str(&resolved(dir, 0)))
+}
+
+fn last_prune(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(prune_record(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Record a prune of `dir`, unless one that started later is. It only settles
+/// which of two syncs at once comes first, so a failure does not matter much.
+fn record_prune(dir: &Path, start: u64) {
+    if last_prune(dir).is_some_and(|at| is_later(at, start)) {
+        return;
+    }
+    let path = prune_record(dir);
+    let written = file::create_dir_all(path.parent().unwrap_or(&path))
+        .and_then(|()| file::write_atomic(&path, start.to_string()));
+    if let Err(err) = written {
+        debug!("could not write {}: {err:#}", file::display_path(&path));
+    }
+}
+
+/// Whether `at`, the start of another sync, is after `start`. Of two that started
+/// at once, either may count as the first: the one that writes last then has all
+/// of its say. A time still to come is from a clock that was wrong, and says
+/// nothing.
+fn is_later(at: u64, start: u64) -> bool {
+    at > start && at <= sync_start()
+}
+
 #[cfg(not(windows))]
 fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
     let handle = std::fs::File::open(dir)?;
@@ -1150,9 +1185,9 @@ fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 /// what they would one after another, in the order they [started](sync_start) to
 /// list their skills, whichever writes first: one that started after `start`
 /// knew more, so a link it wanted is neither replaced nor removed, and with
-/// pruning on, one it did not want is not made. With installs in `unread`, whose skills are not
-/// known, nothing is removed, and a link into one is replaced only by a skill
-/// `[skills]` declares, which comes before any tool's.
+/// pruning on, one it did not want is not made. With installs in `unread`, whose
+/// skills are not known, nothing is removed, and a link into one is replaced only
+/// by a skill `[skills]` declares, which comes before any tool's.
 pub fn sync_listed_skills(
     dir: &Path,
     skills: &[Skill],
@@ -1163,6 +1198,11 @@ pub fn sync_listed_skills(
     unread: &[PathBuf],
 ) -> Result<SyncReport> {
     let prune = prune && unread.is_empty();
+    if prune {
+        // Before looking for `dir`: a sync that makes it after that reads this,
+        // and what one made before is pruned below.
+        record_prune(dir, start);
+    }
     if !skills.is_empty() {
         file::create_dir_all(dir)?;
     } else if !dir.is_dir() {
@@ -1198,14 +1238,15 @@ pub fn sync_listed_skills(
                 && (recorded.local.contains(name) || leads_into(link, roots))
         })
     };
-    // Whether a recorded time is of a sync that started after this one. Of two
-    // that started at once, either may count as the first: the one that writes
-    // last then has all of its say. A time still to come is from a clock that was
-    // wrong, and says nothing.
-    let now = sync_start();
-    let later = |at: Option<&u64>| at.is_some_and(|at| (start + 1..=now).contains(at));
-    let newer = |name: &str| before.contains_key(name) && later(recorded.wanted.get(name));
-    let pruned = later(recorded.pruned_at.as_ref());
+    // wanted or pruned by a sync that started after this one
+    let newer = |name: &str| {
+        before.contains_key(name)
+            && recorded
+                .wanted
+                .get(name)
+                .is_some_and(|at| is_later(*at, start))
+    };
+    let pruned = last_prune(dir).is_some_and(|at| is_later(at, start));
     let is_unknown = |name: &str| {
         before
             .get(name)
@@ -1233,9 +1274,6 @@ pub fn sync_listed_skills(
         {
             current.wanted.insert(name.clone(), start);
         }
-    }
-    if prune && !pruned {
-        current.pruned_at = Some(start);
     }
     for (name, skill) in &wanted {
         let link = dir.join(name);
@@ -1601,6 +1639,15 @@ mod tests {
         let report = sync(&newer, now - 4);
         assert_eq!((report.linked, report.pruned), (vec![], vec![]));
         assert_eq!(links_in(&target), ["a"]);
+        // nor when it leaves no link, and no record beside them
+        sync(&[], now - 3);
+        assert!(!target.join(SYNC_STATE).exists());
+        assert_eq!(sync(&newer, now - 4).linked, Vec::<String>::new());
+        // or finds no directory at all
+        std::fs::remove_dir_all(&target).unwrap();
+        sync(&[], now - 3);
+        assert!(!target.exists());
+        assert_eq!(sync(&newer, now - 4).linked, Vec::<String>::new());
         // of two that start at once, the one that writes last has all of its say
         sync(&older, now - 2);
         sync(&newer, now - 2);
@@ -1609,7 +1656,7 @@ mod tests {
         // a time still to come, as after a clock was set back, holds nothing up
         let mut state = read_sync_state(&target).unwrap();
         let ahead = now + 60 * 60 * 1_000_000;
-        state.pruned_at = Some(ahead);
+        std::fs::write(prune_record(&target), ahead.to_string()).unwrap();
         for at in state.wanted.values_mut() {
             *at = ahead;
         }

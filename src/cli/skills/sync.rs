@@ -175,6 +175,9 @@ impl SkillsSync {
             } else {
                 miseprintln!("no skills installed; nothing to link");
             }
+            for (target, _, unknown, unread, start) in &collected {
+                keep_links(target, unknown, *start, unread);
+            }
             return Ok(());
         }
         let several = collected.len() > 1;
@@ -189,11 +192,14 @@ impl SkillsSync {
             }
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
-            if skills.is_empty() && !prune
-                || done
-                    .iter()
-                    .any(|dir| crate::skills::same_dir(dir, &target.dir))
+            if done
+                .iter()
+                .any(|dir| crate::skills::same_dir(dir, &target.dir))
             {
+                continue;
+            }
+            if skills.is_empty() && !prune {
+                keep_links(&target, &unknown, start, &unread);
                 continue;
             }
             match sync_one(&target, &skills, &unknown, prune, start, &unread) {
@@ -211,6 +217,25 @@ impl SkillsSync {
             bail!("could not sync skills into {}", failed.join(", "));
         }
         Ok(())
+    }
+}
+
+/// With nothing to link and nothing to prune, record the links that stay because
+/// their skills are not known now, so that a sync that started before this one
+/// does not remove them.
+fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], start: u64, unread: &[PathBuf]) {
+    if unknown.is_empty() && unread.is_empty() {
+        return;
+    }
+    let dir = &target.dir;
+    let roots = crate::skills::link_roots();
+    if let Err(err) =
+        crate::skills::sync_listed_skills(dir, &[], unknown, &roots, false, start, unread)
+    {
+        debug!(
+            "could not record the links in {}: {err:#}",
+            display_path(dir)
+        );
     }
 }
 
