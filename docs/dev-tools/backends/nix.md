@@ -164,7 +164,10 @@ project.
 mise downloads what the signed cache has and builds the rest in a sandbox.
 These builds have no network access, with one exception: dependencies that mise
 cannot download itself, such as npm packages, are downloaded by their own
-builder and checked against their pinned hash. Set
+builder and checked against their pinned hash. On Linux that needs the device
+`/dev/net/tun` and the `ip` command of iproute2. Containers often lack both: start
+Docker or Podman with `--device /dev/net/tun` and install the package `iproute2`
+(`iproute` on Fedora). Set
 [`nix.local_builds`](/configuration/settings.html#nix.local_builds) to `false`,
 or pass `--no-build`, to fail instead of building.
 

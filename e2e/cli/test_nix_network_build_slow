@@ -12,6 +12,10 @@ if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /
   echo "skipping: local Nix builds need a working Bubblewrap sandbox"
   exit 0
 fi
+if [[ $MISE_PLATFORM_OS == linux ]] && { [[ ! -c /dev/net/tun ]] || [[ $(ip -V 2>/dev/null) != *iproute2* ]]; }; then
+  echo "skipping: a builder with network access needs /dev/net/tun and iproute2"
+  exit 0
+fi
 export MISE_EXPERIMENTAL=1
 # The store path of the harness directory is too long to relocate into.
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
