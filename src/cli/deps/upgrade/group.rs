@@ -35,6 +35,8 @@ pub(in crate::cli) struct Request {
     pub exclude_paths: Vec<PathBuf>,
     /// GitHub Actions and Docker images to leave alone.
     pub exclude_packages: Vec<String>,
+    /// Whether an action or image that names a tag stays on a tag.
+    pub keep_tags: bool,
     pub dry_run: bool,
     /// For a group that separates breaking updates: when a structured
     /// provider applies, it makes only the changes whose `breaking` is this,
@@ -70,6 +72,60 @@ pub(in crate::cli) struct ProviderPlan {
     pub upgrades: Upgrades,
 }
 
+/// A provider with something to update in a project, for mise's own groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cli) struct Found {
+    pub provider: String,
+    /// Whether it can raise requirements, or only refreshes its files.
+    pub bump: bool,
+    /// Whether it can hold back a release that is too young.
+    pub release_age: bool,
+}
+
+/// The providers with files in the project at `root`, in the order their
+/// groups run: package managers with a manifest and a lockfile, the project's
+/// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
+pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
+    let config = Config::get().await?;
+    let custom = custom::discover(&config, root, None, None).await?;
+    let mut found = vec![];
+    for (provider, manifest, lockfiles) in super::BUILT_IN {
+        let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
+        let Some(lockfile) = lockfile.filter(|_| root.join(manifest).is_file()) else {
+            continue;
+        };
+        // A project's own provider for the lockfile updates it instead.
+        let lockfile = dunce::canonicalize(root.join(lockfile))?;
+        let owned = custom.iter().flat_map(|provider| &provider.files);
+        if owned
+            .into_iter()
+            .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
+        {
+            continue;
+        }
+        found.push(Found {
+            provider: provider.to_string(),
+            bump: matches!(*provider, "cargo" | "npm"),
+            release_age: *provider != "go",
+        });
+    }
+    // One with a `run` command does as it likes; a `plan` command is told both.
+    found.extend(custom.iter().map(|provider| {
+        let plans = provider.refresh().is_none();
+        Found {
+            provider: provider.name().to_string(),
+            bump: plans,
+            release_age: plans,
+        }
+    }));
+    found.extend(ci::found(root).await?.into_iter().map(|provider| Found {
+        provider: provider.to_string(),
+        bump: true,
+        release_age: true,
+    }));
+    Ok(found)
+}
+
 /// The names `provider`'s packages are matched by: what the manifests
 /// require for cargo and npm, the modules go.mod requires, the gems
 /// Gemfile.lock holds, the images for docker, and the packages with an update
@@ -92,6 +148,7 @@ pub(in crate::cli) async fn package_names(
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
         exclude_packages: exclude_packages.to_vec(),
+        keep_tags: false,
         dry_run: true,
         breaking: None,
         held: vec![],
@@ -447,6 +504,7 @@ fn options(req: &Request) -> DepsUpgrade {
         },
         exclude_path: req.exclude_paths.clone(),
         exclude_package: req.exclude_packages.clone(),
+        keep_tags: req.keep_tags,
         age_exclude: req.age_exclude.clone(),
         json: false,
         dry_run: req.dry_run,

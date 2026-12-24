@@ -18,6 +18,10 @@
 //! A group with `dir` runs in a child mise started in that directory, so it
 //! sees that directory's config, tools and lockfiles as a run there would. The
 //! child gets the `[upgrade_prs]` table the parent read, not a closer one.
+//!
+//! Without groups, mise makes its own: one for the tools and one for each
+//! provider the project has files for. They wait [`RELEASE_AGE`], give each
+//! breaking package update its own pull request, and pin nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,18 +43,85 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 
+/// How old a release has to be for mise's own groups.
+const RELEASE_AGE: &str = "7d";
+
 /// `[upgrade_prs]` from the closest config that has it, and the project
 /// directory that config belongs to: a group's `dir` is relative to it.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Declared {
     root: PathBuf,
     config: UpgradePrsConfig,
+    /// Whether the groups are mise's own, not the project's.
+    #[serde(default)]
+    built_in: bool,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
 }
 
 impl Declared {
+    /// What a project without an `[upgrade_prs]` table declares.
+    pub(super) fn nothing(config: &Config) -> Result<Self> {
+        let root = match &config.project_root {
+            Some(root) => root.clone(),
+            None => std::env::current_dir()?,
+        };
+        Ok(Self {
+            root,
+            config: Default::default(),
+            built_in: false,
+            inherited: false,
+        })
+    }
+
+    pub(super) fn has_groups(&self) -> bool {
+        !self.config.groups.is_empty()
+    }
+
+    /// Without groups in the table, or without the table, gives the project
+    /// mise's own.
+    async fn or_built_in(mut self) -> Result<Self> {
+        if self.has_groups() {
+            return Ok(self);
+        }
+        self.built_in = true;
+        if self.config.minimum_release_age.is_none() {
+            // The operator's setting covers only tools by itself.
+            let setting = Settings::get().minimum_release_age.clone();
+            self.config.minimum_release_age = Some(setting.unwrap_or_else(|| RELEASE_AGE.into()));
+        }
+        let every = || vec!["*".to_string()];
+        let found = deps_upgrade::group::found(&self.root).await?;
+        self.config.groups.insert(
+            "tools".into(),
+            UpgradePrGroup {
+                tools: every(),
+                bump: true,
+                ..Default::default()
+            },
+        );
+        for found in found {
+            let group = UpgradePrGroup {
+                providers: [(found.provider.clone(), every())].into_iter().collect(),
+                bump: found.bump,
+                breaking: Breaking::Separate,
+                minimum_release_age: (!found.release_age).then(|| "0s".to_string()),
+                ..Default::default()
+            };
+            // A provider's name can have a slash, which a group's cannot.
+            let name = branch_part(&found.provider);
+            if self.config.groups.contains_key(&name) {
+                bail!(
+                    "the {} provider needs a group in [upgrade_prs]: mise's own groups already have one named {name}",
+                    found.provider
+                );
+            }
+            self.config.groups.insert(name, group);
+        }
+        Ok(self)
+    }
+
     /// What every group's branch name starts with.
     pub(super) fn branch_prefix(&self) -> &str {
         self.config.branch_prefix()
@@ -72,6 +143,7 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
         }
         Some(Declared {
             root: spelled_project(path),
+            built_in: false,
             config: table,
             inherited: false,
         })
@@ -601,6 +673,9 @@ struct Context<'a> {
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
     /// The actions any group here excludes, which no group here updates.
     excluded_actions: Vec<String>,
+    /// Whether the groups are mise's own, which leave actions and images that
+    /// name a tag on a tag: pinning them is for the project to choose.
+    built_in: bool,
 }
 
 /// The actions and reusable workflows that a group taking github-actions
@@ -657,16 +732,16 @@ async fn run_groups(
     if let Some(request) = request {
         args.base = Some(request.base.clone());
     }
+    // Planning runs programs the project picks, such as arbitre, in a dry
+    // run too, and those must not read the token from this process.
+    #[cfg(target_os = "linux")]
+    mise_util::sandbox::hide_environment_from_children()?;
     let Declared {
         root,
         config,
+        built_in,
         inherited,
-    } = declared;
-    if config.groups.is_empty() {
-        bail!(
-            "[upgrade_prs] has no groups; add one such as [upgrade_prs.groups.tools] with tools = [\"*\"]"
-        );
-    }
+    } = declared.or_built_in().await?;
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
         if !name_pattern.is_match(name) {
@@ -697,10 +772,6 @@ async fn run_groups(
             .render("Update dependencies")?;
         }
     }
-    // Planning runs programs the project picks, such as arbitre, in a dry
-    // run too, and those must not read the token from this process.
-    #[cfg(target_os = "linux")]
-    mise_util::sandbox::hide_environment_from_children()?;
     let root = canonical(&root);
     let cwd = canonical(&std::env::current_dir()?);
     let dir_of =
@@ -720,6 +791,7 @@ async fn run_groups(
         rebase: request,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
+        built_in,
     };
     let claims = if here
         .iter()
@@ -761,7 +833,7 @@ async fn run_groups(
                 dir.display()
             ))
         } else {
-            run_child(&args, &root, &config, name, &dir, delegated)
+            run_child(&args, &root, (&config, built_in), name, &dir, delegated)
         };
         match result {
             // A dry run shows each group as it is planned, as a group in
@@ -1111,6 +1183,7 @@ async fn plan_group(
         } else {
             group.exclude_packages.clone()
         },
+        keep_tags: ctx.built_in,
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
         held: vec![],
@@ -1390,7 +1463,7 @@ impl Drop for GroupReleaseAge {
 fn run_child(
     args: &Args,
     root: &Path,
-    config: &UpgradePrsConfig,
+    (config, built_in): (&UpgradePrsConfig, bool),
     name: &str,
     dir: &Path,
     delegated: &std::cell::Cell<bool>,
@@ -1428,6 +1501,7 @@ fn run_child(
     let table = serde_json::to_string(&Declared {
         root: root.to_path_buf(),
         config: config.clone(),
+        built_in,
         inherited: true,
     })?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);

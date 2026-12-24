@@ -97,6 +97,26 @@ fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
     crate::install_before::resolve_cli_minimum_release_age(opts.minimum_release_age.as_deref())
 }
 
+/// Which of the two providers have something to update at `root`, for mise's
+/// own groups. Actions need arbitre, which reads and resolves them.
+pub(super) async fn found(root: &Path) -> Result<Vec<&'static str>> {
+    let root = dunce::canonicalize(root)?;
+    let mut found = vec![];
+    if actions::used(&root)? {
+        if actions::has_arbitre().await? {
+            found.push("github-actions");
+        } else {
+            warn!(
+                "the project's GitHub Actions are not updated without arbitre; run `mise use arbitre` to include them"
+            );
+        }
+    }
+    if docker::used(&root)? {
+        found.push("docker");
+    }
+    Ok(found)
+}
+
 async fn plan(opts: &DepsUpgrade) -> Result<Plan> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;

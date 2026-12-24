@@ -1,6 +1,6 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
@@ -77,6 +77,52 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     })
 }
 
+/// Whether a workflow or composite action at `root` uses an action of another
+/// repository.
+pub(super) fn used(root: &Path) -> Result<bool> {
+    static USED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r##"(?m)^[ \t]*(?:- )?uses:[ \t]*['"]?[\w-]+/[\w./-]+@"##).unwrap()
+    });
+    for path in files(root, false) {
+        let path = path?;
+        if (workflow(&path) || is_action(&path))
+            && USED.is_match(&std::fs::read_to_string(root.join(&path))?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_action(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("action.yml" | "action.yaml")
+    )
+}
+
+/// Where to look for arbitre and gh-actions-lock. A shim would rediscover
+/// tools from the temporary repository. Resolve the project's binaries first,
+/// then tools supplied by an outer mise x.
+fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
+    project.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
+    project.retain(|dir| {
+        !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
+    });
+    project
+}
+
+/// Whether the project or PATH has arbitre, under its new name or its old one.
+pub(super) async fn has_arbitre() -> Result<bool> {
+    let config = Config::get().await?;
+    let tools = ToolsetBuilder::new().build(&config).await?;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+    let paths = tool_paths(paths);
+    Ok(["arbitre", "jactionlint"]
+        .iter()
+        .any(|name| crate::file::which_spawnable_in(name, &paths).is_some()))
+}
+
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
@@ -84,13 +130,8 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     let config = Config::get().await?;
     let tools = ToolsetBuilder::new().build(&config).await?;
-    let (env, removed, mut paths) = tools.env_with_path_removals_and_paths(&config).await?;
-    // A shim would rediscover tools from the temporary repository. Resolve
-    // the project's binaries first, then tools supplied by an outer mise x.
-    paths.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
-    paths.retain(|dir| {
-        !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
-    });
+    let (env, removed, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+    let paths = tool_paths(paths);
     let temp = super::super::private_tempdir()?;
     let work = temp.path();
     // A pull request run keeps the token that publishes it away from the
@@ -129,12 +170,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             configs.push((path.clone(), std::fs::read_to_string(root.join(&path))?));
             continue;
         }
-        if !workflow(&path)
-            && !matches!(
-                path.file_name().and_then(|s| s.to_str()),
-                Some("action.yml" | "action.yaml")
-            )
-        {
+        if !workflow(&path) && !is_action(&path) {
             continue;
         }
         let text = std::fs::read_to_string(root.join(&path))?;
@@ -168,7 +204,12 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         "arbitre"
     };
     let mut update = command(tool);
-    update.args(["update", "--apply", "--freeze", "--format=json"]);
+    update.args(["update", "--apply", "--format=json"]);
+    // Without it, a reference that names a tag gets the new tag, and one that
+    // names a commit still gets a commit. The project's policy can ask for it.
+    if !opts.keep_tags {
+        update.arg("--freeze");
+    }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
             .iter()

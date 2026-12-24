@@ -86,6 +86,11 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
+    /// Leave an action or image that names a tag on a tag, as mise's own
+    /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
+    #[usage(skip)]
+    keep_tags: bool,
+
     /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
@@ -828,6 +833,25 @@ impl Planned {
     }
 }
 
+/// The lockfiles the npm provider reads, in aube's order of precedence.
+const NPM_LOCKS: &[&str] = &[
+    "aube-lock.yaml",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "yarn.lock",
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+];
+
+/// The built-in package managers: each one's manifest and lockfiles.
+const BUILT_IN: &[(&str, &str, &[&str])] = &[
+    ("cargo", "Cargo.toml", &["Cargo.lock"]),
+    ("npm", "package.json", NPM_LOCKS),
+    ("go", "go.mod", &["go.sum"]),
+    ("bundler", "Gemfile", &["Gemfile.lock"]),
+    ("uv", "pyproject.toml", &["uv.lock"]),
+];
+
 /// Discover once, before the tool upgrade, so the PR's file list and the
 /// commands we run agree even if a tool install creates more files.
 pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> Result<Upgrades> {
@@ -844,19 +868,14 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
     let mut locks = Vec::new();
     // Match aube's lockfile precedence. Select one file for package.json
     // and pin the embedded update to it, even in a mixed checkout.
-    let npm_locks = [
-        "aube-lock.yaml",
-        "pnpm-lock.yaml",
-        "bun.lock",
-        "yarn.lock",
-        "npm-shrinkwrap.json",
-        "package-lock.json",
-    ];
-    let npm_lock = npm_locks.into_iter().find(|name| cwd.join(name).exists());
+    let npm_lock = NPM_LOCKS
+        .iter()
+        .copied()
+        .find(|name| cwd.join(name).exists());
     if only == Some("npm") && npm_lock.is_none() {
         bail!(
             "npm needs package.json and one of: {}",
-            npm_locks.join(", ")
+            NPM_LOCKS.join(", ")
         );
     }
     let aube_args = &[
