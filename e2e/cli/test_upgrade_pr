@@ -493,6 +493,19 @@ curl -sf -X PATCH -d "$body" "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/
 # ...and when they reopen it.
 python3 ../close.py open
 assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+# One that someone closes while the run verifies its update gets no new commit
+# and no pull request in its place.
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tasks.close]
+run = "python3 \"$PWD/../close.py\""
+EOF
+pushed=$(git -C "$REMOTE" rev-parse mise/upgrade)
+posts_before=$(grep -c '"POST"' "$API_LOG")
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-verify close 2>&1" "pull request #1 was closed during the run"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+rm "$MISE_CONFIG_DIR/config.toml"
+python3 ../close.py open
 
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main

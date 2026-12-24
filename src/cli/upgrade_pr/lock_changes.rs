@@ -254,20 +254,34 @@ fn gem_packages(contents: &str) -> Vec<Locked> {
 }
 
 /// The modules a `go.mod` requires. `go.sum` also keeps versions no longer
-/// selected, so it is not read.
+/// selected, so it is not read. One that is replaced builds from elsewhere, so
+/// it has no page.
 fn go_packages(contents: &str) -> Vec<Locked> {
     let mut required = false;
-    let mut packages = vec![];
+    let mut packages: Vec<Locked> = vec![];
+    let mut replaced = BTreeSet::new();
     let locked = |name, version| (unquote(name), unquote(version), Some(Source::Go));
     for line in contents.lines() {
         let words = line.split("//").next().unwrap_or_default();
         let words = words.split_whitespace().collect_vec();
         match words.as_slice() {
+            // `replace` names the module on the line or opens a block of them.
+            ["replace", name, ..] if words.contains(&"=>") => {
+                replaced.insert(unquote(name));
+            }
+            [name, ..] if words.contains(&"=>") => {
+                replaced.insert(unquote(name));
+            }
             ["require", "("] => required = true,
             [")"] => required = false,
             ["require", name, version] => packages.push(locked(name, version)),
             [name, version] if required => packages.push(locked(name, version)),
             _ => {}
+        }
+    }
+    for (name, _, source) in &mut packages {
+        if replaced.contains(name) {
+            *source = None;
         }
     }
     packages
@@ -519,6 +533,16 @@ mod tests {
         assert!(
             go.contains("| `x.dev/b` | `v1.0.0` | [`v1.1.0`](https://pkg.go.dev/x.dev/b@v1.1.0) |")
         );
+        // A replaced module builds from elsewhere than the page shows.
+        for replace in [
+            "replace x.dev/b => ../b",
+            "replace (\n\tx.dev/b v1.1.0 => y.dev/b v1.1.0\n)",
+        ] {
+            let lock =
+                |version: &str| format!("module a\n\nrequire x.dev/b {version}\n\n{replace}\n");
+            let go = table("go.mod", &lock("v1.0.0"), &lock("v1.1.0"));
+            assert!(go.contains("| `x.dev/b` | `v1.0.0` | `v1.1.0` |"), "{go}");
+        }
     }
 
     #[test]

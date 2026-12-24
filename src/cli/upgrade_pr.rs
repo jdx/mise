@@ -1307,7 +1307,10 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                let bodies = repo.close(pull.number).await?;
+                let Some(bodies) = repo.close(pull.number).await? else {
+                    info!("pull request #{} was closed already", pull.number);
+                    return Ok(None);
+                };
                 // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it. So does a
                 // failed look, since a later run only finds open ones.
@@ -1409,11 +1412,9 @@ where
     );
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
+    let open = repo.open_pull(&target.branch, &target.base).await?;
     if opts.rebase.is_none()
-        && repo
-            .open_pull(&target.branch, &target.base)
-            .await?
-            .is_none()
+        && open.is_none()
         && let Some(pull) = updates
             .turned_down(repo, target, &opts.fixup_authors)
             .await?
@@ -1645,6 +1646,21 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
+    // Verification can take a while, and someone can close the pull request in
+    // the meantime: that turns its updates down too.
+    if opts.rebase.is_none()
+        && let Some(open) = &open
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .is_none()
+    {
+        info!(
+            "pull request #{} was closed during the run, so nothing was pushed to {}",
+            open.number, target.branch
+        );
+        return Ok(None);
+    }
     if let Some(number) = opts.rebase {
         // The box was checked on this pull request: redo it only while it is
         // still the branch's open one, rather than open another, and replace
@@ -2511,6 +2527,8 @@ struct PullCommit {
     sha: String,
     #[serde(default)]
     commit: PullCommitDetails,
+    #[serde(default)]
+    parents: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3219,18 +3237,22 @@ impl GithubRepo {
 
     /// Closes pull request `number`, which has nothing left to update. Its
     /// description no longer names its updates, which would read as someone
-    /// turning them down. Returns the description before and after.
-    async fn close(&self, number: u64) -> Result<(String, String)> {
+    /// turning them down. Returns the description before and after, or none
+    /// when someone closed it first, which does turn them down.
+    async fn close(&self, number: u64) -> Result<Option<(String, String)>> {
         let url = self.url(&format!("pulls/{number}"))?;
         // Read now: another run may have updated it since this one looked. An
         // edit between the two requests is still lost, as GitHub takes no
         // condition on one.
         let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        if pull.state == "closed" {
+            return Ok(None);
+        }
         let before = pull.body.unwrap_or_default();
         let after = closed::without_updates(&before);
         let body = (after != before).then_some(after.as_str());
         self.set_state(number, "closed", body).await?;
-        Ok((before, after))
+        Ok(Some((before, after)))
     }
 
     /// Reopens pull request `number`, and gives it back the description it had
