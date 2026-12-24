@@ -2186,16 +2186,27 @@ impl<'a> CmdLineRunner<'a> {
     /// started it may not be scheduled again at once. A [`Self::kill_unspared`] in
     /// that time cannot see the process, so it is stopped here in its place.
     fn register(&self, pid: u32) -> CommandId {
+        let (command, failure_sweeps) = self.track(pid);
+        self.stop_if_missed(pid, failure_sweeps);
+        command
+    }
+
+    /// The first half of [`Self::register`]. Pass the returned [`FAILURE_SWEEPS`] on to
+    /// [`Self::stop_if_missed`].
+    fn track(&self, pid: u32) -> (CommandId, usize) {
         let policy = if self.spared {
             RunningPid::Spared
         } else {
             RunningPid::Normal
         };
-        let (command, failure_sweeps) = list_pid(pid, policy);
+        list_pid(pid, policy)
+    }
+
+    /// The second half of [`Self::register`].
+    fn stop_if_missed(&self, pid: u32, failure_sweeps: usize) {
         if self.missed_failure_kill(failure_sweeps) || self.asked_to_stop() {
             self.stop_started(pid);
         }
-        command
     }
 
     /// Whether a [`Self::kill_unspared`] that this command is not spared from has run
@@ -3374,9 +3385,7 @@ impl<'a> CmdLineRunner<'a> {
         // Not tracked, but its PID may have been an earlier command's.
         #[cfg(unix)]
         let command = claim_untracked_pid(id);
-        if self.missed_failure_kill(FAILURE_SWEEPS.load(Ordering::SeqCst)) || self.asked_to_stop() {
-            self.stop_started(id);
-        }
+        self.stop_if_missed(id, FAILURE_SWEEPS.load(Ordering::SeqCst));
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
