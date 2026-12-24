@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
@@ -113,6 +113,8 @@ struct Declaration {
     /// The skills found in the directory of an npm package that the entry
     /// declares every skill of, or why there are none.
     packaged: Option<std::result::Result<Vec<String>, Unusable>>,
+    /// Where the npm package was found, once it has been looked for.
+    package: OnceLock<std::result::Result<Option<PathBuf>, Unusable>>,
     /// Where it stood before this run rewrote or resolved anything.
     was: Option<Was>,
 }
@@ -206,6 +208,7 @@ impl Declaration {
             member: None,
             settled: None,
             packaged: None,
+            package: OnceLock::new(),
             was: None,
         }
     }
@@ -1309,9 +1312,12 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                         if first {
                             outranked.remove(&declaration.name);
                         }
+                        let name =
+                            (!declaration.is_package_group()).then(|| declaration.name.clone());
                         let paths = declaration.package_paths().into_iter();
                         skills.unknown.extend(paths.map(|path| UnknownSkills {
                             path,
+                            name: name.clone(),
                             dirs: dirs.clone(),
                             outranked: outranked.clone(),
                         }));

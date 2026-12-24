@@ -97,6 +97,9 @@ pub struct DeclaredSkills {
 pub struct UnknownSkills {
     /// The directory of a skill, or one that holds several.
     pub path: PathBuf,
+    /// The name of the one skill at `path`, or `None` where that holds several,
+    /// each in the directory of its name.
+    pub name: Option<String>,
     /// As [`Skill::dirs`].
     pub dirs: Vec<PathBuf>,
     /// The names `[skills]` gives to another entry, which comes before this one.
@@ -106,7 +109,12 @@ pub struct UnknownSkills {
 impl UnknownSkills {
     /// Whether the link called `name`, made to `target`, may be to one of these.
     fn may_hold(&self, name: &str, target: &str) -> bool {
-        Path::new(target).starts_with(&self.path) && !self.outranked.contains(name)
+        let target = Path::new(target);
+        let would_link = match &self.name {
+            Some(own) => own == name && target == self.path,
+            None => target == self.path.join(name),
+        };
+        would_link && !self.outranked.contains(name)
     }
 }
 
@@ -1084,6 +1092,7 @@ mod tests {
         let tools = [skill("web", &shipped, false)];
         let held = |outranked: &[&str]| UnknownSkills {
             path: unknown.clone(),
+            name: None,
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
         };
@@ -1109,6 +1118,24 @@ mod tests {
         let report = sync_skills(&target, &tools, &roots, true).unwrap();
         assert_eq!(report.linked, ["web"]);
         assert_eq!(report.pruned, ["gone"]);
+    }
+
+    #[test]
+    fn only_what_an_unavailable_entry_would_link_may_be_there() {
+        let at = |name: Option<&str>| UnknownSkills {
+            path: PathBuf::from("/p/node_modules/kit"),
+            name: name.map(str::to_string),
+            dirs: vec![],
+            outranked: BTreeSet::new(),
+        };
+        let several = at(None);
+        assert!(several.may_hold("web", "/p/node_modules/kit/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/skills/web"));
+        assert!(!several.may_hold("other", "/p/node_modules/kit/web"));
+        let one = at(Some("web"));
+        assert!(one.may_hold("web", "/p/node_modules/kit"));
+        assert!(!one.may_hold("other", "/p/node_modules/kit"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit/web"));
     }
 
     #[test]
