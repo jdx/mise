@@ -552,6 +552,44 @@ When neither `strip_components` nor `bin_path` is set, mise removes one level by
 itself if the archive holds a single top-level directory and no files, as
 ripgrep's archives do (`ripgrep-14.1.1-x86_64-unknown-linux-musl/rg`).
 
+### macOS disk images and installer packages {#dmg-pkg}
+
+On macOS, mise unpacks a `.dmg` or `.pkg` like an archive. Nothing is installed
+into `/Applications` or elsewhere on the system, and no installer scripts run.
+
+- A `.dmg` is mounted and its files are copied into the tool's directory,
+  accepting the image's license if it has one. Links to absolute paths at the
+  top of the image, such as the `Applications` link to drag an app onto, are
+  left out.
+- A `.pkg` is expanded with `pkgutil --expand-full`, so its files are under a
+  `Payload` directory: at the top for a single package, and in
+  `<name>.pkg/Payload` for each package inside a combined one. Set `bin_path` to
+  the directory that holds the executable.
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+platforms.macos-arm64.url = "https://example.com/releases/my-tool-1.0.0.pkg"
+platforms.macos-arm64.bin_path = "Payload"
+```
+
+With `http` and `s3`, an app's `Contents/MacOS` is put on `PATH` only when
+`bin_path` is not set, nothing is named `bin` at the top or one level down,
+and no file at the top is executable. Set `bin_path` otherwise.
+
+As with other archives, [`extract_max_ratio`](/configuration/settings.html#extract_max_ratio)
+limits how much one may unpack to, and `github`, `gitlab`, `forgejo`, `http` and
+`s3` refuse a link that leads outside the install.
+
+`strip_components` does not apply to either format. Installing one on Linux or
+Windows fails. To keep the downloaded file as it is, for example to run the
+installer yourself in a `postinstall` script, set `format = "raw"`.
+
+The `github`, `gitlab`, `forgejo`, `s3` and `aqua` backends unpack these too.
+Automatic asset selection never picks a `.dmg` or `.pkg`, so name one with
+`asset_pattern` for `github`, `gitlab` and `forgejo`. `s3` downloads the
+configured `url`, and `aqua` the file its registry names.
+
 ### Windows Installer packages {#msi}
 
 Some tools ship for Windows only as an `.msi` package. mise unpacks one like an

@@ -562,17 +562,22 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None, false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
 /// descending into top-level entries of `from` named in `skip_top_level`.
+///
+/// With `contained`, nothing is written through a link found in `to`: a file
+/// replaces it, and a directory fails. Such a link may predate the copy, or be
+/// one `from` holds under a name that differs only in case.
 fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
     progress: Option<(&dyn SingleReport, &str)>,
+    contained: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -605,7 +610,16 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
+        // Parents come before their children, so checking each entry as it
+        // is reached covers every directory on the way to it.
+        let dest_is_link = contained && dest.is_symlink();
         if entry.file_type().is_dir() {
+            if dest_is_link {
+                bail!(
+                    "refusing to write through the link at {}",
+                    display_path(&dest)
+                );
+            }
             create_dir_all(&dest)?;
             #[cfg(target_os = "macos")]
             if preserve_directory_xattrs {
@@ -623,6 +637,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
+            if dest_is_link {
+                fs::remove_file(&dest)?;
+            }
             copy_tree_file(entry.path(), &dest)?;
             if let Some((pr, _)) = progress {
                 pr.inc(entry.metadata()?.len());
@@ -3435,6 +3452,12 @@ pub enum ExtractionFormat {
     /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
     #[strum(serialize = "msi")]
     Msi,
+    /// A macOS disk image, unpacked as what the mounted volume holds.
+    #[strum(serialize = "dmg")]
+    Dmg,
+    /// A macOS installer package, expanded without installing it.
+    #[strum(serialize = "pkg")]
+    Pkg,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -3509,6 +3532,12 @@ impl ExtractionFormat {
                     | ExtractionFormat::Rar
                     | ExtractionFormat::Msi
             )
+            || self.is_macos_package()
+    }
+
+    /// A format only macOS's own tools can unpack.
+    pub fn is_macos_package(&self) -> bool {
+        matches!(self, ExtractionFormat::Dmg | ExtractionFormat::Pkg)
     }
 
     pub fn is_tar_archive(&self) -> bool {
@@ -3579,6 +3608,9 @@ pub fn extract_archive(
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
         ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            unpack_macos_package(archive, dest, format, opts)
+        }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3590,6 +3622,111 @@ pub fn extract_archive(
         }
         ExtractionFormat::Rar => bail!("rar format not supported"),
     }
+}
+
+/// Unpacks a `.dmg` or `.pkg` into `dest`, which may already hold files.
+fn unpack_macos_package(
+    archive: &Path,
+    dest: &Path,
+    format: ExtractionFormat,
+    opts: &ExtractOptions,
+) -> Result<()> {
+    if opts.strip_components > 0 {
+        bail!("strip_components is not supported for .{format} files");
+    }
+    if !cfg!(target_os = "macos") {
+        bail!("a .{format} file can only be unpacked on macOS");
+    }
+    if let Some(pr) = opts.pr {
+        pr.set_message(format!(
+            "extract {}",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    if format == ExtractionFormat::Dmg {
+        create_dir_all(dest)?;
+        un_dmg_detaching_with(
+            archive,
+            dest,
+            opts.pr,
+            diskutil_replaces_hdiutil_detach(),
+            true,
+        )?;
+    } else {
+        unpack_pkg(archive, dest)?;
+    }
+    if !opts.preserve_mtime {
+        reset_dir_mtime_to_now(dest)?;
+    }
+    Ok(())
+}
+
+/// Expands the `.pkg` at `archive` into `dest`, which may already hold files.
+fn unpack_pkg(archive: &Path, dest: &Path) -> Result<()> {
+    // `pkgutil` creates its destination and refuses one that exists.
+    if dest.exists() && fs::read_dir(dest)?.next().is_none() {
+        fs::remove_dir(dest)?;
+    }
+    if !dest.exists() {
+        return un_pkg_within_limit(archive, dest);
+    }
+    let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
+    let expanded = tmp.path().join("pkg");
+    un_pkg_within_limit(archive, &expanded)?;
+    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None, true)
+}
+
+/// [`un_pkg`], stopped once `dest` outgrows what `archive` may unpack to.
+/// `pkgutil` writes the files itself, so they are measured while it runs, and it
+/// may get somewhat past the limit before it is stopped.
+fn un_pkg_within_limit(archive: &Path, dest: &Path) -> Result<()> {
+    let limit = extract_limit(archive)?;
+    debug!(
+        "pkgutil --expand-full {} {}",
+        archive.display(),
+        dest.display()
+    );
+    run_blocking(|| -> Result<()> {
+        let pkgutil = cmd!("pkgutil", "--expand-full", archive, dest).start()?;
+        while pkgutil.try_wait()?.is_none() {
+            let started = std::time::Instant::now();
+            // Files come and go under the walk, so what cannot be read is
+            // left for the check of the finished tree.
+            if regular_file_bytes(WalkDir::new(dest).into_iter()) > limit {
+                pkgutil.kill()?;
+                // Nothing may still be writing when the caller cleans up. The
+                // wait reports the kill as a failure, which the limit explains.
+                let _ = pkgutil.wait();
+                return Err(extract_limit_error(limit).into());
+            }
+            // A big tree takes a while to walk: do not spend the time on that.
+            let pause = (started.elapsed() * 4).max(Duration::from_millis(50));
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    })?;
+    ensure_tree_within_extract_limit(archive, dest, &[])
+}
+
+/// Fails when the files of `tree`, apart from the entries at its root named in
+/// `skip`, take more than `archive` may unpack to. For the formats that mise
+/// cannot meter while they are written.
+fn ensure_tree_within_extract_limit(archive: &Path, tree: &Path, skip: &[&str]) -> Result<()> {
+    let mut limit = ExtractLimit::for_inputs([archive])?;
+    let entries = WalkDir::new(tree).into_iter().filter_entry(|entry| {
+        entry.depth() != 1
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| skip.contains(&name))
+    });
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            limit.take(entry.metadata()?.len())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn untar(
@@ -4155,6 +4292,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
         ExtractionFormat::Msi => bail!("msi format not supported"),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => bail!("{format} is not a tar archive"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -4426,10 +4564,37 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+fn copy_dmg_volume(
+    volume: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    tool_archive: bool,
+) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
     let progress = pr.map(|pr| (pr, "from disk image"));
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
+    let links = if tool_archive {
+        absolute_root_links(volume)?
+    } else {
+        vec![]
+    };
+    let mut skip = DMG_VOLUME_METADATA.to_vec();
+    skip.extend(links.iter().map(String::as_str));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress, tool_archive)
+}
+
+/// The names of the links at the root of `dir` that point to an absolute path.
+fn absolute_root_links(dir: &Path) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink()
+            && fs::read_link(entry.path())?.has_root()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(target_os = "macos")]
@@ -4543,7 +4708,7 @@ fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
 }
 
 pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
-    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach(), false)
 }
 
 fn un_dmg_detaching_with(
@@ -4551,6 +4716,9 @@ fn un_dmg_detaching_with(
     dest: &Path,
     pr: Option<&dyn SingleReport>,
     use_diskutil: bool,
+    // Unpacking a tool: the size limit applies, and the links out of the image
+    // that its window shows, such as `Applications`, stay behind.
+    tool_archive: bool,
 ) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
@@ -4587,7 +4755,13 @@ fn un_dmg_detaching_with(
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
+        let copy_result = if tool_archive {
+            // Before anything is copied out of the image.
+            ensure_tree_within_extract_limit(archive, tmp.path(), DMG_VOLUME_METADATA)
+                .and_then(|()| copy_dmg_volume(tmp.path(), dest, pr, true))
+        } else {
+            copy_dmg_volume(tmp.path(), dest, pr, false)
+        };
         let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
@@ -5565,6 +5739,9 @@ pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 /// Determines if strip_components=1 should be applied based on archive structure
 pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Result<bool> {
     let top_level_entries = match format {
+        // A lone directory here is an `.app` bundle or a package component,
+        // which keeps its name.
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => return Ok(false),
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
         ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
@@ -5633,6 +5810,9 @@ pub fn archive_content_files(
         }
         ExtractionFormat::Msi => {
             bail!("content-level SLSA verification does not support msi packages")
+        }
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            bail!("content-level SLSA verification does not support .{format} files")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz

@@ -409,7 +409,8 @@ pub(super) fn extract_archive_into(
         file::un_dmg(archive, extract_dir, pr)?;
     } else {
         let format = ExtractionFormat::detect(archive, filename)?;
-        if format == ExtractionFormat::Raw {
+        // A `.pkg` is not unpacked here: the installer runs the file itself.
+        if format == ExtractionFormat::Raw || format == ExtractionFormat::Pkg {
             // A direct pkg download may have an opaque URL path while the response's
             // Content-Disposition and the cask artifact supply its real name. Stage
             // XAR installers under the declared artifact name; other raw downloads
@@ -683,7 +684,7 @@ pub(super) async fn fetch_cask_rb(cask: &Cask, pr: Option<&dyn SingleReport>) ->
 }
 
 pub(super) fn is_dmg_archive(archive: &Path, filename: &str) -> Result<bool> {
-    if filename.ends_with(".dmg") {
+    if filename.to_ascii_lowercase().ends_with(".dmg") {
         return Ok(true);
     }
     if ExtractionFormat::from_file_name(filename) != ExtractionFormat::Raw {

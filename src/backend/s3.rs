@@ -867,6 +867,10 @@ impl Backend for S3Backend {
         }
 
         if paths.is_empty() {
+            paths = crate::backend::static_helpers::app_bundle_bin_paths(&tv.install_path());
+        }
+
+        if paths.is_empty() {
             Ok(vec![tv.runtime_path()])
         } else {
             Ok(paths

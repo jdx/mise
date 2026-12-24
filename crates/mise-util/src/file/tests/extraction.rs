@@ -1719,3 +1719,180 @@ fn test_resolve_in_archive() {
     assert_eq!(resolve("a", "../../c"), None);
     assert_eq!(resolve("a", "/c"), None);
 }
+
+#[test]
+fn test_macos_package_formats() -> Result<()> {
+    for (name, format) in [
+        ("tool-macos.dmg", ExtractionFormat::Dmg),
+        ("Tool.PKG", ExtractionFormat::Pkg),
+    ] {
+        assert_eq!(ExtractionFormat::from_file_name(name), format);
+        assert!(format.is_archive());
+        assert!(format.is_macos_package());
+        // Neither is inspected, so a lone `.app` is never stripped away.
+        assert!(!should_strip_components(Path::new(name), format)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_extract_archive_refuses_macos_packages_it_cannot_unpack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    for format in [ExtractionFormat::Dmg, ExtractionFormat::Pkg] {
+        let archive = tmp.path().join(format!("tool.{format}"));
+        let strip = ExtractOptions {
+            strip_components: 1,
+            ..Default::default()
+        };
+        let err = extract_archive(&archive, &dest, format, &strip).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("strip_components is not supported for .{format} files")
+        );
+        if cfg!(not(target_os = "macos")) {
+            let err =
+                extract_archive(&archive, &dest, format, &ExtractOptions::default()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("a .{format} file can only be unpacked on macOS")
+            );
+        }
+    }
+    assert!(!dest.exists());
+}
+
+#[test]
+fn test_tree_extract_limit_counts_files_outside_the_skipped_entries() {
+    // Another test turns the limit off for a moment.
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.dmg");
+    fs::write(&archive, b"x").unwrap();
+    let tree = dir.path().join("volume");
+    fs::create_dir_all(tree.join(".Trashes")).unwrap();
+    // One byte over `EXTRACT_MIN_LIMIT` in tests.
+    let big = vec![0; 256 * 1024 + 1];
+    fs::write(tree.join(".Trashes").join("big"), &big).unwrap();
+    ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap();
+    fs::write(tree.join("tool"), &big).unwrap();
+    let err = ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
+}
+
+/// Packs `root` into the installer package `pkg`.
+#[cfg(target_os = "macos")]
+fn pkgbuild(root: &Path, pkg: &Path) {
+    let status = std::process::Command::new("pkgbuild")
+        .args([
+            "--quiet",
+            "--identifier",
+            "dev.jdx.mise.test",
+            "--version",
+            "1",
+        ])
+        .arg("--root")
+        .arg(root)
+        .arg(pkg)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A package holding one file, `Payload/tool`, built with `pkgbuild`.
+#[cfg(target_os = "macos")]
+fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("tool"), "tool").unwrap();
+    let epoch = std::time::UNIX_EPOCH;
+    set_times(&root.join("tool"), Some(epoch), Some(epoch)).unwrap();
+    let pkg = dir.join("tool.pkg");
+    pkgbuild(&root, &pkg);
+    pkg
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_test_pkg(pkg: &Path, dest: &Path, preserve_mtime: bool) {
+    let opts = ExtractOptions {
+        preserve_mtime,
+        ..Default::default()
+    };
+    extract_archive(pkg, dest, ExtractionFormat::Pkg, &opts).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("Payload").join("tool")).unwrap(),
+        "tool"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_into_a_missing_or_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    unpack_test_pkg(&pkg, &dir.path().join("missing"), true);
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    unpack_test_pkg(&pkg, &empty, true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_over_files_and_resets_their_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    let dest = dir.path().join("populated");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("kept"), "kept").unwrap();
+    unpack_test_pkg(&pkg, &dest, false);
+    assert_eq!(fs::read_to_string(dest.join("kept")).unwrap(), "kept");
+    let modified = fs::metadata(dest.join("Payload").join("tool"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(modified > std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_contained_copy_does_not_write_through_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    let from = dir.path().join("from");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("tool"), "tool").unwrap();
+    let to = dir.path().join("to");
+    fs::create_dir(&to).unwrap();
+    std::os::unix::fs::symlink(outside.join("file"), to.join("tool")).unwrap();
+    let copy = || copy_dir_all_preserve_symlinks_skipping(&from, &to, &[], false, None, true);
+
+    copy().unwrap();
+    assert!(!to.join("tool").is_symlink());
+    assert_eq!(fs::read_to_string(to.join("tool")).unwrap(), "tool");
+
+    fs::create_dir(from.join("lib")).unwrap();
+    fs::write(from.join("lib").join("file"), "tool").unwrap();
+    std::os::unix::fs::symlink(&outside, to.join("lib")).unwrap();
+    let err = copy().unwrap_err();
+    assert!(err.to_string().contains("refusing to write"), "{err:#}");
+    assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_over_the_size_limit_fails() {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    // Zeroes pack to almost nothing, so the limit stays near its minimum.
+    fs::write(root.join("big"), vec![0; 16 * 1024 * 1024]).unwrap();
+    let pkg = dir.path().join("big.pkg");
+    pkgbuild(&root, &pkg);
+    let opts = ExtractOptions::default();
+    let err =
+        extract_archive(&pkg, &dir.path().join("out"), ExtractionFormat::Pkg, &opts).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
+}
