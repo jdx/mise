@@ -316,17 +316,13 @@ impl ToolRequest {
     }
 
     /// This request provided by the install of `other`: its backend, with its options,
-    /// since those written for another backend say nothing about this one.
+    /// since those written for another backend say nothing about this one. The platforms
+    /// are still those that this request is for.
     pub fn provided_by(mut self, other: &Self) -> Self {
-        *self.resolved_options_mut() = other.resolved_options().clone();
+        let mut options = other.resolved_options().clone();
+        options.copy_os(self.resolved_options());
+        *self.resolved_options_mut() = options;
         *self.ba_mut() = Arc::clone(other.ba());
-        self
-    }
-
-    /// This request for the platforms that `other` is for.
-    pub fn with_os_of(mut self, other: &Self) -> Self {
-        let options = other.resolved_options();
-        self.resolved_options_mut().copy_os(options);
         self
     }
 

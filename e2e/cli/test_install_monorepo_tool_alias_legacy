@@ -30,6 +30,24 @@ for args in "" "--force" "kit" "kit@1.0.0"; do
   assert_not_contains "mise install --monorepo $args 2>&1" "WARN"
   assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "two 1.0.0"
 done
+# a project that gives way still wants the tool on its own platforms
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = false/' mise.toml
+printf '[tools]\nkit = { version = "1.0.0", os = ["linux", "macos"] }\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "--force" "kit" "kit@1.0.0"; do
+  reset_installs
+  rm -f packages/*/mise.lock
+  assert_contains "mise install --monorepo $args 2>&1" "comes from one:kit for every project"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+  # a version on the command line locks nothing
+  if [[ $args != *@* ]]; then
+    assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
+    assert_contains "cat packages/b/mise.lock" 'backend = "one:kit"'
+  fi
+done
+rm -f packages/*/mise.lock
+cp ../root.toml mise.toml
 # two tools named with the same version and options are two tools
 printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml

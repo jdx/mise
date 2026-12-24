@@ -49,20 +49,29 @@ fn provenance(entry: Option<&PlatformInfo>) -> String {
 /// Give each of `requests` the backend that its lockfile entry has, where that is the one
 /// of another project: `mise lock` settled on it for both, with that project's options.
 fn use_locked_backends(config: &Config, requests: &mut [ToolRequest]) -> Result<()> {
-    let asked = requests.to_vec();
-    for request in requests {
-        let Some(locked) = request
-            .lockfile_resolve(config)?
-            .and_then(|entry| entry.backend)
-            .filter(|locked| *locked != request.ba().stored_full())
-        else {
-            continue;
+    let asked = requests
+        .iter()
+        .map(|request| Ok((request.clone(), request.lockfile_resolve(config)?)))
+        .collect::<Result<Vec<_>>>()?;
+    for (request, (_, entry)) in requests.iter_mut().zip(&asked) {
+        let Some(entry) = entry else { continue };
+        let locked_as = |ba: &crate::args::BackendArg| {
+            entry.backend.as_deref() == Some(ba.stored_full().as_str())
         };
-        let used = asked
-            .iter()
-            .find(|other| other.ba() == request.ba() && other.ba().stored_full() == locked);
-        if let Some(used) = used {
-            *request = request.clone().provided_by(used).with_os_of(request);
+        if locked_as(request.ba()) {
+            continue;
+        }
+        // The request that has the entry with its own backend. Another version from that
+        // backend can have other options.
+        let used = asked.iter().find(|(other, other_entry)| {
+            other.ba() == request.ba()
+                && locked_as(other.ba())
+                && other_entry
+                    .as_ref()
+                    .is_some_and(|other| other.version == entry.version)
+        });
+        if let Some((used, _)) = used {
+            *request = request.clone().provided_by(used);
         }
     }
     Ok(())

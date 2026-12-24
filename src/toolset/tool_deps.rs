@@ -61,9 +61,11 @@ fn has_own_backend(a: &ToolRequest, b: &ToolRequest) -> bool {
         && a.ba().full_without_opts() != b.ba().full_without_opts()
 }
 
-/// A request's options with different spellings of the same install made equal.
+/// A request's options with different spellings of the same install made equal. `os` says
+/// where to install and not what: requests for other platforms are left out before.
 fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
     let mut options = request.options();
+    options.os = None;
     if is_core_rust(request) {
         crate::plugins::core::rust::canonicalize_list_options(&mut options);
     }

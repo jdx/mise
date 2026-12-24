@@ -314,12 +314,7 @@ async fn settle_lock_backends(
             &shared,
         );
         // What was resolved or locked for the other backend does not apply to this one.
-        // The platforms to lock are still those that the project wants the tool on.
-        let request = tv
-            .request
-            .clone()
-            .provided_by(&used)
-            .with_os_of(&tv.request);
+        let request = tv.request.provided_by(&used);
         let tv = ToolVersion::new(request, tv.version);
         push_unique_lock_tool(tools, (tv.ba().clone(), tv));
     }
@@ -5240,7 +5235,7 @@ mod tests {
         for os in [Some("macos"), None] {
             let options: Vec<_> = os.map(|os| ("os", os)).into_iter().collect();
             let own = request("http:two", &options);
-            let moved = own.clone().provided_by(&used).with_os_of(&own);
+            let moved = own.clone().provided_by(&used);
             assert_eq!(moved.ba().full_without_opts(), "http:one");
             assert_eq!(moved.os().as_deref(), own.os().as_deref());
             assert!(moved.options().opts.contains_key("exe"));

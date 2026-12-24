@@ -71,6 +71,22 @@ for args in "" "kit"; do
     assert_contains "cd $dir && mise lock --check" "is up to date"
   done
 done
+# nor for what another version from the used backend selects
+sed -i.bak 's/"one:kit"/"pipx:yamllint"/' mise.toml
+mkdir packages/c
+printf '[tools]\nkit = "1.38.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/c/mise.toml
+for order in "a b" "b a"; do
+  read -r other used <<<"$order"
+  printf '[tools]\nkit = { version = "1.37.0", extras = "dev" }\n' >"packages/$other/mise.toml"
+  printf '[tools]\nkit = "1.38.0"\n' >"packages/$used/mise.toml"
+  rm mise.lock
+  assert_contains "MISE_PYPI_UVX=0 mise lock 2>&1" "comes from pipx:yamllint for every project, not from two:kit"
+  for dir in . packages/a packages/b packages/c; do
+    assert_contains "cd $dir && MISE_PYPI_UVX=0 mise lock --check" "is up to date"
+  done
+done
+rm -r packages/c
+sed -i.bak 's/"pipx:yamllint"/"one:kit"/' mise.toml
 printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
 # a global config's tools have a lockfile of their own
 printf '[tools]\nkit = "2.0.0"\n' >"$MISE_CONFIG_DIR/config.toml"
