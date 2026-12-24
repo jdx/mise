@@ -239,6 +239,11 @@ impl<'a> GitBackendOptions<'a> {
         self.workflow().is_some() && self.direct_url_for_target(target).is_none()
     }
 
+    /// Whether `asset`, the main download or an additional one, is an artifact of the workflow.
+    fn is_workflow_artifact(&self, asset: &ReleaseAsset) -> bool {
+        self.workflow().is_some() && workflow::is_artifact_url(&asset.url)
+    }
+
     /// How the main download is unpacked when it is a workflow artifact.
     fn artifact_unwrap(&self) -> workflow::Unwrap {
         let format = lookup_with_fallback(&self.raw().literal(), "format");
@@ -541,8 +546,8 @@ fn locked_provenance_satisfies(
 /// Whether an entry `mise lock` wrote without provenance means that `asset` has none. The build of
 /// a workflow artifact can attest the file inside it, whose digest `mise lock` does not know
 /// without downloading it, so the install looks for that itself.
-fn lock_looks_for_provenance(asset: &ReleaseAsset) -> bool {
-    !workflow::is_artifact_url(&asset.url)
+fn lock_looks_for_provenance(opts: &GitBackendOptions<'_>, asset: &ReleaseAsset) -> bool {
+    !opts.is_workflow_artifact(asset)
 }
 
 /// Fail `mise lock` when verification settled on anything other than the
@@ -1089,13 +1094,14 @@ fn attestations_supported(api_url: &str) -> bool {
 
 /// The files whose GitHub attestation vouches for the download at `path`: the download itself, and
 /// for a workflow artifact with a zip around it, the file inside, which is what a build attests.
-fn attested_files(path: &Path, asset: &ReleaseAsset) -> Result<Vec<PathBuf>> {
+fn attested_files(
+    path: &Path,
+    opts: &GitBackendOptions<'_>,
+    asset: &ReleaseAsset,
+) -> Result<Vec<PathBuf>> {
     let mut files = vec![path.to_path_buf()];
-    if workflow::is_artifact_url(&asset.url) {
-        let content = workflow::Unwrap::default().artifact(path)?;
-        if content.is_inner_file {
-            files.push(content.path);
-        }
+    if opts.is_workflow_artifact(asset) {
+        files.extend(workflow::file_inside(path)?);
     }
     Ok(files)
 }
@@ -2510,7 +2516,7 @@ impl UnifiedGitBackend {
         let version = &tv.version;
 
         let signer_pinned = settings.slsa && settings.github.slsa && opts.slsa_signer().is_some();
-        let release = if workflow::is_artifact_url(&asset.url) {
+        let release = if opts.is_workflow_artifact(asset) {
             // A workflow artifact is in no release, but can have attestations.
             Ok(None)
         } else {
@@ -2674,7 +2680,7 @@ impl UnifiedGitBackend {
                 let (owner, repo_name) = (parts[0], parts[1]);
                 let tags = self.attestation_tags(tv, opts, &api_url, asset, target);
                 let mut verified = Err(crate::github::sigstore::AttestationError::NoAttestations);
-                for file in attested_files(&artifact_path, asset)? {
+                for file in attested_files(&artifact_path, opts, asset)? {
                     verified = crate::github::sigstore::verify_attestation(
                         &file,
                         owner,
@@ -3033,7 +3039,7 @@ impl UnifiedGitBackend {
             // Still check that the recorded provenance type's setting is enabled —
             // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if pinned_without_provenance && lock_looks_for_provenance(asset) {
+        } else if pinned_without_provenance && lock_looks_for_provenance(opts, asset) {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -3157,7 +3163,7 @@ impl UnifiedGitBackend {
             if let Some(provenance) = expected_provenance.as_ref() {
                 self.ensure_provenance_type_setting_enabled(tv, opts, provenance)?;
             }
-        } else if pinned_without_provenance && lock_looks_for_provenance(asset) {
+        } else if pinned_without_provenance && lock_looks_for_provenance(opts, asset) {
             debug!(
                 "skipping provenance detection for additional asset {} \
                  (lockfile has checksum but no provenance)",
@@ -3249,7 +3255,7 @@ impl UnifiedGitBackend {
             return install_artifact(tv, file_path, opts.raw(), ArchiveLayout::Guessed, pr);
         }
         let content = opts.artifact_unwrap().artifact(file_path)?;
-        install_artifact(tv, &content.path, opts.raw(), ArchiveLayout::Guessed, pr)
+        install_artifact(tv, &content, opts.raw(), ArchiveLayout::Guessed, pr)
     }
 
     /// Unpacks an additional download over what is installed.
@@ -3269,7 +3275,7 @@ impl UnifiedGitBackend {
             ..Default::default()
         };
         let content = unwrap.artifact(file_path)?;
-        self.install_additional_archive(install_path, &content.path, pr)
+        self.install_additional_archive(install_path, &content, pr)
     }
 
     fn install_additional_archive(
@@ -4026,7 +4032,7 @@ impl UnifiedGitBackend {
         target: &PlatformTarget,
     ) -> Vec<String> {
         // A workflow artifact is built from a branch, not a tag.
-        if tv.version == "latest" || workflow::is_artifact_url(&asset.url) {
+        if tv.version == "latest" || opts.is_workflow_artifact(asset) {
             return vec![];
         }
         let repo = self.repo();
@@ -4412,7 +4418,7 @@ impl UnifiedGitBackend {
             let tags =
                 self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
             let mut verified = Err(VerificationStatus::NoAttestations);
-            for file in attested_files(file_path, asset)? {
+            for file in attested_files(file_path, &opts, asset)? {
                 verified = self
                     .try_verify_github_attestations(ctx, tv, &file, &api_url, &tags)
                     .await;
@@ -5928,32 +5934,48 @@ mod tests {
     }
 
     #[test]
-    fn test_attested_files_follow_the_asset_not_the_configured_url() {
+    fn test_attested_files_of_a_workflow_artifact() {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("extras");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-        zip.start_file("extras.tar.gz", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(b"x").unwrap();
-        zip.finish().unwrap();
-        let names = |url: &str| {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:example/unlisted"));
+        let api = "https://api.github.com/repos/o/r/actions/artifacts/1/zip#extras";
+        let names = |workflow: bool, url: &str, download: &str, inner: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(download);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file(inner, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+            let mut raw = ToolVersionOptions::default();
+            if workflow {
+                let file = toml::Value::String("build.yml".into());
+                raw.opts.insert("workflow".into(), file);
+            }
+            // The main download of the tool does not decide about its other ones.
+            let direct = toml::Value::String("https://example.com/tool.tar.gz".into());
+            raw.opts.insert("url".into(), direct);
             let asset = ReleaseAsset {
-                name: "extras".into(),
+                name: download.into(),
                 url: url.into(),
                 url_api: String::new(),
                 digest: None,
                 release_tag: None,
             };
-            let files = attested_files(&path, &asset).unwrap();
+            let files = attested_files(&path, &backend.options(&raw), &asset).unwrap();
             files
                 .iter()
                 .map(|f| f.file_name().unwrap().to_string_lossy().to_string())
                 .collect::<Vec<_>>()
         };
-        let api = "https://api.github.com/repos/o/r/actions/artifacts/1/zip#extras";
-        assert_eq!(names(api), ["extras", "extras.tar.gz"]);
-        assert_eq!(names("https://example.com/extras"), ["extras"]);
+        assert_eq!(
+            names(true, api, "extras", "extras.tar.gz"),
+            ["extras", "extras.tar.gz"]
+        );
+        // This zip is what gets unpacked, but the program in it can be what is attested.
+        assert_eq!(names(true, api, "tool.zip", "tool"), ["tool.zip", "tool"]);
+        assert_eq!(names(false, api, "tool.zip", "tool"), ["tool.zip"]);
+        let release = "https://example.com/tool.zip";
+        assert_eq!(names(true, release, "tool.zip", "tool"), ["tool.zip"]);
     }
 
     #[test]

@@ -3380,7 +3380,7 @@ type = "Bool"
 
 [provenance_api_failures_fatal]
 default = true
-description = "Fail an install when a provenance API, such as GitHub's attestation API, cannot be reached or queried."
+description = "Fail an install when a provenance API, such as GitHub's attestation API, cannot be reached or queried, except for a GitHub workflow artifact that mise.lock pins."
 docs = """
 Applies to GitHub artifact attestation lookups for aqua and github backend
 tools, to SLSA provenance lookups for github backend tools, and to the attestation

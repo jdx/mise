@@ -442,13 +442,6 @@ pub(super) fn explain_download_error(err: eyre::Report, name: &str, api_url: &st
     }
 }
 
-/// The file to install for a downloaded artifact.
-pub(super) struct ArtifactContent {
-    pub(super) path: PathBuf,
-    /// Whether `path` was taken out of the zip GitHub put around it.
-    pub(super) is_inner_file: bool,
-}
-
 /// How a downloaded artifact is unpacked.
 #[derive(Default, Clone, Copy)]
 pub(super) struct Unwrap {
@@ -472,56 +465,29 @@ impl Unwrap {
     /// - A zip of one file is that file, except when the artifact is itself named as a zip and
     ///   the file is no archive: then it is an ordinary release zip of one executable.
     /// - Any other zip is unpacked as one, whatever the artifact is called.
-    pub(super) fn artifact(&self, path: &Path) -> Result<ArtifactContent> {
-        let as_is = |path: PathBuf| {
-            Ok(ArtifactContent {
-                path,
-                is_inner_file: false,
-            })
+    pub(super) fn artifact(&self, path: &Path) -> Result<PathBuf> {
+        let Some(mut zip) = open_zip(path)? else {
+            return Ok(path.to_path_buf());
         };
-        if read_magic(File::open(path)?)? != b"PK\x03\x04" {
-            return as_is(path.to_path_buf());
-        }
-        let mut zip = zip::ZipArchive::new(File::open(path)?)
-            .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
-        let mut files = vec![];
-        for index in 0..zip.len() {
-            let entry = zip.by_index(index)?;
-            if !entry.is_dir() {
-                files.push((index, entry.name()?.into_owned()));
-            }
-        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let named_zip = ExtractionFormat::from_file_name(&name) == ExtractionFormat::Zip;
         let zip_based = Path::new(name.as_ref())
             .extension()
             .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
         let dir = path.with_file_name("unwrapped");
-        let source = path;
 
-        if let [(index, inner)] = files.as_slice()
-            && let Some(inner) = inner.rsplit(['/', '\\']).next()
-            && crate::backend::static_helpers::ensure_plain_asset_name(inner).is_ok()
-            && self.takes_out(inner, named_zip)
+        if let Some((index, inner)) = only_file(&mut zip)?
+            && self.takes_out(&inner, named_zip)
             && (!zip_based || inner == name)
         {
-            file::create_dir_all(&dir)?;
-            let path = dir.join(inner);
-            // Whoever uploads the artifact chooses what it unpacks to.
-            let mut limit = file::ExtractLimit::for_inputs([source])?;
-            let mut reader = limit.reader(zip.by_index(*index)?);
-            std::io::copy(&mut reader, &mut File::create(&path)?)?;
-            return Ok(ArtifactContent {
-                path,
-                is_inner_file: true,
-            });
+            return take_out(path, &mut zip, index, &dir.join(inner));
         }
         if zip_based || self.format.is_some_and(|f| f != ExtractionFormat::Zip) {
-            return as_is(path.to_path_buf());
+            return Ok(path.to_path_buf());
         }
         let programs = lost_programs(&mut zip)?;
         if named_zip && programs.is_empty() {
-            return as_is(path.to_path_buf());
+            return Ok(path.to_path_buf());
         }
         // The name decides how a file is unpacked.
         let renamed = if named_zip {
@@ -536,7 +502,7 @@ impl Unwrap {
         } else {
             copy_with_programs(&mut zip, &programs, &renamed)?;
         }
-        as_is(renamed)
+        Ok(renamed)
     }
 
     /// Whether the only file of a zip is installed in place of the zip.
@@ -554,6 +520,61 @@ impl Unwrap {
 }
 
 type Zip = zip::ZipArchive<File>;
+
+/// The one file in the zip at `path`, taken out of it. This is what a build attests before it is
+/// uploaded, also when the zip is what gets unpacked.
+pub(super) fn file_inside(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(mut zip) = open_zip(path)? else {
+        return Ok(None);
+    };
+    let Some((index, name)) = only_file(&mut zip)? else {
+        return Ok(None);
+    };
+    let dest = path.with_file_name("attested").join(name);
+    take_out(path, &mut zip, index, &dest).map(Some)
+}
+
+/// `None` for a file that is not a zip.
+fn open_zip(path: &Path) -> Result<Option<Zip>> {
+    if read_magic(File::open(path)?)? != b"PK\x03\x04" {
+        return Ok(None);
+    }
+    zip::ZipArchive::new(File::open(path)?)
+        .map(Some)
+        .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))
+}
+
+/// The index and name of the file in `zip`, if there is only one and its name is usable.
+fn only_file(zip: &mut Zip) -> Result<Option<(usize, String)>> {
+    let mut only = None;
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if only.is_some() {
+            return Ok(None);
+        }
+        only = Some((index, entry.name()?.into_owned()));
+    }
+    Ok(only.and_then(|(index, path)| {
+        let name = path.rsplit(['/', '\\']).next()?;
+        crate::backend::static_helpers::ensure_plain_asset_name(name).ok()?;
+        Some((index, name.to_string()))
+    }))
+}
+
+/// Writes the file at `index` of the zip at `source` to `dest`.
+fn take_out(source: &Path, zip: &mut Zip, index: usize, dest: &Path) -> Result<PathBuf> {
+    if let Some(dir) = dest.parent() {
+        file::create_dir_all(dir)?;
+    }
+    // Whoever uploads the artifact chooses what it unpacks to.
+    let mut limit = file::ExtractLimit::for_inputs([source])?;
+    let mut reader = limit.reader(zip.by_index(index)?);
+    std::io::copy(&mut reader, &mut File::create(dest)?)?;
+    Ok(dest.to_path_buf())
+}
 
 /// The entries of `zip` that are programs, when none of its files is executable.
 /// `actions/upload-artifact` does not record permissions, so nothing it zips could be run.
@@ -631,13 +652,8 @@ mod tests {
         let path = dir.path().join(name);
         zip_at(&path, files);
         let content = Unwrap::default().artifact(&path).unwrap();
-        assert!(content.path.is_file());
-        content
-            .path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string()
+        assert!(content.is_file());
+        content.file_name().unwrap().to_string_lossy().to_string()
     }
 
     #[test]
@@ -670,7 +686,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
         std::fs::write(&path, "PK").unwrap();
-        assert_eq!(Unwrap::default().artifact(&path).unwrap().path, path);
+        assert_eq!(Unwrap::default().artifact(&path).unwrap(), path);
     }
 
     #[test]
@@ -686,8 +702,8 @@ mod tests {
             ],
         );
         let content = Unwrap::default().artifact(&path).unwrap();
-        assert_eq!(content.path.file_name().unwrap(), "tool.zip");
-        let mut zip = zip::ZipArchive::new(File::open(&content.path).unwrap()).unwrap();
+        assert_eq!(content.file_name().unwrap(), "tool.zip");
+        let mut zip = zip::ZipArchive::new(File::open(&content).unwrap()).unwrap();
         let mut executable = |name: &str| {
             let mut entry = zip.by_name(name).unwrap();
             let mut body = String::new();
@@ -710,7 +726,7 @@ mod tests {
                 format,
                 ..Default::default()
             };
-            let path = unwrap.artifact(&path).unwrap().path;
+            let path = unwrap.artifact(&path).unwrap();
             path.file_name().unwrap().to_string_lossy().to_string()
         };
         let two: &[(&str, &[u8])] = &[("tool", b"x"), ("README", b"x")];
@@ -730,10 +746,10 @@ mod tests {
         };
         zip_at(&path, &[("tool", b"x")]);
         let content = unwrap.artifact(&path).unwrap();
-        assert_eq!(content.path.file_name().unwrap(), "extras.zip");
+        assert_eq!(content.file_name().unwrap(), "extras.zip");
         zip_at(&path, &[("extras.tar.gz", b"x")]);
         let content = unwrap.artifact(&path).unwrap();
-        assert_eq!(content.path.file_name().unwrap(), "extras.tar.gz");
+        assert_eq!(content.file_name().unwrap(), "extras.tar.gz");
     }
 
     #[test]

@@ -821,7 +821,8 @@ as it is. The upload drops executable permissions, so mise restores them on the
 scripts and binaries in it. An artifact that holds several archives to choose
 from is not supported. [`format`](#format) names the format of the file that is
 installed, so `format = "zip"` unpacks the zip itself, unless the one file in it
-is a zip too: then that one is unpacked.
+is a zip too: then that one is unpacked. An artifact with the name of another
+zip-based format, such as `tool.jar`, is installed as it was uploaded.
 
 The download is checked against the digest GitHub records for the artifact.
 [Artifact attestations](#github-attestations) are checked when the build has
