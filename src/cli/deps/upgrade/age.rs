@@ -42,9 +42,10 @@ impl ProjectLock {
         &self,
         cmd: &DepsCommand,
         cutoff: Timestamp,
+        fits: bool,
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<String> {
-        self.resolve_cargo(cmd, cutoff, execute, crates_io_versions)
+        self.resolve_cargo(cmd, cutoff, fits, execute, crates_io_versions)
             .await
     }
 
@@ -52,6 +53,7 @@ impl ProjectLock {
         &self,
         cmd: &DepsCommand,
         cutoff: Timestamp,
+        fits: bool,
         execute: impl Fn(&DepsCommand) -> Result<()>,
         lookup: impl AsyncFn(&str) -> Result<Vec<VersionInfo>>,
     ) -> Result<String> {
@@ -160,9 +162,8 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
-                let contents = if super::cargo_lock::keep_original(
-                    &candidate, &original, &contents, &cmd, &execute,
-                )? {
+                let contents = if fits && super::cargo_lock::only_repoints(&original, &contents) {
+                    info!("cargo updated no package, keeping Cargo.lock as it was");
                     original.clone()
                 } else {
                     contents
@@ -312,7 +313,7 @@ mod tests {
             Ok(())
         };
         let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
-        lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+        lock.resolve_cargo(&lock.command, cutoff, false, execute, async |_| {
             Ok([("1.0.0", "2025"), ("1.0.2", "2027")]
                 .map(|(version, year)| VersionInfo {
                     version: version.into(),
@@ -343,25 +344,16 @@ mod tests {
         };
         std::fs::write(&lock.manifest, "").unwrap();
         std::fs::write(&lock.lockfile, entry("2.0.0")).unwrap();
-        // Cargo refuses the old lockfile when the manifest needs the new one.
+        let execute = |cmd: &DepsCommand| {
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry("1.0.0"))?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        // The manifests need the new lockfile when the old one does not fit.
         for (fits, expected) in [(true, "2.0.0"), (false, "1.0.0")] {
-            let execute = |cmd: &DepsCommand| {
-                let candidate = &cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"];
-                if cmd.args.iter().any(|arg| arg == "--locked") {
-                    assert_eq!(std::fs::read_to_string(candidate)?, entry("2.0.0"));
-                    if !fits {
-                        bail!("cannot update the lock file");
-                    }
-                    return Ok(());
-                }
-                std::fs::write(candidate, entry("1.0.0"))?;
-                Ok(())
-            };
-            let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+            let lookup = async |_: &str| panic!("no package is new");
             let contents = lock
-                .resolve_cargo(&lock.command, cutoff, execute, async |_| {
-                    panic!("no package is new")
-                })
+                .resolve_cargo(&lock.command, cutoff, fits, execute, lookup)
                 .await
                 .unwrap();
             // The pull request is checked against the contents this returns.
@@ -399,7 +391,7 @@ mod tests {
             Ok(())
         };
         let result = lock
-            .resolve_cargo(&lock.command, cutoff, execute, async |name: &str| {
+            .resolve_cargo(&lock.command, cutoff, false, execute, async |name: &str| {
                 if name == "other" {
                     bail!("second lookup failed")
                 }
@@ -422,7 +414,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
         {
-            let pending = lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+            let pending = lock.resolve_cargo(&lock.command, cutoff, false, execute, async |_| {
                 std::future::pending().await
             });
             tokio::pin!(pending);

@@ -405,6 +405,33 @@ impl ProjectLock {
         Ok(())
     }
 
+    /// Whether Cargo accepts the current Cargo.lock for the manifests as they
+    /// are. It is asked before the update, and `--locked` keeps it from writing.
+    fn cargo_lock_fits(
+        &self,
+        cmd: &DepsCommand,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> bool {
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let args = ["update", "--workspace", "--locked"];
+        match probe(cmd, env, remove, root, &args) {
+            Ok(output) => {
+                if !output.status.success() {
+                    debug!(
+                        "Cargo.lock does not fit its manifests: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                }
+                output.status.success()
+            }
+            Err(err) => {
+                debug!("{err:#}");
+                false
+            }
+        }
+    }
+
     // A workspace member may still have a standalone lockfile. Running the
     // manager there would update a different file, outside the PR snapshot.
     fn workspace_command(
@@ -415,17 +442,7 @@ impl ProjectLock {
         let root = self.manifest.parent().expect("absolute manifest path");
         let mut cmd = self.command.clone();
         let query = |dir: &Path, args: &[&str]| -> Result<String> {
-            let mut probe = Command::new(&cmd.program);
-            for key in remove {
-                probe.env_remove(key);
-            }
-            let output = probe
-                .current_dir(dir)
-                .envs(env)
-                .envs(&cmd.env)
-                .args(args)
-                .output()
-                .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))?;
+            let output = probe(&cmd, env, remove, dir, args)?;
             if !output.status.success() {
                 bail!(
                     "{} {} failed: {}",
@@ -642,6 +659,27 @@ impl ProjectLock {
         }
         Ok(())
     }
+}
+
+/// Asks a package manager something, with its output captured.
+fn probe(
+    cmd: &DepsCommand,
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    dir: &Path,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let mut probe = Command::new(&cmd.program);
+    for key in remove {
+        probe.env_remove(key);
+    }
+    probe
+        .current_dir(dir)
+        .envs(env)
+        .envs(&cmd.env)
+        .args(args)
+        .output()
+        .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))
 }
 
 fn shared_workspace_lockfile(
@@ -1125,13 +1163,22 @@ pub(in crate::cli) async fn run_updates(
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {
-            let contents = lock.update_cargo(&cmd, cutoff, execute).await?;
+            let fits = lock.cargo_lock_fits(&cmd, &env, &remove);
+            let contents = lock.update_cargo(&cmd, cutoff, fits, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
         } else if lock.provider == "cargo" {
+            let fits = lock.cargo_lock_fits(&cmd, &env, &remove);
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            cargo_lock::keep_original(&lock.lockfile, &original, &updated, &cmd, execute)?;
+            if fits && cargo_lock::only_repoints(&original, &updated) {
+                // Leave a lockfile that something else wrote meanwhile alone.
+                lock.check_files()?;
+                if std::fs::read_to_string(&lock.lockfile)? == updated {
+                    info!("cargo updated no package, keeping Cargo.lock as it was");
+                    crate::file::write_atomic(&lock.lockfile, &original)?;
+                }
+            }
         } else {
             execute(&cmd)?;
         }
