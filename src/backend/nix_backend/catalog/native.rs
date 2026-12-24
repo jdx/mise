@@ -72,6 +72,8 @@ fn explain(attr: &str, error: SelectError) -> eyre::Report {
         format!(
             "nix:{attr} is too large for mise to evaluate from nixpkgs. Use another backend for it"
         )
+    } else if matches!(error, SelectError::InvalidOutput) {
+        format!("mise cannot install nix:{attr} from nixpkgs. Use another backend for it")
     } else {
         return eyre::Report::new(error).wrap_err(format!("cannot use nix:{attr}"));
     };
@@ -567,6 +569,9 @@ mod tests {
                 )
             );
         }
+        // A set that is no derivation, such as a group of packages.
+        let group = error("nested");
+        assert!(group.is::<Refused>(), "{group:?}");
         assert!(
             error("a/b")
                 .to_string()
