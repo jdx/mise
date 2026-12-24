@@ -388,8 +388,8 @@ there:
   above it, so a skill the root declares is linked in every project. The root's
   directory takes only the root's.
 - Each project's own settings apply: `skills`, `lockfile`, `locked`, and which
-  tools and backends are enabled. One project can choose another `dir`, or stay
-  out with `auto_sync = false`.
+  tools and backends are enabled. So does its `[tool_alias]`. One project can
+  choose another `dir`, or stay out with `auto_sync = false`.
 - Projects that share a directory, such as an absolute `skills.dir` or the one
   under your home directory, get the skills of all of them there. mise prunes it
   only if it can read every project and each has `prune` and `auto_sync` on, and

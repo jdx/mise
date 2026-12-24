@@ -14,7 +14,7 @@ use eyre::{Result, WrapErr};
 use path_absolutize::Absolutize;
 
 use crate::config::settings::{self, ActingSettings};
-use crate::config::{Config, Settings};
+use crate::config::{ActingConfig, Config, Settings};
 use crate::file;
 use crate::lock_file::LockFile;
 use crate::packslip::skills_of_toolset;
@@ -174,8 +174,8 @@ pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
 #[cfg(windows)]
 const SYNC_LOCK: &str = ".mise-skills.lock";
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct SyncState {
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SyncState {
     /// Each link mise made, by name, with the target it was made with. A
     /// link at that name pointing anywhere else is somebody else's, even
     /// if it points into mise's installs.
@@ -185,11 +185,25 @@ pub struct SyncState {
     /// targets are outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
-    /// The last sync that wanted each of `links`, by a number that grows with
-    /// every sync. It tells a link that was confirmed since from one nobody
-    /// looked at.
+    /// When the last sync that wanted each of `links` [started](sync_start).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    confirmed: BTreeMap<String, u64>,
+    wanted: BTreeMap<String, u64>,
+    /// When the sync that pruned a link of each name started. Forgotten after
+    /// [`PRUNED_FOR`], and with the last link, when this file goes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pruned: BTreeMap<String, u64>,
+}
+
+/// How long a pruned name is remembered, in microseconds: a day, longer than any
+/// sync runs beside another.
+const PRUNED_FOR: u64 = 24 * 60 * 60 * 1_000_000;
+
+/// The time, in microseconds since the epoch. Taken before the skills are listed,
+/// it is the start of a sync for [`sync_listed_skills`].
+pub fn sync_start() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
 }
 
 /// A missing state file means nothing was linked yet. A malformed one is
@@ -789,7 +803,7 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
 async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: bool) -> bool {
     let dir = &target.dir;
     let result = async {
-        let seen = recorded_links(dir)?;
+        let start = sync_start();
         let mut found: Vec<Skill> = vec![];
         let mut own: Vec<Skill> = vec![];
         let mut unread: Vec<PathBuf> = vec![];
@@ -861,7 +875,7 @@ async fn auto_sync_into(target: &SkillsTarget, sharing: &[&Plan], may_prune: boo
         if found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_listed_skills(dir, &found, &unknown, &link_roots(), prune, &seen, &unread)
+        sync_listed_skills(dir, &found, &unknown, &link_roots(), prune, start, &unread)
     }
     .await;
     match result {
@@ -900,6 +914,7 @@ async fn planned_skills(plan: &Plan) -> Result<DeclaredSkills> {
     let PlannedSync { target, scope } = sync;
     let listed = async {
         crate::backend::load_tools().await?;
+        let _acting = ActingConfig::new(config).await?;
         scoped_skills(config, *scope).await
     };
     let mut skills = match listed.await {
@@ -1057,12 +1072,6 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
     (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
 }
 
-/// What mise recorded of the links it made in `dir`. Read before the skills are
-/// listed, for [`sync_listed_skills`].
-pub fn recorded_links(dir: &Path) -> Result<SyncState> {
-    read_sync_state(dir)
-}
-
 /// Keep other syncs from writing `dir` until the result is dropped. The lock is
 /// on the directory itself or in it, which every sync of it shares whatever its
 /// settings. Where that fails, it is a file in the state directory: not in the
@@ -1140,10 +1149,11 @@ fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 /// gives way only to a skill that [outranks](UnknownSkills::outranked) it.
 ///
 /// One sync at a time writes `dir`: two that each read the record before the
-/// other wrote it would leave a link no record holds. `seen` is what
-/// [`recorded_links`] was when the listing of `skills` began. A link recorded
-/// or confirmed since then is another sync's, which knew more than this one, and
-/// is neither replaced nor removed. With installs in `unread`, whose skills are not
+/// other wrote it would leave a link no record holds. Syncs that overlap leave
+/// what they would one after another, in the order they [started](sync_start) to
+/// list their skills, whichever writes first: one that started after `start`
+/// knew more, so a link it wanted is neither replaced nor removed, and one it
+/// pruned is not made again. With installs in `unread`, whose skills are not
 /// known, nothing is removed, and a link into one is replaced only by a skill
 /// `[skills]` declares, which comes before any tool's.
 pub fn sync_listed_skills(
@@ -1152,7 +1162,7 @@ pub fn sync_listed_skills(
     unknown: &[UnknownSkills],
     roots: &[PathBuf],
     prune: bool,
-    seen: &SyncState,
+    start: u64,
     unread: &[PathBuf],
 ) -> Result<SyncReport> {
     let prune = prune && unread.is_empty();
@@ -1164,12 +1174,8 @@ pub fn sync_listed_skills(
     }
     let _lock = lock_syncs(dir);
     let mut report = SyncReport::default();
-    let SyncState {
-        links: before,
-        local: before_local,
-        confirmed: before_confirmed,
-    } = read_sync_state(dir)?;
-    let turn = before_confirmed.values().max().map_or(1, |last| last + 1);
+    let recorded = read_sync_state(dir)?;
+    let before = &recorded.links;
     let mut wanted: BTreeMap<&str, &Skill> = BTreeMap::new();
     for skill in skills {
         match wanted.get(skill.name.as_str()) {
@@ -1192,14 +1198,18 @@ pub fn sync_listed_skills(
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
                 && points_at(link, target)
-                && (before_local.contains(name) || leads_into(link, roots))
+                && (recorded.local.contains(name) || leads_into(link, roots))
         })
     };
-    let newer = |name: &str| {
-        before.contains_key(name)
-            && (before.get(name) != seen.links.get(name)
-                || before_confirmed.get(name) != seen.confirmed.get(name))
+    // By a sync that started after this one. A time still to come is from a
+    // clock that was wrong, and says nothing.
+    let now = sync_start();
+    let later = |times: &BTreeMap<String, u64>, name: &str| {
+        times
+            .get(name)
+            .is_some_and(|at| (start + 1..=now).contains(at))
     };
+    let newer = |name: &str| before.contains_key(name) && later(&recorded.wanted, name);
     let is_unknown = |name: &str| {
         before
             .get(name)
@@ -1208,28 +1218,16 @@ pub fn sync_listed_skills(
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
-    let mut current = before.clone();
-    let mut local = before_local.clone();
-    let mut confirmed = before_confirmed.clone();
-    let persist = |links: &BTreeMap<String, String>,
-                   local: &BTreeSet<String>,
-                   confirmed: &BTreeMap<String, u64>| {
-        write_sync_state(
-            dir,
-            &SyncState {
-                links: links.clone(),
-                local: local
-                    .iter()
-                    .filter(|name| links.contains_key(*name))
-                    .cloned()
-                    .collect(),
-                confirmed: confirmed
-                    .iter()
-                    .filter(|(name, _)| links.contains_key(*name))
-                    .map(|(name, turn)| (name.clone(), *turn))
-                    .collect(),
-            },
-        )
+    let mut current = recorded.clone();
+    let persist = |state: &SyncState| {
+        let SyncState { links, .. } = state;
+        let mut state = state.clone();
+        state.local.retain(|name| links.contains_key(name));
+        state.wanted.retain(|name, _| links.contains_key(name));
+        state
+            .pruned
+            .retain(|name, at| !links.contains_key(name) && now.abs_diff(*at) < PRUNED_FOR);
+        write_sync_state(dir, &state)
     };
     for (name, skill) in &wanted {
         let link = dir.join(name);
@@ -1264,13 +1262,17 @@ pub fn sync_listed_skills(
         };
         if ours(name, &link) {
             let right = right();
-            if right {
-                confirmed.insert(name.to_string(), turn);
+            if right && !newer(name) {
+                current.wanted.insert(name.to_string(), start);
             }
             if right || held() {
                 report.unchanged.push(name.to_string());
                 continue;
             }
+        }
+        if !before.contains_key(*name) && later(&recorded.pruned, name) {
+            debug!("skill {name} was pruned by a sync that started later");
+            continue;
         }
         if link.exists() || file::is_symlink_or_junction(&link) {
             if !ours(name, &link) {
@@ -1289,14 +1291,16 @@ pub fn sync_listed_skills(
             }
             file::remove_all(&link)?;
         }
-        current.insert(name.to_string(), skill.path.display().to_string());
+        current
+            .links
+            .insert(name.to_string(), skill.path.display().to_string());
         if skill.local {
-            local.insert(name.to_string());
+            current.local.insert(name.to_string());
         } else {
-            local.remove(*name);
+            current.local.remove(*name);
         }
-        confirmed.insert(name.to_string(), turn);
-        persist(&current, &local, &confirmed)?;
+        current.wanted.insert(name.to_string(), start);
+        persist(&current)?;
         file::make_symlink(&skill.path, &link)?;
         report.linked.push(name.to_string());
     }
@@ -1308,8 +1312,9 @@ pub fn sync_listed_skills(
             if !wanted.contains_key(name) && ours(name, &entry) && !is_unknown(name) && !newer(name)
             {
                 file::remove_all(&entry)?;
-                current.remove(name);
-                persist(&current, &local, &confirmed)?;
+                current.links.remove(name);
+                current.pruned.insert(name.to_string(), start);
+                persist(&current)?;
                 report.pruned.push(name.to_string());
             }
         }
@@ -1318,26 +1323,24 @@ pub fn sync_listed_skills(
     // not this run recognised it: one run that sees the installs somewhere
     // else must not make mise forget its links. An unchanged one keeps the
     // target it was made with, however the source is spelled now.
-    let made: BTreeMap<String, String> = current
-        .iter()
-        .filter(|(name, target)| {
-            let link = dir.join(name);
-            report.linked.contains(*name)
-                || file::is_symlink_or_junction(&link) && points_at(&link, target)
-        })
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
-    if made != current {
-        persist(&made, &local, &confirmed)?;
-    } else if confirmed != before_confirmed
-        && let Err(err) = persist(&made, &local, &confirmed)
+    let links = current.links.len();
+    current.links.retain(|name, target| {
+        let link = dir.join(name);
+        report.linked.contains(name)
+            || file::is_symlink_or_junction(&link) && points_at(&link, target)
+    });
+    if current.links.len() != links {
+        persist(&current)?;
+    } else if current.wanted != recorded.wanted
+        && let Err(err) = persist(&current)
     {
         // every link is as it should be, so a directory that cannot be written
         // is no reason to fail
-        debug!("could not confirm the skill links: {err:#}");
+        debug!("could not record the sync of the skill links: {err:#}");
     }
     if dir.is_dir()
-        && let Err(err) = exclude::exclude_links(dir, made.keys().map(String::as_str), SYNC_STATE)
+        && let Err(err) =
+            exclude::exclude_links(dir, current.links.keys().map(String::as_str), SYNC_STATE)
     {
         warn!("could not keep the skill links out of git: {err:#}");
     }
@@ -1434,8 +1437,7 @@ mod tests {
         roots: &[PathBuf],
         prune: bool,
     ) -> Result<SyncReport> {
-        let seen = recorded_links(dir)?;
-        sync_listed_skills(dir, skills, unknown, roots, prune, &seen, &[])
+        sync_listed_skills(dir, skills, unknown, roots, prune, sync_start(), &[])
     }
 
     #[test]
@@ -1545,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_another_sync_made_since_the_listing_stays() {
+    fn syncs_that_overlap_end_as_if_run_in_the_order_they_started() {
         let dir = tempfile::tempdir().unwrap();
         let installs = dir.path().join("installs");
         let target = dir.path().join("project/skills");
@@ -1563,19 +1565,41 @@ mod tests {
                 excluded: vec![],
             }
         };
-        let first = [skill("a", "1"), skill("gone", "1"), skill("kept", "1")];
-        sync_skills(&target, &first, roots, true).unwrap();
-        let seen = recorded_links(&target).unwrap();
-        // another sync, after this one listed `a` 1 and nothing else
-        let newer = [skill("a", "2"), skill("b", "2"), skill("kept", "1")];
-        sync_skills(&target, &newer, roots, false).unwrap();
-        let report =
-            sync_listed_skills(&target, &[skill("a", "1")], &[], roots, true, &seen, &[]).unwrap();
-        assert_eq!(report.linked, Vec::<String>::new());
-        assert_eq!(report.pruned, ["gone"]);
-        assert!(file::is_symlink_to(&target.join("a"), &newer[0].path));
-        assert!(file::is_symlink_to(&target.join("b"), &newer[1].path));
-        assert!(file::is_symlink_to(&target.join("kept"), &newer[2].path));
+        let sync = |skills: &[Skill], start: u64| {
+            sync_listed_skills(&target, skills, &[], roots, true, start, &[]).unwrap()
+        };
+        let older = [skill("a", "1"), skill("old", "1"), skill("both", "1")];
+        let newer = [skill("a", "2"), skill("new", "2"), skill("both", "1")];
+        let is_newer = || {
+            for skill in &newer {
+                assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));
+            }
+            assert!(!target.join("old").is_symlink());
+        };
+        let now = sync_start();
+
+        // the one that started first writes first
+        sync(&older, now - 20);
+        let report = sync(&newer, now - 10);
+        assert_eq!(report.pruned, ["old"]);
+        is_newer();
+        // and last: it neither makes what was pruned nor takes anything back
+        let report = sync(&older, now - 20);
+        assert_eq!((report.linked, report.pruned), (vec![], vec![]));
+        is_newer();
+        // one that starts later still does both
+        let report = sync(&older, now - 5);
+        assert_eq!(report.linked, ["a", "old"]);
+        assert_eq!(report.pruned, ["new"]);
+
+        // a time still to come, as after a clock was set back, holds nothing up
+        let mut state = read_sync_state(&target).unwrap();
+        for at in state.wanted.values_mut().chain(state.pruned.values_mut()) {
+            *at = now + PRUNED_FOR / 2;
+        }
+        write_sync_state(&target, &state).unwrap();
+        sync(&newer, sync_start());
+        is_newer();
     }
 
     #[cfg(unix)]
@@ -1634,7 +1658,6 @@ mod tests {
         let broken =
             ["a", "b", "c"].map(|name| skill(name, installs.join("broken/1").join(name), false));
         sync_skills(&target, &broken, roots, true).unwrap();
-        let seen = recorded_links(&target).unwrap();
         let other = skill("a", installs.join("other/1/a"), false);
         let declared = skill("b", dir.path().join("declared/b"), true);
         let report = sync_listed_skills(
@@ -1643,7 +1666,7 @@ mod tests {
             &[],
             roots,
             true,
-            &seen,
+            sync_start(),
             &[installs.join("broken")],
         )
         .unwrap();

@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, SyncState, UnknownSkills};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills};
 
 /// Link skills where an agent looks for them
 ///
@@ -146,7 +146,7 @@ impl SkillsSync {
         // some skill was there to link, and `dirs` kept it out of a directory
         let mut left_out = false;
         for sync in syncs {
-            let seen = crate::skills::recorded_links(&sync.target.dir);
+            let start = crate::skills::sync_start();
             let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
             for missing in &skills.missing {
                 let missing = missing.to_string();
@@ -165,7 +165,7 @@ impl SkillsSync {
                 ),
             };
             left_out |= found.len() < all;
-            collected.push((sync.target, found, unknown, skills.unread, seen));
+            collected.push((sync.target, found, unknown, skills.unread, start));
         }
         if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
             if left_out {
@@ -180,7 +180,7 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
-        for (target, skills, unknown, unread, seen) in collected {
+        for (target, skills, unknown, unread, start) in collected {
             if prune && !unread.is_empty() {
                 warn!(
                     "not pruning {}: the skills of some tools could not be read",
@@ -196,8 +196,7 @@ impl SkillsSync {
             {
                 continue;
             }
-            match seen.and_then(|seen| sync_one(&target, &skills, &unknown, prune, &seen, &unread))
-            {
+            match sync_one(&target, &skills, &unknown, prune, start, &unread) {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -221,13 +220,13 @@ fn sync_one(
     skills: &[Skill],
     unknown: &[UnknownSkills],
     prune: bool,
-    seen: &SyncState,
+    start: u64,
     unread: &[PathBuf],
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
     let report =
-        crate::skills::sync_listed_skills(dir, skills, unknown, &roots, prune, seen, unread)?;
+        crate::skills::sync_listed_skills(dir, skills, unknown, &roots, prune, start, unread)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }
