@@ -1320,3 +1320,200 @@ async fn test_replace_versions_standard_table_keeps_scalar_options() {
     assert!(dump.contains("flag = true"), "{dump}");
     file::remove_file(&p).unwrap();
 }
+
+/// Writes `input`, bumps `dummy` to 1.1.0 as `mise upgrade --bump` does (with the options the
+/// file's entry was loaded with) and returns the file.
+async fn bump_dummy(file_name: &str, input: &str) -> String {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(file_name);
+    file::write(&p, input).unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    let options = trs.tools.values().next().unwrap()[0].options();
+    cf.replace_versions(&"dummy".into(), vec![request("1.1.0", options)])
+        .unwrap();
+    let dump = cf.dump().unwrap();
+    file::remove_file(&p).unwrap();
+    dump
+}
+
+#[tokio::test]
+async fn test_replace_versions_keeps_inline_table_layout() {
+    let input = indoc! {r#"
+        [tools]
+        dummy = { version = "1.0.0", os = [
+          # note
+          "linux",
+          "macos",
+        ], note = "long enough to pass eighty characters" }
+    "#};
+    let dump = bump_dummy(".bump-inline-layout.mise.toml", input).await;
+    assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+}
+
+#[tokio::test]
+async fn test_replace_versions_keeps_tool_table_options_as_written() {
+    let input = indoc! {r#"
+        [tools.dummy]
+        version = "1.0.0"
+        os = [
+          # note one
+          "linux/x64",
+          "macos/arm64",
+        ]
+        depends = "other"
+
+        [tools.dummy.nested]
+        # nested comment
+        key = "value"
+    "#};
+    let dump = bump_dummy(".bump-table-layout.mise.toml", input).await;
+    assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+}
+
+#[tokio::test]
+async fn test_replace_versions_changes_only_the_new_options_of_an_inline_table() {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".inline-new-options.mise.toml");
+    file::write(
+        &p,
+        indoc! {r#"
+            [tools]
+            dummy = { z = "keep", version = "1.0.0", a = "old", gone = "x" } # why
+        "#},
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    cf.replace_versions(
+        &"dummy".into(),
+        vec![request(
+            "1.1.0",
+            string_options(&[("z", "keep"), ("a", "new"), ("b", "added")]),
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        cf.dump().unwrap(),
+        indoc! {r#"
+            [tools]
+            dummy = { z = "keep", version = "1.1.0", a = "new", b = "added" } # why
+        "#}
+    );
+    file::remove_file(&p).unwrap();
+}
+
+#[tokio::test]
+async fn test_replace_versions_keeps_flat_install_env_keys() {
+    for (file_name, input) in [
+        (
+            ".bump-flat-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "bar", install_env = { BAZ = "qux" } }
+            "#},
+        ),
+        (
+            ".bump-flat-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "bar" # why
+            "#},
+        ),
+    ] {
+        let dump = bump_dummy(file_name, input).await;
+        assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+    }
+}
+
+#[tokio::test]
+async fn test_replace_versions_takes_array_options_from_the_effective_entry() {
+    let _config = Config::get().await.unwrap();
+    let p = CWD.as_ref().unwrap().join(".shadowed-array.mise.toml");
+    file::write(
+        &p,
+        indoc! {r#"
+            [tools]
+            nodejs = [{ version = "20", os = ["macos"] }, { version = "22", os = ["macos"] }]
+            node = [{ version = "20", os = ["linux"] }, { version = "22", os = ["linux"] }]
+        "#},
+    )
+    .unwrap();
+    let cf = MiseToml::from_file(&p).unwrap();
+    let trs = cf.to_tool_request_set().unwrap();
+    let requests = trs.tools.values().next().unwrap().clone();
+    cf.replace_versions(&"node".into(), requests).unwrap();
+    let dump = cf.dump().unwrap();
+    assert!(dump.contains("linux") && !dump.contains("macos"), "{dump}");
+    file::remove_file(&p).unwrap();
+}
+
+#[tokio::test]
+async fn test_replace_versions_writes_both_spellings_of_an_install_env_variable() {
+    let _config = Config::get().await.unwrap();
+    for (file_name, input) in [
+        (
+            ".both-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "old", install_env = { FOO = "old" } }
+            "#},
+        ),
+        (
+            ".both-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "old"
+
+                [tools.dummy.install_env]
+                FOO = "old"
+            "#},
+        ),
+    ] {
+        let p = CWD.as_ref().unwrap().join(file_name);
+        file::write(&p, input).unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let mut options = ToolVersionOptions::default();
+        options
+            .install_env
+            .insert("FOO".to_string(), EnvValue::from("new"));
+        let request = ToolRequest::new_with_options(
+            Arc::new("dummy".into()),
+            "1.0.0",
+            options,
+            ToolSource::Argument,
+        )
+        .unwrap();
+        cf.replace_versions(&"dummy".into(), vec![request]).unwrap();
+        assert_eq!(cf.dump().unwrap(), input.replace("\"old\"", "\"new\""));
+        file::remove_file(&p).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_replace_versions_leaves_unchanged_install_env_spellings_apart() {
+    for (file_name, input) in [
+        (
+            ".shadowed-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "a", install_env = { FOO = "b" } }
+            "#},
+        ),
+        (
+            ".shadowed-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "a"
+
+                [tools.dummy.install_env]
+                FOO = "b"
+            "#},
+        ),
+    ] {
+        let dump = bump_dummy(file_name, input).await;
+        assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+    }
+}
