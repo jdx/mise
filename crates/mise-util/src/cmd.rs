@@ -2186,23 +2186,18 @@ impl<'a> CmdLineRunner<'a> {
     /// started it may not be scheduled again at once. A [`Self::kill_unspared`] in
     /// that time cannot see the process, so it is stopped here in its place.
     fn register(&self, pid: u32) -> CommandId {
-        let (command, failure_sweeps) = self.track(pid);
-        self.stop_if_missed(pid, failure_sweeps);
-        command
-    }
-
-    /// The first half of [`Self::register`]. Pass the returned [`FAILURE_SWEEPS`] on to
-    /// [`Self::stop_if_missed`].
-    fn track(&self, pid: u32) -> (CommandId, usize) {
         let policy = if self.spared {
             RunningPid::Spared
         } else {
             RunningPid::Normal
         };
-        list_pid(pid, policy)
+        let (command, failure_sweeps) = list_pid(pid, policy);
+        self.stop_if_missed(pid, failure_sweeps);
+        command
     }
 
-    /// The second half of [`Self::register`].
+    /// Stop a command that has just started if it was to be stopped before it could
+    /// be reached. Takes [`FAILURE_SWEEPS`] as of its start.
     fn stop_if_missed(&self, pid: u32, failure_sweeps: usize) {
         if self.missed_failure_kill(failure_sweeps) || self.asked_to_stop() {
             self.stop_started(pid);

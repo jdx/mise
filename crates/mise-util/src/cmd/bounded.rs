@@ -42,14 +42,17 @@ impl CmdLineRunner<'_> {
                 err.into()
             }
         })?;
-        // Tracked first, so that the guard cleans up if the next step fails, but only
-        // stopped after it: Windows cannot put a process that is ending into a job.
-        let tracked = child.id().map(|pid| (pid, self.track(pid)));
-        let _running = RunningPidGuard(tracked.map(|(_, (command, _))| command));
-        let tree = ChildTree::new(&mut child)?;
-        if let Some((pid, (_, failure_sweeps))) = tracked {
-            self.stop_if_missed(pid, failure_sweeps);
-        }
+        let pid = child.id();
+        // Before the child is tracked, as it can be stopped from then on: Windows cannot
+        // put a process that is ending into a job.
+        let tree = ChildTree::new(&mut child).inspect_err(|_| {
+            // No guard yet to forget the job that spawning put it into.
+            #[cfg(windows)]
+            if let Some(pid) = pid {
+                forget_job(pid);
+            }
+        })?;
+        let _running = self.register_guard(pid);
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         // One budget for both pipes: judging them only once both reach EOF
