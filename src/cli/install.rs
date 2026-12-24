@@ -1023,7 +1023,14 @@ impl Install {
             // The project's own hook ran after the config was last read, and may
             // have changed what it declares
             if hooks::may_run(&install_config, Hooks::Postinstall).await {
-                install_config = Config::reset().await?;
+                let reloaded = Config::reset().await?;
+                // With nothing to install, the sync before this one had the
+                // skills of every project of a monorepo
+                install_config = if has_work {
+                    reloaded
+                } else {
+                    self.effective_config(&reloaded, None).await?
+                };
             }
             let config = self.effective_config(&install_config, None).await?;
             let usable = skills.settle_local(&config, self.monorepo)?;

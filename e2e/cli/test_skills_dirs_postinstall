@@ -166,6 +166,25 @@ rm -r generated/old
 assert_succeed "mise install"
 assert "cat .agents/skills/moved/SKILL.md" "# new"
 
+# And where a tool's hook has taken the project's out of the config, which still
+# runs.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "1.0.0"
+postinstall = 'cd "$MISE_PROJECT_ROOT" && sed -i.bak "/^\[hooks\]/,/^$/d" mise.toml'
+
+[hooks]
+postinstall = 'mkdir -p generated/new && echo "# new" >generated/new/SKILL.md && sed -i.bak "s|path:generated/old|path:generated/new|" mise.toml'
+
+[skills.moved]
+source = "path:generated/old"
+EOF
+assert_succeed "mise install"
+assert_not_contains "cat mise.toml" "[hooks]"
+assert "cat .agents/skills/moved/SKILL.md" "# new"
+
 # A package that a hook installs has its skills linked too. One that is still not
 # installed afterwards fails nothing.
 rm -rf .agents generated
@@ -188,3 +207,27 @@ assert_not_contains "mise install 2>&1" "could not"
 assert "cat .agents/skills/one/SKILL.md" "# one"
 assert "cat .agents/skills/two/SKILL.md" "# two"
 assert_fail "test -e .agents/skills/later"
+
+# In a monorepo with nothing to install, so has a skill of another project that is
+# reached through a runtime symlink made again at the end.
+mkdir -p monorepo/packages/a "$MISE_DATA_DIR/installs/dummy/1.0.0/share/child"
+echo "# child" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/child/SKILL.md"
+rm "$MISE_DATA_DIR/installs/dummy/latest"
+cat >monorepo/mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postinstall = "true"
+EOF
+cat >monorepo/packages/a/mise.toml <<EOF
+[skills.child]
+source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/child"
+EOF
+assert_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
+assert "find monorepo -path '*/.agents/skills/child' -exec cat {}/SKILL.md ';'" "# child"

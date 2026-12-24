@@ -400,11 +400,15 @@ async fn has_hook(config: &Arc<Config>, hook: Hooks) -> bool {
     }
 }
 
-/// Whether a loaded config defines a `hook` hook and hooks are not turned off.
+/// Whether [`run_one_hook_with_context`] has a `hook` hook to run. It goes by the
+/// hooks this process first loaded, which a config read since may not define.
 pub async fn may_run(config: &Arc<Config>, hook: Hooks) -> bool {
     let settings = Settings::get();
     let off = Settings::no_hooks() || settings.no_hooks.unwrap_or(false) || settings.safe;
-    !off && has_hook(config, hook).await
+    !off && all_hooks(config)
+        .await
+        .iter()
+        .any(|(_, _, h)| h.hook == hook)
 }
 
 /// The tools of an install hook's environment: the ones the config selects, with the
@@ -417,7 +421,10 @@ pub(crate) async fn toolset_for_install_hooks(
     hook: Hooks,
     batch: &Toolset,
 ) -> Option<Toolset> {
-    if !may_run(config, hook).await {
+    if Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) || Settings::get().safe {
+        return None;
+    }
+    if !has_hook(config, hook).await {
         return None;
     }
     let mut ts = config_toolset_for_hooks(config, hook).await;
