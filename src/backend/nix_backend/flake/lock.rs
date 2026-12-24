@@ -293,7 +293,7 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
     match old {
-        Some(old) => replace(temp.into_temp_path(), path, old)?,
+        Some(old) => replace(temp.into_temp_path(), path, old, text)?,
         None => {
             if let Err(error) = temp.persist_noclobber(path) {
                 ensure!(error.error.kind() != io::ErrorKind::AlreadyExists, CHANGED);
@@ -310,10 +310,10 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
 
 const CHANGED: &str = "it changed while the inputs were resolved. Run the command again";
 
-/// Put `new` in the place of the lock at `path`, which held `old`. An editor or
-/// Git does not take the lock of [hold], so the two files trade places, and
-/// what was at `path` is looked at before it is dropped.
-fn replace(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
+/// Put `new`, which holds `text`, in the place of the lock at `path`, which held
+/// `old`. An editor or Git does not take the lock of [hold], so the two files
+/// trade places, and what was at `path` is looked at before it is dropped.
+fn replace(new: tempfile::TempPath, path: &Path, old: &str, text: &str) -> Result<()> {
     use rustix::{
         fs::{CWD, RenameFlags, renameat_with},
         io::Errno,
@@ -322,32 +322,101 @@ fn replace(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
     match swap() {
         Ok(()) => {}
         Err(Errno::NOENT) => bail!(CHANGED),
-        // Not every filesystem can swap. Look again as late as possible.
+        // Not every filesystem can swap.
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            ensure!(read(path)?.as_deref() == Some(old), CHANGED);
-            new.persist(path)?;
-            return Ok(());
+            return replace_in_steps(new, path, old);
         }
         Err(error) => return Err(io::Error::from(error).into()),
     }
-    if read(&new).is_ok_and(|text| text.as_deref() == Some(old)) {
+    if holds(&new, old) {
         return Ok(());
     }
     // Somebody else's change goes back to its place.
     if let Err(error) = swap() {
-        let kept = new.keep()?;
-        bail!(
-            "it changed while the inputs were resolved, and that change is now in {}: {}",
-            display_path(kept),
-            io::Error::from(error)
-        );
+        return Err(keep(new, io::Error::from(error)));
+    }
+    // There can be another change by now, which the swap took out.
+    if !holds(&new, text) {
+        return Err(keep(new, "it changed again"));
     }
     bail!(CHANGED)
+}
+
+/// [replace] where files cannot trade places. There is no lock for a moment, but
+/// no step can overwrite a file that is not known.
+fn replace_in_steps(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| eyre!("it has no directory"))?;
+    let aside = tempfile::Builder::new()
+        .prefix(".flake.lock.")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    if let Err(error) = fs::rename(path, &aside) {
+        ensure!(error.kind() != io::ErrorKind::NotFound, CHANGED);
+        return Err(error.into());
+    }
+    let failure = if holds(&aside, old) {
+        match new.persist_noclobber(path) {
+            Ok(()) => return Ok(()),
+            // Only the lock mise started from is dropped here.
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => bail!(CHANGED),
+            Err(error) => error.error.into(),
+        }
+    } else {
+        eyre!(CHANGED)
+    };
+    match aside.persist_noclobber(path) {
+        Ok(()) => Err(failure),
+        Err(error) => Err(keep(error.path, error.error)),
+    }
+}
+
+fn holds(path: &Path, text: &str) -> bool {
+    read(path).is_ok_and(|found| found.as_deref() == Some(text))
+}
+
+/// Leave a file that could not go back to its place, and say where it is.
+fn keep(file: tempfile::TempPath, reason: impl std::fmt::Display) -> eyre::Report {
+    let path = file.to_path_buf();
+    if let Err(error) = file.keep() {
+        return error.into();
+    }
+    eyre!(
+        "it changed while the inputs were resolved. What was there is now in {}: {reason}",
+        display_path(path)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_in_steps_overwrites_no_other_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("flake.lock");
+        let steps = |old: &str| -> Result<()> {
+            let mut new = tempfile::NamedTempFile::new_in(temp.path())?;
+            new.write_all(b"new")?;
+            replace_in_steps(new.into_temp_path(), &path, old)
+        };
+        assert!(steps("old").is_err());
+        assert!(!path.exists());
+        fs::write(&path, "edit")?;
+        assert!(steps("old").is_err());
+        assert_eq!(fs::read_to_string(&path)?, "edit");
+        steps("edit")?;
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        // No other file is left behind, except one that has no place to go.
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        let mut other = tempfile::NamedTempFile::new_in(temp.path())?;
+        other.write_all(b"other")?;
+        let other = other.into_temp_path();
+        let kept = other.to_path_buf();
+        let error = keep(other, "reason").to_string();
+        assert!(error.contains(&display_path(&kept)), "{error}");
+        assert_eq!(fs::read_to_string(&kept)?, "other");
+        Ok(())
+    }
 
     #[test]
     fn only_the_known_prefixes_leave_an_error() {
@@ -398,7 +467,7 @@ mod tests {
         let swap = |old: &str| -> Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in(temp.path())?;
             temp.write_all(b"three")?;
-            replace(temp.into_temp_path(), &path, old)
+            replace(temp.into_temp_path(), &path, old, "three")
         };
         assert!(swap("one").is_err());
         assert_eq!(fs::read_to_string(&path)?, "two");
