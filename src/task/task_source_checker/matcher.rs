@@ -20,8 +20,8 @@ pub(crate) struct SourceMatcher {
     /// `sources` has a `!@gitignore` entry, so that the entry also applies to
     /// files found outside the root.
     outer: Option<Segments>,
-    /// Present when `sources` has a `!@gitignore` entry and the match root
-    /// is in a git work tree.
+    /// Present when `sources` has a `!@gitignore` entry and the task's
+    /// directory is in a git work tree.
     pub(super) gitignored: Option<Arc<GitIgnored>>,
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn build_source_matcher(
     SourceMatcher {
         inner,
         outer,
-        gitignored: GitIgnored::discover(match_root).map(Arc::new),
+        gitignored: GitIgnored::discover_within(task_cwd, match_root).map(Arc::new),
     }
 }
 

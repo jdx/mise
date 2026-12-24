@@ -7,7 +7,9 @@
 //! `.git/info/exclude`. The user's global excludes file is left out so that
 //! what counts as a source is the same on every machine. Inside a submodule or
 //! another nested repository, that repository's index and rules apply, as in
-//! git.
+//! git. The work tree that holds the task's directory keeps its own rules even
+//! when an outer repository ignores it, as with a git worktree in an ignored
+//! folder of the main checkout.
 
 use crate::task::task_source_checker::lexical_normalize;
 use gix::bstr::BString;
@@ -32,7 +34,9 @@ pub(crate) struct GitIgnored {
     /// The work tree root with symlinks resolved, for paths that arrive
     /// resolved (the task cache audit reads them from strace).
     canonical_workdir: Option<PathBuf>,
-    index: gix::worktree::Index,
+    /// `None` when it could not be read. Nothing in this work tree is then
+    /// ignored, while the ones around it still answer for their own paths.
+    index: Option<gix::worktree::Index>,
     ignore_case: bool,
     info_exclude: Gitignore,
     /// The rules of each directory's `.gitignore`, read on first use.
@@ -40,6 +44,9 @@ pub(crate) struct GitIgnored {
     /// The nested repositories (submodules and the like) below the work tree,
     /// keyed by their path relative to it and opened on first use.
     nested: Mutex<HashMap<PathBuf, Option<Arc<GitIgnored>>>>,
+    /// The work tree around this one, which answers for paths outside it. Set
+    /// by [`GitIgnored::discover_within`].
+    outer: Option<Arc<GitIgnored>>,
 }
 
 impl GitIgnored {
@@ -70,13 +77,13 @@ impl GitIgnored {
         };
         let workdir = lexical_normalize(&absolute(workdir));
         let index = match repo.index_or_empty() {
-            Ok(index) => index,
+            Ok(index) => Some(index),
             Err(err) => {
                 warn!(
-                    "{GITIGNORE_ENTRY}: could not read the git index of {}, so no source is ignored: {err}",
+                    "{GITIGNORE_ENTRY}: could not read the git index of {}, so no source in it is ignored: {err}",
                     workdir.display()
                 );
-                return None;
+                None
             }
         };
         let ignore_case = repo
@@ -96,10 +103,71 @@ impl GitIgnored {
             info_exclude,
             dirs: Mutex::new(HashMap::new()),
             nested: Mutex::new(HashMap::new()),
+            outer: None,
         })
     }
 
-    /// Whether git ignores `path`. Paths outside the work tree are not ignored.
+    /// The work tree that contains `dir`, backed by those around it up to the
+    /// one that holds `root`, an ancestor of `dir`.
+    ///
+    /// Starting at `dir` rather than `root` matters when `dir` is in a
+    /// repository that the one holding `root` ignores: the outer rules would
+    /// otherwise drop every file in it.
+    pub(crate) fn discover_within(dir: &Path, root: &Path) -> Option<Self> {
+        let dir = lexical_normalize(&absolute(dir));
+        // The nearest `.git` along the path as written says which work tree
+        // the source paths are in. Asking git to search from `dir` would
+        // follow a symlink out of it, and would pass over a repository that
+        // cannot be opened to one whose rules may ignore all of it.
+        let claimed = dir
+            .ancestors()
+            .find(|dir| marks_a_repository(&dir.join(".git")))?;
+        let mut repo = Self::open_at(claimed);
+        let root = lexical_normalize(&absolute(root));
+        if repo.relative(&root).is_none()
+            && let Some(parent) = repo.workdir.parent()
+        {
+            repo.outer = Self::discover_within(parent, &root).map(Arc::new);
+        }
+        Some(repo)
+    }
+
+    /// The work tree rooted at `workdir`, a directory holding a `.git`. If
+    /// git cannot open it, nothing in it is ignored.
+    fn open_at(workdir: &Path) -> Self {
+        let canonical = workdir.canonicalize().ok();
+        if let Some(mut repo) = Self::discover(workdir)
+            && repo.workdir.canonicalize().ok() == canonical
+        {
+            repo.workdir = workdir.to_path_buf();
+            repo.canonical_workdir = canonical.filter(|c| c != workdir);
+            return repo;
+        }
+        warn!(
+            "{GITIGNORE_ENTRY}: could not open the git repository at {}, so no source in it is ignored",
+            workdir.display()
+        );
+        Self {
+            canonical_workdir: canonical.filter(|c| c != workdir),
+            workdir: workdir.to_path_buf(),
+            index: None,
+            ignore_case: false,
+            info_exclude: Gitignore::empty(),
+            dirs: Mutex::new(HashMap::new()),
+            nested: Mutex::new(HashMap::new()),
+            outer: None,
+        }
+    }
+
+    /// Whether a walk may skip the directory `dir`: git ignores it, and it
+    /// does not lead to this work tree.
+    pub(crate) fn can_skip_dir(&self, dir: &Path) -> bool {
+        let normalized = lexical_normalize(&absolute(dir));
+        let leads_here = normalized != self.workdir && self.workdir.starts_with(&normalized);
+        !leads_here && self.is_ignored(dir, true)
+    }
+
+    /// Whether git ignores `path`. Paths outside every work tree are not ignored.
     ///
     /// A path that exists as a directory is checked as one even when the
     /// caller says otherwise, since a rule such as `out/` matches only
@@ -108,7 +176,10 @@ impl GitIgnored {
         let path = lexical_normalize(&absolute(path));
         let is_dir = is_dir || path.is_dir();
         let Some(relative) = self.relative(&path) else {
-            return false;
+            return self
+                .outer
+                .as_ref()
+                .is_some_and(|outer| outer.is_ignored(&path, is_dir));
         };
         let parts = relative
             .components()
@@ -123,6 +194,11 @@ impl GitIgnored {
         // Git keeps its own files out of the work tree it reports.
         if parts.iter().any(|part| *part == ".git") {
             return true;
+        }
+        // Without the index, a tracked file could not be told from an ignored
+        // one.
+        if self.index.is_none() {
+            return false;
         }
         if self.is_tracked(&relative, is_dir) {
             return false;
@@ -175,7 +251,7 @@ impl GitIgnored {
                 // work tree rooted at this very directory.
                 let dir = self.workdir.join(relative);
                 Self::discover(&dir)
-                    .filter(|repo| repo.workdir == dir)
+                    .filter(|repo| repo.workdir == dir && repo.index.is_some())
                     .map(Arc::new)
             })
             .clone()
@@ -192,26 +268,31 @@ impl GitIgnored {
     /// Whether the index tracks `relative` as a submodule.
     fn is_gitlink(&self, relative: &Path) -> bool {
         index_path(relative)
-            .and_then(|key| self.index.entry_by_path(key.as_ref()).map(|e| e.mode))
+            .and_then(|key| {
+                self.index
+                    .as_ref()?
+                    .entry_by_path(key.as_ref())
+                    .map(|e| e.mode)
+            })
             .is_some_and(|mode| mode == gix::index::entry::Mode::COMMIT)
     }
 
     fn is_tracked(&self, relative: &Path, is_dir: bool) -> bool {
-        let Some(key) = index_path(relative) else {
+        let (Some(index), Some(key)) = (&self.index, index_path(relative)) else {
             return false;
         };
         if is_dir {
             // A submodule is one index entry at the directory's own path.
-            if self.index.entry_by_path(key.as_ref()).is_some() {
+            if index.entry_by_path(key.as_ref()).is_some() {
                 return true;
             }
             let mut prefix = key;
             prefix.push(b'/');
-            self.index
+            index
                 .prefixed_entries(prefix.as_ref())
                 .is_some_and(|entries| !entries.is_empty())
         } else {
-            self.index.entry_by_path(key.as_ref()).is_some()
+            index.entry_by_path(key.as_ref()).is_some()
         }
     }
 
@@ -278,6 +359,16 @@ fn read_rules(dir: &Path, file: &Path, ignore_case: bool) -> Gitignore {
 fn index_path(relative: &Path) -> Option<BString> {
     let bytes = gix::path::into_bstr(relative).ok()?;
     Some(gix::path::to_unix_separators_on_windows(bytes).into_owned())
+}
+
+/// Whether the `.git` entry at `path` stands for a repository, sound or
+/// damaged, rather than a stray file or directory that git treats as any other.
+fn marks_a_repository(path: &Path) -> bool {
+    if path.is_dir() {
+        path.join("HEAD").symlink_metadata().is_ok()
+    } else {
+        std::fs::read(path).is_ok_and(|content| content.starts_with(b"gitdir:"))
+    }
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -361,6 +452,97 @@ mod tests {
     }
 
     #[test]
+    fn a_task_in_an_ignored_worktree_uses_that_worktrees_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\nbuild/\n");
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        git(root, &["worktree", "add", "-q", "trees/wt", "-b", "wt"]);
+        let wt = root.join("trees/wt");
+        write(&wt.join(".gitignore"), "trees/\nbuild/\n*.log\n");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("src/a.txt"), false));
+        assert!(ignored.is_ignored(&wt.join("debug.log"), false));
+        assert!(ignored.is_ignored(&wt.join("build/a.js"), false));
+        // Outside the worktree, the main checkout's rules apply.
+        assert!(ignored.is_ignored(&root.join("build/a.js"), false));
+        assert!(ignored.is_ignored(&root.join("trees/other"), false));
+        assert!(!ignored.is_ignored(&root.join("src/a.txt"), false));
+        // A walk from the main checkout still reaches the worktree.
+        assert!(!ignored.can_skip_dir(&root.join("trees")));
+        assert!(!ignored.can_skip_dir(&wt));
+        assert!(ignored.can_skip_dir(&wt.join("build")));
+        assert!(ignored.can_skip_dir(&root.join("build")));
+    }
+
+    #[test]
+    fn a_missing_task_directory_keeps_the_rules_around_it() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        let ignored = GitIgnored::discover_within(&root.join("missing/dir"), root).unwrap();
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[test]
+    fn an_unreadable_index_keeps_the_outer_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\n*.log\n");
+        let wt = root.join("trees/wt");
+        fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        write(&wt.join(".git/index"), "not an index");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("debug.log"), false));
+        assert!(ignored.is_ignored(&wt.join(".git/config"), false));
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[test]
+    fn a_repository_that_cannot_be_opened_is_not_left_to_the_outer_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\n*.log\n");
+        let wt = root.join("trees/wt");
+        fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        write(&wt.join(".git/config"), "[core\n");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("input.txt"), false));
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_task_directory_keeps_the_rules_around_the_link() {
+        let tmp = repo();
+        let other = repo();
+        let plain = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        fs::create_dir_all(other.path().join("pkg")).unwrap();
+        for (link, target) in [
+            ("to-repo", other.path().join("pkg")),
+            ("to-plain", plain.path().to_path_buf()),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+            let ignored = GitIgnored::discover_within(&root.join(link), root).unwrap();
+            assert!(ignored.is_ignored(&root.join(link).join("debug.log"), false));
+        }
+        // A link to a work tree's root is that work tree, as it is to a walk
+        // from outside it.
+        write(&other.path().join(".gitignore"), "*.tmp\n");
+        std::os::unix::fs::symlink(other.path(), root.join("to-root")).unwrap();
+        let file = root.join("to-root/a.tmp");
+        for dir in [root.to_path_buf(), root.join("to-root")] {
+            let ignored = GitIgnored::discover_within(&dir, root).unwrap();
+            assert!(ignored.is_ignored(&file, false));
+        }
+    }
+
+    #[test]
     fn a_nested_repository_uses_its_own_index_and_rules() {
         let tmp = repo();
         let root = tmp.path();
@@ -434,6 +616,13 @@ mod tests {
         let ignored = GitIgnored::discover(root).unwrap();
         assert!(ignored.is_ignored(&root.join("pkg/out/generated.js"), false));
         assert!(!ignored.is_ignored(&root.join("pkg/src/a.js"), false));
+
+        // Nor does a task below the entry take it for a work tree.
+        fs::create_dir_all(root.join("empty/.git")).unwrap();
+        for dir in ["pkg", "empty"] {
+            let ignored = GitIgnored::discover_within(&root.join(dir), root).unwrap();
+            assert!(ignored.is_ignored(&root.join(dir).join("out/generated.js"), false));
+        }
     }
 
     // APFS refuses file names that are not UTF-8 (EILSEQ), so macOS cannot

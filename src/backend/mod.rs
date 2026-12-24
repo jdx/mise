@@ -113,7 +113,9 @@ pub(crate) use self::install::{
     default_operation_weights, ensure_provenance_setting_enabled, http_install_operation_count,
     install_lock_wait_message, removes_with_sudo,
 };
-pub(crate) use self::lookup::{alias_backends, list_installed_excluded_by_settings, remove};
+pub(crate) use self::lookup::{
+    LoadedTools, alias_backends, list_installed_excluded_by_settings, remove, swap_loaded_tools,
+};
 pub use self::lookup::{arg_to_backend, get, list, load_tools, platform_unsupported_reason, reset};
 pub use self::option_spec::OptionSpec;
 pub(crate) use self::option_spec::is_install_time_option_key_for_type;

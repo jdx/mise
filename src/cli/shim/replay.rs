@@ -253,7 +253,7 @@ pub(crate) fn try_exec(args: &[String]) {
         return;
     }
     *env::ARGS.write().unwrap() = args.to_vec();
-    if crate::config::miserc::init().is_err() {
+    if crate::cli::init_miserc(&[]).is_err() {
         return;
     }
     let Some(cwd) = dirs::CWD.clone() else {

@@ -92,7 +92,7 @@ pub use global_config::{
     is_global_config_write, is_override_config, is_project_link_to_global_config, is_system_config,
     safe_mode_ignores_bootstrap, write_reaches_global_config_through_link,
 };
-pub(crate) use monorepo::monorepo_lockfile_root_from_dir;
+pub(crate) use monorepo::{ActingConfig, monorepo_lockfile_root_from_dir};
 use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,
     warn_if_monorepo_lockfile_default_changes,
@@ -627,21 +627,26 @@ impl Config {
         });
 
         measure!("config::load remove_aliased_tools", {
-            for short in config
-                .all_aliases
-                .iter()
-                .filter(|(_, a)| a.backend.is_some())
-                .map(|(s, _)| s)
-                .chain(config.repo_urls.keys())
-            {
-                // we need to remove aliased tools so they get re-added with updated "full" values
-                backend::remove(short);
-            }
+            config.remove_aliased_tools();
         });
 
         let config = Arc::new(config);
         config.env_results().await?;
         Ok(config)
+    }
+
+    /// Forget the loaded tools this config names another backend or plugin for,
+    /// so that they are added again with that one.
+    fn remove_aliased_tools(&self) {
+        for short in self
+            .all_aliases
+            .iter()
+            .filter(|(_, a)| a.backend.is_some())
+            .map(|(s, _)| s)
+            .chain(self.repo_urls.keys())
+        {
+            backend::remove(short);
+        }
     }
 
     /// Build the config view that remains when `environments` are deselected.

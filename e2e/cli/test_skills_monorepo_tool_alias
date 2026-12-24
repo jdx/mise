@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+
+# `mise install --monorepo` links the skills of the backend that each project's
+# own `[tool_alias]` chooses, as `mise skills sync` run in that project does.
+
+export MISE_EXPERIMENTAL=1
+# installs are kept apart by backend
+export MISE_INSTALL_LAYOUT=identity
+
+# Two backends that both have a tool `kit`, with a skill named after the backend.
+digest="$(printf 'a%.0s' $(seq 64))"
+for name in one two; do
+  mkdir -p "$name/hooks"
+  cat >"$name/metadata.lua" <<LUA
+PLUGIN = { name = "$name", version = "0.1.0", homepage = "https://example.com", license = "MIT", description = "test" }
+LUA
+  cat >"$name/hooks/backend_list_versions.lua" <<'LUA'
+function PLUGIN:BackendListVersions(ctx)
+  return { versions = { "1.0.0" } }
+end
+LUA
+  cat >"$name/hooks/backend_exec_env.lua" <<'LUA'
+function PLUGIN:BackendExecEnv(ctx)
+  return { env_vars = {} }
+end
+LUA
+  cat >"$name/statement.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"tool.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/$name","version":"1.0.0","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"tool.tar.gz","size":1,"format":"tar.gz","bin":["bin/kit"]}],"resources":[{"kind":"skill","name":"$name","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/$name/.github/workflows/release.yml@refs/tags/v1.0.0","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+  cat >"$name/hooks/backend_install.lua" <<LUA
+function PLUGIN:BackendInstall(ctx)
+  local dir = "'" .. ctx.install_path .. "'"
+  os.execute("mkdir -p " .. dir .. "/skill && echo '# $name' > " .. dir .. "/skill/SKILL.md")
+  os.execute("cp '$PWD/$name/statement.json' " .. dir .. "/.mise-packslip.json")
+  return {}
+end
+LUA
+  mise plugins link "$name" "$PWD/$name"
+done
+
+mkdir -p repo/packages/{a,b}
+cd repo || exit 1
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings.skills]
+auto_sync = true
+
+[tool_alias]
+kit = "one:kit"
+EOF
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+
+for project in a b; do
+  assert_succeed "cd packages/$project && mise install"
+done
+assert "ls packages/a/.agents/skills" "one"
+assert "ls packages/b/.agents/skills" "two"
+
+# the same links from the root, and from a project whose alias is another one
+assert_not_contains "mise install --monorepo 2>&1" "linked skill"
+assert_not_contains "cd packages/b && mise install --monorepo 2>&1" "linked skill"
+rm -r packages/{a,b}/.agents
+assert_succeed "mise install --monorepo"
+assert "ls packages/a/.agents/skills" "one"
+assert "ls packages/b/.agents/skills" "two"
+assert "cat packages/b/.agents/skills/two/SKILL.md" "# two"

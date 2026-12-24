@@ -323,6 +323,10 @@ Pass tool names to install only those tools, keeping every configured version:
 mise install --monorepo node
 ```
 
+With `skills.auto_sync` on, the install also links each project's agent skills in
+that project; see
+[Keep project links up to date](/dev-tools/packslip-resources.html#auto-sync-monorepo).
+
 Add `--include-task-tools` to also install the tools that tasks declare in their
 own `tools`. `mise ls --monorepo` lists the tools of the config roots, which helps
 when you check which config roots contribute a tool. It leaves out a root version
