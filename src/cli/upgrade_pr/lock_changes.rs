@@ -10,6 +10,8 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 use serde::Deserialize;
 
+use super::links::{self, Source};
+
 /// Rows beyond this are only counted.
 const MAX_ROWS: usize = 100;
 /// What `section` writes around its rows, at most.
@@ -17,17 +19,27 @@ const FRAME: usize = 300;
 /// A longer section is folded away.
 const FOLD_ROWS: usize = 20;
 
-/// Each package name with the versions of it a lockfile holds.
-type Packages = BTreeMap<String, BTreeSet<String>>;
+/// Each package name with the versions of it a lockfile holds, and the
+/// registry each came from, where it is a public one with a page for it.
+type Packages = BTreeMap<String, BTreeMap<String, Option<Source>>>;
+/// The same, one version at a time.
+type Locked = (String, String, Option<Source>);
 
 pub(in crate::cli) struct LockChange {
     path: PathBuf,
     name: String,
     from: Vec<String>,
     to: Vec<String>,
+    /// The pages of the versions in `to` that have one.
+    pages: BTreeMap<String, String>,
 }
 
 impl LockChange {
+    /// The page to read about `version`, one of `to`.
+    pub(super) fn page(&self, version: &str) -> Option<&str> {
+        self.pages.get(version).map(String::as_str)
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -58,6 +70,49 @@ pub(super) fn is_supported(path: &Path) -> bool {
     )
 }
 
+/// The directory of the lockfile among `changes` that holds what the manifest
+/// at `manifest`, a Cargo or npm one, requires: the nearest one at or above it.
+/// Both name their files from the repository's root.
+pub(super) fn lock_dir<'a>(changes: &'a [LockChange], manifest: &Path) -> Option<&'a Path> {
+    changes
+        .iter()
+        .filter(|change| locks(&change.path, manifest))
+        .filter_map(|change| change.path.parent())
+        .filter(|dir| manifest.starts_with(dir))
+        .max_by_key(|dir| dir.components().count())
+}
+
+/// Whether `requirement`, from the manifest at `manifest`, allows `version`.
+pub(super) fn allows(manifest: &Path, requirement: &str, version: &str) -> bool {
+    if file_name(manifest) == "package.json" {
+        matches!(
+            (nodejs_semver::Range::parse(requirement), nodejs_semver::Version::parse(version)),
+            (Ok(requirement), Ok(version)) if requirement.satisfies(&version)
+        )
+    } else {
+        matches!(
+            (semver::VersionReq::parse(requirement), semver::Version::parse(version)),
+            (Ok(requirement), Ok(version)) if requirement.matches(&version)
+        )
+    }
+}
+
+/// Whether a lockfile named like `lock` can hold what a manifest named like
+/// `manifest`, a Cargo or npm one, requires.
+pub(super) fn locks(lock: &Path, manifest: &Path) -> bool {
+    match file_name(manifest) {
+        "Cargo.toml" => file_name(lock) == "Cargo.lock",
+        "package.json" => {
+            is_supported(lock)
+                && !matches!(
+                    file_name(lock),
+                    "Cargo.lock" | "uv.lock" | "Gemfile.lock" | "go.mod"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn file_name(path: &Path) -> &str {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -71,17 +126,26 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
     let before = packages(name, before)?;
     let after = packages(name, after)?;
     let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    let empty = BTreeSet::new();
+    let empty = BTreeMap::new();
+    let missing = |from: &BTreeMap<String, Option<Source>>, of: &BTreeMap<_, _>| {
+        let versions = from.keys().filter(|version| !of.contains_key(*version));
+        versions.cloned().collect_vec()
+    };
     Ok(names
         .into_iter()
         .filter_map(|name| {
             let old = before.get(name).unwrap_or(&empty);
             let new = after.get(name).unwrap_or(&empty);
-            (old != new).then(|| LockChange {
+            let (from, to) = (missing(old, new), missing(new, old));
+            (!from.is_empty() || !to.is_empty()).then(|| LockChange {
                 path: path.to_path_buf(),
                 name: name.clone(),
-                from: old.difference(new).cloned().collect(),
-                to: new.difference(old).cloned().collect(),
+                pages: to
+                    .iter()
+                    .filter_map(|v| Some((v.clone(), links::page((*new.get(v)?)?, name, v)?)))
+                    .collect(),
+                from,
+                to,
             })
         })
         .collect())
@@ -106,20 +170,20 @@ fn shown(version: &str) -> String {
 }
 
 fn packages(file: &str, contents: &str) -> Result<Packages> {
-    let pairs = match file {
+    let locked = match file {
         "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
         "Gemfile.lock" => gem_packages(contents),
         "go.mod" => go_packages(contents),
         _ => js_packages(file, contents)?,
     };
     let mut packages = Packages::new();
-    for (name, version) in pairs {
-        packages.entry(name).or_default().insert(version);
+    for (name, version, source) in locked {
+        packages.entry(name).or_default().insert(version, source);
     }
     Ok(packages)
 }
 
-fn toml_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
+fn toml_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
     #[derive(Deserialize)]
     struct Lock {
         #[serde(default)]
@@ -138,34 +202,45 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
         // Cargo gives the project's own crates no source.
         .filter(|p| file != "Cargo.lock" || p.source.is_some())
         .filter_map(|p| {
-            let version = p.version?;
-            // Cargo writes `git+<url>#<commit>`, and uv `{ git = "<url>#<commit>" }`.
-            let git = match &p.source {
-                Some(toml::Value::String(source)) => source.strip_prefix("git+"),
-                Some(source) => source.get("git").and_then(|git| git.as_str()),
-                None => None,
+            let text = |key: &str| p.source.as_ref()?.get(key)?.as_str();
+            // Cargo names a source in one string, and uv in a table.
+            let cargo = p.source.as_ref().and_then(|source| source.as_str());
+            let source = match (cargo, text("registry")) {
+                (Some("registry+https://github.com/rust-lang/crates.io-index"), _) => {
+                    Some(Source::CratesIo)
+                }
+                (_, Some("https://pypi.org/simple")) => Some(Source::PyPi),
+                _ => None,
             };
+            // Cargo writes `git+<url>#<commit>`, and uv `{ git = "<url>#<commit>" }`.
+            let git = match cargo {
+                Some(source) => source.strip_prefix("git+"),
+                None => text("git"),
+            };
+            let version = p.version?;
             let version = match git.and_then(|git| git.rsplit_once('#')) {
                 Some((_, commit)) => at_commit(&version, commit),
                 None => version,
             };
-            Some((p.name, version))
+            Some((p.name, version, source))
         })
         .collect())
 }
 
 /// The `name (version)` lines of each `specs:` block. Deeper lines are a
 /// gem's requirements.
-fn gem_packages(contents: &str) -> Vec<(String, String)> {
-    let mut revision = None;
+fn gem_packages(contents: &str) -> Vec<Locked> {
+    let (mut revision, mut source) = (None, None);
     contents
         .lines()
         .filter_map(|line| {
-            // A section starts at the margin, and a GIT one names its commit.
+            // A section starts at the margin, and names its commit or registry.
             if !line.starts_with(' ') {
-                revision = None;
+                (revision, source) = (None, None);
             } else if let Some(commit) = line.strip_prefix("  revision: ") {
                 revision = Some(commit);
+            } else if line == "  remote: https://rubygems.org/" {
+                source = Some(Source::RubyGems);
             }
             let line = line.strip_prefix("    ").filter(|l| !l.starts_with(' '))?;
             let (name, version) = line.strip_suffix(')')?.split_once(" (")?;
@@ -173,24 +248,25 @@ fn gem_packages(contents: &str) -> Vec<(String, String)> {
                 Some(commit) => at_commit(version, commit),
                 None => version.to_string(),
             };
-            Some((name.to_string(), version))
+            Some((name.to_string(), version, source))
         })
         .collect()
 }
 
 /// The modules a `go.mod` requires. `go.sum` also keeps versions no longer
 /// selected, so it is not read.
-fn go_packages(contents: &str) -> Vec<(String, String)> {
+fn go_packages(contents: &str) -> Vec<Locked> {
     let mut required = false;
     let mut packages = vec![];
+    let locked = |name, version| (unquote(name), unquote(version), Some(Source::Go));
     for line in contents.lines() {
         let words = line.split("//").next().unwrap_or_default();
         let words = words.split_whitespace().collect_vec();
         match words.as_slice() {
             ["require", "("] => required = true,
             [")"] => required = false,
-            ["require", name, version] => packages.push((unquote(name), unquote(version))),
-            [name, version] if required => packages.push((unquote(name), unquote(version))),
+            ["require", name, version] => packages.push(locked(name, version)),
+            [name, version] if required => packages.push(locked(name, version)),
             _ => {}
         }
     }
@@ -202,7 +278,7 @@ fn unquote(word: &str) -> String {
 }
 
 /// The JavaScript formats, read by the parsers of the embedded aube.
-fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
+fn js_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
     let kind = match file {
         "aube-lock.yaml" => aube_lockfile::LockfileKind::Aube,
         "pnpm-lock.yaml" => aube_lockfile::LockfileKind::Pnpm,
@@ -246,7 +322,12 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
                 }
                 _ => p.version,
             };
-            (p.name, version)
+            let npm = p.local_source.is_none()
+                && p.alias_of.is_none()
+                && p.tarball_url
+                    .as_ref()
+                    .is_none_or(|url| url.starts_with("https://registry.npmjs.org/"));
+            (p.name, version, npm.then_some(Source::Npm))
         })
         .collect())
 }
@@ -275,6 +356,17 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
         true => "-".to_string(),
         false => versions.iter().map(|v| code(&shown(v))).join(", "),
     };
+    let linked = |change: &LockChange| match change.pages.is_empty() {
+        true => versions(&change.to),
+        false => change
+            .to
+            .iter()
+            .map(|v| match change.page(v) {
+                Some(page) => format!("[{}]({page})", code(v)),
+                None => code(v),
+            })
+            .join(", "),
+    };
     let mut rows = String::new();
     let mut written = 0;
     for change in changes.iter().take(MAX_ROWS) {
@@ -282,7 +374,7 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
             "| {} | {} | {} | {} |\n",
             code(&change.name),
             versions(&change.from),
-            versions(&change.to),
+            linked(change),
             code(&change.path.display().to_string())
         );
         if rows.len() + row.len() > budget - FRAME {
@@ -378,6 +470,38 @@ mod tests {
     }
 
     #[test]
+    fn links_only_versions_from_public_registries() {
+        let cargo = |version: &str, source: &str| {
+            format!("[[package]]\nname = \"dep\"\nversion = \"{version}\"\nsource = {source}\n")
+        };
+        for (file, source, page) in [
+            (
+                "Cargo.lock",
+                "\"registry+https://github.com/rust-lang/crates.io-index\"",
+                Some("https://crates.io/crates/dep/1.1.0"),
+            ),
+            ("Cargo.lock", "\"registry+https://example.com/index\"", None),
+            (
+                "uv.lock",
+                "{ registry = \"https://pypi.org/simple\" }",
+                Some("https://pypi.org/project/dep/1.1.0/"),
+            ),
+            (
+                "uv.lock",
+                "{ registry = \"https://example.com/simple\" }",
+                None,
+            ),
+        ] {
+            let table = table(file, &cargo("1.0.0", source), &cargo("1.1.0", source));
+            let to = match page {
+                Some(page) => format!("[`1.1.0`]({page})"),
+                None => "`1.1.0`".to_string(),
+            };
+            assert!(table.contains(&format!("| `1.0.0` | {to} |")), "{table}");
+        }
+    }
+
+    #[test]
     fn lists_added_and_removed_gems_and_modules() {
         let gems = table(
             "Gemfile.lock",
@@ -392,7 +516,9 @@ mod tests {
             "module a\n\nrequire (\n\tx.dev/b v1.0.0 // indirect\n)\n",
             "module a\n\nrequire x.dev/b v1.1.0\n",
         );
-        assert!(go.contains("| `x.dev/b` | `v1.0.0` | `v1.1.0` |"));
+        assert!(
+            go.contains("| `x.dev/b` | `v1.0.0` | [`v1.1.0`](https://pkg.go.dev/x.dev/b@v1.1.0) |")
+        );
     }
 
     #[test]
@@ -403,7 +529,9 @@ mod tests {
             )
         };
         let table = table("package-lock.json", &npm("1.0.0"), &npm("1.2.0"));
-        assert!(table.contains("| `@s/b` | `1.0.0` | `1.2.0` |"), "{table}");
+        let page = "https://www.npmjs.com/package/@s/b/v/1.2.0";
+        let row = format!("| `@s/b` | `1.0.0` | [`1.2.0`]({page}) |");
+        assert!(table.contains(&row), "{table}");
     }
 
     #[test]
@@ -469,6 +597,7 @@ mod tests {
     fn keeps_to_the_budget_and_keeps_markers_out() {
         let changes: Vec<_> = (0..10)
             .map(|i| LockChange {
+                pages: BTreeMap::new(),
                 path: PathBuf::from("Gemfile.lock"),
                 name: format!("g{i}"),
                 from: vec!["- [x] <!-- mise rebase -->".into()],

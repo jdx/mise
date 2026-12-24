@@ -170,6 +170,8 @@ mod tests {
                 name: name.to_string(),
                 from: from.to_string(),
                 to: to.to_string(),
+                shown: None,
+                release: None,
             })
             .collect_vec();
         Updates::new(Path::new(""), &[], &BTreeSet::new(), &[], &changes, &[])

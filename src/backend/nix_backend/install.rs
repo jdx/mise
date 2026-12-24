@@ -9,6 +9,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
@@ -65,17 +67,104 @@ pub(super) fn client() -> Result<reqwest::Client> {
     Ok(mise_tls::build_client(client_builder)?)
 }
 
-/// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
-/// Call fetch from a blocking context within the Tokio runtime.
-pub struct NixCache(reqwest::Client);
+/// Binary cache requests in flight across every install in this process.
+/// Each install has its own workers, so without a shared limit their requests
+/// and open files would grow with the number of tools installed at once.
+const MAX_REQUESTS: usize = 32;
+static REQUESTS: Permits = Permits::new(MAX_REQUESTS);
 
-impl NixCache {
-    pub fn new() -> Result<Self> {
-        Ok(Self(client()?))
+/// A counting semaphore for threads that may block.
+struct Permits {
+    free: Mutex<usize>,
+    released: Condvar,
+}
+
+impl Permits {
+    const fn new(count: usize) -> Self {
+        Self {
+            free: Mutex::new(count),
+            released: Condvar::new(),
+        }
     }
 
-    pub fn fetch(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        download(&self.0, CACHE, key)
+    fn acquire(&'static self) -> Permit {
+        let free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self
+            .released
+            .wait_while(free, |free| *free == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *free -= 1;
+        Permit(self)
+    }
+}
+
+struct Permit(&'static Permits);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.released.notify_one();
+    }
+}
+
+/// A response body that counts as a request until it is dropped.
+struct Limited<R> {
+    // Close the connection's stream before another request may start.
+    body: R,
+    _permit: Permit,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
+/// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
+/// Any thread that may block can fetch, including mise-pkg's own workers,
+/// which know no runtime.
+struct NixCache {
+    client: reqwest::Client,
+    runtime: Handle,
+}
+
+impl NixCache {
+    fn new(runtime: Handle) -> Result<Self> {
+        Ok(Self {
+            client: client()?,
+            runtime,
+        })
+    }
+
+    fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
+        let permit = REQUESTS.acquire();
+        // The body keeps its own handle, so only the request needs this.
+        let _runtime = self.runtime.enter();
+        Ok(Box::new(Limited {
+            body: download(&self.client, origin, key)?,
+            _permit: permit,
+        }))
+    }
+}
+
+/// The binary cache, connected on the first request. Create this within the
+/// Tokio runtime: that request may come from a thread outside it.
+pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_from(CACHE)
+}
+
+fn transport_from(origin: &str) -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    let runtime = Handle::try_current();
+    let cache = OnceLock::new();
+    move |key| {
+        let cache = cache.get_or_init(|| {
+            let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
+            NixCache::new(runtime.clone()).map_err(|e| format!("{e:#}"))
+        });
+        cache
+            .as_ref()
+            .map_err(|e: &String| io::Error::other(e.clone()))?
+            .fetch(origin, key)
     }
 }
 
@@ -104,7 +193,6 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let prefix = prefix.keep();
     let payload = prefix.join("r");
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
-    let cache = NixCache::new()?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
     let metadata = root.join(format!("{}.json", output.metadata_key()));
@@ -119,9 +207,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         }
         Pin::Native(tool) => (&tool.output().record().store_path, None),
     };
-    let install = gc::install(&registry, &client, path, indexed, &mut infos, |key| {
-        cache.fetch(key)
-    })?;
+    let install = gc::install(&registry, &client, path, indexed, &mut infos, transport())?;
     let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
@@ -245,6 +331,63 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn requests_share_one_limit_until_their_bodies_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PERMITS: Permits = Permits::new(2);
+        let (open, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut body = Limited {
+                        _permit: PERMITS.acquire(),
+                        body: io::repeat(b'x').take(8),
+                    };
+                    most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    let mut read = String::new();
+                    body.read_to_string(&mut read).unwrap();
+                    assert_eq!(read, "xxxxxxxx");
+                    // Reading to the end must not release the permit.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(most.into_inner() <= 2);
+        assert_eq!(*PERMITS.free.lock().unwrap(), 2);
+    }
+
+    // mise-pkg's workers are plain threads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_outside_the_runtime_can_fetch() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let _body = server
+            .mock("GET", "/nar/example")
+            .with_body("archive")
+            .create_async()
+            .await;
+        let origin = server.url();
+        let fetch = transport_from(&origin);
+        let read = |key: &str| -> io::Result<String> {
+            let mut text = String::new();
+            fetch(key)?.read_to_string(&mut text)?;
+            Ok(text)
+        };
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..4)
+                    .map(|_| scope.spawn(|| read("nar/example")))
+                    .collect();
+                for worker in workers {
+                    assert_eq!(worker.join().unwrap().unwrap(), "archive");
+                }
+            });
+            assert!(read("nar/missing").is_err());
+        });
+        Ok(())
+    }
 
     #[test]
     fn missing_store_parent_leaves_only_the_slot_to_remove() -> Result<()> {

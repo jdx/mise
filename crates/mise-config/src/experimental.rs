@@ -60,6 +60,8 @@ experimental! {
     DAEMONS = "mise daemons", revisit "2027.12.0";
     /// `[deps]`.
     DEPS = "deps", revisit "2027.3.0";
+    /// `workflow`, `branch` and `artifact_version_regex` on a `github:` tool.
+    GITHUB_WORKFLOW_ARTIFACTS = "installing workflow artifacts", revisit "2027.12.0";
     /// `[packages]` and a task's `packages`.
     PACKAGES = "native packages", revisit "2027.12.0";
     /// `[oci]`.

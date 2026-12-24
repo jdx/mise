@@ -2624,6 +2624,7 @@ end"##,
         },
       ]
   pkg "Plain.pkg"
+  container type: :zip, nested: "Inner.tar.gz"
   uninstall pkgutil: "com.example.widget"
 end"##,
             )
@@ -2635,7 +2636,9 @@ end"##,
             .env("MISE_BREW_OS", "macos")
             .env("MISE_BREW_ARCH", "aarch64");
         let output = runner.read().await?;
-        let _: Cask = serde_json::from_str(&output)?;
+        let cask: Cask = serde_json::from_str(&output)?;
+        assert_eq!(cask.container.kind.as_deref(), Some("zip"));
+        assert_eq!(cask.container.nested.as_deref(), Some("Inner.tar.gz"));
         let metadata: serde_json::Value = serde_json::from_str(&output)?;
         assert_eq!(
             metadata["artifacts"],

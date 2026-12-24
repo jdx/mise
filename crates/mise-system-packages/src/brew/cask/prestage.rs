@@ -69,6 +69,8 @@ fn key(cask: &Cask) -> String {
         cask.version,
         cask.url,
         cask.sha256,
+        cask.container.kind,
+        cask.container.nested,
         cask.artifacts,
     ])
     .to_string()

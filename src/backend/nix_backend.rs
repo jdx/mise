@@ -32,7 +32,7 @@ pub(crate) mod nixpkgs;
 #[cfg(nix_platform)]
 mod roots;
 #[cfg(nix_store)]
-pub use install::NixCache;
+pub(crate) use install::transport as cache_transport;
 #[cfg(nix_store)]
 pub use roots::NixRoot;
 #[cfg(nix_platform)]

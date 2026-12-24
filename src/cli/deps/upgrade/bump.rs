@@ -528,6 +528,8 @@ impl Plan {
                 name: change.name.clone(),
                 from: change.from.clone(),
                 to: change.to.clone(),
+                shown: None,
+                release: None,
             })
             .collect()
     }

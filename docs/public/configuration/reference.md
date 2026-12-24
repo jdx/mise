@@ -7,7 +7,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tools
 
-- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (305 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
+- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (308 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
 - [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md): Tool version aliases (5 keys). Guide: [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.html)
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
@@ -64,7 +64,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 - [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (5 keys)
 - [`daemon_templates`](https://mise.jdx.dev/configuration/reference/daemon_templates.md): Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs. (1 key)
 - [`packages`](https://mise.jdx.dev/configuration/reference/packages.md): native packages for this project, keyed by name or `provider:name` with provider-specific version requirements (1 key)
-- [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
+- [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a git repository, an installed npm package or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
 
 ## Deprecated
 

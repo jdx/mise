@@ -1003,6 +1003,9 @@ impl BrewCaskManager {
                 // preserves the partial state a genuine mid-install failure
                 // leaves for recovery.
                 let _ = file::remove_dir(&tmp_caskroom);
+                // Likewise the token directory a first install created, which
+                // is only removed when empty.
+                let _ = file::remove_dir(&caskroom_token);
                 if journal_empty {
                     // A pending journal makes the next apply report the package
                     // as not installed, which skips the already-installed fast
@@ -1584,6 +1587,7 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         sha256: Some(spec.sha256.clone()),
         artifacts: vec![serde_json::json!({ "app": [spec.artifact.clone()] })],
         depends_on: Default::default(),
+        container: Default::default(),
         conflicts_with: Default::default(),
         ruby_source_path: None,
         ruby_source_checksum: None,
@@ -1712,6 +1716,8 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         sha256: Some(sha256.to_string()),
         artifacts: app_entries,
         depends_on: Default::default(),
+        // How to unpack the download, which is the same whoever installs it.
+        container: cask.container.clone(),
         // Conflicts name Homebrew tokens, which mean nothing among `macos-app`
         // records keyed by the config's own names.
         conflicts_with: Default::default(),

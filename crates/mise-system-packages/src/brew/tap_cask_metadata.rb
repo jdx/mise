@@ -459,7 +459,9 @@ class CaskMetadata
   def homepage(*) = nil
   def livecheck(*) = nil
   def caveats(*) = nil
-  def container(*) = nil
+  def container(nested: nil, type: nil)
+    @container = { "nested" => nested&.to_s, "type" => type&.to_s }
+  end
   def deprecate!(**) = nil
   def disable!(**) = nil
   def no_autobump!(*) = nil
@@ -472,6 +474,7 @@ class CaskMetadata
       "version" => @version.to_s,
       "auto_updates" => @auto_updates,
       "url" => @url,
+      "container" => @container,
       "sha256" => @sha256,
       "artifacts" => @artifacts,
       "depends_on" => {
