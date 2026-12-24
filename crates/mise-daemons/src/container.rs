@@ -959,6 +959,12 @@ pub fn render_init(
     let guard = image_guard(steps, vars);
     for step in steps.iter_mut() {
         check_shell_image(name, "init", step, vars)?;
+        // With a guard, the steps use the value it has rendered and checked.
+        if guard.is_some() {
+            *step = IMAGE_VARIABLE
+                .replace_all(step, regex::NoExpand("{{ mise_image }}"))
+                .into_owned();
+        }
         substitute_str(step, vars);
     }
     if let Some(guard) = guard {
@@ -976,10 +982,11 @@ pub fn needs_image_guard(steps: &[String], vars: &IndexMap<String, String>) -> b
 
 /// The value of a templated image is known only once the daemon starts, so a step
 /// ahead of the ones that use it stops the start unless it is one line of the
-/// characters of a reference. pitchfork has no `quote` filter, so it leaves the
-/// command to `mise x`, whose filter quotes the rendered value: whatever it holds,
-/// the check reads it as one word. The message has no doubled braces, which would
-/// be rendered too.
+/// characters of a reference. The step renders it once into `mise_image`, which
+/// the steps after it use, so they get the value that was checked. pitchfork has
+/// no `quote` filter, so it leaves the command to `mise x`, whose filter quotes
+/// the value: whatever it holds, the check reads it as one word. The message has
+/// no doubled braces, which would be rendered too.
 fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
     if !needs_image_guard(steps, vars) {
         return None;
@@ -988,7 +995,7 @@ fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<Stri
     // REFERENCE, for awk, where a `/` ends the pattern.
     let reference = REFERENCE.as_str().replace('/', r"\/");
     Some(format!(
-        "{{ printf '%s\\n' {{% filter quote %}}{image}{{% endfilter %}} | awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}; }}"
+        "{{% set mise_image %}}{image}{{% endset %}}{{ printf '%s\\n' {{{{ mise_image | quote }}}} | awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}; }}"
     ))
 }
 
@@ -997,6 +1004,10 @@ fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<Stri
 static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
 });
+
+/// The characters of [`REFERENCE`], in any order.
+static REFERENCE_FRAGMENTS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z0-9._/:@\[\]-]*$").unwrap());
 
 static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*image\s*\}\}").unwrap());
@@ -1038,7 +1049,14 @@ fn check_shell_image(
             );
         }
     }
-    if !REFERENCE.is_match(&literal) {
+    // The text around a template's expressions is only part of a reference, such
+    // as the brackets around an IPv6 address: the guard checks the whole.
+    let pattern = if literal == image.as_str() {
+        &REFERENCE
+    } else {
+        &REFERENCE_FRAGMENTS
+    };
+    if !pattern.is_match(&literal) {
         bail!(
             "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, which has characters a shell would read as syntax"
         );
@@ -1635,16 +1653,19 @@ mod tests {
     #[test]
     fn the_guard_stops_a_rendered_image_a_shell_would_read_as_syntax() {
         let vars = IndexMap::from([("image".to_string(), "{{ vars.image }}".to_string())]);
-        let guard = image_guard(&["echo {{ image }}".to_string()], &vars).unwrap();
+        let mut steps = vec!["test {{ image }} = \"$EXPECTED\"".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        let init = steps.join(" && ");
         // Render it as `mise x` does at start, and run what comes out.
         let mut tera = mise_util::tera::get_tera(None);
         let mut passes = |value: &str| {
             let mut ctx = tera::Context::new();
             ctx.insert("vars", &IndexMap::from([("image", value)]));
-            let script = mise_util::tera::render_str(&mut tera, &guard, &ctx).unwrap();
+            let script = mise_util::tera::render_str(&mut tera, &init, &ctx).unwrap();
             std::process::Command::new("sh")
                 .arg("-c")
                 .arg(script)
+                .env("EXPECTED", value)
                 .stderr(std::process::Stdio::null())
                 .status()
                 .unwrap()
@@ -1691,16 +1712,16 @@ mod tests {
         } else {
             render_init("db", &mut steps, &vars).unwrap();
             assert!(
-                steps[0].contains(
-                    "{% filter quote %}{{ vars.registry }}/db:{{ vars.tag }}{% endfilter %}"
+                steps[0].starts_with(
+                    "{% set mise_image %}{{ vars.registry }}/db:{{ vars.tag }}{% endset %}"
                 ),
                 "{}",
                 steps[0]
             );
-            assert_eq!(
-                steps[1],
-                "docker pull {{ vars.registry }}/db:{{ vars.tag }}"
-            );
+            assert_eq!(steps[1], "docker pull {{ mise_image }}");
+            vars.insert("image".into(), "[{{ vars.registry }}]:5000/db".into());
+            let mut steps = vec!["docker pull {{ image }}".to_string()];
+            render_init("db", &mut steps, &vars).unwrap();
         }
         let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
         assert!(render_probes("db", &mut probe, &vars).is_err());
