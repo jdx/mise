@@ -564,6 +564,9 @@ jobs:
             env:
               HK_SKIP_STEPS: cargo-check
               MISE_TASK_SKIP: lint:clippy
+              # hk prints GitHub annotations, which GitHub reads only at the
+              # start of a line, so keep mise from labelling each line.
+              MISE_TASK_OUTPUT: interleave
               ARBITRE_ONLINE: 1
               GITHUB_TOKEN: ${{ github.token }}
           # MSRV uses a separate target directory so its older compiler cannot
