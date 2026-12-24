@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+
+# Links to the skills of tools installed in a shared directory are mise's own
+# like any others: `mise skills sync` moves them to the version selected now and
+# `--prune` removes them, but a link a person made there stays.
+
+# Three tools: `skilled` ships a skill of its name, `rival` ships one called
+# `skilled` too, and `other` ships `extra`. Each says which tool it is from.
+mkdir -p plugin/bin
+cat >plugin/bin/list-all <<'SH'
+#!/usr/bin/env bash
+echo "1.0.0 2.0.0"
+SH
+cat >plugin/bin/install <<'SH'
+#!/usr/bin/env bash
+set -e
+tool="$(basename "$ASDF_PLUGIN_PATH")"
+case "$tool" in
+other) skill=extra ;;
+*) skill=skilled ;;
+esac
+mkdir -p "$ASDF_INSTALL_PATH/bin" "$ASDF_INSTALL_PATH/skill"
+echo "# $tool $ASDF_INSTALL_VERSION" >"$ASDF_INSTALL_PATH/skill/SKILL.md"
+printf '#!/bin/sh\n' >"$ASDF_INSTALL_PATH/bin/$tool"
+chmod +x "$ASDF_INSTALL_PATH/bin/$tool"
+digest="$(printf 'a%.0s' $(seq 64))"
+cat >"$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"$tool.tar.gz","digest":{"sha256":"$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/$tool","version":"$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"$tool.tar.gz","size":1,"format":"tar.gz","bin":["bin/$tool"]}],"resources":[{"kind":"skill","name":"$skill","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/$tool/.github/workflows/release.yml@refs/tags/v$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+SH
+chmod +x plugin/bin/list-all plugin/bin/install
+root="$PWD"
+
+link_plugins() {
+  local tool
+  for tool in skilled rival other; do
+    [[ -d $root/$tool ]] || cp -R "$root/plugin" "$root/$tool"
+    mise plugins link "$tool" "$root/$tool"
+  done
+}
+
+# Install the tools with a data directory of their own, in the layout $1.
+shared_data() {
+  export MISE_INSTALL_LAYOUT="$1" MISE_DATA_DIR="$root/shared-$1"
+  link_plugins
+  mise install skilled@1.0.0 skilled@2.0.0 rival@1.0.0 other@1.0.0
+}
+
+select_version() {
+  printf '[tools]\nskilled = "%s"\n' "$1" >mise.toml
+}
+
+# Sync in a new project $1, as a user with a new data directory, while the
+# installs in $2 are shared.
+check() {
+  echo "=== $1 ==="
+  local link=.agents/skills/skilled
+  export MISE_DATA_DIR="$root/data-$1"
+  link_plugins
+  mkdir "$1"
+  cd "$1" || exit 1
+
+  select_version 1.0.0
+  assert_contains "mise where skilled" "$2/"
+  assert_succeed "mise skills sync"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  assert_contains "readlink $link" "$2/"
+
+  select_version 2.0.0
+  assert_not_contains "mise skills sync 2>&1" "skipped"
+  assert "cat $link/SKILL.md" "# skilled 2.0.0"
+
+  # the sync after an install, which has nothing to install
+  select_version 1.0.0
+  assert_succeed "MISE_SKILLS_AUTO_SYNC=1 mise install"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+
+  # While what the tool ships cannot be read, its link stays, here to the
+  # version before, and another tool's skill of that name does not replace it.
+  # The links of other tools are still pruned.
+  printf '[tools]\nskilled = "1.0.0"\nother = "1.0.0"\n' >mise.toml
+  assert_succeed "mise skills sync"
+  assert "cat .agents/skills/extra/SKILL.md" "# other 1.0.0"
+  printf '[tools]\nskilled = "2.0.0"\nrival = "1.0.0"\n' >mise.toml
+  local statement
+  statement="$(mise where skilled)/.mise-packslip.json"
+  mv "$statement" statement.json
+  echo "{" >"$statement"
+  assert_contains "mise skills sync --prune 2>&1" "keeping the link"
+  assert_succeed "MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_PRUNE=1 mise install"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  assert_fail "test -L .agents/skills/extra"
+  mv statement.json "$statement"
+
+  echo >mise.toml
+  assert_succeed "mise skills sync --prune"
+  assert_fail "test -L $link"
+
+  # a person's own link to the same place
+  ln -s "$(mise where skilled@1.0.0)/skill" "$link"
+  select_version 2.0.0
+  assert_contains "mise skills sync 2>&1" "does not record it as a link mise made"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  echo >mise.toml
+  assert_succeed "mise skills sync --prune"
+  assert "cat $link/SKILL.md" "# skilled 1.0.0"
+  cd ..
+}
+
+for layout in legacy identity; do
+  shared_data "$layout"
+  export MISE_SHARED_INSTALL_DIRS="$root/shared-$layout/installs"
+  check "env-$layout" "$root/shared-$layout/installs"
+  unset MISE_SHARED_INSTALL_DIRS
+done
+
+mise settings set shared_install_dirs "$root/shared-legacy/installs"
+check setting "$root/shared-legacy/installs"
+mise settings unset shared_install_dirs
+
+export MISE_SYSTEM_INSTALLS_DIR="$root/shared-legacy/installs"
+check system "$root/shared-legacy/installs"
+
+echo "=== a system installs directory that is gone ==="
+mkdir gone
+cd gone || exit 1
+link=.agents/skills/skilled
+select_version 1.0.0
+assert_succeed "mise skills sync"
+assert_contains "readlink $link" "$root/shared-legacy/installs/"
+mv "$root/shared-legacy" "$root/moved"
+
+# kept while the version selected instead cannot be read
+select_version 2.0.0
+assert_succeed "mise install"
+statement="$(mise where skilled)/.mise-packslip.json"
+echo "{" >"$statement"
+assert_succeed "mise skills sync --prune"
+assert_contains "readlink $link" "$root/shared-legacy/installs/"
+
+select_version 1.0.0
+assert_succeed "mise install"
+assert_not_contains "mise skills sync 2>&1" "skipped"
+assert "cat $link/SKILL.md" "# skilled 1.0.0"
+assert_contains "readlink $link" "$root/data-system/installs/"
+
+mv "$root/moved" "$root/shared-legacy"
+rm -rf "$root/data-system/installs"
+assert_succeed "mise skills sync"
+assert_contains "readlink $link" "$root/shared-legacy/installs/"
+mv "$root/shared-legacy" "$root/moved"
+echo >mise.toml
+assert_succeed "mise skills sync --prune"
+assert_fail "test -L $link"
