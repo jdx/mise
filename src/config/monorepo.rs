@@ -3,8 +3,8 @@ use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
-use crate::toolset::{ToolRequestSet, ToolRequestSetBuilder};
-use crate::{dirs, file, lockfile, version};
+use crate::toolset::{ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache};
+use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -31,9 +31,44 @@ use super::tasks::definitions::{
 };
 use super::tasks::includes::default_task_includes;
 use super::{
-    Config, ConfigMap, config_file, configs_at_root, load_config_files_from_paths, load_plugins,
-    overlay_plugins,
+    _CONFIG, Config, ConfigMap, config_file, configs_at_root, load_config_files_from_paths,
+    load_plugins, overlay_plugins,
 };
+
+/// Has [`Config::get_`] return `config`, a project's from
+/// [`Config::monorepo_project`], until it is dropped: a tool's short name stands
+/// for the backend that its `[tool_alias]`, `[plugins]` and lockfile choose. As
+/// with `settings::ActingSettings`, which goes first, every thread sees it, so
+/// nothing else of this run may be under way.
+pub(crate) struct ActingConfig(Option<(Option<Arc<Config>>, backend::LoadedTools)>);
+
+impl ActingConfig {
+    pub(crate) async fn new(config: &Arc<Config>) -> Result<Self> {
+        // any other is this run's own, or was made from it
+        if !config.is_dir_view() {
+            return Ok(Self(None));
+        }
+        let previous = _CONFIG.write().unwrap().replace(config.clone());
+        let tools = backend::swap_loaded_tools(Default::default());
+        // from here on, dropping it puts both back
+        let acting = Self(Some((previous, tools)));
+        reset_install_path_cache();
+        backend::load_tools().await?;
+        config.remove_aliased_tools();
+        Ok(acting)
+    }
+}
+
+impl Drop for ActingConfig {
+    fn drop(&mut self) {
+        if let Some((config, tools)) = self.0.take() {
+            *_CONFIG.write().unwrap() = config;
+            backend::swap_loaded_tools(tools);
+            // looked up by short name, which another project's backend may share
+            reset_install_path_cache();
+        }
+    }
+}
 
 impl Config {
     pub(crate) fn is_monorepo(&self) -> bool {
@@ -431,6 +466,40 @@ impl Config {
             hierarchies.push(self.seen_from(&dir, config_files, best_effort).await?);
         }
         Ok(hierarchies)
+    }
+
+    /// The directories whose tools [`Self::monorepo_install_union`] installs: the
+    /// monorepo root and each of `[monorepo].config_roots`, and the project mise
+    /// runs in where that is another one.
+    pub(crate) fn monorepo_project_dirs(&self) -> Result<Vec<PathBuf>> {
+        let roots = self.monorepo_config_root_dirs(None)?;
+        Ok(self
+            .monorepo_root()
+            .into_iter()
+            .chain(roots)
+            .chain(self.project_root.clone())
+            .unique()
+            .collect())
+    }
+
+    /// The config as mise run in `dir`, a project of the monorepo, sees it, but
+    /// without the tools named on this command line, which are no project's
+    /// choice. A var or env that does not resolve is left out. Which tools are
+    /// left out goes by the current settings: see `settings::ActingSettings`. To
+    /// look its tools up afterwards, have it [act](ActingConfig) again.
+    pub(crate) async fn monorepo_project(&self, dir: &Path) -> Result<Arc<Self>> {
+        backend::load_tools().await?;
+        let idiomatic_filenames = load_idiomatic_filenames().await;
+        let config_files = load_config_hierarchy(dir, &idiomatic_filenames).await?;
+        let config = self.seen_from(dir, config_files, true).await?;
+        let _acting = ActingConfig::new(&config).await?;
+        let requests = ToolRequestSetBuilder::new()
+            .without_runtime_args()
+            .build(&config)
+            .await?;
+        // Kept, so that nothing asking this config builds them with the arguments.
+        let _ = config.tool_request_set.set(requests);
+        Ok(config)
     }
 
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {

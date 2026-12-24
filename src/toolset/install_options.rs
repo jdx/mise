@@ -29,6 +29,9 @@ pub struct InstallOptions {
     pub dry_run: bool,
     /// Only run hooks defined in global config files.
     pub global_hooks_only: bool,
+    /// The tools are those of every project of a monorepo, so the skills of each
+    /// are synced afterwards rather than the current project's alone.
+    pub monorepo: bool,
     /// require lockfile URLs to be present; fail if not
     pub locked: bool,
     /// `--verify`: check installed versions' files against the digest
@@ -74,6 +77,7 @@ impl Default for InstallOptions {
             after_install_resolve: Default::default(),
             dry_run: false,
             global_hooks_only: false,
+            monorepo: false,
             locked: Settings::get().locked,
             verify: false,
             install_dir: None,

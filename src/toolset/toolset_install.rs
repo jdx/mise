@@ -577,7 +577,12 @@ impl Toolset {
             }
         }
         if !opts.dry_run {
-            crate::skills::auto_sync_skills(config).await;
+            if opts.monorepo {
+                // Boxed: each project's config and toolset are resolved in there.
+                Box::pin(crate::skills::auto_sync_monorepo_skills(config)).await;
+            } else {
+                crate::skills::auto_sync_skills(config).await;
+            }
         }
 
         // Debug logging for successful installations
