@@ -285,7 +285,7 @@ cat >"$receipts" <<JSON
   "ready":{"install_path":"$slot","display":"nix:jq@1.8.2","remove_after":0}
 }}
 JSON
-mise current >/dev/null
+mise install >/dev/null
 assert_directory_exists "$old"
 assert_directory_not_exists "$slot"
 assert_contains "cat batch.json" "1.8.2"
