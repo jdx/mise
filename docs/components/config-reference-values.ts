@@ -57,6 +57,9 @@ export const values: Record<string, string> = {
   "tools.<*:…>.version_regex": '"v?(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)"',
   "tools.<*:…>.version_json_path": '".[].version"',
   "tools.<*:…>.version_expr": '"versions"',
+  "tools.<github:…>.workflow": '"build.yml"',
+  "tools.<github:…>.branch": '"main"',
+  "tools.<github:…>.artifact_version_regex": '"^tool-(\\\\d[^-]*)-"',
   "tools.<github:…>.github_attestations": "true",
   "tools.<github:…>.attestations_since": '"1.2.0"',
   "tools.<github:…>.slsa_signer_identity":

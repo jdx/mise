@@ -176,6 +176,15 @@ pub struct ToolForgeOptions {
 pub struct ToolGithubOptions {
     /// api base url, for github enterprise or self-hosted instances
     pub api_url: Option<String>,
+    /// file name of a github actions workflow: install the artifacts of its successful runs instead of releases
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub workflow: Option<String>,
+    /// branch whose runs of workflow are versions; the repository's default branch when unset
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub branch: Option<String>,
+    /// regex reading a run's version from its artifact names (first capture group or whole match); without it a version is the run number and commit
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub artifact_version_regex: Option<String>,
     /// verify github artifact attestations when available
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]

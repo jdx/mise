@@ -6063,6 +6063,18 @@
           "type": "string",
           "description": "api base url, for github enterprise or self-hosted instances"
         },
+        "workflow": {
+          "type": "string",
+          "description": "[experimental] file name of a github actions workflow: install the artifacts of its successful runs instead of releases"
+        },
+        "branch": {
+          "type": "string",
+          "description": "[experimental] branch whose runs of workflow are versions; the repository's default branch when unset"
+        },
+        "artifact_version_regex": {
+          "type": "string",
+          "description": "[experimental] regex reading a run's version from its artifact names (first capture group or whole match); without it a version is the run number and commit"
+        },
         "github_attestations": {
           "description": "verify github artifact attestations when available",
           "$ref": "#/$defs/tool_bool"

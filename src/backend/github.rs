@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xx::regex;
 
+pub(crate) mod workflow;
+
 #[derive(Debug)]
 pub(crate) struct UnifiedGitBackend {
     ba: Arc<BackendArg>,
@@ -210,6 +212,17 @@ impl<'a> GitBackendOptions<'a> {
 
     fn version_prefix(&self) -> Option<Cow<'a, str>> {
         self.plain_str("version_prefix")
+    }
+
+    /// The GitHub Actions workflow whose artifacts are installed instead of release assets.
+    fn workflow(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("workflow")
+    }
+
+    /// Whether what is downloaded for `target` is a workflow artifact, which may have a zip
+    /// around it. A direct `url` is downloaded instead of one.
+    fn installs_workflow_artifact(&self, target: &PlatformTarget) -> bool {
+        self.workflow().is_some() && self.direct_url_for_target(target).is_none()
     }
 
     /// The release tags this tool lists. An invalid `version_regex` is an
@@ -440,6 +453,11 @@ impl<'a> GitBackendOptions<'a> {
         if let Some(value) = self.plain_str("version_regex") {
             result.insert("version_regex".to_string(), value.into_owned());
         }
+        for key in ["workflow", "branch", "artifact_version_regex"] {
+            if let Some(value) = self.plain_str(key) {
+                result.insert(key.to_string(), value.into_owned());
+            }
+        }
         if let Some(value) = self.asset_pattern_for_target(target) {
             result.insert("asset_pattern".to_string(), value);
         }
@@ -533,6 +551,19 @@ async fn asset_download(
     let url = asset_download_url(asset).await;
     let headers = headers_for(&url)?;
     Ok((url, headers))
+}
+
+/// `err`, a failed download of `asset`, with the reason when only workflow artifacts have it.
+fn explain_download_error(
+    err: eyre::Report,
+    asset: &ReleaseAsset,
+    opts: &GitBackendOptions<'_>,
+) -> eyre::Report {
+    if workflow::is_artifact_url(&asset.url) {
+        workflow::explain_download_error(err, &asset.name, &opts.api_url())
+    } else {
+        err
+    }
 }
 
 /// Downloads a release's checksum files from where the install download would get
@@ -1013,6 +1044,23 @@ fn attestations_supported(api_url: &str) -> bool {
     api_url.trim_end_matches('/') == DEFAULT_GITHUB_API_BASE_URL
 }
 
+/// The files whose GitHub attestation vouches for the download at `path`: the download itself, and
+/// for a workflow artifact with a zip around it, the file inside, which is what a build attests.
+fn attested_files(
+    path: &Path,
+    opts: &GitBackendOptions<'_>,
+    target: &PlatformTarget,
+) -> Result<Vec<PathBuf>> {
+    let mut files = vec![path.to_path_buf()];
+    if opts.installs_workflow_artifact(target) {
+        let content = workflow::unwrap_artifact(path)?;
+        if content.is_inner_file {
+            files.push(content.path);
+        }
+    }
+    Ok(files)
+}
+
 fn github_attestations_disabled_for_tool_error(tv: &ToolVersion) -> eyre::Report {
     eyre::eyre!(
         "Lockfile requires github-attestations provenance for {tv} but \
@@ -1322,7 +1370,9 @@ impl Backend for UnifiedGitBackend {
         tv: &ToolVersion,
     ) -> Vec<crate::audit::AdvisoryQuery> {
         let raw_opts = tv.request.options();
-        if self.options(&raw_opts).api_url() != self.default_api_url() {
+        let opts = self.options(&raw_opts);
+        // A workflow run's version is not a released one.
+        if opts.api_url() != self.default_api_url() || opts.workflow().is_some() {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
@@ -1422,6 +1472,10 @@ impl Backend for UnifiedGitBackend {
         let repo = self.ba.tool_name();
         let raw_opts = self.ba.opts();
         let opts = self.options(&raw_opts);
+        // What releases publish says nothing about workflow artifacts.
+        if opts.workflow().is_some() {
+            return vec![];
+        }
         let api_url = opts.api_url();
 
         // Same `require_assets` this backend's own listing asks for, so the two
@@ -1488,7 +1542,14 @@ impl Backend for UnifiedGitBackend {
     }
 
     fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
-        &["api_url", "version_prefix", "version_regex"]
+        &[
+            "api_url",
+            "version_prefix",
+            "version_regex",
+            "workflow",
+            "branch",
+            "artifact_version_regex",
+        ]
     }
 
     /// The registry baseline is read straight off the registry entry, not
@@ -1533,7 +1594,9 @@ impl Backend for UnifiedGitBackend {
         let web_url_base = self.web_url_base(&api_url, &repo);
 
         // Get releases with full metadata from GitHub, GitLab, or Forgejo
-        let raw_versions: Vec<VersionInfo> = if self.is_gitlab() {
+        let raw_versions: Vec<VersionInfo> = if let Some(source) = self.workflow_source(&opts)? {
+            source.list_versions().await?
+        } else if self.is_gitlab() {
             gitlab::list_releases_from_url(api_url.as_str(), &repo)
                 .await?
                 .into_iter()
@@ -1621,6 +1684,11 @@ impl Backend for UnifiedGitBackend {
         let api_url = opts.api_url();
         let tags = opts.tag_filter()?;
 
+        // A workflow's runs have no shortcut: the newest one listed is the latest.
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
+
         // When `prerelease = true`, skip the `/releases/latest` shortcut
         // (which returns whichever release the repo owner marked as "Latest",
         // defaulting to the newest non-prerelease). Returning `None` lets the
@@ -1702,6 +1770,9 @@ impl Backend for UnifiedGitBackend {
         let repo = self.repo();
         let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
         let opts = self.options(&raw_opts);
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
         let api_url = opts.api_url();
         let version_prefix = opts.version_prefix();
         let tags = opts.tag_filter()?;
@@ -1771,6 +1842,7 @@ impl Backend for UnifiedGitBackend {
         }
         // A locked URL below skips asset selection, where an invalid `libc` would fail.
         opts.libc()?;
+        self.workflow_source(&opts)?;
 
         // Check if URL already exists in lockfile platforms first
         let platform_key = self.get_platform_key();
@@ -1907,12 +1979,12 @@ impl Backend for UnifiedGitBackend {
         // `download_verify_and_install_additional_asset` take after their
         // downloads, in the same order.
         crate::backend::static_helpers::for_target(target, || {
-            install_artifact(&tv, main, opts.raw(), ArchiveLayout::Guessed, None)?;
+            self.install_primary_artifact(&tv, main, &opts, target, None)?;
             if let Some(bins) = opts.filter_bins() {
                 self.create_symlink_bin_dir(&tv, bins)?;
             }
             for artifact in additional {
-                self.install_additional_archive(dest, artifact, None)?;
+                self.install_additional_artifact(dest, artifact, &opts, None)?;
                 if let Some(bins) = opts.filter_bins() {
                     self.create_symlink_bin_dir(&tv, bins)?;
                 }
@@ -1957,6 +2029,7 @@ impl Backend for UnifiedGitBackend {
         // otherwise still match, and the install would reuse its URL.
         opts.libc()?;
         opts.attestations_since()?;
+        self.workflow_source(&opts)?;
         Ok(opts.lockfile_options(target))
     }
 
@@ -2160,11 +2233,17 @@ impl UnifiedGitBackend {
     /// private repository's API asset endpoint needs that token.
     fn lock_download(&self, locked: &ReleaseAsset, api_url: &str) -> Result<LockDownload> {
         let (download_url, download_url_api) = lock_download_urls(locked);
-        let headers = if locked.url_api.is_empty() {
+        // A workflow artifact is downloaded from an API URL alone.
+        let url_api = if workflow::is_artifact_url(&locked.url) {
+            &locked.url
+        } else {
+            &locked.url_api
+        };
+        let headers = if url_api.is_empty() {
             None
         } else {
             Some(crate::lockfile::DownloadHeaders::Client(
-                self.forge_headers(&locked.url_api, api_url)?,
+                self.forge_headers(url_api, api_url)?,
             ))
         };
         Ok((download_url, download_url_api, headers))
@@ -2389,10 +2468,15 @@ impl UnifiedGitBackend {
         let version = &tv.version;
 
         let signer_pinned = settings.slsa && settings.github.slsa && opts.slsa_signer().is_some();
-        let release = match self
-            .release_for_asset(&api_url, &repo, version, opts, asset)
-            .await
-        {
+        let release = if opts.installs_workflow_artifact(target) {
+            // A workflow artifact is in no release, but can have attestations.
+            Ok(None)
+        } else {
+            self.release_for_asset(&api_url, &repo, version, opts, asset)
+                .await
+                .map(Some)
+        };
+        let release = match release {
             Ok(release) => release,
             // A tool that names its SLSA signer keeps that requirement when the
             // release can't be looked up (a direct `url` skips the lookup during
@@ -2456,7 +2540,7 @@ impl UnifiedGitBackend {
         // Check for SLSA provenance from release assets using the same platform-aware
         // picker as install-time verification. This ensures we only record SLSA provenance
         // when a matching provenance file exists for the target platform.
-        if signer_pinned {
+        if signer_pinned && let Some(release) = release {
             let asset_names: Vec<String> = release.assets.iter().map(|a| a.name.clone()).collect();
             // Narrow provenance the same way the binary is narrowed, so a
             // multi-binary release's per-binary provenance files don't
@@ -2520,7 +2604,8 @@ impl UnifiedGitBackend {
         let (download_url, headers) =
             asset_download(asset, |url| self.forge_headers(url, &api_url)).await?;
         HTTP.download_file_with_headers(&download_url, &artifact_path, &headers, None)
-            .await?;
+            .await
+            .map_err(|err| explain_download_error(err, asset, opts))?;
 
         if let Some((algorithm, expected)) = asset
             .digest
@@ -2545,17 +2630,27 @@ impl UnifiedGitBackend {
             let parts: Vec<&str> = repo.split('/').collect();
             if parts.len() == 2 {
                 let (owner, repo_name) = (parts[0], parts[1]);
-                match crate::github::sigstore::verify_attestation(
-                    &artifact_path,
-                    owner,
-                    repo_name,
-                    &self.attestation_tags(tv, opts, &api_url, asset, target),
-                    None,
-                    Some(&api_url),
-                    true,
-                )
-                .await
-                {
+                let tags = self.attestation_tags(tv, opts, &api_url, asset, target);
+                let mut verified = Err(crate::github::sigstore::AttestationError::NoAttestations);
+                for file in attested_files(&artifact_path, opts, target)? {
+                    verified = crate::github::sigstore::verify_attestation(
+                        &file,
+                        owner,
+                        repo_name,
+                        &tags,
+                        None,
+                        Some(&api_url),
+                        true,
+                    )
+                    .await;
+                    if !matches!(
+                        verified,
+                        Err(crate::github::sigstore::AttestationError::NoAttestations)
+                    ) {
+                        break;
+                    }
+                }
+                match verified {
                     Ok(true) => {
                         debug!("lock-time GitHub attestations verified for {}", repo);
                         return Ok(Some(ProvenanceType::GithubAttestations));
@@ -2833,7 +2928,8 @@ impl UnifiedGitBackend {
             pinned.as_deref(),
             Some(ctx.pr.as_ref()),
         )
-        .await?;
+        .await
+        .map_err(|err| explain_download_error(err, asset, opts))?;
 
         // Verify and install
         ctx.pr.next_operation();
@@ -2923,11 +3019,11 @@ impl UnifiedGitBackend {
         }
 
         ctx.pr.next_operation();
-        install_artifact(
+        self.install_primary_artifact(
             tv,
             &file_path,
-            opts.raw(),
-            ArchiveLayout::Guessed,
+            opts,
+            &PlatformTarget::from_current(),
             Some(ctx.pr.as_ref()),
         )?;
 
@@ -2977,7 +3073,8 @@ impl UnifiedGitBackend {
 
         ctx.pr.set_message(format!("download {filename}"));
         HTTP.download_file_with_headers(&url, &file_path, &headers, Some(ctx.pr.as_ref()))
-            .await?;
+            .await
+            .map_err(|err| explain_download_error(err, asset, opts))?;
         ctx.pr.next_operation();
 
         if let Err(err) =
@@ -3046,7 +3143,12 @@ impl UnifiedGitBackend {
         platform.additional_artifacts[index] = artifact_info;
 
         ctx.pr.next_operation();
-        self.install_additional_archive(&tv.install_path(), &file_path, Some(ctx.pr.as_ref()))?;
+        self.install_additional_artifact(
+            &tv.install_path(),
+            &file_path,
+            opts,
+            Some(ctx.pr.as_ref()),
+        )?;
 
         if let Some(bins) = opts.filter_bins() {
             self.create_symlink_bin_dir(tv, bins)?;
@@ -3087,6 +3189,39 @@ impl UnifiedGitBackend {
             artifact.size = Some(file_path.metadata()?.len());
         }
         Ok(())
+    }
+
+    /// Unpacks the main download into the install directory.
+    fn install_primary_artifact(
+        &self,
+        tv: &ToolVersion,
+        file_path: &Path,
+        opts: &GitBackendOptions<'_>,
+        target: &PlatformTarget,
+        pr: Option<&dyn crate::ui::progress_report::SingleReport>,
+    ) -> Result<()> {
+        if !opts.installs_workflow_artifact(target) {
+            return install_artifact(tv, file_path, opts.raw(), ArchiveLayout::Guessed, pr);
+        }
+        let content = workflow::unwrap_artifact(file_path)?;
+        install_artifact(tv, &content.path, opts.raw(), ArchiveLayout::Guessed, pr)?;
+        content.restore_executables(&tv.install_path())
+    }
+
+    /// Unpacks an additional download over what is installed.
+    fn install_additional_artifact(
+        &self,
+        install_path: &Path,
+        file_path: &Path,
+        opts: &GitBackendOptions<'_>,
+        pr: Option<&dyn crate::ui::progress_report::SingleReport>,
+    ) -> Result<()> {
+        if opts.workflow().is_none() {
+            return self.install_additional_archive(install_path, file_path, pr);
+        }
+        let content = workflow::unwrap_artifact(file_path)?;
+        self.install_additional_archive(install_path, &content.path, pr)?;
+        content.restore_executables(install_path)
     }
 
     fn install_additional_archive(
@@ -3234,6 +3369,12 @@ impl UnifiedGitBackend {
                 digest: None, // Direct URLs don't have API digest
                 release_tag: None,
             });
+        }
+
+        if let Some(source) = self.workflow_source(opts)? {
+            return self
+                .resolve_workflow_artifact(&source, tv, opts, target, asset_pattern)
+                .await;
         }
 
         let version = &tv.version;
@@ -3836,7 +3977,8 @@ impl UnifiedGitBackend {
         asset: &ReleaseAsset,
         target: &PlatformTarget,
     ) -> Vec<String> {
-        if tv.version == "latest" {
+        // A workflow artifact is built from a branch, not a tag.
+        if tv.version == "latest" || opts.installs_workflow_artifact(target) {
             return vec![];
         }
         let repo = self.repo();
@@ -4221,10 +4363,16 @@ impl UnifiedGitBackend {
         {
             let tags =
                 self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
-            match self
-                .try_verify_github_attestations(ctx, tv, file_path, &api_url, &tags)
-                .await
-            {
+            let mut verified = Err(VerificationStatus::NoAttestations);
+            for file in attested_files(file_path, &opts, &PlatformTarget::from_current())? {
+                verified = self
+                    .try_verify_github_attestations(ctx, tv, &file, &api_url, &tags)
+                    .await;
+                if !matches!(verified, Err(VerificationStatus::NoAttestations)) {
+                    break;
+                }
+            }
+            match verified {
                 Ok(true) => {
                     // Defense-in-depth: verify the result matches the lockfile expectation
                     if let Some(expected) = expected_provenance
