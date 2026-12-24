@@ -3174,8 +3174,17 @@ impl GithubRepo {
     /// before `close`, unless someone changed it since.
     async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
-        let pull: PullRequest = self.request(Method::GET, url, None).await?;
-        let ours = before != after && pull.body.as_ref() == Some(after);
+        // Opening it again matters more than its description.
+        let ours = before != after
+            && match self.request::<PullRequest>(Method::GET, url, None).await {
+                Ok(pull) => pull.body.as_ref() == Some(after),
+                Err(err) => {
+                    warn!(
+                        "could not read the description of #{number}, leaving it as it is: {err:#}"
+                    );
+                    false
+                }
+            };
         self.set_state(number, "open", ours.then_some(before.as_str()))
             .await
     }

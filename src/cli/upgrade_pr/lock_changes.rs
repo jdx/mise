@@ -88,9 +88,21 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
 }
 
 /// `version` of a package that came from Git at `commit`: it can move to
-/// another commit and keep its version.
+/// another commit and keep its version. [`shown`] shortens it.
 fn at_commit(version: &str, commit: &str) -> String {
-    format!("{version} ({})", commit.get(..7).unwrap_or(commit))
+    format!("{version} ({commit})")
+}
+
+/// `version` for a reader, with the commit [`at_commit`] gave it cut short.
+fn shown(version: &str) -> String {
+    let commit = version
+        .strip_suffix(')')
+        .and_then(|version| version.rsplit_once(" ("))
+        .filter(|(_, commit)| commit.len() > 7 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    match commit {
+        Some((version, commit)) => format!("{version} ({})", &commit[..7]),
+        None => version.to_string(),
+    }
 }
 
 fn packages(file: &str, contents: &str) -> Result<Packages> {
@@ -261,7 +273,7 @@ pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
     };
     let versions = |versions: &[String]| match versions.is_empty() {
         true => "-".to_string(),
-        false => versions.iter().map(|v| code(v)).join(", "),
+        false => versions.iter().map(|v| code(&shown(v))).join(", "),
     };
     let mut rows = String::new();
     let mut written = 0;
@@ -359,6 +371,10 @@ mod tests {
             );
             assert!(!table.contains("rack"));
         }
+        // What tells updates apart is the whole commit.
+        let near = format!("{}3", &new[..39]);
+        let change = &changes(Path::new("uv.lock"), &uv(&new), &uv(&near)).unwrap()[0];
+        assert_eq!(change.to, [format!("1.0.0 ({near})")]);
     }
 
     #[test]
