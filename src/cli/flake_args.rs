@@ -76,7 +76,9 @@ impl FlakeArgs {
     /// and a parsed `--flake` equals an explicit `--flake=.`.
     fn check_words(&self, words: &[String]) -> Result<()> {
         let mut words = words.iter().take_while(|word| *word != "--");
-        if self.flake.is_none() || !words.any(|word| word == "--flake") {
+        // The first one is mise's: flags after a task name belong to the task.
+        let flag = words.find(|word| *word == "--flake" || word.starts_with("--flake="));
+        if self.flake.is_none() || flag.is_none_or(|flag| flag != "--flake") {
             return Ok(());
         }
         let Some(word) = words.next() else {
@@ -288,6 +290,8 @@ mod next_word_tests {
             check(Some("."), &["--flake=.", &word]).unwrap();
             check(None, &["--flake", &word]).unwrap();
             check(Some("."), &["--flake=.", "--", "--flake", &word]).unwrap();
+            check(Some("."), &["--flake=.", "test", "--flake", &word]).unwrap();
+            check(Some("."), &["--flake", "test", "--flake", &word]).unwrap();
         }
         // Tools, tasks and scripts keep their meaning.
         for word in ["node@24", "test", "//app:build", "./script.sh", "npm:a#b"] {
