@@ -1098,12 +1098,24 @@ fn attested_files(
     path: &Path,
     opts: &GitBackendOptions<'_>,
     asset: &ReleaseAsset,
-) -> Result<Vec<PathBuf>> {
+) -> Result<AttestedFiles> {
     let mut files = vec![path.to_path_buf()];
+    let mut scratch = None;
     if opts.is_workflow_artifact(asset) {
-        files.extend(workflow::file_inside(path)?);
+        let dir = workflow::scratch_dir(path)?;
+        files.extend(workflow::file_inside(path, dir.path())?);
+        scratch = Some(dir);
     }
-    Ok(files)
+    Ok(AttestedFiles {
+        files,
+        _scratch: scratch,
+    })
+}
+
+struct AttestedFiles {
+    files: Vec<PathBuf>,
+    /// Holds the file taken out of a workflow artifact.
+    _scratch: Option<tempfile::TempDir>,
 }
 
 fn github_attestations_disabled_for_tool_error(tv: &ToolVersion) -> eyre::Report {
@@ -2680,9 +2692,9 @@ impl UnifiedGitBackend {
                 let (owner, repo_name) = (parts[0], parts[1]);
                 let tags = self.attestation_tags(tv, opts, &api_url, asset, target);
                 let mut verified = Err(crate::github::sigstore::AttestationError::NoAttestations);
-                for file in attested_files(&artifact_path, opts, asset)? {
+                for file in &attested_files(&artifact_path, opts, asset)?.files {
                     verified = crate::github::sigstore::verify_attestation(
-                        &file,
+                        file,
                         owner,
                         repo_name,
                         &tags,
@@ -3254,7 +3266,8 @@ impl UnifiedGitBackend {
         if !opts.installs_workflow_artifact(target) {
             return install_artifact(tv, file_path, opts.raw(), ArchiveLayout::Guessed, pr);
         }
-        let content = opts.artifact_unwrap().artifact(file_path)?;
+        let scratch = workflow::scratch_dir(file_path)?;
+        let content = opts.artifact_unwrap().artifact(file_path, scratch.path())?;
         install_artifact(tv, &content, opts.raw(), ArchiveLayout::Guessed, pr)
     }
 
@@ -3274,7 +3287,8 @@ impl UnifiedGitBackend {
             archives_only: true,
             ..Default::default()
         };
-        let content = unwrap.artifact(file_path)?;
+        let scratch = workflow::scratch_dir(file_path)?;
+        let content = unwrap.artifact(file_path, scratch.path())?;
         self.install_additional_archive(install_path, &content, pr)
     }
 
@@ -4418,9 +4432,9 @@ impl UnifiedGitBackend {
             let tags =
                 self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
             let mut verified = Err(VerificationStatus::NoAttestations);
-            for file in attested_files(file_path, &opts, asset)? {
+            for file in &attested_files(file_path, &opts, asset)?.files {
                 verified = self
-                    .try_verify_github_attestations(ctx, tv, &file, &api_url, &tags)
+                    .try_verify_github_attestations(ctx, tv, file, &api_url, &tags)
                     .await;
                 if !matches!(verified, Err(VerificationStatus::NoAttestations)) {
                     break;
@@ -5963,6 +5977,7 @@ mod tests {
             };
             let files = attested_files(&path, &backend.options(&raw), &asset).unwrap();
             files
+                .files
                 .iter()
                 .map(|f| f.file_name().unwrap().to_string_lossy().to_string())
                 .collect::<Vec<_>>()

@@ -465,7 +465,9 @@ impl Unwrap {
     /// - A zip of one file is that file, except when the artifact is itself named as a zip and
     ///   the file is no archive: then it is an ordinary release zip of one executable.
     /// - Any other zip is unpacked as one, whatever the artifact is called.
-    pub(super) fn artifact(&self, path: &Path) -> Result<PathBuf> {
+    ///
+    /// Returns `path` itself or a file it writes to `scratch`, from [`scratch_dir`].
+    pub(super) fn artifact(&self, path: &Path, scratch: &Path) -> Result<PathBuf> {
         let Some(mut zip) = open_zip(path)? else {
             return Ok(path.to_path_buf());
         };
@@ -474,13 +476,12 @@ impl Unwrap {
         let zip_based = Path::new(name.as_ref())
             .extension()
             .is_some_and(|ext| ZIP_BASED.contains(&ext.to_string_lossy().to_lowercase().as_str()));
-        let dir = dir_beside(path, "unwrapped");
 
         if let Some((index, inner)) = only_file(&mut zip)?
             && self.takes_out(&inner, named_zip)
             && (!zip_based || inner == name)
         {
-            return take_out(path, &mut zip, index, &dir.join(inner));
+            return take_out(path, &mut zip, index, &scratch.join(inner));
         }
         if zip_based || self.format.is_some_and(|f| f != ExtractionFormat::Zip) {
             return Ok(path.to_path_buf());
@@ -489,14 +490,9 @@ impl Unwrap {
         if named_zip && programs.is_empty() {
             return Ok(path.to_path_buf());
         }
-        // The name decides how a file is unpacked.
-        let renamed = if named_zip {
-            dir.join(name.as_ref())
-        } else {
-            dir.join(format!("{name}.zip"))
-        };
-        file::create_dir_all(&dir)?;
-        file::remove_all(&renamed)?;
+        // The name decides how a file is unpacked. Adding to the artifact's own name could make it
+        // too long.
+        let renamed = scratch.join("artifact.zip");
         if programs.is_empty() {
             file::hard_link_or_copy(path, &renamed)?;
         } else {
@@ -521,25 +517,28 @@ impl Unwrap {
 
 type Zip = zip::ZipArchive<File>;
 
-/// The one file in the zip at `path`, taken out of it. This is what a build attests before it is
+/// The one file in the zip at `path`, taken out of it to `scratch`. This is what a build attests before it is
 /// uploaded, also when the zip is what gets unpacked.
-pub(super) fn file_inside(path: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn file_inside(path: &Path, scratch: &Path) -> Result<Option<PathBuf>> {
     let Some(mut zip) = open_zip(path)? else {
         return Ok(None);
     };
     let Some((index, name)) = only_file(&mut zip)? else {
         return Ok(None);
     };
-    let dest = dir_beside(path, "attested").join(name);
-    take_out(path, &mut zip, index, &dest).map(Some)
+    take_out(path, &mut zip, index, &scratch.join(name)).map(Some)
 }
 
-/// A directory next to `path` that cannot have its name, whatever the artifact is called.
-fn dir_beside(path: &Path, purpose: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(purpose);
-    path.with_file_name(name)
+/// Where to unpack the download at `path`: on the same filesystem, under a name that no artifact
+/// has. It is deleted when dropped.
+pub(super) fn scratch_dir(path: &Path) -> Result<tempfile::TempDir> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    tempfile::tempdir_in(parent).wrap_err_with(|| {
+        format!(
+            "failed to create a directory in {}",
+            file::display_path(parent)
+        )
+    })
 }
 
 /// `None` for a file that is not a zip.
@@ -574,9 +573,6 @@ fn only_file(zip: &mut Zip) -> Result<Option<(usize, String)>> {
 
 /// Writes the file at `index` of the zip at `source` to `dest`.
 fn take_out(source: &Path, zip: &mut Zip, index: usize, dest: &Path) -> Result<PathBuf> {
-    if let Some(dir) = dest.parent() {
-        file::create_dir_all(dir)?;
-    }
     // Whoever uploads the artifact chooses what it unpacks to.
     let mut limit = file::ExtractLimit::for_inputs([source])?;
     let mut reader = limit.reader(zip.by_index(index)?);
@@ -659,21 +655,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         zip_at(&path, files);
-        let content = Unwrap::default().artifact(&path).unwrap();
+        let scratch = scratch_dir(&path).unwrap();
+        let content = Unwrap::default().artifact(&path, scratch.path()).unwrap();
         assert!(content.is_file());
         content.file_name().unwrap().to_string_lossy().to_string()
     }
 
     #[test]
-    fn an_artifact_can_have_any_name() {
-        for name in ["attested", "unwrapped"] {
-            assert_eq!(installed(name, &[("tool.tar.gz", b"x")]), "tool.tar.gz");
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join(name);
-            zip_at(&path, &[("tool", b"x")]);
-            let inside = file_inside(&path).unwrap().unwrap();
-            assert_eq!(std::fs::read(inside).unwrap(), b"x");
-        }
+    fn an_artifact_can_have_a_long_name() {
+        let name = "n".repeat(255);
+        assert_eq!(installed(&name, &[("tool.tar.gz", b"x")]), "tool.tar.gz");
+        let two: &[(&str, &[u8])] = &[("tool", b"#!"), ("README", b"x")];
+        assert_eq!(installed(&name, two), "artifact.zip");
+    }
+
+    #[test]
+    fn unpacking_leaves_the_other_downloads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool");
+        zip_at(&path, &[("tool", b"x")]);
+        let scratch = scratch_dir(&path).unwrap();
+        let inside = file_inside(&path, scratch.path()).unwrap().unwrap();
+        assert_eq!(std::fs::read(inside).unwrap(), b"x");
+        drop(scratch);
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(left, [path]);
     }
 
     #[test]
@@ -696,8 +703,8 @@ mod tests {
         let two: &[(&str, &[u8])] = &[("tool", b"x"), ("README", b"x")];
         assert_eq!(installed("tool.zip", two), "tool.zip");
         assert_eq!(installed("tool.zip", &[("tool.exe", b"x")]), "tool.zip");
-        assert_eq!(installed("tool-linux", two), "tool-linux.zip");
-        assert_eq!(installed("tool.tar.gz", two), "tool.tar.gz.zip");
+        assert_eq!(installed("tool-linux", two), "artifact.zip");
+        assert_eq!(installed("tool.tar.gz", two), "artifact.zip");
         assert_eq!(installed("tool.jar", two), "tool.jar");
     }
 
@@ -706,7 +713,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tool");
         std::fs::write(&path, "PK").unwrap();
-        assert_eq!(Unwrap::default().artifact(&path).unwrap(), path);
+        let content = Unwrap::default().artifact(&path, dir.path()).unwrap();
+        assert_eq!(content, path);
     }
 
     #[test]
@@ -721,8 +729,9 @@ mod tests {
                 ("README", b"text"),
             ],
         );
-        let content = Unwrap::default().artifact(&path).unwrap();
-        assert_eq!(content.file_name().unwrap(), "tool.zip");
+        let scratch = scratch_dir(&path).unwrap();
+        let content = Unwrap::default().artifact(&path, scratch.path()).unwrap();
+        assert_eq!(content.file_name().unwrap(), "artifact.zip");
         let mut zip = zip::ZipArchive::new(File::open(&content).unwrap()).unwrap();
         let mut executable = |name: &str| {
             let mut entry = zip.by_name(name).unwrap();
@@ -746,12 +755,16 @@ mod tests {
                 format,
                 ..Default::default()
             };
-            let path = unwrap.artifact(&path).unwrap();
+            let scratch = scratch_dir(&path).unwrap();
+            let path = unwrap.artifact(&path, scratch.path()).unwrap();
             path.file_name().unwrap().to_string_lossy().to_string()
         };
         let two: &[(&str, &[u8])] = &[("tool", b"x"), ("README", b"x")];
-        assert_eq!(name("zip", "linux", &[("tool.tar.gz", b"x")]), "linux.zip");
-        assert_eq!(name("zip", "linux", two), "linux.zip");
+        assert_eq!(
+            name("zip", "linux", &[("tool.tar.gz", b"x")]),
+            "artifact.zip"
+        );
+        assert_eq!(name("zip", "linux", two), "artifact.zip");
         assert_eq!(name("tar.gz", "linux", &[("tool.bin", b"x")]), "tool.bin");
         assert_eq!(name("raw", "bundle", two), "bundle");
     }
@@ -765,10 +778,11 @@ mod tests {
             ..Default::default()
         };
         zip_at(&path, &[("tool", b"x")]);
-        let content = unwrap.artifact(&path).unwrap();
-        assert_eq!(content.file_name().unwrap(), "extras.zip");
+        let scratch = scratch_dir(&path).unwrap();
+        let content = unwrap.artifact(&path, scratch.path()).unwrap();
+        assert_eq!(content.file_name().unwrap(), "artifact.zip");
         zip_at(&path, &[("extras.tar.gz", b"x")]);
-        let content = unwrap.artifact(&path).unwrap();
+        let content = unwrap.artifact(&path, scratch.path()).unwrap();
         assert_eq!(content.file_name().unwrap(), "extras.tar.gz");
     }
 
