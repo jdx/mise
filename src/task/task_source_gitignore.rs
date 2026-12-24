@@ -34,7 +34,9 @@ pub(crate) struct GitIgnored {
     /// The work tree root with symlinks resolved, for paths that arrive
     /// resolved (the task cache audit reads them from strace).
     canonical_workdir: Option<PathBuf>,
-    index: gix::worktree::Index,
+    /// `None` when it could not be read. Nothing in this work tree is then
+    /// ignored, while the ones around it still answer for their own paths.
+    index: Option<gix::worktree::Index>,
     ignore_case: bool,
     info_exclude: Gitignore,
     /// The rules of each directory's `.gitignore`, read on first use.
@@ -75,13 +77,13 @@ impl GitIgnored {
         };
         let workdir = lexical_normalize(&absolute(workdir));
         let index = match repo.index_or_empty() {
-            Ok(index) => index,
+            Ok(index) => Some(index),
             Err(err) => {
                 warn!(
-                    "{GITIGNORE_ENTRY}: could not read the git index of {}, so no source is ignored: {err}",
+                    "{GITIGNORE_ENTRY}: could not read the git index of {}, so no source in it is ignored: {err}",
                     workdir.display()
                 );
-                return None;
+                None
             }
         };
         let ignore_case = repo
@@ -112,7 +114,19 @@ impl GitIgnored {
     /// repository that the one holding `root` ignores: the outer rules would
     /// otherwise drop every file in it.
     pub(crate) fn discover_within(dir: &Path, root: &Path) -> Option<Self> {
-        let mut repo = Self::discover(dir)?;
+        let dir = lexical_normalize(&absolute(dir));
+        // A task directory need not exist yet.
+        let mut start = dir.ancestors().find(|dir| dir.is_dir())?;
+        // Source paths keep the spelling of `dir`. Discovery follows a
+        // symlink to a work tree that holds none of them, so go on from the
+        // directory the link is in.
+        let mut repo = loop {
+            let repo = Self::discover(start)?;
+            if repo.relative(start).is_some() {
+                break repo;
+            }
+            start = start.parent()?;
+        };
         let root = lexical_normalize(&absolute(root));
         if repo.relative(&root).is_none()
             && let Some(parent) = repo.workdir.parent()
@@ -151,7 +165,7 @@ impl GitIgnored {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if parts.is_empty() {
+        if parts.is_empty() || self.index.is_none() {
             return false;
         }
         // Git keeps its own files out of the work tree it reports.
@@ -209,7 +223,7 @@ impl GitIgnored {
                 // work tree rooted at this very directory.
                 let dir = self.workdir.join(relative);
                 Self::discover(&dir)
-                    .filter(|repo| repo.workdir == dir)
+                    .filter(|repo| repo.workdir == dir && repo.index.is_some())
                     .map(Arc::new)
             })
             .clone()
@@ -226,26 +240,31 @@ impl GitIgnored {
     /// Whether the index tracks `relative` as a submodule.
     fn is_gitlink(&self, relative: &Path) -> bool {
         index_path(relative)
-            .and_then(|key| self.index.entry_by_path(key.as_ref()).map(|e| e.mode))
+            .and_then(|key| {
+                self.index
+                    .as_ref()?
+                    .entry_by_path(key.as_ref())
+                    .map(|e| e.mode)
+            })
             .is_some_and(|mode| mode == gix::index::entry::Mode::COMMIT)
     }
 
     fn is_tracked(&self, relative: &Path, is_dir: bool) -> bool {
-        let Some(key) = index_path(relative) else {
+        let (Some(index), Some(key)) = (&self.index, index_path(relative)) else {
             return false;
         };
         if is_dir {
             // A submodule is one index entry at the directory's own path.
-            if self.index.entry_by_path(key.as_ref()).is_some() {
+            if index.entry_by_path(key.as_ref()).is_some() {
                 return true;
             }
             let mut prefix = key;
             prefix.push(b'/');
-            self.index
+            index
                 .prefixed_entries(prefix.as_ref())
                 .is_some_and(|entries| !entries.is_empty())
         } else {
-            self.index.entry_by_path(key.as_ref()).is_some()
+            index.entry_by_path(key.as_ref()).is_some()
         }
     }
 
@@ -417,6 +436,42 @@ mod tests {
         assert!(!ignored.can_skip_dir(&wt));
         assert!(ignored.can_skip_dir(&wt.join("build")));
         assert!(ignored.can_skip_dir(&root.join("build")));
+    }
+
+    #[test]
+    fn a_missing_task_directory_keeps_the_rules_around_it() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        let ignored = GitIgnored::discover_within(&root.join("missing/dir"), root).unwrap();
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[test]
+    fn an_unreadable_index_keeps_the_outer_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\n*.log\n");
+        let wt = root.join("trees/wt");
+        fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        write(&wt.join(".git/index"), "not an index");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("debug.log"), false));
+        assert!(ignored.is_ignored(&root.join("debug.log"), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_task_directory_keeps_the_rules_around_the_link() {
+        let tmp = repo();
+        let other = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "*.log\n");
+        fs::create_dir_all(other.path().join("pkg")).unwrap();
+        std::os::unix::fs::symlink(other.path().join("pkg"), root.join("link")).unwrap();
+        let ignored = GitIgnored::discover_within(&root.join("link"), root).unwrap();
+        assert!(ignored.is_ignored(&root.join("link/debug.log"), false));
     }
 
     #[test]
