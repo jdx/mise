@@ -251,4 +251,4 @@ pages for the version that is installed, as a skill for coding agents:
 
 ## CLI reference
 
-- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 290 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
+- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 292 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).

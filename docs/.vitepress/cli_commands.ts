@@ -864,6 +864,9 @@ export const commands: { [key: string]: Command } = {
       eval: {
         hide: false,
       },
+      lock: {
+        hide: false,
+      },
       run: {
         hide: false,
       },
@@ -889,6 +892,9 @@ export const commands: { [key: string]: Command } = {
             hide: false,
           },
         },
+      },
+      update: {
+        hide: false,
       },
     },
   },
