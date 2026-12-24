@@ -457,9 +457,11 @@ pub async fn auto_sync_skills(config: &Arc<Config>) {
     auto_sync(config, syncs, None).await;
 }
 
-/// [`auto_sync_skills`] for the `path:` skills in `dirs` alone, which appeared
-/// after an install's own sync. Links of other skills are left as they are, with
-/// none pruned: a source may be gone for now that the first sync still saw.
+/// [`auto_sync_skills`] for the `path:` skills in `dirs` alone, once an install
+/// is over. The install's own sync runs before the project's hooks and the
+/// runtime symlinks, so it may have found a directory missing and left out, or
+/// pruned, its link. Links of other skills are left as they are, with none
+/// pruned: a source may be gone for now that the first sync still saw.
 pub async fn auto_sync_local_skills(config: &Arc<Config>, dirs: &[PathBuf]) {
     if dirs.is_empty() {
         return;
@@ -602,7 +604,8 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
         .find(|scope| syncs.iter().any(|sync| sync.scope == *scope))
 }
 
-/// Sync one directory, reporting problems, and say whether it worked.
+/// Sync one directory, reporting problems, and say whether it worked. An install
+/// may sync twice, so each problem is reported once.
 async fn auto_sync_into(
     config: &Arc<Config>,
     target: &SkillsTarget,
@@ -628,7 +631,7 @@ async fn auto_sync_into(
                 if known.found.is_empty() {
                     return Err(err);
                 }
-                warn!("could not list the skills of the tools: {err:#}");
+                warn_once!("could not list the skills of the tools: {err:#}");
                 (known, false)
             }
         };
@@ -652,7 +655,7 @@ async fn auto_sync_into(
     match result {
         Ok(report) => {
             if let Err(err) = target.link_alias() {
-                warn!("could not link .claude/skills: {err}");
+                warn_once!("could not link .claude/skills: {err}");
             }
             for name in &report.linked {
                 info!("linked skill {name} into {}", file::display_path(dir));
@@ -661,12 +664,12 @@ async fn auto_sync_into(
                 info!("removed skill link {name} from {}", file::display_path(dir));
             }
             for (name, why) in &report.skipped {
-                warn!("skipped skill {name}: {why}");
+                warn_once!("skipped skill {name}: {why}");
             }
             true
         }
         Err(err) => {
-            warn!(
+            warn_once!(
                 "could not sync skills into {}: {err:#}",
                 file::display_path(dir)
             );

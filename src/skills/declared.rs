@@ -1296,9 +1296,6 @@ pub struct DeclaredFetch {
     pub pending: bool,
     /// The skills that could not be fetched, each already reported.
     pub failed: Vec<String>,
-    /// The directories of the `path:` skills that could be linked before the
-    /// install, for [`DeclaredFetch::settle_local`].
-    local: HashSet<PathBuf>,
 }
 
 impl DeclaredFetch {
@@ -1307,18 +1304,9 @@ impl DeclaredFetch {
     /// into the install that such a link leads to. One that cannot be linked is
     /// reported and fails the install as a skill that cannot be fetched does.
     ///
-    /// Returns the directories that the sync which ran with the install may have
-    /// been too early for: those that only appeared since, and with `replaced`,
-    /// after tools were installed, any whose link it may have pruned while a
-    /// reinstall had the directory gone.
-    pub fn settle_local(
-        &mut self,
-        config: &Config,
-        monorepo: bool,
-        replaced: bool,
-    ) -> Result<Vec<PathBuf>> {
-        let all = replaced && Settings::get().skills.prune;
-        let mut unsynced = vec![];
+    /// Returns the directories of the ones that can be linked.
+    pub fn settle_local(&mut self, config: &Config, monorepo: bool) -> Result<Vec<PathBuf>> {
+        let mut usable = vec![];
         for declaration in every_declaration(config, SkillsScope::Active, monorepo)? {
             let Some(dir) = declaration.local_dir() else {
                 continue;
@@ -1329,11 +1317,11 @@ impl DeclaredFetch {
                     declaration.name, declaration.decl.source
                 );
                 self.failed.push(declaration.name);
-            } else if all || !self.local.contains(&dir) {
-                unsynced.push(dir);
+            } else {
+                usable.push(dir);
             }
         }
-        Ok(unsynced)
+        Ok(usable)
     }
 }
 
@@ -1354,13 +1342,6 @@ pub async fn fetch_declared(
         declared: !declarations.is_empty(),
         ..Default::default()
     };
-    if !dry_run {
-        outcome.local = declarations
-            .iter()
-            .filter_map(Declaration::local_dir)
-            .filter(|dir| local_problem(dir).is_none())
-            .collect();
-    }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
     }

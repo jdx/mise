@@ -1021,8 +1021,8 @@ impl Install {
         // writes, reached through a runtime symlink
         let settled = async {
             let config = self.effective_config(&install_config, None).await?;
-            let unsynced = skills.settle_local(&config, self.monorepo, has_work)?;
-            crate::skills::auto_sync_local_skills(&install_config, &unsynced).await;
+            let usable = skills.settle_local(&config, self.monorepo)?;
+            crate::skills::auto_sync_local_skills(&install_config, &usable).await;
             Ok(())
         }
         .await;
