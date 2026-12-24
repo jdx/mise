@@ -62,7 +62,8 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     let old = read(&path)?;
     // Locking evaluates no outputs, so there is no limit for the user to raise.
     let source = project.snapshot(ClosureProfile::Nixpkgs)?;
-    let mut locker = FlakeLocker::new(&flake_nix(project, &source)?, old.as_deref());
+    let declared = flake_nix(project, &source)?;
+    let mut locker = FlakeLocker::new(&declared, old.as_deref());
     if let Some(inputs) = &request.update {
         locker = locker.update_inputs(inputs);
     }
@@ -98,6 +99,10 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
         (LockMode::Write, false) => "Updated",
     };
     if let Some(guard) = &guard {
+        ensure!(
+            read(&dir.join("flake.nix"))?.as_deref() == Some(&*declared),
+            "flake.nix changed while its inputs were resolved. Run the command again"
+        );
         publish(guard, &path, old.as_deref(), &new).wrap_err_with(|| format!("writing {name}"))?;
     }
     let mut message = format!("{verb} {name}");
@@ -109,8 +114,11 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
         message.push_str(&line);
     }
     info!("{message}");
-    if guard.is_some() {
-        warn_untracked(project, &dir)?;
+    // The lock is in place, so nothing from here on is a failure to write it.
+    if guard.is_some()
+        && let Err(error) = warn_untracked(project, &dir)
+    {
+        warn!("cannot tell whether Git tracks {name}: {error:#}");
     }
     Ok(())
 }
@@ -272,10 +280,7 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        read(path)?.as_deref() == old,
-        "it changed while the inputs were resolved. Run the command again"
-    );
+    ensure!(read(path)?.as_deref() == old, CHANGED);
     let parent = path.parent().ok_or_else(|| eyre!("it has no directory"))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".flake.lock.")
@@ -287,9 +292,57 @@ fn publish(dir: &File, path: &Path, old: Option<&str>, text: &str) -> Result<()>
     }
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    dir.sync_all()?;
+    match old {
+        Some(old) => replace(temp.into_temp_path(), path, old)?,
+        None => {
+            if let Err(error) = temp.persist_noclobber(path) {
+                ensure!(error.error.kind() != io::ErrorKind::AlreadyExists, CHANGED);
+                return Err(error.error.into());
+            }
+        }
+    }
+    // The new lock is in place, whether or not a crash now could undo that.
+    if let Err(error) = dir.sync_all() {
+        debug!("syncing the directory of {}: {error}", display_path(path));
+    }
     Ok(())
+}
+
+const CHANGED: &str = "it changed while the inputs were resolved. Run the command again";
+
+/// Put `new` in the place of the lock at `path`, which held `old`. An editor or
+/// Git does not take the lock of [hold], so the two files trade places, and
+/// what was at `path` is looked at before it is dropped.
+fn replace(new: tempfile::TempPath, path: &Path, old: &str) -> Result<()> {
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    let swap = || renameat_with(CWD, &*new, CWD, path, RenameFlags::EXCHANGE);
+    match swap() {
+        Ok(()) => {}
+        Err(Errno::NOENT) => bail!(CHANGED),
+        // Not every filesystem can swap. Look again as late as possible.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            ensure!(read(path)?.as_deref() == Some(old), CHANGED);
+            new.persist(path)?;
+            return Ok(());
+        }
+        Err(error) => return Err(io::Error::from(error).into()),
+    }
+    if read(&new).is_ok_and(|text| text.as_deref() == Some(old)) {
+        return Ok(());
+    }
+    // Somebody else's change goes back to its place.
+    if let Err(error) = swap() {
+        let kept = new.keep()?;
+        bail!(
+            "it changed while the inputs were resolved, and that change is now in {}: {}",
+            display_path(kept),
+            io::Error::from(error)
+        );
+    }
+    bail!(CHANGED)
 }
 
 #[cfg(test)]
@@ -341,12 +394,24 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&path)?, "two");
 
+        // A change after the first look, here an edit and a link, stays.
+        let swap = |old: &str| -> Result<()> {
+            let mut temp = tempfile::NamedTempFile::new_in(temp.path())?;
+            temp.write_all(b"three")?;
+            replace(temp.into_temp_path(), &path, old)
+        };
+        assert!(swap("one").is_err());
+        assert_eq!(fs::read_to_string(&path)?, "two");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+
         // A link can lead out of the project, so it is neither followed nor
         // replaced.
         let target = temp.path().join("target");
         fs::rename(&path, &target)?;
         symlink(&target, &path)?;
         assert!(publish(&dir, &path, Some("two"), "three").is_err());
+        assert!(swap("two").is_err());
+        assert_eq!(fs::read_link(&path)?, target);
         assert_eq!(fs::read_to_string(&target)?, "two");
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
 

@@ -152,6 +152,13 @@ assert_contains "mise nix lock 2>&1" "Updated"
 first=$(hash_of dep)
 assert "jq -r .nodes.extra.locked.narHash flake.lock" "$first"
 
+# --override-input repeats, each time with its own pair.
+cp flake.lock saved.lock
+assert_succeed "mise nix lock --override-input dep 'path:$project/dep' --override-input extra 'path:$project/other'"
+assert "jq -r .nodes.dep.original.path flake.lock" "$project/dep"
+assert "jq -r .nodes.extra.original.path flake.lock" "$project/other"
+mv saved.lock flake.lock
+
 # lock keeps a revision that update moves, one input at a time or all of them.
 serve two
 assert_contains "mise nix lock 2>&1" "up to date"

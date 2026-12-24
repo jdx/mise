@@ -86,6 +86,11 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
+    /// Leave an action or image that names a tag on a tag, as mise's own
+    /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
+    #[usage(skip)]
+    keep_tags: bool,
+
     /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
@@ -461,25 +466,10 @@ impl ProjectLock {
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
             "cargo" => {
-                if self.cutoff.is_some() {
-                    // Older Cargo silently ignores resolver.lockfile-path.
-                    let version = query(root, &["--version"])?;
-                    let supported = version
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.split_once('.'))
-                        .and_then(|(major, rest)| {
-                            Some((
-                                major.parse::<u32>().ok()?,
-                                rest.split('.').next()?.parse::<u32>().ok()?,
-                            ))
-                        })
-                        .is_some_and(|v| v >= (1, 97));
-                    if !supported {
-                        bail!(
-                            "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
-                        );
-                    }
+                if self.cutoff.is_some() && !resolves_elsewhere(&query(root, &["--version"])?) {
+                    bail!(
+                        "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
+                    );
                 }
                 let mut manifest = PathBuf::from(query(
                     root,
@@ -664,6 +654,22 @@ impl ProjectLock {
     }
 }
 
+/// Whether the Cargo that prints `version` can resolve into a lockfile outside
+/// the project. An older one silently ignores resolver.lockfile-path.
+fn resolves_elsewhere(version: &str) -> bool {
+    version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.split_once('.'))
+        .and_then(|(major, rest)| {
+            Some((
+                major.parse::<u32>().ok()?,
+                rest.split('.').next()?.parse::<u32>().ok()?,
+            ))
+        })
+        .is_some_and(|v| v >= (1, 97))
+}
+
 /// Asks a package manager something, with its output captured.
 fn probe(
     cmd: &DepsCommand,
@@ -746,6 +752,22 @@ pub(in crate::cli) struct PlannedChange {
     pub name: String,
     pub from: String,
     pub to: String,
+    /// `from` and `to` as a reader names them, where those are commits or
+    /// digests: the version a comment gives, or the first characters.
+    pub shown: Option<(String, String)>,
+    /// The page of the release it moves to, where the name and version alone
+    /// tell its address.
+    pub release: Option<String>,
+}
+
+impl PlannedChange {
+    /// What a description says it moves from and to.
+    pub(in crate::cli) fn shown(&self) -> (&str, &str) {
+        match &self.shown {
+            Some((from, to)) => (from, to),
+            None => (&self.from, &self.to),
+        }
+    }
 }
 
 /// An update whose edits are known before it runs, so a pull request knows
@@ -827,6 +849,25 @@ impl Planned {
     }
 }
 
+/// The lockfiles the npm provider reads, in aube's order of precedence.
+const NPM_LOCKS: &[&str] = &[
+    "aube-lock.yaml",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "yarn.lock",
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+];
+
+/// The built-in package managers: each one's manifest and lockfiles.
+const BUILT_IN: &[(&str, &str, &[&str])] = &[
+    ("cargo", "Cargo.toml", &["Cargo.lock"]),
+    ("npm", "package.json", NPM_LOCKS),
+    ("go", "go.mod", &["go.sum"]),
+    ("bundler", "Gemfile", &["Gemfile.lock"]),
+    ("uv", "pyproject.toml", &["uv.lock"]),
+];
+
 /// Discover once, before the tool upgrade, so the PR's file list and the
 /// commands we run agree even if a tool install creates more files.
 pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> Result<Upgrades> {
@@ -843,19 +884,14 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
     let mut locks = Vec::new();
     // Match aube's lockfile precedence. Select one file for package.json
     // and pin the embedded update to it, even in a mixed checkout.
-    let npm_locks = [
-        "aube-lock.yaml",
-        "pnpm-lock.yaml",
-        "bun.lock",
-        "yarn.lock",
-        "npm-shrinkwrap.json",
-        "package-lock.json",
-    ];
-    let npm_lock = npm_locks.into_iter().find(|name| cwd.join(name).exists());
+    let npm_lock = NPM_LOCKS
+        .iter()
+        .copied()
+        .find(|name| cwd.join(name).exists());
     if only == Some("npm") && npm_lock.is_none() {
         bail!(
             "npm needs package.json and one of: {}",
-            npm_locks.join(", ")
+            NPM_LOCKS.join(", ")
         );
     }
     let aube_args = &[
@@ -1174,15 +1210,25 @@ pub(in crate::cli) async fn run_updates(
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            if accepted.as_ref() == Some(&original)
-                && cargo_lock::only_repoints(&original, &updated)
+            let root = lock.manifest.parent().expect("absolute manifest path");
+            let isolates = probe(&cmd, &env, &remove, root, &["--version"])
+                .is_ok_and(|out| resolves_elsewhere(&String::from_utf8_lossy(&out.stdout)));
+            let settled = match isolates {
+                true => lock.settle_cargo_lock(&cmd, &original, updated.clone(), execute),
+                false => updated.clone(),
+            };
+            let kept = if accepted.as_ref() == Some(&original)
+                && cargo_lock::only_repoints(&original, &settled)
             {
-                // Leave a lockfile that something else wrote meanwhile alone.
-                lock.check_files()?;
-                if std::fs::read_to_string(&lock.lockfile)? == updated {
-                    info!("cargo updated no package, keeping Cargo.lock as it was");
-                    crate::file::write_atomic(&lock.lockfile, &original)?;
-                }
+                info!("cargo updated no package, keeping Cargo.lock as it was");
+                original
+            } else {
+                settled
+            };
+            // Leave a lockfile that something else wrote meanwhile alone.
+            lock.check_files()?;
+            if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
+                crate::file::write_atomic(&lock.lockfile, &kept)?;
             }
         } else {
             execute(&cmd)?;

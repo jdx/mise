@@ -61,6 +61,11 @@ impl Nix {
         }
     }
 
+    /// `mise nix lock --check` writes nothing, so nothing is pruned before it.
+    pub(crate) fn is_lock_check(&self) -> bool {
+        matches!(&self.command, Command::Lock(lock) if lock.is_check())
+    }
+
     /// Store cleanup runs alone, without mise's other automatic pruning.
     pub(crate) fn is_store_gc(&self) -> bool {
         matches!(&self.command, Command::Store(store) if store.is_gc())

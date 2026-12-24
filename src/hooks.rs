@@ -400,6 +400,17 @@ async fn has_hook(config: &Arc<Config>, hook: Hooks) -> bool {
     }
 }
 
+/// Whether [`run_one_hook_with_context`] has a `hook` hook to run. It goes by the
+/// hooks this process first loaded, which a config read since may not define.
+pub async fn may_run(config: &Arc<Config>, hook: Hooks) -> bool {
+    let settings = Settings::get();
+    let off = Settings::no_hooks() || settings.no_hooks.unwrap_or(false) || settings.safe;
+    !off && all_hooks(config)
+        .await
+        .iter()
+        .any(|(_, _, h)| h.hook == hook)
+}
+
 /// The tools of an install hook's environment: the ones the config selects, with the
 /// versions in `batch` in place of theirs. `batch` holds only what the command installs, so
 /// on its own `mise install caddy` would leave the project's other tools off the PATH of a

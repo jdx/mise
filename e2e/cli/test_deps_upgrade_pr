@@ -261,12 +261,12 @@ assert "git -C $REMOTE show mise/deps-github-actions:.github/workflows/actions.l
 assert "git -C $REMOTE log -1 --format=%s mise/deps-github-actions" "Update GitHub Actions"
 assert_contains "git -C $REMOTE log -1 --format=%B mise/deps-github-actions" "Mise-Upgrade-Branch: mise/deps-github-actions"
 assert_contains "git -C $REMOTE log -1 --format=%B mise/deps-github-actions" "Mise-Upgrade-Tree: $(git -C "$REMOTE" rev-parse 'mise/deps-github-actions^{tree}')"
-assert_contains "git -C $REMOTE log -1 --format=%b mise/deps-github-actions" "- owner/test: v1.2 -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+assert_contains "git -C $REMOTE log -1 --format=%b mise/deps-github-actions" "- owner/test: v1.2 -> v1.3"
 assert_contains "cat .github/workflows/ci.yaml" "owner/test@v1.2"
 assert "cat .github/workflows/actions.lock" "old"
 assert_empty "git status --porcelain"
 assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/deps-github-actions"'
-assert_contains "grep '\"POST\"' $API_LOG" '| owner/test | v1.2 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | `.github/workflows/ci.yaml` |'
+assert_contains "grep '\"POST\"' $API_LOG" '| owner/test | v1.2 | v1.3 | [v1.3](https://github.com/owner/test/releases/tag/v1.3) | `.github/workflows/ci.yaml` |'
 assert_contains "grep '\"POST\"' $API_LOG" 'Opened by `mise deps upgrade --pr`'
 
 # A second run updates the same pull request.
@@ -354,7 +354,7 @@ bump/package.json"
 assert_contains "git -C $REMOTE show mise/deps-npm:bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
 assert_contains "git -C $REMOTE show mise/deps-npm:bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
 assert "git -C $REMOTE log -1 --format=%s mise/deps-npm" "Update npm dependencies"
-assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2.0.0 | `package.json` |'
+assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2.0.0 | [2.0.0](https://www.npmjs.com/package/mise-upgrade-fixture/v/2.0.0) | `package.json` |'
 assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^1.0.0"'
 assert_empty "git status --porcelain"
 assert_fake_npm_registry_used mise mise-upgrade-fixture

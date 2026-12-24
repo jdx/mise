@@ -13,8 +13,8 @@ use eyre::Result;
 ///
 /// Requires a trusted project on Linux or macOS. An input needs an explicit
 /// URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
-/// names in the flake registry. It sends no credentials and connects only to
-/// public hosts over HTTPS.
+/// names in the flake registry. It uses HTTPS without credentials and, unless
+/// a proxy is configured, connects only to public hosts.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -32,7 +32,7 @@ pub(super) struct Lock {
     /// Write nothing, and fail if flake.lock is missing or lacks an input
     /// that flake.nix declares. Downloads nothing, so it also works offline.
     /// It does not look for newer revisions.
-    #[usage(long, conflicts = ["override_input"])]
+    #[usage(long, setting = "offline", conflicts = ["override_input"])]
     check: bool,
 
     /// Lock INPUT to the flake reference REF instead of the one flake.nix
@@ -53,6 +53,10 @@ pub(super) fn overrides(values: Vec<String>) -> Vec<(String, String)> {
 }
 
 impl Lock {
+    pub(super) fn is_check(&self) -> bool {
+        self.check
+    }
+
     pub(super) fn inherit_dry_run(&mut self, dry_run: bool) {
         self.preview |= dry_run;
     }

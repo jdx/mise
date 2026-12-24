@@ -530,7 +530,7 @@ impl Commands {
                 | Self::Trust(_)
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
-            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc())
+            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc() || cmd.is_lock_check())
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -2239,6 +2239,7 @@ mod tests {
         let offline = |args: &[&str]| parse_command_local_settings(args).offline;
         assert_eq!(offline(&["mise", "lock"]), None);
         assert_eq!(offline(&["mise", "lock", "--check"]), Some(true));
+        assert_eq!(offline(&["mise", "nix", "lock", "--check"]), Some(true));
         // Another command's `--check` is its own.
         assert_eq!(offline(&["mise", "fmt", "--check"]), None);
     }
@@ -2433,6 +2434,8 @@ mod tests {
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         };
         assert!(!allows(&["mise", "lock", "--check"]));
+        assert!(!allows(&["mise", "nix", "lock", "--check"]));
+        assert!(allows(&["mise", "nix", "lock"]));
         assert!(allows(&["mise", "lock"]));
     }
 

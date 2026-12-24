@@ -87,7 +87,9 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-  All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+  On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges to releases at least 7 days old, and gives each breaking package update a pull request of its own. `--dry-run` lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+
+  With tool names, `--bump`, `--deps` or another flag that says what to upgrade, all upgrades go into one pull request instead. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
   With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups>. A group that fails is reported and the others still run.
 
@@ -157,6 +159,12 @@ Upgrade claude within the global config's request, leaving project config alone
 
 ```
 mise upgrade --global claude
+```
+
+Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+
+```
+mise upgrade --pr
 ```
 
 Open a GitHub pull request that upgrades every tool and relocks mise.lock

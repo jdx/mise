@@ -126,18 +126,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
             base = query.get("base", [None])[0]
+            state = query["state"][0]
             return self.send(200, [
-                p for p in PULLS
-                if p["state"] == "open" and p["head"] == head and base in (None, p["base"])
+                p for p in reversed(PULLS)
+                if p["state"] == state and p["head"] == head and base in (None, p["base"])
             ])
         if self.path.startswith(API + "/") and self.path.partition("?")[0].endswith("/commits"):
             pull = PULLS[int(self.path.partition("?")[0].split("/")[-2]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
-            shas = subprocess.run(
-                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+            log = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "log", "-z", "--format=%H%n%T%n%ae%n%B", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
-            ).stdout.split()
-            return self.send(200, [{"sha": sha} for sha in shas])
+            ).stdout
+            commits = [entry.split("\n", 3) for entry in log.split("\0") if entry]
+            return self.send(200, [
+                {"sha": sha, "commit": {"message": message, "tree": {"sha": tree}, "author": {"email": email}}}
+                for sha, tree, email, message in commits
+            ])
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -472,6 +477,23 @@ assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "
 # The box someone else commented is not mise's to untick.
 ticked='[.[] | select(.user.login == "mise-bot" and (.body | contains("[x]")))] | length'
 assert "curl -sf http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments | jq '$ticked'" "0"
+
+# A pull request someone closed is not opened again for the same versions...
+python3 ../close.py
+posts_before=$(grep -c '"POST"' "$API_LOG")
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-verify fail 2>&1" "pull request #1 with these updates was closed"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+# ...but is for another version, as the verification it now gets to shows...
+assert_fail_contains "mise upgrade --pr --pr-verify fail dummy@1.1.0" "no pull request was opened"
+# ...once its description no longer names them...
+body=$(curl -sf "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1" | jq '{body}')
+curl -sf -X PATCH -d '{"body":""}' "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1" >/dev/null
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail" "no pull request was opened"
+curl -sf -X PATCH -d "$body" "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1" >/dev/null
+# ...and when they reopen it.
+python3 ../close.py open
+assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main
 
