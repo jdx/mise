@@ -3628,28 +3628,60 @@ fn unpack_macos_package(
     }
     if format == ExtractionFormat::Dmg {
         create_dir_all(dest)?;
-        // The link to drag an app onto, `Applications -> /Applications`, and its
-        // like are part of the window the image opens, not of the tool.
-        return un_dmg_detaching_with(
+        un_dmg_detaching_with(
             archive,
             dest,
             opts.pr,
             diskutil_replaces_hdiutil_detach(),
             true,
-        );
+        )?;
+    } else {
+        unpack_pkg(archive, dest)?;
     }
+    if !opts.preserve_mtime {
+        reset_dir_mtime_to_now(dest)?;
+    }
+    Ok(())
+}
+
+/// Expands the `.pkg` at `archive` into `dest`, which may already hold files.
+/// `pkgutil` writes the whole package before its size is known, so the limit
+/// on it is checked afterwards.
+fn unpack_pkg(archive: &Path, dest: &Path) -> Result<()> {
     // `pkgutil` creates its destination and refuses one that exists.
-    if !dest.exists() {
-        return un_pkg(archive, dest);
-    }
-    if fs::read_dir(dest)?.next().is_none() {
+    if dest.exists() && fs::read_dir(dest)?.next().is_none() {
         fs::remove_dir(dest)?;
-        return un_pkg(archive, dest);
+    }
+    if !dest.exists() {
+        un_pkg(archive, dest)?;
+        return ensure_tree_within_extract_limit(archive, dest, &[]);
     }
     let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
     let expanded = tmp.path().join("pkg");
     un_pkg(archive, &expanded)?;
+    ensure_tree_within_extract_limit(archive, &expanded, &[])?;
     copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None)
+}
+
+/// Fails when the files of `tree`, apart from the entries at its root named in
+/// `skip`, take more than `archive` may unpack to. For the formats that mise
+/// cannot meter while they are written.
+fn ensure_tree_within_extract_limit(archive: &Path, tree: &Path, skip: &[&str]) -> Result<()> {
+    let mut limit = ExtractLimit::for_inputs([archive])?;
+    let entries = WalkDir::new(tree).into_iter().filter_entry(|entry| {
+        entry.depth() != 1
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| skip.contains(&name))
+    });
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            limit.take(entry.metadata()?.len())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn untar(
@@ -4639,7 +4671,9 @@ fn un_dmg_detaching_with(
     dest: &Path,
     pr: Option<&dyn SingleReport>,
     use_diskutil: bool,
-    skip_absolute_links: bool,
+    // Unpacking a tool: the size limit applies, and the links out of the image
+    // that its window shows, such as `Applications`, stay behind.
+    tool_archive: bool,
 ) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
@@ -4676,7 +4710,13 @@ fn un_dmg_detaching_with(
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest, pr, skip_absolute_links);
+        let copy_result = if tool_archive {
+            // Before anything is copied out of the image.
+            ensure_tree_within_extract_limit(archive, tmp.path(), DMG_VOLUME_METADATA)
+                .and_then(|()| copy_dmg_volume(tmp.path(), dest, pr, true))
+        } else {
+            copy_dmg_volume(tmp.path(), dest, pr, false)
+        };
         let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)

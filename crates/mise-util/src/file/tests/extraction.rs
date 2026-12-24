@@ -1761,3 +1761,86 @@ fn test_extract_archive_refuses_macos_packages_it_cannot_unpack() {
     }
     assert!(!dest.exists());
 }
+
+#[test]
+fn test_tree_extract_limit_counts_files_outside_the_skipped_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.dmg");
+    fs::write(&archive, b"x").unwrap();
+    let tree = dir.path().join("volume");
+    fs::create_dir_all(tree.join(".Trashes")).unwrap();
+    // One byte over `EXTRACT_MIN_LIMIT` in tests.
+    let big = vec![0; 256 * 1024 + 1];
+    fs::write(tree.join(".Trashes").join("big"), &big).unwrap();
+    ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap();
+    fs::write(tree.join("tool"), &big).unwrap();
+    let err = ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
+}
+
+/// A package holding one file, `Payload/tool`, built with `pkgbuild`.
+#[cfg(target_os = "macos")]
+fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("tool"), "tool").unwrap();
+    let epoch = std::time::UNIX_EPOCH;
+    set_times(&root.join("tool"), Some(epoch), Some(epoch)).unwrap();
+    let pkg = dir.join("tool.pkg");
+    let status = std::process::Command::new("pkgbuild")
+        .args([
+            "--quiet",
+            "--identifier",
+            "dev.jdx.mise.test",
+            "--version",
+            "1",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg(&pkg)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    pkg
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_test_pkg(pkg: &Path, dest: &Path, preserve_mtime: bool) {
+    let opts = ExtractOptions {
+        preserve_mtime,
+        ..Default::default()
+    };
+    extract_archive(pkg, dest, ExtractionFormat::Pkg, &opts).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("Payload").join("tool")).unwrap(),
+        "tool"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_into_a_missing_or_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    unpack_test_pkg(&pkg, &dir.path().join("missing"), true);
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    unpack_test_pkg(&pkg, &empty, true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_over_files_and_resets_their_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    let dest = dir.path().join("populated");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("kept"), "kept").unwrap();
+    unpack_test_pkg(&pkg, &dest, false);
+    assert_eq!(fs::read_to_string(dest.join("kept")).unwrap(), "kept");
+    let modified = fs::metadata(dest.join("Payload").join("tool"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(modified > std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+}

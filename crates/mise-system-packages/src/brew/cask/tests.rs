@@ -4446,6 +4446,7 @@ fn does_not_sniff_named_archives_as_dmg() -> Result<()> {
     std::fs::write(&archive, contents)?;
 
     assert!(!is_dmg_archive(&archive, "archive.zip")?);
+    assert!(is_dmg_archive(&archive, "Installer.DMG")?);
     assert_eq!(
         ExtractionFormat::detect(&archive, "archive.zip")?,
         ExtractionFormat::Zip

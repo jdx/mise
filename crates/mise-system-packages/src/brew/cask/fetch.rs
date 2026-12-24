@@ -684,7 +684,7 @@ pub(super) async fn fetch_cask_rb(cask: &Cask, pr: Option<&dyn SingleReport>) ->
 }
 
 pub(super) fn is_dmg_archive(archive: &Path, filename: &str) -> Result<bool> {
-    if filename.ends_with(".dmg") {
+    if filename.to_ascii_lowercase().ends_with(".dmg") {
         return Ok(true);
     }
     if ExtractionFormat::from_file_name(filename) != ExtractionFormat::Raw {

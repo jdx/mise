@@ -48,7 +48,7 @@ dev tools to use.
 - `tools.<github:…>.platforms.<key>.rename_exe` (`string | table`): rename the extracted executable: a name, or a table of glob = new name.
 - `tools.<github:…>.platforms.<key>.rename_exe.<key>` (`string`): new name for the executables matching this glob.
 - `tools.<github:…>.platforms.<key>.bin_path` (`string`): directory inside the install that contains binaries (tera templated).
-- `tools.<github:…>.platforms.<key>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<github:…>.platforms.<key>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<github:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
 - `tools.<github:…>.platforms.<key>.url` (`string`): direct download url for this platform, tera templated; skips release asset selection.
 - `tools.<github:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<github:…>.platforms`.
@@ -60,7 +60,7 @@ dev tools to use.
 - `tools.<github:…>.matching_regex` (`string`): regex an asset name must match, applied before platform autodetection.
 - `tools.<github:…>.no_app` (`boolean | string | integer`): penalize macos .app bundle assets during autodetection. Choices: `0`, `1`.
 - `tools.<github:…>.filter_bins` (`string | string[]`): only expose these binaries on PATH.
-- `tools.<github:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<github:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<github:…>.checksum` (`string`): expected artifact digest as algo:hash (sha256, sha512, sha1, md5, blake3).
 - `tools.<github:…>.size` (`integer | string`): expected artifact size in bytes.
 - `tools.<github:…>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
@@ -85,7 +85,7 @@ dev tools to use.
 - `tools.<gitlab:…>.matching_regex` (`string`): regex an asset name must match, applied before platform autodetection.
 - `tools.<gitlab:…>.no_app` (`boolean | string | integer`): penalize macos .app bundle assets during autodetection. Choices: `0`, `1`.
 - `tools.<gitlab:…>.filter_bins` (`string | string[]`): only expose these binaries on PATH.
-- `tools.<gitlab:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<gitlab:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<gitlab:…>.checksum` (`string`): expected artifact digest as algo:hash (sha256, sha512, sha1, md5, blake3).
 - `tools.<gitlab:…>.size` (`integer | string`): expected artifact size in bytes.
 - `tools.<gitlab:…>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
@@ -106,7 +106,7 @@ dev tools to use.
 - `tools.<forgejo:…>.matching_regex` (`string`): regex an asset name must match, applied before platform autodetection.
 - `tools.<forgejo:…>.no_app` (`boolean | string | integer`): penalize macos .app bundle assets during autodetection. Choices: `0`, `1`.
 - `tools.<forgejo:…>.filter_bins` (`string | string[]`): only expose these binaries on PATH.
-- `tools.<forgejo:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<forgejo:…>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<forgejo:…>.checksum` (`string`): expected artifact digest as algo:hash (sha256, sha512, sha1, md5, blake3).
 - `tools.<forgejo:…>.size` (`integer | string`): expected artifact size in bytes.
 - `tools.<forgejo:…>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
@@ -127,7 +127,7 @@ dev tools to use.
 - `tools.<http:…>.platforms.<key>.checksum` (`string`): expected artifact digest as algo:hash.
 - `tools.<http:…>.platforms.<key>.checksum_url` (`string`): checksum file or manifest url, used by mise lock without downloading.
 - `tools.<http:…>.platforms.<key>.size` (`integer | string`): expected artifact size in bytes.
-- `tools.<http:…>.platforms.<key>.format` (`string`): force the archive format instead of detecting it from the url. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<http:…>.platforms.<key>.format` (`string`): force the archive format instead of detecting it from the url. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<http:…>.platforms.<key>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
 - `tools.<http:…>.platforms.<key>.bin` (`string`): name for a downloaded raw or compressed single binary (ignored for archives).
 - `tools.<http:…>.platforms.<key>.rename_exe` (`string | table`): rename the extracted executable: a name, or a table of glob = new name.
@@ -146,7 +146,7 @@ dev tools to use.
 - `tools.<http:…>.headers_forward` (`table`): hosts each header in headers may follow a redirect to; exact hosts or *.suffix, and a header with no entry is never forwarded.
 - `tools.<http:…>.headers_forward.<key>` (`string | string[]`): hosts this header may follow a redirect to: exact hosts or *.suffix.
 - `tools.<http:…>.size` (`integer | string`): expected artifact size in bytes.
-- `tools.<http:…>.format` (`string`): force the archive format instead of detecting it from the url. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<http:…>.format` (`string`): force the archive format instead of detecting it from the url. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<http:…>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
 - `tools.<http:…>.bin` (`string`): name for a downloaded raw or compressed single binary (ignored for archives).
 - `tools.<http:…>.rename_exe` (`string | table`): rename the extracted executable: a name, or a table of glob = new name.
@@ -168,7 +168,7 @@ dev tools to use.
 - `tools.<s3:…>.platforms.<key>.url` (`string`): s3://bucket/key object url, tera templated; required for each platform.
 - `tools.<s3:…>.platforms.<key>.checksum` (`string`): expected artifact digest as algo:hash.
 - `tools.<s3:…>.platforms.<key>.size` (`integer | string`): expected artifact size in bytes.
-- `tools.<s3:…>.platforms.<key>.format` (`string`): force the archive format when the object key has no usable extension. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<s3:…>.platforms.<key>.format` (`string`): force the archive format when the object key has no usable extension. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<s3:…>.platforms.<key>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
 - `tools.<s3:…>.platforms.<key>.bin` (`string`): executable name (or safe relative path) to install the downloaded binary as.
 - `tools.<s3:…>.platforms.<key>.rename_exe` (`string | table`): rename the extracted executable: a name, or a table of glob = new name.
@@ -186,7 +186,7 @@ dev tools to use.
 - `tools.<s3:…>.url` (`string`): s3://bucket/key object url, tera templated; required for each platform.
 - `tools.<s3:…>.checksum` (`string`): expected artifact digest as algo:hash.
 - `tools.<s3:…>.size` (`integer | string`): expected artifact size in bytes.
-- `tools.<s3:…>.format` (`string`): force the archive format when the object key has no usable extension. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"raw"`.
+- `tools.<s3:…>.format` (`string`): force the archive format when the object key has no usable extension. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<s3:…>.strip_components` (`integer | string`): leading directory components to strip on extract (auto 1 for single-root archives).
 - `tools.<s3:…>.bin` (`string`): executable name (or safe relative path) to install the downloaded binary as.
 - `tools.<s3:…>.rename_exe` (`string | table`): rename the extracted executable: a name, or a table of glob = new name.
