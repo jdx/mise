@@ -13,6 +13,7 @@ use eyre::{Result, WrapErr, bail};
 use jiff::Timestamp;
 
 use super::{Config, DepsCommand, DepsEngine, bump};
+use crate::deps::DepsProviderConfig;
 
 #[derive(Debug)]
 pub(in crate::cli) struct Provider {
@@ -39,13 +40,12 @@ enum Action {
     },
 }
 
-pub(super) async fn discover(
-    config: &std::sync::Arc<Config>,
-    cwd: &Path,
+/// The project's `[deps.<name>.upgrade]` providers as its config declares them.
+fn definitions(
+    config: &Config,
+    root: &Path,
     only: Option<&str>,
-    cutoff: Option<Timestamp>,
-) -> Result<Vec<Provider>> {
-    let root = dunce::canonicalize(cwd)?;
+) -> Result<BTreeMap<String, DepsProviderConfig>> {
     let mut definitions = BTreeMap::new();
     let mut disabled = BTreeSet::new();
     for file in config.config_files.values() {
@@ -71,6 +71,34 @@ pub(super) async fn discover(
     definitions.retain(|name, decl| {
         decl.upgrade.is_some() && !disabled.contains(name) && only.is_none_or(|id| id == name)
     });
+    Ok(definitions)
+}
+
+/// Each of the project's providers by name: the files it declares, before
+/// templates in them are expanded, and whether it plans its updates. For when
+/// [`discover`] fails: it does not look at what is wrong with one.
+pub(super) fn declared(config: &Config, root: &Path) -> Result<Vec<(String, Vec<String>, bool)>> {
+    Ok(definitions(config, root, None)?
+        .into_iter()
+        .filter_map(|(name, provider)| {
+            let upgrade = provider.upgrade?;
+            let plans = !matches!(upgrade, DepsUpgradeDecl::Run { .. });
+            let (DepsUpgradeDecl::Run { files, .. }
+            | DepsUpgradeDecl::Plugin { files, .. }
+            | DepsUpgradeDecl::Scripts { files, .. }) = upgrade;
+            Some((name, files, plans))
+        })
+        .collect())
+}
+
+pub(super) async fn discover(
+    config: &std::sync::Arc<Config>,
+    cwd: &Path,
+    only: Option<&str>,
+    cutoff: Option<Timestamp>,
+) -> Result<Vec<Provider>> {
+    let root = dunce::canonicalize(cwd)?;
+    let definitions = definitions(config, &root, only)?;
     let mut providers = Vec::new();
     if definitions.is_empty() {
         return Ok(providers);

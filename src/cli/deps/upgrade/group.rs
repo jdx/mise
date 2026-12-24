@@ -88,7 +88,31 @@ pub(in crate::cli) struct Found {
 /// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
-    let custom = custom::discover(&config, root, None, None).await?;
+    // Each of the project's own providers: its name, its files, and whether it
+    // plans its updates.
+    let custom: Vec<(String, Vec<PathBuf>, bool)> =
+        match custom::discover(&config, root, None, None).await {
+            Ok(custom) => custom
+                .iter()
+                .map(|provider| {
+                    let plans = provider.refresh().is_none();
+                    (provider.name().to_string(), provider.files.clone(), plans)
+                })
+                .collect(),
+            // One that is set up wrong still gets its group, which reports the
+            // error and leaves the other groups to run.
+            Err(err) => {
+                debug!("reading the project's upgrade providers one by one: {err:#}");
+                let root = dunce::canonicalize(root)?;
+                custom::declared(&config, &root)?
+                    .into_iter()
+                    .map(|(name, files, plans)| {
+                        let files = files.iter().map(|file| root.join(file)).collect();
+                        (name, files, plans)
+                    })
+                    .collect()
+            }
+        };
     let mut found = vec![];
     for (provider, manifest, lockfiles) in super::BUILT_IN {
         let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
@@ -97,7 +121,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         };
         // A project's own provider for the lockfile updates it instead.
         let lockfile = dunce::canonicalize(root.join(lockfile))?;
-        let owned = custom.iter().flat_map(|provider| &provider.files);
+        let owned = custom.iter().flat_map(|(_, files, _)| files);
         if owned
             .into_iter()
             .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
@@ -111,13 +135,10 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         });
     }
     // One with a `run` command does as it likes; a `plan` command is told both.
-    found.extend(custom.iter().map(|provider| {
-        let plans = provider.refresh().is_none();
-        Found {
-            provider: provider.name().to_string(),
-            bump: plans,
-            release_age: plans,
-        }
+    found.extend(custom.into_iter().map(|(provider, _, plans)| Found {
+        provider,
+        bump: plans,
+        release_age: plans,
     }));
     found.extend(ci::found(root).await?.into_iter().map(|provider| Found {
         provider: provider.to_string(),

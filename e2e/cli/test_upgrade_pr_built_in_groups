@@ -112,6 +112,19 @@ mise/upgrade-foo-bar-$(short foo__bar) *
 mise/upgrade-mix-$(short mix) *"
 mv mise.toml.bak mise.toml
 
+# One that is set up wrong fails by itself, and the others are still updated.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+TOML
+assert "${plan/--pr/--pr --group tools}" "mise/upgrade-tools dummy"
+assert_contains "mise upgrade --pr --dry-run || true" "mise/upgrade-mix (group mix, in .)"
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "missing.lock"
+mv mise.toml.bak mise.toml
+
 # It waits 7 days, and an action that names a tag stays on a tag.
 cat >bin/arbitre <<'SH'
 #!/bin/sh
