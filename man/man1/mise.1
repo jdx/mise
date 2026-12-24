@@ -7614,7 +7614,7 @@ replaces an existing file. Define the task and review the triggers before
 committing the workflow.
 
 With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-pr` every Monday
-and on manual dispatch. That opens pull requests for the project's tools, each
+and on manual dispatch, through jdx/mise\-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and \-\-daily\-group runs some
 groups on the other days too. With \-\-task, for a mise.toml without groups,

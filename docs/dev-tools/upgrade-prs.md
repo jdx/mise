@@ -118,10 +118,10 @@ updated. The generator says so. To have both:
    mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
    ```
 
-A GitHub App's installation token expires after an hour, so it cannot be stored
-this way: a workflow that publishes as an App has to create one on each run, as
-[`actions/create-github-app-token`](https://github.com/actions/create-github-app-token)
-does.
+To publish as a GitHub App instead, edit the workflow: set `app_client_id`,
+`app_private_key` and `update_workflows: true` in place of `token`, as the
+[action's README](https://github.com/jdx/mise-action#readme) shows. The app's own
+token expires after an hour, so it cannot be stored as a secret.
 
 [Upgrade pull requests](/dev-tools/mise-lock.html#upgrade-pull-requests)
 covers what the command commits, how it treats your commits, and the

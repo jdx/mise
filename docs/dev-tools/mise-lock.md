@@ -396,10 +396,8 @@ verification on that checkout. If a task moves Git HEAD, mise stops and leaves
 the changed checkout for you to inspect.
 
 To run it every week, generate a workflow. Add `--deps` to the generator
-command to include project dependencies too. This also disables credential
-persistence in `actions/checkout`. On github.com, mise authenticates the
-push with its Git credential helper. On GitHub Enterprise Server, configure
-Git authentication separately.
+command to include project dependencies too. The task's name cannot have
+whitespace in it; one that does needs an alias.
 
 ```sh
 mise generate github-action --upgrade-pr --task test --write
@@ -450,39 +448,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name. Whoever opens a
-      # pull request picks its base, whose mise.toml runs here with the
-      # publishing token, so only the default branch is accepted.
-      - id: rebase
-        if: github.event_name == 'issue_comment'
-        run: |
-          set -o pipefail
-          base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
-              .base.ref == .base.repo.default_branch) | .base.ref') || {
-            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
-            exit 1
-          }
-          echo "base=$base" >>"$GITHUB_OUTPUT"
-        env:
-          TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number }}
-          BRANCH: 'mise/upgrade'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Checks out the repository, installs mise and runs `mise upgrade --pr`.
+      # Later releases of the action come with v5, without generating this again.
+      - uses: jdx/mise-action/upgrade@v5
         with:
-          ref: ${{ steps.rebase.outputs.base }}
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
-      - run: |
-          if [ -n "$REBASE" ]; then
-            set -- --pr-rebase "$REBASE"
-          fi
-          exec mise upgrade --bump --pr --pr-verify test "$@"
-        env:
-          MISE_EXPERIMENTAL: 1
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBASE: ${{ github.event.issue.number }}
+          args: '--bump --pr-verify test'
 ```
+
+[`jdx/mise-action/upgrade`](https://github.com/jdx/mise-action#readme) does the
+work, so fixes to it reach the workflow without generating it again. It is not
+available on GitHub Enterprise Server: there, run `mise upgrade --pr` in a
+workflow of your own.
 
 The repository must allow GitHub Actions to create pull requests (Settings →
 Actions → General → Workflow permissions). GitHub does not start workflows for
@@ -499,11 +475,10 @@ secret, and name it with `--token-secret`:
 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 ```
 
-The workflow then passes that secret to mise as `GITHUB_TOKEN`, and checks out
-with `persist-credentials: false`, so the push uses the secret rather than the
-workflow's own token. Without `--task`, the workflow's own token can only read:
-it logs `gh` in, which is where arbitre and `gh-actions-lock` find a token, as
-mise keeps the secret from the tools it runs.
+The action then publishes with that secret, and the workflow's own token can
+only read. mise keeps the secret from the tools it runs, so the action gives them
+the read-only token, through `gh`, for arbitre and `gh-actions-lock` to ask
+GitHub about releases.
 
 #### Rebasing a pull request {#rebasing-upgrade-pull-requests}
 
@@ -516,13 +491,13 @@ mise comments on each pull request `mise upgrade --pr` opens with a box:
 Ticking it edits the comment, which starts the generated workflow within
 seconds, also while the pull request has merge conflicts. The workflow runs
 only for a box someone ticked (not a bot), in a comment by whoever opened the
-pull request, which only they and people with write access can edit. It checks
-out the pull request's base branch, not the pull request, and runs
+pull request, which only they and people with write access can edit. The action
+checks out the pull request's base branch, not the pull request, and runs
 `mise upgrade --pr --pr-rebase <number>` with the pull request's number.
 
 The pull request has to target the repository's default branch. The run installs
 the tools of the base branch's `mise.toml` in a job that holds the publishing
-token, and whoever opens a pull request picks its base, so the workflow fails
+token, and whoever opens a pull request picks its base, so the action fails
 for any other base.
 
 Before it plans anything, mise checks that the pull request is open, on a
@@ -729,9 +704,9 @@ Each group takes these keys:
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git
 credentials the checkout has. Run groups only for trusted projects, in a
-dedicated checkout that holds no write credential: in GitHub Actions, check out
-with `persist-credentials: false`, and mise authenticates its own push to
-github.com.
+dedicated checkout that holds no write credential. The generated workflow does
+that: its action checks out with `persist-credentials: false`, and mise
+authenticates its own push to github.com.
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has
@@ -745,7 +720,7 @@ declare groups.
 `mise upgrade --pr` every Monday, with no `--bump`, `--deps` or `--task`, since
 the groups set those. `--daily-group` (repeatable)
 runs the groups it matches on the other days too, for groups that should not
-wait a week:
+wait a week. It takes a glob, but not one with a comma, such as `cargo-{a,b}`:
 
 ```sh
 mise generate github-action --upgrade-pr --daily-group 'cargo-aube' --token-secret UPGRADE_TOKEN --write
