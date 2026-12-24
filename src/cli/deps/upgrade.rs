@@ -405,14 +405,18 @@ impl ProjectLock {
         Ok(())
     }
 
-    /// Whether Cargo accepts the current Cargo.lock for the manifests as they
-    /// are. It is asked before the update, and `--locked` keeps it from writing.
-    fn cargo_lock_fits(
+    /// The current Cargo.lock, if Cargo accepts it for the manifests as they are.
+    /// It is asked before the update, and `--locked` keeps it from writing.
+    ///
+    /// The answer is only about these contents: compare them with the lockfile
+    /// to keep, as something else can write the file meanwhile.
+    fn accepted_cargo_lock(
         &self,
         cmd: &DepsCommand,
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
-    ) -> bool {
+    ) -> Result<Option<String>> {
+        let contents = std::fs::read_to_string(&self.lockfile)?;
         let root = self.manifest.parent().expect("absolute manifest path");
         let args = ["update", "--workspace", "--locked"];
         // The user's config can send Cargo to another lockfile. The path is
@@ -421,20 +425,14 @@ impl ProjectLock {
         cmd.env
             .insert("CARGO_RESOLVER_LOCKFILE_PATH".into(), "Cargo.lock".into());
         match probe(&cmd, env, remove, root, &args) {
-            Ok(output) => {
-                if !output.status.success() {
-                    debug!(
-                        "Cargo.lock does not fit its manifests: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
-                output.status.success()
-            }
-            Err(err) => {
-                debug!("{err:#}");
-                false
-            }
+            Ok(output) if output.status.success() => return Ok(Some(contents)),
+            Ok(output) => debug!(
+                "Cargo.lock does not fit its manifests: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(err) => debug!("{err:#}"),
         }
+        Ok(None)
     }
 
     // A workspace member may still have a standalone lockfile. Running the
@@ -1168,15 +1166,17 @@ pub(in crate::cli) async fn run_updates(
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {
-            let fits = lock.cargo_lock_fits(&cmd, &env, &remove);
-            let contents = lock.update_cargo(&cmd, cutoff, fits, execute).await?;
+            let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
+            let contents = lock.update_cargo(&cmd, cutoff, accepted, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
         } else if lock.provider == "cargo" {
-            let fits = lock.cargo_lock_fits(&cmd, &env, &remove);
+            let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            if fits && cargo_lock::only_repoints(&original, &updated) {
+            if accepted.as_ref() == Some(&original)
+                && cargo_lock::only_repoints(&original, &updated)
+            {
                 // Leave a lockfile that something else wrote meanwhile alone.
                 lock.check_files()?;
                 if std::fs::read_to_string(&lock.lockfile)? == updated {

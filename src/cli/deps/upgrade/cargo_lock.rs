@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// there before can be needed, so it counts as an update. The project's own
 /// crates have no source and are compared whole: their requirements can have
 /// changed. What the lockfile does not show, such as the features they ask of a
-/// dependency, is for `ProjectLock::cargo_lock_fits` to check.
+/// dependency, is for `ProjectLock::accepted_cargo_lock` to check.
 pub(super) fn only_repoints(before: &str, after: &str) -> bool {
     let (Ok(mut before), Ok(mut after)) =
         (before.parse::<toml::Table>(), after.parse::<toml::Table>())
