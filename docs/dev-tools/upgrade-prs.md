@@ -198,11 +198,16 @@ workflow's built-in `GITHUB_TOKEN`, and `GITHUB_TOKEN` cannot push changes to
 GitHub Actions workflows), publish with a fine-grained personal access token or
 a GitHub App.
 
-Grant the token these repository permissions:
+Grant the publishing token (the token passed to mise as `GITHUB_TOKEN`) these
+permissions:
 
 - `contents: write` to push update branches
 - `pull-requests: write` to open, update, comment on, and close pull requests
 - `workflows: write` if any group updates files under `.github/workflows/`
+- `packages: read` if a Docker group checks release ages for `ghcr.io` images
+  (mise reads package creation dates with the token it runs with; adding
+  `packages: read` to the workflow job's `permissions` only applies when mise
+  uses the workflow's own `GITHUB_TOKEN`)
 
 ### Fine-grained personal access token
 
@@ -232,6 +237,7 @@ and pass its output to `mise upgrade --pr`:
     permission-contents: write
     permission-pull-requests: write
     permission-workflows: write
+    # Add permission-packages: read if a Docker group checks ghcr.io release ages.
 - run: |
     if [ -n "$REBASE" ]; then
       set -- --pr-rebase "$REBASE"
@@ -252,15 +258,17 @@ Git pushes with its own credentials and falls back to that token on
 `origin` must point to that same repository. Any host other than `github.com`
 is treated as GitHub Enterprise Server and needs git credentials of its own.
 
-Because mise removes GitHub token variables from the environment of package
-managers and verification tasks, tools that still need read-only GitHub access
-during planning or updating need a separate read-only credential:
+When updating project dependencies or running `[upgrade_prs]` or built-in
+groups, mise removes GitHub token variables from the environment of package
+managers and verification tasks (tool-only single-PR runs with `--pr-verify`
+keep the environment's tokens). Child tools that still need read-only GitHub
+access during planning or updating need a separate read-only credential:
 
 - If your repository tracks `.github/workflows/actions.lock`, sign `gh` in with
   the workflow's read-only <code v-pre>${{ github.token }}</code> before running
   `mise upgrade --pr` so `gh-actions-lock` can read action metadata.
-- If a Docker group checks release ages for `ghcr.io` images, grant the job
-  `packages: read` or supply a token with package read access.
+- For private package registries, supply a separate read-only credential that
+  is not one of the stripped GitHub token variables.
 
 ## Split updates into groups {#split-updates-into-groups}
 
@@ -695,7 +703,11 @@ runs `mise upgrade --pr --pr-rebase <number>`.
 
 The pull request must target the repository's default branch. Because the job
 installs tools from the base branch's `mise.toml` while holding the publishing
-token, the workflow rejects any other base branch.
+token, the workflow rejects any other base branch. The default generated
+workflow also checks that the head branch starts with `mise/upgrade-` (or your
+configured `branch_prefix`), so a single-PR pull request on `mise/upgrade`
+requires the `--task` workflow (which matches `mise/upgrade` exactly) or a
+local rerun with the original flags (or `--pr-rebase`).
 
 Before planning anything, mise verifies that the pull request is open, on a
 branch of this repository, opened by mise, with the box ticked in a comment by
@@ -773,8 +785,10 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 
 - Package managers and `verify` tasks execute project and dependency code on
   the runner.
-- mise strips GitHub token environment variables from package managers and
-  `verify` tasks, and disables Git hooks while publishing.
+- mise strips GitHub token environment variables from package managers and from
+  verification tasks when updating project dependencies or running groups
+  (tool-only single-PR runs with `--pr-verify` keep the environment's tokens).
+- When updating project dependencies, mise disables Git hooks while publishing.
 - Check out with `persist-credentials: false` in GitHub Actions (which the
   generated workflow sets automatically) so resolvers and verification tasks
   cannot read a persisted checkout credential.
