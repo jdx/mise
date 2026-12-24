@@ -40,11 +40,11 @@ write_flake path:./dep
 git init -q
 git add .
 assert_fail_contains "mise nix eval" "flake.lock is missing"
-assert_fail_contains "mise nix eval" "jdix lock $PWD"
+assert_fail_contains "mise nix eval" "jdix lock $(pwd -P)"
 cat >flake.lock <<'JSON'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"dep":"dep"}},"dep":{"original":{"type":"path","path":"./dep"},"locked":{"type":"path","path":"./dep"},"parent":[]}}}
 JSON
-assert_fail_contains "mise nix eval" "git -C $PWD add flake.lock"
+assert_fail_contains "mise nix eval" "git -C $(pwd -P) add flake.lock"
 git add flake.lock
 assert_contains "mise nix eval" "locked"
 assert_fail_contains "mise nix eval '.#typo'" "cannot evaluate the flake in"
