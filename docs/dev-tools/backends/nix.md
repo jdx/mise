@@ -161,7 +161,10 @@ home and no network. On macOS the command does not see your checkout. With
 and its changes are discarded. Use `mise exec --flake` for everyday work in the
 project.
 
-mise downloads what the signed cache has and builds the rest in a sandbox. Set
+mise downloads what the signed cache has and builds the rest in a sandbox.
+These builds have no network access, with one exception: dependencies that mise
+cannot download itself, such as npm packages, are downloaded by their own
+builder and checked against their pinned hash. Set
 [`nix.local_builds`](/configuration/settings.html#nix.local_builds) to `false`,
 or pass `--no-build`, to fail instead of building.
 
