@@ -969,9 +969,10 @@ pub fn render_init(
 
 /// The value of a templated image is known only once the daemon starts, so a step
 /// ahead of the ones that use it stops the start unless it is one line of the
-/// characters of a reference. The value is rendered as text into the command, so it
-/// reaches the check through a quoted here-document, where a quote in it is only a
-/// character. The message has no doubled braces, which would be rendered too.
+/// characters of a reference. pitchfork has no `quote` filter, so it leaves the
+/// command to `mise x`, whose filter quotes the rendered value: whatever it holds,
+/// the check reads it as one word. The message has no doubled braces, which would
+/// be rendered too.
 fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
     let image = vars.get("image")?;
     if !IMAGE_TEMPLATE.is_match(image) || !steps.iter().any(|step| IMAGE_VARIABLE.is_match(step)) {
@@ -980,7 +981,7 @@ fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<Stri
     // REFERENCE, for awk, where a `/` ends the pattern.
     let reference = REFERENCE.as_str().replace('/', r"\/");
     Some(format!(
-        "awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' <<'MISE_IMAGE_END' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}\n{image}\nMISE_IMAGE_END\ntrue"
+        "{{ printf '%s\\n' {{% filter quote %}}{image}{{% endfilter %}} | awk 'NR > 1 || !/{reference}/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to characters a shell would read as syntax' >&2; exit 1; }}; }}"
     ))
 }
 
@@ -1628,10 +1629,15 @@ mod tests {
     fn the_guard_stops_a_rendered_image_a_shell_would_read_as_syntax() {
         let vars = IndexMap::from([("image".to_string(), "{{ vars.image }}".to_string())]);
         let guard = image_guard(&["echo {{ image }}".to_string()], &vars).unwrap();
-        let passes = |value: &str| {
+        // Render it as `mise x` does at start, and run what comes out.
+        let mut tera = mise_util::tera::get_tera(None);
+        let mut passes = |value: &str| {
+            let mut ctx = tera::Context::new();
+            ctx.insert("vars", &IndexMap::from([("image", value)]));
+            let script = mise_util::tera::render_str(&mut tera, &guard, &ctx).unwrap();
             std::process::Command::new("sh")
                 .arg("-c")
-                .arg(guard.replace("{{ vars.image }}", value))
+                .arg(script)
                 .stderr(std::process::Stdio::null())
                 .status()
                 .unwrap()
@@ -1641,7 +1647,7 @@ mod tests {
         assert!(passes("[::1]:5000/team/db:3"));
         assert!(!passes("db:1'; exit 0; '"));
         assert!(!passes("db 1"));
-        assert!(!passes("db:1\nexit 0"));
+        assert!(!passes("db:1\nMISE_IMAGE_END\nexit 0"));
         assert!(!passes("$(exit 0)"));
     }
 
@@ -1678,7 +1684,9 @@ mod tests {
         } else {
             render_init("db", &mut steps, &vars).unwrap();
             assert!(
-                steps[0].contains("\n{{ vars.registry }}/db:{{ vars.tag }}\n"),
+                steps[0].contains(
+                    "{% filter quote %}{{ vars.registry }}/db:{{ vars.tag }}{% endfilter %}"
+                ),
                 "{}",
                 steps[0]
             );

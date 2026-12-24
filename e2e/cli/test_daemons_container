@@ -234,7 +234,7 @@ mise daemons stop shared
 # A value that init would run as a command stops the start instead.
 cat >mise.local.toml <<'TOML'
 [vars]
-shared_image = "example/shared:1'; touch $FAKE_RUNTIME_DIR/injected; '"
+shared_image = "example/shared:1'\nMISE_IMAGE_END\ntouch $FAKE_RUNTIME_DIR/injected; '"
 [daemons.shared]
 image = "{{ vars.shared_image }}"
 port = 36500
