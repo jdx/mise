@@ -123,7 +123,7 @@ impl DepsInstall {
         }
         let mut ts = match &monorepo_union {
             Some(union) => {
-                let mut ts: Toolset = union.tool_request_set.clone().into();
+                let mut ts: Toolset = union.installs(&install_config).into();
                 ts.resolve(&install_config).await?;
                 ts
             }

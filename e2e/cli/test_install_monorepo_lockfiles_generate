@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+
+export MISE_LOCKFILE_MODE=generate
+# shellcheck source=e2e/cli/test_install_monorepo_lockfiles
+source "${TEST_ROOT}/cli/test_install_monorepo_lockfiles"

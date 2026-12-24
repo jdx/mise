@@ -367,6 +367,7 @@ impl BackendsSwitch {
             check: false,
             verify: false,
             lockfiles: None,
+            every_project: false,
         }
     }
 

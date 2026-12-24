@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+
+# `mise install --monorepo` writes the lockfile of every project that keeps its own, as
+# `mise install` in that project does. That includes projects that ask for the same tool,
+# which is installed once. test_install_monorepo_lockfiles_generate runs this in the default
+# `lockfile_mode`.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+lockfile = false
+
+[settings]
+lockfile = true
+
+[tool_alias]
+kit = "one:kit"
+TOML
+cp mise.toml ../root.toml
+
+same_request() {
+  printf '[tools]\nkit = "%s"\n' "$1" | tee packages/a/mise.toml >packages/b/mise.toml
+}
+remove_lockfiles() {
+  rm -f mise.lock packages/*/mise.lock
+}
+reset() {
+  reset_installs
+  remove_lockfiles
+}
+assert_lockfiles() {
+  for project in "$@"; do
+    assert "cat $project/mise.lock" "$(cat "../expected/$project/mise.lock")"
+  done
+}
+# where to run `mise install --monorepo`
+dirs=(.)
+# The lockfiles of these projects are those that `mise install` in each of them writes, whether
+# or not the tools are installed already.
+assert_same_as_plain() {
+  reset
+  rm -rf ../expected
+  for project in "$@"; do
+    assert_succeed "cd $project && mise install"
+    mkdir -p "../expected/$project"
+    cp "$project/mise.lock" "../expected/$project/"
+  done
+  for dir in "${dirs[@]}"; do
+    reset
+    assert_succeed "cd $dir && mise install --monorepo"
+    assert_lockfiles "$@"
+    remove_lockfiles
+    assert_contains "cd $dir && mise install --monorepo 2>&1" "all tools are installed"
+    assert_lockfiles "$@"
+  done
+}
+installed="find $MISE_DATA_DIR/installs -path '*/bin/kit' -exec tail -n 1 {} + | grep -o 'echo .*' | sort"
+
+echo "=== projects with the same request ==="
+same_request 1.0.0
+dirs=(. packages/b)
+assert_same_as_plain packages/a packages/b
+dirs=(.)
+assert_contains "cat packages/b/mise.lock" 'version = "1.0.0"'
+assert_fail "test -e mise.lock"
+
+echo "=== the tool is installed once ==="
+for args in "" kit --force; do
+  reset
+  assert_succeed "mise install --monorepo $args >$HOME/output 2>&1"
+  assert "grep -c '✓ kit@1.0.0' $HOME/output" "1"
+  assert_lockfiles packages/a packages/b
+  # nor is it installed again for a project whose lockfile is missing
+  rm packages/b/mise.lock
+  assert_not_contains "mise install --monorepo 2>&1" "✓ kit"
+  assert_lockfiles packages/a packages/b
+done
+reset
+assert "mise install --monorepo --dry-run 2>&1 | grep -c 'kit@1.0.0'" "1"
+assert_fail "test -e packages/a/mise.lock"
+
+echo "=== the root's own request ==="
+printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
+assert_same_as_plain . packages/a packages/b
+cp ../root.toml mise.toml
+
+echo "=== a tool that only a task of one project needs ==="
+printf '\n[tasks.build]\ntools.kit = "2.0.0"\nrun = "kit"\n' >>packages/b/mise.toml
+assert_same_as_plain packages/a packages/b
+
+echo "=== a project with another backend ==="
+same_request 1.0.0
+printf '\n[tool_alias]\nkit = "two:kit"\n' >>packages/b/mise.toml
+assert_same_as_plain packages/a packages/b
+assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
+assert_contains "cat packages/b/mise.lock" 'backend = "two:kit"'
+
+echo "=== a request for the latest version ==="
+same_request latest
+assert_same_as_plain packages/a packages/b
+assert "$installed" "echo one 2.0.0"
+
+echo "=== one request that the lockfiles pin differently ==="
+reset
+printf '[[tools.kit]]\nversion = "1.0.0"\nbackend = "one:kit"\n' >packages/a/mise.lock
+printf '[[tools.kit]]\nversion = "2.0.0"\nbackend = "one:kit"\n' >packages/b/mise.lock
+assert_succeed "mise install --monorepo"
+assert "$installed" "echo one 1.0.0
+echo one 2.0.0"
+assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+assert "cd packages/b && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
+assert_contains "cat packages/a/mise.lock" 'version = "1.0.0"'
+assert_contains "cat packages/b/mise.lock" 'version = "2.0.0"'
+assert_contains "mise install --monorepo 2>&1" "all tools are installed"
+# or that only one of them pins
+rm packages/b/mise.lock
+for args in "" --force; do
+  reset_installs
+  assert_succeed "mise install --monorepo $args"
+  assert_contains "cat packages/a/mise.lock" 'version = "1.0.0"'
+  assert_contains "cat packages/b/mise.lock" 'version = "2.0.0"'
+done
+
+echo "=== a shared lockfile ==="
+same_request 1.0.0
+sed -i.bak 's/^lockfile = false/lockfile = true/' mise.toml
+reset
+assert_succeed "mise install --monorepo"
+assert "grep -c 'version = \"1.0.0\"' mise.lock" "1"
+assert_fail "test -e packages/a/mise.lock"
+assert_fail "test -e packages/b/mise.lock"
+cp ../root.toml mise.toml

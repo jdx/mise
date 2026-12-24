@@ -576,6 +576,11 @@ pub(crate) struct Lock {
     /// entries they rewrote (`mise backends switch`).
     #[usage(skip)]
     pub lockfiles: Option<BTreeSet<PathBuf>>,
+
+    /// Lock every project of the monorepo, also where each has a lockfile of its own,
+    /// after `mise install --monorepo`.
+    #[usage(skip)]
+    pub every_project: bool,
 }
 
 /// A lockfile's sidecar directories, reported by `--sidecars`
@@ -1201,6 +1206,7 @@ impl Lock {
         config: Arc<Config>,
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
+        every_project: bool,
     ) -> Result<()> {
         // The generation locks block their thread and are held across awaits.
         // Concurrent installs in this process can share a thread, or even a
@@ -1208,9 +1214,12 @@ impl Lock {
         // holds it, from ever releasing it. Serialize them here first, awaiting
         // instead of blocking.
         let _in_process_lock = GENERATE_LOCK.lock().await;
-        Self::after_install(None)
-            .run_with_installed(Some(installed), mode, config.clone(), None)
-            .await?;
+        Self {
+            every_project,
+            ..Self::after_install(None)
+        }
+        .run_with_installed(Some(installed), mode, config.clone(), None)
+        .await?;
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
         for path in crate::config::saved_configs_elsewhere(&config).await? {
@@ -1277,6 +1286,7 @@ impl Lock {
             check: false,
             verify: false,
             lockfiles,
+            every_project: false,
         }
     }
 
@@ -1317,17 +1327,18 @@ impl Lock {
             warn_not_in_lockfile: false,
             ..Default::default()
         };
-        let monorepo_union = if !self.global && config.monorepo_lockfile_root().is_some() {
-            // The plain union lets a sibling's request shadow the monorepo
-            // root's own request for the same short, so lock treated the
-            // root's entry as stale: plain `mise lock` pruned its version and
-            // binding, and `mise lock --upgrade` migrated v0 lockfiles
-            // without it. Lockfile maintenance needs the root-inclusive
-            // variant.
-            Some(config.monorepo_lockfile_union().await?)
-        } else {
-            None
-        };
+        let monorepo_union =
+            if !self.global && (self.every_project || config.monorepo_lockfile_root().is_some()) {
+                // The plain union lets a sibling's request shadow the monorepo
+                // root's own request for the same short, so lock treated the
+                // root's entry as stale: plain `mise lock` pruned its version and
+                // binding, and `mise lock --upgrade` migrated v0 lockfiles
+                // without it. Lockfile maintenance needs the root-inclusive
+                // variant.
+                Some(config.monorepo_lockfile_union().await?)
+            } else {
+                None
+            };
         let effective_config_files = monorepo_union
             .as_ref()
             .map(|monorepo_union| &monorepo_union.config_files)
@@ -3783,6 +3794,18 @@ impl Lock {
             )
             .collect::<Vec<_>>();
         let mut scoped = self.config_paths_in_lock_scope(config, effective_config_files);
+        if self.every_project
+            && let Some(root) = config.monorepo_root()
+        {
+            scoped.extend(
+                effective_config_files
+                    .keys()
+                    .filter(|path| {
+                        !crate::config::is_global_config(path) && path.starts_with(&root)
+                    })
+                    .cloned(),
+            );
+        }
         scoped.extend(
             effective_config_files
                 .keys()
@@ -5047,6 +5070,7 @@ mod tests {
             check: false,
             verify: false,
             lockfiles: None,
+            every_project: false,
             json: false,
         }
     }

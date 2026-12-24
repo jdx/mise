@@ -40,12 +40,14 @@ pub async fn rebuild_shims_and_runtime_symlinks(
 /// [`rebuild_shims_and_runtime_symlinks`] for a command pointed at a shared
 /// install directory (`mise install --system`): runtime links in `targeted_dirs`
 /// are repaired, with sudo if needed, even when nothing new was installed there.
+/// For `mise install --monorepo`, `every_project` has its lockfile updated.
 pub async fn rebuild_shims_and_runtime_symlinks_targeting(
     config: &Arc<Config>,
     ts: &Toolset,
     new_versions: &[ToolVersion],
     targeted_dirs: &[PathBuf],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
+    every_project: bool,
 ) -> Result<()> {
     let changed_install_paths = new_versions
         .iter()
@@ -61,7 +63,7 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
         lockfile_update_mode,
     )
     .await?;
-    generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await
+    generate_lockfiles(config, new_versions, lockfile_update_mode, every_project).await
 }
 
 /// Run complete lockfile generation once the shim farm reflects the change.
@@ -81,6 +83,15 @@ pub async fn generate_lockfiles_after_changes(
     new_versions: &[ToolVersion],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
+    generate_lockfiles(config, new_versions, lockfile_update_mode, false).await
+}
+
+async fn generate_lockfiles(
+    config: &Arc<Config>,
+    new_versions: &[ToolVersion],
+    lockfile_update_mode: lockfile::LockfileUpdateMode,
+    every_project: bool,
+) -> Result<()> {
     if Settings::get().generate_lockfiles()
         && Settings::get().lockfile_enabled()
         && (!Settings::get().locked
@@ -91,6 +102,7 @@ pub async fn generate_lockfiles_after_changes(
             config.clone(),
             new_versions,
             lockfile_update_mode,
+            every_project,
         ))
         .await?;
     } else if Settings::get().generate_lockfiles()

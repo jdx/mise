@@ -11,11 +11,13 @@ use std::sync::Arc;
 
 use eyre::Result;
 
-use super::{MonorepoUnion, load_config_hierarchy, project_tools, same_install};
+use super::{
+    MonorepoUnion, UniqueRequests, load_config_hierarchy, lockfile_of, project_tools, same_install,
+};
 use crate::args::{BackendArg, ProjectTools};
+use crate::config::Config;
 use crate::config::config_file::ConfigFile;
 use crate::config::filenames::load_idiomatic_filenames;
-use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
@@ -105,15 +107,6 @@ pub fn warn_other_backend_used(
          chooses: {reason}. To use both, {remedy}name the tool `{wanted}` in `[tools]` there",
         used = used.stored_full(),
     );
-}
-
-/// The lockfile that the tools of `source` are written to, if one is in use.
-fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
-    if !Settings::get().lockfile_enabled() {
-        return None;
-    }
-    let (path, _) = lockfile::lockfile_path_for_tool_source(config, source)?;
-    (config.lockfile_creation_enabled() || path.exists()).then_some(path)
 }
 
 struct Resolver<'a> {
@@ -206,6 +199,28 @@ impl Candidate {
 }
 
 impl MonorepoUnion {
+    /// The requests with each install once. Projects that ask for the same thing share its
+    /// install, unless their lockfiles pin different versions of it.
+    pub fn installs(&self, config: &Config) -> ToolRequestSet {
+        let mut installs = self.tool_request_set.clone();
+        for requests in installs.tools.values_mut().filter(|r| r.len() > 1) {
+            let mut kept: Vec<(ToolRequest, String)> = vec![];
+            for request in requests.drain(..) {
+                let version = match request.lockfile_resolve(config) {
+                    Ok(Some(locked)) => locked.version,
+                    _ => request.version(),
+                };
+                if !(kept.iter())
+                    .any(|(other, locked)| *locked == version && same_install(other, &request))
+                {
+                    kept.push((request, version));
+                }
+            }
+            requests.extend(kept.into_iter().map(|(request, _)| request));
+        }
+        installs
+    }
+
     /// Whether a project gives a tool another backend than the config of the directory
     /// mise runs in does.
     pub fn has_other_backends(&self) -> bool {
@@ -293,6 +308,7 @@ impl MonorepoUnion {
             installing,
         };
         self.unsettled = Some(self.tool_request_set.clone());
+        let mut unique = UniqueRequests::by_lockfile(config);
         for (ba, requests) in &mut self.tool_request_set.tools {
             // Installed with these, so they have a say, but nothing here asks for them.
             let beside = (self.root_requests.tools.get(ba)).map_or(&[][..], Vec::as_slice);
@@ -307,7 +323,11 @@ impl MonorepoUnion {
             }
             let mut settled = settle(&resolver, &preference, candidates, &mut self.settled).await;
             settled.truncate(own);
-            push_unique(requests, settled);
+            for request in settled {
+                if unique.is_new(requests, &request) {
+                    requests.push(request);
+                }
+            }
         }
         Ok(())
     }
@@ -371,20 +391,13 @@ impl MonorepoUnion {
                     candidates.push(Candidate::new(&resolver, request, source).await);
                 }
             }
-            push_unique(
-                &mut named,
-                settle(&resolver, &preference, candidates, &mut self.settled).await,
-            );
+            for request in settle(&resolver, &preference, candidates, &mut self.settled).await {
+                if !named.iter().any(|other| same_install(other, &request)) {
+                    named.push(request);
+                }
+            }
         }
         Ok(named)
-    }
-}
-
-fn push_unique(requests: &mut Vec<ToolRequest>, more: Vec<ToolRequest>) {
-    for request in more {
-        if !requests.iter().any(|other| same_install(other, &request)) {
-            requests.push(request);
-        }
     }
 }
 

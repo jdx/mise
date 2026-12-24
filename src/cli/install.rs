@@ -12,8 +12,8 @@ use crate::task::TaskLoadContext;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
-    InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions,
-    Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
+    InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
+    ToolVersionOptions, Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
 };
 use crate::ui::install_progress::install_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -454,7 +454,9 @@ impl Install {
             Some(union) => union.tool_request_set.clone(),
             None => config.get_tool_request_set().await?.clone(),
         };
-        let mut trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let installs = (monorepo_union.as_ref())
+            .map_or_else(|| base_trs.clone(), |union| union.installs(&install_config));
+        let mut trs = extend_tool_request_set(installs, &task_requests);
 
         // Expand wildcards (e.g., "pipx:*") to actual ToolArgs from config
         let mut has_unmatched_wildcard = false;
@@ -552,7 +554,7 @@ impl Install {
                 .settle_backends(&install_config, &self.settle_options(true)?)
                 .await?;
             base_trs = union.tool_request_set.clone();
-            trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+            trs = extend_tool_request_set(union.installs(&install_config), &task_requests);
         }
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
@@ -622,16 +624,7 @@ impl Install {
                         .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
                         .await?
                 };
-                let current_versions = ts.list_current_versions();
-                // Match the configured package and options, not graph identity: accepting
-                // an edited sidecar deliberately changes the installed graph identity.
-                versions.retain(|tv| {
-                    current_versions.iter().any(|(_, cv)| {
-                        tv.ba() == cv.ba()
-                            && tv.version == cv.version
-                            && tv.request.options() == cv.request.options()
-                    })
-                });
+                let versions = configured_versions(&versions, ts);
 
                 config::rebuild_shims_and_runtime_symlinks_targeting(
                     &rebuild_config,
@@ -639,6 +632,7 @@ impl Install {
                     &versions,
                     &targeted_dirs,
                     crate::lockfile::LockfileUpdateMode::Normal,
+                    self.monorepo,
                 )
                 .await
             }
@@ -853,7 +847,9 @@ impl Install {
                 None => config.get_tool_request_set().await?.clone(),
             }
         });
-        let trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let installs = (monorepo_union.as_ref())
+            .map_or_else(|| base_trs.clone(), |union| union.installs(&install_config));
+        let trs = extend_tool_request_set(installs, &task_requests);
         let install_candidates = trs
             .tools
             .values()
@@ -1027,24 +1023,14 @@ impl Install {
                             .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
                             .await?
                     };
-                    let current_versions = ts.list_current_versions();
-                    let versions = versions
-                        .iter()
-                        .filter(|tv| {
-                            current_versions.iter().any(|(_, current)| {
-                                tv.ba() == current.ba()
-                                    && tv.version == current.version
-                                    && tv.request.options() == current.request.options()
-                            })
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    let versions = configured_versions(&versions, ts);
                     config::rebuild_shims_and_runtime_symlinks_targeting(
                         &rebuild_config,
                         ts,
                         &versions,
                         &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
                         crate::lockfile::LockfileUpdateMode::Normal,
+                        self.monorepo,
                     )
                     .await
                 }
@@ -1113,6 +1099,48 @@ impl Install {
             .await?;
         Ok(ts)
     }
+}
+
+/// Those of the `installed` versions that the config, resolved as `ts`, asks for. Projects of
+/// a monorepo that ask for the same thing share its install: it is in the result for each of
+/// them, as if installed there, so that each one's lockfile records it.
+fn configured_versions(installed: &[ToolVersion], ts: &Toolset) -> Vec<ToolVersion> {
+    let current = ts.list_current_versions();
+    let mut configured = vec![];
+    for tv in installed {
+        // Match the configured package and options, not graph identity: accepting
+        // an edited sidecar deliberately changes the installed graph identity.
+        let matching = (current.iter().map(|(_, cv)| cv))
+            .filter(|cv| {
+                tv.ba() == cv.ba()
+                    && tv.version == cv.version
+                    && tv.request.options() == cv.request.options()
+            })
+            .collect_vec();
+        if matching.is_empty() {
+            continue;
+        }
+        configured.push(tv.clone());
+        // A version named on the command line is no project's request.
+        if !(matching.iter()).any(|cv| cv.request.source() == tv.request.source()) {
+            continue;
+        }
+        for cv in matching {
+            let shares_install = cv.request.version() == tv.request.version()
+                && !(installed.iter()).any(|other| {
+                    other.request.source() == cv.request.source()
+                        && other.ba() == cv.ba()
+                        && other.version == cv.version
+                });
+            // What a lockfile has for the version already stays as it is.
+            if shares_install && !cv.resolved_from_lockfile() {
+                let mut tv = tv.clone();
+                tv.request = cv.request.clone();
+                configured.push(tv);
+            }
+        }
+    }
+    configured
 }
 
 /// Report a failed install ahead of a failure in the shim and lockfile rebuild
