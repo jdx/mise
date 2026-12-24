@@ -98,7 +98,8 @@ case "$*" in
   "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
   "update") sed "$UPDATE" Cargo.lock >new; cat new >"${CARGO_RESOLVER_LOCKFILE_PATH:-Cargo.lock}" ;;
   "update --workspace --locked")
-    [ "$CARGO_RESOLVER_LOCKFILE_PATH" -ef Cargo.lock ] || exit 1
+    # Relative, as cargo refuses a path with braces in it.
+    [ "$CARGO_RESOLVER_LOCKFILE_PATH" = Cargo.lock ] || exit 1
     grep -q '"windows-sys 0.61.2"' Cargo.lock || exit 1
     [ -z "$STALE" ] || { echo "cannot update the lock file" >&2; exit 1; } ;;
   *) exit 1 ;;

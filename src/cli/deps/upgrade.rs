@@ -415,12 +415,11 @@ impl ProjectLock {
     ) -> bool {
         let root = self.manifest.parent().expect("absolute manifest path");
         let args = ["update", "--workspace", "--locked"];
-        // The user's config can send Cargo to another lockfile.
+        // The user's config can send Cargo to another lockfile. The path is
+        // relative to `root` because Cargo refuses one with braces in it.
         let mut cmd = cmd.clone();
-        cmd.env.insert(
-            "CARGO_RESOLVER_LOCKFILE_PATH".into(),
-            self.lockfile.to_string_lossy().into_owned(),
-        );
+        cmd.env
+            .insert("CARGO_RESOLVER_LOCKFILE_PATH".into(), "Cargo.lock".into());
         match probe(&cmd, env, remove, root, &args) {
             Ok(output) => {
                 if !output.status.success() {
