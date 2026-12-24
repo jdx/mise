@@ -1321,6 +1321,16 @@ fn build(
             runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
+        // The check a templated image gets in init uses a filter only `mise x` has.
+        // Windows refuses such an image whatever `mise` says.
+        if !cfg!(windows)
+            && table.get("mise").and_then(toml::Value::as_bool) == Some(false)
+            && container::needs_image_guard(&init, &built.template_vars)
+        {
+            bail!(
+                "[daemons.{name}].init: {{{{ image }}}} cannot be used with a templated image when mise = false"
+            );
+        }
         container::render_init(name, &mut init, &built.template_vars)?;
         container::render_probes(name, &mut table, &built.template_vars)?;
         table.insert("run".into(), toml::Value::String(built.run));

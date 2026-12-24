@@ -967,6 +967,13 @@ pub fn render_init(
     Ok(())
 }
 
+/// Whether `init` uses an image that is itself a template.
+pub fn needs_image_guard(steps: &[String], vars: &IndexMap<String, String>) -> bool {
+    vars.get("image")
+        .is_some_and(|image| IMAGE_TEMPLATE.is_match(image))
+        && steps.iter().any(|step| IMAGE_VARIABLE.is_match(step))
+}
+
 /// The value of a templated image is known only once the daemon starts, so a step
 /// ahead of the ones that use it stops the start unless it is one line of the
 /// characters of a reference. pitchfork has no `quote` filter, so it leaves the
@@ -974,10 +981,10 @@ pub fn render_init(
 /// the check reads it as one word. The message has no doubled braces, which would
 /// be rendered too.
 fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
-    let image = vars.get("image")?;
-    if !IMAGE_TEMPLATE.is_match(image) || !steps.iter().any(|step| IMAGE_VARIABLE.is_match(step)) {
+    if !needs_image_guard(steps, vars) {
         return None;
     }
+    let image = vars.get("image")?;
     // REFERENCE, for awk, where a `/` ends the pattern.
     let reference = REFERENCE.as_str().replace('/', r"\/");
     Some(format!(
