@@ -461,25 +461,10 @@ impl ProjectLock {
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
             "cargo" => {
-                if self.cutoff.is_some() {
-                    // Older Cargo silently ignores resolver.lockfile-path.
-                    let version = query(root, &["--version"])?;
-                    let supported = version
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.split_once('.'))
-                        .and_then(|(major, rest)| {
-                            Some((
-                                major.parse::<u32>().ok()?,
-                                rest.split('.').next()?.parse::<u32>().ok()?,
-                            ))
-                        })
-                        .is_some_and(|v| v >= (1, 97));
-                    if !supported {
-                        bail!(
-                            "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
-                        );
-                    }
+                if self.cutoff.is_some() && !resolves_elsewhere(&query(root, &["--version"])?) {
+                    bail!(
+                        "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
+                    );
                 }
                 let mut manifest = PathBuf::from(query(
                     root,
@@ -662,6 +647,22 @@ impl ProjectLock {
         }
         Ok(())
     }
+}
+
+/// Whether the Cargo that prints `version` can resolve into a lockfile outside
+/// the project. An older one silently ignores resolver.lockfile-path.
+fn resolves_elsewhere(version: &str) -> bool {
+    version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.split_once('.'))
+        .and_then(|(major, rest)| {
+            Some((
+                major.parse::<u32>().ok()?,
+                rest.split('.').next()?.parse::<u32>().ok()?,
+            ))
+        })
+        .is_some_and(|v| v >= (1, 97))
 }
 
 /// Asks a package manager something, with its output captured.
@@ -1174,7 +1175,13 @@ pub(in crate::cli) async fn run_updates(
             let original = std::fs::read_to_string(&lock.lockfile)?;
             execute(&cmd)?;
             let updated = std::fs::read_to_string(&lock.lockfile)?;
-            let settled = lock.settle_cargo_lock(&cmd, &original, updated.clone(), execute);
+            let root = lock.manifest.parent().expect("absolute manifest path");
+            let isolates = probe(&cmd, &env, &remove, root, &["--version"])
+                .is_ok_and(|out| resolves_elsewhere(&String::from_utf8_lossy(&out.stdout)));
+            let settled = match isolates {
+                true => lock.settle_cargo_lock(&cmd, &original, updated.clone(), execute),
+                false => updated.clone(),
+            };
             let kept = if accepted.as_ref() == Some(&original)
                 && cargo_lock::only_repoints(&original, &settled)
             {

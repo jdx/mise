@@ -16,11 +16,14 @@ use super::{GithubRepo, PullCommit, PullRequest, Target, ToolChange, has_trailer
 
 /// Starts the line that names the updates in a description.
 const MARKER: &str = "<!-- mise updates:";
-/// More updates than this are named together, to leave the description room.
-const MAX_NAMED: usize = 1000;
+/// A description names no updates when there are more than this: it would have
+/// no room left. Closing that pull request does not turn its updates down.
+const MAX_NAMED: usize = 4000;
+/// How many pages of closed pull requests to look through.
+const MAX_PAGES: usize = 10;
 
-/// What a pull request updates: a short hash for each package or tool with the
-/// versions it moves to. The versions it moves from are left out: whoever turns
+/// What a pull request updates: a short hash for each version a package or tool
+/// moves to. The versions it moves from are left out: whoever turns
 /// an update down does not want it from an earlier version either.
 #[derive(Debug, Default)]
 pub(super) struct Updates(BTreeSet<String>);
@@ -35,21 +38,24 @@ impl Updates {
         locks: &BTreeSet<PathBuf>,
         tools: &[ToolChange],
         changes: &[PlannedChange],
-        lock_changes: &[LockChange],
+        (lock_changes, commits): (&[LockChange], &BTreeSet<String>),
     ) -> Self {
         let mut updates = BTreeSet::new();
         for tool in tools {
-            updates.insert(update(None, &tool.name, &tool.to));
+            updates.extend(each(None, &tool.name, &tool.to));
         }
         let mut named = BTreeSet::new();
         for change in changes {
             named.insert(change.path.as_path());
-            let to = std::slice::from_ref(&change.to);
-            updates.insert(update(Some(&change.path), &change.name, to));
+            updates.insert(update(Some(&change.path), &change.name, &change.to));
         }
         for change in lock_changes {
             named.insert(change.path());
-            updates.insert(update(Some(change.path()), change.name(), change.to()));
+            updates.extend(each(Some(change.path()), change.name(), change.to()));
+        }
+        // A package from Git can move to another commit and keep its version.
+        for commit in commits {
+            updates.insert(update(None, "", commit));
         }
         let nothing_named = updates.is_empty();
         for file in files {
@@ -58,13 +64,10 @@ impl Updates {
                 true => file.with_file_name("go.mod"),
                 false => file.clone(),
             };
-            // A planned change names its file relative to the project, which can
-            // be in a subdirectory of the repository.
-            let is_named = named.iter().any(|path| source.ends_with(path));
-            if nothing_named || (locks.contains(file) && !is_named) {
+            if nothing_named || (locks.contains(file) && !named.contains(source.as_path())) {
                 let bytes = std::fs::read(root.join(file)).unwrap_or_default();
                 let content = hash_sha256_to_str(&String::from_utf8_lossy(&bytes));
-                updates.insert(update(Some(file), "", &[content]));
+                updates.insert(update(Some(file), "", &content));
             }
         }
         Self(updates)
@@ -81,30 +84,30 @@ impl Updates {
         target: &Target,
         fixup_authors: &[String],
     ) -> Result<Option<PullRequest>> {
-        let mut left = self.names();
+        let mut left = self.0.clone();
         let mut latest = None;
-        for pull in repo.closed_pulls(&target.branch, &target.base).await? {
-            let closed = pull.body.as_deref().map(named_in).unwrap_or_default();
-            if left.is_disjoint(&closed) {
-                continue;
+        for page in 1..=MAX_PAGES {
+            let (branch, base) = (&target.branch, &target.base);
+            let (pulls, more) = repo.closed_pulls(branch, base, page).await?;
+            for pull in pulls {
+                let closed = pull.body.as_deref().map(named_in).unwrap_or_default();
+                if left.is_disjoint(&closed) {
+                    continue;
+                }
+                let commits = repo.pull_commits(pull.number).await?;
+                if commits.is_some_and(|commits| only_own(&commits, branch, fixup_authors)) {
+                    left.retain(|update| !closed.contains(update));
+                    latest.get_or_insert(pull);
+                }
+                if left.is_empty() {
+                    return Ok(latest);
+                }
             }
-            let commits = repo.pull_commits(pull.number).await?;
-            if only_own(&commits, &target.branch, fixup_authors) {
-                left.retain(|update| !closed.contains(update));
-                latest.get_or_insert(pull);
-            }
-            if left.is_empty() {
-                return Ok(latest);
+            if !more {
+                break;
             }
         }
         Ok(None)
-    }
-
-    fn names(&self) -> BTreeSet<String> {
-        if self.0.len() <= MAX_NAMED {
-            return self.0.clone();
-        }
-        BTreeSet::from([short_hash(&self.0.iter().join(" "))])
     }
 }
 
@@ -119,23 +122,29 @@ fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> b
         })
 }
 
-/// The hidden line that names the updates, or nothing without any.
+/// The hidden line that names the updates, or nothing without any to name.
 impl std::fmt::Display for Updates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0.is_empty() {
+        if self.0.is_empty() || self.0.len() > MAX_NAMED {
             return Ok(());
         }
-        writeln!(f, "{MARKER} {} -->", self.names().iter().join(" "))
+        writeln!(f, "{MARKER} {} -->", self.0.iter().join(" "))
     }
 }
 
-fn update(path: Option<&Path>, name: &str, to: &[String]) -> String {
+fn update(path: Option<&Path>, name: &str, to: &str) -> String {
     let path = path.map(|path| path.iter().map(|c| c.to_string_lossy()).join("/"));
-    short_hash(&serde_json::json!([path, name, to]).to_string())
+    // Short, since a pull request is only skipped when every update matches.
+    hash_sha256_to_str(&serde_json::json!([path, name, to]).to_string())[..8].to_string()
 }
 
-fn short_hash(text: &str) -> String {
-    hash_sha256_to_str(text)[..12].to_string()
+/// Each version of `to` on its own, as one can land without the others. A
+/// package that goes moves to none.
+fn each(path: Option<&Path>, name: &str, to: &[String]) -> Vec<String> {
+    if to.is_empty() {
+        return vec![update(path, name, "")];
+    }
+    to.iter().map(|to| update(path, name, to)).collect()
 }
 
 /// The updates a description names.
@@ -167,7 +176,15 @@ mod tests {
                 to: to.to_string(),
             })
             .collect_vec();
-        Updates::new(Path::new(""), &[], &BTreeSet::new(), &[], &changes, &[])
+        let none = BTreeSet::new();
+        Updates::new(
+            Path::new(""),
+            &[],
+            &BTreeSet::new(),
+            &[],
+            &changes,
+            (&[], &none),
+        )
     }
 
     #[test]
@@ -176,13 +193,23 @@ mod tests {
             "table\n\n{}<!-- end -->\n",
             updates(&[("toml", "0.8", "1")])
         );
-        assert_eq!(named_in(&body), updates(&[("toml", "0.7", "1")]).names());
-        assert_ne!(named_in(&body), updates(&[("toml", "0.8", "2")]).names());
+        assert_eq!(named_in(&body), updates(&[("toml", "0.7", "1")]).0);
+        assert_ne!(named_in(&body), updates(&[("toml", "0.8", "2")]).0);
         // GitHub can send a description back with CRLF line ends.
         assert_eq!(named_in(&body.replace('\n', "\r\n")), named_in(&body));
         assert_eq!(without_updates(&body), "table\n\n<!-- end -->\n");
         assert_eq!(named_in(&without_updates(&body)), BTreeSet::new());
         assert_eq!(Updates::default().to_string(), "");
+    }
+
+    #[test]
+    fn each_version_counts_on_its_own() {
+        let to = |versions: &[&str]| {
+            let versions = versions.iter().map(|v| v.to_string()).collect_vec();
+            each(None, "windows-sys", &versions)
+        };
+        assert_eq!(to(&["1.1.0", "2.1.0"])[1..], to(&["2.1.0"]));
+        assert_eq!(to(&[]).len(), 1);
     }
 
     #[test]
@@ -211,18 +238,22 @@ mod tests {
     }
 
     #[test]
-    fn many_updates_are_named_together() {
+    fn too_many_updates_are_not_named() {
         let names = (0..=MAX_NAMED).map(|i| format!("p{i}")).collect_vec();
         let moves = names.iter().map(|n| (n.as_str(), "1", "2")).collect_vec();
-        assert_eq!(updates(&moves).names().len(), 1);
-        assert_eq!(updates(&moves[1..]).names().len(), MAX_NAMED);
+        assert_eq!(updates(&moves).to_string(), "");
+        assert!(named_in(&updates(&moves[1..]).to_string()).len() > MAX_NAMED - 10);
     }
 
     #[test]
     fn a_file_that_names_no_version_counts_by_its_content() {
         let dir = tempfile::tempdir().unwrap();
         let files = [PathBuf::from("mix.lock")];
-        let read = || Updates::new(dir.path(), &files, &BTreeSet::new(), &[], &[], &[]).0;
+        let commits = BTreeSet::new();
+        let read = || {
+            let locks = BTreeSet::new();
+            Updates::new(dir.path(), &files, &locks, &[], &[], (&[], &commits)).0
+        };
         std::fs::write(dir.path().join("mix.lock"), "one").unwrap();
         let one = read();
         assert_eq!(one.len(), 1);

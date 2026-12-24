@@ -1282,8 +1282,9 @@ where
                     if !repo
                         .pull_commits(pull.number)
                         .await?
-                        .iter()
-                        .all(|commit| ours.contains(commit.sha.as_str())) =>
+                        .is_some_and(|commits| {
+                            commits.iter().all(|c| ours.contains(c.sha.as_str()))
+                        }) =>
                 {
                     info!(
                         "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
@@ -1305,7 +1306,7 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                repo.close(pull).await?;
+                let bodies = repo.close(pull.number).await?;
                 // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it. So does a
                 // failed look, since a later run only finds open ones.
@@ -1325,10 +1326,10 @@ where
                             "{} changed while its pull request was being closed, so #{} was reopened",
                             target.branch, pull.number
                         );
-                        repo.reopen(pull).await?;
+                        repo.reopen(pull.number, &bodies).await?;
                     }
                     Err(err) => {
-                        repo.reopen(pull).await?;
+                        repo.reopen(pull.number, &bodies).await?;
                         return Err(err.wrap_err(format!(
                             "could not check {} after closing #{}, so it was reopened",
                             target.branch, pull.number
@@ -1385,14 +1386,26 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    let (lock_changes, commits) =
+        lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
+    // A planned change names its file relative to the project.
+    let project = canonical(&std::env::current_dir()?);
+    let project = project.strip_prefix(&root).unwrap_or(Path::new(""));
+    let located = changes
+        .iter()
+        .cloned()
+        .map(|mut change| {
+            change.path = project.join(change.path);
+            change
+        })
+        .collect_vec();
     let updates = closed::Updates::new(
         &git.root,
         &files,
         &start.project.locks,
         &tools,
-        &changes,
-        &lock_changes,
+        &located,
+        (&lock_changes, &commits),
     );
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
@@ -2282,44 +2295,46 @@ fn has_rebase_box(body: &str) -> bool {
 /// GitHub refuses a longer pull request description.
 const BODY_LIMIT: usize = 65_536;
 
-/// The packages each changed project lockfile moved since `base`. It only
-/// describes the pull request, so a lockfile that cannot be read is left out.
+/// The packages each changed project lockfile moved since `base`, and the Git
+/// commits it now names. It only describes the pull request, so a lockfile that
+/// cannot be read is left out.
 fn lockfile_changes(
     git: &GitRepo,
     base: &str,
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
-) -> Vec<lock_changes::LockChange> {
-    files
+) -> (Vec<lock_changes::LockChange>, BTreeSet<String>) {
+    let mut changes = vec![];
+    let mut commits = BTreeSet::new();
+    for file in files
         .iter()
         .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
-        .flat_map(|file| {
-            let read = || -> Result<_> {
-                // A path in a tree is written with `/` on every platform.
-                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
-                let blob = git
-                    .cmd()
-                    .args(["cat-file", "blob", &format!("{base}:{path}")])
-                    .output()?;
-                // A lockfile the update created has nothing to compare with.
-                if !blob.status.success() {
-                    return Ok(vec![]);
-                }
-                lock_changes::changes(
-                    file,
-                    std::str::from_utf8(&blob.stdout)?,
-                    &std::fs::read_to_string(git.root.join(file))?,
-                )
-            };
-            read().unwrap_or_else(|err| {
-                warn!(
-                    "could not list the versions changed in {}: {err:#}",
-                    file.display()
-                );
-                vec![]
-            })
-        })
-        .collect()
+    {
+        let mut read = || -> Result<()> {
+            // A path in a tree is written with `/` on every platform.
+            let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+            let blob = git
+                .cmd()
+                .args(["cat-file", "blob", &format!("{base}:{path}")])
+                .output()?;
+            // A lockfile the update created has nothing to compare with.
+            if !blob.status.success() {
+                return Ok(());
+            }
+            let before = std::str::from_utf8(&blob.stdout)?;
+            let after = std::fs::read_to_string(git.root.join(file))?;
+            commits.extend(lock_changes::new_commits(before, &after));
+            changes.extend(lock_changes::changes(file, before, &after)?);
+            Ok(())
+        };
+        if let Err(err) = read() {
+            warn!(
+                "could not list the versions changed in {}: {err:#}",
+                file.display()
+            );
+        }
+    }
+    (changes, commits)
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -2956,9 +2971,14 @@ impl GithubRepo {
         Ok(pull.commits)
     }
 
-    /// The pull requests from `branch` to `base` that were closed without
-    /// merging, the latest first, up to a page of them.
-    async fn closed_pulls(&self, branch: &str, base: &str) -> Result<Vec<PullRequest>> {
+    /// A page of the closed pull requests from `branch` to `base`, the latest
+    /// first, without the merged ones, and whether there can be more pages.
+    async fn closed_pulls(
+        &self,
+        branch: &str,
+        base: &str,
+        page: usize,
+    ) -> Result<(Vec<PullRequest>, bool)> {
         let mut url = self.url("pulls")?;
         url.query_pairs_mut()
             .append_pair("state", "closed")
@@ -2966,18 +2986,21 @@ impl GithubRepo {
             .append_pair("base", base)
             .append_pair("sort", "created")
             .append_pair("direction", "desc")
-            .append_pair("per_page", "100");
+            .append_pair("per_page", "100")
+            .append_pair("page", &page.to_string());
         let mut closed: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
+        let more = closed.len() >= 100;
         closed.retain(|pull| pull.state == "closed" && pull.merged_at.is_none());
-        Ok(closed)
+        Ok((closed, more))
     }
 
-    /// The commits of pull request `number` that its base lacks, up to a
-    /// page of them: more than mise's commit and its fixups can fill.
-    async fn pull_commits(&self, number: u64) -> Result<Vec<PullCommit>> {
+    /// The commits of pull request `number` that its base lacks. None when
+    /// they fill a page, which mise's commit and its fixups cannot.
+    async fn pull_commits(&self, number: u64) -> Result<Option<Vec<PullCommit>>> {
         let mut url = self.url(&format!("pulls/{number}/commits"))?;
         url.query_pairs_mut().append_pair("per_page", "100");
-        self.request(Method::GET, url, None).await
+        let commits: Vec<PullCommit> = self.request(Method::GET, url, None).await?;
+        Ok((commits.len() < 100).then_some(commits))
     }
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its
@@ -3129,16 +3152,27 @@ impl GithubRepo {
         Ok(())
     }
 
-    /// Closes `pull`, which has nothing left to update. Its description no
-    /// longer names its updates, which would read as someone turning them down.
-    async fn close(&self, pull: &PullRequest) -> Result<()> {
-        let body = pull.body.as_deref().map(closed::without_updates);
-        self.set_state(pull.number, "closed", body.as_deref()).await
+    /// Closes pull request `number`, which has nothing left to update. Its
+    /// description no longer names its updates, which would read as someone
+    /// turning them down. Returns the description before and after.
+    async fn close(&self, number: u64) -> Result<(String, String)> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        // Read now: another run may have updated it since this one looked.
+        let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        let before = pull.body.unwrap_or_default();
+        let after = closed::without_updates(&before);
+        let body = (after != before).then_some(after.as_str());
+        self.set_state(number, "closed", body).await?;
+        Ok((before, after))
     }
 
-    /// Reopens `pull` as it was before `close`.
-    async fn reopen(&self, pull: &PullRequest) -> Result<()> {
-        self.set_state(pull.number, "open", pull.body.as_deref())
+    /// Reopens pull request `number`, and gives it back the description it had
+    /// before `close`, unless someone changed it since.
+    async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: PullRequest = self.request(Method::GET, url, None).await?;
+        let ours = before != after && pull.body.as_ref() == Some(after);
+        self.set_state(number, "open", ours.then_some(before.as_str()))
             .await
     }
 

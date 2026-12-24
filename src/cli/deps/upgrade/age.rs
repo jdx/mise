@@ -158,11 +158,11 @@ impl ProjectLock {
                 if let Some(err) = blocked {
                     return Err(err);
                 }
+                let contents = self.settle_cargo_lock(&cmd, &original, contents, &execute);
                 self.check_files()?;
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
-                let contents = self.settle_cargo_lock(&cmd, &original, contents, &execute);
                 let contents = if accepted.as_ref() == Some(&original)
                     && super::cargo_lock::only_repoints(&original, &contents)
                 {

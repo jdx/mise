@@ -87,6 +87,18 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
         .collect())
 }
 
+/// The Git commits `after` names and `before` does not. A package from Git can
+/// move to another commit and keep its version.
+pub(super) fn new_commits(before: &str, after: &str) -> BTreeSet<String> {
+    let commits = |text: &str| -> BTreeSet<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string)
+            .collect()
+    };
+    &commits(after) - &commits(before)
+}
+
 fn packages(file: &str, contents: &str) -> Result<Packages> {
     let pairs = match file {
         "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
@@ -283,6 +295,24 @@ mod tests {
         );
         assert!(table.contains("| `dep` | `7.6.0` | `7.6.1` | `Cargo.lock` |"));
         assert!(!table.contains("`app`"));
+    }
+
+    #[test]
+    fn finds_new_git_commits() {
+        let lock = |commit: &str| {
+            format!(
+                "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+                 source = \"git+https://example.com/dep?branch=main#{commit}\"\n\
+                 checksum = \"{}\"\n",
+                "a".repeat(64)
+            )
+        };
+        let (old, new) = ("1".repeat(40), "2".repeat(40));
+        assert_eq!(
+            new_commits(&lock(&old), &lock(&new)),
+            BTreeSet::from([new.clone()])
+        );
+        assert!(new_commits(&lock(&old), &lock(&old)).is_empty());
     }
 
     #[test]
