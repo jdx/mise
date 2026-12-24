@@ -3630,9 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "expr-lang"
-version = "2.1.0"
+version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ccbe01093a53933ac2e794bf8de543359ba840520304a6b93b8d00d0b99ceaf"
+checksum = "160f0ad954a2df8c155400eb055c486ac29862145676df89a7b2ffc36595fe34"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -8094,9 +8094,9 @@ dependencies = [
 
 [[package]]
 name = "netrc-jdx"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7abde3070a8927a0a613a9bb369f1a22ac288663eb2f928e841f3708f9d4cffa"
+checksum = "57fac3e21ce56cbeca6807f59b763920c7963432daa414a36228e0acabccce0d"
 
 [[package]]
 name = "nix"
@@ -8621,9 +8621,9 @@ dependencies = [
 
 [[package]]
 name = "packslip"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9d825a77c716051221080320764cd81964576a481fcaaf44d69ea0fe188ea1"
+checksum = "b1b5660efbbf9a074adde0818cf3894261fd741ba1865f60fb7f0c31b31650c5"
 dependencies = [
  "base64 0.23.1",
  "blake2",
