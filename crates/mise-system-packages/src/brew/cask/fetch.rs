@@ -393,56 +393,155 @@ pub(super) fn extract_archive(
 }
 
 /// Extracts `archive` into `extract_dir`, replacing whatever was there.
+///
+/// A cask's `container nested:` names an archive inside the download; only what
+/// that inner archive holds is staged, as Homebrew does it.
 pub(super) fn extract_archive_into(
     cask: &Cask,
     archive: &Path,
     extract_dir: &Path,
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
-    file::remove_all(extract_dir)?;
-    file::create_dir_all(extract_dir)?;
+    if let Some(nested) = &cask.container.nested {
+        let outer = staging_sibling(extract_dir, "container");
+        let result = unpack_cask_container(cask, archive, &outer, pr)
+            .and_then(|()| extract_declared_nested_archive(cask, &outer, nested, extract_dir, pr));
+        let cleanup = file::remove_all(&outer);
+        result?;
+        cleanup?;
+    } else {
+        unpack_cask_container(cask, archive, extract_dir, pr)?;
+    }
+    // A `:naked` download is the artifact itself, even if it is an archive.
+    if cask.container.nested.is_some() || cask.container.kind.as_deref() != Some("naked") {
+        extract_nested_cask_archives(extract_dir, pr)?;
+    }
+    clear_shared_write_bits(extract_dir)?;
+    Ok(())
+}
+
+/// A hidden directory next to `extract_dir`, for trees that must not be staged.
+fn staging_sibling(extract_dir: &Path, suffix: &str) -> PathBuf {
+    let name = extract_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cask");
+    extract_dir.with_file_name(format!(".{name}-{suffix}"))
+}
+
+/// Unpacks the download itself into `dest`, replacing whatever was there.
+fn unpack_cask_container(
+    cask: &Cask,
+    archive: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    file::remove_all(dest)?;
+    file::create_dir_all(dest)?;
     let filename = archive
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or_default();
-    if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, extract_dir, pr)?;
-    } else {
-        let format = ExtractionFormat::detect(archive, filename)?;
-        // A `.pkg` is not unpacked here: the installer runs the file itself.
-        if format == ExtractionFormat::Raw || format == ExtractionFormat::Pkg {
-            // A direct pkg download may have an opaque URL path while the response's
-            // Content-Disposition and the cask artifact supply its real name. Stage
-            // XAR installers under the declared artifact name; other raw downloads
-            // are executable binaries and normally retain the URL filename.
-            let (stage_filename, executable) = raw_cask_artifact_name(cask, archive, filename)?;
-            let dest = extract_dir.join(stage_filename);
-            file::copy(archive, &dest)?;
-            if executable {
-                file::make_executable(&dest)?;
-            }
-        } else if !format.is_archive() {
-            bail!(
-                "{}:{}: unsupported archive type for {}",
-                cask.label(),
-                cask.token,
-                filename
-            );
-        } else {
-            file::extract_archive(
-                archive,
-                extract_dir,
-                format,
-                &ExtractOptions {
-                    pr,
-                    ..Default::default()
-                },
-            )?;
+    // A declared `container type:` wins over the name and content, which can
+    // say nothing: Steam's zip is named after a hash and does not open with
+    // the zip signature.
+    let format = match cask.container.kind.as_deref() {
+        None if is_dmg_archive(archive, filename)? => return file::un_dmg(archive, dest, pr),
+        None => ExtractionFormat::detect(archive, filename)?,
+        Some("dmg") => return file::un_dmg(archive, dest, pr),
+        Some("naked") => ExtractionFormat::Raw,
+        Some("zip") => ExtractionFormat::Zip,
+        Some("seven_zip") => ExtractionFormat::SevenZip,
+        // The compression is not declared, so read it from the content.
+        Some("tar") => ExtractionFormat::from_magic(archive)?.unwrap_or(ExtractionFormat::Tar),
+        Some(kind) => bail!(
+            "{}:{}: unsupported container type :{kind}",
+            cask.label(),
+            cask.token
+        ),
+    };
+    // A `.pkg` is not unpacked here: the installer runs the file itself.
+    if format == ExtractionFormat::Raw || format == ExtractionFormat::Pkg {
+        // A direct pkg download may have an opaque URL path while the response's
+        // Content-Disposition and the cask artifact supply its real name. Stage
+        // XAR installers under the declared artifact name; other raw downloads
+        // are executable binaries and normally retain the URL filename.
+        let (stage_filename, executable) = raw_cask_artifact_name(cask, archive, filename)?;
+        let dest = dest.join(stage_filename);
+        file::copy(archive, &dest)?;
+        if executable {
+            file::make_executable(&dest)?;
         }
+    } else if !format.is_archive() {
+        bail!(
+            "{}:{}: unsupported archive type for {}",
+            cask.label(),
+            cask.token,
+            filename
+        );
+    } else {
+        file::extract_archive(
+            archive,
+            dest,
+            format,
+            &ExtractOptions {
+                pr,
+                ..Default::default()
+            },
+        )?;
     }
-    extract_nested_cask_archives(extract_dir, pr)?;
-    clear_shared_write_bits(extract_dir)?;
     Ok(())
+}
+
+/// Extracts the `container nested:` archive found under `outer`.
+fn extract_declared_nested_archive(
+    cask: &Cask,
+    outer: &Path,
+    nested: &str,
+    extract_dir: &Path,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    let relative = Path::new(nested);
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        bail!(
+            "{}:{}: nested container path must stay inside the download: {nested}",
+            cask.label(),
+            cask.token
+        );
+    }
+    let path = outer.join(relative).canonicalize().wrap_err_with(|| {
+        format!(
+            "{}:{}: nested container '{nested}' was not found in the download",
+            cask.label(),
+            cask.token
+        )
+    })?;
+    // The download can contain symlinks, so check where the path really leads.
+    if !path.starts_with(outer.canonicalize()?) || !path.is_file() {
+        bail!(
+            "{}:{}: nested container '{nested}' is not a file inside the download",
+            cask.label(),
+            cask.token
+        );
+    }
+    file::remove_all(extract_dir)?;
+    file::create_dir_all(extract_dir)?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !is_dmg_archive(&path, filename)? && !ExtractionFormat::detect(&path, filename)?.is_archive()
+    {
+        bail!(
+            "{}:{}: unsupported nested container '{nested}'",
+            cask.label(),
+            cask.token
+        );
+    }
+    extract_nested_cask_archive(&path, extract_dir, filename, pr)
 }
 
 /// Clears the group and other write bits on everything under `root`, which
@@ -494,13 +593,7 @@ pub(super) fn extract_nested_cask_archives(
             .and_then(|name| name.to_str())
             .ok_or_else(|| eyre!("brew-cask: nested archive name is not valid UTF-8"))?
             .to_string();
-        let nested = extract_dir.with_file_name(format!(
-            ".{}-nested-{depth}",
-            extract_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("cask")
-        ));
+        let nested = staging_sibling(extract_dir, &format!("nested-{depth}"));
         file::remove_all(&nested)?;
         file::rename(&archive, &nested)?;
         file::remove_all(extract_dir)?;
