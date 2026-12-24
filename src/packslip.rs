@@ -1324,6 +1324,20 @@ pub(crate) fn skills_of_toolset(
             Ok(None) => continue,
             Err(err) => {
                 warn!("{}: {err}", tv.style());
+                // every version of it: the link may still be to an earlier one
+                let ba = tv.ba();
+                let dir_name = ba.tool_dir_name();
+                skills.unread.push(crate::dirs::INSTALLS.join(&dir_name));
+                skills.unread.extend(
+                    crate::env::shared_install_dirs()
+                        .into_iter()
+                        .map(|root| root.join(&dir_name)),
+                );
+                skills.unread.extend(
+                    crate::install_layout::resolver::installs_of(ba)
+                        .into_iter()
+                        .map(|(_, dir)| dir),
+                );
                 skills.unread.push(install_path);
                 continue;
             }

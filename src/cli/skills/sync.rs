@@ -164,15 +164,7 @@ impl SkillsSync {
                 ),
             };
             left_out |= found.len() < all;
-            let mut prune = prune;
-            if prune && !skills.unread.is_empty() {
-                warn!(
-                    "not pruning {}: the skills of some tools could not be read",
-                    display_path(&sync.target.dir)
-                );
-                prune = false;
-            }
-            collected.push((sync.target, found, unknown, prune));
+            collected.push((sync.target, found, unknown, skills.unread));
         }
         if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
             if left_out {
@@ -187,7 +179,7 @@ impl SkillsSync {
         let several = collected.len() > 1;
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
-        for (target, skills, unknown, prune) in collected {
+        for (target, skills, unknown, unread) in collected {
             // two entries of `skills.dirs` can name one directory through a
             // link. After one that failed, the other is still tried.
             if skills.is_empty() && !prune
@@ -197,7 +189,7 @@ impl SkillsSync {
             {
                 continue;
             }
-            match sync_one(&target, &skills, &unknown, prune) {
+            match sync_one(&target, &skills, &unknown, &unread, prune) {
                 Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
@@ -220,11 +212,12 @@ fn sync_one(
     target: &SkillsTarget,
     skills: &[Skill],
     unknown: &[UnknownSkills],
+    unread: &[PathBuf],
     prune: bool,
 ) -> Result<()> {
     let dir = &target.dir;
-    let report =
-        crate::skills::sync_skills(dir, skills, unknown, &crate::skills::link_roots(), prune)?;
+    let roots = crate::skills::link_roots();
+    let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }
