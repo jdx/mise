@@ -1022,25 +1022,19 @@ impl Install {
         let settled = async {
             // The project's own hook ran after the config was last read, and may
             // have changed what it declares
-            if hooks::may_run(&install_config, Hooks::Postinstall).await {
-                let reloaded = Config::reset().await?;
-                // With nothing to install, the sync before this one had the
-                // skills of every project of a monorepo
-                install_config = if has_work {
-                    reloaded
-                } else {
-                    self.effective_config(&reloaded, None).await?
-                };
+            if skills.declared && hooks::may_run(&install_config, Hooks::Postinstall).await {
+                install_config = Config::reset().await?;
             }
+            // Every project of a monorepo, whether or not a tool was installed
             let config = self.effective_config(&install_config, None).await?;
             let usable = skills.settle_local(&config, self.monorepo)?;
             if !usable.is_empty() {
                 // The sync takes the toolset cached here. One that cannot be
                 // resolved is for the sync to report.
                 let quiet = ResolveOptions::without_lockfile_warnings();
-                let _ = install_config.get_toolset_with_opts(&quiet).await;
+                let _ = config.get_toolset_with_opts(&quiet).await;
             }
-            crate::skills::auto_sync_local_skills(&install_config, &usable).await;
+            crate::skills::auto_sync_local_skills(&config, &usable).await;
             Ok(())
         }
         .await;

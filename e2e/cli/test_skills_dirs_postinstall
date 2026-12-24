@@ -208,12 +208,11 @@ assert "cat .agents/skills/one/SKILL.md" "# one"
 assert "cat .agents/skills/two/SKILL.md" "# two"
 assert_fail "test -e .agents/skills/later"
 
-# In a monorepo with nothing to install, so has a skill of another project that is
-# reached through a runtime symlink made again at the end.
-mkdir -p monorepo/packages/a "$MISE_DATA_DIR/installs/dummy/1.0.0/share/child"
-echo "# child" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/child/SKILL.md"
+# In a monorepo, so has a skill of another project that is reached through a
+# runtime symlink made again at the end, with nothing to install and with a tool.
+mkdir -p monorepo/packages/a
 rm "$MISE_DATA_DIR/installs/dummy/latest"
-cat >monorepo/mise.toml <<'EOF'
+cat >monorepo/mise.toml <<EOF
 monorepo_root = true
 
 [monorepo]
@@ -223,11 +222,16 @@ config_roots = ["packages/*"]
 dummy = "1.0.0"
 
 [hooks]
-postinstall = "true"
+postinstall = 'mkdir -p "$MISE_DATA_DIR/installs/dummy/1.0.0/share/child" && echo "# child" >"$MISE_DATA_DIR/installs/dummy/1.0.0/share/child/SKILL.md"'
 EOF
 cat >monorepo/packages/a/mise.toml <<EOF
 [skills.child]
 source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/child"
 EOF
+child="find monorepo -path '*/.agents/skills/child' -exec cat {}/SKILL.md ';'"
 assert_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
-assert "find monorepo -path '*/.agents/skills/child' -exec cat {}/SKILL.md ';'" "# child"
+assert "$child" "# child"
+find monorepo -name .agents -prune -exec rm -r {} +
+mise uninstall dummy --all
+assert_not_contains "mise -C monorepo install --monorepo 2>&1" "all tools are installed"
+assert "$child" "# child"
