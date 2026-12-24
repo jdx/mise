@@ -162,7 +162,7 @@ async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
         "installing {} to update GitHub Actions",
         missing.iter().map(|(_, tool, _)| tool).join(" and ")
     );
-    install(missing.iter().map(|(_, tool, _)| tool.as_str()))?;
+    install(config, missing.iter().map(|(_, tool, _)| tool.as_str()))?;
     *config = Config::reset().await?;
     let latest = missing.iter().filter(|(_, _, latest)| *latest);
     let latest = latest
@@ -196,20 +196,41 @@ async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
 }
 
 /// Installs `tools` and nothing else, in a process that has no GitHub token to
-/// give to what an install runs, and without the project's hooks: this can be
-/// for a preview.
-fn install<'a>(tools: impl Iterator<Item = &'a str>) -> Result<()> {
+/// give to what an install runs. This can be for a preview, so it runs none of
+/// the project's hooks and leaves its lockfiles and linked skills as they are.
+fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<()> {
+    let monorepo_root = config.monorepo_lockfile_root();
+    let lockfiles = config
+        .config_files
+        .keys()
+        .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+        .unique()
+        .map(|path| {
+            let contents = path.is_file().then(|| std::fs::read(&path)).transpose()?;
+            Ok((path, contents))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.args(["--no-hooks", "install"])
         .args(tools)
         .envs(crate::env::mise_env_for_child())
+        .env("MISE_SKILLS_AUTO_SYNC", "0")
         .stdout(Stdio::null());
     for key in super::super::github_token_vars() {
         cmd.env_remove(key);
     }
     // One that fails is reported there, and is missing afterwards.
-    let status = cmd.status().wrap_err("running mise install")?;
-    debug!("mise install: {status}");
+    let status = cmd.status().wrap_err("running mise install");
+    // The lockfile chooses the version, and the install can add to it.
+    for (path, before) in lockfiles {
+        let now = path.is_file().then(|| std::fs::read(&path)).transpose()?;
+        match before {
+            before if before == now => {}
+            Some(before) => std::fs::write(&path, before)?,
+            None => std::fs::remove_file(&path)?,
+        }
+    }
+    debug!("mise install: {}", status?);
     Ok(())
 }
 

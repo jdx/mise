@@ -87,7 +87,7 @@ assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE
 assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" "persist-credentials: false"
 assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" "      contents: read
       pull-requests: read"
-assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" 'gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"'
+assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" 'gh auth login --hostname "${GITHUB_SERVER_URL#https://}" --with-token --insecure-storage <<<"$READ_TOKEN"'
 assert_not_contains "mise generate github-action --upgrade-pr" "READ_TOKEN"
 # It says what the token has to be able to do, apart from the workflow.
 assert_contains "mise generate github-action --upgrade-pr 2>&1 >/dev/null" "CI does not run on the pull requests it opens"

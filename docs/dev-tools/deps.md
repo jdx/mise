@@ -647,8 +647,8 @@ tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 
 mise installs both tools when neither the project nor `PATH` has them, also for
 `--dry-run`, which needs them to see what would change. It takes the version the
-project names, or else the latest release. That install runs no project hooks and
-has no GitHub token. Add them to the project with
+project names, or else the latest release. That install runs no project hooks,
+has no GitHub token and leaves the project's lockfile as it is. Add them to the project with
 `mise use arbitre gh-actions-lock` to choose their versions.
 
 ```sh

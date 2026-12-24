@@ -230,7 +230,7 @@ jobs:
             r#"
       # The tools mise runs do not see the token that publishes. The ones that
       # ask GitHub about releases find this read-only one.
-      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
+      - run: gh auth login --hostname "${GITHUB_SERVER_URL#https://}" --with-token --insecure-storage <<<"$READ_TOKEN"
         env:
           READ_TOKEN: ${{ github.token }}"#
         } else {

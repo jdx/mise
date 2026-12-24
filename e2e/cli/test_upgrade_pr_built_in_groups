@@ -199,7 +199,10 @@ assert_fail "test -e ../hook-ran"
 assert_fail "test -e $MISE_DATA_DIR/installs/dummy"
 # One the project names comes in its version, also when it is lazy.
 sed -i.tmp 's/^dummy = .*/&\narbitre = { version = "2.0.0", lazy = true }/' mise.toml
-assert_contains "$actions" "mise/upgrade-github-actions owner/test@v1.2.9"
+echo '# mine' >mise.lock
+assert_contains "MISE_LOCKFILE=1 $actions" "mise/upgrade-github-actions owner/test@v1.2.9"
+assert "cat mise.lock" "# mine"
+rm mise.lock
 mv mise.toml.bak mise.toml
 arbitre 7 v1.3 >bin/arbitre
 chmod +x bin/arbitre
