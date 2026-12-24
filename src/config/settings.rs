@@ -135,9 +135,12 @@ pub(crate) fn of_project(dir: &Path) -> Result<Arc<Settings>> {
     settings.disable_tools = own.disable_tools;
     settings.enable_backends = own.enable_backends;
     settings.enable_tools = own.enable_tools;
+    settings.experimental = own.experimental;
     settings.lockfile = own.lockfile;
+    settings.lockfile_idiomatic_version_files = own.lockfile_idiomatic_version_files;
     settings.locked = own.locked;
     settings.locked_scopes = own.locked_scopes;
+    settings.nix.prefer = own.nix.prefer;
     settings.skills = own.skills;
     Ok(Arc::new(settings))
 }
