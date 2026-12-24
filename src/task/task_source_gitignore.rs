@@ -7,7 +7,9 @@
 //! `.git/info/exclude`. The user's global excludes file is left out so that
 //! what counts as a source is the same on every machine. Inside a submodule or
 //! another nested repository, that repository's index and rules apply, as in
-//! git.
+//! git. The work tree that holds the task's directory keeps its own rules even
+//! when an outer repository ignores it, as with a git worktree in an ignored
+//! folder of the main checkout.
 
 use crate::task::task_source_checker::lexical_normalize;
 use gix::bstr::BString;
@@ -40,6 +42,9 @@ pub(crate) struct GitIgnored {
     /// The nested repositories (submodules and the like) below the work tree,
     /// keyed by their path relative to it and opened on first use.
     nested: Mutex<HashMap<PathBuf, Option<Arc<GitIgnored>>>>,
+    /// The work tree around this one, which answers for paths outside it. Set
+    /// by [`GitIgnored::discover_within`].
+    outer: Option<Arc<GitIgnored>>,
 }
 
 impl GitIgnored {
@@ -96,10 +101,36 @@ impl GitIgnored {
             info_exclude,
             dirs: Mutex::new(HashMap::new()),
             nested: Mutex::new(HashMap::new()),
+            outer: None,
         })
     }
 
-    /// Whether git ignores `path`. Paths outside the work tree are not ignored.
+    /// The work tree that contains `dir`, backed by those around it up to the
+    /// one that holds `root`, an ancestor of `dir`.
+    ///
+    /// Starting at `dir` rather than `root` matters when `dir` is in a
+    /// repository that the one holding `root` ignores: the outer rules would
+    /// otherwise drop every file in it.
+    pub(crate) fn discover_within(dir: &Path, root: &Path) -> Option<Self> {
+        let mut repo = Self::discover(dir)?;
+        let root = lexical_normalize(&absolute(root));
+        if repo.relative(&root).is_none()
+            && let Some(parent) = repo.workdir.parent()
+        {
+            repo.outer = Self::discover_within(parent, &root).map(Arc::new);
+        }
+        Some(repo)
+    }
+
+    /// Whether a walk may skip the directory `dir`: git ignores it, and it
+    /// does not lead to this work tree.
+    pub(crate) fn can_skip_dir(&self, dir: &Path) -> bool {
+        let normalized = lexical_normalize(&absolute(dir));
+        let leads_here = normalized != self.workdir && self.workdir.starts_with(&normalized);
+        !leads_here && self.is_ignored(dir, true)
+    }
+
+    /// Whether git ignores `path`. Paths outside every work tree are not ignored.
     ///
     /// A path that exists as a directory is checked as one even when the
     /// caller says otherwise, since a rule such as `out/` matches only
@@ -108,7 +139,10 @@ impl GitIgnored {
         let path = lexical_normalize(&absolute(path));
         let is_dir = is_dir || path.is_dir();
         let Some(relative) = self.relative(&path) else {
-            return false;
+            return self
+                .outer
+                .as_ref()
+                .is_some_and(|outer| outer.is_ignored(&path, is_dir));
         };
         let parts = relative
             .components()
@@ -358,6 +392,31 @@ mod tests {
         assert!(!ignored.is_ignored(&root.join("out/tracked.js"), false));
         assert!(ignored.is_ignored(&root.join("out/untracked.js"), false));
         assert!(!ignored.is_ignored(&root.join("out"), true));
+    }
+
+    #[test]
+    fn a_task_in_an_ignored_worktree_uses_that_worktrees_rules() {
+        let tmp = repo();
+        let root = tmp.path();
+        write(&root.join(".gitignore"), "trees/\nbuild/\n");
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        git(root, &["worktree", "add", "-q", "trees/wt", "-b", "wt"]);
+        let wt = root.join("trees/wt");
+        write(&wt.join(".gitignore"), "trees/\nbuild/\n*.log\n");
+        let ignored = GitIgnored::discover_within(&wt, root).unwrap();
+        assert!(!ignored.is_ignored(&wt.join("src/a.txt"), false));
+        assert!(ignored.is_ignored(&wt.join("debug.log"), false));
+        assert!(ignored.is_ignored(&wt.join("build/a.js"), false));
+        // Outside the worktree, the main checkout's rules apply.
+        assert!(ignored.is_ignored(&root.join("build/a.js"), false));
+        assert!(ignored.is_ignored(&root.join("trees/other"), false));
+        assert!(!ignored.is_ignored(&root.join("src/a.txt"), false));
+        // A walk from the main checkout still reaches the worktree.
+        assert!(!ignored.can_skip_dir(&root.join("trees")));
+        assert!(!ignored.can_skip_dir(&wt));
+        assert!(ignored.can_skip_dir(&wt.join("build")));
+        assert!(ignored.can_skip_dir(&root.join("build")));
     }
 
     #[test]
