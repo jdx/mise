@@ -1778,6 +1778,39 @@ async fn an_isolated_capture_stopped_just_before_starting_is_signalled() {
     assert!(!output.status.success(), "{:?}", output.status);
 }
 
+// `with_on_spawn` runs once the process exists and before it is tracked, where a
+// busy machine can leave the thread that started it for a while.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_kill_between_a_start_and_its_tracking_is_not_lost() {
+    use nix::sys::signal::SIGTERM;
+
+    let err = super::CmdLineRunner::new("sleep")
+        .arg("5")
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+    // Cleanup that a failure must not cut short still runs to its end.
+    super::CmdLineRunner::new("sleep")
+        .arg("0.1")
+        .spare_from_failure_kill(true)
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap();
+    // One that starts after the sweep is not affected by it.
+    super::CmdLineRunner::new("sleep")
+        .arg("0.1")
+        .execute_async()
+        .await
+        .unwrap();
+}
+
 // macOS makes a pipe close-on-exec only after creating it. A command forked in
 // between kept the pipe open, and whoever read the pipe waited for that command.
 #[cfg(target_os = "macos")]

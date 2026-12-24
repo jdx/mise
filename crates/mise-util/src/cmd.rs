@@ -410,6 +410,8 @@ pub struct CmdLineRunner<'a> {
     on_spawn: Option<Box<dyn FnOnce() + Send + 'a>>,
     /// [`SWEEPS`] when the runner was made, to notice one that ran since.
     sweeps_before: usize,
+    /// [`FAILURE_SWEEPS`] when the runner was made, see [`Self::register`].
+    failure_sweeps_before: usize,
     /// Asked once the process is registered, see [`Self::stop_once_registered_if`].
     stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
     /// Asked between tries to start a busy executable, see [`Self::stop_waiting_if`].
@@ -1407,6 +1409,11 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 /// `kill_unspared`.
 static SWEEPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Counts the `kill_unspared` sweeps, only ever changed under the [`RUNNING_PIDS`]
+/// lock: a command listed after a sweep it should have been part of can then tell
+/// that the sweep missed it.
+static FAILURE_SWEEPS: AtomicUsize = AtomicUsize::new(0);
+
 /// Held while a command is started on macOS, which cannot create a pipe that is
 /// already close-on-exec.
 ///
@@ -1439,24 +1446,19 @@ fn spawn_guard() -> SpawnGuard {
 
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
-fn register_running_pid(pid: u32, spared: bool) -> CommandId {
-    register_pid(
-        pid,
-        if spared {
-            RunningPid::Spared
-        } else {
-            RunningPid::Normal
-        },
-    )
+fn register_pid(pid: u32, policy: RunningPid) -> CommandId {
+    list_pid(pid, policy).0
 }
 
-fn register_pid(pid: u32, policy: RunningPid) -> CommandId {
-    let command = {
+/// [`register_pid`], also returning [`FAILURE_SWEEPS`] as of when the command was
+/// listed: those sweeps missed it, and any later one reaches it.
+fn list_pid(pid: u32, policy: RunningPid) -> (CommandId, usize) {
+    let listed = {
         // Claimed and listed together, so that `kill_unspared` never pairs the
         // new command with the flag of an earlier one.
         let mut pids = RUNNING_PIDS.lock().unwrap();
         pids.insert(pid, policy);
-        claim_pid(pid)
+        (claim_pid(pid), FAILURE_SWEEPS.load(Ordering::SeqCst))
     };
     if TERMINATING.load(Ordering::SeqCst) {
         #[cfg(unix)]
@@ -1464,7 +1466,7 @@ fn register_pid(pid: u32, policy: RunningPid) -> CommandId {
         #[cfg(windows)]
         kill_process_tree(pid);
     }
-    command
+    listed
 }
 
 #[cfg(all(panic = "abort", unix))]
@@ -1536,13 +1538,7 @@ pub struct RunningPidGuard(Option<CommandId>);
 
 impl RunningPidGuard {
     pub fn new(pid: Option<u32>) -> Self {
-        Self::with_spared(pid, false)
-    }
-
-    /// Track a command that [`CmdLineRunner::kill_unspared`] leaves alone when
-    /// `spared` is true.
-    fn with_spared(pid: Option<u32>, spared: bool) -> Self {
-        Self(pid.map(|pid| register_running_pid(pid, spared)))
+        Self(pid.map(|pid| register_pid(pid, RunningPid::Normal)))
     }
 }
 
@@ -1835,6 +1831,7 @@ impl<'a> CmdLineRunner<'a> {
             stop_waiting_check: None,
             waited: false,
             sweeps_before: SWEEPS.load(Ordering::SeqCst),
+            failure_sweeps_before: FAILURE_SWEEPS.load(Ordering::SeqCst),
             observe_stderr: None,
             timeout: None,
             sandbox: None,
@@ -1903,6 +1900,9 @@ impl<'a> CmdLineRunner<'a> {
         let use_pgroup = should_use_pgroup();
         let own_pgid = nix::unistd::getpgrp();
         let mut pids = RUNNING_PIDS.lock().unwrap();
+        if !kill_spared {
+            FAILURE_SWEEPS.fetch_add(1, Ordering::SeqCst);
+        }
         let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp(true);
         for (pid, policy) in pids.iter_mut() {
             if !kill_spared && *policy == RunningPid::Spared {
@@ -1988,6 +1988,9 @@ impl<'a> CmdLineRunner<'a> {
         SWEEPS.fetch_add(1, Ordering::SeqCst);
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
+            if !kill_spared {
+                FAILURE_SWEEPS.fetch_add(1, Ordering::SeqCst);
+            }
             pids.iter()
                 .filter(|(_, policy)| kill_spared || **policy != RunningPid::Spared)
                 .map(|(pid, _)| pid)
@@ -2176,25 +2179,49 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
-    /// Called right after the process is registered, see [`Self::stop_once_registered_if`].
+    /// Track the process that has just started as `pid`, and stop it if something
+    /// that stops this command happened before it was tracked.
+    ///
+    /// A process can run for a while before mise gets to track it: the thread that
+    /// started it may not be scheduled again at once. A [`Self::kill_unspared`] in
+    /// that time cannot see the process, so it is stopped here in its place.
+    fn register(&self, pid: u32) -> CommandId {
+        let policy = if self.spared {
+            RunningPid::Spared
+        } else {
+            RunningPid::Normal
+        };
+        let (command, failure_sweeps) = list_pid(pid, policy);
+        let missed = !self.spared && failure_sweeps != self.failure_sweeps_before;
+        if missed || self.asked_to_stop() {
+            self.stop_started(pid);
+        }
+        command
+    }
+
+    /// [`Self::register`], until the returned guard is dropped.
+    fn register_guard(&self, pid: Option<u32>) -> RunningPidGuard {
+        RunningPidGuard(pid.map(|pid| self.register(pid)))
+    }
+
+    /// Whether the callbacks say that the process that has just started must stop,
+    /// see [`Self::stop_once_registered_if`].
     ///
     /// A command that waited for its busy executable is held to the rules of that wait
     /// until here: what happened since the last check found no process to signal.
-    fn stop_if_asked(&self, pid: Option<u32>) {
-        let Some(pid) = pid else {
-            return;
-        };
-        let stop = if self.waited {
+    fn asked_to_stop(&self) -> bool {
+        if self.waited {
             self.ensure_not_stopped().is_err()
         } else {
             self.stop_check.as_ref().is_some_and(|stop| stop())
-        };
-        if stop {
-            #[cfg(unix)]
-            signal_process_tree(pid, nix::sys::signal::SIGTERM);
-            #[cfg(windows)]
-            kill_process_tree(pid);
         }
+    }
+
+    fn stop_started(&self, pid: u32) {
+        #[cfg(unix)]
+        signal_process_tree(pid, nix::sys::signal::SIGTERM);
+        #[cfg(windows)]
+        kill_process_tree(pid);
     }
 
     /// Run `on_spawn` once the process has started. It does not run when the command is
@@ -2448,8 +2475,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        let command = register_running_pid(id, self.spared);
-        self.stop_if_asked(Some(id));
+        let command = self.register(id);
         trace!("Started process: {id} for {}", self.get_program());
         let (tx, rx) = channel();
         if let Some(stdout) = cp.stdout.take() {
@@ -2676,8 +2702,7 @@ impl<'a> CmdLineRunner<'a> {
             cp.stdout = Some(reader);
         }
         let id = cp.id;
-        let command = register_running_pid(id, self.spared);
-        self.stop_if_asked(Some(id));
+        let command = self.register(id);
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -2970,8 +2995,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
-        self.stop_if_asked(cp.id());
+        let _running_pid = self.register_guard(cp.id());
         trace!("Started process: {id} for {}", self.get_program());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -3178,8 +3202,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        let _running_pid = RunningPidGuard::with_spared(id, self.spared);
-        self.stop_if_asked(id);
+        let _running_pid = self.register_guard(id);
         trace!(
             "Started process: {} for {}",
             id.unwrap_or_default(),
@@ -3237,8 +3260,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
-        self.stop_if_asked(cp.id());
+        let _running_pid = self.register_guard(cp.id());
         if let Some(text) = self.stdin.take()
             && let Some(mut stdin) = cp.stdin.take()
         {
@@ -3299,8 +3321,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))?;
         // Tracked, so that `kill_all` reaches it when a signal or a panic ends
         // mise but did not reach the terminal's process group.
-        let running = RunningPidGuard::with_spared(Some(cp.id()), self.spared);
-        self.stop_if_asked(Some(cp.id()));
+        let running = self.register_guard(Some(cp.id()));
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, cp.id(), self.interruptible()));
@@ -3348,7 +3369,9 @@ impl<'a> CmdLineRunner<'a> {
         // Not tracked, but its PID may have been an earlier command's.
         #[cfg(unix)]
         let command = claim_untracked_pid(id);
-        self.stop_if_asked(Some(id));
+        if self.asked_to_stop() {
+            self.stop_started(id);
+        }
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
