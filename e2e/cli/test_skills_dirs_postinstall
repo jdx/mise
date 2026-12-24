@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# A `path:` skill that a postinstall hook writes is linked by the install that
+# runs the hook. https://github.com/jdx/mise/discussions/17477
+
+export MISE_SKILLS_AUTO_SYNC=1
+mkdir project
+cd project || exit 1
+
+# In the install itself, reached through a runtime symlink that mise makes only
+# after the hook has run.
+cat >mise.toml <<EOF
+[tools.dummy]
+version = "latest"
+postinstall = 'mkdir -p "\$MISE_TOOL_INSTALL_PATH/share/demo" && echo "# demo" >"\$MISE_TOOL_INSTALL_PATH/share/demo/SKILL.md"'
+
+[skills.demo]
+source = "path:$MISE_DATA_DIR/installs/dummy/latest/share/demo"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/demo/SKILL.md" "# demo"
+assert_succeed "mise install"
+
+# A bootstrap installs the tools the same way.
+rm -rf .agents
+mise uninstall dummy --all
+assert_fail "test -e $MISE_DATA_DIR/installs/dummy/latest/share/demo"
+assert_succeed "mise bootstrap --yes"
+assert "cat .agents/skills/demo/SKILL.md" "# demo"
+
+# Outside the install, from the tool's hook and from the project's.
+rm -rf .agents
+mise uninstall dummy --all
+cat >mise.toml <<'EOF'
+[tools.dummy]
+version = "latest"
+postinstall = 'mkdir -p "$MISE_PROJECT_ROOT/generated/tool" && echo "# tool" >"$MISE_PROJECT_ROOT/generated/tool/SKILL.md"'
+
+[hooks]
+postinstall = 'mkdir -p generated/project && echo "# project" >generated/project/SKILL.md'
+
+[skills.tool]
+source = "path:generated/tool"
+
+[skills.project]
+source = "path:generated/project"
+EOF
+assert_not_contains "mise install 2>&1" "could not"
+assert "cat .agents/skills/tool/SKILL.md" "# tool"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+
+# One that nothing wrote still fails the install, with the others linked.
+rm -rf .agents generated
+mise uninstall dummy --all
+cat >>mise.toml <<'EOF'
+
+[skills.absent]
+source = "path:generated/absent"
+EOF
+assert_fail "mise install" "could not fetch skills: absent"
+assert "cat .agents/skills/tool/SKILL.md" "# tool"
+assert "cat .agents/skills/project/SKILL.md" "# project"
+assert_fail "test -e .agents/skills/absent"
+
+# With automatic syncing off, the skill counts as there but is not linked.
+rm -rf .agents generated
+mise uninstall dummy --all
+sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
+MISE_SKILLS_AUTO_SYNC=0 assert_succeed "mise install"
+assert_fail "test -e .agents/skills/tool"

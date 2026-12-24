@@ -1296,13 +1296,54 @@ pub struct DeclaredFetch {
     pub pending: bool,
     /// The skills that could not be fetched, each already reported.
     pub failed: Vec<String>,
+    /// The `path:` skills as they were before the install, for
+    /// [`DeclaredFetch::settle_local`].
+    local: Vec<LocalSkill>,
+}
+
+/// A declared `path:` skill, which an install may bring into being.
+#[derive(Debug)]
+struct LocalSkill {
+    name: String,
+    source: String,
+    dir: PathBuf,
+    /// It could not be linked before the install.
+    absent: bool,
+}
+
+impl DeclaredFetch {
+    /// Look at the `path:` skills once the tools are installed and their
+    /// runtime symlinks rebuilt, since a hook may write one, perhaps into the
+    /// install that such a link leads to. One that still cannot be linked is
+    /// reported and fails the install as a skill that cannot be fetched does.
+    /// The sync that ran with the install was too early for one that only
+    /// appeared since, so that is linked now.
+    pub async fn settle_local(&mut self, config: &Arc<Config>) {
+        let mut appeared = false;
+        for skill in &self.local {
+            match local_problem(&skill.dir) {
+                Some(why) => {
+                    warn!(
+                        "could not use skill {} from {}: {why}",
+                        skill.name, skill.source
+                    );
+                    self.failed.push(skill.name.clone());
+                }
+                None => appeared |= skill.absent,
+            }
+        }
+        if appeared {
+            super::auto_sync_skills(config).await;
+        }
+    }
 }
 
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and listed in [`DeclaredFetch::failed`] so the others are still
 /// fetched; one that is not what a lockfile says is an error. With `monorepo`,
-/// `config` covers every project of one.
+/// `config` covers every project of one. The `path:` skills are only judged by
+/// [`DeclaredFetch::settle_local`], after the tools are installed.
 pub async fn fetch_declared(
     config: &Arc<Config>,
     cutoff: Option<Timestamp>,
@@ -1315,7 +1356,7 @@ pub async fn fetch_declared(
         ..Default::default()
     };
     if !dry_run {
-        outcome.failed = absent_local_skills(&declarations);
+        outcome.local = local_skills(&declarations);
     }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
@@ -1460,20 +1501,20 @@ fn local_problem(dir: &Path) -> Option<String> {
     }
 }
 
-/// The `path:` skills with nothing to link, each reported. They fail an install
-/// as a skill that cannot be fetched does.
-fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
-    let mut absent = vec![];
-    for declaration in declarations {
-        if let Some(why) = declaration.local_dir().and_then(|dir| local_problem(&dir)) {
-            warn!(
-                "could not use skill {} from {}: {why}",
-                declaration.name, declaration.decl.source
-            );
-            absent.push(declaration.name.clone());
-        }
-    }
-    absent
+/// The `path:` skills, and whether each can be linked yet.
+fn local_skills(declarations: &[Declaration]) -> Vec<LocalSkill> {
+    declarations
+        .iter()
+        .filter_map(|declaration| {
+            let dir = declaration.local_dir()?;
+            Some(LocalSkill {
+                name: declaration.name.clone(),
+                source: declaration.decl.source.clone(),
+                absent: local_problem(&dir).is_some(),
+                dir,
+            })
+        })
+        .collect()
 }
 
 /// Add the fetched skills that have no lock entry to the lockfiles an install

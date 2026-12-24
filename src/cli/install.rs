@@ -833,7 +833,7 @@ impl Install {
             ba.backend()?;
         }
         // Before the tools, so the sync that follows their install links these
-        let skills = crate::skills::fetch_declared(
+        let mut skills = crate::skills::fetch_declared(
             &install_config,
             self.get_before_date()?,
             self.monorepo,
@@ -1017,6 +1017,9 @@ impl Install {
         } else {
             Ok(())
         };
+        // After the rebuild: a `path:` skill may be one that a postinstall hook
+        // writes, reached through a runtime symlink
+        skills.settle_local(&install_config).await;
         combine_with_skills(
             combine_install_and_rebuild(install_error, rebuild_result),
             &skills.failed,
