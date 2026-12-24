@@ -3383,7 +3383,7 @@ type = "Bool"
 
 [provenance_api_failures_fatal]
 default = true
-description = "Fail an install when a provenance API, such as GitHub's attestation API, cannot be reached or queried."
+description = "Fail an install when a provenance API, such as GitHub's attestation API, cannot be reached or queried, except for a GitHub workflow artifact that mise.lock pins."
 docs = """
 Applies to GitHub artifact attestation lookups for aqua and github backend
 tools, to SLSA provenance lookups for github backend tools, and to the attestation
@@ -3392,6 +3392,10 @@ to warn and install without that check, for example on a build network that
 cannot reach the GitHub API. Checksum failures, provenance that fails
 verification, and provenance that the lockfile already requires for the tool
 still fail the install.
+
+A [workflow artifact](/dev-tools/backends/github.html#workflow-artifacts) that
+`mise.lock` pins without provenance is an exception: a failed lookup only warns,
+unless verification is forced.
 """
 env = "MISE_PROVENANCE_API_FAILURES_FATAL"
 type = "Bool"

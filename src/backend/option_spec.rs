@@ -23,6 +23,7 @@ pub(crate) fn install_time_option_keys_for_type(backend_type: &BackendType) -> V
             // Not part of the artifact's identity, but a requirement removed
             // from config must not come back from cached install options.
             keys.push("attestations_since".into());
+            keys.extend(github::WORKFLOW_OPTIONS.map(String::from));
             keys
         }
         BackendType::Gitlab | BackendType::Forgejo => github::install_time_option_keys(),

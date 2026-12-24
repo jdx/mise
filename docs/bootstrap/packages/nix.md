@@ -20,6 +20,10 @@ mise bootstrap packages apply --manager nix --dry-run
 mise bootstrap packages apply --manager nix
 ```
 
+This manager needs Nix. To install a nixpkgs tool for a project without Nix, use
+the experimental [`nix` backend](/dev-tools/backends/nix.html), as in
+`mise use nix:jq`.
+
 The packages belong to your Nix profile, not to a project. They use the normal
 Nix profile `PATH` setup, get no mise shims, and never need sudo.
 

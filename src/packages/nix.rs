@@ -5,8 +5,8 @@ mod publication;
 use super::fingerprint::{Verification, digest, digest_until};
 use super::provider::NixGroup;
 use crate::backend::{
-    NixCache, NixRoot,
-    nix_backend::{admission::admit, nixpkgs as inputs, private},
+    NixRoot,
+    nix_backend::{admission::admit, cache_transport, nixpkgs as inputs, private},
 };
 use crate::{file, hash};
 use eyre::{Result, WrapErr, ensure, eyre};
@@ -462,20 +462,13 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
     file::run_blocking(|| {
         let root = NixRoot::prepare()?;
         let parent = root.path();
-        let mut cache = None;
         publication::materialize(
             parent,
             &root.store(),
             group,
             outputs,
             &jdix_lib::nix::Client::default(),
-            |key| {
-                let client = match cache.as_ref() {
-                    Some(client) => client,
-                    None => cache.insert(NixCache::new().map_err(io::Error::other)?),
-                };
-                client.fetch(key)
-            },
+            cache_transport(),
         )
         .map_err(|err| crate::backend::nix_backend::hint_short_root(err, parent))?;
         root.after_install();
