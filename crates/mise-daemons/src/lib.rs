@@ -1320,6 +1320,7 @@ fn build(
             env,
             runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
+            init: &init,
         })?;
         // The check a templated image gets in init uses a filter only `mise x` has.
         // Windows refuses such an image whatever `mise` says.
@@ -3122,6 +3123,25 @@ mod tests {
         // Another slot is clear, and so is the primary checkout itself.
         assert!(primary_collisions(116, None, &named(5289, 5548)).is_empty());
         assert!(primary_collisions(0, None, &named(5173, 5432)).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_templated_image_that_init_checks_is_the_one_run_starts() {
+        let daemon = |init: &str| {
+            let text = format!("[daemons.db]\nimage = '{{{{ vars.img }}}}'\nport = 5432\n{init}");
+            let set = load(&files(&[("/project/mise.toml", &text)])).unwrap();
+            set.daemons["db"].table["run"].as_str().unwrap().to_string()
+        };
+        let run = daemon("init = 'docker pull {{ image }}'");
+        assert!(run.contains("{{ mise_image | quote }}"), "{run}");
+        assert!(!run.contains("'{{ vars.img }}'"), "{run}");
+        // With nothing to check, run reads the template as before.
+        let run = daemon("");
+        assert!(run.contains("'{{ vars.img }}'"), "{run}");
+
+        let text = "[daemons.db]\nimage = 'x'\nports.mise_image = 8080\n";
+        assert!(load(&files(&[("/project/mise.toml", text)])).is_err());
     }
 
     #[test]

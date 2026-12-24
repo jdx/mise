@@ -240,9 +240,10 @@ pub fn take(name: &str, table: &mut toml::Table) -> Result<Option<Decl>> {
         };
         for (key, value) in declared {
             validate_port_name(name, key)?;
-            // Only a container has `{{ image }}`, which a port of that name would shadow.
-            if key == "image" {
-                bail!("[daemons.{name}].ports.image: a container's port cannot be named image");
+            // Only a container has `{{ image }}`, which a port of that name would
+            // shadow, as `mise_image` would the checked value of a templated one.
+            if key == "image" || key == "mise_image" {
+                bail!("[daemons.{name}].ports.{key}: a container's port cannot be named {key}");
             }
             // `http` and `http_port` are exported as the same variable.
             let var = crate::presets::named_port_var("DAEMON", key);
@@ -409,6 +410,8 @@ pub struct Context<'a> {
     pub runtime_env: Option<String>,
     /// Where `data_mount` is stored when `data_dir` is not set.
     pub default_data_dir: PathBuf,
+    /// The steps that run before the container, as written.
+    pub init: &'a [String],
 }
 
 /// The container's name: unique per project checkout and daemon, and stable, so
@@ -445,6 +448,7 @@ impl Decl {
             env,
             runtime_env,
             default_data_dir,
+            init,
         } = cx;
         let container = container_name(namespace, name);
         let mut publish = Vec::new();
@@ -573,6 +577,7 @@ impl Decl {
         // Flags above are ours; what follows is the user's, and never a flag with a value.
         let ours = args.len();
         args.extend(self.runtime_args.iter().cloned());
+        let image_at = args.len();
         args.push(self.image.clone());
         if cfg!(windows) {
             if let Some(command) = &self.command {
@@ -611,7 +616,16 @@ impl Decl {
                 _ => run.push(quote(word)),
             }
         }
-        run.extend(args[ours..].iter().map(quote));
+        // When `init` checks a templated image, the container runs the value that
+        // was checked, not a second reading of the template.
+        let checked = is_templated_and_used(&self.image, init);
+        for (index, word) in args.iter().enumerate().skip(ours) {
+            run.push(if checked && index == image_at {
+                "{{ mise_image | quote }}".to_string()
+            } else {
+                quote(word)
+            });
+        }
         match &self.command {
             Some(Command::Line(line)) => run.push(line.clone()),
             Some(Command::Argv(argv)) => run.extend(argv.iter().map(quote)),
@@ -976,8 +990,11 @@ pub fn render_init(
 /// Whether `init` uses an image that is itself a template.
 pub fn needs_image_guard(steps: &[String], vars: &IndexMap<String, String>) -> bool {
     vars.get("image")
-        .is_some_and(|image| IMAGE_TEMPLATE.is_match(image))
-        && steps.iter().any(|step| IMAGE_VARIABLE.is_match(step))
+        .is_some_and(|image| is_templated_and_used(image, steps))
+}
+
+fn is_templated_and_used(image: &str, steps: &[String]) -> bool {
+    IMAGE_TEMPLATE.is_match(image) && steps.iter().any(|step| IMAGE_VARIABLE.is_match(step))
 }
 
 /// The value of a templated image is known only once the daemon starts, so a step
@@ -1159,6 +1176,7 @@ mod tests {
             env: vec![],
             runtime_env: None,
             default_data_dir: PathBuf::from("/state/data/db"),
+            init: &[],
         }
     }
 
