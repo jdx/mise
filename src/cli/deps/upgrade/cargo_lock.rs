@@ -144,7 +144,9 @@ fn keep_edges(before: &str, after: &str) -> Option<String> {
         };
         let mut dependencies = package.dependencies.clone();
         for dependency in &mut dependencies {
-            if had.contains(dependency) {
+            // A version that is new to the lockfile is an update of its own.
+            let locked = |old: &Package| old.id == *dependency || follows(dependency, &old.id);
+            if had.contains(dependency) || !old.iter().any(locked) {
                 continue;
             }
             // Which of several versions of one crate took the other's place
@@ -418,7 +420,11 @@ checksum = "cc"
         // The version it had is gone, and nothing compatible took its place.
         let gone = update("1.0.1", "2.0.0", "4.0.0");
         assert_eq!(settle(&before, gone.clone(), |_| panic!()), gone);
+        // The other version was not locked before: it is an update.
+        let before = before.replace("\"2.0.0\"", "\"1.0.0\"");
+        assert_eq!(settle(&before, after.clone(), |_| panic!()), after);
         // Nothing was shuffled.
+        let before = update("1.0.0", "3.0.0", "3.0.0");
         let plain = update("1.0.1", "3.0.0", "3.0.0");
         assert_eq!(settle(&before, plain.clone(), |_| panic!()), plain);
     }
