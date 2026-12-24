@@ -261,7 +261,8 @@ both the registry and one of those host then comes from the registry.
 
 The exemption relies on the version list, which says nothing about other indexes.
 A tool that [`sources`](#indexes-and-sources) pins to another index keeps the
-cutoff; set `exclude-newer = false` on that index if it serves no upload times.
+cutoff. Such a tool installs only from a graph, not from a version-only entry, so
+set `exclude-newer = false` on that index if it serves no upload times.
 For a tool configured with several versions, `mise lock` reads the list from the
 first entry's registry, so a later entry with a different `registry_url` keeps
 the cutoff too.

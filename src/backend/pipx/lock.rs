@@ -609,10 +609,11 @@ impl PIPXBackend {
         ) else {
             return vec![];
         };
-        // Compare the indexes, as one can be written as more than one URL.
         let same_index = Self::registry_url_or_global(own.as_deref())
-            .and_then(|own| self.root_registry(tv, &own))
-            .and_then(|root| is_same_index(&root, &listed))
+            .and_then(|own| {
+                let root = self.root_registry(tv, &own)?;
+                lists_index(&listed, &root, root != own)
+            })
             .unwrap_or(false);
         if !same_index {
             debug!(
@@ -1390,17 +1391,20 @@ pub(super) fn uv_index_url(registry: &str) -> Result<String> {
     Ok(url.into())
 }
 
-/// Whether two registry URLs name one index: the same simple index, whatever login
-/// either URL carries.
-fn is_same_index(a: &str, b: &str) -> Result<bool> {
-    let index = |registry: &str| -> Result<url::Url> {
-        let mut url = url::Url::parse(&uv_index_url(registry)?)?;
+/// Whether the version list read through the registry URL `listed` is that of the index
+/// at `root`, comparing the indexes since one can be written as more than one URL.
+///
+/// A login in a URL names the account that reads the index, and accounts need not be
+/// served the same releases. An index that `sources` names (`pinned`) cannot carry one,
+/// so there the login of the listing URL says nothing.
+fn lists_index(listed: &str, root: &str, pinned: bool) -> Result<bool> {
+    let mut listed = url::Url::parse(&uv_index_url(listed)?)?;
+    if pinned {
         // Neither call fails for a URL with a host, which `uv_index_url` returned.
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        Ok(url)
-    };
-    Ok(index(a)? == index(b)?)
+        let _ = listed.set_username("");
+        let _ = listed.set_password(None);
+    }
+    Ok(listed.as_str() == uv_index_url(root)?)
 }
 
 /// Whether a registry URL names the JSON API: its path ends in `/json`, whatever trailing
@@ -1756,6 +1760,19 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             PIPXBackend::version_from_distribution_filename("demo", &filename).as_deref(),
             Some("1.0+local")
         );
+    }
+
+    #[test]
+    fn a_listing_login_is_ignored_only_against_a_named_index() {
+        let listed = "https://one@packages.example.com/simple/{}/";
+        let bare = "https://packages.example.com/simple/{}/";
+        let other = "https://two@packages.example.com/simple/{}/";
+        assert!(lists_index(listed, listed, false).unwrap());
+        assert!(!lists_index(listed, other, false).unwrap());
+        assert!(!lists_index(listed, bare, false).unwrap());
+        assert!(lists_index(listed, bare, true).unwrap());
+        let elsewhere = "https://packages.example.com/private/{}/";
+        assert!(!lists_index(listed, elsewhere, true).unwrap());
     }
 
     #[test]

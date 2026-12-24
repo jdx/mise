@@ -989,14 +989,19 @@ impl Backend for PIPXBackend {
             match self.resolve_uv_lock(&ctx.config, &tv).await {
                 Ok(lock) => tv.uv_lock = Some(lock),
                 Err(error) => {
+                    // `indexes` and `sources` have no version-only install, so the
+                    // refusal of one follows.
+                    let index_options = PipxOptions::new(&request_options).has_index_options();
+                    let next = if index_options {
+                        ""
+                    } else {
+                        "; installing with version-only resolution"
+                    };
                     warn!(
-                        "{} dependency graph unavailable; installing with version-only resolution: {error}",
+                        "{} dependency graph unavailable{next}: {error}",
                         self.ba.short
                     );
-                    // Not with `indexes` or `sources`, which have no version-only
-                    // install.
-                    tv.uv_graph_unavailable =
-                        !PipxOptions::new(&request_options).has_index_options();
+                    tv.uv_graph_unavailable = !index_options;
                     return Ok(tv);
                 }
             }
