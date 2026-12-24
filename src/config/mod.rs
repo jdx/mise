@@ -98,6 +98,7 @@ use monorepo::{
     warn_if_monorepo_lockfile_default_changes,
 };
 pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
+pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
     generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
     lock_command, rebuild_shims_and_runtime_symlinks,

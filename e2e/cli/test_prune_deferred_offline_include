@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# The deferred removal reloads the config after it removes a version. That must not fetch
+# a remote `include` again: the command it runs in fetches it once, as without a removal.
+
+mkdir -p www
+python3 - <<'PY'
+import zipfile
+
+with zipfile.ZipFile("www/fragment.zip", "w") as z:
+    z.writestr("mise.toml", '[env]\nFROM_FRAGMENT = "1"\n')
+PY
+start_http_server --handler - <<'PY'
+import http.server
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open("requests.log", "a") as log:
+            log.write(self.path + "\n")
+        with open("www/fragment.zip", "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+PY
+
+# Every load of the config finds the cached fragment out of date.
+export MISE_FETCH_REMOTE_VERSIONS_CACHE=0s
+cat >mise.toml <<EOF
+include = ["zip::http://127.0.0.1:$HTTP_PORT/fragment.zip"]
+EOF
+installs="$MISE_DATA_DIR/installs/dummy"
+mkdir -p "$installs/1.0.0"
+
+assert "mise env --json | jq -r .FROM_FRAGMENT" "1"
+rm requests.log
+
+# Without a removal. `mise env` would use the cached copy.
+assert_succeed "mise config"
+assert "wc -l <requests.log | tr -d ' '" "1"
+rm requests.log
+
+cat >"$MISE_STATE_DIR/tool-purgatory.json" <<EOF
+{"schema_version":1,"entries":{
+  "old":{"install_path":"$installs/1.0.0","display":"dummy@1.0.0","remove_after":0}
+}}
+EOF
+assert_succeed "mise config"
+assert_directory_not_exists "$installs/1.0.0"
+assert "wc -l <requests.log | tr -d ' '" "1"

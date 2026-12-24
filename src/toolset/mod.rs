@@ -1599,7 +1599,15 @@ pub async fn prunable_tools_with_sources(
     if let Some(progress) = progress {
         progress.set_message("resolving tools for this directory".into());
     }
-    let ts = ToolsetBuilder::new().build(config).await?;
+    // Only installed versions can be pruned, so a remote version list cannot change
+    // the result, and looking one up for each missing tool stalls on a slow network.
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .build(config)
+        .await?;
     if let Some(progress) = progress {
         progress.set_message("listing installed versions".into());
     }
@@ -2532,6 +2540,10 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, O
 /// unreachable remote would otherwise cost a timeout for each one, so a failed
 /// lookup is remembered too.
 async fn rolling_head(config: &Arc<Config>, backend: &Arc<dyn Backend>) -> Option<String> {
+    // Not remembered: the network may only be off for the deferred cleanup.
+    if Settings::get().offline() {
+        return None;
+    }
     static HEADS: std::sync::Mutex<BTreeMap<String, Option<String>>> =
         std::sync::Mutex::new(BTreeMap::new());
     // Keyed by the full source, since two projects can alias different
@@ -2556,6 +2568,13 @@ async fn collect_needed_versions(
     source: &Path,
     needed: &mut NeededVersions,
 ) -> Result<()> {
+    // Which version a request that did not resolve stands for is unknown, so none of the
+    // tool's versions may go.
+    for (ba, tvl) in &ts.versions {
+        if tvl.versions.len() < tvl.requests.len() {
+            keep_every_installation(ba, source, needed);
+        }
+    }
     for (_, tv) in ts.list_current_versions() {
         needed
             .entry(needed_key(&tv))

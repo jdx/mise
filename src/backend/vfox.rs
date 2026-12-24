@@ -1111,6 +1111,11 @@ impl VfoxBackend {
         };
         // Offline, an expired cache still answers and a missing one means no
         // aliases, so the plugin never contacts its registry.
+        // The deferred cleanup must know that it cannot tell, or it would remove the
+        // version an alias names.
+        if mise_util::network::is_suspended() {
+            return cache.get_cached();
+        }
         if Settings::get().offline() {
             return Ok(cache.get_cached().unwrap_or_default());
         }
