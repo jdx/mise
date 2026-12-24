@@ -46,6 +46,9 @@ pub struct DaemonSettings {
     #[serde(default)]
     #[schemars(extend("default" = true))]
     pub namespace_per_worktree: Option<bool>,
+    /// Project component of this project's proxy hostnames, shared with other projects that set the same label, so their daemons are served as one project. Daemon IDs still use the namespace. Needs pitchfork 2.41.0 or later.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 impl DaemonSettings {
@@ -59,6 +62,9 @@ impl DaemonSettings {
         }
         if other.namespace_per_worktree.is_some() {
             self.namespace_per_worktree = other.namespace_per_worktree;
+        }
+        if other.label.is_some() {
+            self.label = other.label;
         }
     }
 

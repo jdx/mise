@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+
+# Two repositories with one `[daemons_settings] label` are served as one project,
+# and stay that way after mise registers either of them again. Needs a pitchfork
+# with `config add --shared`.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  echo "Skipping: set MISE_TEST_PITCHFORK to a pitchfork with 'config add --shared'"
+  exit 0
+fi
+if ! "$MISE_TEST_PITCHFORK" config add --help 2>&1 | grep -q -- '--shared'; then
+  echo "Skipping: $MISE_TEST_PITCHFORK has no 'config add --shared'"
+  exit 0
+fi
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+# Unix socket paths are short, so keep these directly under the harness-owned
+# $TMPDIR (which the harness removes) rather than nesting them deeper.
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pfc"
+export PITCHFORK_INTERVAL=500ms
+export PITCHFORK_PROXY_ENABLE=true
+export PITCHFORK_PROXY_HTTPS=false
+export PITCHFORK_PROXY_DNS=false
+export PITCHFORK_PROXY_SYNC_HOSTS=false
+export PITCHFORK_PROXY_AUTO_TRUST=false
+export PITCHFORK_PROXY_TLD=localhost
+PITCHFORK_PROXY_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+export PITCHFORK_PROXY_PORT
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+PITCHFORK_MISE_BIN="$(command -v mise)" pitchfork supervisor start
+
+port=43200
+for svc in api web; do
+  mkdir "billing-$svc"
+  git -C "billing-$svc" init -q
+  cat >"billing-$svc/mise.toml" <<TOML
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "billing-$svc"
+label = "billing"
+[daemons.$svc]
+run = "exec python3 -m http.server \$${svc^^}_PORT --bind 127.0.0.1"
+port = { auto = true, base = $port }
+ready_cmd = "curl -fsS http://127.0.0.1:\$${svc^^}_PORT/proof"
+TOML
+  echo "$svc" >"billing-$svc/proof"
+  mise trust -q "billing-$svc/mise.toml"
+  port=$((port + 10))
+done
+
+serves() {
+  local hostport="$1.billing.localhost:$PITCHFORK_PROXY_PORT" status=000
+  # A project registered a moment ago can take a second to be routable.
+  for _ in $(seq 20); do
+    status=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 30 --resolve "$hostport:127.0.0.1" "http://$hostport/proof") || status=000
+    [[ $status == 200 ]] && break
+    sleep 1
+  done
+  assert "echo $status" "200"
+  assert "curl --noproxy '*' -fsS --max-time 30 --resolve '$hostport:127.0.0.1' 'http://$hostport/proof'" "$1"
+}
+
+for svc in api web; do
+  (cd "billing-$svc" && mise daemons start)
+done
+serves api
+serves web
+assert "cd billing-api && mise daemons urls --json | jq -r '.[] | select(.name == \"api\") | .url'" \
+  "http://api.billing.localhost:$PITCHFORK_PROXY_PORT"
+
+# Registering one project again keeps it shared.
+(cd billing-api && mise daemons stop && mise daemons start)
+serves api
+serves web
+
+# A project inheriting a namespace shares its registration, so it cannot have
+# another label.
+mkdir billing-api/sub
+cat >billing-api/sub/mise.toml <<'TOML'
+[daemons_settings]
+label = "other"
+[daemons.worker]
+run = "exec sleep 60"
+TOML
+mise trust -q billing-api/sub/mise.toml
+assert_fail "cd billing-api/sub && mise daemons urls" "has another [daemons_settings] label"

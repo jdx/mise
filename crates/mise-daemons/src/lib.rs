@@ -930,6 +930,14 @@ fn load_from(
         let resolved = settings_for(&settings, &root);
         let namespace = runtime::resolve_namespace(&root, Some(&resolved))?;
         if let Some(dir) = namespace_dir(&settings, &root, &namespace) {
+            // Projects registered under one namespace have one hostname label.
+            if settings_for(&settings, &dir).label != resolved.label {
+                bail!(
+                    "{} inherits its daemon namespace from {} but has another [daemons_settings] label; declare the label beside that namespace, or give this project its own namespace",
+                    root.display(),
+                    dir.display()
+                );
+            }
             set.namespace_dirs.insert(root.clone(), dir);
         }
         set.namespaces.insert(root, namespace);
@@ -4191,10 +4199,12 @@ mod tests {
         let mut merged = DaemonSettings {
             namespace: Some("entiredb".into()),
             namespace_per_worktree: Some(true),
+            ..Default::default()
         };
         merged.merge(DaemonSettings {
             namespace: None,
             namespace_per_worktree: Some(false),
+            ..Default::default()
         });
         assert_eq!(merged.namespace.as_deref(), Some("entiredb"));
         assert!(!merged.namespace_per_worktree());
