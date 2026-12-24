@@ -280,27 +280,40 @@ fn is_unchanged(old: &InlineTable, key: &str, new: &Value) -> bool {
     old.get(key).is_some_and(|old| same_value(old, new))
 }
 
+/// Whether the entry was loaded with this value for the `install_env` variable.
+fn is_unchanged_env(old: &InlineTable, name: &str, new: &Value) -> bool {
+    old.get("install_env")
+        .and_then(Value::as_inline_table)
+        .is_some_and(|env| is_unchanged(env, name, new))
+}
+
 /// Give each variable of `fresh.install_env` that the file spells as a flat
 /// `"install_env.NAME"` key that spelling too. It stays in the nested table only
 /// when the file has it there as well: either spelling can be the one mise reads,
-/// so both get the value.
-fn keep_flat_install_env(entry: &InlineTable, fresh: &mut InlineTable) {
+/// so both get a changed value. An unchanged variable keeps what each spelling says.
+fn keep_flat_install_env(entry: &InlineTable, fresh: &mut InlineTable, old: &InlineTable) {
     let Some(Value::InlineTable(mut env)) = fresh.remove("install_env") else {
         return;
     };
     let nested = entry.get("install_env").and_then(Value::as_inline_table);
-    for (key, _) in entry.iter() {
+    for (key, written) in entry.iter() {
         let Some(name) = key.strip_prefix("install_env.") else {
             continue;
         };
-        let value = if nested.is_some_and(|nested| nested.contains_key(name)) {
-            env.get(name).cloned()
-        } else {
-            env.remove(name)
+        let Some(value) = env.get(name).cloned() else {
+            continue;
         };
-        if let Some(value) = value {
-            fresh.insert(key, value);
+        let unchanged = is_unchanged_env(old, name, &value);
+        match nested.and_then(|nested| nested.get(name)) {
+            Some(shadowed) if unchanged => {
+                env.insert(name, shadowed.clone());
+            }
+            Some(_) => {}
+            None => {
+                env.remove(name);
+            }
         }
+        fresh.insert(key, if unchanged { written.clone() } else { value });
     }
     if !env.is_empty() {
         fresh.insert("install_env", env.into());
@@ -317,7 +330,7 @@ fn merge_inline_entry(
 ) -> InlineTable {
     let (selector, selector_value) = tool_request_selector(request);
     fresh.remove("version");
-    keep_flat_install_env(&entry, &mut fresh);
+    keep_flat_install_env(&entry, &mut fresh, old);
     let existing_selector = TOOL_SELECTOR_KEYS
         .iter()
         .find(|key| entry.contains_key(key))
@@ -421,7 +434,11 @@ fn insert_inline_value_preserving_decor(table: &mut InlineTable, key: &str, mut 
     table.insert_formatted(&key, value);
 }
 
-fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionOptions) {
+fn update_install_env_table(
+    table: &mut toml_edit::Table,
+    options: &ToolVersionOptions,
+    old: &InlineTable,
+) {
     // a variable the table spells as a flat `"install_env.NAME"` key stays one, and is
     // written to the nested table too only when it is already there
     let in_nested: Vec<String> = table
@@ -436,7 +453,7 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
             return true;
         };
         let new = Value::from(env_value.clone());
-        if !same_item(item, &new) {
+        if !same_item(item, &new) && !is_unchanged_env(old, name, &new) {
             insert_table_item_preserving_decor(table, &flat, Item::Value(new));
         }
         in_nested.contains(name)
@@ -449,7 +466,9 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
         Some(Item::Table(env)) => {
             for (key, env_value) in &nested {
                 let new = Value::from(env_value.clone());
-                if env.get(key).is_some_and(|item| same_item(item, &new)) {
+                if env.get(key).is_some_and(|item| same_item(item, &new))
+                    || (env.contains_key(key) && is_unchanged_env(old, key, &new))
+                {
                     continue;
                 }
                 insert_table_item_preserving_decor(env, key, value(env_value.clone()));
@@ -458,7 +477,9 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
         Some(Item::Value(Value::InlineTable(env))) => {
             for (key, env_value) in &nested {
                 let new = Value::from(env_value.clone());
-                if is_unchanged(env, key, &new) {
+                if is_unchanged(env, key, &new)
+                    || (env.contains_key(key) && is_unchanged_env(old, key, &new))
+                {
                     continue;
                 }
                 insert_inline_value_preserving_decor(env, key, new);
@@ -498,7 +519,7 @@ fn update_explicit_tool_options(
         }
         insert_table_item_preserving_decor(table, key, Item::Value(value.clone()));
     }
-    update_install_env_table(table, options);
+    update_install_env_table(table, options, old);
 }
 
 fn update_standard_tool_table(

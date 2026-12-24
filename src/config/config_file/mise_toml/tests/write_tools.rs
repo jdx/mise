@@ -1490,3 +1490,30 @@ async fn test_replace_versions_writes_both_spellings_of_an_install_env_variable(
         file::remove_file(&p).unwrap();
     }
 }
+
+#[tokio::test]
+async fn test_replace_versions_leaves_unchanged_install_env_spellings_apart() {
+    for (file_name, input) in [
+        (
+            ".shadowed-env-inline.mise.toml",
+            indoc! {r#"
+                [tools]
+                dummy = { version = "1.0.0", "install_env.FOO" = "a", install_env = { FOO = "b" } }
+            "#},
+        ),
+        (
+            ".shadowed-env-table.mise.toml",
+            indoc! {r#"
+                [tools.dummy]
+                version = "1.0.0"
+                "install_env.FOO" = "a"
+
+                [tools.dummy.install_env]
+                FOO = "b"
+            "#},
+        ),
+    ] {
+        let dump = bump_dummy(file_name, input).await;
+        assert_eq!(dump, input.replace("1.0.0", "1.1.0"));
+    }
+}
