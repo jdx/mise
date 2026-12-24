@@ -1,7 +1,7 @@
 //! Tells a `cargo update` that updated something from one that only shuffled
 //! `Cargo.lock`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eyre::{Result, eyre};
 use semver::{Version, VersionReq};
@@ -136,6 +136,12 @@ fn keep_edges(before: &str, after: &str) -> Option<String> {
     let old = packages(&old)?;
     let now = packages(&new)?;
     let had: BTreeMap<_, _> = old.iter().map(|p| (&p.id, &p.dependencies)).collect();
+    // What the updated packages, the new ones and the project's own depend on.
+    let brought_in: BTreeSet<_> = now
+        .iter()
+        .filter(|p| p.id.source.is_none() || !had.contains_key(&p.id))
+        .flat_map(|p| &p.dependencies)
+        .collect();
     let mut kept = BTreeMap::new();
     for (index, package) in now.iter().enumerate() {
         // The project's own crates can have changed their requirements.
@@ -144,9 +150,12 @@ fn keep_edges(before: &str, after: &str) -> Option<String> {
         };
         let mut dependencies = package.dependencies.clone();
         for dependency in &mut dependencies {
-            // A version that is new to the lockfile is an update of its own.
+            // A version that is new to the lockfile, and that no other update
+            // brought in, is an update of its own.
             let locked = |old: &Package| old.id == *dependency || follows(dependency, &old.id);
-            if had.contains(dependency) || !old.iter().any(locked) {
+            if had.contains(dependency)
+                || !(old.iter().any(locked) || brought_in.contains(dependency))
+            {
                 continue;
             }
             // Which of several versions of one crate took the other's place
@@ -423,6 +432,15 @@ checksum = "cc"
         // The other version was not locked before: it is an update.
         let before = before.replace("\"2.0.0\"", "\"1.0.0\"");
         assert_eq!(settle(&before, after.clone(), |_| panic!()), after);
+        // Unless another update brought it in, which leaves `parent` as it was.
+        let brought_in = after.replace(
+            "version = \"1.0.1\"\n",
+            "version = \"1.0.1\"\ndependencies = [\"syn 2.0.0\"]\n",
+        );
+        assert_ne!(brought_in, after);
+        let settled = settle(&before, brought_in, same);
+        assert_eq!(settled.matches("syn 3.0.0 (registry").count(), 1);
+        assert_eq!(settled.matches("\"syn 2.0.0\"").count(), 1, "{settled}");
         // Nothing was shuffled.
         let before = update("1.0.0", "3.0.0", "3.0.0");
         let plain = update("1.0.1", "3.0.0", "3.0.0");
