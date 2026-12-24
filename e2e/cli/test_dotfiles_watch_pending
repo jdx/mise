@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A populated tree moved into a missing tracked path is captured without a
 # periodic scan or a later edit inside the tree.
-# macOS sometimes never reports a move made right after the watcher started;
+# macOS appears to drop the event for the move now and then on busy hosts;
 # the watcher's check of missing paths, once a minute, captures it then.
 require_cmd git
 export MISE_EXPERIMENTAL=0
