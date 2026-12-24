@@ -121,6 +121,7 @@ impl DepsInstall {
                         resolve: ResolveOptions::without_lockfile_warnings(),
                         installing: true,
                         keeps_installed: true,
+                        destination: None,
                     },
                     &mut [],
                 )

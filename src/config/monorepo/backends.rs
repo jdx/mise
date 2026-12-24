@@ -21,7 +21,7 @@ use crate::config::filenames::load_idiomatic_filenames;
 use crate::file::display_path;
 use crate::install_layout::resolver;
 use crate::lockfile;
-use crate::plugins::PluginType;
+use crate::plugins::{PluginType, display_git_url};
 use crate::toolset::{
     ResolveOptions, SettledVersions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset,
     configured_options_for_runtime_request, install_resolve_options, installed_version_to_keep,
@@ -30,6 +30,8 @@ use crate::toolset::{
 /// What two backends would share if both provided one version of a tool.
 pub enum SharedPlace {
     InstallDir,
+    /// The directory `--shared` or `--system` installs into, whatever the layout.
+    Destination(PathBuf),
     Lockfile(PathBuf),
 }
 
@@ -94,6 +96,13 @@ pub fn warn_other_backend_used(
             "they would share one install directory".to_string(),
             "set `install_layout = \"identity\"` (experimental), or ".to_string(),
         ),
+        SharedPlace::Destination(path) => (
+            format!(
+                "{} has one install directory for each version of a tool",
+                display_path(path)
+            ),
+            String::new(),
+        ),
         SharedPlace::Lockfile(path) => (
             format!(
                 "{} has one backend for each version of a tool",
@@ -118,6 +127,8 @@ pub struct SettleOptions {
     pub installing: bool,
     /// Whether an installed version stays when a release-age cutoff hides it.
     pub keeps_installed: bool,
+    /// The directory to install into, where the command names one.
+    pub destination: Option<PathBuf>,
 }
 
 struct Resolver<'a> {
@@ -159,7 +170,13 @@ pub(super) struct Settled {
     versions: SettledVersions,
     /// The configured requests that were given another backend, with the options of their
     /// own that a run in the project looks up its lockfile entry with.
-    recorded: Vec<ToolRequest>,
+    recorded: Vec<Recorded>,
+}
+
+struct Recorded {
+    request: ToolRequest,
+    /// Whether another project uses what the same config file asks for as it is.
+    beside_original: bool,
 }
 
 struct Candidate {
@@ -207,7 +224,7 @@ impl Candidate {
     }
 
     /// What this and `other` share, when they are one version from two backends.
-    fn shares_with(&self, other: &Self) -> Option<SharedPlace> {
+    fn shares_with(&self, other: &Self, destination: Option<&Path>) -> Option<SharedPlace> {
         let (a, b) = (self.tv.as_ref()?, other.tv.as_ref()?);
         let installed = |tv: &ToolVersion| {
             !matches!(
@@ -226,6 +243,10 @@ impl Candidate {
             && lockfile::same_file_path(path, other)
         {
             return Some(SharedPlace::Lockfile(path.clone()));
+        }
+        if let Some(destination) = destination {
+            return (a.ba().tool_dir_name() == b.ba().tool_dir_name())
+                .then(|| SharedPlace::Destination(destination.to_path_buf()));
         }
         let own_dirs = resolver::governs(a) && resolver::governs(b);
         (!own_dirs && a.ba().installs_path() == b.ba().installs_path())
@@ -264,12 +285,13 @@ impl MonorepoUnion {
     }
 
     /// Install the plugins that the projects declare. A plugin is installed once for all of
-    /// them, so where two declare another source for one name, say which is used.
+    /// them, so where two declare another source for one name, say which is used. Returns
+    /// whether one was installed.
     pub async fn ensure_plugins_installed(
         &self,
         config: &Arc<Config>,
         dry_run: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let used: HashMap<&str, &str> = (self.repo_urls.iter())
             .map(|(key, url)| (PluginType::from_plugin_entry(key, url).1, url.as_str()))
             .collect();
@@ -280,17 +302,17 @@ impl MonorepoUnion {
                     && *used != url
                 {
                     warn_once!(
-                        "plugin {name} comes from {used} for every project, not from {url} as {} \
+                        "plugin {name} comes from {} for every project, not from {} as {} \
                          chooses: a plugin is installed once for each name. To use both, give \
                          one of them another name in `[plugins]`",
+                        display_git_url(used),
+                        display_git_url(url),
                         display_path(project.root()),
                     );
                 }
             }
         }
-        Toolset::ensure_config_plugins_installed_from_urls(config, &self.repo_urls, dry_run)
-            .await?;
-        Ok(())
+        Toolset::ensure_config_plugins_installed_from_urls(config, &self.repo_urls, dry_run).await
     }
 
     /// The tools of the config file `cf`, as the closest project to it resolves them.
@@ -328,6 +350,7 @@ impl MonorepoUnion {
         let resolver = Resolver { config, options };
         self.unsettled = Some(self.tool_request_set.clone());
         let mut unique = UniqueRequests::by_lockfile(config);
+        self.unsettled_tasks = tasks.to_vec();
         for (ba, requests) in &mut self.tool_request_set.tools {
             // Installed with these, so they have a say, but nothing here asks for them.
             let beside = (self.root_requests.tools.get(ba)).map_or(&[][..], Vec::as_slice);
@@ -362,14 +385,15 @@ impl MonorepoUnion {
     /// `installed`, the requests to install, as their lockfiles record them. Projects whose
     /// tool comes from one install have one set of options there and their own here.
     pub fn recorded_requests(&self, mut installed: ToolRequestSet) -> ToolRequestSet {
+        for own in self.settled.recorded.iter().filter(|r| !r.beside_original) {
+            let own = &own.request;
+            if let Some(requests) = installed.tools.get_mut(own.ba()) {
+                requests.retain(|r| r.source() != own.source() || r.version() != own.version());
+            }
+        }
         for own in &self.settled.recorded {
-            let Some(requests) = installed.tools.get_mut(own.ba()) else {
-                continue;
-            };
-            let this = |r: &ToolRequest| r.source() == own.source() && r.version() == own.version();
-            match requests.iter_mut().find(|r| this(r)) {
-                Some(request) => *request = own.clone(),
-                None => requests.push(own.clone()),
+            if let Some(requests) = installed.tools.get_mut(own.request.ba()) {
+                push_unique(requests, vec![own.request.clone()]);
             }
         }
         installed
@@ -391,6 +415,7 @@ impl MonorepoUnion {
         let preference = BackendPreference::load(config).await?;
         let resolver = Resolver { config, options };
         let mut named = vec![];
+        let mut seen: Vec<Arc<BackendArg>> = vec![];
         for request in requests {
             let configured = configured.tools.get(request.ba());
             let configured = configured.map(Vec::as_slice).unwrap_or_default();
@@ -407,6 +432,15 @@ impl MonorepoUnion {
             {
                 named.push(request);
                 continue;
+            }
+            // The versions that the tasks were compared with before are not installed.
+            if !seen.contains(request.ba()) {
+                seen.push(request.ba().clone());
+                for (task, original) in tasks.iter_mut().zip(&self.unsettled_tasks) {
+                    if task.ba() == request.ba() {
+                        *task = original.clone();
+                    }
+                }
             }
             let mut candidates: Vec<Candidate> = vec![];
             for asked in configured.iter() {
@@ -474,6 +508,7 @@ async fn settle(
 ) -> Vec<ToolRequest> {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].rank(preference));
+    let destination = resolver.options.destination.as_deref();
     let mut kept: Vec<usize> = vec![];
     // What a candidate that gives way installs, and the version it does so at. One install
     // of a version has one set of options.
@@ -482,7 +517,11 @@ async fn settle(
         let candidate = &candidates[i];
         let clash = kept.iter().find_map(|&other| {
             let used = candidates[other].tv.as_ref()?;
-            Some((other, used, candidate.shares_with(&candidates[other])?))
+            Some((
+                other,
+                used,
+                candidate.shares_with(&candidates[other], destination)?,
+            ))
         });
         if let Some((other, used, shared)) = clash {
             candidate.warn(used, &shared);
@@ -511,6 +550,10 @@ async fn settle(
         }
         kept.push(i);
     }
+    let originals: Vec<(ToolSource, String)> = (candidates.iter().zip(&moved))
+        .filter(|(_, moved)| moved.is_none())
+        .map(|(c, _)| (c.request.source().clone(), c.request.version()))
+        .collect();
     let mut requests = vec![];
     for (candidate, moved) in candidates.into_iter().zip(moved) {
         let Some((request, version)) = moved else {
@@ -528,7 +571,12 @@ async fn settle(
         };
         settled.versions.insert(&request, &version);
         if *own.source() != ToolSource::Argument && own.options() != request.options() {
-            settled.recorded.push(own);
+            let beside_original = (originals.iter())
+                .any(|(source, version)| source == own.source() && *version == own.version());
+            settled.recorded.push(Recorded {
+                request: own,
+                beside_original,
+            });
         }
         requests.push(request);
     }

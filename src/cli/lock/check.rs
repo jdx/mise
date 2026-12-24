@@ -46,26 +46,14 @@ fn provenance(entry: Option<&PlatformInfo>) -> String {
     }
 }
 
-/// Give each of `requests` the backend that its lockfile entry has, where that is the one
-/// of another project: `mise lock` settled on it for both.
-fn use_locked_backends(config: &Config, requests: &mut [ToolRequest]) -> Result<()> {
-    let asked = requests.to_vec();
-    for request in requests {
-        let Some(locked) = request
-            .lockfile_resolve(config)?
-            .and_then(|entry| entry.backend)
-            .filter(|locked| *locked != request.ba().stored_full())
-        else {
-            continue;
-        };
-        if asked
-            .iter()
-            .any(|other| other.ba() == request.ba() && other.ba().stored_full() == locked)
-        {
-            *request = request.clone().with_recorded_backend(&locked);
-        }
-    }
-    Ok(())
+/// `request` with the backend of its lockfile entry, which `mise lock` keeps for it even
+/// where the project's own config chooses another.
+fn with_locked_backend(config: &Config, request: ToolRequest) -> Result<ToolRequest> {
+    let locked = (request.lockfile_resolve(config)?).and_then(|entry| entry.backend);
+    Ok(match locked {
+        Some(locked) => request.with_recorded_backend(&locked),
+        None => request,
+    })
 }
 
 /// What checking one lockfile found.
@@ -306,7 +294,11 @@ impl Lock {
                 requests.push(request);
             }
         };
-        let mut declared_here: Vec<ToolRequest> = Vec::new();
+        // A pipx tool can select a Python, so it matters whose backend a tool gets.
+        let as_locked = |request: ToolRequest| match setup.projects {
+            Some(_) => with_locked_backend(config, request),
+            None => Ok(request),
+        };
         for (path, cf) in setup.effective_config_files.iter() {
             let source = cf.source();
             let idiomatic_here = source.is_idiomatic_version_file()
@@ -322,15 +314,13 @@ impl Lock {
                 Some(projects) => projects.tool_requests_of(cf.as_ref())?,
                 None => cf.to_tool_request_set()?,
             };
-            declared_here.extend(declared.tools.into_values().flatten());
-        }
-        if setup.projects.is_some() {
-            use_locked_backends(config, &mut declared_here)?;
-        }
-        for request in declared_here {
-            select_python(request.ba(), &request)?;
-            if named(request.ba()) {
-                push(request);
+            for request in declared.tools.into_values().flatten() {
+                let ba = request.ba().clone();
+                let request = as_locked(request)?;
+                select_python(&ba, &request)?;
+                if named(&ba) {
+                    push(request);
+                }
             }
         }
         for task in setup.tasks.values() {
@@ -353,12 +343,12 @@ impl Lock {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
-                let request = ToolRequest::new_with_options(
+                let request = as_locked(ToolRequest::new_with_options(
                     tool.ba.clone(),
                     &request.version(),
                     request.options(),
                     ToolSource::MiseToml(config_path.clone()),
-                )?;
+                )?)?;
                 select_python(&tool.ba, &request)?;
                 if named(&tool.ba) {
                     push(request);

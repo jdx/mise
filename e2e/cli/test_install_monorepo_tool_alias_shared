@@ -120,6 +120,15 @@ for os in linux macos; do
 done
 cp ../shared.toml mise.toml
 printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+# a plugin that only one project lists is installed first, to know which version `1` is
+printf '[tools]\nkit = "1"\n[tool_alias]\nkit = "three:kit"\n[plugins]\n"vfox-backend:three" = "%s"\n' "$THREE" >packages/b/mise.toml
+for dir in . packages/b; do
+  rm -rf mise.lock "$MISE_DATA_DIR/plugins/three" "$MISE_CACHE_DIR"
+  touch mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "kit@1.0.0 comes from one:kit for every project, not from three:kit"
+  assert "grep 'version = \"' mise.lock" 'version = "1.0.0"'
+  assert_contains "mise lock --check" "is up to date"
+done
 # a global config's tools have a lockfile of their own
 printf '[tools]\nkit = "2.0.0"\n' >"$MISE_CONFIG_DIR/config.toml"
 printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
