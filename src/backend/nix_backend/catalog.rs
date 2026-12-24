@@ -1,7 +1,5 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
-#[cfg(nix_store)]
-use eyre::WrapErr;
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
 use sha2::{Digest, Sha256};
@@ -211,9 +209,7 @@ impl Output {
         if automatic && native::fallback(&result) {
             return native::evaluate(name, platform, Some(version), None)
                 .await
-                .wrap_err(
-                    "no hosted Nix index entry available and pinned nixpkgs selection failed",
-                );
+                .map_err(native::fallback_error);
         }
         result
     }
@@ -228,9 +224,9 @@ impl Output {
         let result = Self::fetch_with(name, platform, automatic, Self::listing).await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
-            return native::versions(name, platform).await.wrap_err(
-                "no hosted Nix index entry available and pinned nixpkgs selection failed",
-            );
+            return native::versions(name, platform)
+                .await
+                .map_err(native::fallback_error);
         }
         result
     }

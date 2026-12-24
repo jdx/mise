@@ -56,19 +56,48 @@ mise settings experimental=true
 mise generate github-action --upgrade-pr --write
 ```
 
-This writes `.github/workflows/mise-upgrade.yml`, which runs every Monday and
-opens one pull request, on the `mise/upgrade` branch, that moves every tool in
-`mise.toml` to its newest version and relocks `mise.lock`. Add `--deps` to
-include the project's dependencies, and `--task test` to run a task before the
-pull request is opened. Later runs update the same pull request, close it once
-there is nothing left to update, and leave it alone if someone pushes their own
-commits to it. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
+This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
+every Monday. No other configuration is needed. It opens a pull request for each
+of these the project has:
+
+| Pull request                         | What it updates                                                                                                    |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                                   |
+| `mise/upgrade-cargo`, `-npm`         | The dependencies, new major versions included, with a manifest and a lockfile in the project's directory           |
+| `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
+| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
+| `mise/upgrade-github-actions`        | The actions workflows use, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
+| `mise/upgrade-docker`                | The images Dockerfiles and workflows use, by digest or a numeric tag                                               |
+
+- A breaking package update, such as a new major version, gets a pull request of
+  its own, so the others can merge without it.
+- Releases have to be 7 days old, or as old as your
+  [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
+  setting says. `go get` and a provider with a `run` command cannot hold a
+  release back, so those two take the newest one.
+- An action or image that names a tag moves to the new tag, and one that names a
+  commit or digest to the new commit or digest. Nothing gets pinned that was not.
+
+`mise upgrade --pr --dry-run` lists the pull requests a run would open.
+[Groups](#split-updates-into-groups) in `mise.toml` replace these. Later runs
+update the same pull requests, close one once there is nothing left to update in
+it, and leave one alone if someone pushes their own commits to it. Close one to
+turn its versions down: the next one comes when something has a newer version. A
+CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
 without stopping those updates.
 
 The description lists the files changed and, where mise knows them, the old and
 new versions. It also has a table of the packages whose versions moved in a
 changed `Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod` or JavaScript
 lockfile, so an update that touches only a lockfile still says what it updates.
+
+- An action or image is shown by its version or tag, with the first characters of
+  a digest, not by the commit the file names. The same update in several files is
+  one row.
+- New versions link to where you can read about them: the release on GitHub for an
+  action, the package's page on crates.io, npm, PyPI, RubyGems or pkg.go.dev, and
+  for a tool, its release notes where the backend knows them. A package from
+  another registry or from Git has no link.
 
 Pull requests made with the workflow's own token do not start CI. To have CI
 run on them, store a fine-grained personal access token as a repository secret
@@ -86,12 +115,17 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 covers what the command commits, how it treats your commits, and the
 permissions the workflow needs.
 
+To run a task before a pull request is opened, pass `--task test`. The workflow
+then keeps a single pull request, on the `mise/upgrade` branch, with every tool,
+and with `--deps` the project's lockfiles too. With groups, each can name a task
+of its own.
+
 ## Split updates into groups
 
-A single pull request for everything is the simplest to keep up to date, since
-every update shares `mise.toml` and `mise.lock`. When some updates should land
-on their own, describe groups in `mise.toml`. Each group opens its own pull
-request on `mise/upgrade-<group>`:
+When the pull requests above do not split the updates the way you want, describe
+groups in `mise.toml`. They replace mise's own, and each opens a pull request on
+`mise/upgrade-<group>`. A table without groups, such as `[upgrade_prs]` with
+`automerge = true`, keeps mise's groups and sets that for all of them:
 
 ```toml
 [settings]
@@ -132,11 +166,11 @@ The actions group updates workflows with
 `gh-actions-lock`. Add them to the project's tools so the workflow has them:
 `mise use arbitre gh-actions-lock`.
 
-With groups, the generated workflow runs `mise upgrade --pr` without `--bump`
-or `--deps`, since each group says what it updates and how, and
-`--daily-group` runs some of them every day. `mise upgrade --pr` refuses those
-flags once groups exist, so a workflow generated before you added groups fails
-until you generate it again and commit the result. The generator refuses
+The generated workflow runs `mise upgrade --pr` without `--bump` or `--deps`,
+since each group says what it updates and how, and `--daily-group` runs some of
+them every day. `mise upgrade --pr` refuses those flags once `mise.toml` has
+groups, so a workflow with them, from `--task` or an older mise, fails until you
+generate it again and commit the result. The generator refuses
 `--task` with groups: give each group that needs the check `verify = "test"`
 instead.
 
@@ -271,6 +305,7 @@ pushed to its branch, also while it has merge conflicts. See
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                           |
 | `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; a split-off breaking update is never merged automatically |
 | The rebase checkbox                      | The rebase box mise comments on each pull request                                                                                      |
+| Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/mise-lock.html) until something in it has a newer version                                |
 | `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)                           |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                    |
 

@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+
+# `workflow` installs a github: tool from the artifacts of GitHub Actions runs.
+# Served from a local stand-in for the GitHub API, which like GitHub serves the
+# artifacts themselves only with a token.
+
+export RERUN="$PWD/rerun" NO_RUNS="$PWD/no-runs" TAMPERED="$PWD/tampered"
+export RACED="$PWD/raced" REBUILT="$PWD/rebuilt" OLD="$PWD/old"
+start_http_server --handler - <<'PY'
+import hashlib
+import http.server
+import io
+import json
+import os
+import tarfile
+import zipfile
+from urllib.parse import parse_qs, urlparse
+
+SCRIPT = b"#!/bin/sh\necho tool "
+
+
+def tar_of(version):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        body = SCRIPT + version
+        info = tarfile.TarInfo("tool")
+        info.size = len(body)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(body))
+    return out.getvalue()
+
+
+def zip_of(files):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, body in files.items():
+            archive.writestr(zipfile.ZipInfo(name), body)
+    return out.getvalue()
+
+
+# run id: artifacts by name
+ARTIFACTS = {
+    101: {"tool-1.0-one-linux-x64": zip_of({"tool-1.0.tar.gz": tar_of(b"one")})},
+    102: {
+        # uploaded with `archive: false`
+        "tool-1.1-two.tar.gz": tar_of(b"two"),
+        "docs": zip_of({"index.html": b"docs"}),
+    },
+    103: {"tool-1.2-three-linux-x64": zip_of({"cli": SCRIPT + b"three", "README": b"readme"})},
+    105: {"tool-1.2-five-linux-x64": zip_of({"tool-1.2.tar.gz": tar_of(b"five")})},
+}
+IDS = {}
+for run_id, artifacts in ARTIFACTS.items():
+    for artifact_name, artifact_body in artifacts.items():
+        IDS[len(IDS) + 1] = (run_id, artifact_name, artifact_body)
+# recorded, but no longer served
+EXPIRED = {1}
+
+
+def run(number, **changes):
+    return {
+        "id": 100 + number,
+        "run_number": number,
+        "run_attempt": 1,
+        "event": "push",
+        "conclusion": "success",
+        "head_branch": "main",
+        "head_sha": f"{number}" * 40,
+        "html_url": f"https://github.com/acme/tool/actions/runs/{100 + number}",
+        "created_at": f"2026-01-0{number}T00:00:00Z",
+        "run_started_at": f"2026-01-0{number}T00:00:00Z",
+        "repository": {"id": 1},
+        "head_repository": {"id": 1},
+        **changes,
+    }
+
+
+RUNS = [
+    run(8, head_branch="topic"),
+    run(7, event="pull_request"),
+    run(6, head_repository={"id": 2}),
+    run(5, conclusion="failure"),
+    run(4, conclusion=None),
+    run(3, event="schedule"),
+    run(2),
+    run(1),
+]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, body, status=200):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0].removeprefix("/api/v3/repos/acme/tool")
+        parts = path.strip("/").split("/")
+        if os.path.exists(os.environ["NO_RUNS"]) and parts[:2] != ["actions", "artifacts"]:
+            self.reply({"message": "Not Found"}, 404)
+        elif path == "":
+            self.reply({"default_branch": "main"})
+        elif path == "/actions/workflows/build.yml/runs":
+            # A busy repository: the first page is all pull requests.
+            busy = [run(9, id=1000 + n, event="pull_request") for n in range(100)]
+            page = parse_qs(urlparse(self.path).query)["page"][0]
+            runs = [dict(r) for r in RUNS]
+            if os.path.exists(os.environ["RERUN"]):
+                for r in runs:
+                    if r["run_number"] == 3:
+                        r.update(run_attempt=2, run_started_at="2099-01-01T00:00:00Z")
+            if os.path.exists(os.environ["REBUILT"]):
+                for r in runs:
+                    if r["run_number"] == 5:
+                        r.update(conclusion="success", run_started_at="2099-01-01T00:00:00Z")
+            self.reply({"workflow_runs": {"1": busy, "2": runs}.get(page, [])})
+        elif parts[:2] == ["actions", "runs"] and len(parts) == 3:
+            raced = os.path.exists(os.environ["RACED"])
+            self.reply(run(int(parts[2]) - 100, run_attempt=2 if raced else 1))
+        elif parts[:2] == ["actions", "runs"] and parts[3:] == ["artifacts"]:
+            self.reply(
+                {
+                    "artifacts": [
+                        {
+                            "id": artifact_id,
+                            "name": name,
+                            "expired": False,
+                            "expires_at": "2026-02-01T00:00:00Z"
+                            if run_id == 103 and os.path.exists(os.environ["OLD"])
+                            else None,
+                            "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                        }
+                        for artifact_id, (run_id, name, body) in IDS.items()
+                        if run_id == int(parts[2])
+                    ]
+                }
+            )
+        elif parts[:2] == ["actions", "artifacts"] and parts[3:] == ["zip"]:
+            if not self.headers.get("Authorization"):
+                self.reply({"message": "Requires authentication"}, 401)
+            elif int(parts[2]) in EXPIRED:
+                self.reply({"message": "Artifact has expired"}, 410)
+            else:
+                tampered = os.path.exists(os.environ["TAMPERED"])
+                self.reply(IDS[int(parts[2])][2] + (b"tampered" if tampered else b""))
+        else:
+            self.reply({"message": "Not Found"}, 404)
+PY
+
+export MISE_LOCKFILE=1
+export MISE_USE_VERSIONS_HOST=0
+unset GITHUB_TOKEN MISE_GITHUB_TOKEN GH_TOKEN GITHUB_API_TOKEN
+
+config() {
+  cat >mise.toml <<EOF2
+[tools."github:acme/tool"]
+version = "$1"
+api_url = "http://127.0.0.1:$HTTP_PORT/api/v3"
+workflow = "build.yml"
+$2
+EOF2
+}
+
+touch mise.lock
+config latest 'rename_exe = "tool"'
+MISE_EXPERIMENTAL=0 assert_fail_contains "mise ls-remote github:acme/tool" "experimental"
+export MISE_EXPERIMENTAL=1
+
+# Only successful runs of the repository's own default branch are versions.
+assert "mise ls-remote github:acme/tool" "1-1111111
+2-2222222
+3-3333333"
+assert "mise latest github:acme/tool" "3-3333333"
+
+# The download needs a token.
+assert_fail_contains "mise install" "only with a token"
+export MISE_GITHUB_ENTERPRISE_TOKEN=token
+
+# A zip of several files, which has lost their executable bits. The program is
+# only found, and renamed, with them.
+mise install
+assert "mise x -- tool" "tool three"
+
+# The lockfile pins the artifact, and installs it again.
+assert_contains "cat mise.lock" "/actions/artifacts/4/zip#tool-1.2-three-linux-x64"
+assert_contains "cat mise.lock" 'workflow = "build.yml"'
+# Nothing but the artifact is asked for, and it has to be the same one. The
+# download cache would serve the right one by its checksum.
+mise uninstall github:acme/tool@3-3333333
+touch no-runs tampered
+export MISE_DOWNLOAD_CACHE=0
+assert_fail_contains "mise install --locked" "hecksum mismatch"
+rm tampered
+mise install --locked
+unset MISE_DOWNLOAD_CACHE
+assert "mise x -- tool" "tool three"
+rm no-runs
+
+# An artifact that is the archive itself, picked by a pattern.
+: >mise.lock
+config 2-2222222 'asset_pattern = "tool-*.tar.gz"'
+mise lock --platform linux-x64,macos-arm64
+assert_contains "cat mise.lock" "platforms.macos-arm64"
+mise install --locked
+assert "mise x -- tool" "tool two"
+
+# A version that is not one of the runs.
+: >mise.lock
+config 5-5555555 ""
+assert_fail_contains "mise install" "no recent successful run of workflow build.yml on branch main"
+
+# An artifact GitHub has deleted.
+config 1-1111111 'asset_pattern = "tool-*"'
+assert_fail_contains "mise install" "has expired"
+
+# Versions from the artifact names.
+config latest "artifact_version_regex = '^tool-(\d+\.\d+)-'"
+assert "mise ls-remote github:acme/tool" "1.0
+1.1
+1.2"
+config 1.1 "artifact_version_regex = '^tool-(\d+\.\d+)-'
+asset_pattern = 'tool-{{ version }}-*'"
+mise install
+assert "mise x -- tool" "tool two"
+
+config latest "artifact_version_regex = '^(docs|tool)'"
+assert_fail_contains "mise ls-remote github:acme/tool" "finds more than one version in its artifact names: docs, tool"
+
+# A run that was started again after its version was listed is too new for
+# minimum_release_age, unless the version is pinned.
+: >mise.lock
+mise uninstall --all
+config latest 'minimum_release_age = "1d"'
+assert "mise latest github:acme/tool" "3-3333333"
+touch rerun
+assert_fail_contains "mise install" "version 3-3333333 was built again at 2099-01-01T00:00:00Z"
+config 3-3333333 'minimum_release_age = "1d"'
+mise install
+
+# So is one that starts again while its artifacts are looked up.
+rm rerun
+: >mise.lock
+mise uninstall --all
+config latest 'minimum_release_age = "1d"'
+touch raced
+assert_fail_contains "mise install" "was started again while its artifacts were listed"
+rm raced
+mise install
+
+# A version that was built again since is still listed by its first build, which
+# is the one installed.
+: >mise.lock
+mise uninstall --all
+mise cache clear
+touch rebuilt
+config latest "minimum_release_age = '1d'
+rename_exe = 'tool'
+artifact_version_regex = '^tool-(\d+\.\d+)-'"
+assert "mise latest github:acme/tool" "1.2"
+mise install
+assert "mise x -- tool" "tool three"
+: >mise.lock
+mise uninstall --all
+config latest "minimum_release_age = '0s'
+artifact_version_regex = '^tool-(\d+\.\d+)-'"
+mise install
+assert "mise x -- tool" "tool five"
+
+# Once the artifacts of the first build have expired, only the later one counts.
+touch old
+mise cache clear
+config latest "minimum_release_age = '1d'
+artifact_version_regex = '^tool-(\d+\.\d+)-'"
+assert "mise latest github:acme/tool" "1.1"

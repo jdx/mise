@@ -183,6 +183,12 @@ struct Reference {
 }
 
 impl Reference {
+    /// Whether an update can move it without pinning it to a digest.
+    fn moves(&self) -> bool {
+        let numeric = self.tag.as_deref().is_some_and(|tag| series(tag).is_some());
+        self.digest.is_some() || (numeric && !self.name.starts_with("ghcr.io/"))
+    }
+
     fn matches(&self, names: &[String]) -> bool {
         names.iter().any(|s| {
             s == &self.name
@@ -200,6 +206,21 @@ impl Reference {
         } else {
             hub(&self.name, tag, self.digest.as_deref(), bump, cutoff).await
         }
+    }
+}
+
+/// `image`, a reference to `name`, as a description shows it next to the name:
+/// its tag, and the start of its digest.
+fn shown(name: &str, image: &str) -> String {
+    let rest = image.strip_prefix(name).unwrap_or(image);
+    let (tag, digest) = match rest.split_once("@sha256:") {
+        Some((tag, digest)) => (tag, digest.get(..7)),
+        None => (rest, None),
+    };
+    let tag = tag.strip_prefix(':').unwrap_or("latest");
+    match digest {
+        Some(digest) => format!("{tag} ({digest})"),
+        None => tag.to_string(),
     }
 }
 
@@ -375,14 +396,13 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
 }
 
 /// The workflows and Dockerfiles the update reads, and whether each is a workflow.
-fn image_files(root: &Path, opts: &DepsUpgrade) -> Result<Vec<(PathBuf, bool)>> {
+fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, bool)>> {
     let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
     paths.sort();
     Ok(paths
         .into_iter()
         .filter(|path| {
-            !opts
-                .exclude_path
+            !exclude_path
                 .iter()
                 .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
         })
@@ -401,10 +421,27 @@ fn image_files(root: &Path, opts: &DepsUpgrade) -> Result<Vec<(PathBuf, bool)>> 
         .collect())
 }
 
+/// Whether a file at `root` references an image an update can move while it
+/// keeps its tag: one with a digest, or a numeric tag on Docker Hub.
+pub(super) fn used(root: &Path) -> Result<bool> {
+    for (path, yaml) in image_files(root, &[])? {
+        let text = std::fs::read_to_string(root.join(&path))?;
+        let references = if yaml {
+            workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
+        } else {
+            dockerfile_images(&text)
+        };
+        if references.iter().any(|image| image.reference.moves()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The names of the images the files reference, read without resolving any.
 pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for (path, yaml) in image_files(root, opts)? {
+    for (path, yaml) in image_files(root, &opts.exclude_path)? {
         let text = std::fs::read_to_string(root.join(&path))?;
         let references = if yaml {
             workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
@@ -420,7 +457,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    for (path, yaml) in image_files(root, opts)? {
+    for (path, yaml) in image_files(root, &opts.exclude_path)? {
         let text = std::fs::read_to_string(root.join(&path))?;
         let mut next = text.clone();
         let references = if yaml {
@@ -432,6 +469,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             let r = image.reference;
             if (!opts.package.is_empty() && !r.matches(&opts.package))
                 || r.matches(&opts.exclude_package)
+                || (opts.keep_tags && !r.moves())
             {
                 continue;
             }
@@ -456,7 +494,10 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 } else {
                     String::new()
                 };
-                let to = format!("{}{suffix}@{digest}", r.name);
+                let to = match opts.keep_tags && r.digest.is_none() {
+                    true => format!("{}{suffix}", r.name),
+                    false => format!("{}{suffix}@{digest}", r.name),
+                };
                 if to == image.text {
                     continue;
                 }
@@ -471,6 +512,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             } else {
                 (image.text.to_owned(), false, true)
             };
+            let shown = (shown(&r.name, image.text), shown(&r.name, &to));
             plan.changes.push(Change {
                 path: path.clone(),
                 name: r.name,
@@ -478,6 +520,8 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 to,
                 breaking,
                 deferred,
+                shown: Some(shown),
+                release: None,
             });
         }
         plan.edit(root, &path, text, next);
@@ -500,6 +544,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["docker/dockerfile:1", "alpine:3.19"]
         );
+    }
+
+    #[test]
+    fn descriptions_show_the_tag_and_the_start_of_the_digest() {
+        let digest = "0123456789abcdef".repeat(4);
+        let image = |tag: &str| format!("ghcr.io/org/app{tag}@sha256:{digest}");
+        assert_eq!(shown("python", "python:3.14"), "3.14");
+        assert_eq!(shown("ghcr.io/org/app", &image(":v1")), "v1 (0123456)");
+        assert_eq!(shown("ghcr.io/org/app", &image("")), "latest (0123456)");
+    }
+
+    #[test]
+    fn images_that_can_move_on_their_tag() {
+        let moves = |text: &str| image(text, 0).unwrap().reference.moves();
+        assert!(moves("python:3.12"));
+        assert!(moves("debian:bookworm-20260101"));
+        assert!(moves(&format!(
+            "ghcr.io/org/app:v1@sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!moves("alpine:edge"));
+        assert!(!moves("postgres"));
+        assert!(!moves("ghcr.io/org/app:1.2"));
     }
 
     #[test]

@@ -28,8 +28,9 @@ use crate::{file, github, hash, packslip};
 pub(super) struct Member {
     /// The label of the group's entry.
     pub(super) group: String,
-    /// The commit the whole group stands at.
-    pub(super) pin: Pin,
+    /// The commit the whole group stands at, which a group of an npm package
+    /// has none of.
+    pub(super) pin: Option<Pin>,
 }
 
 /// A group's skills at a commit it has just been listed at.
@@ -155,7 +156,7 @@ fn recorded_members(record: &str) -> Option<Vec<String>> {
 
 /// The `[skills]` entry a skill of the group would have on its own, or `None`
 /// for a name that cannot be linked.
-fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
+pub(super) fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
     let path = match dir {
         ROOT_PATH => name.to_string(),
         _ => format!("{dir}/{name}"),
@@ -171,11 +172,14 @@ fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
 }
 
 impl Declaration {
-    /// The directory a group's entry names, or `None` for one skill.
+    /// The directory of the repository a group's entry names, or `None` for one
+    /// skill. A group of an [npm package](Self::is_package_group) is not one of
+    /// these, as it has no commit to list, pin or move.
     pub(super) fn group_dir(&self) -> Option<String> {
         self.decl
             .path
             .as_deref()
+            .filter(|_| self.is_remote())
             .and_then(group_dir)
             .map(str::to_string)
     }
@@ -276,7 +280,7 @@ impl Declaration {
         };
         member.member = Some(Member {
             group: self.name.clone(),
-            pin: pin.clone(),
+            pin: Some(pin.clone()),
         });
         Some(member)
     }
@@ -286,7 +290,11 @@ impl Declaration {
 /// known. A skill declared on its own wins over one of a group, and a group of
 /// a file that ranks higher over a later one. With `by_project` each project of
 /// a monorepo has its own names. With `strict`, two groups of one file that
-/// hold the same name are an error, and without it each gives its skill.
+/// hold the same name are an error, and without it each gives its skill. So does
+/// each where one is of an npm package: what that holds changes without mise, and
+/// must not stop what has nothing to do with it. Nor does it take a name from a
+/// repository's group of a lower file, whose skills are locked the same whether or
+/// not the package is installed. [`super::skills`] picks the one to link.
 pub(super) fn expand(
     config: &Config,
     declarations: Vec<Declaration>,
@@ -296,22 +304,29 @@ pub(super) fn expand(
     let project = |path: &Path| by_project.then(|| config_root(path));
     let own: HashSet<(String, Option<PathBuf>)> = declarations
         .iter()
-        .filter(|d| d.member.is_none() && !d.is_group())
+        .filter(|d| d.is_standalone())
         .map(|d| (d.name.clone(), project(&d.config)))
         .collect();
-    let mut taken: HashSet<(String, Option<PathBuf>)> = HashSet::new();
-    // the group of each file that holds a name, whether or not it gives it
+    // the file whose group gives a name, and the one whose group of a repository
+    // does
+    let mut taken: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
+    let mut fetched: HashMap<(String, Option<PathBuf>), PathBuf> = HashMap::new();
+    // the group of a repository that holds a name in each file, whether or not
+    // it gives it
     let mut held: HashMap<(String, PathBuf), String> = HashMap::new();
     let mut expanded = vec![];
-    for declaration in declarations {
+    for mut declaration in declarations {
         // skills of a group are made anew from what it stands at now
         if declaration.member.is_some() {
             continue;
         }
-        let members = declaration
-            .is_group()
-            .then(|| declaration.members())
-            .flatten();
+        let members = if declaration.is_group() {
+            declaration.members().map(|(pin, names)| (Some(pin), names))
+        } else {
+            declaration.list_package();
+            let names = declaration.package_members();
+            names.map(|names| (None, names.to_vec()))
+        };
         let Some((pin, names)) = members else {
             expanded.push(declaration);
             continue;
@@ -322,8 +337,10 @@ pub(super) fn expand(
             if own.contains(&key) {
                 continue;
             }
-            let in_file = (name.clone(), declaration.config.clone());
-            let clash = held.insert(in_file, declaration.name.clone());
+            let clash = pin.as_ref().and_then(|_| {
+                let in_file = (name.clone(), declaration.config.clone());
+                held.insert(in_file, declaration.name.clone())
+            });
             if let Some(group) = &clash
                 && strict
             {
@@ -334,8 +351,20 @@ pub(super) fn expand(
             }
             // not strict, only lock entries are being weighed, and either
             // group of a clashing file may hold one
-            if taken.insert(key) || clash.is_some() {
-                found.extend(declaration.member(config, name, &pin));
+            let first = taken
+                .entry(key.clone())
+                .or_insert_with(|| declaration.config.clone());
+            let giver = match &pin {
+                Some(_) => fetched
+                    .entry(key)
+                    .or_insert_with(|| declaration.config.clone()),
+                None => first,
+            };
+            if *giver == declaration.config || clash.is_some() {
+                found.extend(match &pin {
+                    Some(pin) => declaration.member(config, name, pin),
+                    None => declaration.package_member(config, name),
+                });
             }
         }
         expanded.push(declaration);

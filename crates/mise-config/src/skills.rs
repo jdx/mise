@@ -1,6 +1,7 @@
 //! `[skills]`: agent skills mise fetches from a repository, optionally with
 //! files left out, local patches or frontmatter changes, or links from a local
-//! directory, keyed by the name each one is linked under.
+//! directory or an installed npm package, keyed by the name each one is linked
+//! under.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
@@ -11,14 +12,13 @@ use serde::{Deserialize, Deserializer};
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// A skill directory, in a GitHub, GitHub Enterprise or other git repository, or on this machine.
+/// A skill directory, in a GitHub, GitHub Enterprise or other git repository, in an npm package the project has installed, or elsewhere on this machine.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
-    "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
+    "if" = {"properties": {"source": {"type": "string", "pattern": "^(path|node_modules):"}}, "required": ["source"]},
     "then" = {"properties": {
-        "path": false,
         "ref": false,
         "version": false,
         "exclude": {"type": "array", "maxItems": 0},
@@ -27,6 +27,8 @@ use serde::{Deserialize, Deserializer};
         "frontmatter_remove": {"type": "array", "maxItems": 0}
     }},
     "dependentSchemas" = {
+        // a `path:` source is the skill's directory itself
+        "path": {"properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}}},
         "patches": {"anyOf": [
             {"properties": {"patches": {"type": "array", "maxItems": 0}}},
             {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
@@ -36,13 +38,13 @@ use serde::{Deserialize, Deserializer};
     }
 ))]
 pub struct SkillDecl {
-    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; or the skill's directory as `path:dir`, relative to the config root
+    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; the npm package that ships it, as `node_modules:package`, found in the project's `node_modules`; or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|https?://[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|file:///|([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]+:(?!:|//))(?!.*//)[^?#\s\x00-\x1f\x7f-\x9f]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|https?://[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|file:///|([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]+:(?!:|//))(?!.*//)[^?#\s\x00-\x1f\x7f-\x9f]+|node_modules:(@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9_~-][A-Za-z0-9._~-]*|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
-    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
+    /// the skill's directory in the repository or package, the one that holds SKILL.md, or `.` for its root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
     #[serde(default, deserialize_with = "deserialize_path")]
     #[schemars(regex(
         pattern = r"^(\.|\*|(?!.*(^|/)\.{0,2}(/|$))(?!(.*/)?\*/)[^\\:\x00-\x1f\x7f-\x9f]+)$"
@@ -86,6 +88,17 @@ impl SkillDecl {
     /// The directory a `path:` source names, as written.
     pub fn local_dir(&self) -> Option<&str> {
         self.source.strip_prefix(PATH_PREFIX)
+    }
+
+    /// The npm package a `node_modules:` source names.
+    pub fn node_package(&self) -> Option<&str> {
+        self.source.strip_prefix(NODE_MODULES_PREFIX)
+    }
+
+    /// Whether the skill is linked where it is on this machine, so that there
+    /// is nothing to fetch, change or pin.
+    pub fn is_local(&self) -> bool {
+        self.local_dir().is_some() || self.node_package().is_some()
     }
 
     /// The entry `[skills.<name>]` would hold, checked as parsing it would be.
@@ -140,7 +153,8 @@ impl SkillDecl {
         }
     }
 
-    /// The skill's directory in the repository, for the skill called `name`.
+    /// The skill's directory in the repository or package, for the skill
+    /// called `name`.
     pub fn path_for(&self, name: &str) -> String {
         self.path
             .clone()
@@ -169,6 +183,7 @@ pub fn dir_in_repo(path: &str) -> &str {
 
 const GITHUB_PREFIX: &str = "github:";
 const PATH_PREFIX: &str = "path:";
+const NODE_MODULES_PREFIX: &str = "node_modules:";
 const GIT_PREFIX: &str = "git::";
 
 /// Matches the files an `exclude` list leaves out of a skill, by their paths
@@ -314,6 +329,24 @@ fn is_repo_part(part: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// `name` or `@scope/name`, as npm names packages. Neither part starts with a
+/// `.`, so the package is a directory of its own inside `node_modules`.
+fn is_node_package(package: &str) -> bool {
+    let is_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    };
+    match package.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| is_part(scope) && is_part(name)),
+        None => is_part(package),
+    }
+}
+
 // Both a path and a ref end up in a URL path, where an empty, `.` or `..`
 // segment would be collapsed into a request for something else.
 fn has_plain_segments(value: &str) -> bool {
@@ -328,6 +361,9 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     let valid = match source.strip_prefix(PATH_PREFIX) {
         Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
         None if source.starts_with(GIT_PREFIX) => is_git_url(&source[GIT_PREFIX.len()..]),
+        None if source.starts_with(NODE_MODULES_PREFIX) => {
+            is_node_package(&source[NODE_MODULES_PREFIX.len()..])
+        }
         None => source.strip_prefix(GITHUB_PREFIX).is_some_and(|spec| {
             let (host, repo) = split_host(spec);
             host.is_none_or(is_enterprise_host)
@@ -338,7 +374,7 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     };
     if !valid {
         return Err(D::Error::custom(format!(
-            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo, git::<url> (with the directory and ref as `path` and `ref`) or path:dir"
+            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo, git::<url> (with the directory and ref as `path` and `ref`), node_modules:package (with the directory as `path`) or path:dir"
         )));
     }
     Ok(source)
@@ -358,7 +394,7 @@ fn deserialize_path<'de, D: Deserializer<'de>>(
                 .any(|segment| segment == "*"))
     {
         return Err(D::Error::custom(format!(
-            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root; `*` can only be the last part, for every skill in a directory"
+            "invalid skill path {path:?}: expected a directory relative to the root of the repository or package, with `/` between its parts, or `.` for the root; `*` can only be the last part, for every skill in a directory"
         )));
     }
     Ok(path)
@@ -487,6 +523,14 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
             "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version`, `exclude`, `patches` or `frontmatter`; edit the directory instead"
         )));
     }
+    if let Some((name, _)) = skills.iter().find(|(_, s)| {
+        s.node_package().is_some()
+            && (s.git_ref.is_some() || s.version.is_some() || s.changes_files())
+    }) {
+        return Err(D::Error::custom(format!(
+            "invalid skill {name:?}: a `node_modules:` source is linked as the package manager installed it, so it takes no `ref`, `version`, `exclude`, `patches` or `frontmatter`"
+        )));
+    }
     if let Some((name, _)) = skills.iter().find(|(_, decl)| {
         !decl.patches.is_empty() && decl.path.as_deref().and_then(group_dir).is_some()
     }) {
@@ -591,6 +635,62 @@ mod tests {
     fn a_skill_can_be_a_local_directory() {
         let skills = parse("[skills.web]\nsource = \"path:../skills/web\"\n").unwrap();
         assert_eq!(skills["web"].local_dir(), Some("../skills/web"));
+    }
+
+    #[test]
+    fn a_skill_can_come_from_an_installed_npm_package() {
+        let schema = serde_json::to_value(schemars::schema_for!(SkillDecl)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for package in ["foo", "@acme/foo", "foo.js", "_foo", "Foo-1"] {
+            let source = format!("node_modules:{package}");
+            let skills = parse(&format!("[skills.web]\nsource = \"{source}\"\n")).unwrap();
+            assert_eq!(skills["web"].node_package(), Some(package));
+            assert_eq!(skills["web"].path_for("web"), "skills/web");
+            assert!(skills["web"].is_local());
+            assert!(
+                validator.is_valid(&serde_json::json!({"source": source, "path": "skills/*"})),
+                "{package}"
+            );
+        }
+        for package in [
+            "",
+            ".",
+            "..",
+            ".bin",
+            "../foo",
+            "foo/bar",
+            "@acme",
+            "@/foo",
+            "@acme/",
+            "@acme/..",
+            "@../foo",
+            "@acme/foo/bar",
+            "/foo",
+            "foo@1",
+            "a b",
+            "a\\\\b",
+        ] {
+            let source = format!("node_modules:{package}");
+            let body = format!("[skills.web]\nsource = \"{source}\"\n");
+            assert!(parse(&body).is_err(), "{package}");
+            assert!(
+                !validator.is_valid(&serde_json::json!({ "source": source })),
+                "{package}"
+            );
+        }
+        for (key, value) in [
+            ("ref", serde_json::json!("main")),
+            ("version", serde_json::json!("2")),
+            ("exclude", serde_json::json!(["a"])),
+            ("patches", serde_json::json!(["a.patch"])),
+            ("frontmatter", serde_json::json!({"model": "m"})),
+            ("frontmatter_remove", serde_json::json!(["model"])),
+        ] {
+            let entry = serde_json::json!({"source": "node_modules:foo", key: value});
+            assert!(!validator.is_valid(&entry), "{key}");
+            let skills = serde_json::json!({"skills": {"web": entry}});
+            assert!(serde_json::from_value::<Config>(skills).is_err(), "{key}");
+        }
     }
 
     #[test]

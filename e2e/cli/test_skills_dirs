@@ -23,6 +23,7 @@ source = "path:.agents/skills/kept"
 source = "path:skills/absent"
 EOF
 
+assert_contains "mise skills ls 2>&1" "skill absent from path:skills/absent@local is not installed"
 assert_contains "mise skills ls 2>&1" "holds no SKILL.md"
 assert_contains "mise skills ls" "local"
 

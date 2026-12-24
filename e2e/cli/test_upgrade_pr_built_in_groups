@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+
+# Without [upgrade_prs] groups, `mise upgrade --pr` covers the whole project
+# with groups of its own: one for the tools, one for each package manager with
+# a manifest and a lockfile, one for each of the project's own upgrade
+# providers, and one each for GitHub Actions and Docker images.
+export MISE_EXPERIMENTAL=1
+git init -q
+mkdir -p bin .github/workflows
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+
+[tools]
+dummy = "1.0.0"
+
+[deps.mix.upgrade]
+files = ["mix.lock"]
+run = "true"
+
+# A group cannot take one named like a key of its own, so it is left out.
+[deps.tools.upgrade]
+files = ["tools.lock"]
+run = "true"
+TOML
+echo start >mix.lock
+echo start >tools.lock
+cat >bin/cargo <<'SH'
+#!/bin/sh
+case "$*" in
+  "--version") echo "cargo 1.97.0" ;;
+  "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x bin/cargo
+cat >Cargo.toml <<'TOML'
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+itoa = "0.4"
+serde = "1"
+TOML
+cat >Cargo.lock <<'TOML'
+version = 4
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+
+[[package]]
+name = "itoa"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde"
+version = "1.0.100"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+TOML
+# A manifest without a lockfile is not one to update.
+echo '{"name":"demo"}' >package.json
+printf 'module example.com/demo\n\ngo 1.24\n\nrequire example.com/dep v1.0.0\n' >go.mod
+touch go.sum
+cat >.github/workflows/ci.yml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+
+plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.tools + (.packages | map(.name + (if .to then \"@\" + .to else \"\" end))) | join(\",\"))'"
+# Breaking updates get pull requests of their own. Actions need arbitre.
+assert "$plan" "mise/upgrade-tools dummy
+mise/upgrade-cargo serde
+mise/upgrade-cargo--cargo/itoa itoa@1
+mise/upgrade-go *
+mise/upgrade-mix *"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
+assert_contains "mise upgrade --pr --dry-run 2>&1" 'run `mise use arbitre`'
+assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
+
+# It waits 7 days, and an action that names a tag stays on a tag.
+cat >bin/arbitre <<'SH'
+#!/bin/sh
+case "$*" in
+  *--freeze*) exit 2 ;;
+  *--min-age=7*) ;;
+  *) exit 3 ;;
+esac
+sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yml >tmp
+mv tmp .github/workflows/ci.yml
+echo '[]'
+SH
+chmod +x bin/arbitre
+actions="${plan/--pr/--pr --group github-actions}"
+assert "$actions" "mise/upgrade-github-actions owner/test@v1.3
+mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/checkout' | sha256sum | cut -c1-8) actions/checkout@v6"
+
+# From a subdirectory, it is still the project's groups that run.
+mkdir sub
+assert_contains "cd sub && mise upgrade --pr --dry-run --group tools" "mise/upgrade-tools"
+
+# Nor does it matter where in the project its config is.
+mkdir -p .config/mise
+mv mise.toml .config/mise/config.toml
+assert_contains "$plan" "mise/upgrade-tools dummy
+mise/upgrade-cargo serde"
+mv .config/mise/config.toml mise.toml
+
+# [upgrade_prs] without groups sets what they share.
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs]
+branch_prefix = "deps/"
+minimum_release_age = "3d"
+TOML
+sed -i.bak 's/--min-age=7/--min-age=3/' bin/arbitre
+assert_contains "$actions" "deps/github-actions owner/test@v1.3"
+
+# A run that says what to upgrade opens one pull request, which has no plan.
+assert_fail_contains "mise upgrade --pr --bump --dry-run" "--dry-run and --bump"
+assert_fail_contains "mise upgrade --pr --deps --group cargo" "--deps asks for one pull request"
+
+# One group in the table, and mise adds none.
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.only]
+tools = ["*"]
+bump = true
+TOML
+assert "$plan" "deps/only dummy"

@@ -40,7 +40,7 @@ mise set NODE_ENV=test      # set an [env] variable
 mise unset NODE_ENV         # remove it
 mise settings --local jobs=4
 mise tasks add lint -- cargo clippy
-mise upgrade --bump --pr --deps # experimental: in place of Renovate
+mise upgrade --pr               # experimental: in place of Renovate
 ```
 
 By default they write the shared `mise.toml`. `mise.local.toml` holds one person's overrides and is not committed, so write there only when asked: `mise use --env local node@25`. `mise unuse` is the exception: it edits the first config that declares the tool, which can be `mise.local.toml`, so name the file when that matters: `mise unuse --path mise.toml node`.
