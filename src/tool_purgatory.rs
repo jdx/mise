@@ -237,6 +237,7 @@ pub async fn auto_prune() -> Result<()> {
     // environment the command that triggered it runs in. That is not a use of the
     // project, and recording it would replace what the project's snapshots say.
     let _suspended = crate::install_layout::snapshots::suspend();
+    // The command uses this config as well, so its remote includes are refreshed as usual.
     let config = Config::get().await?;
     // The user did not ask for this, so a tracked config that cannot be loaded here
     // is summarized in one line instead of warned about file by file.
@@ -478,13 +479,15 @@ pub async fn auto_prune() -> Result<()> {
             .map(|(_, entry)| entry.install_path.clone())
             .collect::<Vec<_>>();
         let reconcile = async {
+            // Also for the reload, which would fetch remote includes a second time. The
+            // command goes on with this config, and its copies are from the first load.
+            let _offline = mise_util::network::suspend();
             let config = Config::reset().await?;
             // Resolved here and not through `get_toolset`, which would cache a
             // toolset on the config that nothing recorded, and the rest of the
             // command would reuse it instead of resolving (and recording) its own.
             let mut ts =
                 crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
-            let _offline = mise_util::network::suspend();
             crate::config::with_quiet_tracked_config_errors(async {
                 ts.resolve_with_opts(&config, &offline_resolve_options())
                     .await?;
