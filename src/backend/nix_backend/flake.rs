@@ -522,11 +522,15 @@ pub fn approve_hook(
 /// flakes and registry names, so say what works here instead. `path:` is
 /// always local.
 fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Result<()> {
-    if explicit || path.is_empty() || Path::new(path).exists() {
-        let dir = Path::new(if path.is_empty() { "." } else { path });
-        ensure!(dir.exists(), "no directory at {}", dir.display());
+    let dir = Path::new(if path.is_empty() { "." } else { path });
+    // A directory that cannot be read is not a missing one.
+    let exists = dir
+        .try_exists()
+        .wrap_err_with(|| format!("looking for a flake at {}", dir.display()))?;
+    if exists {
         return Ok(());
     }
+    ensure!(!explicit, "no directory at {path}");
     // Either name can be followed by a branch or revision.
     let lower = path.to_lowercase();
     let after = lower
@@ -534,10 +538,10 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
         .or_else(|| lower.strip_prefix("nixpkgs"));
     if after.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
         let tool = if output.is_empty() { "hello" } else { output };
+        let tool = quoted(&format!("nix:{tool}"));
         bail!(
             "mise takes flakes from local directories, not {reference}. For a package from \
-             nixpkgs, run `mise use nix:{tool}` to install it or `mise x nix:{tool} -- COMMAND` \
-             to try it"
+             nixpkgs, run `mise use {tool}` to install it or `mise x {tool} -- COMMAND` to try it"
         );
     }
     let registry_name = !path.contains('/') && reference.contains('#');
@@ -549,14 +553,13 @@ fn check_local(reference: &str, path: &str, output: &str, explicit: bool) -> Res
     bail!("no directory at {path}")
 }
 
-/// Quote a path in a command to copy into a shell.
-fn quoted(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    let plain = |c: char| c.is_alphanumeric() || "/._-+@%,".contains(c);
-    if path.chars().all(plain) {
-        path.into_owned()
+/// Quote a word in a command to copy into a shell.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
+    if word.chars().all(plain) {
+        word.to_string()
     } else {
-        format!("'{}'", path.replace('\'', r"'\''"))
+        format!("'{}'", word.replace('\'', r"'\''"))
     }
 }
 
@@ -576,10 +579,10 @@ fn explain(
             || text.contains("does not match its lock declaration"));
     if lacks_input {
         let lock = dir.join("flake.lock");
-        let write = format!(
-            "`mise x jdix -- jdix lock {dir}` or `nix flake lock {dir}`",
-            dir = quoted(&dir)
-        );
+        let shell_dir = quoted(&dir.to_string_lossy());
+        // Nix would end a path argument at a `#`.
+        let write =
+            format!("`mise x jdix -- jdix lock {shell_dir}` or `cd {shell_dir} && nix flake lock`");
         let lock_name = display_path(&lock);
         // The snapshot has no lock that is missing from the Git index.
         return error.wrap_err(if !lock.exists() {
@@ -587,8 +590,7 @@ fn explain(
         } else if !project.includes(&project.flake_dir.join("flake.lock")) {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {} add flake.lock`",
-                quoted(&dir)
+                 `git -C {shell_dir} add flake.lock`"
             )
         } else {
             format!(
