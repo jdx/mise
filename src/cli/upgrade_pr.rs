@@ -2166,6 +2166,7 @@ pub(super) fn commit_message(
     let mut message = format!("{title}\n");
     if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
+        let mut written = HashSet::new();
         for tool in tools {
             let _ = writeln!(
                 message,
@@ -2176,11 +2177,10 @@ pub(super) fn commit_message(
             );
         }
         for change in changes {
-            let (from, to) = change.shown();
             // One line for a change the same in several files.
-            let line = format!("- {}: {from} -> {to}\n", change.name);
-            if !message.contains(&line) {
-                message.push_str(&line);
+            if written.insert((&change.name, change.shown())) {
+                let (from, to) = change.shown();
+                let _ = writeln!(message, "- {}: {from} -> {to}", change.name);
             }
         }
     }
@@ -2231,8 +2231,19 @@ fn pr_body(
         body.push_str(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
-        for row in dependency_rows(changes, lock_changes) {
-            body.push_str(&row);
+        let rows = dependency_rows(changes, lock_changes);
+        // Half the description at most, so the rest of it fits.
+        let limit = body.len() + BODY_LIMIT / 2;
+        let mut written = 0;
+        for row in &rows {
+            if body.len() + row.len() > limit {
+                break;
+            }
+            body.push_str(row);
+            written += 1;
+        }
+        if rows.len() > written {
+            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
         }
     }
     // The lockfile section goes here, sized to what the rest leaves over.
@@ -2295,8 +2306,19 @@ fn dependency_rows(
         .map(|((name, from, to, release), files)| {
             let releases = lock_changes
                 .iter()
-                .filter(|change| change.name() == name)
+                .filter(|change| {
+                    change.name() == name
+                        && files
+                            .iter()
+                            .any(|file| lock_changes::locks(change.path(), file))
+                })
                 .flat_map(|change| change.to().iter().map(move |v| (v, change.page(v))))
+                // Another release line of the package can move next to it.
+                .filter(|(version, _)| {
+                    let version = semver::Version::parse(version);
+                    let requirement = semver::VersionReq::parse(to);
+                    matches!((requirement, version), (Ok(r), Ok(v)) if r.matches(&v))
+                })
                 .filter_map(|(version, page)| Some(format!("[{}]({})", cell(version), page?)))
                 .chain(release.map(|url| format!("[{}]({url})", cell(to))))
                 .unique()
@@ -4431,6 +4453,22 @@ mod tests {
             path: "Cargo.toml".into(),
             ..planned("toml", "0.8", "1")
         };
+        // Another release line, or a package manager with a package of the
+        // same name, has its own.
+        let locked = [
+            locked,
+            lock_changes::changes(path, &lock("0.9.1"), &lock("0.9.2")).unwrap(),
+            lock_changes::changes(
+                Path::new("package-lock.json"),
+                r#"{"lockfileVersion":3,"packages":{}}"#,
+                r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"toml":"1"}},"node_modules/toml":{"version":"1.5.0"}}}"#,
+            )
+            .unwrap(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect_vec();
+        assert_eq!(locked.len(), 3);
         assert_eq!(
             dependency_rows(&[toml], &locked),
             ["| toml | 0.8 | 1 | [1.1.2](https://crates.io/crates/toml/1.1.2) | `Cargo.toml` |\n"]

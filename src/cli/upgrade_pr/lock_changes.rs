@@ -70,6 +70,22 @@ pub(super) fn is_supported(path: &Path) -> bool {
     )
 }
 
+/// Whether the lockfile at `lock` holds what the manifest at `manifest`, a
+/// Cargo or npm one, requires.
+pub(super) fn locks(lock: &Path, manifest: &Path) -> bool {
+    match file_name(manifest) {
+        "Cargo.toml" => file_name(lock) == "Cargo.lock",
+        "package.json" => {
+            is_supported(lock)
+                && !matches!(
+                    file_name(lock),
+                    "Cargo.lock" | "uv.lock" | "Gemfile.lock" | "go.mod"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn file_name(path: &Path) -> &str {
     path.file_name()
         .and_then(|n| n.to_str())
