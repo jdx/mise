@@ -608,7 +608,11 @@ impl PIPXBackend {
         ) else {
             return vec![];
         };
-        if Self::registry_url_or_global(own.as_deref()).ok() != Some(listed) {
+        // Compare the indexes, as one can be written as more than one URL.
+        let same_index = Self::registry_url_or_global(own.as_deref())
+            .and_then(|own| Ok(uv_index_url(&own)? == uv_index_url(&listed)?))
+            .unwrap_or(false);
+        if !same_index {
             debug!(
                 "not exempting {package} {} from the release-age cutoff: its registry is not the one versions are listed from",
                 tv.version

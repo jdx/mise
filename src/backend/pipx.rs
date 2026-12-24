@@ -19,6 +19,7 @@ use crate::hash::hash_to_str;
 use crate::http::HTTP_FETCH;
 use crate::install_before::release_age_list_window_for_cutoff;
 use crate::install_context::InstallContext;
+use crate::install_layout::resolver::redact_credentials;
 use crate::plugins::is_python_prerelease;
 use crate::semver::semver_is_older_than;
 use crate::timeout;
@@ -1823,7 +1824,10 @@ impl PIPXBackend {
     /// locking converts the setting the same way, so the two ask one index.
     fn get_index_url() -> eyre::Result<String> {
         let url = lock::uv_index_url(&lock::global_registry_url())?;
-        debug!("Converted registry URL to index URL: {}", url);
+        debug!(
+            "Converted registry URL to index URL: {}",
+            redact_credentials(&url)
+        );
         Ok(url)
     }
 
@@ -1858,7 +1862,10 @@ impl PIPXBackend {
         if let Some(url) = &registry_url {
             validate_registry_url(url)?;
         }
-        Ok((registry_url, options.registry_index_priority()?))
+        // `priority` ranks a tool's registry above the global index, so without one it
+        // asks for nothing.
+        let priority = options.registry_index_priority()? && registry_url.is_some();
+        Ok((registry_url, priority))
     }
 
     fn registry_url_or_global(own: Option<&str>) -> Result<String> {
@@ -1870,7 +1877,7 @@ impl PIPXBackend {
                 .unwrap_or_else(|| "https://pypi.org/pypi/{}/json".to_string())
         });
 
-        debug!("Pipx registry URL: {}", registry_url);
+        debug!("Pipx registry URL: {}", redact_credentials(&registry_url));
         validate_registry_url(&registry_url)?;
 
         Ok(registry_url)
