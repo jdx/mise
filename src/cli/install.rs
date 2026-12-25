@@ -150,6 +150,11 @@ pub(crate) struct Install {
     /// Set internally by `mise bootstrap --yes`; not a user-facing flag.
     #[usage(skip)]
     yes: bool,
+
+    /// Don't hint about missing `[bootstrap.packages]`.
+    /// Set internally by `mise bootstrap`; not a user-facing flag.
+    #[usage(skip)]
+    skip_packages_hint: bool,
 }
 
 /// Whether the argument spells its own `os` option, which then overrides the config's.
@@ -209,6 +214,13 @@ impl Install {
             yes,
             ..Default::default()
         }
+    }
+
+    /// `mise bootstrap` installs plugin packages after its tools, so a hint
+    /// that they are missing would suggest what the same run does next
+    pub(crate) fn skip_packages_hint(mut self, skip: bool) -> Self {
+        self.skip_packages_hint = skip;
+        self
     }
 
     pub(crate) fn inherit_root_yes(&mut self, yes: bool) {
@@ -320,7 +332,9 @@ impl Install {
             }
         };
         crate::install_tree::report();
-        self.hint_missing_system_packages().await;
+        if !self.skip_packages_hint {
+            self.hint_missing_system_packages().await;
+        }
         Ok(())
     }
 

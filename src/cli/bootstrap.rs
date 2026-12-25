@@ -1573,7 +1573,13 @@ impl Bootstrap {
                 as_user::run_part(user, BootstrapPart::Tools, part_flags)?;
             } else {
                 info!("bootstrap: tools");
-                Install::new_bare(self.dry_run, self.yes).run().await?;
+                // The packages part runs below, or in the root bootstrap this
+                // part runs for. Without it the hint is still useful.
+                let packages_follow = !skip.contains(&BootstrapPart::Packages) || in_user_part;
+                Install::new_bare(self.dry_run, self.yes)
+                    .skip_packages_hint(packages_follow)
+                    .run()
+                    .await?;
                 if self.upgrade {
                     info!("bootstrap: upgrading tools");
                     Upgrade::new_bare(self.dry_run, self.yes)
