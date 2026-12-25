@@ -1318,7 +1318,7 @@ impl Backend for PIPXBackend {
                 cmd = cmd.arg("--python").arg(python);
             }
             cmd = cmd.args(user_args);
-            cmd.execute()?;
+            self.execute_uv_resolution(cmd)?;
         } else {
             #[cfg(unix)]
             close_to_other_accounts(&tv)?;
@@ -1883,6 +1883,30 @@ impl PIPXBackend {
         }
     }
 
+    /// Runs a uv command that resolves packages, and names the cause when it fails
+    /// after leaving out files the index gives no upload time for.
+    ///
+    /// uv treats such a file as newer than any `--exclude-newer`, prints that as a
+    /// warning, and then fails with "there is no version of ...", so an index
+    /// without upload times reads as one that does not have the release.
+    fn execute_uv_resolution(&self, cmd: CmdLineRunner<'_>) -> Result<()> {
+        let undated = Arc::new(std::sync::OnceLock::new());
+        let seen = undated.clone();
+        cmd.with_stderr_observer(move |line| {
+            if let Some(file) = uv_undated_file(line) {
+                let _ = seen.set(file);
+            }
+        })
+        .execute()
+        .map_err(|err| match undated.get() {
+            Some(file) => err.wrap_err(format!(
+                "uv skipped files that the package index gives no upload time for, such as {file}, because `minimum_release_age` cannot be checked without one. If the index publishes no upload times, set `minimum_release_age = \"0s\"` for {} to install it without a release-age check",
+                self.ba.short
+            )),
+            None => err,
+        })
+    }
+
     fn pip_uploaded_prior_to_args(before_date: Option<Timestamp>) -> Vec<OsString> {
         match before_date {
             Some(before_date) => {
@@ -2220,6 +2244,14 @@ enum PipxRequest {
     Git(GitSource),
     /// black@24.2.0
     Pypi(String),
+}
+
+/// The file named by uv's warning that it left one out for having no upload time:
+/// `warning: <file> is missing an upload date, but user provided: <cutoff>`.
+fn uv_undated_file(line: &str) -> Option<String> {
+    let line = console::strip_ansi_codes(line);
+    let (before, _) = line.split_once(" is missing an upload date")?;
+    before.split_whitespace().last().map(str::to_string)
 }
 
 /// Whether user-supplied `uv tool install` arguments already pick an interpreter.
@@ -2800,7 +2832,7 @@ mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
         UV_EXCLUDE_NEWER_VERSION, apply_request_options, inherit_registry, is_pypi_index,
-        uv_args_select_python, validate_pypi_version,
+        uv_args_select_python, uv_undated_file, validate_pypi_version,
     };
 
     #[test]
@@ -4980,6 +5012,19 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 ("1.0.0", Some("2024-01-01T00:00:00Z")),
                 ("2.0.0", Some("2024-02-01T00:00:00Z")),
             ]
+        );
+    }
+
+    #[test]
+    fn uv_undated_file_reads_the_missing_upload_date_warning() {
+        let warning = "warning: mydep-1.0.0-py3-none-any.whl is missing an upload date, but user provided: 2026-12-20T00:00:00Z";
+        let file = Some("mydep-1.0.0-py3-none-any.whl".to_string());
+        assert_eq!(uv_undated_file(warning), file);
+        let colored = "\u{1b}[1m\u{1b}[33mwarning\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m \u{1b}[1mmydep-1.0.0-py3-none-any.whl is missing an upload date, but user provided: 2026-12-20T00:00:00Z\u{1b}[0m";
+        assert_eq!(uv_undated_file(colored), file);
+        assert_eq!(
+            uv_undated_file("  × No solution found when resolving dependencies:"),
+            None
         );
     }
 
