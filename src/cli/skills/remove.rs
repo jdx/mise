@@ -24,7 +24,7 @@ use super::add::enter_project_of;
 /// runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync --prune`, or by the
 /// `skills.prune` setting.
 ///
-/// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+/// See https://mise.jdx.dev/dev-tools/skills.html#removing-skills
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "rm",

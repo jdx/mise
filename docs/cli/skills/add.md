@@ -21,7 +21,7 @@ With `--all`, every skill in a directory of the repository is added instead,
 and entries that are already there are kept. With no directory named, that
 is `skills`, or the whole repository if `skills` holds none.
 
-See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
+See <https://mise.jdx.dev/dev-tools/skills.html#adding-skills>
 
 ## Arguments
 - **`<SOURCE>`** — A GitHub URL, or a repository as `github:owner/repo`
@@ -82,6 +82,6 @@ mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo
 
 ## Related documentation
 
-- [Skills and other Packslip resources](/dev-tools/packslip-resources.html).
+- [Agent skills](/dev-tools/skills.html).
 - [`mise skills [SUBCOMMAND]`](/cli/skills.html).
 - [Global flags and argument syntax](/cli/#global-flags).
