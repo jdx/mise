@@ -102,6 +102,9 @@ pub struct Toolset {
     pub source: Option<ToolSource>,
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
+    /// Entries of a config file that is not loaded, whose options late requests take.
+    /// See [`Toolset::take_options_from`].
+    unloaded_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
     /// An explicitly selected flake development shell, the top layer.
     pub flake: Option<Arc<FlakeEnv>>,
@@ -184,6 +187,15 @@ impl Toolset {
             .entry(tvr.ba().clone())
             .or_insert_with(|| ToolVersionList::new(ba.clone(), self.source.clone().unwrap()));
         tvl.requests.push(tvr);
+    }
+
+    /// Give late requests for the tools of `requests` the options of those entries rather
+    /// than the ones of this toolset. For `mise use --path`, which rewrites a file that may
+    /// not be loaded from the current directory. The active versions stay as they are.
+    pub fn take_options_from(&mut self, requests: &ToolRequestSet) {
+        for (ba, requests, _) in requests.iter() {
+            self.unloaded_requests.insert(ba.clone(), requests.clone());
+        }
     }
 
     /// Keeps only the tools `keep` accepts, as if the others had never been requested.

@@ -366,6 +366,15 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
         self.to_tool_request_set()
     }
+    /// [`ConfigFile::to_tool_request_set`] with only the entries of the tools `shorts`
+    /// names, so that a template of another tool cannot fail it.
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+        Ok(self
+            .to_tool_request_set()?
+            .into_tools()
+            .filter(|(ba, ..)| shorts.contains(&ba.short))
+            .collect())
+    }
     fn aliases(&self) -> eyre::Result<AliasMap> {
         Ok(Default::default())
     }

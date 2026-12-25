@@ -198,7 +198,7 @@ impl MiseToml {
 
     pub(super) fn build_tool_request_set(
         &self,
-        skip_templated: bool,
+        include: impl Fn(&BackendArg, &MiseTomlTool) -> bool,
     ) -> eyre::Result<ToolRequestSet> {
         let source = ToolSource::MiseToml(self.path.clone());
         let mut trs = ToolRequestSet::new();
@@ -208,7 +208,7 @@ impl MiseToml {
         let context = self.tool_template_context();
         for (ba, tvp) in tools.iter() {
             for tool in &tvp.0 {
-                if skip_templated && tool_has_template(tool) {
+                if !include(ba, tool) {
                     continue;
                 }
                 let version = self.parse_template_with_context(&context, &tool.request)?;

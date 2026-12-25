@@ -346,7 +346,7 @@ impl ConfigFile for MiseToml {
     }
 
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
-        self.build_tool_request_set(false)
+        self.build_tool_request_set(|_, _| true)
     }
 
     fn declared_tool_names(&self) -> Vec<String> {
@@ -354,7 +354,11 @@ impl ConfigFile for MiseToml {
     }
 
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
-        self.build_tool_request_set(true)
+        self.build_tool_request_set(|_, tool| !tool_has_template(tool))
+    }
+
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+        self.build_tool_request_set(|ba, _| shorts.contains(&ba.short))
     }
 
     fn tool_option_templates(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {

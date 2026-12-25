@@ -352,6 +352,14 @@ impl Toolset {
                 continue;
             }
             tr.reapply_alias_options();
+            if let Some(entries) = self.unloaded_requests.get(tr.ba()) {
+                if let Some(config_options) =
+                    super::tool_request_set::configured_options_for_runtime_request(entries, tr)
+                {
+                    tr.apply_config_options(config_options);
+                }
+                continue;
+            }
             if let Some(tvl) = self.versions.get(tr.ba()) {
                 // Requests cloned from this toolset already carry their own
                 // per-entry options, including platform filters. Do not

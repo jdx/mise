@@ -18,8 +18,8 @@ use crate::config::{
 use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
-    ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolSource, ToolVersion,
-    ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
+    ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource,
+    ToolVersion, ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
 };
 use crate::ui::ctrlc;
 use crate::{config, env, exit, file};
@@ -317,6 +317,17 @@ impl Use {
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
+        let target_view = self.target_view(&config, cf.as_ref()).await;
+        if let Some(entries) = self.unloaded_entries(&config, cf.as_ref(), target_view.as_deref()) {
+            ts.take_options_from(&entries);
+            // Backends read the options that list a tool's versions from the config.
+            let mut requests = config.get_tool_request_set().await?.clone();
+            for (ba, entries, source) in entries.into_tools() {
+                requests.sources.insert(ba.clone(), source);
+                requests.tools.insert(ba, entries);
+            }
+            config = config.with_tool_request_set(requests);
+        }
         let pin = self.pin || !self.fuzzy && (Settings::get().pin || Settings::get().asdf_compat);
         let mut resolve_options = ResolveOptions {
             latest_versions: false,
@@ -401,6 +412,11 @@ impl Use {
         } else {
             let (lock, latest_cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
             cf = latest_cf;
+            // The templates the file has are written back only if they render as they did above.
+            if let Some(view) = &target_view {
+                cf.set_template_view(&cf.config_root(), &view.vars, None);
+                cf.set_template_env(view.env_results().await?);
+            }
             Some(lock)
         };
 
@@ -515,6 +531,77 @@ impl Use {
             return config_file::init(&path).await;
         }
         config_file::parse_or_init(&path).await
+    }
+
+    /// Whether `cf`, the file to write, declares a tool this command adds but is not loaded
+    /// from the current directory, as with `--path ../other/mise.toml`.
+    fn rewrites_unloaded_entry(&self, config: &Config, cf: &dyn ConfigFile) -> bool {
+        let is_loaded = config
+            .config_files
+            .keys()
+            .any(|path| file::same_file(path, cf.get_path()));
+        !is_loaded && self.adds_any_of(&cf.tool_backends())
+    }
+
+    fn adds_any_of(&self, shorts: &[String]) -> bool {
+        self.tools
+            .iter()
+            .any(|target| shorts.contains(&target.tool.ba.short))
+    }
+
+    /// The config as seen from the directory of `cf`, when that is needed to render the entry
+    /// this command rewrites: its templates can use the vars and env of that project.
+    async fn target_view(&self, config: &Arc<Config>, cf: &dyn ConfigFile) -> Option<Arc<Config>> {
+        if !self.rewrites_unloaded_entry(config, cf)
+            || !self.adds_any_of(&cf.templated_tool_backends())
+        {
+            return None;
+        }
+        let path = cf.get_path();
+        match Box::pin(config.seen_from_root(&cf.config_root(), Some(path))).await {
+            Ok(view) => Some(view),
+            Err(err) => {
+                debug!("not using the env of {}: {err:#}", display_path(path));
+                None
+            }
+        }
+    }
+
+    /// The entries `cf` has for the tools this command adds, when the config of the current
+    /// directory does not include them. Their options apply to the new version, as they do
+    /// when the command runs in the directory of `cf`.
+    fn unloaded_entries(
+        &self,
+        config: &Config,
+        cf: &dyn ConfigFile,
+        view: Option<&Config>,
+    ) -> Option<ToolRequestSet> {
+        if !self.rewrites_unloaded_entry(config, cf) {
+            return None;
+        }
+        let path = cf.get_path();
+        let viewed = view.and_then(|view| {
+            view.config_files
+                .values()
+                .find(|file| file::same_file(file.get_path(), path))
+        });
+        let shorts = self
+            .tools
+            .iter()
+            .map(|target| target.tool.ba.short.to_string())
+            .collect_vec();
+        let entries = match viewed {
+            Some(file) => file.to_tool_request_set_of(&shorts),
+            None => cf.to_tool_request_set_of(&shorts),
+        };
+        entries
+            .inspect_err(|err| {
+                warn!(
+                    "not using the tool options in {}: {err:#}",
+                    display_path(path)
+                );
+            })
+            .ok()
     }
 
     fn global_write_paths(&self, config: &Config) -> Result<(IndexSet<PathBuf>, bool)> {

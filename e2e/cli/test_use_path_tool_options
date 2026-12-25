@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# `mise use --path` can write a file that the current directory does not load.
+# The entry it rewrites there keeps its options and installs with them.
+# https://github.com/jdx/mise/issues/17539
+
+mkdir -p files proj cwd
+for v in 1 2 3 4; do
+  printf '#!/bin/sh\necho hi-%s\n' "$v" >"files/hi-$v"
+done
+FILES="file://$PWD/files"
+PROJ="$PWD/proj/mise.toml"
+CWD="$PWD/cwd"
+mise trust proj
+cd "$CWD" || exit 1
+
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+# a dry run needs the options as well, and leaves the file alone
+assert_contains "mise use -n --path $PROJ http:hi@2 2>&1" "http:hi@2"
+assert_contains "cat $PROJ" 'version = "1"'
+assert "mise use --path $PROJ http:hi@2"
+assert "cat $PROJ" "[tools]
+\"http:hi\" = { version = \"2\", url = \"$FILES/hi-{{ version }}\", bin = \"hi\" }"
+assert "mise -C ../proj x -- hi" "hi-2"
+
+# an option on the command line still wins
+assert "mise use --path $PROJ 'http:hi[bin=hey]@3'"
+assert "mise -C ../proj x -- hey" "hi-3"
+
+# the options of the current directory's entry are for its own tool
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+dummy = "1.0.0"
+TOML
+cat >mise.toml <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "file:///nonexistent/{{ version }}", bin = "other" }
+dummy = { version = "1.0.0", foo = "cwd" }
+TOML
+assert "mise use --path $PROJ http:hi@2 dummy@2.0.0"
+assert "cat $PROJ" "[tools]
+\"http:hi\" = { version = \"2\", url = \"$FILES/hi-{{ version }}\", bin = \"hi\" }
+dummy = \"2.0.0\""
+rm mise.toml
+
+# templates render with the vars and env of the file's project, and stay
+# templates when the entry is rewritten
+cat >"$PROJ" <<TOML
+[env]
+HI_BIN = "hi"
+
+[vars]
+files = "$FILES"
+
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.files }}/hi-{{ version }}", bin = "{{ env.HI_BIN }}" }
+TOML
+mise trust ../proj
+assert "mise use --path $PROJ http:hi@4"
+assert_contains "cat $PROJ" '"http:hi" = { version = "4", url = "{{ vars.files }}/hi-{{ version }}", bin = "{{ env.HI_BIN }}" }'
+assert "mise -C ../proj x -- hi" "hi-4"
+
+# a template of another tool that does not render is not in the way
+cat >"$PROJ" <<TOML
+[tools]
+dummy = "{{ vars.missing }}"
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+assert "mise use --path $PROJ http:hi@2"
+assert_contains "cat $PROJ" '"http:hi" = { version = "2", '
+assert_contains "cat $PROJ" 'dummy = "{{ vars.missing }}"'

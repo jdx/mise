@@ -1060,11 +1060,7 @@ impl Config {
     /// The config as mise sees it from `root`, loading `extra` too when the
     /// hierarchy of `root` does not include it. Vars and env that do not resolve
     /// are left out. Fails when a TOML config there is not trusted.
-    pub(crate) async fn seen_from_root(
-        &self,
-        root: &Path,
-        extra: Option<&Path>,
-    ) -> Result<Arc<Self>> {
+    pub async fn seen_from_root(&self, root: &Path, extra: Option<&Path>) -> Result<Arc<Self>> {
         let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
         let extra = extra.filter(|extra| {
             extra.is_file()
