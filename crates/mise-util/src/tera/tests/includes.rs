@@ -11,8 +11,10 @@ fn dir_with(files: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 /// Renders `input` with the files of `dir` to include and a `who` variable, in
-/// Tera 2 or Tera 1.
+/// Tera 2 or Tera 1. `load_includes` reads the safe-mode setting, which other
+/// tests change, so this holds the settings lock.
 fn render_in(dir: &Path, input: &str, is_v1: bool) -> Result<String, String> {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     let mut tera = if is_v1 {
         TeraEngine::V1(Box::new(TERA1.clone()))
     } else {
