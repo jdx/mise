@@ -45,9 +45,10 @@ With these built-in groups:
   request of its own so the remaining updates can merge without it.
 - Releases must be at least 7 days old, or as old as your
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
-  setting says. `go get` and custom providers with a `run` command cannot hold
-  back releases, so those two take the newest release. Cargo before 1.97 cannot
-  either: it takes the newest release with a warning unless you set
+  setting says. `go get` and custom providers with a `run` command run without
+  mise's release-age filter (`go get` takes the newest release, while a custom
+  `run` command chooses its own versions). Cargo before 1.97 cannot hold back
+  releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
 - An action or Docker image that names a tag moves to the new tag, and one that
   names a commit or digest moves to the new commit or digest. Nothing gets
