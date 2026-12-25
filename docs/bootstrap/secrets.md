@@ -117,7 +117,8 @@ needs the secret; if every key is present, fnox never runs. Other hooks and
 installers do not inherit the value, and `mise bootstrap secrets status` lists
 the input as `fnox` without contacting fnox.
 
-fnox must be on `PATH` when mise resolves the secret. A full `mise bootstrap`
+fnox must be installed from [`[tools]`](/dev-tools/) or on `PATH` when mise
+resolves the secret. A full `mise bootstrap`
 renders most templates before it changes anything, so install fnox before you
 run it. The exception is a `merge = "missing"` template, whose secrets mise
 resolves when it applies that entry, so an earlier bootstrap phase can install

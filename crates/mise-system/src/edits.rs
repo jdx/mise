@@ -988,7 +988,7 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         // which secrets are needed, is only known once apply compares them
         render_source(config, req, &raw)?
     } else if *template {
-        let mut tera = mise_util::tera::get_tera(Some(&req.base));
+        let mut tera = crate::tool_path::dotfile_tera(&req.base);
         let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
         crate::host_context::insert(&mut context);
         crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config).map_err(

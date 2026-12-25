@@ -143,6 +143,7 @@ pub mod subordinate_ids;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;
+pub mod tool_path;
 pub mod unapply;
 pub mod user_services;
 

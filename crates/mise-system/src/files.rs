@@ -3932,19 +3932,19 @@ fn computed_content(config: &Config, req: &FileRequest, secrets: &SecretValues) 
 /// and errors go straight to the terminal.
 fn read_fnox_file(req: &FileRequest) -> Result<String> {
     let context = || format!("[dotfiles].\"{}\"", req.target_raw);
-    let Some(fnox) = file::which_spawnable("fnox") else {
+    let Some(mut fnox) = crate::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox {FNOX_FILES_MIN_VERSION} or newer on PATH; install it with `mise use -g fnox`",
             context()
         );
     };
-    let output = Command::new(&fnox)
+    let output = fnox
         .args(["get", "--file"])
         .arg(&req.target)
         .stdin(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .output()
-        .wrap_err_with(|| format!("{}: failed to run {}", context(), fnox.display_user()))?;
+        .wrap_err_with(|| format!("{}: failed to run fnox", context()))?;
     if !output.status.success() {
         bail!(
             "{}: `fnox get --file {}` exited with {}; its error output is above. mode = \"fnox\" needs fnox {FNOX_FILES_MIN_VERSION} or newer, and the file stored with `fnox set --file {}`",

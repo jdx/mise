@@ -13,9 +13,7 @@ use crate::host::{Config, ConfigMap};
 use crate::resources::ResourceOrigin;
 pub use mise_config::secrets::{SecretOptionsTomlConfig, SecretTomlConfig};
 use mise_util::env_diff::EnvMap;
-use mise_util::tera::{
-    BASE_CONTEXT, TeraEngine, get_tera, get_tera_for_oci, get_tera_v2, render_str_v2,
-};
+use mise_util::tera::{BASE_CONTEXT, TeraEngine, get_tera_for_oci, get_tera_v2, render_str_v2};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SecretDeclaration {
@@ -317,7 +315,7 @@ impl SecretValues {
         config_path: &Path,
         deferred: Option<DeferredCalls>,
     ) -> Result<String> {
-        let mut tera = get_tera(Some(base));
+        let mut tera = crate::tool_path::dotfile_tera(base);
         let used = match &mut tera {
             TeraEngine::V2(tera) => self.register_v2(tera, deferred),
             TeraEngine::V1(tera) => self.register_v1(tera, deferred),
@@ -681,7 +679,8 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         .fnox
         .as_ref()
         .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let mut cmd = std::process::Command::new("fnox");
+    let mut cmd = crate::tool_path::command("fnox")
+        .ok_or_else(|| eyre::eyre!("fnox is not installed or not on PATH"))?;
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {
         cmd.arg("--profile").arg(profile);
@@ -694,13 +693,9 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         "bootstrap secret '{}': running fnox get {}",
         declaration.name, fnox.key
     );
-    let output = cmd.output().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            eyre::eyre!("fnox is not installed or not on PATH")
-        } else {
-            eyre::eyre!("failed to run fnox: {err}")
-        }
-    })?;
+    let output = cmd
+        .output()
+        .map_err(|err| eyre::eyre!("failed to run fnox: {err}"))?;
     if !output.status.success() {
         bail!("`fnox get {}` failed with {}", fnox.key, output.status);
     }

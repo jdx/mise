@@ -1,0 +1,92 @@
+//! The installed `[tools]` for the commands a dotfile runs: `exec()` in its
+//! template, and fnox.
+//!
+//! mise takes its own changes to `PATH` back out of the environment it starts
+//! from, so these commands would not find a tool even in a shell that
+//! activated mise. Which versions the configuration selects is looked up only
+//! when such a command runs.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use mise_util::env::{self, PATH_KEY};
+use mise_util::env_diff::EnvMap;
+use mise_util::file;
+use mise_util::tera::{TeraEngine, get_tera, tera_exec, tera1_exec};
+
+/// `tools`, then the directories of `path`, as one `PATH` value. A directory
+/// whose name `PATH` cannot hold is left out.
+fn prepend(tools: &[PathBuf], path: Option<&str>) -> OsString {
+    let dirs = tools
+        .iter()
+        .cloned()
+        .chain(path.into_iter().flat_map(env::split_paths))
+        .filter(|dir| env::join_paths([dir]).is_ok());
+    env::join_paths(dirs).unwrap_or_default()
+}
+
+/// The environment `exec()` runs with in a dotfile template: the one mise
+/// started with, and the installed tools first on its `PATH`.
+fn exec_env() -> EnvMap {
+    let mut env = env::PRISTINE_ENV.clone();
+    let path = prepend(
+        &crate::host::installed_tool_paths(),
+        env.get(&*PATH_KEY).map(String::as_str),
+    );
+    env.insert(PATH_KEY.to_string(), path.to_string_lossy().into_owned());
+    env
+}
+
+/// The template engine for a dotfile, whose `exec()` finds the installed tools.
+pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
+    let mut tera = get_tera(Some(dir));
+    // safe mode has put a function that refuses in the place of `exec()`
+    if mise_settings::Settings::get().safe {
+        return tera;
+    }
+    let dir = Some(dir.to_path_buf());
+    match &mut tera {
+        TeraEngine::V2(tera) => tera.register_function(
+            "exec",
+            move |args: tera::Kwargs, state: &tera::State| -> tera::TeraResult<tera::Value> {
+                tera_exec(dir.clone(), exec_env())(args, state)
+            },
+        ),
+        TeraEngine::V1(tera) => tera.register_function(
+            "exec",
+            move |args: &std::collections::HashMap<String, serde_json::Value>| {
+                tera1_exec(dir.clone(), exec_env())(args)
+            },
+        ),
+    }
+    tera
+}
+
+/// A command for `program` from the installed tools, or else from `PATH`, which
+/// can hold mise's shims. The command gets the tools on its `PATH` too.
+pub fn command(program: &str) -> Option<std::process::Command> {
+    let tools = crate::host::installed_tool_paths();
+    let bin = file::which_spawnable_in(program, &tools)
+        .or_else(|| file::which_spawnable(program))
+        .or_else(|| file::which_spawnable_in(program, &env::PATH_NON_PRISTINE))?;
+    let mut command = std::process::Command::new(bin);
+    let live = env::var(&*PATH_KEY).ok();
+    command.env(&*PATH_KEY, prepend(&tools, live.as_deref()));
+    Some(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_come_before_the_inherited_path() {
+        let inherited = env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let path = prepend(&[PathBuf::from("/tools/jq")], inherited.to_str());
+        assert_eq!(
+            env::split_paths(&path).collect::<Vec<_>>(),
+            ["/tools/jq", "/usr/bin", "/bin"].map(PathBuf::from)
+        );
+        assert_eq!(prepend(&[PathBuf::from("/t")], None), OsString::from("/t"));
+    }
+}

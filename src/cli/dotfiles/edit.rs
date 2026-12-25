@@ -158,16 +158,13 @@ impl EditTarget {
 /// copy, opens the editor, and stores the change, so mise never sees the
 /// content.
 fn edit_with_fnox(target: &Path) -> Result<()> {
-    let Some(fnox) = file::which_spawnable("fnox") else {
+    let Some(mut fnox) = system::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox 1.44.0 or newer on PATH; install it with `mise use -g fnox`",
             target.display_user()
         );
     };
-    let status = std::process::Command::new(&fnox)
-        .args(["edit", "--file"])
-        .arg(target)
-        .status()?;
+    let status = fnox.args(["edit", "--file"]).arg(target).status()?;
     if !status.success() {
         bail!(
             "`fnox edit --file {}` exited with {status}",

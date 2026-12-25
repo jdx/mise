@@ -153,6 +153,8 @@ pub struct Host {
     /// The variables that give a command mise starts the active environments,
     /// so that a `mise` among its descendants sees `-E` as well.
     pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
+    /// The directories the installed tools of the loaded configuration put on `PATH`.
+    pub installed_tool_paths: fn() -> Vec<PathBuf>,
     /// Verify a minisign signature made with mise's release key.
     pub verify_release_signature: fn(&[u8], &str) -> Result<()>,
     /// Parse a config file from disk.
@@ -248,6 +250,10 @@ pub fn mise_env_with_auto() -> &'static [String] {
 
 pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
     (host().mise_env_for_child)()
+}
+
+pub fn installed_tool_paths() -> Vec<PathBuf> {
+    (host().installed_tool_paths)()
 }
 
 pub fn verify_release_signature(data: &[u8], signature: &str) -> Result<()> {

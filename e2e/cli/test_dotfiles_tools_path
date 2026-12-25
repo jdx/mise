@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# The commands a dotfile runs find the installed [tools], whether or not the
+# shell that starts mise has them on PATH: exec() in a template and in a block,
+# and fnox for `mode = "fnox"`, a `[bootstrap.secrets]` input, and `dot edit`.
+
+mkdir -p dist/tool/bin dist/fnox/bin
+cat >dist/tool/bin/mytool <<'SH'
+#!/bin/sh
+echo from-tools
+SH
+cat >dist/fnox/bin/fnox <<'SH'
+#!/bin/sh
+case "$1 $2" in
+"get --file") echo "stored by $(mytool)" ;;
+"edit --file") echo "edited $3" >"$HOME/edited" ;;
+"get --") echo "secret-$3" ;;
+*) exit 2 ;;
+esac
+SH
+chmod +x dist/tool/bin/mytool dist/fnox/bin/fnox
+
+cat >out.tera <<'TERA'
+path: {{ exec(command="command -v mytool || echo not found") }}
+run: {{ exec(command="mytool || echo not found") }}
+TERA
+cat >secret.tera <<'TERA'
+{{ secret(name="token") }}
+TERA
+cat >mise.toml <<'TOML'
+[tools]
+"github:acme/mytool" = "1.0.0"
+
+[dotfiles]
+"~/out" = { source = "out.tera", mode = "template" }
+"~/rc/tool" = { block = '{{ exec(command="mytool || echo not found") }}', template = "tera" }
+TOML
+
+# a tool that is not installed is not on PATH, and nothing tries to install it
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/out" "run: not found"
+
+mise link github:acme/mytool@1.0.0 "$PWD/dist/tool"
+installed="$(mise where github:acme/mytool)/bin/mytool"
+
+# a plain shell, one with the tools on PATH, and one with shims all agree
+for prefix in "" "mise exec -- " "PATH=\"$MISE_DATA_DIR/shims:\$PATH\" "; do
+  rm -f ~/out ~/rc
+  assert_succeed "${prefix}mise dot apply --yes"
+  assert "cat ~/out" "path: $installed
+run: from-tools"
+  assert_contains "cat ~/rc" "from-tools"
+  assert_contains "${prefix}mise dot status" "2 entries up to date"
+done
+
+# safe mode still refuses exec()
+rm ~/out
+MISE_SAFE=1 mise dot apply --yes || true
+assert_fail "test -e ~/out"
+
+# elsewhere exec() keeps the environment mise started with
+cat >mise.local.toml <<'TOML'
+[env]
+SEEN = "{{ exec(command='mytool 2>/dev/null || echo not found') }}"
+TOML
+assert "mise exec -- printenv SEEN" "not found"
+rm mise.local.toml
+
+# fnox comes from [tools] too, with the tools on its own PATH
+cat >mise.toml <<'TOML'
+[tools]
+"github:acme/mytool" = "1.0.0"
+"github:acme/fnox" = "1.0.0"
+
+[bootstrap.secrets.token]
+env = "DOTFILE_TOKEN"
+fnox = "TOKEN"
+
+[dotfiles]
+"~/.npmrc" = { mode = "fnox" }
+"~/token" = { source = "secret.tera", mode = "template" }
+TOML
+assert_fail "mise dot apply --yes" "fnox"
+mise link github:acme/fnox@1.0.0 "$PWD/dist/fnox"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.npmrc" "stored by from-tools"
+assert "cat ~/token" "secret-TOKEN"
+assert_succeed "mise dot edit ~/.npmrc"
+assert "cat ~/edited" "edited $HOME/.npmrc"

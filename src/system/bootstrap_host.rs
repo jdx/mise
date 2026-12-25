@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -12,11 +12,13 @@ use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;
 use mise_util::env_diff::EnvMap;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{self, Config, Settings, SettingsExt};
 use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
+use crate::toolset::{ResolveOptions, Toolset};
 
 /// A loaded config file, seen through the narrow interface the system modules use.
 ///
@@ -182,6 +184,50 @@ impl BootstrapConfig for Config {
     }
 }
 
+/// The `PATH` directories of the installed tools the loaded config selects, looked up once per
+/// loaded config. A tool that is not installed is left out, and nothing is fetched to find out what
+/// a selector like `latest` means now.
+fn installed_tool_paths() -> Vec<PathBuf> {
+    static FOUND: Mutex<Option<(Weak<Config>, Vec<PathBuf>)>> = Mutex::new(None);
+    let Some(config) = Config::maybe_get() else {
+        return vec![];
+    };
+    if let Some((of, paths)) = FOUND.lock().unwrap().as_ref()
+        && of.as_ptr() == Arc::as_ptr(&config)
+    {
+        return paths.clone();
+    }
+    // the dotfiles modules are synchronous; `block_in_place` needs the multi-threaded runtime
+    // that `main` starts
+    let Ok(runtime) = Handle::try_current() else {
+        return vec![];
+    };
+    if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
+        return vec![];
+    }
+    let paths = tokio::task::block_in_place(|| {
+        runtime.block_on(Box::pin(async {
+            let mut toolset = match config.get_tool_request_set().await {
+                Ok(requests) => Toolset::from(requests.clone()),
+                Err(err) => {
+                    warn!("dotfiles: failed to load [tools] for PATH: {err:#}");
+                    return vec![];
+                }
+            };
+            let opts = ResolveOptions {
+                offline: true,
+                ..ResolveOptions::without_lockfile_warnings()
+            };
+            if let Err(err) = toolset.resolve_with_opts(&config, &opts).await {
+                warn!("dotfiles: failed to resolve [tools] for PATH: {err:#}");
+            }
+            toolset.list_paths(&config).await
+        }))
+    });
+    *FOUND.lock().unwrap() = Some((Arc::downgrade(&config), paths.clone()));
+    paths
+}
+
 pub fn register() {
     host::register(Host {
         config: || Box::pin(async { Ok(Config::get().await? as Arc<dyn BootstrapConfig>) }),
@@ -208,6 +254,7 @@ pub fn register() {
         },
         mise_env_with_auto: || &crate::env::MISE_ENV_WITH_AUTO,
         mise_env_for_child: crate::env::mise_env_for_child,
+        installed_tool_paths,
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)
         },
