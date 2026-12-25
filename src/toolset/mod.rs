@@ -105,6 +105,9 @@ pub struct Toolset {
     /// Entries of a config file that is not loaded, whose options late requests take.
     /// See [`Toolset::take_options_from`].
     unloaded_requests: tool_request_set::RuntimeOptionCandidates,
+    /// The config of the project those entries belong to, when one has a `postinstall` hook.
+    /// See [`Toolset::hook_view`].
+    unloaded_view: Option<Arc<Config>>,
     tera_ctx: OnceCell<tera::Context>,
     /// An explicitly selected flake development shell, the top layer.
     pub flake: Option<Arc<FlakeEnv>>,
@@ -192,9 +195,28 @@ impl Toolset {
     /// Give late requests for the tools of `requests` the options of those entries rather
     /// than the ones of this toolset. For `mise use --path`, which rewrites a file that may
     /// not be loaded from the current directory. The active versions stay as they are.
-    pub fn take_options_from(&mut self, requests: &ToolRequestSet) {
+    /// `hook_view` is the config that `postinstall` hooks of those tools run with.
+    pub fn take_options_from(&mut self, requests: &ToolRequestSet, hook_view: Option<Arc<Config>>) {
         for (ba, requests, _) in requests.iter() {
             self.unloaded_requests.insert(ba.clone(), requests.clone());
+        }
+        self.unloaded_view = hook_view;
+    }
+
+    /// The config whose env the `postinstall` hook of `ba` runs with, when that is not the
+    /// config of the current directory: a hook from another project's file must not see the
+    /// env of this one, nor miss the env of its own.
+    pub(crate) fn hook_view(&self, ba: &BackendArg) -> Option<&Arc<Config>> {
+        self.unloaded_view
+            .as_ref()
+            .filter(|_| self.unloaded_requests.contains_key(ba))
+    }
+
+    /// This toolset with nothing remembered about the config its templates render with.
+    pub(crate) fn without_tera_ctx(&self) -> Self {
+        Self {
+            tera_ctx: OnceCell::new(),
+            ..self.clone()
         }
     }
 

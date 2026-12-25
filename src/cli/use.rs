@@ -324,7 +324,19 @@ impl Use {
                 render_as_seen_from(target.as_ref(), view).await?;
             }
             let entries = self.target_entries(target.as_ref())?;
-            ts.take_options_from(&entries);
+            // Loading the project's config can run its env scripts, so a dry run, which runs
+            // no hook, leaves it out.
+            let runs_hook = !self.is_dry_run()
+                && entries
+                    .iter()
+                    .flat_map(|(_, requests, _)| requests)
+                    .any(|request| request.options().postinstall().is_some());
+            let hook_view = match &target_view {
+                _ if !runs_hook => None,
+                Some(view) => Some(view.clone()),
+                None => Some(self.load_target_view(&config, target.as_ref()).await?),
+            };
+            ts.take_options_from(&entries, hook_view);
             // Backends read the options that list a tool's versions from the config.
             let mut requests = config.get_tool_request_set().await?.clone();
             for (ba, entries, source) in entries.into_tools() {
@@ -585,16 +597,23 @@ impl Use {
         if !cf.has_templates_of(&self.added_tools()) {
             return Ok(None);
         }
+        Ok(Some(self.load_target_view(config, cf).await?))
+    }
+
+    async fn load_target_view(
+        &self,
+        config: &Arc<Config>,
+        cf: &dyn ConfigFile,
+    ) -> Result<Arc<Config>> {
         let path = cf.get_path();
-        let view = Box::pin(config.seen_from_root_strict(&cf.config_root(), Some(path)))
+        Box::pin(config.seen_from_root_strict(&cf.config_root(), Some(path)))
             .await
             .wrap_err_with(|| {
                 format!(
-                    "failed to load the config that the templates in {} render with",
+                    "failed to load the config that {} is used with",
                     display_path(path)
                 )
-            })?;
-        Ok(Some(view))
+            })
     }
 
     /// The entries `cf` has for the tools this command adds. Their options apply to the new

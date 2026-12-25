@@ -69,6 +69,8 @@ struct SharedHookEnv {
     /// What [`POSTINSTALL_ENV_GENERATION`] read when this was resolved. A hook
     /// completing since then makes it stale.
     generation: u64,
+    /// The other project whose env this is, as in [`crate::toolset::Toolset::hook_view`].
+    view: Option<Arc<Config>>,
     env: IndexMap<String, String>,
 }
 
@@ -76,17 +78,26 @@ static POSTINSTALL_ENV: LazyLock<TokioMutex<Option<SharedHookEnv>>> =
     LazyLock::new(Default::default);
 static POSTINSTALL_ENV_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-async fn postinstall_config_env(config: &Arc<Config>) -> Result<IndexMap<String, String>> {
+async fn postinstall_config_env(
+    config: &Arc<Config>,
+    view: Option<&Arc<Config>>,
+) -> Result<IndexMap<String, String>> {
     let mut shared = POSTINSTALL_ENV.lock().await;
     let generation = POSTINSTALL_ENV_GENERATION.load(Ordering::SeqCst);
     if let Some(shared) = shared.as_ref()
         && shared.generation == generation
+        && match (&shared.view, view) {
+            (Some(shared), Some(view)) => Arc::ptr_eq(shared, view),
+            (None, None) => true,
+            _ => false,
+        }
     {
         return Ok(shared.env.clone());
     }
-    let env = config.env_uncached().await?;
+    let env = view.unwrap_or(config).env_uncached().await?;
     *shared = Some(SharedHookEnv {
         generation,
+        view: view.cloned(),
         env: env.clone(),
     });
     Ok(env)
@@ -115,6 +126,10 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // runtime_path()) and its PATH (list_bin_paths, e.g. `pip`) would resolve to a
     // stale install (#10347).
     let tv_exact = tv.clone().with_locked();
+    // A hook that `mise use --path` took from another project's file runs with the env of
+    // that project.
+    let view = ctx.ts.hook_view(tv.ba());
+    let hook_config = view.unwrap_or(&ctx.config);
 
     // Get pre-tools environment variables from config
     let mut env_vars = backend.exec_env(&ctx.config, &ctx.ts, &tv_exact).await?;
@@ -134,7 +149,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     //
     // Best-effort: a `[env]` that cannot resolve is reported by the command
     // that needs it, and should not be what fails an otherwise good install.
-    match postinstall_config_env(&ctx.config).await {
+    match postinstall_config_env(&ctx.config, view).await {
         Ok(config_env) => {
             for (k, v) in config_env {
                 env_vars.entry(k).or_insert(v);
@@ -175,7 +190,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // (#10282, follow-up to #10432)
     if !dependencies.declarations.is_empty() {
         let base = env_vars.clone();
-        let tool_vals = dependencies.toolset.tool_val_env(&ctx.config, &base).await;
+        let tool_vals = dependencies.toolset.tool_val_env(hook_config, &base).await;
         match tool_vals {
             Ok(vals) => {
                 for (k, v) in vals {
@@ -223,7 +238,10 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
 
     // Render tera template variables (e.g. {{tools.ripgrep.path}})
     let rendered_script = if contains_template_syntax(script) {
-        let tera_ctx = ctx.ts.tera_ctx(&ctx.config).await?;
+        // The context a toolset remembers is that of the config it was first asked with.
+        let view_ts = view.map(|_| ctx.ts.without_tera_ctx());
+        let ts = view_ts.as_ref().unwrap_or(&ctx.ts);
+        let tera_ctx = ts.tera_ctx(hook_config).await?;
         let dir = tv.request.source().path().and_then(|p| p.parent());
         let mut tera = get_tera(dir);
         render_str(&mut tera, script, tera_ctx)?
@@ -257,7 +275,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // legacy alias for the global config, so pin the actual global path for nested mise calls.
     if let Some(source_path) = tv.request.source().path() {
         let config_root = config_root::config_root(source_path);
-        let project_root = ctx.config.project_root.as_ref().unwrap_or(&config_root);
+        let project_root = hook_config.project_root.as_ref().unwrap_or(&config_root);
         runner = runner
             .env("MISE_CONFIG_FILE", source_path)
             .env("MISE_GLOBAL_CONFIG_FILE", global_config_path())

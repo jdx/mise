@@ -89,6 +89,32 @@ assert_fail "mise -C ../proj use http:hi@2" "vars.missing"
 assert_fail "HI_FILES=file:///nonexistent mise use --path $PROJ http:hi@2" "vars.missing"
 assert "cat $PROJ" "$BEFORE"
 
+# a postinstall hook of the project runs with the project's env, not with that
+# of the current directory, which the project was never given
+HOOK="$PWD/../hook"
+touch mise.toml
+cp mise.toml mise.toml.orig
+cat >"$PROJ" <<TOML
+[env]
+WHO = "project"
+
+[tools]
+"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "echo who=\$WHO secret=\$CWD_SECRET root=\$MISE_PROJECT_ROOT tpl={{ env.WHO }} >>$HOOK" }
+TOML
+cat >mise.toml <<'TOML'
+[env]
+WHO = "cwd"
+CWD_SECRET = "s3cret"
+TOML
+assert "mise use -n --path $PROJ http:hi@5"
+assert_fail "test -e $HOOK"
+assert "mise use --path $PROJ http:hi@5"
+assert_contains "cat $HOOK" "who=project secret= "
+OUTSIDE="$(cat "$HOOK")"
+assert "mise -C ../proj use http:hi@6"
+assert "tail -n1 $HOOK" "$OUTSIDE"
+mv mise.toml.orig mise.toml
+
 # a file the project includes is part of its config, so a tool declared only
 # there gives its options too, as it does inside the project
 cat >../proj/tools.toml <<TOML
