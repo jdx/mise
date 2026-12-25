@@ -5877,6 +5877,24 @@ pub struct SplitByTools {
     pub late: (Vec<FileRequest>, Vec<crate::edits::EditRequest>),
 }
 
+impl SplitByTools {
+    /// The entries that the step before the tools has surely applied, asked
+    /// once that step has run. Whether an edit beneath a late directory entry
+    /// or the permissions of what a late entry creates had to wait depends on
+    /// what was on disk then, so those are left out. Applying one of them a
+    /// second time changes nothing.
+    pub fn applied_early(self) -> (Vec<FileRequest>, Vec<crate::edits::EditRequest>) {
+        let (mut files, mut edits) = self.early;
+        let late = self.late.0;
+        files.retain(|req| {
+            req.mode != FileMode::Permissions
+                || !late.iter().any(|late| creates_for_permissions(late, req))
+        });
+        edits.retain(|edit| !late.iter().any(|late| edit.path.starts_with(&late.target)));
+        (files, edits)
+    }
+}
+
 /// Splits what `mise bootstrap` applies before it installs `[tools]` from what
 /// waits for them: the entries with `requires_tools`, what depends on one of
 /// those, the permissions of what only they create, the edits of a file that
@@ -10263,6 +10281,20 @@ variants = [{{ {field} = "linux" }}]"#
             ..link_req(&source, &other.join("b"), FileMode::Copy)
         });
         assert!(waits(&files));
+        // the step after the tools cannot tell what was there before it
+        let after = |requires_tools: bool| {
+            files[0].requires_tools = requires_tools;
+            split_by_tools(files.clone(), vec![edit("/h/c"), edit("/other")])
+                .applied_early()
+                .1
+                .into_iter()
+                .map(|edit| edit.path_raw)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [true, false].map(after),
+            [vec!["/other"], vec!["/h/c", "/other"]]
+        );
         Ok(())
     }
 

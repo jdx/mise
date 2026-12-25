@@ -812,9 +812,9 @@ impl Bootstrap {
             && !(in_user_part && as_user::after_tools())
         {
             // what waits for the tools is checked once they are installed
-            let (files, _) =
-                system::files::split_by_tools(system::files::files_from_config(&config)?, vec![])
-                    .early;
+            let files = system::files::files_from_config(&config)?;
+            system::files::validate_composed_file_footprints(&files)?;
+            let (files, _) = system::files::split_by_tools(files, vec![]).early;
             // dotfiles are rendered after the host step, so check them with the name it sets
             match host_settings
                 .as_ref()
@@ -1689,11 +1689,16 @@ impl Bootstrap {
         let before = match step {
             DotfilesStep::BeforeTools => Default::default(),
             DotfilesStep::AfterTools => {
-                system::files::split_by_tools(
+                let split = system::files::split_by_tools(
                     system::files::files_from_config(config)?,
                     system::edits::edits_from_config(config)?,
-                )
-                .early
+                );
+                // a dry run wrote nothing that could change the split
+                if self.dry_run {
+                    split.early
+                } else {
+                    split.applied_early()
+                }
             }
         };
         let known = before
@@ -1705,10 +1710,13 @@ impl Bootstrap {
         // edits are loaded before any file is written: this also refuses
         // an edit on a file an absent entry removes
         let select = |config: &Config| -> Result<_> {
-            let split = system::files::split_by_tools(
-                system::files::files_from_config(config)?,
-                system::edits::edits_from_config(config)?,
-            );
+            let files = system::files::files_from_config(config)?;
+            // each step checks only its own entries for two that claim a path
+            if !self.dry_run {
+                system::files::validate_composed_file_footprints(&files)?;
+            }
+            let split =
+                system::files::split_by_tools(files, system::edits::edits_from_config(config)?);
             let (mut files, mut edits) = split.early;
             if step == DotfilesStep::AfterTools {
                 files.retain(|req| !known.contains(&format!("{req:?}")));

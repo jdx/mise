@@ -80,6 +80,7 @@ run = "ls -A ~ >after-early"
 "~/tree-source/file" = { content = "file\n" }
 "~/.copied" = { source = "~/tree-source", mode = "copy", requires_tools = true }
 "~/.copied/file/extra" = { line = "extra=1" }
+"~/.copied/apart/extra" = { line = "apart=1" }
 "~/.private" = { permissions = "0700" }
 "~/.private/key" = { content = "key\n", requires_tools = true }
 "~/.config/mise/conf.d/added.toml" = { content = """
@@ -97,6 +98,8 @@ assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.from-source" "from early"
 assert "cat ~/.copied/file" "file
 extra=1"
+# its file is not in the source, which was not there yet when the run began
+assert "cat ~/.copied/apart" "apart=1"
 assert "ls -ld ~/.private | cut -c1-10" "drwx------"
 assert "cat ~/.added" "added"
 assert "cat ~/.added-late" "added late"
@@ -157,6 +160,26 @@ TOML
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.enabled" "x"
 assert_fail "test -e ~/.disabled"
+
+# two entries that claim one file are refused before either is written, also when
+# only one of them waits
+mkdir -p one two
+echo one >one/.claimed
+echo two >two/.claimed
+cat >mise.toml <<TOML
+[dotfile_groups.one]
+root = "$PWD/one"
+target = "~"
+mode = "copy"
+
+[dotfile_groups.two]
+root = "$PWD/two"
+target = "~"
+mode = "copy"
+requires_tools = true
+TOML
+assert_fail "mise bootstrap --only dotfiles --yes" ".claimed"
+assert_fail "test -e ~/.claimed"
 
 # a tracked file is never written, so it has nothing to wait for
 rm mise.toml
