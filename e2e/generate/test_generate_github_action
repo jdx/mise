@@ -44,8 +44,8 @@ assert_contains "$upgrade" "contains(github.event.comment.body, '- [x] <!-- mise
 
 # --token-secret names the secret to publish with, and leaves the workflow's own
 # token, which the action gives the tools, read-only.
-assert "$(inputs "$upgrade --token-secret UPGRADE_TOKEN")" "        with:
-          token: \${{ secrets.UPGRADE_TOKEN }}"
+assert "$(inputs "$upgrade --token-secret UPGRADE_TOKEN")" '        with:
+          token: ${{ secrets.UPGRADE_TOKEN }}'
 assert_contains "$upgrade --token-secret UPGRADE_TOKEN" "      contents: read
       pull-requests: read"
 assert_contains "$upgrade --token-secret UPGRADE_TOKEN --task test" "      contents: read
