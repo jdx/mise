@@ -662,18 +662,9 @@ impl PIPXBackend {
     fn root_registry(&self, tv: &ToolVersion, registry: &str) -> Result<String> {
         let tool_options = tv.request.options().literal();
         let options = PipxOptions::new(&tool_options);
-        let sources = options.sources()?;
-        let Some((_, index)) = sources.get(&super::normalize_package_name(&self.tool_name()))
-        else {
+        let Some(url) = options.source_index_url(&self.tool_name())? else {
             return Ok(registry.to_string());
         };
-        let url = options
-            .indexes()?
-            .iter()
-            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
-            .and_then(|table| table.get("url").and_then(toml::Value::as_str))
-            .ok_or_else(|| eyre!("index {index} is not defined"))?
-            .to_string();
         Ok(format!("{}/{{}}/", url.trim_end_matches('/')))
     }
 

@@ -989,6 +989,13 @@ fn belongs_to(ba: &crate::args::BackendArg, record: &IdentityRecord, dir: &Path)
     identity_of(&tv).is_none_or(|identity| same_request(&recorded, &identity))
 }
 
+/// The options `dir` was installed with, as `Backend::install_identity_options`
+/// gave them. `None` for an installation without a receipt, which the legacy
+/// layout does not write.
+pub(crate) fn recorded_options(dir: &Path) -> Option<BTreeMap<String, String>> {
+    read_receipt(dir).map(|receipt| receipt.record.identity.options)
+}
+
 /// The installation a listed version name stands for: the one its link names,
 /// else the first complete installation with that listing name.
 pub fn physical_dir(ba: &crate::args::BackendArg, name: &str) -> Option<PathBuf> {
