@@ -1469,6 +1469,14 @@ fn installed_from_pypi(package: &str, options: &BTreeMap<String, String>) -> boo
         ..Default::default()
     };
     let recorded = PipxOptions::new(&raw);
+    // A tool that passes its own arguments names its indexes there.
+    if [recorded.uvx_args(), recorded.pipx_args()]
+        .into_iter()
+        .flatten()
+        .any(|args| !args.trim().is_empty())
+    {
+        return false;
+    }
     match recorded.source_index_url(package) {
         Ok(Some(url)) => return is_pypi_index(&url),
         Ok(None) => {}
@@ -2872,6 +2880,16 @@ mod tests {
             (vec![("indexes", explicit), ("sources", dependency)], true),
             (vec![("indexes", pypi)], true),
             (vec![("sources", own_source)], false),
+            // The installer's own arguments can name any index.
+            (
+                vec![("uvx_args", "--index https://pypi.example.com/simple")],
+                false,
+            ),
+            (
+                vec![("pipx_args", "-i https://pypi.example.com/simple")],
+                false,
+            ),
+            (vec![("uvx_args", "")], true),
         ] {
             let options = options
                 .iter()
