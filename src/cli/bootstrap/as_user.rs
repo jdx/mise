@@ -2,8 +2,8 @@
 //! that account is and how mise starts as it are in
 //! `mise_system::bootstrap_user`; this module starts the part and runs it.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
@@ -111,18 +111,63 @@ pub(super) struct PartFlags {
     pub after_tools: bool,
 }
 
-/// Moves every entry of `src` into `dest`, replacing what `dest` has at the
-/// same path and keeping entries only `dest` has.
-fn overlay(src: &Path, dest: &Path) -> Result<()> {
+/// Names each path beneath `root` along with what is there, a directory with
+/// everything in it. Only the names of two trees are compared. A path that
+/// cannot be read has none, nor do the directories it is in.
+fn names_of(root: &Path) -> HashMap<PathBuf, String> {
+    fn visit(root: &Path, rel: &Path, names: &mut HashMap<PathBuf, String>) -> Option<String> {
+        let path = root.join(rel);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let what = if meta.is_symlink() {
+            format!("link {:?}", std::fs::read_link(&path).ok()?)
+        } else if meta.is_dir() {
+            let mut entries = std::fs::read_dir(&path)
+                .ok()?
+                .map(|entry| entry.map(|entry| rel.join(entry.file_name())))
+                .collect::<std::io::Result<Vec<_>>>()
+                .ok()?;
+            entries.sort();
+            // every entry is visited, also after one that has no name
+            let entries = entries
+                .iter()
+                .map(|rel| visit(root, rel, names))
+                .collect::<Vec<_>>();
+            let entries = entries.into_iter().collect::<Option<Vec<_>>>()?;
+            format!("directory {}", entries.join(" "))
+        } else {
+            format!("file {}", hash::file_hash_blake3(&path, None).ok()?)
+        };
+        #[cfg(unix)]
+        let what = {
+            use std::os::unix::fs::PermissionsExt;
+            format!("{what} {:o}", meta.permissions().mode())
+        };
+        let name = hash::hash_sha256_to_str(&format!("{rel:?} {what}"));
+        names.insert(rel.to_path_buf(), name.clone());
+        Some(name)
+    }
+    let mut names = HashMap::new();
+    visit(root, Path::new(""), &mut names);
+    names
+}
+
+/// Moves the entries of `src` that `changed` accepts into `dest`, replacing
+/// what `dest` has at the same path and keeping entries only `dest` has.
+/// `rel` is where both are in the trees that `changed` knows.
+fn overlay(src: &Path, dest: &Path, rel: &Path, changed: &dyn Fn(&Path) -> bool) -> Result<()> {
     for entry in std::fs::read_dir(src).wrap_err_with(|| format!("reading {}", src.display()))? {
         let entry = entry?;
         let from = entry.path();
         let to = dest.join(entry.file_name());
+        let rel = rel.join(entry.file_name());
+        if !changed(&rel) {
+            continue;
+        }
         let existing = std::fs::symlink_metadata(&to).ok();
         if entry.file_type()?.is_dir() {
             match existing {
                 Some(meta) if meta.is_dir() => {
-                    overlay(&from, &to)?;
+                    overlay(&from, &to, &rel, changed)?;
                     continue;
                 }
                 Some(_) => std::fs::remove_file(&to)?,
@@ -183,11 +228,14 @@ impl BootstrapAsUser {
         bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
         let config = ceiling.join("config");
         // The first part of a root run replaces the copy. A later part lays
-        // root's copy over it: files root's checkout has, which a root hook
-        // may have changed since, are refreshed, and what an earlier part
-        // added, such as a repository `[bootstrap.repos]` cloned into the
-        // project, stays.
+        // root's copy over it: files that a root hook has changed in root's
+        // checkout since are refreshed, and what an earlier part did stays,
+        // such as a repository `[bootstrap.repos]` cloned into the project, or
+        // an edit `[dotfiles]` made to a mise config, without which the prune
+        // after the tools would take a file it declares for an orphan.
         let run_file = ceiling.join("run");
+        // names what root sent last, to tell what it has changed
+        let sent_file = ceiling.join("sent");
         let applied_file = ceiling.join("applied-dotfiles");
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
@@ -197,6 +245,15 @@ impl BootstrapAsUser {
             staging.path().to_path_buf()
         } else {
             config.clone()
+        };
+        let names = if self.dry_run {
+            HashMap::new()
+        } else {
+            names_of(staging.path())
+        };
+        let write_sent = || {
+            let names = names.values().map(|name| format!("{name}\n"));
+            std::fs::write(&sent_file, names.collect::<String>())
         };
         if !same_run && !self.dry_run {
             // it is of another run
@@ -215,9 +272,17 @@ impl BootstrapAsUser {
             if old.exists() {
                 std::fs::remove_dir_all(&old)?;
             }
+            write_sent()?;
             std::fs::write(&run_file, &self.run)?;
         } else if !self.dry_run {
-            overlay(staging.path(), &config)?;
+            let sent = std::fs::read_to_string(&sent_file).unwrap_or_default();
+            let sent = sent.lines().collect::<HashSet<_>>();
+            overlay(staging.path(), &config, Path::new(""), &|rel| {
+                !names
+                    .get(rel)
+                    .is_some_and(|name| sent.contains(name.as_str()))
+            })?;
+            write_sent()?;
         }
         // kept until the part finishes; a staging copy that replaced the
         // live one has been renamed away already
@@ -342,6 +407,42 @@ fn run_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_part_refreshes_only_what_root_changed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tree = |name: &str, files: &[(&str, &str)]| -> Result<PathBuf> {
+            let root = dir.path().join(name);
+            for (path, text) in files {
+                crate::file::create_dir_all(root.join(path).parent().unwrap())?;
+                crate::file::write(root.join(path), text)?;
+            }
+            Ok(root)
+        };
+        let first = [("mise.toml", "a"), ("sub/hook", "a"), ("sub/gone", "a")];
+        let sent = names_of(&tree("first", &first)?);
+        // the account's copy, after an earlier part changed it
+        let copy = tree("copy", &[("mise.toml", "edited"), ("sub/hook", "edited")])?;
+        crate::file::write(copy.join("sub/added"), "added")?;
+        let second = [
+            ("mise.toml", "a"),
+            ("sub/hook", "b"),
+            ("sub/gone", "a"),
+            ("sub/new", "b"),
+        ];
+        let second = tree("second", &second)?;
+        let names = names_of(&second);
+        overlay(&second, &copy, Path::new(""), &|rel| {
+            sent.get(rel) != names.get(rel)
+        })?;
+        let read = |path: &str| std::fs::read_to_string(copy.join(path)).ok();
+        assert_eq!(read("mise.toml").as_deref(), Some("edited"));
+        assert_eq!(read("sub/hook").as_deref(), Some("b"));
+        assert_eq!(read("sub/new").as_deref(), Some("b"));
+        assert_eq!(read("sub/added").as_deref(), Some("added"));
+        assert_eq!(read("sub/gone"), None);
+        Ok(())
+    }
 
     #[test]
     fn part_flags_become_arguments() {

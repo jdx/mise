@@ -140,11 +140,15 @@ copy into `bootstrap-user/config` inside its own
 and applies the part from there without hooks.
 
 The first per-user part of a run replaces that directory, and each later part
-refreshes the files from root's checkout, so a relative
-[repository](/bootstrap/repos.html) cloned into it stays for the rest of the
-run and is cloned again on the next run. Dotfiles linked from the repository
-link into that copy. A dry run previews from a separate copy, so it leaves
-existing links alone but lists every linked dotfile as changed.
+refreshes only the files that changed in root's checkout since, for example in a
+hook. A relative [repository](/bootstrap/repos.html) cloned into the directory,
+or a mise config that a dotfile edits there, stays as it is for the rest of the
+run and is cloned or edited again on the next run. Tools that only a dotfile
+with [`requires_tools`](/dotfiles/managed.html#requires-tools) adds to a config there are not
+installed, because each run writes that dotfile after the tools. Dotfiles linked
+from the repository link into that copy. A dry run previews from a separate
+copy, so it leaves existing links alone but lists every linked dotfile as
+changed.
 
 The account never reads root's checkout, and root never writes into a directory
 the account owns, so root never works inside a Homebrew prefix or home
