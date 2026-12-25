@@ -1107,15 +1107,17 @@ fn check_skill_file(path: &Path, listed: &ResourceFile) -> Result<()> {
 }
 
 /// For a repository path inside the directory of a skill that lists its files:
-/// the path within that directory, and its entry in the list, if it has one.
+/// the path within that directory, and its entry in the list, if it has one. A
+/// skill inside another's directory decides about its own files.
 fn in_listed_skill<'a, 'b>(
     rel: &'a str,
     skills: &[(&str, &'b [ResourceFile])],
 ) -> Option<(&'a str, Option<&'b ResourceFile>)> {
-    skills.iter().find_map(|(dir, files)| {
-        let within = rel.strip_prefix(dir)?.strip_prefix('/')?;
-        Some((within, files.iter().find(|file| file.path == within)))
-    })
+    let (within, files) = skills
+        .iter()
+        .filter_map(|(dir, files)| Some((rel.strip_prefix(dir)?.strip_prefix('/')?, files)))
+        .min_by_key(|(within, _)| within.len())?;
+    Some((within, files.iter().find(|file| file.path == within)))
 }
 
 /// A repository at a commit, and the REST API that serves it.
@@ -3139,6 +3141,25 @@ mod tests {
         fetched.unwrap();
         assert_eq!(kept_payload(root.path()).unwrap(), Some(changed));
         down.assert_async().await;
+    }
+
+    #[test]
+    fn the_innermost_listed_skill_decides_about_a_file() {
+        let outer = [ResourceFile::new("SKILL.md", b"outer")];
+        let inner = [ResourceFile::new("a.md", b"inner")];
+        for skills in [
+            [("skills/s", &outer[..]), ("skills/s/inner", &inner[..])],
+            [("skills/s/inner", &inner[..]), ("skills/s", &outer[..])],
+        ] {
+            let found = |rel| {
+                in_listed_skill(rel, &skills)
+                    .map(|(within, file)| (within, file.map(|f| f.digest.sha256.as_str())))
+            };
+            let digest = inner[0].digest.sha256.as_str();
+            assert_eq!(found("skills/s/inner/a.md"), Some(("a.md", Some(digest))));
+            assert_eq!(found("skills/s/b.md"), Some(("b.md", None)));
+            assert_eq!(found("skills/sibling.md"), None);
+        }
     }
 
     #[tokio::test]
