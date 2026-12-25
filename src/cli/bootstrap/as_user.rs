@@ -121,8 +121,8 @@ pub(super) struct PartFlags {
     pub after_tools: bool,
 }
 
-/// What is at each path of a tree, as a digest: a directory's covers
-/// everything in it. A path that cannot be read has none, nor do the
+/// What is at each path of a tree, as a digest and, on Unix, the mode after a
+/// space. A directory's digest covers everything in it. A path that cannot be read has none, nor do the
 /// directories it is in.
 type Digests = BTreeMap<PathBuf, String>;
 
@@ -150,12 +150,12 @@ fn digest(root: &Path, rel: &Path, digests: &mut Digests) -> Option<String> {
     } else {
         format!("file {}", hash::file_hash_blake3(&path, None).ok()?)
     };
-    #[cfg(unix)]
-    let what = {
-        use std::os::unix::fs::PermissionsExt;
-        format!("{what} {:o}", meta.permissions().mode())
-    };
     let digest = hash::hash_sha256_to_str(&what);
+    #[cfg(unix)]
+    let digest = {
+        use std::os::unix::fs::PermissionsExt;
+        format!("{digest} {:o}", meta.permissions().mode())
+    };
     digests.insert(rel.to_path_buf(), digest.clone());
     Some(digest)
 }
@@ -191,30 +191,32 @@ fn refresh(src: &Path, dest: &Path, sent: &Digests, now: &Digests) -> Result<()>
             }
         }
     }
-    overlay(src, dest, Path::new(""), &|rel| {
-        now.get(rel).is_none_or(|now| sent.get(rel) != Some(now))
-    })
+    overlay(src, dest, Path::new(""), sent, now)
 }
 
-/// Moves the entries of `src` that `changed` accepts into `dest`, replacing
-/// what `dest` has at the same path and keeping entries only `dest` has.
-/// `rel` is where both are in the trees that `changed` knows.
-fn overlay(src: &Path, dest: &Path, rel: &Path, changed: &dyn Fn(&Path) -> bool) -> Result<()> {
+/// Moves the entries of `src` that differ between `sent` and `now` into
+/// `dest`, replacing what `dest` has at the same path and keeping entries only
+/// `dest` has. `rel` is where both are in their trees.
+fn overlay(src: &Path, dest: &Path, rel: &Path, sent: &Digests, now: &Digests) -> Result<()> {
     for entry in std::fs::read_dir(src).wrap_err_with(|| format!("reading {}", src.display()))? {
         let entry = entry?;
         let from = entry.path();
         let to = dest.join(entry.file_name());
         let rel = rel.join(entry.file_name());
-        if !changed(&rel) {
+        let (sent_digest, now_digest) = (sent.get(&rel), now.get(&rel));
+        if now_digest.is_some() && now_digest == sent_digest {
             continue;
         }
-        let permissions = entry.metadata()?.permissions();
         let existing = std::fs::symlink_metadata(&to).ok();
         if entry.file_type()?.is_dir() {
             match existing {
                 Some(meta) if meta.is_dir() => {
-                    overlay(&from, &to, &rel, changed)?;
-                    if cfg!(unix) && meta.permissions() != permissions {
+                    let permissions = entry.metadata()?.permissions();
+                    overlay(&from, &to, &rel, sent, now)?;
+                    // one the account chose stays when only the contents differ
+                    let mode = |digest: &String| Some(digest.rsplit_once(' ')?.1.to_owned());
+                    let modes = sent_digest.and_then(mode).zip(now_digest.and_then(mode));
+                    if modes.is_some_and(|(sent, now)| sent != now) {
                         std::fs::set_permissions(&to, permissions)?;
                     }
                     continue;
@@ -509,6 +511,7 @@ mod tests {
             ("mixed/one", "a"),
             ("linked/one", "a"),
             ("linked/two", "a"),
+            ("private/hook", "a"),
         ];
         let sent = digests_of(&tree("first", &first)?);
         // the account's copy, after an earlier part changed it
@@ -529,12 +532,15 @@ mod tests {
             ("sub/hook", "b"),
             ("sub/gone", "a"),
             ("sub/new", "b"),
+            ("private/hook", "b"),
         ];
         let second = tree("second", &second)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(second.join("sub"), std::fs::Permissions::from_mode(0o700))?;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(copy.join("private"), private)?;
             std::fs::remove_dir_all(copy.join("linked"))?;
             let outside = tree("outside", &[("one", "a")])?;
             std::os::unix::fs::symlink(outside, copy.join("linked"))?;
@@ -555,8 +561,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(copy.join("sub"))?.permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
+            let mode = |path: &str| -> Result<u32> {
+                let meta = std::fs::metadata(copy.join(path))?;
+                Ok(meta.permissions().mode() & 0o777)
+            };
+            assert_eq!(mode("sub")?, 0o700);
+            // root changed what is in it, and not its mode
+            assert_eq!(read("private/hook").as_deref(), Some("b"));
+            assert_eq!(mode("private")?, 0o700);
             // a file elsewhere is not the account's copy
             assert_eq!(read("linked/one").as_deref(), Some("a"));
         }
