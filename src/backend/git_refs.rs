@@ -125,6 +125,10 @@ fn selects_unpublished_commit(selector: &str) -> bool {
     if !is_plain_name(git_ref) {
         return true;
     }
+    // Before `refs/tags/` counts as a tag: git reads any name with this ending as the commit.
+    if is_describe_name(git_ref) {
+        return true;
+    }
     // GitHub's API reads `pull/1/head` as `refs/pull/1/head`.
     let name = git_ref.strip_prefix("refs/").unwrap_or(git_ref);
     if name.starts_with("heads/") || name.starts_with("tags/") {
@@ -134,7 +138,20 @@ fn selects_unpublished_commit(selector: &str) -> bool {
         || ["pull/", "pull-requests/", "merge-requests/", "changes/"]
             .iter()
             .any(|namespace| name.starts_with(namespace))
-        || (name.len() >= MIN_COMMIT_ID_LEN && name.chars().all(|c| c.is_ascii_hexdigit()))
+        || is_commit_id(name)
+}
+
+/// Whether git may read `name` as an abbreviated or full commit id.
+fn is_commit_id(name: &str) -> bool {
+    name.len() >= MIN_COMMIT_ID_LEN && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether `name` ends like the output of `git describe`, `v1.0.0-3-g5a457dc`. When no ref has
+/// that name, git looks up the commit after the `-g` and ignores what comes before it. Older
+/// versions of git do so without the count too.
+fn is_describe_name(name: &str) -> bool {
+    name.rsplit_once("-g")
+        .is_some_and(|(_, commit)| is_commit_id(commit))
 }
 
 /// Whether `name` holds only what the names of branches, tags and directories are made of.
@@ -211,6 +228,7 @@ mod tests {
             "npm:github:o/r#path:/cli&5a457dc2a9",
             "npm:github:o/r#commit=5a457dc2a9",
             "npm:github:o/r#tag:5a457dc2a9",
+            "npm:github:o/r#v1-1-g5a457dc2a9",
             "pypi:git+https://github.com/o/r@5a457dc2a9",
             "pipx:git+https://github.com/o/r@5a457dc2a9.git#egg=r",
             "pypi:git+https://github.com/o/r.git@refs/pull/1/head",
@@ -278,6 +296,12 @@ mod tests {
             "semver:^1&commit=5a457dc2a9",
             "semver:^1::5a457dc2a9",
             "%35a457dc2a9",
+            // what `git describe` prints
+            "v1.0.0-3-g5a457dc2a9",
+            "x-g5a457dc2a9",
+            "tag:v1.0.0-3-g5a457dc2a9",
+            "refs/tags/v1.0.0-3-g5a457dc2a9",
+            "refs/heads/x-1-g5a45",
         ] {
             assert!(may_be_unpublished_commit(version), "{version}");
         }
@@ -304,6 +328,9 @@ mod tests {
             "v1.0.0&path:/packages/cli",
             "pkg@1.0.0",
             "v1.0.0+build",
+            "v1.0.0-gamma",
+            "release-g5a",
+            "main-g5a457dc-dirty",
         ] {
             assert!(!may_be_unpublished_commit(version), "{version}");
         }
