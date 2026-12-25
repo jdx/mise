@@ -1191,6 +1191,16 @@ impl BackendArg {
         config_opts: Option<ToolVersionOptions>,
         request_opts: Option<ToolVersionOptions>,
     ) -> ResolvedToolOptions {
+        // `mise use --path` lays another project's entry over an alias that only the
+        // current project has, whose credentials are for the URLs beside them. Those
+        // that the entry or the command line sets are kept, also when they are the same.
+        let alias_opts = alias_opts.map(|alias| {
+            if config::takes_other_project_options(self) {
+                crate::toolset::without_credential_opts(&alias).unwrap_or(alias)
+            } else {
+                alias
+            }
+        });
         let mut opts = ResolvedToolOptions::default();
         opts.apply_registry(&self.registry_opts(), &self.full_without_opts());
         if let Some(manifest_opts) = self.install_manifest_opts() {
@@ -1206,9 +1216,7 @@ impl BackendArg {
         }
         // The layers that follow are a tool's entry in config, which in safe mode
         // can be a project's.
-        let withhold = config::takes_other_project_options(self)
-            || Settings::safe_mode() && config::safe_mode_withholds_credentials(self);
-        let beneath = withhold.then(|| opts.effective().opts.clone());
+        let beneath = Settings::safe_mode().then(|| opts.effective().opts.clone());
         if let Some(config_opts) = config_opts {
             opts.apply_overrides(&config_opts, ToolOptionSource::Config);
         }
@@ -1224,10 +1232,9 @@ impl BackendArg {
         // the entry of a project's tool changes any option, the credentials from
         // beneath it are withheld. They are told apart by value, not by source:
         // the entry's layers are effective options, which repeat the alias's.
-        // `mise use --path` lays another project's entry over an alias of the
-        // current one, where the same goes in any mode.
         if let Some(beneath) = beneath
             && opts.effective().opts != beneath
+            && config::safe_mode_withholds_credentials(self)
         {
             opts.withhold_credentials_from(&beneath);
         }
@@ -1257,6 +1264,12 @@ impl BackendArg {
 
     fn env_backend_override(&self) -> Option<String> {
         env_backend_override(&self.short)
+    }
+
+    /// Whether this tool's `[tool_alias]` value carries credentials, such as `headers`.
+    pub fn alias_has_credentials(&self) -> bool {
+        self.backend_alias_opts()
+            .is_some_and(|opts| crate::toolset::without_credential_opts(&opts).is_some())
     }
 
     /// The options in this tool's `[tool_alias]` value.

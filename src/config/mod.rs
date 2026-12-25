@@ -1113,34 +1113,35 @@ impl Config {
         extra: Option<&Path>,
         best_effort: bool,
     ) -> Result<Arc<Self>> {
-        let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
-        let extra = extra.filter(|extra| {
-            extra.is_file()
-                && !paths
-                    .iter()
-                    .any(|path| crate::lockfile::same_file_path(path, extra))
-        });
-        if let Some(extra) = extra {
-            paths.insert(0, extra.to_path_buf());
-        }
-        // Loading another project's files must not trust them on this command's behalf.
-        let mut trusted = vec![];
-        for path in paths {
-            // Some configs, such as one that only lists tools, load without trust, and
-            // safe mode loads all of them, as nothing in them runs.
-            if Settings::safe_mode()
-                || is_global_config(&path)
-                || config_file::is_path_trusted(&path)
-                || !config_file::config_requires_trust(&path)
-            {
-                trusted.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "toml") {
-                bail!("{} is not trusted", display_path(&path));
-            }
-            // Other untrusted files only pick versions, so they can be left out.
-        }
-        let files = load_config_files_for(&trusted, &idiomatic_filenames, Some(root)).await?;
+        let files = files_seen_from_root(root, extra).await?;
         self.seen_from(root, files, best_effort).await
+    }
+
+    /// Whether the `[tool_alias]` that gives `short` its backend here also does in `root`, with
+    /// `extra` as a file of its own. An alias with a template can render to something else there,
+    /// so it has to come from the same file.
+    pub async fn shares_tool_alias(
+        &self,
+        short: &str,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<bool> {
+        // the closest config first
+        let alias_in = |files: &ConfigMap| {
+            files.iter().find_map(|(path, cf)| {
+                let alias = cf.backend_aliases().shift_remove(short)?;
+                Some((path.clone(), alias))
+            })
+        };
+        let files = files_seen_from_root(root, extra).await?;
+        Ok(match (alias_in(&self.config_files), alias_in(&files)) {
+            (Some((here, alias)), Some((there, other))) => {
+                alias == other
+                    && (!crate::tera::contains_template_syntax(&alias)
+                        || crate::lockfile::same_file_path(&here, &there))
+            }
+            _ => false,
+        })
     }
 
     /// Whether this is another directory's config, not the current one's.
@@ -1723,6 +1724,38 @@ fn matching_idiomatic_tools(
         .unique()
         .cloned()
         .collect()
+}
+
+/// The config files that apply in `root`, a directory other than the current one, with `extra` as
+/// the closest of them. Fails when a TOML config among them is not trusted.
+async fn files_seen_from_root(root: &Path, extra: Option<&Path>) -> Result<ConfigMap> {
+    let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
+    let extra = extra.filter(|extra| {
+        extra.is_file()
+            && !paths
+                .iter()
+                .any(|path| crate::lockfile::same_file_path(path, extra))
+    });
+    if let Some(extra) = extra {
+        paths.insert(0, extra.to_path_buf());
+    }
+    // Loading another project's files must not trust them on this command's behalf.
+    let mut trusted = vec![];
+    for path in paths {
+        // Some configs, such as one that only lists tools, load without trust, and
+        // safe mode loads all of them, as nothing in them runs.
+        if Settings::safe_mode()
+            || is_global_config(&path)
+            || config_file::is_path_trusted(&path)
+            || !config_file::config_requires_trust(&path)
+        {
+            trusted.push(path);
+        } else if path.extension().is_some_and(|ext| ext == "toml") {
+            bail!("{} is not trusted", display_path(&path));
+        }
+        // Other untrusted files only pick versions, so they can be left out.
+    }
+    load_config_files_for(&trusted, &idiomatic_filenames, Some(root)).await
 }
 
 fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {

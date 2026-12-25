@@ -127,6 +127,16 @@ fn remove_credential_opts(value: &mut toml::Value) {
     }
 }
 
+/// `opts` without its [`CREDENTIAL_OPT_KEYS`], or `None` when it has none.
+pub(crate) fn without_credential_opts(opts: &ToolVersionOptions) -> Option<ToolVersionOptions> {
+    let mut left = opts.clone();
+    left.opts.retain(|key, value| {
+        remove_credential_opts(value);
+        !is_credential_opt(key)
+    });
+    (left.opts != opts.opts).then_some(left)
+}
+
 /// Options as they may be stored in a file; see [`strip_option_credentials`].
 pub(crate) fn strip_options_credentials<'a>(
     opts: impl IntoIterator<Item = (&'a String, &'a toml::Value)>,

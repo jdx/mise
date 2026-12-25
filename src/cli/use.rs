@@ -333,8 +333,10 @@ impl Use {
             if let Some(view) = &target_view {
                 render_as_seen_from(target.as_ref(), view).await?;
             }
-            let entries = self.target_entries(target.as_ref())?;
-            record_aliases_not_seen_from(&config, target.as_ref(), &entries);
+            let mut entries = self.target_entries(target.as_ref())?;
+            if withhold_alias_credentials(&config, target.as_ref(), &entries).await {
+                entries = self.target_entries(target.as_ref())?;
+            }
             // Loading the project's config can run its env scripts, so a dry run, which runs
             // no hook, leaves it out.
             let mut runs_hook = false;
@@ -813,23 +815,33 @@ impl Use {
 }
 
 /// Keep the credentials of an alias that the current project gives a tool of `entries` from the
-/// URLs those entries name. An alias from global config, or from a config above `cf` too,
-/// applies in the project of `cf` as well, so it keeps them.
-fn record_aliases_not_seen_from(config: &Config, cf: &dyn ConfigFile, entries: &ToolRequestSet) {
-    let root = cf.config_root();
-    let elsewhere = config
-        .config_files
-        .values()
-        .filter(|loaded| {
-            !config::is_global_config(loaded.get_path()) && !root.starts_with(loaded.config_root())
-        })
-        .flat_map(|loaded| loaded.backend_aliases().into_keys())
-        .collect::<std::collections::HashSet<_>>();
-    for ba in entries.list_tools() {
-        if elsewhere.contains(&ba.short) {
+/// URLs those entries name, unless the same alias applies in the project of `cf`. Returns whether
+/// there is such an alias, whose credentials `entries` then already have.
+async fn withhold_alias_credentials(
+    config: &Config,
+    cf: &dyn ConfigFile,
+    entries: &ToolRequestSet,
+) -> bool {
+    let mut withheld = false;
+    for (ba, requests, _) in entries.iter() {
+        // An entry without options of its own uses the alias as it is.
+        let alias = BackendArg::from(ba.short.as_str()).opts().opts;
+        if !ba.alias_has_credentials() || requests.iter().all(|r| r.options().opts == alias) {
+            continue;
+        }
+        let shared = config
+            .shares_tool_alias(&ba.short, &cf.config_root(), Some(cf.get_path()))
+            .await
+            .unwrap_or_else(|err| {
+                debug!("cannot tell which alias of {ba} applies there: {err:#}");
+                false
+            });
+        if !shared {
             config::record_other_project_options(ba);
+            withheld = true;
         }
     }
+    withheld
 }
 
 /// Render the templates of `cf` with the vars and env of `view`, the config as seen from the
