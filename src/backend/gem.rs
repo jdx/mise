@@ -156,7 +156,9 @@ impl Backend for GemBackend {
         tv: &ToolVersion,
         options: &BTreeMap<String, String>,
     ) -> Vec<crate::audit::AdvisoryQuery> {
-        let public = match options.get("source") {
+        // Installing takes a blank `source` as unset.
+        let source = options.get("source").filter(|s| !s.trim().is_empty());
+        let public = match source {
             Some(source) => is_rubygems_source(source),
             None => self
                 .detect_gem_source(config)
@@ -1196,9 +1198,15 @@ mod tests {
         let request = ToolRequest::new(backend.ba.clone(), "3.0.0", ToolSource::Unknown).unwrap();
         let tv = ToolVersion::new(request, "3.0.0".to_string());
         let config = Config::get().await.unwrap();
+        let unset = !backend
+            .installed_advisory_queries(&config, &tv, &BTreeMap::new())
+            .await
+            .is_empty();
         for (source, public) in [
             ("https://rubygems.org/", true),
             ("https://gems.example.com/", false),
+            // As unset, so it goes by `gem sources`.
+            (" ", unset),
         ] {
             let options = BTreeMap::from([("source".to_string(), source.to_string())]);
             let queries = backend

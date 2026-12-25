@@ -306,6 +306,20 @@ impl<'a> PipxOptions<'a> {
         Ok(indexes)
     }
 
+    /// The URL of the named index `sources` pins `package` to, if it does.
+    fn source_index_url(&self, package: &str) -> Result<Option<String>> {
+        let sources = self.sources()?;
+        let Some((_, index)) = sources.get(&normalize_package_name(package)) else {
+            return Ok(None);
+        };
+        self.indexes()?
+            .iter()
+            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
+            .and_then(|table| table.get("url").and_then(toml::Value::as_str))
+            .map(|url| Some(url.to_string()))
+            .ok_or_else(|| eyre!("index {index} is not defined"))
+    }
+
     /// The index each package is pinned to, keyed by normalized package name
     /// and holding the name as written.
     fn sources(&self) -> Result<BTreeMap<String, (String, String)>> {
@@ -742,10 +756,7 @@ impl Backend for PIPXBackend {
     ) -> Vec<crate::audit::AdvisoryQuery> {
         let public = match self.tool_name().parse() {
             Ok(PipxRequest::Git(_)) => true,
-            Ok(PipxRequest::Pypi(_)) => ["registry_url", PYPI_REGISTRY_IDENTITY_KEY]
-                .iter()
-                .find_map(|key| options.get(*key))
-                .is_none_or(|url| is_pypi_index(url)),
+            Ok(PipxRequest::Pypi(_)) => installed_from_pypi(&self.tool_name(), options),
             Err(_) => false,
         };
         if !public {
@@ -1444,6 +1455,33 @@ impl Backend for PIPXBackend {
             }
         }
         options
+    }
+}
+
+/// Whether the options `package` was installed with leave PyPI as the only index
+/// it can have come from.
+fn installed_from_pypi(package: &str, options: &BTreeMap<String, String>) -> bool {
+    let raw = ToolVersionOptions {
+        opts: options
+            .iter()
+            .map(|(key, value)| (key.clone(), toml::Value::String(value.clone())))
+            .collect(),
+        ..Default::default()
+    };
+    let recorded = PipxOptions::new(&raw);
+    match recorded.source_index_url(package) {
+        Ok(Some(url)) => return is_pypi_index(&url),
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let mut registries = ["registry_url", PYPI_REGISTRY_IDENTITY_KEY]
+        .into_iter()
+        .filter_map(|key| options.get(key));
+    match recorded.registry_index_priority() {
+        // uv takes a package its first index lacks from the global one.
+        Ok(true) => registries.all(|url| is_pypi_index(url)),
+        Ok(false) => registries.next().is_none_or(|url| is_pypi_index(url)),
+        Err(_) => false,
     }
 }
 
@@ -2777,6 +2815,9 @@ mod tests {
         let request = ToolRequest::new(backend.ba().clone(), "1.0.0", ToolSource::Unknown).unwrap();
         let tv = ToolVersion::new(request, "1.0.0".to_string());
         let config = Config::get().await.unwrap();
+        let named = r#"[{"name":"private","url":"https://pypi.example.com/simple"}]"#;
+        let own_source = r#"{"Black":{"index":"private"}}"#;
+        let dependency = r#"{"click":{"index":"private"}}"#;
         for (options, public) in [
             (vec![], true),
             (vec![("registry_url", "https://pypi.org/simple/{}/")], true),
@@ -2795,6 +2836,19 @@ mod tests {
                 ],
                 true,
             ),
+            // The global index is where uv looks when the tool's own lacks it.
+            (
+                vec![
+                    ("registry_url", "https://pypi.org/simple/{}/"),
+                    ("registry_index", "priority"),
+                    ("pypi.registry", "https://pypi.example.com/simple/{}/"),
+                ],
+                false,
+            ),
+            // Only the index of the tool's own package matters.
+            (vec![("indexes", named), ("sources", own_source)], false),
+            (vec![("indexes", named), ("sources", dependency)], true),
+            (vec![("sources", own_source)], false),
         ] {
             let options = options
                 .iter()

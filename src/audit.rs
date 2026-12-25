@@ -443,17 +443,21 @@ pub async fn advisory_queries(
     }
     // No config asks for this version, so only its install record can say which
     // registry it came from. The current config may name another one.
-    let recorded = matches!(tv.request.source(), ToolSource::Unknown)
+    let recorded_dir = matches!(tv.request.source(), ToolSource::Unknown)
         .then_some(tv.install_path.as_deref())
         .flatten()
-        .and_then(crate::install_layout::resolver::recorded_options);
-    match recorded {
+        .filter(|dir| crate::install_layout::catalog::has_receipt(dir));
+    let Some(dir) = recorded_dir else {
+        return backend.advisory_queries(config, &release).await;
+    };
+    match crate::install_layout::resolver::recorded_options(dir) {
         Some(options) => {
             backend
                 .installed_advisory_queries(config, &release, &options)
                 .await
         }
-        None => backend.advisory_queries(config, &release).await,
+        // A record that cannot be read may name a private registry.
+        None => vec![],
     }
 }
 

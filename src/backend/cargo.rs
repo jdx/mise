@@ -318,10 +318,11 @@ impl Backend for CargoBackend {
     ) -> Vec<crate::audit::AdvisoryQuery> {
         let registry = ["registry", CARGO_REGISTRY_IDENTITY_KEY]
             .iter()
-            .find_map(|key| options.get(*key));
-        if self.git_url().is_none()
-            && registry.is_some_and(|name| name.trim() != registry::CRATES_IO)
-        {
+            .filter_map(|key| options.get(*key))
+            .map(|name| name.trim())
+            // Installing takes a blank option as unset.
+            .find(|name| !name.is_empty());
+        if self.git_url().is_none() && registry.is_some_and(|name| name != registry::CRATES_IO) {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
@@ -905,18 +906,36 @@ mod tests {
         let private = install("private", Some("internal"));
         let public = install("public", None);
         let named = install("named", Some("crates-io"));
+        let unreadable = install("unreadable", Some("internal"));
+        std::fs::write(store.path().join(".mise-receipts/unreadable"), "not toml").unwrap();
+        // A blank `registry` option leaves the choice to the setting.
+        let blank = |registry: Option<&str>| {
+            let mut options = BTreeMap::from([("registry".to_string(), " ".to_string())]);
+            options.extend(registry.map(|r| ("cargo.registry".to_string(), r.to_string())));
+            options
+        };
 
         let config = Config::get().await.unwrap();
         set_registry(None);
         let private = crate::audit::advisory_queries(&config, &backend, &private).await;
+        let unreadable = crate::audit::advisory_queries(&config, &backend, &unreadable).await;
         set_registry(Some("internal"));
         let public = crate::audit::advisory_queries(&config, &backend, &public).await;
-        let named = crate::audit::advisory_queries(&config, &backend, &named).await;
+        let named_queries = crate::audit::advisory_queries(&config, &backend, &named).await;
+        let blank_public = backend
+            .installed_advisory_queries(&config, &named, &blank(None))
+            .await;
+        let blank_private = backend
+            .installed_advisory_queries(&config, &named, &blank(Some("internal")))
+            .await;
         Settings::reset(None);
 
         assert!(private.is_empty(), "{private:?}");
         assert!(!public.is_empty());
-        assert!(!named.is_empty());
+        assert!(!named_queries.is_empty());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert!(!blank_public.is_empty());
+        assert!(blank_private.is_empty(), "{blank_private:?}");
     }
 
     #[tokio::test]

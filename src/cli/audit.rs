@@ -42,9 +42,9 @@ use crate::{dirs, exit};
 /// what other projects left installed. `mise upgrade --vulnerable --inactive`
 /// upgrades the affected ones. A package from a private registry is not looked
 /// up, and for these versions the registry is the one recorded when they were
-/// installed. `npm:` installs, and any made without the identity install layout,
-/// have no such record, so mise goes by the tool's options and the settings in
-/// effect now.
+/// installed. `npm:` installs, gems installed without a `source` option, and any
+/// install made without the identity install layout have no such record, so mise
+/// goes by the tool's options and the settings in effect now.
 ///
 /// `--no-global` leaves out the tools that only global and system configs or
 /// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result

@@ -49,4 +49,4 @@ assert_contains "mise audit --inactive pipx:black 2>&1" "not checked, no known a
 
 # The same install from PyPI is looked up.
 sed -i.bak 's/pypi.example.com/pypi.org/' "$MISE_DATA_DIR/installs/.mise-installs.toml"
-assert_not_contains "mise audit --inactive pipx:black 2>&1" "not checked"
+assert_fail_contains "mise audit --inactive pipx:black 2>&1" "GHSA-fj7x-q9j7-g6q6"

@@ -1483,6 +1483,18 @@ impl Upgrade {
             // A new version, not a copy of the resolved one: lockfile metadata
             // such as a release tag describes the resolved release.
             let mut current = o.current.clone().and_then(|current| {
+                // Nothing in the config asks for this one, so its advisory
+                // source is in its install record, which only the listed
+                // version points at.
+                if o.tool_version.request.source() == &ToolSource::Unknown
+                    && let Some(listed) = installed.iter().find(|(_, tv)| {
+                        tv.request.source() == &ToolSource::Unknown
+                            && tv.version == current
+                            && backend_args_match(tv.ba(), o.tool_version.ba())
+                    })
+                {
+                    return Some(listed.clone());
+                }
                 let tv = ToolVersion::new(o.tool_version.request.clone(), current);
                 Some((tv.backend().ok()?, tv))
             });
