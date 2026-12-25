@@ -491,6 +491,8 @@ fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTom
                 // a whole-file entry; anything else is an edit mise cannot read
                 let is_whole_file_table = table.is_empty()
                     || table.contains_key("source")
+                    // an edit takes this one too
+                    || table.contains_key("requires_tools")
                     || WHOLE_FILE_KEYS.iter().any(|key| table.contains_key(*key));
                 if is_whole_file_table {
                     return None;
@@ -2866,9 +2868,13 @@ mod tests {
     }
 
     #[test]
-    fn an_enabled_only_table_is_a_whole_file_entry() {
-        let value: toml::Value = toml::from_str("enabled = false").unwrap();
-        assert!(edit_entry_from_toml("~/.config/foo", value).is_none());
+    fn a_table_with_one_whole_file_key_is_a_whole_file_entry() {
+        for key in ["enabled = false", "requires_tools = true"] {
+            let value: toml::Value = toml::from_str(key).unwrap();
+            assert!(edit_entry_from_toml("~/.config/foo", value).is_none());
+        }
+        let value: toml::Value = toml::from_str("line = \"text\"\nrequires_tools = true").unwrap();
+        assert!(edit_entry_from_toml("~/a/config/id", value).is_some());
     }
 
     #[cfg(unix)]

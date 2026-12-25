@@ -547,8 +547,9 @@ hook. A group's key covers its tree and all of its entries, and a block, line,
 or merge edit accepts the key too. Whatever depends on a waiting entry waits
 with it, and so does an edit of a file that such an entry writes. When one edit
 of a file waits, the other edits of that file wait too. A mise configuration
-that a waiting entry writes applies in the same run, and `--prune-dotfiles` runs
-after it. With `--skip tools`, these entries still apply. `mise dot apply`
+that a waiting entry writes applies in the same run, except that tools it adds to
+`[tools]` are installed by the next `mise bootstrap` or `mise install`.
+`--prune-dotfiles` runs after the waiting entries. With `--skip tools`, these entries still apply. `mise dot apply`
 installs no tools and treats the entry like any other. `mode = "track"` entries
 do not take `requires_tools`.
 

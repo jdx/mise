@@ -128,7 +128,10 @@ Before it changes anything, mise resolves the
 [`[bootstrap.secrets]`](/bootstrap/secrets.html) inputs used by
 `[bootstrap.files]` templates and by `[dotfiles]` entries with
 `mode = "template"`, and renders those templates. A missing value stops the run
-before the first change.
+before the first change. Dotfiles that
+[wait for your tools](/dotfiles/managed.html#requires-tools) are the exception:
+mise renders them in step 20, and a value missing there stops the run with the
+earlier steps already applied.
 
 `mise bootstrap` then runs these steps in order. The part name in the second
 column works with `--only` and `--skip`, and a part's hooks run only when the

@@ -271,7 +271,8 @@ pub(crate) struct Bootstrap {
     /// now
     ///
     /// The same pruning as `mise dot apply --prune`, run at the end of the
-    /// dotfiles phase before its post hook: files of a group that is no longer
+    /// dotfiles phase before its post hook, or after the tools when entries
+    /// with `requires_tools` wait for them: files of a group that is no longer
     /// selected or declared, and files a group stopped deploying because of a
     /// new `exclude` or a deleted source. Changed copies stay in place, and
     /// mise asks before removing anything unless `--yes` is given or there is

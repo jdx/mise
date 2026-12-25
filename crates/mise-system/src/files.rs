@@ -5820,6 +5820,8 @@ fn add_created(pending: &mut Vec<(PathBuf, bool)>, requests: &[FileRequest]) {
             req.mode,
             FileMode::Absent | FileMode::Permissions | FileMode::Track
         ) || req.remove_empty
+            // also a dangling link, which then stays dangling
+            || keeps_existing(req)
         {
             continue;
         }
@@ -5935,7 +5937,10 @@ pub fn split_by_tools(
                 // an early creator is enough for the permissions to be set
                 // early, unless they would lock out the later one
                 let creators = &creators[i];
-                let created_late = if makes_writable(&files[i]) {
+                let directory = creators
+                    .iter()
+                    .any(|&other| writes_beneath(&files[other], &files[i].target));
+                let created_late = if makes_writable(&files[i], directory) {
                     !creators.is_empty() && creators.iter().all(|&other| waits[other])
                 } else {
                     creators.iter().any(|&other| waits[other])
@@ -6052,29 +6057,35 @@ impl Writers {
                 if files[from.entry].mode == FileMode::Absent || from.chain.contains(entry) {
                     continue;
                 }
-                let path = match from.place.beneath(source) {
-                    Some(rel) if rel.as_os_str().is_empty() => req.target.clone(),
-                    Some(rel) => req.target.join(target_rel(req, &rel)),
-                    None if from.tree && source.beneath(&from.place).is_some() => {
-                        req.target.clone()
-                    }
-                    None => continue,
-                };
-                let chains = seen.entry((*entry, path.clone(), from.tree)).or_default();
-                // a shorter chain leads everywhere that a longer one does
-                if chains
-                    .iter()
-                    .any(|chain| chain.iter().all(|entry| from.chain.contains(entry)))
-                {
-                    continue;
+                let mut paths = from
+                    .place
+                    .beneath(source)
+                    .into_iter()
+                    .map(|rel| match rel.as_os_str().is_empty() {
+                        true => req.target.clone(),
+                        false => req.target.join(target_rel(req, &rel)),
+                    })
+                    .collect::<Vec<_>>();
+                if paths.is_empty() && from.tree && !source.beneath(&from.place).is_empty() {
+                    paths.push(req.target.clone());
                 }
-                chains.push(from.chain.clone());
-                added.push(Written {
-                    entry: *entry,
-                    place: Place::new(path),
-                    tree: from.tree,
-                    chain: from.chain.iter().copied().chain([*entry]).collect(),
-                });
+                for path in paths {
+                    let chains = seen.entry((*entry, path.clone(), from.tree)).or_default();
+                    // a shorter chain leads everywhere that a longer one does
+                    if chains
+                        .iter()
+                        .any(|chain| chain.iter().all(|entry| from.chain.contains(entry)))
+                    {
+                        continue;
+                    }
+                    chains.push(from.chain.clone());
+                    added.push(Written {
+                        entry: *entry,
+                        place: Place::new(path),
+                        tree: from.tree,
+                        chain: from.chain.iter().copied().chain([*entry]).collect(),
+                    });
+                }
             }
             written.extend(added);
             next += 1;
@@ -6088,7 +6099,7 @@ impl Writers {
         self.written.iter().any(|written| {
             picked(written.entry)
                 && (crate::edits::same_target(path, &written.place.path)
-                    || written.tree && place.beneath(&written.place).is_some())
+                    || written.tree && !place.beneath(&written.place).is_empty())
         })
     }
 }
@@ -6107,19 +6118,37 @@ impl Place {
         Self { path, resolved }
     }
 
-    /// This path relative to `dir`, when it lies beneath it either way.
-    fn beneath(&self, dir: &Place) -> Option<PathBuf> {
-        self.path
-            .strip_prefix(&dir.path)
-            .or_else(|_| self.resolved.strip_prefix(&dir.resolved))
-            .map(Path::to_path_buf)
-            .ok()
+    /// This path relative to `dir`, as written and with links followed. The two
+    /// differ for a path through a link inside `dir`, and it lies beneath `dir`
+    /// under both names.
+    fn beneath(&self, dir: &Place) -> Vec<PathBuf> {
+        let mut found = [
+            self.path.strip_prefix(&dir.path),
+            self.resolved.strip_prefix(&dir.resolved),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+        found.dedup();
+        found
     }
 }
 
-/// Whether a permissions-only entry leaves its owner able to write.
-fn makes_writable(req: &FileRequest) -> bool {
-    req.permissions.is_none_or(|mode| mode & 0o200 != 0)
+/// Whether a permissions-only entry leaves its owner able to write its target,
+/// which for a `directory` also takes the right to search it.
+fn makes_writable(req: &FileRequest, directory: bool) -> bool {
+    let needed = if directory { 0o300 } else { 0o200 };
+    req.permissions.is_none_or(|mode| mode & needed == needed)
+}
+
+/// Whether applying `req` makes `path` a directory, by writing beneath it.
+fn writes_beneath(req: &FileRequest, path: &Path) -> bool {
+    let beneath = |target: &Path| target != path && target.starts_with(path);
+    beneath(&req.target)
+        || walks_source_dir(req)
+            && walk_source_files(req)
+                .is_ok_and(|walk| walk.iter().any(|(_, target)| beneath(target)))
 }
 
 /// Whether `req` sets permissions on something that other entries have to
@@ -6128,7 +6157,8 @@ fn makes_writable(req: &FileRequest) -> bool {
 /// the mode it gets takes the owner's write access away.
 fn waits_for_creators(req: &FileRequest) -> bool {
     req.mode == FileMode::Permissions
-        && !(makes_writable(req) && std::fs::symlink_metadata(&req.target).is_ok())
+        && !std::fs::symlink_metadata(&req.target)
+            .is_ok_and(|meta| makes_writable(req, meta.is_dir()))
 }
 
 /// Whether `other` creates the target of the permissions-only entry `req`, or
@@ -7045,7 +7075,8 @@ fn plan_apply_after<'a>(
             // an absent entry removes rather than creates
             !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
                 && other.target.starts_with(&req.target)
-        }) {
+        }) || opts.dry_run && pending_source(&req.target, pending)
+        {
             deferred.push((req, None));
         } else {
             warn!(
@@ -10329,6 +10360,8 @@ variants = [{{ {field} = "linux" }}]"#
         assert!(!is_late(vec![permissions(0o700, &[]), early(), late()]));
         // but read-only permissions would stop the late entry
         assert!(is_late(vec![permissions(0o500, &[]), early(), late()]));
+        // and so would a directory that cannot be searched
+        assert!(is_late(vec![permissions(0o600, &[]), early(), late()]));
         // an entry that waits for the permissions cannot hold them up
         assert!(!is_late(vec![
             permissions(0o700, &[]),
@@ -10438,6 +10471,20 @@ variants = [{{ {field} = "linux" }}]"#
             };
             !split_by_tools(vec![late], vec![edit]).late.1.is_empty()
         };
+        // a file that another entry writes through a link inside the source is
+        // deployed where the link leads
+        std::fs::create_dir(source.join("dir"))?;
+        std::os::unix::fs::symlink("dir", source.join("alias"))?;
+        let written = FileRequest {
+            mode: FileMode::Content,
+            ..link_req(&source, &source.join("alias/new"), FileMode::Copy)
+        };
+        let tree = link_req(&source, &home, FileMode::Copy);
+        let writers = Writers::new(&[tree, written]);
+        assert!(writers.any_writes(|i| i == 0, &home.join("dir/new")));
+        assert!(!writers.any_writes(|i| i == 0, &home.join("dir/other")));
+        std::fs::remove_file(source.join("alias"))?;
+
         let file = home.join("link/conf");
         assert!(waits(&file, "real/conf", FileMode::Content));
         assert!(!waits(&file, "real/other", FileMode::Content));
@@ -10469,6 +10516,24 @@ variants = [{{ {field} = "linux" }}]"#
         );
         let walks = pending.iter().map(|(_, walks)| *walks).collect::<Vec<_>>();
         assert_eq!(walks, [true, true, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dry_run_does_not_count_on_a_dangling_link_that_stays() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link)?;
+        let seed = |target: &Path| FileRequest {
+            create_if_missing: true,
+            ..link_req(Path::new("/none"), target, FileMode::Content)
+        };
+        let new = tmp.path().join("new");
+        let mut pending = vec![];
+        add_created(&mut pending, &[seed(&link), seed(&new)]);
+        assert!(!pending_source(&link, &pending));
+        assert!(pending_source(&new, &pending));
+        Ok(())
     }
 
     #[test]

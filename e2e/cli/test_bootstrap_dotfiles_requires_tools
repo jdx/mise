@@ -83,6 +83,8 @@ run = "ls -A ~ >after-early"
 "~/.copied/apart/extra" = { line = "apart=1" }
 "~/.private" = { permissions = "0700" }
 "~/.private/key" = { content = "key\n", requires_tools = true }
+"~/.locked" = { permissions = "0700", requires_tools = true }
+"~/.locked/config" = { content = "x\n" }
 "~/.config/mise/conf.d/added.toml" = { content = """
 [dotfiles]
 "~/.added" = { content = "added\\n" }
@@ -94,6 +96,7 @@ for target in .from-source .copied .private .added .added-late; do
   assert_contains "cat dry-run" "$target"
 done
 assert_fail "test -e ~/.source"
+assert_not_contains "cat dry-run" "permissions not set"
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.from-source" "from early"
 assert "cat ~/.copied/file" "file

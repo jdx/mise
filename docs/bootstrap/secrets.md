@@ -77,9 +77,14 @@ mise resolves only the inputs that the templates selected for a run use, so an
 unused declaration does not block anything. Before a full `mise bootstrap`
 changes anything, mise resolves those inputs and renders every template, so a
 missing value stops the run before it writes a partial file or runs earlier
-steps. A `merge = "missing"` template is the exception: it needs a secret only
-for a key the target lacks, which is known when apply reaches that entry, so an
-unavailable secret stops the run there and earlier changes stay.
+steps. Two kinds of template are exceptions, where an unavailable secret stops
+the run later and earlier changes stay:
+
+- A `merge = "missing"` template needs a secret only for a key the target lacks,
+  which is known when apply reaches that entry.
+- A template with
+  [`requires_tools = true`](/dotfiles/managed.html#requires-tools) is rendered
+  after `[tools]` are installed.
 
 A dry run changes nothing, so `mise bootstrap --dry-run` and
 `mise bootstrap files apply --dry-run` do not stop at a `[bootstrap.files]`
