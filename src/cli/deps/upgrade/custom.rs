@@ -13,6 +13,7 @@ use eyre::{Result, WrapErr, bail};
 use jiff::Timestamp;
 
 use super::{Config, DepsCommand, DepsEngine, bump};
+use crate::deps::DepsProviderConfig;
 
 #[derive(Debug)]
 pub(in crate::cli) struct Provider {
@@ -39,13 +40,12 @@ enum Action {
     },
 }
 
-pub(super) async fn discover(
-    config: &std::sync::Arc<Config>,
-    cwd: &Path,
+/// The project's `[deps.<name>.upgrade]` providers as its config declares them.
+fn definitions(
+    config: &Config,
+    root: &Path,
     only: Option<&str>,
-    cutoff: Option<Timestamp>,
-) -> Result<Vec<Provider>> {
-    let root = dunce::canonicalize(cwd)?;
+) -> Result<BTreeMap<String, DepsProviderConfig>> {
     let mut definitions = BTreeMap::new();
     let mut disabled = BTreeSet::new();
     for file in config.config_files.values() {
@@ -71,23 +71,99 @@ pub(super) async fn discover(
     definitions.retain(|name, decl| {
         decl.upgrade.is_some() && !disabled.contains(name) && only.is_none_or(|id| id == name)
     });
-    let mut providers = Vec::new();
+    Ok(definitions)
+}
+
+/// Names of mise's own providers, which a project cannot override.
+fn is_built_in(name: &str) -> bool {
+    matches!(
+        name,
+        "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
+    )
+}
+
+/// Each of the project's providers by name, with its files and whether it plans
+/// its updates. One that is set up wrong is in it too: its own group reports what is wrong and leaves the others to run.
+pub(super) async fn found(
+    config: &std::sync::Arc<Config>,
+    root: &Path,
+) -> Result<Vec<(String, Vec<PathBuf>, bool)>> {
+    let root = dunce::canonicalize(root)?;
+    let definitions = definitions(config, &root, None)?;
+    let mut found = vec![];
     if definitions.is_empty() {
-        return Ok(providers);
+        return Ok(found);
     }
+    let (env, removed) = render_env(config).await?;
+    for (name, provider) in definitions {
+        match discover(config, &root, Some(&name), None).await {
+            Ok(providers) => found.extend(providers.into_iter().map(|provider| {
+                let plans = provider.refresh().is_none();
+                (provider.name, provider.files, plans)
+            })),
+            // No group can report this: the one of its name is mise's own.
+            Err(err) if is_built_in(&name) => {
+                warn!("[deps.{name}.upgrade] is left out: {err:#}");
+            }
+            Err(err) => {
+                debug!("reading [deps.{name}.upgrade]: {err:#}");
+                // Its files can be fine where its command is not.
+                let mut provider = provider;
+                match &mut provider.upgrade {
+                    Some(DepsUpgradeDecl::Run { run, .. }) => run.clear(),
+                    Some(DepsUpgradeDecl::Plugin { plugin, .. }) => plugin.clear(),
+                    Some(DepsUpgradeDecl::Scripts { plan, apply, .. }) => {
+                        plan.clear();
+                        apply.clear();
+                    }
+                    None => {}
+                }
+                let rendered = provider.rendered_upgrade(&env, &removed).ok().flatten();
+                let Some(upgrade) = rendered.or(provider.upgrade) else {
+                    continue;
+                };
+                let plans = !matches!(upgrade, DepsUpgradeDecl::Run { .. });
+                let (DepsUpgradeDecl::Run { files, .. }
+                | DepsUpgradeDecl::Plugin { files, .. }
+                | DepsUpgradeDecl::Scripts { files, .. }) = upgrade;
+                let files = files.iter().map(|file| root.join(file)).collect();
+                found.push((name, files, plans));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What templates in a provider can read, and the names left out of it.
+async fn render_env(
+    config: &std::sync::Arc<Config>,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     let tools = super::ToolsetBuilder::new().build(config).await?;
     let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
     // Discovery can precede PR preparation. Never expand a GitHub
     // credential into a command (including its printed dry run).
     removed.extend(super::github_token_vars());
+    Ok((env, removed))
+}
+
+pub(super) async fn discover(
+    config: &std::sync::Arc<Config>,
+    cwd: &Path,
+    only: Option<&str>,
+    cutoff: Option<Timestamp>,
+) -> Result<Vec<Provider>> {
+    let root = dunce::canonicalize(cwd)?;
+    let definitions = definitions(config, &root, only)?;
+    let mut providers = Vec::new();
+    if definitions.is_empty() {
+        return Ok(providers);
+    }
+    let (env, removed) = render_env(config).await?;
     for (name, provider) in definitions {
         let Some(decl) = provider.rendered_upgrade(&env, &removed)? else {
             continue;
         };
-        if matches!(
-            name.as_str(),
-            "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
-        ) {
+        if is_built_in(&name) {
             bail!("cannot override the built-in {name} upgrade provider");
         }
         let command = |script: &str| DepsCommand::upgrade(script, &root);

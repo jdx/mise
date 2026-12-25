@@ -83,6 +83,86 @@ assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
 assert_contains "mise upgrade --pr --dry-run 2>&1" 'run `mise use arbitre`'
 assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
 
+# Cargo before 1.97 cannot hold a release back, so its group does not wait.
+sed -i.bak 's/cargo 1.97.0/cargo 1.90.0/' bin/cargo
+cargo="${plan/--pr/--pr --group cargo}"
+assert "$cargo" "mise/upgrade-cargo serde
+mise/upgrade-cargo--cargo/itoa itoa@1"
+assert_contains "mise upgrade --pr --dry-run --group cargo 2>&1" "cargo 1.90.0 cannot hold back new releases"
+# A wait someone asked for is not dropped.
+assert_fail_contains "MISE_MINIMUM_RELEASE_AGE=3d mise upgrade --pr --dry-run --group cargo 2>&1" "requires Cargo 1.97"
+sed -i.bak 's/cargo 1.90.0/cargo 1.97.0/' bin/cargo
+
+# A provider whose name no group can have gets one made from it, and two whose
+# names come to the same thing do not share it.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.foo__bar.upgrade]
+files = ["mix.lock"]
+run = "true"
+
+[deps.MIX.upgrade]
+files = ["mix.lock"]
+run = "true"
+TOML
+short() { printf %s "$1" | sha256sum | cut -c1-8; }
+assert "$plan | grep -iE 'upgrade-(foo|mix)'" "mise/upgrade-MIX *
+mise/upgrade-foo-bar-$(short foo__bar) *
+mise/upgrade-mix-$(short mix) *"
+mv mise.toml.bak mise.toml
+
+# One that is set up wrong fails by itself, and the others are still updated.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+TOML
+assert "${plan/--pr/--pr --group tools}" "mise/upgrade-tools dummy"
+assert_contains "mise upgrade --pr --dry-run || true" "mise/upgrade-mix (group mix, in .)"
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "missing.lock"
+mv mise.toml.bak mise.toml
+
+# The other providers' files are still theirs, also when a template names them,
+# so mise adds no group for a lockfile one of them updates. One named like a
+# provider of mise's own is left out.
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<'TOML'
+
+[deps.broken.upgrade]
+files = ["missing.lock"]
+run = "true"
+
+[deps.crates.upgrade]
+files = ["{{ env.CRATES }}"]
+run = "true"
+
+[deps.go.upgrade]
+files = ["go.mod"]
+run = "true"
+TOML
+assert "CRATES=Cargo.lock ${plan/--pr/--pr --group tools,crates,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *
+mise/upgrade-crates *"
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+assert_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run 2>&1 || true" "[deps.go.upgrade] is left out"
+# Also while something else is wrong with that provider.
+sed -i.tmp 's/"{{ env.CRATES }}"/"{{ env.CRATES }}", "none.lock"/' mise.toml
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+sed -i.tmp '/none.lock/{n;s/"true"/"{{ env.NOT_THERE }}"/;}' mise.toml
+assert_contains "cat mise.toml" "NOT_THERE"
+assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group cargo 2>&1" "matches no group"
+mv mise.toml.bak mise.toml
+
+# Nor does a workflow mise cannot read stop the others.
+cp .github/workflows/ci.yml ci.yml.bak
+printf 'jobs:\n  test:\n    container: [\n' >.github/workflows/ci.yml
+assert "${plan/--pr/--pr --group tools,go}" "mise/upgrade-tools dummy
+mise/upgrade-go *"
+mv ci.yml.bak .github/workflows/ci.yml
+
 # It waits 7 days, and an action that names a tag stays on a tag.
 cat >bin/arbitre <<'SH'
 #!/bin/sh
@@ -103,6 +183,19 @@ mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/c
 # From a subdirectory, it is still the project's groups that run.
 mkdir sub
 assert_contains "cd sub && mise upgrade --pr --dry-run --group tools" "mise/upgrade-tools"
+# Where the project's config sets [upgrade_prs], its Cargo is the one that counts,
+# not one that a config in the subdirectory chooses.
+cp mise.toml mise.toml.bak
+printf '\n[upgrade_prs]\nbranch_prefix = "deps/"\n' >>mise.toml
+mkdir sub/bin
+sed 's/cargo 1.97.0/cargo 1.90.0/' bin/cargo >sub/bin/cargo
+chmod +x sub/bin/cargo
+printf '[env]\n_.path = ["./bin"]\n' >sub/mise.toml
+mise trust -q sub/mise.toml
+assert "cd sub && mise x -- cargo --version" "cargo 1.90.0"
+assert_not_contains "cd sub && mise upgrade --pr --dry-run --group cargo 2>&1" "cannot hold back new releases"
+rm -r sub/bin sub/mise.toml
+mv mise.toml.bak mise.toml
 
 # Nor does it matter where in the project its config is.
 mkdir -p .config/mise

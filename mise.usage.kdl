@@ -4984,9 +4984,10 @@ With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. With --task, it keeps one pull request open
-with the newest versions of the tools instead, and of the dependencies with
---deps, which the task must pass before it is opened or updated.
+groups on the other days too. With --task, for a mise.toml without groups,
+it keeps one pull request open with the newest versions of the tools
+instead, and of the dependencies with --deps, which the task must pass
+before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
@@ -6152,12 +6153,12 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise --cd /path/to/project mcp" help="Serve a project from another directory, as an MCP client config does"
 }
-cmd nix subcommand_required=#true help="[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store" effect=read {
+cmd nix subcommand_required=#true help="[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store" effect=read {
     long_help #"""
-[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
+[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
 Named like jdix's commands, without installing Nix. So far mise has dev,
-build, run, eval and store; build selects an output with --output NAME,
+build, run, eval, lock, update and store; build selects an output with --output NAME,
 not jdix's ref^out syntax. To use a flake's development shell in mise's
 own commands, pass --flake to mise exec, mise run or mise env.
 """#
@@ -6345,6 +6346,30 @@ Neither flake.lock nor mise.lock is written.
         example "mise nix eval" help="Resolve the default package"
         example "mise nix eval '.#ci' --dev-shell --json" help="Inspect a named development shell"
     }
+    cmd lock help="[experimental] Create or complete a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Create or complete a flake's flake.lock
+
+Pins each input that flake.nix declares, as `nix flake lock` does, without
+Nix. Inputs that are already locked and still match flake.nix keep their
+revision. Use `mise nix update` to move them.
+
+Only this command and `mise nix update` write flake.lock. Other flake
+commands leave the checkout untouched, and mise.lock is separate. In a Git
+repository, add the new file with `git add flake.lock`: a flake sees only
+files in the index.
+
+Requires a trusted project on Linux or macOS. An input needs an explicit
+URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
+names in the flake registry. It uses HTTPS without credentials and, unless
+a proxy is configured, connects only to public hosts.
+"""#
+        flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions."
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local flake directory (defaults to the nearest flake)" required=#false
+        example "mise nix lock" help="Lock the nearest flake"
+        example "mise nix lock --check" help="Fail in CI if flake.lock does not match flake.nix"
+    }
     cmd run help="[experimental] Run a trusted local flake app" {
         long_help #"""
 [experimental] Run a trusted local flake app
@@ -6484,6 +6509,27 @@ each setup step it can attribute to mise. Other entries in
             flag --dry-run help="Print the plan without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
+    }
+    cmd update help="[experimental] Update the inputs in a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Update the inputs in a flake's flake.lock
+
+Locks each input to the newest revision of what flake.nix declares, as
+`nix flake update` does, without Nix. Name inputs to update only those.
+Creates flake.lock if it is missing.
+
+Only this command and `mise nix lock` write flake.lock. mise.lock is
+separate: update its tools with `mise upgrade`. Requires a trusted project
+on Linux or macOS, and a network connection for remote inputs.
+"""#
+        flag --flake help="Local flake directory (defaults to the nearest flake)" {
+            arg <FLAKE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[INPUTS]…" help="Inputs to update, or all without any. Name an input of an input as a/b." required=#false var=#true
+        example "mise nix update" help="Update every input"
+        example "mise nix update nixpkgs" help="Update one input"
+        example "mise -n nix update" help="Show what would change"
     }
 }
 cmd oci subcommand_required=#true help="[experimental] Build, push, and run OCI images of a project's tools" effect=read {
@@ -10233,9 +10279,9 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges to releases at least 7 days old, and gives each breaking package update a pull request of its own. `--dry-run` lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
-With tool names, `--bump`, `--deps` or another flag that says what to upgrade, all upgrades go into one pull request instead. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups. A group that fails is reported and the others still run.
 
@@ -10250,7 +10296,7 @@ Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tool
         long_help #"""
 With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
 
-Lists each pull request's group, branch, directory, tools and packages.
+Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
 """#
     }
     flag --upgrade-prs-json help="The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it" hide=#true requires=--pr {

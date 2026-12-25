@@ -55,6 +55,10 @@ pub(super) struct Declared {
     /// Whether the groups are mise's own, not the project's.
     #[serde(default)]
     built_in: bool,
+    /// Whether the groups wait for mise's own release age, which nobody asked
+    /// for.
+    #[serde(default)]
+    default_age: bool,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -73,6 +77,7 @@ impl Declared {
             root,
             config: Default::default(),
             built_in: false,
+            default_age: false,
             inherited: false,
         })
     }
@@ -85,12 +90,14 @@ impl Declared {
     /// mise's own.
     async fn or_built_in(mut self) -> Result<Self> {
         if self.has_groups() {
+            self.check_cargo().await?;
             return Ok(self);
         }
         self.built_in = true;
+        // The operator's setting covers only tools by itself.
+        let setting = Settings::get().minimum_release_age.clone();
+        self.default_age = setting.is_none() && self.config.minimum_release_age.is_none();
         if self.config.minimum_release_age.is_none() {
-            // The operator's setting covers only tools by itself.
-            let setting = Settings::get().minimum_release_age.clone();
             self.config.minimum_release_age = Some(setting.unwrap_or_else(|| RELEASE_AGE.into()));
         }
         let every = || vec!["*".to_string()];
@@ -123,11 +130,31 @@ impl Declared {
                 );
                 continue;
             }
-            // A provider's name can have a slash, which a group's cannot.
-            let name = branch_key(&found.provider);
+            let name = group_name(&found.provider, &self.config.groups);
             self.config.groups.insert(name, group);
         }
+        self.check_cargo().await?;
         Ok(self)
+    }
+
+    /// Lets the cargo group update without mise's own wait when the project's
+    /// Cargo cannot hold a release back. Only a run in the project's directory
+    /// looks, as config in another one can choose another Cargo.
+    async fn check_cargo(&mut self) -> Result<()> {
+        if !self.default_age || canonical(&std::env::current_dir()?) != canonical(&self.root) {
+            return Ok(());
+        }
+        let mut groups = self.config.groups.values_mut();
+        let Some(group) = groups.find(|group| group.providers.contains_key("cargo")) else {
+            return Ok(());
+        };
+        if let Some(version) = deps_upgrade::group::cargo_without_age(&self.root).await? {
+            warn!(
+                "{version} cannot hold back new releases, so the cargo group updates to ones less than {RELEASE_AGE} old; Cargo 1.97 or newer can"
+            );
+            group.minimum_release_age = Some("0s".into());
+        }
+        Ok(())
     }
 
     /// What every group's branch name starts with.
@@ -152,6 +179,7 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
         Some(Declared {
             root: spelled_project(path),
             built_in: false,
+            default_age: false,
             config: table,
             inherited: false,
         })
@@ -554,6 +582,29 @@ fn branch_key(name: &str) -> String {
     }
 }
 
+/// The name of the group that updates `provider`: its own where a group can
+/// have it, and otherwise one no other provider makes.
+fn group_name(provider: &str, taken: &IndexMap<String, UpgradePrGroup>) -> String {
+    let name = branch_key(provider);
+    // A group's name has a single separator between its parts.
+    let single = !name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair.iter().all(|b| matches!(b, b'.' | b'_' | b'-')))
+        && !name.starts_with('_')
+        && !name.ends_with('_');
+    // Branches that differ only in case are one file on some systems.
+    if single && !taken.keys().any(|other| other.eq_ignore_ascii_case(&name)) {
+        return name;
+    }
+    let hash = &mise_util::hash::hash_sha256_to_str(provider)[..8];
+    provider
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .chain([hash])
+        .join("-")
+}
+
 /// The updates of `packages` that plan ahead, as a group's commit names
 /// them, and whether each is breaking.
 fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
@@ -650,6 +701,8 @@ struct Job {
     tools: Vec<String>,
     /// The tools it upgrades only when it changes their requirement.
     requirement_only: Vec<String>,
+    /// Whether it also moves the project's `[skills]`.
+    skills: bool,
     packages: Vec<Package>,
     upgrades: deps_upgrade::Upgrades,
 }
@@ -661,6 +714,9 @@ struct Report {
     branch: String,
     dir: String,
     tools: Vec<String>,
+    /// Whether it also moves the project's `[skills]` that have an update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skills: bool,
     packages: Vec<Package>,
 }
 
@@ -672,8 +728,11 @@ struct Context<'a> {
     /// Every tool the config here resolves, which a group that does not take
     /// one leaves out.
     all_tools: Vec<String>,
-    /// The first group to take a tool, which also moves `[skills]`.
+    /// The group that also moves the project's `[skills]`, if it has any: the
+    /// first to take a tool, or else the first that would take one.
     skills_group: Option<String>,
+    /// The only skills that group moves, or all without any.
+    skill_names: Vec<String>,
     /// With `--pr-rebase`, the pull request to redo: its branch is the only
     /// one this run updates.
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
@@ -748,6 +807,7 @@ async fn run_groups(
         root,
         config,
         built_in,
+        default_age,
         inherited,
     } = declared.or_built_in().await?;
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
@@ -796,6 +856,7 @@ async fn run_groups(
         dir: display_dir(&root, &cwd),
         all_tools: vec![],
         skills_group: None,
+        skill_names: vec![],
         rebase: request,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
@@ -808,11 +869,41 @@ async fn run_groups(
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
-        ctx.skills_group = here
-            .iter()
-            .zip(&claims)
-            .find(|(_, claims)| !claims.tools.is_empty() && claims.error.is_none())
-            .map(|((name, _), _)| name.to_string());
+        let skills = crate::skills::project_skill_names(&*Config::get().await?);
+        // Groups in several directories see the skills of a config above them,
+        // so those go to the project's root, or else to the first directory
+        // with a group for tools.
+        let tool_dirs = config
+            .groups
+            .values()
+            .filter(|group| !group.tools.is_empty());
+        let tool_dirs = tool_dirs.map(dir_of).collect_vec();
+        let inherits = match tool_dirs.contains(&root) {
+            true => cwd == root,
+            false => tool_dirs.first() == Some(&cwd),
+        };
+        // The skills a directory with such a group declares itself are its own.
+        let mine = skills.iter().filter(|(dir, _)| {
+            let dir = canonical(dir);
+            dir == cwd || (inherits && !tool_dirs.contains(&dir))
+        });
+        let mine = mine.collect_vec();
+        if !mine.is_empty() {
+            if mine.len() < skills.len() {
+                let names = mine.into_iter().flat_map(|(_, names)| names);
+                ctx.skill_names = names.unique().cloned().collect();
+            }
+            let able = here
+                .iter()
+                .zip(&claims)
+                .filter(|(_, claims)| claims.error.is_none())
+                .collect_vec();
+            ctx.skills_group = able
+                .iter()
+                .find(|(_, claims)| !claims.tools.is_empty())
+                .or_else(|| able.iter().find(|((_, group), _)| !group.tools.is_empty()))
+                .map(|((name, _), _)| name.to_string());
+        }
         here.iter()
             .map(|(name, _)| name.to_string())
             .zip(claims)
@@ -841,7 +932,14 @@ async fn run_groups(
                 dir.display()
             ))
         } else {
-            run_child(&args, &root, (&config, built_in), name, &dir, delegated)
+            run_child(
+                &args,
+                &root,
+                (&config, built_in, default_age),
+                name,
+                &dir,
+                delegated,
+            )
         };
         match result {
             // A dry run shows each group as it is planned, as a group in
@@ -1082,13 +1180,18 @@ async fn run_group(
             .into_iter()
             .enumerate()
             .filter(|(i, job)| {
-                !(*i == 0 && several && job.tools.is_empty() && job.packages.is_empty())
+                !(*i == 0
+                    && several
+                    && !job.skills
+                    && job.tools.is_empty()
+                    && job.packages.is_empty())
             })
             .map(|(_, job)| Report {
                 group: name.to_string(),
                 branch: job.branch,
                 dir: ctx.dir.clone(),
                 tools: job.tools,
+                skills: job.skills,
                 packages: job.packages,
             })
             .collect());
@@ -1140,6 +1243,7 @@ async fn run_group(
             breaking: false,
             tools: vec![],
             requirement_only: vec![],
+            skills: false,
             packages: vec![],
             upgrades: Default::default(),
         };
@@ -1202,6 +1306,7 @@ async fn plan_group(
         breaking: false,
         tools: claims.tools.clone(),
         requirement_only: claims.requirement_only.clone(),
+        skills: ctx.skills_group.as_deref() == Some(name),
         packages: vec![],
         upgrades: Default::default(),
     };
@@ -1241,6 +1346,7 @@ async fn plan_group(
                 breaking: true,
                 tools: vec![],
                 requirement_only: vec![],
+                skills: false,
                 packages: vec![],
                 upgrades: Default::default(),
             });
@@ -1259,6 +1365,7 @@ async fn plan_group(
     main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
         (false, _) if main.packages.is_empty() => None,
+        (true, None) if main.skills && main.packages.is_empty() => Some("Upgrade skills".into()),
         (true, Some(package)) => Some(package_title(package)),
         (true, None) => Some(format!("Update {name} dependencies")),
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
@@ -1371,7 +1478,7 @@ async fn publish_job(
     retire: bool,
     carries: Vec<String>,
 ) -> Result<Outcome> {
-    let tools = !job.tools.is_empty();
+    let tools = !job.tools.is_empty() || job.skills;
     let updates = update_ids(&job.packages);
     let rebase = ctx
         .rebase
@@ -1441,7 +1548,8 @@ async fn publish_job(
         bump: group.bump || group.pin,
         pin: group.pin,
         requirement_only,
-        skills: ctx.skills_group.as_deref() == Some(name),
+        skills: job.skills,
+        skill_names: ctx.skill_names.clone(),
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
@@ -1481,7 +1589,7 @@ impl Drop for GroupReleaseAge {
 fn run_child(
     args: &Args,
     root: &Path,
-    (config, built_in): (&UpgradePrsConfig, bool),
+    (config, built_in, default_age): (&UpgradePrsConfig, bool, bool),
     name: &str,
     dir: &Path,
     delegated: &std::cell::Cell<bool>,
@@ -1520,6 +1628,7 @@ fn run_child(
         root: root.to_path_buf(),
         config: config.clone(),
         built_in,
+        default_age,
         inherited: true,
     })?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
@@ -1600,6 +1709,9 @@ fn print_report(report: &Report) -> Result<()> {
     for tool in &report.tools {
         miseprintln!("  tool {tool}");
     }
+    if report.skills {
+        miseprintln!("  skills");
+    }
     for package in &report.packages {
         let breaking = if package.breaking { " (breaking)" } else { "" };
         let shown = package.shown.as_ref();
@@ -1614,7 +1726,7 @@ fn print_report(report: &Report) -> Result<()> {
             _ => miseprintln!("  {} {}", package.provider, package.name),
         }
     }
-    if report.tools.is_empty() && report.packages.is_empty() {
+    if report.tools.is_empty() && !report.skills && report.packages.is_empty() {
         miseprintln!("  nothing to update");
     }
     Ok(())
@@ -2194,6 +2306,39 @@ mod tests {
         let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe());
         assert_eq!(claims[0].providers["cargo"], Selection::All);
         assert_eq!(claims[1].providers["cargo"], only(&["aube-lock"]));
+    }
+
+    #[test]
+    fn a_built_in_group_has_a_name_a_group_can_have() {
+        let pattern = regex::Regex::new(GROUP_NAME_PATTERN).unwrap();
+        let mut taken = IndexMap::new();
+        taken.insert("tools".to_string(), UpgradePrGroup::default());
+        let providers = [
+            "cargo",
+            "github-actions",
+            "foo__bar",
+            "foo_bar",
+            "foo/bar",
+            "foo-bar",
+            "_x_",
+            "a._b",
+            "Cargo",
+            "Tools",
+            "...",
+            "__",
+        ];
+        for provider in providers {
+            let name = group_name(provider, &taken);
+            assert!(pattern.is_match(&name), "{provider}: {name}");
+            assert!(
+                !taken.keys().any(|other| other.eq_ignore_ascii_case(&name)),
+                "{provider}: {name}"
+            );
+            taken.insert(name, UpgradePrGroup::default());
+        }
+        assert!(taken.contains_key("cargo"));
+        assert!(taken.contains_key("github-actions"));
+        assert!(taken.contains_key("foo_bar"));
     }
 
     #[test]
