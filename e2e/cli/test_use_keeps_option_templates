@@ -179,3 +179,23 @@ mkdir other
 assert_contains "MISE_SAFE=1 mise use --path other/mise.toml dummy@2.0.0 2>&1" "without it the download would not be checked"
 assert_not_contains "cat other/mise.toml" "version |"
 assert_not_contains "cat other/mise.toml" "example.com/top"
+
+# options that come from a file the config includes keep their templates too,
+# whether the command runs in the project or names its file
+mkdir -p included elsewhere
+INCLUDED="$PWD/included/mise.toml"
+cat >included/tools.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", url = "https://{{ env.DUMMY_TOKEN }}@{{ vars.host }}", install_env = { AUTH = "{{ env.DUMMY_TOKEN }}" } }
+TOML
+for cmd in "mise -C included use" "mise -C elsewhere use --path $INCLUDED"; do
+  cat >"$INCLUDED" <<'TOML'
+include = ["tools.toml"]
+
+[vars]
+host = "example.com"
+TOML
+  assert "$cmd dummy@2.0.0"
+  assert_contains "cat $INCLUDED" 'dummy = { version = "2.0.0", url = "https://{{ env.DUMMY_TOKEN }}@{{ vars.host }}", install_env = { AUTH = "{{ env.DUMMY_TOKEN }}" } }'
+  assert_not_contains "cat $INCLUDED" "$DUMMY_TOKEN"
+done

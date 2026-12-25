@@ -270,6 +270,10 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// The resolved `[env]` that the tool templates of a file given
     /// [`Self::set_template_view`] render with. Only the first call takes effect.
     fn set_template_env(&self, _env: &EnvResults) {}
+    /// `loaded` is this file as read earlier with its includes merged in. A file read to be
+    /// written has none merged, so options that came from an include find their templates
+    /// there. Only the first call takes effect.
+    fn set_loaded_with_includes(&self, _loaded: Arc<dyn ConfigFile>) {}
     fn provenance(&self) -> ConfigProvenance {
         ConfigProvenance::from_path(self.get_path())
     }
@@ -361,10 +365,24 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn has_templated_tool_versions(&self) -> bool {
         !self.templated_tool_backends().is_empty()
     }
+    /// Whether an entry [`Self::to_tool_request_set_of`] renders for `shorts` has a template
+    /// in it, also one that is for another platform.
+    fn has_templates_of(&self, _shorts: &[String]) -> bool {
+        false
+    }
     /// [`ConfigFile::to_tool_request_set`] without the templated versions, for a
     /// caller that has another source for them.
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
         self.to_tool_request_set()
+    }
+    /// [`ConfigFile::to_tool_request_set`] with only the entries of the tools `shorts`
+    /// names, so that a template of another tool cannot fail it.
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+        Ok(self
+            .to_tool_request_set()?
+            .into_tools()
+            .filter(|(ba, ..)| shorts.contains(&ba.short))
+            .collect())
     }
     fn aliases(&self) -> eyre::Result<AliasMap> {
         Ok(Default::default())
@@ -428,8 +446,9 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(self.task_config().includes.clone())
     }
 
-    /// The remote config fragments this file's `include` names.
-    fn remote_includes(&self) -> eyre::Result<Vec<String>> {
+    /// The remote config fragments this file's `include` names. `cwd` is the directory whose
+    /// config this file is loaded for, `None` for the current one.
+    fn remote_includes(&self, _cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
         Ok(vec![])
     }
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use console::{Term, style};
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -18,8 +18,9 @@ use crate::config::{
 use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
-    ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolSource, ToolVersion,
-    ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
+    ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource,
+    ToolVersion, ToolVersionOptions, ToolsetBuilder, apply_config_options_to_runtime_arg,
+    parse_toml_keeping_float_spelling,
 };
 use crate::ui::ctrlc;
 use crate::{config, env, exit, file};
@@ -198,6 +199,15 @@ impl UseTool {
         self.postinstall.is_some() || !self.tool_option.is_empty()
     }
 
+    /// Whether the command line gives this tool a `postinstall` hook.
+    fn sets_postinstall(&self) -> Result<bool> {
+        let inline = match &self.tool.tvr {
+            Some(tvr) => tvr.options().postinstall().is_some(),
+            None => self.tool.ba.opts().postinstall().is_some(),
+        };
+        Ok(inline || self.request_options()?.postinstall().is_some())
+    }
+
     fn request_options(&self) -> Result<ToolVersionOptions> {
         let mut options = ToolVersionOptions::default();
         let mut entries = Vec::new();
@@ -317,6 +327,57 @@ impl Use {
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
+        let mut target_view = None;
+        let unloaded_target = self.unloaded_target(&config, &cf).await?;
+        if let Some(target) = &unloaded_target {
+            target_view = self.target_view(&config, target.as_ref()).await?;
+            if let Some(view) = &target_view {
+                render_as_seen_from(target.as_ref(), view).await?;
+            }
+            let mut entries = self.target_entries(target.as_ref())?;
+            if withhold_alias_credentials(&config, target.as_ref(), &entries).await {
+                entries = self.target_entries(target.as_ref())?;
+            }
+            // Loading the project's config can run its env scripts, so a dry run, which runs
+            // no hook, leaves it out.
+            let mut runs_hook = false;
+            if !self.is_dry_run() {
+                for (ba, requests, _) in entries.iter() {
+                    runs_hook |= requests
+                        .iter()
+                        .any(|request| request.options().postinstall().is_some());
+                    for added in self.tools.iter().filter(|t| t.tool.ba.short == ba.short) {
+                        runs_hook |= added.sets_postinstall()?;
+                    }
+                }
+            }
+            let hook_view = match &target_view {
+                _ if !runs_hook => None,
+                Some(view) => Some(view.clone()),
+                None => Some(self.load_target_view(&config, target.as_ref()).await?),
+            };
+            ts.take_options_from(&entries, hook_view);
+            // Backends read the options that list a tool's versions from the config.
+            let mut requests = config.get_tool_request_set().await?.clone();
+            for (ba, declared, source) in entries.iter() {
+                // As in that project, a tool that depends on this one gets the version that
+                // the command line names, not the one it replaces.
+                let named = tool_args
+                    .iter()
+                    .filter(|arg| arg.ba == *ba)
+                    .filter_map(|arg| arg.tvr.clone())
+                    .map(|tvr| apply_config_options_to_runtime_arg(&entries, tvr))
+                    .collect::<Vec<_>>();
+                let (versions, source) = if named.is_empty() {
+                    (declared.clone(), source.clone())
+                } else {
+                    (named, ToolSource::Argument)
+                };
+                requests.sources.insert(ba.clone(), source);
+                requests.tools.insert(ba.clone(), versions);
+            }
+            config = config.with_tool_request_set(requests);
+        }
         let pin = self.pin || !self.fuzzy && (Settings::get().pin || Settings::get().asdf_compat);
         let mut resolve_options = ResolveOptions {
             latest_versions: false,
@@ -401,6 +462,13 @@ impl Use {
         } else {
             let (lock, latest_cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
             cf = latest_cf;
+            // The templates the file has are written back only if they render as they did above.
+            if let Some(view) = &target_view {
+                render_as_seen_from(cf.as_ref(), view).await?;
+            }
+            if let Some(target) = unloaded_target {
+                cf.set_loaded_with_includes(target);
+            }
             Some(lock)
         };
 
@@ -515,6 +583,88 @@ impl Use {
             return config_file::init(&path).await;
         }
         config_file::parse_or_init(&path).await
+    }
+
+    /// `cf`, the file to write, with its includes, when it declares a tool this command adds but
+    /// is not loaded from the current directory, as with `--path ../other/mise.toml`.
+    async fn unloaded_target(
+        &self,
+        config: &Config,
+        cf: &Arc<dyn ConfigFile>,
+    ) -> Result<Option<Arc<dyn ConfigFile>>> {
+        let is_loaded = config
+            .config_files
+            .keys()
+            .any(|path| file::same_file(path, cf.get_path()));
+        if is_loaded {
+            return Ok(None);
+        }
+        let added = self.added_tools();
+        let declared = cf.tool_backends();
+        // The entries of the file itself rank above those of its includes.
+        if added.iter().all(|short| declared.contains(short)) {
+            return Ok((!added.is_empty()).then(|| cf.clone()));
+        }
+        let target = config::apply_includes(cf.clone(), Some(&cf.config_root())).await?;
+        let declared = target.tool_backends();
+        Ok(added
+            .iter()
+            .any(|short| declared.contains(short))
+            .then_some(target))
+    }
+
+    fn added_tools(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|target| target.tool.ba.short.to_string())
+            .collect()
+    }
+
+    /// The config as seen from the directory of `cf`, when that is needed to render the entry
+    /// this command rewrites: its templates can use the vars and env of that project.
+    ///
+    /// Fails when that config does not load or resolve. The vars and env of the current directory
+    /// are no substitute: a template could render with them to another value than it has there.
+    async fn target_view(
+        &self,
+        config: &Arc<Config>,
+        cf: &dyn ConfigFile,
+    ) -> Result<Option<Arc<Config>>> {
+        if !cf.has_templates_of(&self.added_tools()) {
+            return Ok(None);
+        }
+        Ok(Some(self.load_target_view(config, cf).await?))
+    }
+
+    async fn load_target_view(
+        &self,
+        config: &Arc<Config>,
+        cf: &dyn ConfigFile,
+    ) -> Result<Arc<Config>> {
+        let path = cf.get_path();
+        Box::pin(config.seen_from_root_strict(&cf.config_root(), Some(path)))
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "failed to load the config that {} is used with",
+                    display_path(path)
+                )
+            })
+    }
+
+    /// The entries `cf` has for the tools this command adds. Their options apply to the new
+    /// version, as they do when the command runs in the directory of `cf`.
+    ///
+    /// Fails when they do not render: going on would replace the options in `cf` with those of
+    /// the current directory, or with none.
+    fn target_entries(&self, cf: &dyn ConfigFile) -> Result<ToolRequestSet> {
+        cf.to_tool_request_set_of(&self.added_tools())
+            .wrap_err_with(|| {
+                format!(
+                    "failed to read the options of the tools to update in {}",
+                    display_path(cf.get_path())
+                )
+            })
     }
 
     fn global_write_paths(&self, config: &Config) -> Result<(IndexSet<PathBuf>, bool)> {
@@ -676,4 +826,42 @@ impl Use {
     fn get_before_date(&self) -> Result<Option<Timestamp>> {
         resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())
     }
+}
+
+/// Keep the credentials of an alias that the current project gives a tool of `entries` from the
+/// URLs those entries name, unless the same alias applies in the project of `cf`. Returns whether
+/// there is such an alias, whose credentials `entries` then already have.
+async fn withhold_alias_credentials(
+    config: &Config,
+    cf: &dyn ConfigFile,
+    entries: &ToolRequestSet,
+) -> bool {
+    let mut withheld = false;
+    for (ba, requests, _) in entries.iter() {
+        // An entry without options of its own uses the alias as it is.
+        let alias = BackendArg::from(ba.short.as_str()).opts().opts;
+        if !ba.alias_has_credentials() || requests.iter().all(|r| r.options().opts == alias) {
+            continue;
+        }
+        let shared = config
+            .shares_tool_alias(&ba.short, &cf.config_root(), Some(cf.get_path()))
+            .await
+            .unwrap_or_else(|err| {
+                debug!("cannot tell which alias of {ba} applies there: {err:#}");
+                false
+            });
+        if !shared {
+            config::record_other_project_options(ba);
+            withheld = true;
+        }
+    }
+    withheld
+}
+
+/// Render the templates of `cf` with the vars and env of `view`, the config as seen from the
+/// directory of `cf`, instead of those of the current directory.
+async fn render_as_seen_from(cf: &dyn ConfigFile, view: &Arc<Config>) -> Result<()> {
+    cf.set_template_view(&cf.config_root(), &view.vars, None);
+    cf.set_template_env(view.env_results().await?);
+    Ok(())
 }

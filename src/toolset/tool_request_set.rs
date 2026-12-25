@@ -7,10 +7,11 @@ use std::{
 
 use crate::args::{BackendArg, ProjectTools, ToolArg};
 use crate::backend::backend_type::BackendType;
-use crate::config::config_file::EffectiveToolRequests;
+use crate::config::config_file::{ConfigFile, EffectiveToolRequests};
 use crate::config::{Config, ConfigMap, Settings};
 use crate::env;
 use crate::env_diff::EnvMap;
+use crate::file::display_path;
 use crate::registry::REGISTRY;
 use crate::toolset::{ToolRequest, ToolSource, Toolset, tool_enabled_for_backend};
 use heck::{ToKebabCase, ToShoutySnakeCase};
@@ -153,6 +154,41 @@ impl FromIterator<(Arc<BackendArg>, Vec<ToolRequest>, ToolSource)> for ToolReque
 /// Configured candidates retained independently of the active runtime versions.
 pub(super) type RuntimeOptionCandidates = BTreeMap<Arc<BackendArg>, Vec<ToolRequest>>;
 
+/// Reads the tools of config files, the closest file first, without those whose entry does not
+/// render. Such a tool is left out altogether: a declaration further away is not what the
+/// project uses.
+#[derive(Debug, Default)]
+pub(super) struct RenderableTools {
+    left_out: BTreeSet<String>,
+}
+
+impl RenderableTools {
+    pub(super) fn requests_of(&mut self, cf: &dyn ConfigFile) -> ToolRequestSet {
+        let mut broken = vec![];
+        let mut trs = cf.to_tool_request_set().unwrap_or_else(|_| {
+            let mut trs = ToolRequestSet::default();
+            for short in cf.declared_tool_names() {
+                match cf.to_tool_request_set_of(std::slice::from_ref(&short)) {
+                    Ok(tool) => trs = merge(trs, tool),
+                    Err(err) => {
+                        debug!(
+                            "leaving out {short} of {}: {err:#}",
+                            display_path(cf.get_path())
+                        );
+                        broken.push(short);
+                    }
+                }
+            }
+            trs
+        });
+        trs.tools.retain(|ba, _| !self.left_out.contains(&ba.short));
+        trs.sources
+            .retain(|ba, _| !self.left_out.contains(&ba.short));
+        self.left_out.extend(broken);
+        trs
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ToolRequestSetBuilder {
     /// cli tool args
@@ -167,6 +203,7 @@ pub struct ToolRequestSetBuilder {
     skip_runtime_args: bool,
     skip_runtime_env: bool,
     project: Option<Arc<ProjectTools>>,
+    skip_unrenderable: bool,
 }
 
 impl ToolRequestSetBuilder {
@@ -220,6 +257,12 @@ impl ToolRequestSetBuilder {
     /// config files these are, instead of those of the directory mise runs in.
     pub(crate) fn for_project(mut self, project: Arc<ProjectTools>) -> Self {
         self.project = Some(project);
+        self
+    }
+
+    /// Leave out the tools whose entry in a config file does not render, instead of failing.
+    pub(crate) fn skipping_unrenderable(mut self) -> Self {
+        self.skip_unrenderable = true;
         self
     }
 
@@ -300,12 +343,16 @@ impl ToolRequestSetBuilder {
         // highest priority first, so only the requests that take effect count
         let mut effective = EffectiveToolRequests::default();
         let mut per_file = Vec::with_capacity(config_files.len());
+        let mut renderable = self.skip_unrenderable.then(RenderableTools::default);
         for cf in config_files.values() {
             if effective.is_full() {
                 effective.skip(cf.get_path());
                 continue;
             }
-            let mut cf_trs = cf.to_tool_request_set()?;
+            let mut cf_trs = match &mut renderable {
+                Some(renderable) => renderable.requests_of(cf.as_ref()),
+                None => cf.to_tool_request_set()?,
+            };
             effective.add(cf.get_path(), &mut cf_trs.tools, Vec::len);
             cf_trs.sources.retain(|ba, _| cf_trs.tools.contains_key(ba));
             per_file.push(cf_trs);

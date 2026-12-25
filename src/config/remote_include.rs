@@ -35,7 +35,8 @@ const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 /// `cf` with everything it includes merged in, or `cf` itself when it includes
 /// nothing. A fragment never becomes a config file of its own: it is part of
 /// the file that includes it, so trust, paths and the lockfile are that file's.
-pub(crate) async fn apply(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFile>> {
+/// `cwd` is the directory whose config `cf` is loaded for, `None` for the current one.
+pub async fn apply(cf: Arc<dyn ConfigFile>, cwd: Option<&Path>) -> Result<Arc<dyn ConfigFile>> {
     // Safe mode loads untrusted project config without a trust prompt, and
     // fetching a URL is not something such a config gets to do. Checked before
     // the references are rendered, since a template is code an untrusted
@@ -43,7 +44,7 @@ pub(crate) async fn apply(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFile>
     if Settings::safe_mode() && !is_global_config(cf.get_path()) {
         return Ok(cf);
     }
-    let references = cf.remote_includes()?;
+    let references = cf.remote_includes(cwd)?;
     if references.is_empty() {
         return Ok(cf);
     }
