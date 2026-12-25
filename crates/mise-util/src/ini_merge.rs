@@ -298,6 +298,84 @@ pub fn conflicts(a: &str, b: &str) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+/// Every section's keys with their last values, in order. The section of the
+/// keys before the first header is the empty string, which no header can name,
+/// and a key with no `=` or `:` has no value.
+pub(crate) fn values(
+    text: &str,
+    what: &str,
+) -> Result<IndexMap<String, IndexMap<String, Option<String>>>> {
+    Ok(parse(text, what)?
+        .effective()
+        .into_iter()
+        .map(|(name, keys)| {
+            let keys = keys
+                .into_iter()
+                .map(|(key, entry)| (key.to_string(), entry.value.clone()))
+                .collect();
+            (name.unwrap_or_default().to_string(), keys)
+        })
+        .collect())
+}
+
+/// Remove each `[section, key]` of `paths`, or a whole `[section]`, spelled as
+/// [`values`] spells them. Comments stay, and with them the header of the
+/// section they are in.
+pub(crate) fn remove(target: &str, paths: &[&[String]]) -> Result<String> {
+    let doc = parse(target, "target")?;
+    let is_comment = |i: usize| doc.lines[i].trim_start().starts_with(['#', ';']);
+    let is_blank = |i: usize| doc.lines[i].trim().is_empty();
+    let mut dropped = vec![false; doc.lines.len()];
+    let mut dropped_last = false;
+    for path in paths {
+        let Some((name, key)) = path.split_first() else {
+            continue;
+        };
+        for (at, section) in doc.sections.iter().enumerate() {
+            if section.name.as_deref().unwrap_or_default() != name {
+                continue;
+            }
+            for entry in &section.entries {
+                if key.first().is_some_and(|key| *key != entry.key) {
+                    continue;
+                }
+                for (i, line) in dropped
+                    .iter_mut()
+                    .enumerate()
+                    .take(entry.end)
+                    .skip(entry.start)
+                {
+                    *line |= i == entry.start || !is_comment(i);
+                }
+            }
+            let Some(header) = section.header.filter(|_| key.is_empty()) else {
+                continue;
+            };
+            let next = doc.sections.get(at + 1).and_then(|s| s.header);
+            let mut end = next.unwrap_or(doc.lines.len());
+            // comments right above the next header are about that section
+            while next.is_some() && is_comment(end - 1) {
+                end -= 1;
+            }
+            if (header + 1..end).all(|i| dropped[i] || is_blank(i)) {
+                dropped[header..end].fill(true);
+                dropped_last |= next.is_none();
+            }
+        }
+    }
+    let mut out: Vec<String> = doc
+        .lines
+        .iter()
+        .zip(&dropped)
+        .filter(|(_, dropped)| !**dropped)
+        .map(|(line, _)| line.clone())
+        .collect();
+    while dropped_last && out.last().is_some_and(|line| line.trim().is_empty()) {
+        out.pop();
+    }
+    Ok(join_lines(target, &out))
+}
+
 pub fn merge(target: &str, source: &str) -> Result<String> {
     let (t, s) = parse_pair(target, source)?;
     let len = t.lines.len();
@@ -362,6 +440,12 @@ pub fn merge(target: &str, source: &str) -> Result<String> {
             }
         }
     }
+    Ok(join_lines(target, &out))
+}
+
+/// `lines` as text with `target`'s line endings, byte order mark and final
+/// line break.
+fn join_lines(target: &str, lines: &[String]) -> String {
     let nl = if target.contains("\r\n") {
         "\r\n"
     } else {
@@ -372,11 +456,11 @@ pub fn merge(target: &str, source: &str) -> Result<String> {
     } else {
         ""
     };
-    let mut text = format!("{bom}{}", out.join(nl));
-    if target.is_empty() || target.ends_with('\n') {
+    let mut text = format!("{bom}{}", lines.join(nl));
+    if !lines.is_empty() && (target.is_empty() || target.ends_with('\n')) {
         text.push_str(nl);
     }
-    Ok(text)
+    text
 }
 
 /// The lines that set `existing`'s key to `entry`'s value: the target's own

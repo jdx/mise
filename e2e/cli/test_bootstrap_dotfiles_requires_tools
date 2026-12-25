@@ -269,6 +269,11 @@ variants = [{ default = true, target = "{{ config_root }}/.config/mise/conf.d/tw
 source = "source"
 mode = "copy"
 variants = [{ default = true, target = "~/.near-{{ vars.name }}" }]
+
+[dotfiles.indirect]
+source = "source"
+mode = "copy"
+variants = [{ default = true, target = "{% set v = vars %}~/.indirect-{{ v.name }}" }]
 TOML
 cat >two.toml <<TOML
 [dotfiles]
@@ -286,11 +291,12 @@ assert_contains "mise bootstrap --only dotfiles --prune-dotfiles --dry-run 2>&1"
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.dynamic" "dyn"
 assert "cat ~/.near-dynamic" "dyn"
+assert "cat ~/.indirect-dynamic" "dyn"
 assert "cat ~/.plain" "x"
 # any other path that does not render still fails the preview
 cat >>two.toml <<'TOML'
 
-[dotfiles.broken]
+[dotfiles."vars.name"]
 source = "source"
 mode = "copy"
 requires_tools = true

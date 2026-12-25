@@ -169,6 +169,9 @@ impl DotfilesApply {
             // that pass made would otherwise be copied back over
             files.retain(|req| !done.contains(&format!("{req:?}")));
         }
+        if !self.dry_run {
+            system::edits::forget_undeclared_keys(&config)?;
+        }
         if files.is_empty() && edits.is_empty() && !self.prune {
             // nothing was configured at all, not just nothing left after the
             // config pass

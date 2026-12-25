@@ -110,6 +110,9 @@ pub struct DotfileTableDecl {
     /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
     #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
     pub format: Option<String>,
+    /// merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay
+    #[serde(default)]
+    pub prune: bool,
     /// OS/profile variants: history streams for track mode, or optional destinations for deployment modes
     pub variants: Option<Vec<DotfileVariantDecl>>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, so a template, a fnox file or a copy can use files they create. A dependency that fails stops this entry and everything after it; a cycle or a name that is neither is an error. Not for edits or track modes
@@ -278,4 +281,7 @@ pub struct DotfileGroupEntryTableDecl {
     /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
     #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
     pub format: Option<String>,
+    /// merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay
+    #[serde(default)]
+    pub prune: bool,
 }

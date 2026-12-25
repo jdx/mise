@@ -21,7 +21,7 @@
 //! applied by an explicit command, never implicitly.
 
 use crate::host::ConfigFileView;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -470,7 +470,57 @@ pub(crate) fn path_vars(cf: &dyn ConfigFileView, path: &Path) -> PathVars {
 struct TemplateError {
     group: Option<String>,
     message: String,
+    path: Option<UnrenderedPath>,
 }
+
+/// Why a path template did not render, with what it takes to try again.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+struct UnrenderedPath {
+    message: String,
+    what: &'static str,
+    template: String,
+    origin: ResourceOrigin,
+    vars: PathVars,
+}
+
+impl UnrenderedPath {
+    /// Whether it failed because of a var that the dry run `config` is for left
+    /// out: with a value for each of those it renders, or fails on something else.
+    fn for_unresolved_var(&self, config: &Config) -> bool {
+        let unresolved = config.bootstrap_dry_run_unresolved_vars(&self.origin.config);
+        if unresolved.is_empty() {
+            return false;
+        }
+        let mut vars = unresolved
+            .iter()
+            .map(|name| (name.clone(), tera::Value::from("unresolved")))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(known) = self.vars.as_ref().and_then(|vars| vars.as_map()) {
+            vars.extend(
+                known
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone())),
+            );
+        }
+        let vars = Some(tera::Value::from_serializable(&vars));
+        let retried = if self.what == SOURCE {
+            render_source_template(&self.template, &self.origin, &vars)
+        } else {
+            render_target(self.what, &self.template, &self.origin, &vars)
+        };
+        // tera lists the fields there are, which the added values change
+        static AVAILABLE: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r" Available fields: .*").unwrap());
+        let cause = |message: &str| AVAILABLE.replace_all(message, "").into_owned();
+        retried.map_or_else(
+            |err| cause(&err.to_string()) != cause(&self.message),
+            |_| true,
+        )
+    }
+}
+
+const SOURCE: &str = "source";
 
 thread_local! {
     static TEMPLATE_ERRORS: std::cell::RefCell<Vec<TemplateError>> =
@@ -493,7 +543,12 @@ pub(crate) fn unknown_until_in_effect(target: &str) -> bool {
 
 /// Note that a path template of a `[dotfiles]` declaration, or of a group entry,
 /// did not render, so the commands that deploy it fail.
-fn record_entry_template_error(group: Option<&str>, target: &str, config: &Path, err: &str) {
+fn record_entry_template_error(
+    group: Option<&str>,
+    target: &str,
+    config: &Path,
+    err: &eyre::Report,
+) {
     let section = match group {
         Some(group) => format!("[dotfile_groups.{group}.entries]"),
         None => "[dotfiles]".to_string(),
@@ -501,6 +556,7 @@ fn record_entry_template_error(group: Option<&str>, target: &str, config: &Path,
     record_template_error(
         group,
         format!("{section}.\"{target}\" in {}: {err}", config.display_user()),
+        err,
     );
 }
 
@@ -587,7 +643,7 @@ pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<Fi
 /// Note a `source` or `target` template that did not render. The entry is
 /// skipped, which would let an inherited one deploy in its place, so
 /// [`check_template_errors`] fails the commands that act on dotfiles.
-pub(crate) fn record_template_error(group: Option<&str>, message: String) {
+pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &eyre::Report) {
     TEMPLATE_ERRORS.with_borrow_mut(|errors| {
         if !errors
             .iter()
@@ -596,6 +652,7 @@ pub(crate) fn record_template_error(group: Option<&str>, message: String) {
             errors.push(TemplateError {
                 group: group.map(str::to_string),
                 message,
+                path: err.downcast_ref::<UnrenderedPath>().cloned(),
             });
         }
     });
@@ -629,23 +686,6 @@ pub fn skips_unresolved(config: &Config) -> Result<bool> {
     Ok(SKIPPED_UNRESOLVED.get())
 }
 
-/// Matches a read of a var that the dry run `config` is for left out, in the
-/// template that every error of a path template quotes.
-fn unresolved_var_reads(config: &Config) -> Result<Option<Regex>> {
-    let names = config
-        .config_files()
-        .keys()
-        .flat_map(|path| config.bootstrap_dry_run_unresolved_vars(path))
-        .unique()
-        .map(|name| regex::escape(name))
-        .join("|");
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let read = format!(r#"\bvars\s*\??(?:\.\s*|\[\s*\\?["'`])(?:{names})(?:[^\w-]|$)"#);
-    Ok(Some(Regex::new(&read)?))
-}
-
 /// Fail on the path templates that did not render since
 /// [`reset_template_errors`], except those of groups this machine leaves out.
 pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
@@ -654,22 +694,24 @@ pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
         return Ok(());
     }
     let selection = crate::dotfile_groups::selection(&config.config_files());
-    let mut messages = errors
+    let messages = errors
         .into_iter()
         .filter(|error| {
             crate::dotfile_groups::group_selected(error.group.as_deref(), selection.as_deref())
         })
+        .filter(|error| {
+            let skip = SKIP_UNRESOLVED.get()
+                && error
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.for_unresolved_var(config));
+            if skip {
+                SKIPPED_UNRESOLVED.set(true);
+            }
+            !skip
+        })
         .map(|error| error.message)
         .collect_vec();
-    if SKIP_UNRESOLVED.get()
-        && let Some(reads) = unresolved_var_reads(config)?
-    {
-        let all = messages.len();
-        messages.retain(|message| !reads.is_match(message));
-        if messages.len() < all {
-            SKIPPED_UNRESOLVED.set(true);
-        }
-    }
     if !messages.is_empty() {
         bail!("{}", messages.join("\n"));
     }
@@ -695,16 +737,39 @@ pub(crate) fn render_source(
             "source {source:?} is a template, which `mise oci build` renders only with --include-global"
         );
     }
-    let rendered = render_path_template("source", source, origin, vars).and_then(|rendered| {
-        if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
-            bail!("source {source:?} is not a usable path (rendered {rendered:?})");
-        }
-        Ok(rendered)
-    });
-    match rendered {
+    match render_source_template(source, origin, vars) {
         Err(_) if KEEP_FAILED_SOURCES.get() => Ok(unrendered_source(source)),
-        rendered => rendered,
+        rendered => rendered.map_err(|err| unrendered(SOURCE, source, origin, vars, &err)),
     }
+}
+
+fn render_source_template(
+    source: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    let rendered = render_path_template(SOURCE, source, origin, vars)?;
+    if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
+        bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+    }
+    Ok(rendered)
+}
+
+fn unrendered(
+    what: &'static str,
+    template: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+    err: &eyre::Report,
+) -> eyre::Report {
+    UnrenderedPath {
+        message: err.to_string(),
+        what,
+        template: template.to_string(),
+        origin: origin.clone(),
+        vars: vars.clone(),
+    }
+    .into()
 }
 
 /// Render a path template named `what` in messages.
@@ -736,7 +801,9 @@ fn render_path_template(
 /// without `exec()` so a preview cannot run commands, then check the result is
 /// a destination.
 fn render_variant_target(target: &str, origin: &ResourceOrigin, vars: &PathVars) -> Result<String> {
-    render_target("variant target", target, origin, vars)
+    const WHAT: &str = "variant target";
+    render_target(WHAT, target, origin, vars)
+        .map_err(|err| unrendered(WHAT, target, origin, vars, &err))
 }
 
 /// Render a `[dotfile_groups]` table's `target` the way a variant's target
@@ -749,7 +816,9 @@ pub(crate) fn render_group_target(
     if !mise_util::tera::contains_template_syntax(target) {
         return Ok(target.to_string());
     }
-    render_target("target", target, origin, vars)
+    const WHAT: &str = "target";
+    render_target(WHAT, target, origin, vars)
+        .map_err(|err| unrendered(WHAT, target, origin, vars, &err))
 }
 
 /// Render a destination template named `what` in messages, and check the
@@ -1992,6 +2061,18 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
         record_invalid(target, config, "format is only valid with merge", local);
         return None;
     }
+    if value
+        .as_table()
+        .is_some_and(|t| t.contains_key("prune") && !is_edit_merge(t))
+    {
+        record_invalid(
+            target,
+            config,
+            "prune is only valid with merge = true",
+            local,
+        );
+        return None;
+    }
     let encryption_declared = value
         .as_table()
         .is_some_and(|table| table.contains_key("encrypt"));
@@ -2553,7 +2634,7 @@ fn merge_file_entry(
                             group.as_deref(),
                             &target_raw,
                             &origin.config,
-                            &err.to_string(),
+                            &err,
                         );
                     }
                     record_invalid(&target_raw, &origin.config, err.to_string(), local);
@@ -2908,12 +2989,7 @@ fn merge_file_entry(
                         return;
                     }
                     Err(err) => {
-                        record_entry_template_error(
-                            None,
-                            &target_raw,
-                            &origin.config,
-                            &err.to_string(),
-                        );
+                        record_entry_template_error(None, &target_raw, &origin.config, &err);
                         record_invalid(&target_raw, &origin.config, err.to_string(), local);
                         return;
                     }
@@ -10776,6 +10852,7 @@ variants = [{{ {field} = "linux" }}]"#
             path: path.into(),
             id: id.into(),
             op: EditOp::Merge {
+                prune: false,
                 source: BlockSource::Inline("a = 1".into()),
                 format: mise_util::structured_merge::Format::Toml,
                 template: false,

@@ -45,6 +45,7 @@ named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise b
 - `dotfile_groups.<name>.entries.<key>.comment` (`string`): comment prefix for edit marker lines; inferred from the file extension when omitted.
 - `dotfile_groups.<name>.entries.<key>.merge` (`boolean | string`): edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; "missing" sets only the keys the target has no value for; the format comes from the target's extension unless "format" names it. Choices: `true`, `"missing"`.
 - `dotfile_groups.<name>.entries.<key>.format` (`string`): merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file. Choices: `"json"`, `"jsonc"`, `"toml"`, `"yaml"`, `"ini"`.
+- `dotfile_groups.<name>.entries.<key>.prune` (`boolean`): merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay. Default: `false`.
 
 ## Examples
 

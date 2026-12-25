@@ -1335,7 +1335,13 @@ impl Bootstrap {
             )
             .early;
             // a prune removes the account's dotfiles that are no longer declared
-            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles && !cloned_into_copy {
+            // and an apply drops what mise recorded for merges that are gone
+            if files.is_empty()
+                && edits.is_empty()
+                && !self.prune_dotfiles
+                && !cloned_into_copy
+                && (self.dry_run || !as_user::has_merge_records(user))
+            {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
             } else {
                 account_waits = as_user::run_early_dotfiles(user, part_flags)?;
@@ -1997,6 +2003,9 @@ impl Bootstrap {
             let (files, edits) = waiting_entries(&config)?;
             files.is_empty() && edits.is_empty()
         };
+        if last && !self.dry_run {
+            system::edits::forget_undeclared_keys(&config)?;
+        }
         if self.prune_dotfiles && last && self.dry_run && system::files::skips_unresolved(&config)?
         {
             warn!(

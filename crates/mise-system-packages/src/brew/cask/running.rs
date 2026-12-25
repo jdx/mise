@@ -3,34 +3,32 @@ use super::*;
 /// Whether any process runs an executable inside `app`. Reads `ps -axo comm=`,
 /// which reports each executable path as launched, so helpers nested under
 /// `Contents/Frameworks` count. App extensions do not: see
-/// [`app_has_live_process`]. A failed listing reports not running.
+/// [`app_has_live_process`]. An installed app counts as running when the
+/// processes cannot be listed, since replacing a running app breaks it.
 #[cfg(target_os = "macos")]
 pub(super) fn app_is_running(app: &Path) -> bool {
     use std::process::{Command, Stdio};
 
-    match Command::new("ps")
+    let error = match Command::new("ps")
         .args(["-axo", "comm="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
     {
-        Ok(output) if output.status.success() => app_has_live_process(app, &output.stdout),
-        Ok(output) => {
-            debug!(
-                "brew-cask: process listing for {} exited with {}",
-                app.display(),
-                output.status
-            );
-            false
+        Ok(output) if output.status.success() => {
+            return app_has_live_process(app, &output.stdout);
         }
-        Err(err) => {
-            debug!(
-                "brew-cask: could not list processes for {}: {err:#}",
-                app.display()
-            );
-            false
-        }
+        Ok(output) => format!("ps exited with {}", output.status),
+        Err(err) => format!("{err:#}"),
+    };
+    let installed = app.try_exists().unwrap_or(true);
+    if installed {
+        warn!(
+            "brew-cask: could not list processes ({error}), so {} counts as running",
+            app.display()
+        );
     }
+    installed
 }
 
 #[cfg(not(target_os = "macos"))]

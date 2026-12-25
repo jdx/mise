@@ -318,6 +318,7 @@ fn expand_group(
                         "[dotfile_groups.{name}] in {}: {err}",
                         origin.config.display_user()
                     ),
+                    err,
                 );
             }
         })?,
@@ -349,12 +350,14 @@ fn expand_group(
     for (key, value) in group.entries {
         files::warn_unknown_entry_keys(&format!("[dotfile_groups.{name}.entries]"), &key, &value);
         let value = render_declared_source(value, origin, vars).map_err(|err| {
+            let err = &err;
             files::record_template_error(
                 Some(name),
                 format!(
                     "[dotfile_groups.{name}.entries].\"{key}\" in {}: {err}",
                     origin.config.display_user()
                 ),
+                err,
             );
             eyre::eyre!("entries.{key:?}: {err}")
         })?;

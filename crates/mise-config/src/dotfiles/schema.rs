@@ -26,6 +26,7 @@ pub(crate) fn entry_rules(schema: &mut Schema) {
         rule_12(),
         rule_13(),
         rule_15(),
+        rule_16(),
     ];
     schema.insert("allOf".into(), rules.into());
     // an encrypted entry is a whole file from a source, never inline content or an edit
@@ -288,7 +289,7 @@ fn rule_12() -> Value {
 }
 
 /// `requires_tools` delays writing an entry, and a track entry writes nothing.
-fn rule_15() -> Value {
+fn rule_16() -> Value {
     json!({
         "if": {"properties": {"mode": {"enum": ["track", "track-local"]}}, "required": ["mode"]},
         "then": {"properties": {"requires_tools": {"const": false}}}
@@ -314,6 +315,16 @@ fn rule_10() -> Value {
         "anyOf": [
             {"properties": {"format": false}},
             {"properties": {"merge": {"enum": [true, "missing"]}}, "required": ["merge"]}
+        ]
+    })
+}
+
+/// `prune` removes keys a merge enforced, which only `merge = true` does.
+fn rule_15() -> Value {
+    json!({
+        "anyOf": [
+            {"properties": {"prune": false}},
+            {"properties": {"merge": {"const": true}}, "required": ["merge"]}
         ]
     })
 }
