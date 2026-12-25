@@ -466,8 +466,8 @@ enum DotfilesStep {
     /// all but the ones that wait for `[tools]`
     BeforeTools,
     /// the ones with `requires_tools`, what waits with them, and any other that
-    /// is not among those the first step applied. An account's part does not
-    /// know them, as the first step was another process.
+    /// is not among those the first step applied. An account's part reads which
+    /// they are from a file, as the first step was another process.
     AfterTools(Option<DotfileEntries>),
 }
 
@@ -1724,12 +1724,14 @@ impl Bootstrap {
                     system::files::files_from_config(config)?,
                     system::edits::edits_from_config(config)?,
                 );
+                let (mut files, mut edits) = split.early;
                 // a dry run wrote nothing that could change the split
-                if self.dry_run {
-                    split.early
-                } else {
-                    (split.applied_early(), vec![])
+                if !self.dry_run {
+                    let applied = as_user::applied();
+                    files.retain(|req| applied(&format!("{req:?}")));
+                    edits.retain(|req| applied(&format!("{req:?}")));
                 }
+                (files, edits)
             }
         };
         let known = before
@@ -1904,14 +1906,24 @@ impl Bootstrap {
                 Ok(true)
             })?;
         }
+        let entries = (
+            [config_pass_files, files].concat(),
+            [config_edits, edits].concat(),
+        );
+        if !after_tools && !self.dry_run {
+            let (files, edits) = &entries;
+            as_user::record_applied(
+                files
+                    .iter()
+                    .map(|req| format!("{req:?}"))
+                    .chain(edits.iter().map(|req| format!("{req:?}"))),
+            )?;
+        }
         Ok(Some(AppliedDotfiles {
             config,
             dry_run_config_files,
             secrets: new_secrets,
-            entries: (
-                [config_pass_files, files].concat(),
-                [config_edits, edits].concat(),
-            ),
+            entries,
             prune_pending: self.prune_dotfiles && !last,
         }))
     }

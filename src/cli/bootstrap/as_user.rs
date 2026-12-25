@@ -2,12 +2,14 @@
 //! that account is and how mise starts as it are in
 //! `mise_system::bootstrap_user`; this module starts the part and runs it.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
 
 use super::{BootstrapPart, bootstrap_part_name};
+use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
 
 /// The exit code of a part that finished but left settings a person has to
@@ -23,6 +25,34 @@ const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
 /// Whether this mise applies the dotfiles that waited for the tools.
 pub(super) fn after_tools() -> bool {
     std::env::var_os(AFTER_TOOLS_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// The file in which the first dotfiles part of a root run names what it
+/// applied, for the second one, which is another process.
+const APPLIED_FILE_ENV: &str = "__MISE_BOOTSTRAP_APPLIED_DOTFILES";
+
+/// Records the `[dotfiles]` entries that this part applied.
+pub(super) fn record_applied(entries: impl Iterator<Item = String>) -> Result<()> {
+    let Some(path) = std::env::var_os(APPLIED_FILE_ENV) else {
+        return Ok(());
+    };
+    // hashes, as an entry can hold a secret
+    let names = entries
+        .map(|entry| hash::hash_sha256_to_str(&entry) + "\n")
+        .collect::<String>();
+    crate::file::write(Path::new(&path), names)
+}
+
+/// Tells which `[dotfiles]` entries the first part of this root run applied:
+/// none when there was no such part.
+pub(super) fn applied() -> impl Fn(&str) -> bool {
+    let names = std::env::var_os(APPLIED_FILE_ENV)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect::<HashSet<_>>();
+    move |entry| names.contains(&hash::hash_sha256_to_str(entry))
 }
 
 /// Apply one bootstrap part as this account, from a configuration on stdin
@@ -158,6 +188,7 @@ impl BootstrapAsUser {
         // added, such as a repository `[bootstrap.repos]` cloned into the
         // project, stays.
         let run_file = ceiling.join("run");
+        let applied_file = ceiling.join("applied-dotfiles");
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
         // A dry run previews from the staging copy: dotfiles linked into the
@@ -168,6 +199,10 @@ impl BootstrapAsUser {
             config.clone()
         };
         if !same_run && !self.dry_run {
+            // it is of another run
+            if applied_file.exists() {
+                std::fs::remove_file(&applied_file)?;
+            }
             let old = ceiling.join(".config-old");
             if old.exists() {
                 std::fs::remove_dir_all(&old)?;
@@ -199,6 +234,9 @@ impl BootstrapAsUser {
         let mut command = Command::new(std::env::current_exe()?);
         if self.after_tools {
             command.env(AFTER_TOOLS_ENV, "1");
+        }
+        if !self.dry_run {
+            command.env(APPLIED_FILE_ENV, &applied_file);
         }
         let status = command
             .args(["bootstrap", "--yes", "--only", &self.part])
