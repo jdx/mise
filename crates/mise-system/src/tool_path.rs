@@ -79,7 +79,7 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
 /// `PATH` from before mise was activated. Safe mode leaves the tools out.
 pub fn command(program: &str, path: &[PathBuf]) -> Option<Command> {
     if mise_settings::Settings::get().safe {
-        let path = without_shims(path);
+        let path = without_mise(path);
         let bin = file::which_spawnable_in(program, &path)?;
         return Some(with_path(Command::new(bin), &path, None));
     }
@@ -89,27 +89,34 @@ pub fn command(program: &str, path: &[PathBuf]) -> Option<Command> {
     Some(with_tools(Command::new(bin), &tools))
 }
 
-/// A command for `program` from the installed tools, or else one that the
-/// system looks up by name when it starts, on the current `PATH` and from the
-/// directory the command runs in. Safe mode leaves out the tools, also those
-/// that an activated shell has on `PATH`.
-pub(crate) fn command_by_name(program: &str) -> Command {
-    if mise_settings::Settings::get().safe {
-        return with_path(Command::new(program), &without_shims(&env::PATH), None);
-    }
-    let tools = crate::host::installed_tool_paths();
-    let bin = file::which_spawnable_in(program, &tools).unwrap_or_else(|| program.into());
-    with_tools(Command::new(bin), &tools)
+/// A command for `program` that runs in `dir`, from the installed tools, or
+/// else one that the system looks up by name when it starts, on the current
+/// `PATH`. Safe mode leaves out the tools, also those that an activated shell
+/// has on `PATH`, and is `None` when `program` is nowhere else.
+pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
+    let mut command = if mise_settings::Settings::get().safe {
+        let path: Vec<_> = env::PATH.iter().map(|entry| dir.join(entry)).collect();
+        let path = without_mise(&path);
+        // looked up here, as Windows goes on to the `PATH` of this process for
+        // a name that is not on the one the command gets
+        let bin = file::which_spawnable_in(program, &path)?;
+        with_path(Command::new(bin), &path, None)
+    } else {
+        let tools = crate::host::installed_tool_paths();
+        let bin = file::which_spawnable_in(program, &tools).unwrap_or_else(|| program.into());
+        with_tools(Command::new(bin), &tools)
+    };
+    command.current_dir(dir);
+    Some(command)
 }
 
 /// `path` for a command that handles secrets in safe mode. A project can still
 /// select tools then, and it must not choose what handles the operator's
-/// secrets, so neither the tools nor the shims that lead to them are on it.
-/// `path` is the one from before mise was activated.
-fn without_shims(path: &[PathBuf]) -> Vec<PathBuf> {
-    let shims = file::ShimsDirs::current();
+/// secrets, so the shims and command wrappers that lead to its tools are not on
+/// it. `path` is the one from before mise was activated, which has no tools.
+fn without_mise(path: &[PathBuf]) -> Vec<PathBuf> {
     path.iter()
-        .filter(|dir| !shims.contains(dir))
+        .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
         .cloned()
         .collect()
 }

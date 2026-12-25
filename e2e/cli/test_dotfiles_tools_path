@@ -106,14 +106,19 @@ TOML
 echo '{{ secret(name="global") }}' >~/global.tera
 printf '#!/bin/sh\necho "from-path $(command -v mytool || echo no tools)"\n' >mine/fnox
 chmod +x mine/fnox
+# the shims of another data directory lead to the project's tools too
+mkdir -p other/shims
+ln -s "$(command -v mise)" other/shims/fnox
 # an activated shell has the project's tools ahead of the rest of PATH
-for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"'; do
+for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"' 'PATH="$PWD/other/shims:$PATH"'; do
   # shellcheck disable=SC2016
   assert_succeed "PATH=\"$PWD/mine:\$PATH\"; $shell; MISE_SAFE=1 mise dot apply --yes ~/.global-npmrc ~/global-token"
   assert "cat ~/.global-npmrc" "from-path no tools"
   assert "cat ~/global-token" "from-path no tools"
   rm ~/.global-npmrc ~/global-token
 done
+# with no other fnox, there is none
+assert_fail 'eval "$(mise hook-env -s bash)"; MISE_SAFE=1 mise dot apply --yes ~/global-token' "fnox is not installed or not on PATH"
 assert_succeed "PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
 assert "cat ~/.global-npmrc" "stored by from-tools"
 rm ~/.config/mise/config.toml
