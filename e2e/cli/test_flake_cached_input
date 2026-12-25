@@ -59,7 +59,7 @@ archive=${archives[0]}
 # The saved evaluation would answer without reading the input.
 rm -r "$MISE_CACHE_DIR/nix-evaluations"
 printf 'corrupt' >>"$archive"
-assert_fail_contains "mise nix eval path:." "SHA-256 mismatch"
+assert_fail_contains "mise nix eval path:." "the cached copy is damaged"
 mv "$archive" ../bad-input
 assert_fail_contains "mise nix eval path:." "missing locked flake input in offline mode"
 assert_succeed "cmp ../pins flake.lock"

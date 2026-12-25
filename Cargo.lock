@@ -6282,9 +6282,9 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jdix-brew"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d13898a1ba6ac2d81e8308a8f0ecf3877eb5d35e29daecddd249511448afd6ee"
+checksum = "9e3b4108e6c1a502bdcb24b41ad5b88c610c5639251b77d0c24baaac3eadfc91"
 dependencies = [
  "flate2",
  "hex",
@@ -6300,9 +6300,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-conda"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffb8cf311c441eb6c3058787504a78f4182dee1018b86aca436bfc68a96736be"
+checksum = "47258331e36031e7a3c9760474c4784e3e7f8d14552e5c206e5632d640f4488b"
 dependencies = [
  "bzip2",
  "hex",
@@ -6321,9 +6321,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6dc0eaf9e5b422261c522adfd842fa12d845a5971dc2f83125cb70fb3965c58"
+checksum = "def9d302964dec7741c62fa43f683a9703b8d632e7cd44446c9127e17e32e1d1"
 dependencies = [
  "http",
  "rustix 1.1.6",
@@ -6332,18 +6332,18 @@ dependencies = [
 
 [[package]]
 name = "jdix-env"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0af30f873288c129ca788088950af209c2ae66627c2ba502fae38f8274b2e5bb"
+checksum = "0604f6e8cb527dbd73349bcc0dd86daed9fdedf8e2361018d9eabf9665d7a209"
 dependencies = [
  "jdix-core",
 ]
 
 [[package]]
 name = "jdix-index"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f1b8d6a841082799e97e7f177bf089727c7ffffb09e8cfa38dc06d26d43a785"
+checksum = "953db4e7c23bb3dd67bf86d90c4cf634fb2dc28401fe46d91640b85819c18595"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6356,9 +6356,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c0190abd3cd6f733b13dba3a2932e2081697d650bd591d3eca7aef57b6cb197"
+checksum = "97d6377179b9ad23d54c42255560dd8d302de7ca6770663eddd7f0ac181a95cd"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-brew",
@@ -6378,9 +6378,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-build"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a4ddb8ebf3c67a6c62824e831a40ce333b53d10f8a741d438a3d3909afc8a14"
+checksum = "5a41f031604aea7ca38100db461c3bce0c7e542ea03241f48aa8c4bf6c6e892b"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6409,9 +6409,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38d06aee8da6ba6766e6b72232e47b718725a715b0803aeb53e953cc27f0b04e"
+checksum = "debdb84d28f2a01680196c669f55a89db42b6df2efbc779983c33f3fbd5e853d"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6427,9 +6427,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-runtime"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fdde82009f1580cc002c6872db7b297e5ac02b660df573d3e2291103ded3eed"
+checksum = "9bc382cb4970ba51400f718298b79ba0db3302e4755f5da9947a09a4f5545977"
 dependencies = [
  "agent-bridle-fdguard",
  "lzma-rust2 0.26.1",
@@ -6442,9 +6442,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e14613167b6cdccbf7893cd135b8962b858f220cee3def68ab7c28beb0913889"
+checksum = "38c8978b58c4fea3775c6d68e7294f8e9825a420ad21f9375ea8c9eb916d511c"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -6462,9 +6462,9 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb8ac12bf6e955fbf453e2d7662d149f39365f4de3c19981cd66d8ae2a47a31"
+checksum = "c779ca062b7b4901640a6b1fe70da8b730928f63c6ace7a9a61ce24ba3789290"
 dependencies = [
  "base64 0.23.1",
  "bzip2",
