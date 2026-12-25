@@ -259,3 +259,9 @@ assert_succeed "mise dot add --no-apply ~/part/sub"
 assert_link home/sub/alias tool
 assert_link home/other sub/tool
 assert "cat home/sub/extra" "more"
+# a link changed at the target is captured as that link
+rm "$HOME/part/sub/alias"
+ln -s extra "$HOME/part/sub/alias"
+assert_succeed "mise dot add --no-apply ~/part/sub"
+assert_link home/sub/alias extra
+assert "cat home/sub/tool" "hi"

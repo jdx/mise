@@ -1330,6 +1330,10 @@ fn add_source_files(
     let files = crate::system::files::directory_source_files(req)?;
     let placed = files
         .iter()
+        // a FIFO or socket is skipped below
+        .filter(|(source, _)| {
+            source.is_symlink() || std::fs::metadata(source).is_ok_and(|meta| meta.is_file())
+        })
         .map(|(source, deployed)| (deployed.as_path(), source.as_path()))
         .collect::<HashMap<_, _>>();
     for (source, deployed) in &files {
@@ -2435,6 +2439,17 @@ mod tests {
             for name in ["back\\slash", "dot-roundabout", "dot-detour", "dot-slashed"] {
                 std::fs::remove_file(source.join(name))?;
             }
+            // nor a directory that holds only what the layer skips
+            nix::unistd::mkfifo(
+                &source.join("empty/pipe"),
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+            )?;
+            symlink("empty/../dot-bashrc", source.join("dot-piped"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.files["root/.piped"].0, b"dotted");
+            std::fs::remove_dir_all(source.join("empty"))?;
+            std::fs::remove_file(source.join("dot-piped"))?;
             for link in [
                 "dot-app",
                 "dot-dangling",

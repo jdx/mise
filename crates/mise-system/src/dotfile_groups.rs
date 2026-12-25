@@ -1214,13 +1214,14 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
 /// After an apply, record what each group among `requests` now has on disk.
 /// Paths under an applied entry's target are replaced by what it deployed
 /// this time; the rest of the record (other entries of a partially applied
-/// group) is kept. An entry outside a group records only the links it made.
+/// group) is kept. The links a directory copy made are recorded for every entry.
 pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequest>) {
     let mut by_group: IndexMap<&str, Vec<&FileRequest>> = IndexMap::new();
     for req in requests {
         if let Some(group) = &req.group {
             by_group.entry(group).or_default().push(req);
-        } else if let Err(err) = crate::copied_links::record(req) {
+        }
+        if let Err(err) = crate::copied_links::record(req) {
             warn!("files: {err:#}");
         }
     }

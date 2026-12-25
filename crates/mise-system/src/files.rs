@@ -3874,7 +3874,7 @@ fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
     for (source, target) in walk_source_files(req)? {
         let rel = target.strip_prefix(&req.target).unwrap_or(&target);
         if let CopyKind::Link(text) = copy_kind(req, &source)? {
-            if link_holds(&target, &text) {
+            if link_in_place(&target, &text) {
                 continue;
             }
             return Ok(FileState::Differs(format!("{} differs", rel.display())));
@@ -5682,6 +5682,13 @@ pub fn link_holds(target: &Path, text: &Path) -> bool {
     std::fs::read_link(target).is_ok_and(|dest| dest == text)
 }
 
+/// [`link_holds`], and apply would leave the link alone. On Windows a link made
+/// before the directory it leads to is a link to a file, which apply makes again
+/// once the directory is there.
+fn link_in_place(target: &Path, text: &Path) -> bool {
+    link_holds(target, text) && !file::symlink_needs_retype(target)
+}
+
 /// Links an earlier apply recreated where `req` now needs a directory, for
 /// `req` itself or for an entry or group whose place it took. A file placed
 /// below one would be written through it, into wherever it points, so apply
@@ -6317,7 +6324,7 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
             continue;
         }
         let link_text = match copy_kind(req, &src)? {
-            CopyKind::Link(text) if link_holds(&tgt, &text) => continue,
+            CopyKind::Link(text) if link_in_place(&tgt, &text) => continue,
             CopyKind::Link(text) => Some(text),
             CopyKind::Content => None,
         };
@@ -7524,7 +7531,6 @@ pub fn execute_unapply(
             remove_target_state(plan.req)?;
         }
         journal::commit_changes(pending);
-        crate::copied_links::forget(&plan.paths);
     }
     // once every target is gone, so siblings no longer hold their parents
     prune_created_dirs(&removals, &claimed, &dirs::TILDE_HOME, false);
@@ -8415,11 +8421,15 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
 
 /// How `target` differs from the symlink to `text` a directory copy puts there.
 fn print_copied_link_diff(text: &Path, target: &Path) -> Result<()> {
+    if link_in_place(target, text) {
+        return Ok(());
+    }
+    let target_name = target.display_user();
     if link_holds(target, text) {
+        miseprintln!("  link kind differs: {target_name} (file or directory link)");
         return Ok(());
     }
     let text = printable(&text.display_user());
-    let target_name = target.display_user();
     match std::fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let current = std::fs::read_link(target)?;

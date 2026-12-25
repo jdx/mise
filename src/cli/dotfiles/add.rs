@@ -865,12 +865,16 @@ fn source_links_to_keep(
     }
     let mut links = vec![];
     for (link, deployed) in system::files::directory_source_files(req)? {
-        // a link at the target is captured as a link
-        if link.starts_with(source)
-            && link.is_symlink()
-            && std::fs::symlink_metadata(&deployed).is_ok_and(|meta| !meta.file_type().is_symlink())
-            && !replaces_link(&link, &deployed, force)?
-        {
+        if !link.starts_with(source) || !link.is_symlink() {
+            continue;
+        }
+        let keep = match std::fs::symlink_metadata(&deployed) {
+            // another link at the target is captured as that link
+            Ok(meta) if meta.file_type().is_symlink() => deploys_link_as(req, &link, &deployed)?,
+            Ok(_) => !replaces_link(&link, &deployed, force)?,
+            Err(_) => false,
+        };
+        if keep {
             let text = std::fs::read_link(&link)?;
             links.push((link, text));
         }
@@ -1093,7 +1097,7 @@ fn restore_paths(backups: &[(PathBuf, PathBackup)]) -> Result<()> {
                     if let Some(parent) = path.parent() {
                         file::create_dir_all(parent)?;
                     }
-                    file::make_symlink(target, path)?;
+                    file::restore_symlink(target, path)?;
                 }
             }
             Ok(())
@@ -1109,7 +1113,9 @@ fn restore_paths(backups: &[(PathBuf, PathBackup)]) -> Result<()> {
 }
 
 fn remove_path(path: &std::path::Path) -> Result<()> {
-    if path.is_symlink() || path.is_file() {
+    if file::is_symlink_or_junction(path) {
+        file::remove_symlink_or_junction(path)?;
+    } else if path.is_file() {
         file::remove_file(path)?;
     } else if path.is_dir() {
         file::remove_all(path)?;

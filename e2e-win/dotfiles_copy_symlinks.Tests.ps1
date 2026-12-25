@@ -74,6 +74,49 @@ Describe 'dotfiles-copy-symlinks' {
         $output | Should -Match 'dotfiles.windows_symlinks'
     }
 
+    It 'captures a directory with its links as they are' {
+        if (-not (New-Case 'capture' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        Set-Content -LiteralPath 'target\extra' -Value 'more'
+        $target = (Join-Path (Get-Location) 'target') -replace '\\', '/'
+        mise dot add --no-apply $target
+        $LASTEXITCODE | Should -Be 0
+        Get-Content -LiteralPath 'source\extra' | Should -Be 'more'
+        (Get-Item -LiteralPath 'source\alias').LinkType | Should -Be 'SymbolicLink'
+        (Get-Item -LiteralPath 'source\alias').Target | Should -Be 'tool'
+        Get-Content -LiteralPath 'source\alias' | Should -Be 'hi'
+        (Get-Item -LiteralPath 'source\link').LinkType | Should -Be 'SymbolicLink'
+        (Get-Item -LiteralPath 'source\link').Target | Should -Be 'real'
+        [System.IO.File]::GetAttributes((Join-Path (Get-Location) 'source\link')) -band [System.IO.FileAttributes]::Directory |
+            Should -Be ([System.IO.FileAttributes]::Directory)
+    }
+
+    It 'gives a link its kind once the directory it leads to appears' {
+        if (-not (New-Case 'later' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink source\early later 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        mise dot status --missing
+        $LASTEXITCODE | Should -Be 0
+        New-Item -ItemType Directory -Path 'target\later' | Out-Null
+        mise dot status --missing
+        $LASTEXITCODE | Should -Not -Be 0
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        [System.IO.File]::GetAttributes((Join-Path (Get-Location) 'target\early')) -band [System.IO.FileAttributes]::Directory |
+            Should -Be ([System.IO.FileAttributes]::Directory)
+        mise dot status --missing
+        $LASTEXITCODE | Should -Be 0
+    }
+
     It 'puts a directory in place of a recreated link for an entry beneath it' {
         if (-not (New-Case 'beneath' 'true')) {
             Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'

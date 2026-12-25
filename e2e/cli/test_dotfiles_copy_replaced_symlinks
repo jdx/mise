@@ -173,13 +173,30 @@ assert_not_contains "mise dot status | grep orphaned || true" "~/ungrouped/"
 assert_succeed "mise dot apply --prune --yes"
 assert_link "$HOME/ungrouped/left" real
 assert "cat ~/ungrouped/link/S.md" "link"
-# unapply drops the links it removes from the record
-ln -s real tree/late
-assert_succeed "mise dot apply --yes"
-assert_succeed "grep -q ungrouped/late '$links'"
 assert_succeed "mise dot unapply --yes ~/ungrouped"
-assert_fail "test -L ~/ungrouped/late"
-assert_fail "grep -q ungrouped/late '$links'"
+assert_fail "test -e ~/ungrouped/link/S.md"
+# a group whose own record cannot be written still knows its links
+mkdir -p tree2/real "$MISE_STATE_DIR/dotfiles/groups/unsaved.toml"
+ln -s "$PWD/../outside/made" tree2/link
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.unsaved]
+root = "tree2"
+target = "~/unsaved"
+mode = "copy"
+EOF2
+assert "mise dot apply --yes 2>/dev/null"
+assert_link "$HOME/unsaved/link" "$PWD/../outside/made"
+rm tree2/link
+mkdir tree2/link
+echo new >tree2/link/S.md
+assert "mise dot apply --yes 2>/dev/null"
+assert_fail "test -L ~/unsaved/link"
+assert "cat ~/unsaved/link/S.md" "new"
+assert "cat ../outside/made/S.md" "outside"
+rmdir "$MISE_STATE_DIR/dotfiles/groups/unsaved.toml"
 cd ..
 
 # undo and rollback bring back what a recreated link took the place of
@@ -269,5 +286,21 @@ EOF2
   assert_succeed "mise dot apply --yes"
   assert_fail "test -L ~/plain/link"
   assert "cat ~/plain/link/S.md" "two"
+  assert "cat ~/plain/real/S.md" "one"
+  # also for a link that undo brings back after an unapply removed it
+  rm -r home/link "$HOME/plain/link"
+  ln -s real home/link
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/plain/link" real
+  assert_succeed "mise dot unapply --yes ~/plain"
+  assert_fail "test -L ~/plain/link"
+  assert_succeed "mise dot undo --yes"
+  assert_link "$HOME/plain/link" real
+  rm home/link
+  mkdir home/link
+  echo three >home/link/S.md
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/plain/link"
+  assert "cat ~/plain/link/S.md" "three"
   assert "cat ~/plain/real/S.md" "one"
 fi

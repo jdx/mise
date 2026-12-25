@@ -634,7 +634,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
             directory_permissions.push((dest, fs::symlink_metadata(entry.path())?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
-            make_symlink(&fs::read_link(entry.path())?, &dest)?;
+            copy_link(entry.path(), &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
             if dest_is_link {
@@ -651,6 +651,38 @@ fn copy_dir_all_preserve_symlinks_skipping(
     for (path, permissions) in directory_permissions.into_iter().rev() {
         fs::set_permissions(path, permissions)?;
     }
+    Ok(())
+}
+
+/// Copies one link of a tree copy.
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    make_symlink(&fs::read_link(from)?, to)?;
+    Ok(())
+}
+
+/// Copies one link of a tree copy, as the kind of link it is. [`make_symlink`] makes a junction,
+/// which leads to no file and holds no relative path, so it is left for junctions and for where
+/// Windows does not permit symlinks.
+#[cfg(windows)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+
+    let target = fs::read_link(from)?;
+    if junction::get_target(from).is_err() {
+        if is_symlink_or_junction(to) {
+            remove_symlink_or_junction(to)?;
+        }
+        let made = if fs::symlink_metadata(from)?.file_type().is_symlink_dir() {
+            symlink_dir(&target, to)
+        } else {
+            symlink_file(&target, to)
+        };
+        if made.is_ok() {
+            return Ok(());
+        }
+    }
+    make_symlink(&target, to)?;
     Ok(())
 }
 
