@@ -116,10 +116,28 @@ pub fn is_suspended() -> bool {
     SUSPENDED.load(Ordering::SeqCst) > 0
 }
 
+/// While held, [`offline`] is true, and lookups answer as they do for `MISE_OFFLINE`: from an
+/// expired cache, or with a guess. For a step that must not wait on the network in a command
+/// that otherwise may use it.
+pub struct HeldOffline(());
+
+static HELD_OFFLINE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn hold_offline() -> HeldOffline {
+    HELD_OFFLINE.fetch_add(1, Ordering::SeqCst);
+    HeldOffline(())
+}
+
+impl Drop for HeldOffline {
+    fn drop(&mut self) {
+        HELD_OFFLINE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Returns true if offline mode is enabled via setting or CLI flag/env var, or while
-/// the network is [`suspend`]ed.
+/// the network is [`suspend`]ed or [held offline](hold_offline).
 pub fn offline(settings: &Settings) -> bool {
-    offline_configured(settings) || is_suspended()
+    offline_configured(settings) || is_suspended() || HELD_OFFLINE.load(Ordering::SeqCst) > 0
 }
 
 fn offline_configured(settings: &Settings) -> bool {

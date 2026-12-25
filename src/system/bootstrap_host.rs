@@ -214,6 +214,8 @@ fn installed_tool_paths() -> Vec<PathBuf> {
     if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
         return vec![];
     }
+    // `ResolveOptions::offline` does not reach the aliases a backend looks up, such as `lts`
+    let _offline = mise_util::network::hold_offline();
     let paths = tokio::task::block_in_place(|| {
         runtime.block_on(Box::pin(async {
             let mut toolset = match config.get_tool_request_set().await {

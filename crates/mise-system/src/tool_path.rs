@@ -75,12 +75,21 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
 }
 
 /// A command for `program` from the installed tools, or else from `PATH`, which
-/// can hold mise's shims. The command gets the tools on its `PATH` too.
-pub fn command(program: &str) -> Option<std::process::Command> {
+/// can hold mise's shims. The command gets the tools on its `PATH` too. `dir`
+/// is the directory it will run in, if not the current one: a relative
+/// directory on `PATH` starts there.
+pub fn command(program: &str, dir: Option<&Path>) -> Option<std::process::Command> {
     let tools = crate::host::installed_tool_paths();
+    let on_path = |path: &[PathBuf]| match dir {
+        Some(dir) => {
+            let path = path.iter().map(|entry| dir.join(entry)).collect::<Vec<_>>();
+            file::which_spawnable_in(program, &path)
+        }
+        None => file::which_spawnable_in(program, path),
+    };
     let bin = file::which_spawnable_in(program, &tools)
-        .or_else(|| file::which_spawnable(program))
-        .or_else(|| file::which_spawnable_in(program, &env::PATH_NON_PRISTINE))?;
+        .or_else(|| on_path(&env::PATH))
+        .or_else(|| on_path(&env::PATH_NON_PRISTINE))?;
     let mut command = std::process::Command::new(bin);
     let live = env::var(&*PATH_KEY).ok();
     command.env(&*PATH_KEY, prepend(&tools, live.as_deref()));

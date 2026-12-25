@@ -90,3 +90,30 @@ assert "cat ~/.npmrc" "stored by from-tools"
 assert "cat ~/token" "secret-TOKEN"
 assert_succeed "mise dot edit ~/.npmrc"
 assert "cat ~/edited" "edited $HOME/.npmrc"
+
+# a fnox that is not in [tools] can be on a relative PATH entry, which starts at
+# the directory of the config
+rm ~/token
+cat >mise.toml <<'TOML'
+[bootstrap.secrets.token]
+env = "DOTFILE_TOKEN"
+fnox = "TOKEN"
+
+[dotfiles]
+"~/token" = { source = "secret.tera", mode = "template" }
+TOML
+mkdir -p subdir
+assert_succeed 'cd subdir && PATH="dist/fnox/bin:$PATH" mise dot apply --yes'
+assert "cat ~/token" "secret-TOKEN"
+
+# finding the tools never uses the network, not even for what `lts` means
+cat >mise.toml <<'TOML'
+[tools]
+dotnet = "lts"
+
+[dotfiles]
+"~/echoed" = { source = "echo.tera", mode = "template" }
+TOML
+echo '{{ exec(command="echo hi") }}' >echo.tera
+assert_not_contains "MISE_TRACE=1 mise dot apply --yes 2>&1" "releases-index.json"
+assert "cat ~/echoed" "hi"
