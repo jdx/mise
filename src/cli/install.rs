@@ -333,7 +333,7 @@ impl Install {
         };
         crate::install_tree::report();
         if !self.skip_packages_hint {
-            self.hint_missing_system_packages().await;
+            Self::hint_missing_system_packages().await;
         }
         Ok(())
     }
@@ -354,7 +354,7 @@ impl Install {
 
     /// one-time hint when `[bootstrap.packages]` entries are missing — mise
     /// never installs system packages implicitly
-    async fn hint_missing_system_packages(&self) {
+    pub(crate) async fn hint_missing_system_packages() {
         // the status queries spawn package-manager processes; skip them
         // entirely once the hint has been shown (or is disabled)
         if !crate::hint::hint_would_display("system_packages_missing") {

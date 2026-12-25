@@ -1571,10 +1571,14 @@ impl Bootstrap {
                 .await?;
             if let Some(user) = &as_user {
                 as_user::run_part(user, BootstrapPart::Tools, part_flags)?;
+                // The account's part never hints: root installs the packages.
+                if skip.contains(&BootstrapPart::Packages) {
+                    Install::hint_missing_system_packages().await;
+                }
             } else {
                 info!("bootstrap: tools");
-                // The packages part runs below, or in the root bootstrap this
-                // part runs for. Without it the hint is still useful.
+                // Packages are installed below, or by the root bootstrap this
+                // part runs for, which hints itself when it skips them.
                 let packages_follow = !skip.contains(&BootstrapPart::Packages) || in_user_part;
                 Install::new_bare(self.dry_run, self.yes)
                     .skip_packages_hint(packages_follow)
