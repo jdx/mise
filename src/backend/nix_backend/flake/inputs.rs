@@ -1,7 +1,8 @@
 use super::super::install;
 use super::cache::Cache;
-use eyre::Result;
-use jdix_nix_build::{FetchedSources, LocalFlake, Request};
+use eyre::{Result, WrapErr};
+use jdix_nix_build::{FetchedSources, FlakeClosure, LocalFlake, Request};
+use jdix_store::{derivation::FixedHash, identity};
 use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
@@ -16,6 +17,76 @@ pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<F
 
 pub(super) fn fetch(project: &LocalFlake, cache: &Cache, offline: bool) -> Result<FetchedSources> {
     Ok(project.fetch_with(cache, transport(offline))?)
+}
+
+/// The locked inputs to plan a local build of `closure` with, if it uses the
+/// whole tree of one, as `${input}/file` does. The signed cache rarely has such
+/// a tree. Other builds need no inputs, and a saved evaluation did not read
+/// them, so nothing is loaded for those.
+pub(super) fn for_plan(
+    project: &LocalFlake,
+    cache: &Cache,
+    closure: &FlakeClosure,
+    offline: bool,
+) -> Result<Option<FetchedSources>> {
+    if !uses_input(project.lock(), closure)? {
+        return Ok(None);
+    }
+    fetch(project, cache, offline)
+        .map(Some)
+        .wrap_err("verifying locked flake inputs for a local build")
+}
+
+/// Restore a recorded build with the inputs from [for_plan]. An earlier build
+/// may have taken an input's tree from the signed cache and kept it, and then
+/// restoring needs no inputs. So failing to load them matters only if restoring
+/// without them fails too. That never reads what failed to load, and checks the
+/// recorded build as always.
+pub(super) fn restore<T>(
+    inputs: Result<Option<FetchedSources>>,
+    restore: impl FnOnce(Option<&FetchedSources>) -> Result<T>,
+) -> Result<T> {
+    match inputs {
+        Ok(inputs) => restore(inputs.as_ref()),
+        Err(failed) => {
+            debug!("restoring a local Nix build without its flake inputs: {failed:#}");
+            restore(None).map_err(|err| {
+                debug!("could not restore it without them: {err:#}");
+                failed
+            })
+        }
+    }
+}
+
+/// Whether a source of `closure` is the tree of an input in `lock`. The path
+/// of a source follows from its name and the hash of its contents.
+fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
+    let lock: serde_json::Value = serde_json::from_str(lock)?;
+    let hashes: Vec<[u8; 32]> = lock["nodes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|nodes| nodes.values())
+        .filter_map(|node| node["locked"]["narHash"].as_str())
+        .filter_map(|hash| FixedHash::parse_sha256(hash, None, Some("recursive")).ok())
+        .filter_map(|hash| match hash {
+            FixedHash::Nar(digest) => Some(digest),
+            _ => None,
+        })
+        .collect();
+    Ok(closure
+        .sources
+        .iter()
+        // Evaluation already supplies these.
+        .filter(|path| !closure.generated_sources.contains_key(*path))
+        .filter_map(|path| {
+            let (_, name) = path.strip_prefix("/nix/store/")?.split_once('-')?;
+            Some((path, name))
+        })
+        .any(|(path, name)| {
+            hashes
+                .iter()
+                .any(|hash| identity::nar(name, *hash, &[]).is_ok_and(|input| input == *path))
+        }))
 }
 
 fn transport(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
@@ -157,6 +228,92 @@ fn github_archive(url: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_loads_the_locked_inputs_only_for_an_input_tree() -> Result<()> {
+        use jdix_nix_build::{Installable, SourceCache};
+        use jdix_store::source::{nar_from_files, nar_hash};
+        let nar = nar_from_files([("value", b"42".as_slice(), false)])?;
+        let hash = nar_hash(&nar);
+        let project = tempfile::tempdir()?;
+        std::fs::write(
+            project.path().join("flake.nix"),
+            r#"{
+              inputs.data = { url = "github:example/data"; flake = false; };
+              outputs = { self, data }: {
+                packages.x86_64-linux = builtins.mapAttrs (name: value: derivation {
+                  inherit name value;
+                  system = "x86_64-linux";
+                  builder = "/never-built";
+                }) {
+                  tree = "${data}/value";
+                  renamed = builtins.path { path = data; name = "renamed"; };
+                  text = builtins.readFile "${data}/value";
+                  own = "${self}/flake.nix";
+                };
+              };
+            }"#,
+        )?;
+        let source = serde_json::json!({"type": "github", "owner": "example", "repo": "data"});
+        let mut locked = source.clone();
+        locked["rev"] = "a".repeat(40).into();
+        locked["lastModified"] = 1_000_000_000.into();
+        locked["narHash"] = hash.as_str().into();
+        std::fs::write(
+            project.path().join("flake.lock"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 7,
+                "root": "root",
+                "nodes": {
+                    "root": {"inputs": {"data": "data"}},
+                    "data": {"original": source, "locked": locked, "flake": false},
+                },
+            }))?,
+        )?;
+        let snapshot = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        cache.store(&hash, &nar)?;
+        let empty = Cache::new(dir.path().join("empty"))?;
+        let inputs = fetch(&snapshot, &cache, true)?;
+        for (name, used) in [
+            ("tree", true),
+            // Evaluation exports this copy itself.
+            ("renamed", false),
+            ("text", false),
+            ("own", false),
+        ] {
+            let resolved = snapshot.resolve_installable(
+                &inputs,
+                "x86_64-linux",
+                Installable::Package(name),
+            )?;
+            let closure = &resolved.closure;
+            let planned = for_plan(&snapshot, &cache, closure, true)?;
+            assert_eq!(planned.is_some(), used, "{name}");
+            // Without the input, only a build that uses it fails.
+            assert_eq!(
+                for_plan(&snapshot, &empty, closure, true).is_err(),
+                used,
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_input_matters_only_if_restoring_without_it_fails() {
+        let missing = || Err(eyre::eyre!("missing input"));
+        let restored = restore(missing(), |inputs| {
+            assert!(inputs.is_none());
+            Ok(42)
+        });
+        assert_eq!(restored.unwrap(), 42);
+        let failed = restore::<()>(missing(), |_| Err(eyre::eyre!("changed receipt")));
+        assert_eq!(failed.unwrap_err().to_string(), "missing input");
+        let failed = restore::<()>(Ok(None), |_| Err(eyre::eyre!("changed receipt")));
+        assert_eq!(failed.unwrap_err().to_string(), "changed receipt");
+    }
 
     #[test]
     fn locked_channel_archives_use_only_release_paths() {

@@ -1,11 +1,13 @@
 use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
+use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
-    BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
+    BuildDirs, FetchedSources, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
+    check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -20,10 +22,10 @@ pub(super) struct Prepared<'a> {
 
 impl Local<'_> {
     /// The planning options this build was approved with: the flake's
-    /// locked fetches, plus Go module approvals or, without them, shallow
-    /// Git trees.
-    fn plan_options(&self) -> PlanOptions<'_> {
-        let options = super::super::runtime::plan_options(self.fetched);
+    /// locked fetches and `inputs`, plus Go module approvals or, without them,
+    /// shallow Git trees.
+    fn plan_options<'a>(&'a self, inputs: Option<&'a FetchedSources>) -> PlanOptions<'a> {
+        let options = super::super::runtime::plan_options(self.fetched, inputs);
         match (self.go, self.trees) {
             (Some(go), _) => options.with_public_go_proxy(&go.policy),
             (None, Some(trees)) => options.with_shallow_git(trees),
@@ -244,24 +246,28 @@ impl Local<'_> {
             resolved,
             name,
             #[cfg(target_os = "linux")]
-            mut vendor,
+            vendor,
         } = selection;
         let closure = &resolved.closure;
 
+        let inputs = || inputs::for_plan(self.snapshot, self.cache, closure, offline);
         if let Some((receipt, store, builds)) = entry.existing()? {
-            #[cfg(target_os = "linux")]
-            if let Some(v) = &vendor {
-                let dirs = (store.as_path(), builds.as_path());
-                return select(&entry, v.request.restore_package(&receipt, client, dirs)?);
-            }
-            let package = receipt.restore_package(
-                self.snapshot,
-                closure,
-                name,
-                client,
-                BuildDirs::new(&store, &builds),
-                self.plan_options(),
-            )?;
+            let package = inputs::restore(inputs(), |inputs| {
+                #[cfg(target_os = "linux")]
+                if let Some(v) = vendor {
+                    let dirs = (store.as_path(), builds.as_path());
+                    let request = v.with_inputs(inputs).request;
+                    return Ok(request.restore_package(&receipt, client, dirs)?);
+                }
+                Ok(receipt.restore_package(
+                    self.snapshot,
+                    closure,
+                    name,
+                    client,
+                    BuildDirs::new(&store, &builds),
+                    self.plan_options(inputs),
+                )?)
+            })?;
             return select(&entry, package);
         }
         ensure!(!offline, OFFLINE_MISS);
@@ -269,6 +275,9 @@ impl Local<'_> {
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
+        let inputs = inputs()?;
+        #[cfg(target_os = "linux")]
+        let mut vendor = vendor.map(|vendor| vendor.with_inputs(inputs.as_ref()));
 
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
@@ -289,7 +298,7 @@ impl Local<'_> {
                 name,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(),
+                self.plan_options(inputs.as_ref()),
                 cache,
             )
         };

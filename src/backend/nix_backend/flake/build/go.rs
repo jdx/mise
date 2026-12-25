@@ -39,6 +39,20 @@ pub(super) struct Vendor<'a> {
     pub(super) downloads: Downloads,
 }
 
+#[cfg(target_os = "linux")]
+impl<'a> Vendor<'a> {
+    /// Plan and restore with the locked flake inputs that the package uses.
+    pub(super) fn with_inputs(
+        mut self,
+        inputs: Option<&'a jdix_nix_build::FetchedSources>,
+    ) -> Self {
+        if let Some(inputs) = inputs {
+            self.request = self.request.with_inputs(inputs);
+        }
+        self
+    }
+}
+
 impl Approvals {
     pub(super) fn for_snapshot(
         root: &LocalFlake,

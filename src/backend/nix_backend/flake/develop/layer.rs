@@ -77,7 +77,7 @@ pub async fn prepare_layer(
         Target::DevShell,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
-        move |selection, _, project, snapshot, fetched, go| {
+        move |selection, _, project, snapshot, (fetched, cache), go| {
             let resolved = selection.into_resolved();
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
@@ -86,6 +86,7 @@ pub async fn prepare_layer(
                 libraries: None,
                 resolved: &resolved,
                 fetched,
+                cache,
                 go: go.as_ref(),
                 data: &crate::dirs::DATA,
                 project,

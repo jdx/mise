@@ -701,7 +701,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         &str,
         &project::Project,
         &LocalFlake,
-        &fetches::Fetches<'_>,
+        (&fetches::Fetches<'_>, &cache::Cache),
         A,
     ) -> Result<T>
     + Send
@@ -782,7 +782,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                             &root,
                             &build_import,
                             producer,
-                            (Some(_trees), &fetched),
+                            (Some(_trees), &fetched, &inputs),
                         )
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -808,7 +808,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                             &root,
                             &build_import,
                             producer,
-                            (None, &fetched),
+                            (None, &fetched, &inputs),
                         )
                     },
                 );
@@ -835,7 +835,14 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         if !ignored.is_empty() {
             warn!("Ignored untrusted flake settings {}", ignored.join(", "));
         }
-        finish(resolved, system, &project, &root, &fetched, approvals)
+        finish(
+            resolved,
+            system,
+            &project,
+            &root,
+            (&fetched, &cache),
+            approvals,
+        )
     })
     .await?
 }

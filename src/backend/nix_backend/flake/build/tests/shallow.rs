@@ -138,6 +138,7 @@ fn cold_git_build_rechecks_both_pins_before_offline_replay() -> Result<()> {
             go: None,
             trees: trees.as_ref(),
             fetched: crate::backend::nix_backend::flake::fetches::none(),
+            cache: crate::backend::nix_backend::flake::cache::none(),
         };
         let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap())?;
         assert_eq!(
@@ -235,6 +236,7 @@ fn reviewed_git_generator_and_consumer_replay_offline() -> Result<()> {
             go: None,
             trees: trees.as_ref(),
             fetched: crate::backend::nix_backend::flake::fetches::none(),
+            cache: crate::backend::nix_backend::flake::cache::none(),
         };
         assert_eq!(
             build_git(pkg, root.path(), local, &shell, offline)?,

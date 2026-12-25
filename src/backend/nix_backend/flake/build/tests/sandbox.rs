@@ -182,6 +182,7 @@ impl Fixture {
             data: self.data.path(),
             go,
             fetched: crate::backend::nix_backend::flake::fetches::none(),
+            cache: crate::backend::nix_backend::flake::cache::none(),
         }
     }
 
