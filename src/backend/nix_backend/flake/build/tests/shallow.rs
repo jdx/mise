@@ -114,7 +114,7 @@ fn require_all_and_only_approved_trees_even_on_warm_hits() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
 fn cold_git_build_rechecks_both_pins_before_offline_replay() -> Result<()> {
     let project = tempfile::tempdir()?;
     let (snapshot, mut pins) = fixture(project.path())?;
@@ -139,7 +139,7 @@ fn cold_git_build_rechecks_both_pins_before_offline_replay() -> Result<()> {
             trees: trees.as_ref(),
             fetched: crate::backend::nix_backend::flake::fetches::none(),
         };
-        let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap())?;
+        let shell = fs::read("/usr/bin/busybox")?;
         assert_eq!(
             build_git(pkg, root.path(), local, &shell, offline)?,
             br#""grammar""#

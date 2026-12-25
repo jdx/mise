@@ -459,6 +459,8 @@ jobs:
       MBX_GC_MAX_SIZE: 20GiB
       # Tests that run Ruby skip without it; this makes them fail instead.
       MISE_TEST_REQUIRE_RUBY: "1"
+      # Also run the Nix build tests that need a sandbox (see test:unit-ci).
+      MISE_TEST_NIX_SANDBOX: "1"
       # Report slow tests but don't kill them: the per-test ceilings are
       # calibrated on macOS, and tests that only Linux runs have none.
       NEXTEST_PROFILE: ci-shared
@@ -482,7 +484,12 @@ jobs:
       # The Homebrew tap tests need Ruby 3 or newer. Use the system's: the tap
       # sandbox reads only system paths and mise's data dir, and tests have their
       # own data dir, so they cannot run a Ruby installed by mise here.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q ruby
+      # The sandboxed Nix tests need Bubblewrap and a static BusyBox.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ruby bubblewrap busybox-static
+      # Ubuntu's AppArmor policy denies Bubblewrap the user namespaces it needs.
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
       - run: mise run test:unit-ci
 
   lint:
