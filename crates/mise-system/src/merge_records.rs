@@ -108,11 +108,25 @@ pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
     }
 }
 
-/// Record `keys` as what `req` last wrote. Without a new record a key retired
-/// later stays, which only warrants a warning. The old one must not outlive
-/// it, though: it would let a later apply remove a value the application wrote.
-pub(crate) fn save(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<()> {
-    let path = record_path_of(req);
+/// A record written next to the one it replaces.
+#[must_use]
+pub(crate) struct Staged {
+    path: PathBuf,
+    /// the entry, for messages
+    entry: String,
+    /// `None` when the record in place needs no change
+    file: Option<tempfile::NamedTempFile>,
+}
+
+/// Write `keys` as what `req` is about to write, without replacing the old
+/// record yet. Doing this before the target changes means that a record that
+/// can be neither replaced nor removed stops the apply while the two agree.
+pub(crate) fn stage(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<Staged> {
+    let mut staged = Staged {
+        path: record_path_of(req),
+        entry: format!("{} in {}", req.describe_op(), req.path.display_user()),
+        file: None,
+    };
     let record = MergeRecord {
         version: MERGE_RECORD_VERSION,
         target: lexical_normalize(&req.path),
@@ -120,31 +134,50 @@ pub(crate) fn save(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<()> {
         config: config_identity(&req.config_path),
         keys,
     };
-    let current = file::read_to_string(&path)
-        .ok()
-        .and_then(|contents| toml::from_str::<MergeRecord>(&contents).ok());
-    if current.as_ref() == Some(&record) {
-        return Ok(());
+    if read(&staged.path).as_ref() == Some(&record) {
+        return Ok(staged);
     }
-    let result = (|| -> Result<()> {
-        let dir = path.parent().expect("merge record parent");
+    let file = (|| -> Result<tempfile::NamedTempFile> {
+        let dir = staged.path.parent().expect("merge record parent");
         file::create_dir_all(dir)?;
         // created readable by its owner only, and it keeps that mode
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(toml::to_string_pretty(&record)?.as_bytes())?;
-        tmp.persist(&path)?;
-        Ok(())
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(toml::to_string_pretty(&record)?.as_bytes())?;
+        Ok(file)
     })();
-    if let Err(err) = result {
-        remove(&path)?;
-        warn!(
-            "edits: failed to write merge record {}, so keys that leave the source of {} before the next apply stay in {}: {err}",
-            path.display_user(),
-            req.describe_op(),
-            req.path.display_user()
-        );
+    match file {
+        Ok(file) => staged.file = Some(file),
+        Err(err) => staged.give_up(&err)?,
     }
-    Ok(())
+    Ok(staged)
+}
+
+impl Staged {
+    /// Replace the old record, once the target holds what this one says.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        match self.file.take().map(|file| file.persist(&self.path)) {
+            Some(Err(err)) => self.give_up(&err.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Without a new record a key retired later stays, which only warrants a
+    /// warning. The old one must not outlive it, though: it would let a later
+    /// apply remove a value the application wrote.
+    fn give_up(&self, err: &eyre::Report) -> Result<()> {
+        remove(&self.path)?;
+        warn!(
+            "edits: failed to write merge record {}, so keys of {} that leave its source before the next apply stay: {err}",
+            self.path.display_user(),
+            self.entry,
+        );
+        Ok(())
+    }
+}
+
+fn read(path: &Path) -> Option<MergeRecord> {
+    let contents = file::read_to_string(path).ok()?;
+    toml::from_str(&contents).ok()
 }
 
 /// Drop the record of `req`: whatever it wrote so far stays in the target.
@@ -178,16 +211,29 @@ pub(crate) fn forget_undeclared(
         if declared.contains(&path) {
             continue;
         }
-        let Some(record) = file::read_to_string(&path)
-            .ok()
-            .and_then(|contents| toml::from_str::<MergeRecord>(&contents).ok())
-        else {
+        let Some(record) = read(&path) else {
             continue;
         };
         let gone = record.config.is_absolute() && !record.config.exists();
         if gone || configs.contains(&record.config) {
             remove(&path)?;
         }
+    }
+    Ok(())
+}
+
+/// Drop the record at `path` because its entry is unapplied. A `dry_run` says
+/// so instead, when there is one.
+pub(crate) fn release(path: &Path, dry_run: bool) -> Result<()> {
+    if !dry_run {
+        return remove(path);
+    }
+    if let Some(record) = read(path) {
+        miseprintln!(
+            "stop owning the merged keys of {} (merge:{})",
+            record.target.display_user(),
+            record.id
+        );
     }
     Ok(())
 }

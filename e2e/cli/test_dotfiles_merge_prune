@@ -259,6 +259,7 @@ cp with.toml mise.work.toml
 printf 'k = 1\n' >src/codex.toml
 assert_succeed "mise -E work dotfiles apply --yes"
 assert_contains "mise bootstrap unapply work --dry-run 2>&1" "nothing to remove"
+assert_contains "mise bootstrap unapply work --dry-run" "stop owning the merged keys of ~/app/config.toml (merge:shared)"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
 assert_contains "mise bootstrap unapply work --yes 2>&1" "nothing to remove"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
@@ -268,7 +269,23 @@ assert_succeed "mise -E work dotfiles apply --yes"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
 assert_contains "mise bootstrap unapply work --yes 2>&1" "nothing to remove"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
-rm mise.work.toml
+# or another selected environment overrides it, whose own record stays
+cp with.toml mise.personal.toml
+assert_succeed "mise -E work dotfiles apply --yes"
+assert_succeed "mise -E work,personal dotfiles apply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "2"
+assert_contains "mise -E work,personal bootstrap unapply work --yes 2>&1" "nothing to remove"
+assert "cat $MISE_STATE_DIR/dotfiles/merges/*.toml | grep '^config = ' | sed 's|.*/||'" 'mise.personal.toml"'
+: >src/codex.toml
+assert_succeed "mise -E work dotfiles apply --yes"
+assert "cat ~/app/config.toml" "k = 1"
+# dotfiles unapply releases every selected declaration of an entry
+printf 'k = 1\n' >src/codex.toml
+assert_succeed "mise -E work dotfiles apply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "2"
+assert_succeed "mise -E work,personal dotfiles unapply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+rm mise.work.toml mise.personal.toml
 
 # --- so does unapplying the group that declares the entry, even one of edits only
 rm ~/app/config.toml
@@ -282,7 +299,7 @@ TOML
 printf 'k = 1\n' >~/.dotfiles/codex.toml
 assert_succeed "mise dotfiles apply --yes"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
-assert_succeed "mise dotfiles unapply --group pkg --yes --dry-run"
+assert_contains "mise dotfiles unapply --group pkg --yes --dry-run" "stop owning the merged keys of ~/app/config.toml (merge:shared)"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
 assert_succeed "mise dotfiles unapply --group pkg --yes"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
@@ -330,10 +347,13 @@ rm ~/app/config.toml
 # would let a later apply remove what the application wrote (root ignores modes)
 if [[ "$(id -u)" != 0 ]]; then
   assert_succeed "mise dotfiles apply --yes"
+  before=$(cat ~/app/config.toml)
   chmod 555 "$MISE_STATE_DIR/dotfiles/merges"
   assert_fail "mise dotfiles unapply --yes" "failed to remove merge record"
   printf 'k = 2\n' >src/codex.toml
   assert_fail "mise dotfiles apply --yes" "failed to remove merge record"
+  # found out before the target changed, so the record still says what is there
+  assert "cat ~/app/config.toml" "$before"
   # nor can records of deleted entries be looked for in there
   chmod 000 "$MISE_STATE_DIR/dotfiles/merges"
   echo '[dotfiles]' >mise.toml

@@ -286,9 +286,7 @@ impl BootstrapUnapply {
             );
         }
         if unapply.is_empty() {
-            if !self.dry_run {
-                unapply.release()?;
-            }
+            unapply.release(self.dry_run)?;
             info!("nothing to remove for {}", self.environment.join(", "));
             return Ok(());
         }

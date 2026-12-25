@@ -204,11 +204,15 @@ impl BootstrapAsUser {
     }
 }
 
-/// Whether mise recorded for this account what `prune = true` merges wrote. The
-/// part runs with only `HOME` set, so its state directory is the default one.
+/// Whether mise may have recorded for this account what `prune = true` merges
+/// wrote. The part runs with only `HOME` set, so its state directory is the
+/// default one. Root cannot always list that, for example in a home on NFS, so
+/// then the part runs: it looks as the account, and fails if that cannot either.
 pub(super) fn has_merge_records(user: &BootstrapUser) -> bool {
-    std::fs::read_dir(user.home.join(".local/state/mise/dotfiles/merges"))
-        .is_ok_and(|mut records| records.next().is_some())
+    match std::fs::read_dir(user.home.join(".local/state/mise/dotfiles/merges")) {
+        Ok(mut records) => records.next().is_some(),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Runs `part` as `user` with a copy of the configuration in the working

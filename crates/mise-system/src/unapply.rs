@@ -11,7 +11,7 @@
 //! left in place unless `--force` is given, in the same way `mise dot unapply`
 //! preserves files it cannot identify as managed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eyre::Result;
@@ -21,7 +21,7 @@ use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest, ManagedS
 use crate::resources::ResourceAction;
 use crate::services_common::ServiceState;
 use crate::systemd::{self, SystemdRequest, SystemdState};
-use crate::{edits, files, managed_files, secrets, user_services};
+use crate::{edits, files, managed_files, merge_records, secrets, user_services};
 use mise_util::path::PathExt;
 
 #[derive(Debug, Default)]
@@ -63,9 +63,8 @@ pub struct Unapply {
     systemd_units: Vec<SystemdRequest>,
     dotfiles: Vec<files::FileRequest>,
     edits: Vec<edits::EditRequest>,
-    /// edits that leave nothing to remove; a merge among them stops owning the
-    /// keys it wrote
-    released: Vec<edits::EditRequest>,
+    /// the records of the merges only the module's config files declare
+    released: HashSet<PathBuf>,
     pub removals: Vec<Removal>,
     pub skipped: Vec<Skip>,
     pub uncovered: Vec<Uncovered>,
@@ -76,10 +75,13 @@ impl Unapply {
         self.removals.is_empty()
     }
 
-    /// Stop owning the keys of the merges in this plan, which stay in their
-    /// files. A plan that removes nothing may still have some.
-    pub fn release(&self) -> Result<()> {
-        edits::forget_merged_keys(&self.released)
+    /// Stop owning the keys the module's merges wrote, which stay in their
+    /// files. A plan that removes nothing may still have some. A `dry_run`
+    /// prints them.
+    pub fn release(&self, dry_run: bool) -> Result<()> {
+        self.released
+            .iter()
+            .try_for_each(|path| merge_records::release(path, dry_run))
     }
 }
 
@@ -361,14 +363,15 @@ pub async fn plan(
 
     let base_edits = edits::edits_from_config(&base)?
         .iter()
-        .map(|request| (edit_key(request), request.config_path.clone()))
-        .collect::<HashMap<_, _>>();
+        .map(edit_key)
+        .collect::<HashSet<_>>();
+    // from every declaration, as one the rest of the configuration overrides
+    // has a record too
+    let base_records = edits::declared_records(&base).1;
+    unapply.released = edits::declared_records(config).1;
+    unapply.released.retain(|path| !base_records.contains(path));
     for request in edits::edits_from_config(config)? {
-        if let Some(base_config) = base_edits.get(&edit_key(&request)) {
-            // the edit stays, but the module's own declaration of it is gone
-            if *base_config != request.config_path {
-                unapply.released.push(request);
-            }
+        if base_edits.contains(&edit_key(&request)) {
             continue;
         }
         let name = format!("{}/{}", request.path_raw, request.id);
@@ -382,7 +385,6 @@ pub async fn plan(
                 unapply.edits.push(request);
             }
             Ok(false) => {
-                unapply.released.push(request);
                 if opts.verbose {
                     unapply.skipped.push(Skip {
                         kind: "edit",
@@ -687,9 +689,7 @@ pub async fn execute(
     if !unapply.edits.is_empty() {
         edits::execute_unapply(&edit_plan, &edit_opts)?;
     }
-    if !opts.dry_run {
-        unapply.release()?;
-    }
+    unapply.release(opts.dry_run)?;
     if !unapply.dotfiles.is_empty() {
         files::execute_unapply(config, &dotfile_plan, &dotfile_opts)?;
     }

@@ -1328,25 +1328,37 @@ impl Prune {
     }
 }
 
-/// After `req` applied `desired`, record the keys it owns now, with the
-/// retired ones that are `waiting`. An entry that does not prune has no record.
-fn record_merge(req: &EditRequest, desired: &str, waiting: &[OwnedKey]) -> Result<()> {
+/// The record of the keys `req` owns once it applied `desired`, with the
+/// retired ones that are `waiting`, to commit after that. An entry that does
+/// not prune has no record.
+fn stage_record(
+    req: &EditRequest,
+    desired: &str,
+    waiting: &[OwnedKey],
+) -> Result<Option<merge_records::Staged>> {
     let EditOp::Merge { format, .. } = &req.op else {
-        return Ok(());
+        return Ok(None);
     };
     if !req.op.prunes() {
-        return merge_records::forget(req);
+        merge_records::forget(req)?;
+        return Ok(None);
     }
     let mut keys = structured_merge::owned_keys(*format, desired)?;
     keys.extend_from_slice(waiting);
-    merge_records::save(req, keys)
+    merge_records::stage(req, keys).map(Some)
 }
 
 /// Forget what `requests` wrote, so keys that leave their sources later stay.
-pub fn forget_merged_keys(requests: &[EditRequest]) -> Result<()> {
+/// That goes for the declarations they override in other loaded files too.
+/// A `dry_run` prints what would be forgotten.
+pub fn forget_merged_keys(config: &Config, requests: &[EditRequest], dry_run: bool) -> Result<()> {
+    let (configs, _) = declared_records(config);
     for req in requests {
         if matches!(req.op, EditOp::Merge { .. }) {
-            merge_records::forget(req)?;
+            for path in &configs {
+                let record = merge_records::record_path(&req.path, &req.id, path);
+                merge_records::release(&record, dry_run)?;
+            }
         }
     }
     Ok(())
@@ -1363,10 +1375,16 @@ pub fn merges_of_groups(config: &Config, groups: &[String]) -> Vec<EditRequest> 
         .collect()
 }
 
-/// Forget what merges wrote that the loaded config files no longer declare. An
+/// Forget what merges wrote that the loaded config files no longer declare.
+pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
+    let (configs, declared) = declared_records(config);
+    merge_records::forget_undeclared(&configs, &declared)
+}
+
+/// The loaded config files, and the record paths of the merges in them. An
 /// entry is declared while its key is there, also when it is not valid, a more
 /// local file overrides it, or its group is not selected.
-pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
+pub(crate) fn declared_records(config: &Config) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
     let mut configs = HashSet::new();
     let mut declared = HashSet::new();
     for (path, cf) in config.bootstrap_config_maps().into_iter().flatten() {
@@ -1390,7 +1408,7 @@ pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
         }
         configs.insert(path);
     }
-    merge_records::forget_undeclared(&configs, &declared)
+    (configs, declared)
 }
 
 /// `text` as apply leaves it for a fill-only entry: enforced merges first,
@@ -1950,7 +1968,9 @@ pub fn apply(
                 }
                 None => &[],
             };
-            record_merge(req, desired, waiting)?;
+            if let Some(record) = stage_record(req, desired, waiting)? {
+                record.commit()?;
+            }
         }
         Ok(())
     };
@@ -2051,6 +2071,10 @@ pub fn apply(
                 None => None,
             };
             let desired = with_secrets.as_deref().or(desired.as_deref());
+            let record = match desired {
+                Some(desired) => stage_record(req, desired, &planned.waiting)?,
+                None => None,
+            };
             let pending =
                 journal::begin_changes_with(opts.part, &req.path_raw, edit_paths(&req.path))?;
             let mode = creation_mode(&candidates, &req.path);
@@ -2074,8 +2098,8 @@ pub fn apply(
             if let Some(prune) = prune {
                 prune.report(req, &planned);
             }
-            if let Some(desired) = desired {
-                record_merge(req, desired, &planned.waiting)?;
+            if let Some(record) = record {
+                record.commit()?;
             }
         }
         Ok(())

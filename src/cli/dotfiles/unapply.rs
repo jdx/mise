@@ -189,9 +189,7 @@ impl DotfilesUnapply {
             system::edits::execute_unapply(&edit_plan, &edit_opts)?;
         }
         // merged keys stay in the file, and are no longer mise's
-        if !self.dry_run {
-            system::edits::forget_merged_keys(&released)?;
-        }
+        system::edits::forget_merged_keys(&config, &released, self.dry_run)?;
         if !files.is_empty() {
             system::files::execute_unapply(&config, &file_plan, &file_opts)?;
         }
