@@ -84,7 +84,7 @@ impl Origin {
 /// changes is kept as it is linked in
 /// `github.com/<owner>/<repo>/patched/<digest>/<name>` too, and one of an npm
 /// package with `frontmatter` changes in
-/// `node_modules/<package>/<path>/<digest>/<name>`.
+/// `node_modules/<project>/<package>/<path>/<digest>/<name>`.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
