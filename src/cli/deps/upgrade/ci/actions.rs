@@ -13,6 +13,7 @@ use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
 use crate::args::ToolArg;
 use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
+use crate::toolset::env_cache::CachedEnv;
 use crate::toolset::{Toolset, ToolsetBuilder};
 
 const LOCK: &str = ".github/workflows/actions.lock";
@@ -163,6 +164,9 @@ async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
         missing.iter().map(|(_, tool, _)| tool).join(" and ")
     );
     install(config, missing.iter().map(|(_, tool, _)| tool.as_str()))?;
+    // A cached environment does not tell a tool that was missing from one that
+    // is installed.
+    CachedEnv::clear()?;
     *config = Config::reset().await?;
     let latest = missing.iter().filter(|(_, _, latest)| *latest);
     let latest = latest

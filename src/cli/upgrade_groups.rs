@@ -822,7 +822,10 @@ async fn run_groups(
         built_in,
         default_age,
         inherited,
-    } = declared.or_built_in(&args.groups).await?;
+    } = declared
+        // A rebase goes by the branch, so it can be for any group.
+        .or_built_in(if request.is_some() { &[] } else { &args.groups })
+        .await?;
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
         if !name_pattern.is_match(name) {
@@ -850,7 +853,6 @@ async fn run_groups(
     let edits_workflows =
         |name: &String| takes(&config, name, "github-actions") || takes(&config, name, "docker");
     if built_in
-        && !args.dry_run
         && selected.iter().any(edits_workflows)
         && super::upgrade_pr::uses_workflow_token().await
     {
@@ -859,6 +861,9 @@ async fn run_groups(
             .iter()
             .any(|name| takes(&config, name, "github-actions"))
         {
+            if let Some(request) = request {
+                bail!("{} was not rebased: {why}", request.branch);
+            }
             warn!("GitHub Actions and images in workflows were not updated: {why}");
         } else {
             info!("images in workflows, if there are any, are not updated: {why}");
