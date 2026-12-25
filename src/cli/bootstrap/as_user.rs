@@ -121,43 +121,83 @@ pub(super) struct PartFlags {
     pub after_tools: bool,
 }
 
-/// What is at each path of a tree, as a digest and, on Unix, the mode after a
-/// space. A directory's digest covers everything in it. A path that cannot be read has none, nor do the
-/// directories it is in.
-type Digests = BTreeMap<PathBuf, String>;
+/// What is at each path of a tree.
+type Digests = BTreeMap<PathBuf, Digest>;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Digest {
+    /// a directory's covers everything in it. A path that cannot be read has
+    /// none, nor do the directories it is in.
+    contents: Option<String>,
+    /// on Unix
+    mode: Option<u32>,
+}
+
+impl Digest {
+    /// Whether both are known to be the same.
+    fn matches(&self, other: &Self) -> bool {
+        self.contents.is_some() && self == other
+    }
+}
+
+fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()));
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
 
 /// Adds the digests of `rel` in `root` and of everything beneath it, and
 /// returns its own.
-fn digest(root: &Path, rel: &Path, digests: &mut Digests) -> Option<String> {
+fn digest(root: &Path, rel: &Path, digests: &mut Digests) -> Option<Digest> {
     let path = root.join(rel);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    let what = if meta.is_symlink() {
-        format!("link {:?}", std::fs::read_link(&path).ok()?)
-    } else if meta.is_dir() {
-        let mut entries = std::fs::read_dir(&path)
-            .ok()?
-            .map(|entry| entry.map(|entry| rel.join(entry.file_name())))
-            .collect::<std::io::Result<Vec<_>>>()
-            .ok()?;
-        entries.sort();
-        // every entry is visited, also after one that has no digest
-        let entries = entries
-            .iter()
-            .map(|rel| Some(format!("{rel:?} {}", digest(root, rel, digests)?)))
-            .collect::<Vec<_>>();
-        let entries = entries.into_iter().collect::<Option<Vec<_>>>()?;
-        format!("directory {}", entries.join(" "))
-    } else {
-        format!("file {}", hash::file_hash_blake3(&path, None).ok()?)
-    };
-    let digest = hash::hash_sha256_to_str(&what);
-    #[cfg(unix)]
-    let digest = {
-        use std::os::unix::fs::PermissionsExt;
-        format!("{digest} {:o}", meta.permissions().mode())
+    let digest = Digest {
+        contents: contents_of(root, rel, &meta, digests)
+            .map(|contents| hash::hash_sha256_to_str(&contents)),
+        mode: mode_of(&meta),
     };
     digests.insert(rel.to_path_buf(), digest.clone());
     Some(digest)
+}
+
+fn contents_of(
+    root: &Path,
+    rel: &Path,
+    meta: &std::fs::Metadata,
+    digests: &mut Digests,
+) -> Option<String> {
+    let path = root.join(rel);
+    if meta.is_symlink() {
+        return Some(format!("link {:?}", std::fs::read_link(&path).ok()?));
+    }
+    if meta.is_file() {
+        let hash = hash::file_hash_blake3(&path, None).ok()?;
+        return Some(format!("file {hash}"));
+    }
+    if !meta.is_dir() {
+        // opening a pipe would wait for a writer
+        return None;
+    }
+    let mut entries = std::fs::read_dir(&path)
+        .ok()?
+        .map(|entry| entry.map(|entry| rel.join(entry.file_name())))
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()?;
+    entries.sort();
+    // every entry is visited, also after one that cannot be read
+    let entries = entries
+        .iter()
+        .map(|rel| {
+            let Digest { contents, mode } = digest(root, rel, digests)?;
+            Some(format!("{rel:?} {mode:?} {}", contents?))
+        })
+        .collect::<Vec<_>>();
+    let entries = entries.into_iter().collect::<Option<Vec<_>>>()?;
+    Some(format!("directory {}", entries.join(" ")))
 }
 
 fn digests_of(root: &Path) -> Digests {
@@ -181,7 +221,7 @@ fn refresh(src: &Path, dest: &Path, sent: &Digests, now: &Digests) -> Result<()>
             .any(|dir| dir != Path::new("") && dest.join(dir).is_symlink());
         if !linked
             && std::fs::symlink_metadata(src.join(rel)).is_err()
-            && digest(dest, rel, &mut Digests::new()).as_ref() == Some(digest_sent)
+            && digest(dest, rel, &mut Digests::new()).is_some_and(|now| now.matches(digest_sent))
         {
             let path = dest.join(rel);
             if std::fs::symlink_metadata(&path)?.is_dir() {
@@ -203,21 +243,21 @@ fn overlay(src: &Path, dest: &Path, rel: &Path, sent: &Digests, now: &Digests) -
         let from = entry.path();
         let to = dest.join(entry.file_name());
         let rel = rel.join(entry.file_name());
-        let (sent_digest, now_digest) = (sent.get(&rel), now.get(&rel));
-        if now_digest.is_some() && now_digest == sent_digest {
+        let last = sent.get(&rel);
+        if let (Some(last), Some(now)) = (last, now.get(&rel))
+            && now.matches(last)
+        {
             continue;
         }
         let existing = std::fs::symlink_metadata(&to).ok();
         if entry.file_type()?.is_dir() {
             match existing {
                 Some(meta) if meta.is_dir() => {
-                    let permissions = entry.metadata()?.permissions();
+                    let root = entry.metadata()?;
                     overlay(&from, &to, &rel, sent, now)?;
                     // one the account chose stays when only the contents differ
-                    let mode = |digest: &String| Some(digest.rsplit_once(' ')?.1.to_owned());
-                    let modes = sent_digest.and_then(mode).zip(now_digest.and_then(mode));
-                    if modes.is_some_and(|(sent, now)| sent != now) {
-                        std::fs::set_permissions(&to, permissions)?;
+                    if last.is_none_or(|last| last.mode != mode_of(&root)) {
+                        std::fs::set_permissions(&to, root.permissions())?;
                     }
                     continue;
                 }
@@ -517,8 +557,19 @@ mod tests {
             ("linked/one", "a"),
             ("linked/two", "a"),
             ("private/hook", "a"),
+            ("unreadable/file", "a"),
+            ("pipe", "a"),
         ];
-        let sent = digests_of(&tree("first", &first)?);
+        let first_tree = tree("first", &first)?;
+        #[cfg(unix)]
+        let no_access = |root: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(root.join("unreadable/file"), mode)
+        };
+        #[cfg(unix)]
+        no_access(&first_tree)?;
+        let sent = digests_of(&first_tree);
         // the account's copy, after an earlier part changed it
         let copy = tree("copy", &first)?;
         tree(
@@ -538,6 +589,8 @@ mod tests {
             ("sub/gone", "a"),
             ("sub/new", "b"),
             ("private/hook", "b"),
+            ("unreadable/file", "a"),
+            ("both/one", "b"),
         ];
         let second = tree("second", &second)?;
         #[cfg(unix)]
@@ -545,7 +598,15 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(second.join("sub"), std::fs::Permissions::from_mode(0o700))?;
             let private = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(copy.join("private"), private)?;
+            std::fs::set_permissions(copy.join("private"), private.clone())?;
+            std::fs::set_permissions(second.join("unreadable"), private.clone())?;
+            no_access(&second)?;
+            // a directory that the account made and root adds
+            tree("copy", &[("both/two", "added")])?;
+            std::fs::set_permissions(second.join("both"), private)?;
+            // opening it would wait for a writer
+            std::fs::remove_file(copy.join("pipe"))?;
+            nix::unistd::mkfifo(&copy.join("pipe"), nix::sys::stat::Mode::S_IRWXU)?;
             std::fs::remove_dir_all(copy.join("linked"))?;
             let outside = tree("outside", &[("one", "a")])?;
             std::os::unix::fs::symlink(outside, copy.join("linked"))?;
@@ -574,6 +635,10 @@ mod tests {
             // root changed what is in it, and not its mode
             assert_eq!(read("private/hook").as_deref(), Some("b"));
             assert_eq!(mode("private")?, 0o700);
+            assert_eq!(mode("unreadable")?, 0o700);
+            assert_eq!(mode("both")?, 0o700);
+            assert_eq!(read("both/two").as_deref(), Some("added"));
+            assert!(copy.join("pipe").exists());
             // a file elsewhere is not the account's copy
             assert_eq!(read("linked/one").as_deref(), Some("a"));
         }
