@@ -462,6 +462,18 @@ type DotfileEntries = (
     Vec<system::edits::EditRequest>,
 );
 
+/// The entries that wait for the tools. A dry run can ask this of a
+/// configuration it simulates.
+fn waiting_entries(config: &Config) -> Result<DotfileEntries> {
+    system::files::skipping_unresolved(|| {
+        let split = system::files::split_by_tools(
+            system::files::files_from_config(config)?,
+            system::edits::edits_from_config(config)?,
+        );
+        Ok(split.late)
+    })
+}
+
 /// The configuration that a dry run of the dotfiles step before the tools
 /// arrives at, and the entries it applies. As there, mise's own configuration
 /// is written first, and then what the new one declares.
@@ -476,8 +488,9 @@ fn simulate_early_dotfiles(
         );
         Ok(split.early)
     };
-    let mut simulate = |config: &Config, (files, edits): &DotfileEntries| {
-        let simulated = simulate_dotfiles_dry_run(config, files, edits, texts)?;
+    // both passes read the files into the configuration on disk, as that step does
+    let mut simulate = |base: &Config, (files, edits): &DotfileEntries| {
+        let simulated = simulate_dotfiles_dry_run(base, files, edits, texts)?;
         checked(config.with_bootstrap_dry_run_config_files(simulated)?)
     };
     let (files, mut edits) = early(config)?;
@@ -485,19 +498,19 @@ fn simulate_early_dotfiles(
         system::files::with_dependencies(&files, |req| is_config_target(config, &req.target));
     edits.retain(|req| is_config_target(config, &req.path));
     let first = (files, edits);
-    let config = simulate(config, &first)?;
+    let base = simulate(config, &first)?;
     let done = first
         .0
         .iter()
         .map(|req| format!("{req:?}"))
         .chain(first.1.iter().map(|req| format!("{req:?}")))
         .collect::<HashSet<_>>();
-    let mut rest = early(&config)?;
+    let mut rest = early(&base)?;
     rest.0.retain(|req| !done.contains(&format!("{req:?}")));
     rest.1.retain(|req| !done.contains(&format!("{req:?}")));
-    let config = simulate(&config, &rest)?;
+    let simulated = simulate(&base, &rest)?;
     let entries = ([first.0, rest.0].concat(), [first.1, rest.1].concat());
-    Ok((config, entries))
+    Ok((simulated, entries))
 }
 
 /// Which `[dotfiles]` entries a dotfiles step applies.
@@ -520,6 +533,8 @@ struct AppliedDotfiles {
     entries: DotfileEntries,
     /// whether the prune was left to the step after the tools
     prune_pending: bool,
+    /// Entries wait for the tools.
+    waiting: bool,
 }
 
 impl Bootstrap {
@@ -1302,6 +1317,9 @@ impl Bootstrap {
         // the account's configuration has dotfiles that wait for the tools,
         // which root's may not
         let mut account_waits = false;
+        // entries waited for the tools, even if a hook has since changed that:
+        // the step before the tools left them out
+        let mut waited = in_user_part && as_user::after_tools();
         let mut prune_pending = self.prune_dotfiles && in_user_part && as_user::after_tools();
         if skip.contains(&BootstrapPart::Dotfiles) {
             debug!("bootstrap: dotfiles skipped");
@@ -1357,6 +1375,7 @@ impl Bootstrap {
             dotfile_secrets = applied.secrets;
             early_entries = Some(applied.entries);
             prune_pending = applied.prune_pending;
+            waited = applied.waiting;
             hooks = system::hooks_from_config(&config);
             dry_run_config_files = applied.dry_run_config_files;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
@@ -1588,12 +1607,9 @@ impl Bootstrap {
                 config = simulated;
                 early_entries = Some(entries);
             }
-            let (files, edits) = system::files::split_by_tools(
-                system::files::files_from_config(&config)?,
-                system::edits::edits_from_config(&config)?,
-            )
-            .late;
-            if files.is_empty() && edits.is_empty() && !prune_pending && !account_waits {
+            let (files, edits) = waiting_entries(&config)?;
+            let waits = waited || account_waits || prune_pending;
+            if files.is_empty() && edits.is_empty() && !waits {
                 debug!("bootstrap: no [dotfiles] entries wait for tools");
             } else {
                 if skip.contains(&BootstrapPart::Tools) && !in_user_part {
@@ -1805,11 +1821,20 @@ impl Bootstrap {
         // edits are loaded before any file is written: this also refuses
         // an edit on a file an absent entry removes
         let select = |config: &Config| -> Result<_> {
-            let files = system::files::files_from_config(config)?;
+            let read = || {
+                Ok((
+                    system::files::files_from_config(config)?,
+                    system::edits::edits_from_config(config)?,
+                ))
+            };
+            let (files, all_edits) = if after_tools {
+                system::files::skipping_unresolved(read)?
+            } else {
+                read()?
+            };
             // each step checks only its own entries for two that claim a path
             system::files::validate_composed_file_footprints(&files)?;
-            let split =
-                system::files::split_by_tools(files, system::edits::edits_from_config(config)?);
+            let split = system::files::split_by_tools(files, all_edits);
             let (mut files, mut edits) = split.early;
             if after_tools {
                 files.retain(|req| !known.contains(&format!("{req:?}")));
@@ -1918,7 +1943,16 @@ impl Bootstrap {
                     system::files::preflight_templates(apply_config, &files, &secrets)?;
                 }
                 if !write_and_reload_with(&reload, self.dry_run, |written| {
-                    self.apply_dotfiles(apply_config, &files, &edits, &before, &secrets, written)
+                    system::files::skipping_unresolved(|| {
+                        self.apply_dotfiles(
+                            apply_config,
+                            &files,
+                            &edits,
+                            &before,
+                            &secrets,
+                            written,
+                        )
+                    })
                 })? {
                     return Ok(None);
                 }
@@ -1926,7 +1960,9 @@ impl Bootstrap {
             }
         } else if (!files.is_empty() || !edits.is_empty())
             && !write_and_reload_with(&reload, self.dry_run, |written| {
-                self.apply_dotfiles(config, &files, &edits, &before, secrets, written)
+                system::files::skipping_unresolved(|| {
+                    self.apply_dotfiles(config, &files, &edits, &before, secrets, written)
+                })
             })?
         {
             return Ok(None);
@@ -1953,11 +1989,7 @@ impl Bootstrap {
         // Once, in the last step: what waits for the tools can still write
         // configuration that declares or releases a file.
         let last = after_tools || {
-            let (files, edits) = system::files::split_by_tools(
-                system::files::files_from_config(&config)?,
-                system::edits::edits_from_config(&config)?,
-            )
-            .late;
+            let (files, edits) = waiting_entries(&config)?;
             files.is_empty() && edits.is_empty()
         };
         if self.prune_dotfiles && last {
@@ -1987,6 +2019,7 @@ impl Bootstrap {
             secrets: new_secrets,
             entries,
             prune_pending: self.prune_dotfiles && !last,
+            waiting: !last,
         }))
     }
 

@@ -601,11 +601,30 @@ pub(crate) fn record_template_error(group: Option<&str>, message: String) {
     });
 }
 
+thread_local! {
+    static SKIP_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read` on the configuration a dry run simulates, which leaves out the
+/// vars that need a command. An entry whose path reads one is skipped with a
+/// warning, where it would otherwise fail the preview of all the others. Not
+/// for pruning, which would take the file of a skipped entry for an orphan.
+pub fn skipping_unresolved<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let outer = SKIP_UNRESOLVED.replace(true);
+    let result = read();
+    SKIP_UNRESOLVED.set(outer);
+    result
+}
+
 /// Fail on the path templates that did not render since
 /// [`reset_template_errors`], except those of groups this machine leaves out.
 pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
     let errors = TEMPLATE_ERRORS.take();
-    if errors.is_empty() {
+    let config_files = config.config_files();
+    let unresolved = |path| !config.bootstrap_dry_run_unresolved_vars(path).is_empty();
+    if errors.is_empty()
+        || SKIP_UNRESOLVED.get() && config_files.keys().any(|path| unresolved(path))
+    {
         return Ok(());
     }
     let selection = crate::dotfile_groups::selection(&config.config_files());

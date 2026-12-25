@@ -231,6 +231,57 @@ assert "cat ~/replaced" "new"
 assert "cat ~/added" "x"
 rm ~/.config/mise/conf.d/added.toml
 
+# an entry that waited still applies when the hook says it need not wait
+cat >~/.config/mise/conf.d/flipped.toml <<'TOML'
+[dotfiles]
+"~/flipped" = { content = "x", requires_tools = true }
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-tools]
+run = """
+printf '[dotfiles]\\n"~/flipped" = { content = "x" }\\n' >~/.config/mise/conf.d/flipped.toml
+"""
+TOML
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/flipped" "x"
+rm ~/.config/mise/conf.d/flipped.toml
+
+# a dry run cannot run the command a var needs once configuration changes, so it
+# skips an entry whose path reads that var and previews the others
+mkdir -p dyn && cd dyn
+echo dyn >source
+cat >mise.toml <<'TOML'
+[vars]
+name = "{{ exec(command='echo dynamic') }}"
+
+[dotfiles.one]
+source = "one.toml"
+mode = "copy"
+variants = [{ default = true, target = "{{ config_root }}/mise.local.toml" }]
+TOML
+cat >one.toml <<'TOML'
+[dotfiles.two]
+source = "two.toml"
+mode = "copy"
+variants = [{ default = true, target = "{{ config_root }}/.config/mise/conf.d/two.toml" }]
+TOML
+cat >two.toml <<TOML
+[dotfiles]
+"~/.plain" = { content = "x", requires_tools = true }
+
+[dotfiles.dyn]
+source = "$PWD/source"
+mode = "copy"
+requires_tools = true
+variants = [{ default = true, target = "~/.{{ vars.name }}" }]
+TOML
+assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "ignoring entry"
+assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "~/.plain"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.dynamic" "dyn"
+assert "cat ~/.plain" "x"
+cd .. && rm -r dyn
+
 # a tracked file is never written, so it has nothing to wait for
 rm mise.toml
 mkdir -p ~/.config/mise
