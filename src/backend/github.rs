@@ -530,33 +530,58 @@ impl<'a> GitBackendOptions<'a> {
         result
     }
 
+    /// The options that mise does not read when it installs for `target`, because of the others.
+    fn ignored_install_options(&self, target: &PlatformTarget) -> Vec<&'static str> {
+        let direct_url = self.direct_url_for_target(target).is_some();
+        let mut ignored = vec![];
+        // A `url` is downloaded whatever the options that pick an asset say, and an
+        // `asset_pattern` replaces autodetection and its options.
+        if direct_url {
+            ignored.push("asset_pattern");
+        }
+        if direct_url || self.asset_pattern_for_target(target).is_some() {
+            ignored.extend(["matching", "matching_regex", "libc", "no_app"]);
+        }
+        // Additional assets still come from the release or workflow run beside a `url`.
+        if direct_url && self.additional_asset_patterns_for_target(target).is_empty() {
+            ignored.extend(["api_url", "version_prefix", "version_regex"]);
+            ignored.extend(WORKFLOW_OPTIONS);
+        } else if self.workflow().is_none() {
+            // These choose a run of the `workflow`.
+            ignored.extend(WORKFLOW_OPTIONS);
+        }
+        ignored
+    }
+
+    /// Whether these options, the part of `effective` that someone chose, ask for an install of
+    /// their own. One that `effective` makes mise ignore does not.
+    fn ask_for_install(&self, effective: &GitBackendOptions<'_>) -> bool {
+        let target = PlatformTarget::from_current();
+        let ignored = effective.ignored_install_options(&target);
+        let counts = |key: &str| !ignored.contains(&key);
+        // Set to its default, such as `no_app = false`, one of these is not in the record.
+        let set = |key: &str| {
+            self.values
+                .platform_value_for_target(key, &target)
+                .is_some()
+        };
+        self.install_options().keys().any(|key| counts(key))
+            || ["api_url", "filter_bins", "no_app"]
+                .into_iter()
+                .any(|key| set(key) && counts(key))
+    }
+
     /// The options that decide which files an install on this machine has and what they are
     /// called: those that pick the download, and those [`install_artifact`] and `filter_bins`
     /// lay it out by. Each has one spelling here, so writing an option another way (a string
     /// for an array, or under this platform's key) is not a change.
     fn install_options(&self) -> BTreeMap<String, String> {
-        let mut result = self.lockfile_options(&PlatformTarget::from_current());
+        let target = PlatformTarget::from_current();
+        let mut result = self.lockfile_options(&target);
         // Has a record of its own: `AdditionalAssetsInstallState`.
-        let additional_assets = result.remove("additional_asset_patterns").is_some();
-        // A `url` is downloaded whatever the options that pick an asset say, and an
-        // `asset_pattern` replaces autodetection and its options.
-        let direct_url = result.contains_key("url");
-        if direct_url {
-            result.remove("asset_pattern");
-        }
-        // Additional assets still come from the release or workflow run beside a `url`.
-        if direct_url && !additional_assets {
-            for key in ["api_url", "version_prefix", "version_regex"]
-                .iter()
-                .chain(&WORKFLOW_OPTIONS)
-            {
-                result.remove(*key);
-            }
-        }
-        if direct_url || result.contains_key("asset_pattern") {
-            for key in ["matching", "matching_regex", "libc", "no_app"] {
-                result.remove(key);
-            }
+        result.remove("additional_asset_patterns");
+        for key in self.ignored_install_options(&target) {
+            result.remove(key);
         }
         let literal = self.raw().literal();
         for key in ["strip_components", "format", "rename_exe"] {
@@ -2538,21 +2563,20 @@ impl UnifiedGitBackend {
         if crate::install_layout::resolver::is_complete(&install_path) {
             return true;
         }
-        let expected = self.options(&tv.request.options()).install_options();
+        let options = tv.request.options();
+        let options = self.options(&options);
         // `mise x tool@1.0` where no config sets options for the tool asks for the version,
-        // not for an install without options. An option that the registry's defaults make mise
-        // ignore, and so is not in `expected`, does not count as one.
+        // not for an install without options.
         if matches!(
             tv.request.source(),
             ToolSource::Argument | ToolSource::Environment(..)
-        ) && self
+        ) && !self
             .options(&tv.request.chosen_options())
-            .install_options()
-            .keys()
-            .all(|key| !expected.contains_key(key))
+            .ask_for_install(&options)
         {
             return true;
         }
+        let expected = options.install_options();
         file::read_to_string(&record_path)
             .ok()
             .and_then(|body| toml::from_str::<InstallOptionsRecord>(&body).ok())
@@ -7328,6 +7352,11 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             ("strip_components = 1", "strip_components = '1'"),
             ("libc = 'gnu'", "libc = 'glibc'"),
             ("bin = 'tool'", "bin = 'tool'\nprerelease = true"),
+            // These choose a run of a `workflow`, and there is none.
+            (
+                "asset_pattern = 'a-*'",
+                "asset_pattern = 'a-*'\nbranch = 'main'\nartifact_version_regex = 'a'",
+            ),
             // `asset_pattern` picks the asset without these.
             (
                 "asset_pattern = 'a-*'",
@@ -7337,6 +7366,10 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             backend.record_install_options(&config(one)).unwrap();
             assert!(matches(other), "{one} and {other} are the same install");
         }
+        backend
+            .record_install_options(&config("workflow = 'build.yml'\nbranch = 'main'"))
+            .unwrap();
+        assert!(!matches("workflow = 'build.yml'\nbranch = 'dev'"));
         // Nor is one that a `url` makes mise ignore.
         let platform = PlatformTarget::from_current().to_key();
         let url = format!("platforms.{platform}.url = 'https://example.com/tool.gz'");
@@ -7378,6 +7411,19 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         assert!(
             !backend.recorded_install_options_match(&tv(ToolSource::Argument, "bin = 'other'"))
         );
+
+        // An option set to its default on the command line still asks for it.
+        for (installed, default) in [
+            ("no_app = true", "no_app = false"),
+            ("filter_bins = ['a']", "filter_bins = []"),
+        ] {
+            backend
+                .record_install_options(&tv(config(), installed))
+                .unwrap();
+            assert!(backend.recorded_install_options_match(&tv(ToolSource::Argument, "")));
+            let asked = tv(ToolSource::Argument, default);
+            assert!(!backend.recorded_install_options_match(&asked), "{default}");
+        }
     }
 
     #[test]
@@ -7413,6 +7459,8 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         assert!(!backend.recorded_install_options_match(&with_bin(ToolSource::Argument, "other")));
         // The registry's `asset_pattern` makes mise ignore `matching`.
         let ignored = with_option(ToolSource::Argument, "matching", "rebar");
+        assert!(backend.recorded_install_options_match(&ignored));
+        let ignored = with_option(ToolSource::Argument, "no_app", "false");
         assert!(backend.recorded_install_options_match(&ignored));
     }
 
