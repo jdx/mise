@@ -2,6 +2,7 @@
 
 use super::{ClosureProfile, LocalFlake, revision};
 use eyre::{Result, WrapErr, ensure, eyre};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, FileType};
@@ -20,7 +21,7 @@ pub(super) struct Project {
     /// Selected with `path:`, so Git does not decide what is in the source.
     pub(super) explicit_path: bool,
     tracked: Option<BTreeSet<PathBuf>>,
-    gitlinks: BTreeSet<PathBuf>,
+    pub(super) gitlinks: BTreeSet<PathBuf>,
     replaced_gitlink: bool,
     repository: Option<gix::Repository>,
 }
@@ -31,7 +32,8 @@ pub(super) struct Location {
     pub(super) root: PathBuf,
     /// The absolute directory containing flake.nix.
     pub(super) flake: PathBuf,
-    in_git: bool,
+    /// Whether the Git index decides what is in the source.
+    pub(super) in_git: bool,
 }
 
 impl Location {
@@ -213,12 +215,52 @@ impl Project {
         }))
     }
 
+    pub(super) fn location(&self) -> Location {
+        Location {
+            root: self.root.clone(),
+            flake: self.root.join(&self.flake_dir),
+            in_git: self.repository.is_some(),
+        }
+    }
+
+    /// [index_digest] of the index this project was read from.
+    pub(super) fn index_digest<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<String> {
+        self.tracked
+            .as_ref()
+            .map(|_| digest_of(paths, |path| self.includes(path)))
+    }
+
     /// Query a source-relative entry during a walk that does not follow symlinks.
     pub(super) fn includes(&self, relative: &Path) -> bool {
         self.tracked
             .as_ref()
             .is_none_or(|paths| paths.contains(relative))
     }
+}
+
+/// A digest of which `paths` the Git index at `root` has, itself or as a
+/// directory. None if it cannot be read.
+pub(super) fn index_digest<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
+    let index = repo.index_or_empty().ok()?;
+    let mut tracked = BTreeSet::new();
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(&index).as_ref();
+        tracked.extend(Path::new(OsStr::from_bytes(path)).ancestors());
+    }
+    Some(digest_of(paths, |path| tracked.contains(path)))
+}
+
+fn digest_of<'a>(paths: impl Iterator<Item = &'a str>, includes: impl Fn(&Path) -> bool) -> String {
+    let mut sha = Sha256::new();
+    for path in paths {
+        sha.update(path.as_bytes());
+        sha.update([0, u8::from(includes(Path::new(path)))]);
+    }
+    hex::encode(sha.finalize())
 }
 
 fn index_path<'a>(root: &Path, bytes: &'a [u8]) -> Result<&'a Path> {

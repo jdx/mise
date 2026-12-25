@@ -385,30 +385,30 @@ impl ProjectShells {
         })
     }
 
-    /// The shell selected in `hierarchy`, which `files` loads.
-    pub async fn get<F>(
+    /// What is selected in `hierarchy`, which `files` loads. Prepares nothing.
+    pub async fn selection<F>(
         &self,
-        config: &Arc<Config>,
         hierarchy: Hierarchy,
         files: impl FnOnce() -> F,
-    ) -> Result<Option<Arc<FlakeEnv>>>
+    ) -> Result<Option<Selection>>
     where
         F: Future<Output = Result<ConfigMap>>,
     {
-        let selection = {
-            let mut selections = self.selections.lock().await;
-            match selections.get(&hierarchy) {
-                Some(selection) => selection.clone(),
-                None => {
-                    let selection = selection_in(&files().await?);
-                    selections.insert(hierarchy, selection.clone());
-                    selection
-                }
-            }
-        };
-        let Some(selection) = selection else {
-            return Ok(None);
-        };
+        let mut selections = self.selections.lock().await;
+        if let Some(selection) = selections.get(&hierarchy) {
+            return Ok(selection.clone());
+        }
+        let selection = selection_in(&files().await?);
+        selections.insert(hierarchy, selection.clone());
+        Ok(selection)
+    }
+
+    /// The shell of a [Self::selection].
+    pub async fn get(
+        &self,
+        config: &Arc<Config>,
+        selection: Selection,
+    ) -> Result<Option<Arc<FlakeEnv>>> {
         // Held while preparing: the other tasks need the same shell.
         let mut layers = self.layers.lock().await;
         if !layers.contains_key(&selection) {

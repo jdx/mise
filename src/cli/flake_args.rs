@@ -197,23 +197,23 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
     {
         use crate::backend::nix_flake;
         use eyre::WrapErr;
-        let exact = matches!(
+        let prepared = matches!(
             nix_flake::last_layer(config, &selection),
-            Ok(Ok(last)) if last.exact
+            Ok(Ok(last)) if last.unchanged
         );
         if dry_run {
-            if !exact {
+            if !prepared {
                 info!(
                     "[dry-run] Would prepare flake shell {}",
                     selection.reference
                 );
             }
-            return Ok(!exact);
+            return Ok(!prepared);
         }
         prepare_and_record(config, &selection, false)
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
-        if !exact {
+        if !prepared {
             info!("prepared flake shell {}", selection.reference);
         }
         Ok(false)

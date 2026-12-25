@@ -131,11 +131,19 @@ for shell in bash zsh; do
   assert_succeed "MISE_TEST_SHELL=$shell $shell ../steps.sh"
 done
 
+# A file that Git no longer tracks is not in the flake, though it is still there.
+git rm -q --cached label
+assert_fail_contains "mise x -- true" "label"
+git add label
+assert "mise x -- printenv FLAKE_ONLY" "one"
+
 # A broken flake fails the commands that need it, not the prompt.
 cp flake.nix ../flake.nix
 echo '{ broken' >flake.nix
 assert_fail_contains "mise x -- true" "--no-flake"
 assert_succeed "mise x --no-flake -- true"
+# A task that goes without the shell does not need it to work.
+assert_contains "mise run boxed 2>&1" "only=none"
 assert_contains "mise hook-env -s bash 2>/dev/null" "FLAKE_ONLY=one"
 cp ../flake.nix flake.nix
 

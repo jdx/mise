@@ -69,8 +69,10 @@ pub struct Prepare {
 /// A layer from the record of an earlier [prepare_layer].
 pub struct LastLayer {
     pub layer: FlakeLayer,
-    /// Whether preparing it again would give the same shell.
+    /// Whether preparing it again would certainly give the same shell.
     pub exact: bool,
+    /// Whether nothing is known to have changed since.
+    pub unchanged: bool,
     /// What the user should know about it, each a sentence.
     pub notices: Vec<String>,
 }
@@ -97,7 +99,7 @@ pub fn last_layer(
     let notices = record
         .changed()
         .map(|changed| prepared::out_of_date(&shell, changed));
-    let exact = record.is_exact();
+    let (exact, unchanged) = (record.is_exact(&shell), notices.is_none());
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
     let notices = notices
@@ -116,6 +118,7 @@ pub fn last_layer(
             _root: root,
         },
         exact,
+        unchanged,
         notices,
     }))
 }
@@ -214,10 +217,14 @@ pub async fn prepare_layer(
                     .reference
                     .split_once('#')
                     .map_or("", |(_, name)| name);
-                let shell = prepared::Shell::new(dir.clone(), project.explicit_path, name);
+                let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
+                let mut reads = reads;
+                // Nor does the record follow the indexes of submodules.
+                reads.more |= !project.gitlinks.is_empty();
                 prepared::Prepared::new(
                     &shell,
-                    (&project.root, &reads, started),
+                    (&reads, started),
+                    |paths| project.index_digest(paths),
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
                 )

@@ -304,9 +304,10 @@ mise shell --unset --flake  # back to what the project selects
 - A prepared shell keeps its inputs on disk until its flake is gone or nothing
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
-- Some flakes read a whole directory, such as `src = ./.`, or their own Git
-  revision. Commands evaluate those again on every run, and the prompt notices
-  only changes to the single files the evaluation read.
+- Some flakes read or list a whole directory, such as `src = ./.`, or read their
+  own Git revision. Commands check those again on every run, and the prompt can
+  miss changes there. It also does not notice files you add to or remove from
+  the Git index.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
 

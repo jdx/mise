@@ -1984,11 +1984,14 @@ impl Run {
             layer.share_with_children()?;
             crate::cli::flake_args::apply(layer, &mut ts);
             self.context_builder.flake = Some(crate::flake::layer_env(layer));
-        } else if deps_engine.is_some()
-            && let Some(shells) = &self.context_builder.project_shells
+        } else if let Some(shells) = &self.context_builder.project_shells
+            && let Some(engine) = &deps_engine
+            // Tasks prepare the shell they need: only a step that can run here
+            // needs it now.
+            && engine.list_providers().iter().any(|step| step.is_auto())
+            && let Some(selection) = crate::flake::selection(&config)
         {
-            let files = || async { Ok(config.config_files.clone()) };
-            ts.flake = Box::pin(shells.get(&config, (None, None), files)).await?;
+            ts.flake = Box::pin(shells.get(&config, selection)).await?;
         }
 
         // Run auto-enabled deps steps (unless --no-deps)

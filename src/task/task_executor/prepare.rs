@@ -87,14 +87,19 @@ impl TaskExecutor {
         }
         // The flake shell's variables are there for the task's env templates
         // to read. An explicit one's PATH entries lead the task's PATH.
-        toolset.flake = Box::pin(self.context_builder.task_flake(config, task, task_cf)).await?;
-        if toolset.flake.is_some() && toolset.explicit_flake().is_none() {
+        toolset.flake = self.context_builder.flake.clone();
+        if let Some((shells, selection)) =
+            Box::pin(self.context_builder.project_shell(config, task, task_cf)).await?
+        {
+            // Before the shell is prepared: a task that goes without it must
+            // not fail with it.
             let (sandbox, _) =
                 Box::pin(self.build_sandbox_and_output_dirs(task, config, SandboxUse::EnvOnly))
                     .await?;
             if sandbox.is_active() {
                 crate::flake::left_out_of_sandbox(&format!("task {}", task.name));
-                toolset.flake = None;
+            } else {
+                toolset.flake = Box::pin(shells.get(config, selection)).await?;
             }
         }
         trace!(

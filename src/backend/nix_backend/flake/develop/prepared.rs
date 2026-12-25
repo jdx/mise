@@ -8,7 +8,7 @@
 //! the slot's paths and hold no lock.
 use super::super::super::roots::{NixRoot, slots::SLOTS};
 use super::super::evaluations::Reads;
-use super::super::project::Location;
+use super::super::project::{self, Location};
 use super::super::{authorize, ensure_enabled, parse_reference};
 use super::slots;
 use crate::config::Config;
@@ -39,6 +39,9 @@ const NOTE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) struct Shell {
     /// The directory containing flake.nix.
     dir: PathBuf,
+    /// The source root.
+    root: PathBuf,
+    in_git: bool,
     /// Selected with `path:`, so Git does not decide what is in the source.
     explicit_path: bool,
     /// Empty for the default shell.
@@ -46,10 +49,12 @@ pub(super) struct Shell {
 }
 
 impl Shell {
-    pub(super) fn new(dir: PathBuf, explicit_path: bool, name: &str) -> Self {
+    pub(super) fn new(found: Location, explicit_path: bool, name: &str) -> Self {
         Self {
             // Collected again, since joining an empty path adds a slash.
-            dir: dir.components().collect(),
+            dir: found.flake.components().collect(),
+            root: found.root,
+            in_git: found.in_git,
             explicit_path,
             name: if name == "default" { "" } else { name }.to_string(),
         }
@@ -62,7 +67,7 @@ impl Shell {
         let (named, explicit_path, name) = parse_reference(&selection.reference)?;
         let found = Location::find(named, explicit_path)?;
         authorize(config, named, &found.root, &found.flake, false)?;
-        Ok(Self::new(found.flake, explicit_path, name))
+        Ok(Self::new(found, explicit_path, name))
     }
 
     pub(super) fn record(&self, root: &Path) -> PathBuf {
@@ -119,6 +124,8 @@ pub(super) struct Prepared {
     slot: usize,
     variables: BTreeMap<String, String>,
     reads: Vec<Read>,
+    /// Which of `reads` the Git index had, if it decides what is in the source.
+    index: Option<String>,
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
     more: bool,
@@ -277,10 +284,12 @@ impl Read {
 impl Prepared {
     pub(super) fn new(
         shell: &Shell,
-        (source_root, reads, started): (&Path, &Reads, SystemTime),
+        (reads, started): (&Reads, SystemTime),
+        index: impl FnOnce(&mut dyn Iterator<Item = &str>) -> Option<String>,
         (drv, attribute, slot): (&str, &str, usize),
         variables: &BTreeMap<String, String>,
     ) -> Self {
+        let source_root = &shell.root;
         let mut entries = reads.entries.clone();
         // Whatever evaluation reported, the flake and its lock decide the shell.
         if let Ok(flake) = shell.dir.strip_prefix(source_root) {
@@ -295,6 +304,8 @@ impl Prepared {
             .listings
             .iter()
             .map(|path| Read::listed(source_root, path.clone()));
+        let more = reads.more;
+        let reads: Vec<Read> = entries.chain(listings).collect();
         Self {
             format: FORMAT,
             mise: env!("CARGO_PKG_VERSION").to_string(),
@@ -304,8 +315,9 @@ impl Prepared {
             root: source_root.to_path_buf(),
             slot,
             variables: variables.clone(),
-            reads: entries.chain(listings).collect(),
-            more: reads.more,
+            index: index(&mut reads.iter().map(|read| read.path.as_str())),
+            reads,
+            more,
         }
     }
 
@@ -339,9 +351,26 @@ impl Prepared {
             })
     }
 
-    /// Whether evaluating again would certainly give this same shell.
-    pub(super) fn is_exact(&self) -> bool {
-        !self.more && self.mise == env!("CARGO_PKG_VERSION") && self.changed().is_none()
+    /// Whether evaluating again would certainly give this same shell. It is
+    /// not certain with a listed directory: [listing] skips some names.
+    pub(super) fn is_exact(&self, shell: &Shell) -> bool {
+        let listed = |read: &Read| matches!(read.state, State::Listing(_));
+        !self.more
+            && self.mise == env!("CARGO_PKG_VERSION")
+            && self.root == shell.root
+            && !self.reads.iter().any(listed)
+            && self.changed().is_none()
+            && self.has_index_of(shell)
+    }
+
+    /// Whether Git includes the same files: `git add` and `git rm --cached`
+    /// change the source without touching them.
+    fn has_index_of(&self, shell: &Shell) -> bool {
+        if !shell.in_git {
+            return self.index.is_none();
+        }
+        let paths = self.reads.iter().map(|read| read.path.as_str());
+        self.index.is_some() && self.index == project::index_digest(&shell.root, paths)
     }
 
     pub(super) fn slot(&self) -> usize {
@@ -498,12 +527,22 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn shell(dir: &Path, explicit_path: bool, name: &str) -> Shell {
+        let found = Location {
+            root: dir.to_path_buf(),
+            flake: dir.to_path_buf(),
+            in_git: false,
+        };
+        Shell::new(found, explicit_path, name)
+    }
+
     fn prepared(dir: &Path, reads: Reads) -> Prepared {
         // A file system can round times down by a clock tick.
         std::thread::sleep(Duration::from_millis(20));
-        let shell = Shell::new(dir.to_path_buf(), false, "default");
-        let source = (dir, &reads, SystemTime::now());
-        Prepared::new(&shell, source, ("a.drv", "default", 3), &BTreeMap::new())
+        let shell = shell(dir, false, "default");
+        let source = (&reads, SystemTime::now());
+        let slot = ("a.drv", "default", 3);
+        Prepared::new(&shell, source, |_| None, slot, &BTreeMap::new())
     }
 
     fn reads(entries: &[&str], listings: &[&str]) -> Reads {
@@ -523,7 +562,7 @@ mod tests {
         write(&dir.join("shell.nix"), "{ }");
         write(&dir.join("notes"), "a");
         let record = prepared(dir, reads(&["", "shell.nix", "absent.nix"], &[]));
-        assert!(record.is_exact());
+        assert!(record.is_exact(&shell(dir, false, "")));
 
         // Not read, and read but touched only.
         write(&dir.join("notes"), "b");
@@ -551,11 +590,58 @@ mod tests {
         write(&dir.join("build.log"), "");
         write(&dir.join("shells/.ci.nix.swp"), "");
         assert_eq!(record.changed(), None);
+        // The digest skips names, so commands check with an evaluation.
+        assert!(!record.is_exact(&shell(dir, false, "")));
         write(&dir.join("shells/ci.nix"), "");
         assert_eq!(record.changed(), Some("shells"));
         fs::remove_file(dir.join("shells/ci.nix")).unwrap();
         write(&dir.join("ci.nix"), "");
         assert_eq!(record.changed(), Some("."));
+    }
+
+    #[test]
+    fn a_change_of_the_git_index_needs_an_evaluation() {
+        use gix::index::{File, State, entry};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        gix::init(&dir).unwrap();
+        for name in ["flake.nix", "label"] {
+            write(&dir.join(name), "");
+        }
+        let track = |names: &[&str]| {
+            let hash = gix::hash::Kind::Sha1;
+            let mut state = State::new(hash);
+            for name in names {
+                state.dangerously_push_entry(
+                    Default::default(),
+                    hash.empty_blob(),
+                    entry::Flags::empty(),
+                    entry::Mode::FILE,
+                    (*name).into(),
+                );
+            }
+            state.sort_entries();
+            File::from_state(state, dir.join(".git/index"))
+                .write(Default::default(), Default::default())
+                .unwrap();
+        };
+        track(&["flake.nix", "label"]);
+        let mut shell = shell(&dir, false, "");
+        shell.in_git = true;
+        std::thread::sleep(Duration::from_millis(20));
+        let record = Prepared::new(
+            &shell,
+            (&reads(&["label"], &[]), SystemTime::now()),
+            |paths| project::index_digest(&dir, paths),
+            ("a.drv", "default", 3),
+            &BTreeMap::new(),
+        );
+        assert!(record.is_exact(&shell));
+        track(&["flake.nix", "label", "unrelated"]);
+        assert!(record.is_exact(&shell));
+        track(&["flake.nix"]);
+        assert_eq!(record.changed(), None);
+        assert!(!record.is_exact(&shell));
     }
 
     #[test]
@@ -575,7 +661,7 @@ mod tests {
         let project = tmp.path().join("p");
         fs::create_dir(&project).unwrap();
         write(&project.join("flake.nix"), "{ }");
-        let shell = Shell::new(project.clone(), false, "");
+        let shell = shell(&project, false, "");
         let path = shell.record(tmp.path());
         assert_eq!(kept_slots(&runtime).len(), 0);
         prepared(&project, reads(&[], &[])).save(&path).unwrap();
@@ -601,7 +687,7 @@ mod tests {
     #[test]
     fn each_selection_has_its_own_record() {
         let record = |dir: &str, explicit, name| {
-            Shell::new(dir.into(), explicit, name).record(Path::new("/r"))
+            shell(Path::new(dir), explicit, name).record(Path::new("/r"))
         };
         assert_eq!(record("/p", false, ""), record("/p/", false, "default"));
         assert_ne!(record("/p", false, ""), record("/p", false, "ci"));

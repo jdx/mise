@@ -635,17 +635,14 @@ impl TaskContextBuilder {
         ))
     }
 
-    /// The flake shell for a task's toolset: the one `--flake` selected, or else the one
-    /// that `[flake]` in the task's own config hierarchy does.
-    pub(crate) async fn task_flake(
+    /// The flake shell that `[flake]` in the task's own config hierarchy selects, unless
+    /// `--flake` selected one for every task. Prepares nothing.
+    pub(crate) async fn project_shell(
         &self,
         config: &Arc<Config>,
         task: &Task,
         task_cf: Option<&Arc<dyn ConfigFile>>,
-    ) -> Result<Option<Arc<crate::toolset::FlakeEnv>>> {
-        if self.flake.is_some() {
-            return Ok(self.flake.clone());
-        }
+    ) -> Result<Option<(&crate::flake::ProjectShells, crate::flake::Selection)>> {
         let Some(shells) = &self.project_shells else {
             return Ok(None);
         };
@@ -657,7 +654,8 @@ impl TaskContextBuilder {
             })
         };
         let hierarchy = (dir, task.mise_env().map(String::from));
-        shells.get(config, hierarchy, files).await
+        let selection = shells.selection(hierarchy, files).await?;
+        Ok(selection.map(|selection| (&**shells, selection)))
     }
 
     /// The toolsets the secrets source of a monorepo task, or one with `mise_env`, is set up with: every tool in reach, to
