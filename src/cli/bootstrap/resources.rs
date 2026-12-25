@@ -417,7 +417,7 @@ enum BootstrapFirewallCommands {
     ),
     example(
         "mise bootstrap firewall apply",
-        help = "Apply the configured firewall rules after confirmation"
+        help = "Apply the configured firewall rules (prompts when stderr is a terminal)"
     )
 )]
 struct BootstrapFirewallApply {

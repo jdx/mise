@@ -102,7 +102,7 @@ enum BootstrapUserCommands {
     ),
     example(
         "mise bootstrap user apply --yes",
-        help = "Change the login shell without prompting"
+        help = "Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)"
     )
 )]
 struct BootstrapUserApply {

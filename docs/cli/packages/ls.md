@@ -12,7 +12,7 @@ description: "List requested and locked native libraries in `[packages]`"
 
 List requested and locked native libraries in `[packages]`
 
-Shows each declared package, its locked version (or `unlocked`), and where it was declared.
+Shows each package in the selected scope, its locked version (or `unlocked`), and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the task's effective requirements).
 
 ## Flags
 - **`--task <TASK>`** — Include packages visible to this task

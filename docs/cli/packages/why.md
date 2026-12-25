@@ -22,7 +22,7 @@ Shows whether the library is a direct declaration in `[packages]` or a transitiv
 
 ## Examples
 
-Show where openssl is requested or pulled in
+Show whether openssl is a direct request or a transitive dependency of the group
 
 ```
 mise packages why openssl

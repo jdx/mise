@@ -1730,7 +1730,7 @@ current connection unless the config sets `allow_lockout = true`. Check
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap firewall apply --dry-run" help="Preview firewall policy and rule changes"
-            example "mise bootstrap firewall apply" help="Apply the configured firewall rules after confirmation"
+            example "mise bootstrap firewall apply" help="Apply the configured firewall rules (prompts when stderr is a terminal)"
         }
         cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
             flag "-J --json" help="Output in JSON format"
@@ -3249,7 +3249,7 @@ future logins, not to the shell running this command.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap user apply --dry-run" help="Preview login shell changes"
-            example "mise bootstrap user apply --yes" help="Change the login shell without prompting"
+            example "mise bootstrap user apply --yes" help="Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)"
         }
         cmd status help="Show whether your login shell matches `[bootstrap.user]`" effect=read {
             flag "-J --json" help="Output in JSON format"
@@ -3309,8 +3309,9 @@ rebuilds what it needs again.
         long_help #"""
 Print the path to mise's cache directory
 
-Shows the directory where mise stores downloaded archives, version lists,
-and other cached metadata (controlled by `MISE_CACHE_DIR`).
+Shows the cache directory, which holds version lists and other cached
+metadata (controlled by `MISE_CACHE_DIR`). Archives that installs use are
+stored under `MISE_DOWNLOADS_DIR`.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise cache path" help="Print the cache directory path"
@@ -6967,7 +6968,7 @@ A named library and its dependencies share one solution, so other members of the
         long_help #"""
 List requested and locked native libraries in `[packages]`
 
-Shows each declared package, its locked version (or `unlocked`), and where it was declared.
+Shows each package in the selected scope, its locked version (or `unlocked`), and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the task's effective requirements).
 """#
         flag --task help="Include packages visible to this task" {
             arg <TASK>
@@ -6987,7 +6988,7 @@ Shows whether the library is a direct declaration in `[packages]` or a transitiv
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="Library to explain"
-        example "mise packages why openssl" help="Show where openssl is requested or pulled in"
+        example "mise packages why openssl" help="Show whether openssl is a direct request or a transitive dependency of the group"
         example "mise packages why --task test sqlite" help="Explain sqlite in the test task's package group"
     }
     example "mise pkg add openssl zlib" help="Install two libraries for this project"

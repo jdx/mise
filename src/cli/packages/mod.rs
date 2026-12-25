@@ -142,8 +142,9 @@ struct Options {
 
 /// List requested and locked native libraries in `[packages]`
 ///
-/// Shows each declared package, its locked version (or `unlocked`), and where
-/// it was declared.
+/// Shows each package in the selected scope, its locked version (or `unlocked`),
+/// and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the
+/// task's effective requirements).
 #[derive(Debug, Default, usage_rs::Args)]
 #[usage(
     visible_alias = "list",
@@ -167,7 +168,7 @@ struct List {
 #[usage(
     example(
         "mise packages why openssl",
-        help = "Show where openssl is requested or pulled in"
+        help = "Show whether openssl is a direct request or a transitive dependency of the group"
     ),
     example(
         "mise packages why --task test sqlite",

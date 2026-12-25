@@ -2253,7 +2253,7 @@ Preview firewall policy and rule changes
 mise bootstrap firewall apply \-\-dry\-run
 .RE
 .PP
-Apply the configured firewall rules after confirmation
+Apply the configured firewall rules (prompts when stderr is a terminal)
 .PP
 .RS 4
 mise bootstrap firewall apply
@@ -4872,7 +4872,7 @@ Preview login shell changes
 mise bootstrap user apply \-\-dry\-run
 .RE
 .PP
-Change the login shell without prompting
+Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)
 .PP
 .RS 4
 mise bootstrap user apply \-\-yes
@@ -4969,8 +4969,9 @@ mise cache clear \-\-task build
 .SH "MISE CACHE PATH"
 Print the path to mise's cache directory
 
-Shows the directory where mise stores downloaded archives, version lists,
-and other cached metadata (controlled by `MISE_CACHE_DIR`).
+Shows the cache directory, which holds version lists and other cached
+metadata (controlled by `MISE_CACHE_DIR`). Archives that installs use are
+stored under `MISE_DOWNLOADS_DIR`.
 .PP
 \fBUsage:\fR mise cache path [OPTIONS]
 .PP
@@ -10611,7 +10612,7 @@ mise packages upgrade \-\-task test
 .SH "MISE PACKAGES LS"
 List requested and locked native libraries in `[packages]`
 
-Shows each declared package, its locked version (or `unlocked`), and where it was declared.
+Shows each package in the selected scope, its locked version (or `unlocked`), and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the task's effective requirements).
 .PP
 \fBUsage:\fR mise packages ls [OPTIONS]
 .PP
@@ -10658,7 +10659,7 @@ Print help
 Library to explain
 \fBExamples:\fR
 .PP
-Show where openssl is requested or pulled in
+Show whether openssl is a direct request or a transitive dependency of the group
 .PP
 .RS 4
 mise packages why openssl

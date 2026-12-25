@@ -24,7 +24,7 @@ Preview firewall policy and rule changes
 mise bootstrap firewall apply --dry-run
 ```
 
-Apply the configured firewall rules after confirmation
+Apply the configured firewall rules (prompts when stderr is a terminal)
 
 ```
 mise bootstrap firewall apply
