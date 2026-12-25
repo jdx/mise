@@ -370,8 +370,9 @@ win on conflicts. The default and its rollout schedule are described in
 
 With a lockfile for each project, `mise install --monorepo` updates all of them, as
 `mise install` in each project does. `mise install --monorepo node` updates those of
-the projects that ask for `node` in `[tools]` or, with the default `lockfile_mode`, for
-a task. The `lockfile` setting of the directory the command runs in applies to every
+the projects that ask for `node` in `[tools]`. With the default `lockfile_mode`, it also
+updates those of the projects with a task that asks for `node`, and that of the project
+it runs in. The `lockfile` setting of the directory the command runs in applies to every
 project, also to one that sets `lockfile` itself. A tool that several projects ask for
 is installed once and recorded in the lockfile of each. Where their lockfiles pin
 different versions for the same request, such as `node = "22"`, every pinned version is

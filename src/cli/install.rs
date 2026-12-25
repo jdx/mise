@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -493,6 +493,7 @@ impl Install {
             .iter()
             .map(|ta| ta.ba.short.clone())
             .collect();
+        let mut named_tools: BTreeSet<String> = tools.iter().cloned().collect();
         // Collect set of tools that appear in any config file or in a
         // MISE_<TOOL>_VERSION env var. We can't use trs.sources here because
         // load_runtime_args overrides the underlying source with
@@ -583,9 +584,7 @@ impl Install {
         let pins = monorepo_union.as_ref().map(|_| &*install_config);
         dedup_tool_requests(&mut tool_versions, pins);
         ensure_compatible_install_requests(&tool_versions)?;
-        let named_tools = (tool_versions.iter())
-            .map(|tr| tr.ba().short.clone())
-            .collect();
+        named_tools.extend(tool_versions.iter().map(|tr| tr.ba().short.clone()));
         let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
             warn!("no runtimes to install");
