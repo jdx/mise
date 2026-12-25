@@ -359,14 +359,16 @@ pub fn layer_env(layer: &FlakeLayer) -> Arc<FlakeEnv> {
     match *layer {}
 }
 
+/// A config hierarchy: its directory, `None` being the current one, and the
+/// `mise_env` a task loads it with, which can add config files.
+pub type Hierarchy = (Option<PathBuf>, Option<String>);
+
 /// The shells that the `[flake]`s of a task run select. Each is prepared when
 /// the first task that uses it starts, and its inputs are held until the run
 /// ends.
 pub struct ProjectShells {
     may_prepare: bool,
-    /// By the directory whose config hierarchy selects it, `None` being the
-    /// current one.
-    selections: tokio::sync::Mutex<HashMap<Option<PathBuf>, Option<Selection>>>,
+    selections: tokio::sync::Mutex<HashMap<Hierarchy, Option<Selection>>>,
     layers: tokio::sync::Mutex<HashMap<Selection, Option<FlakeLayer>>>,
 }
 
@@ -383,11 +385,11 @@ impl ProjectShells {
         })
     }
 
-    /// The shell selected in the hierarchy of `dir`, which `files` loads.
+    /// The shell selected in `hierarchy`, which `files` loads.
     pub async fn get<F>(
         &self,
         config: &Arc<Config>,
-        dir: Option<PathBuf>,
+        hierarchy: Hierarchy,
         files: impl FnOnce() -> F,
     ) -> Result<Option<Arc<FlakeEnv>>>
     where
@@ -395,11 +397,11 @@ impl ProjectShells {
     {
         let selection = {
             let mut selections = self.selections.lock().await;
-            match selections.get(&dir) {
+            match selections.get(&hierarchy) {
                 Some(selection) => selection.clone(),
                 None => {
                     let selection = selection_in(&files().await?);
-                    selections.insert(dir, selection.clone());
+                    selections.insert(hierarchy, selection.clone());
                     selection
                 }
             }

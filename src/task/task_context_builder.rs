@@ -656,7 +656,8 @@ impl TaskContextBuilder {
                 None => config.config_files.clone(),
             })
         };
-        shells.get(config, dir, files).await
+        let hierarchy = (dir, task.mise_env().map(String::from));
+        shells.get(config, hierarchy, files).await
     }
 
     /// The toolsets the secrets source of a monorepo task, or one with `mise_env`, is set up with: every tool in reach, to

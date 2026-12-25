@@ -1988,7 +1988,7 @@ impl Run {
             && let Some(shells) = &self.context_builder.project_shells
         {
             let files = || async { Ok(config.config_files.clone()) };
-            ts.flake = Box::pin(shells.get(&config, None, files)).await?;
+            ts.flake = Box::pin(shells.get(&config, (None, None), files)).await?;
         }
 
         // Run auto-enabled deps steps (unless --no-deps)
