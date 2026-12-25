@@ -155,8 +155,12 @@ impl Witness {
         let mut seen = Counts::default();
         // Signals keep arriving while mise asks. Go on until neither side has
         // a new one; bounded, so that a steady stream is passed on too. Asking
-        // comes last: the witness gets a signal before mise does, so then it
-        // has accounted for all that mise has.
+        // comes last: the witness gets a group's signal before mise does, so
+        // then it has accounted for all that mise has. POSIX leaves the order
+        // open, but Linux (`attach_pid`, `__kill_pgrp_info`) and macOS
+        // (`pgrp_add_member`, `pgrp_iterate`) both add a new member at the
+        // head of the group's list and signal from there, and the witness is
+        // newer than mise.
         for _ in 0..8 {
             let rest = more();
             let quiet = rest.is_empty();
