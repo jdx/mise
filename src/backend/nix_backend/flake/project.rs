@@ -2,6 +2,7 @@
 
 use super::{ClosureProfile, LocalFlake, revision};
 use eyre::{Result, WrapErr, ensure, eyre};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, FileType};
@@ -19,20 +20,27 @@ pub(super) struct Project {
     pub(super) flake_dir: PathBuf,
     /// Selected with `path:`, so Git does not decide what is in the source.
     pub(super) explicit_path: bool,
+    /// What the Git index has, itself or as a directory.
+    indexed: Option<BTreeSet<PathBuf>>,
+    /// [Self::indexed] without files missing from the worktree.
     tracked: Option<BTreeSet<PathBuf>>,
-    gitlinks: BTreeSet<PathBuf>,
+    pub(super) gitlinks: BTreeSet<PathBuf>,
     replaced_gitlink: bool,
     repository: Option<gix::Repository>,
 }
 
-impl Project {
-    /// `authorize` gets the source root and the directory of the selected
-    /// flake in it, before anything but directory entries is read.
-    pub(super) fn discover(
-        path: &Path,
-        explicit_path: bool,
-        authorize: impl FnOnce(&Path, &Path) -> Result<()>,
-    ) -> Result<Self> {
+/// Where a local flake is, known from directory entries alone.
+pub(super) struct Location {
+    /// As [Project::root].
+    pub(super) root: PathBuf,
+    /// The absolute directory containing flake.nix.
+    pub(super) flake: PathBuf,
+    /// Whether the Git index decides what is in the source.
+    pub(super) in_git: bool,
+}
+
+impl Location {
+    pub(super) fn find(path: &Path, explicit_path: bool) -> Result<Self> {
         let start = path
             .canonicalize()
             .wrap_err_with(|| format!("resolving local flake path {}", path.display()))?;
@@ -49,8 +57,11 @@ impl Project {
                 "no flake.nix in path source {}",
                 start.display()
             );
-            authorize(&start, &start)?;
-            return Ok(Self::path(start, true));
+            return Ok(Self {
+                root: start.clone(),
+                flake: start,
+                in_git: false,
+            });
         }
 
         // Find the closest flake, but keep looking for its worktree root.
@@ -66,13 +77,36 @@ impl Project {
             if entry_type(&dir.join(".git"))?.is_some() {
                 let flake =
                     flake.ok_or_else(|| eyre!("no flake.nix in Git worktree {}", dir.display()))?;
-                authorize(dir, flake)?;
-                return Self::git(dir, flake);
+                return Ok(Self {
+                    root: dir.to_owned(),
+                    flake: flake.to_owned(),
+                    in_git: true,
+                });
             }
         }
         let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
-        authorize(root, root)?;
-        Ok(Self::path(root.to_owned(), false))
+        Ok(Self {
+            root: root.to_owned(),
+            flake: root.to_owned(),
+            in_git: false,
+        })
+    }
+}
+
+impl Project {
+    /// `authorize` gets the source root and the directory of the selected
+    /// flake in it, before anything but directory entries is read.
+    pub(super) fn discover(
+        path: &Path,
+        explicit_path: bool,
+        authorize: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        let found = Location::find(path, explicit_path)?;
+        authorize(&found.root, &found.flake)?;
+        if found.in_git {
+            return Self::git(&found.root, &found.flake);
+        }
+        Ok(Self::path(found.root, explicit_path))
     }
 
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
@@ -105,6 +139,7 @@ impl Project {
             root,
             flake_dir: PathBuf::new(),
             explicit_path,
+            indexed: None,
             tracked: None,
             gitlinks: BTreeSet::new(),
             replaced_gitlink: false,
@@ -135,12 +170,14 @@ impl Project {
 
         let mut replaced_gitlink = false;
         let mut gitlinks = BTreeSet::new();
+        let mut indexed = BTreeSet::new();
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
             let bytes: &[u8] = entry.path(&index).as_ref();
             let relative = index_path(root, bytes)?;
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
             let kind = worktree_kind(root, relative)?;
+            indexed.extend(relative.ancestors().map(Path::to_owned));
             if gitlink {
                 gitlinks.insert(relative.to_owned());
                 // A missing checkout is normal. A file or symlink replacing the
@@ -161,6 +198,7 @@ impl Project {
             root: root.to_owned(),
             flake_dir,
             explicit_path: false,
+            indexed: Some(indexed),
             tracked: Some(tracked),
             gitlinks,
             replaced_gitlink,
@@ -184,12 +222,52 @@ impl Project {
         }))
     }
 
+    pub(super) fn location(&self) -> Location {
+        Location {
+            root: self.root.clone(),
+            flake: self.root.join(&self.flake_dir),
+            in_git: self.repository.is_some(),
+        }
+    }
+
+    /// [index_digest] of the index this project was read from.
+    pub(super) fn index_digest<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<String> {
+        self.indexed
+            .as_ref()
+            .map(|indexed| digest_of(paths, |path| indexed.contains(path)))
+    }
+
     /// Query a source-relative entry during a walk that does not follow symlinks.
     pub(super) fn includes(&self, relative: &Path) -> bool {
         self.tracked
             .as_ref()
             .is_none_or(|paths| paths.contains(relative))
     }
+}
+
+/// A digest of which `paths` the Git index at `root` has, itself or as a
+/// directory. None if it cannot be read.
+pub(super) fn index_digest<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
+    let index = repo.index_or_empty().ok()?;
+    let mut tracked = BTreeSet::new();
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(&index).as_ref();
+        tracked.extend(Path::new(OsStr::from_bytes(path)).ancestors());
+    }
+    Some(digest_of(paths, |path| tracked.contains(path)))
+}
+
+fn digest_of<'a>(paths: impl Iterator<Item = &'a str>, includes: impl Fn(&Path) -> bool) -> String {
+    let mut sha = Sha256::new();
+    for path in paths {
+        sha.update(path.as_bytes());
+        sha.update([0, u8::from(includes(Path::new(path)))]);
+    }
+    hex::encode(sha.finalize())
 }
 
 fn index_path<'a>(root: &Path, bytes: &'a [u8]) -> Result<&'a Path> {

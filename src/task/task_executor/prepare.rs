@@ -2,6 +2,7 @@ use crate::config::{Config, Settings};
 use crate::env_diff::EnvDiff;
 use crate::task::Task;
 use crate::task::TaskTemplateExtras;
+use crate::task::task_cache_sandbox::SandboxUse;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_tool_scope;
@@ -84,9 +85,23 @@ impl TaskExecutor {
             .await?;
             task_tool_scope::apply(config, task, &task_aliases, &tools, &mut toolset);
         }
-        // An explicit flake shell's variables are there for the task's env
-        // templates to read, and its PATH entries lead the task's PATH.
+        // The flake shell's variables are there for the task's env templates
+        // to read. An explicit one's PATH entries lead the task's PATH.
         toolset.flake = self.context_builder.flake.clone();
+        if let Some((shells, selection)) =
+            Box::pin(self.context_builder.project_shell(config, task, task_cf)).await?
+        {
+            // Before the shell is prepared: a task that goes without it must
+            // not fail with it.
+            let (sandbox, _) =
+                Box::pin(self.build_sandbox_and_output_dirs(task, config, SandboxUse::EnvOnly))
+                    .await?;
+            if sandbox.is_active() {
+                crate::flake::left_out_of_sandbox(&format!("task {}", task.name));
+            } else {
+                toolset.flake = Box::pin(shells.get(config, selection)).await?;
+            }
+        }
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,
@@ -337,6 +352,7 @@ impl TaskExecutor {
         // diff baseline so nested mise inherits explicit flake values.
         if let Some(layer) = &self.context_builder.flake {
             layer.apply(&mut env, &mut env_remove)?;
+            layer.mark(&mut env, &mut env_remove);
             pristine = std::borrow::Cow::Owned(layer.over(&pristine)?);
         }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);

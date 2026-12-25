@@ -33,6 +33,14 @@ defines applies the variable that this command prints.
 - **`--raw`** — Connect the install commands' stdin, stdout, and stderr to the terminal
 
   Implies `--jobs=1`.
+- **`--flake[=FLAKE]`** — [experimental] Put a local flake's development shell on top of this shell
+
+  FLAKE is a local directory with an optional #name, as for `mise x
+  --flake`. Without a value, the nearest flake's default shell. This
+  builds what the shell needs, then sets MISE_FLAKE, so that the shell
+  stays when you change directories. The flake's shell hook does not run.
+  With --unset, go back to what the project selects.
+- **`--no-flake`** — Leave out the flake development shell that a project's `[flake]` selects
 - **`-h --help`** — Print help
 
 ## Examples
@@ -55,6 +63,12 @@ Drop every version set with `mise shell` or `MISE_<TOOL>_VERSION`
 
 ```
 mise shell --unset --all
+```
+
+Use the ci development shell of the flake in ./nix
+
+```
+mise shell --flake=./nix#ci
 ```
 
 <!-- generated reference navigation -->

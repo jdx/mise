@@ -43,8 +43,11 @@ missing tools from the config are reported, not installed.
   stdenv setup runs once in a sandbox, and what it exports becomes the
   top layer of the environment: its variables win over every tool,
   [env] and task variable, and its PATH entries come first. The shell
-  hook does not run unless `mise x` is given --hook.
+  hook does not run unless `mise x` is given --hook. To use a shell in
+  a whole project, set `[flake] shell = "default"` in its mise.toml.
 - **`--no-flake`** — Run without a flake development shell
+
+  Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 - **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
 
   Only `mise x` runs the hook. For tasks, use

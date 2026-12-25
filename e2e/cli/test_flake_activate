@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+
+# `[flake]` in mise.toml, at the prompt: `mise activate` applies the shell that
+# an earlier command prepared, and nothing before the project is trusted. It
+# never evaluates or builds, so a shell that is missing or out of date is a
+# message. This test writes the record that `mise install` leaves, so it needs
+# no network and no sandbox; test_flake_activate_slow prepares a real shell.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | linux-arm64 | macos-arm64 | macos-x64) ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir -p project/sub outside
+project=$(cd project && pwd -P)
+cd project
+echo '{ outputs = { self }: throw "evaluated at the prompt"; }' >flake.nix
+echo '{ "nodes": { "root": {} }, "root": "root", "version": 7 }' >flake.lock
+
+# prepare [NAME] [VALUE]: the record of a prepared shell of this project.
+prepare() {
+  python3 - "$MISE_NIX_ROOT" "$project" "${1:-}" "${2:-flake}" "${PREPARED_BY:-$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')}" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+root, project, name, value, version = sys.argv[1:]
+root = Path(root)
+digest = lambda data: hashlib.sha256(data).hexdigest()
+number = 1 if name else 0
+slots = root / 'runtime/l'
+inputs = slots / f'{number:02}'
+tools = inputs / 'bin'
+tools.mkdir(parents=True, exist_ok=True)
+for path in [root, root / 'runtime', slots]:
+    path.chmod(0o700)
+tool = tools / 'flake-tool'
+tool.write_text(f'#!/bin/sh\necho tool-{value}\n')
+tool.chmod(0o755)
+drv = f'/nix/store/{name or "default"}.drv'
+(slots / f'{number:02}.id').write_text(digest(drv.encode()))
+reads = [
+    dict(path=path, stamp=None, state={'File': dict(
+        sha256=digest((Path(project) / path).read_bytes()), executable=False)})
+    for path in ['flake.nix', 'flake.lock']
+]
+record = dict(
+    format=1, mise=version, drv=drv, attribute=f'devShells.{name or "default"}',
+    dir=project, root=project, slot=number, reads=reads, more=False, index=None,
+    variables=dict(NO_PATH='1') if os.environ.get('NO_PATH') else dict(
+        PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
+                   PAGER='flake-pager', BASH_ENV='/flake-bash-env'))
+key = digest(project.encode() + b'\0\0' + name.encode())[:32]
+shells = root / 'runtime/shells'
+shells.mkdir(mode=0o700, exist_ok=True)
+(shells / f'{key}.json').write_text(json.dumps(record))
+PY
+}
+
+cat >session.sh <<'SH'
+# One interactive session. `prompt` is what a shell does before each prompt.
+set -eu
+unset PAGER BASH_ENV
+messages=$PWD/../messages
+prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL" 2>"$messages")"; }
+said() { grep -q "$1" "$messages" || { echo "expected '$1' in:"; cat "$messages"; exit 1; }; }
+quiet() { [ ! -s "$messages" ] || { echo "expected no message:"; cat "$messages"; exit 1; }; }
+path() { echo "$PATH" | tr : '\n' | grep -v '/mise/shims$' | paste -sd: -; }
+is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; exit 1; }; }
+project=$PWD
+SH
+in_shells() {
+  local shell
+  for shell in bash zsh; do
+    command -v $shell >/dev/null || continue
+    assert_succeed "MISE_TEST_SHELL=$shell $shell -c '. ./session.sh; . ./steps.sh'"
+  done
+}
+
+# Without `[flake]` a flake.nix changes nothing, prepared or not.
+prepare
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+echo '[env]' >mise.toml
+cat >steps.sh <<'SH'
+prompt; quiet
+is "${FLAKE_ONLY-none}" none
+SH
+in_shells
+
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+
+[env]
+MIXED = "mise"
+TOML
+
+# Entering, staying and leaving. What runs code is dropped and reported, once.
+cat >steps.sh <<'SH'
+cd ../outside; prompt; quiet
+is "${FLAKE_ONLY-none}" none
+before=$PATH
+cd "$project"; prompt
+said PAGER; said BASH_ENV
+is "$FLAKE_ONLY" flake
+is "$MIXED" mise
+is "$(flake-tool)" tool-flake
+is "${PAGER-none}" none
+is "${BASH_ENV-none}" none
+prompt; quiet
+is "$FLAKE_ONLY" flake
+cd sub; prompt; quiet
+is "$(flake-tool)" tool-flake
+cd ../../outside; prompt; quiet
+is "${FLAKE_ONLY-none}" none
+is "${MIXED-none}" none
+is "$PATH" "$before"
+SH
+in_shells
+
+if command -v fish >/dev/null; then
+  cat >steps.fish <<'FISH'
+set -e PAGER
+cd ../outside
+mise hook-env -s fish 2>/dev/null | source
+set before "$PATH"
+cd ../project
+mise hook-env -s fish 2>/dev/null | source
+test "$FLAKE_ONLY $MIXED "(flake-tool) = "flake mise tool-flake"; or exit 1
+not set -q PAGER; or exit 2
+cd ../outside
+mise hook-env -s fish 2>/dev/null | source
+not set -q FLAKE_ONLY; or exit 3
+test "$PATH" = "$before"; or exit 4
+FISH
+  assert_succeed "fish --no-config steps.fish"
+fi
+
+# A changed flake.lock: the last shell stays, with one message.
+cat >steps.sh <<'SH'
+prompt
+is "$FLAKE_ONLY" flake
+echo >>flake.lock
+prompt; said "flake.lock changed"; said "mise install"
+is "$FLAKE_ONLY" flake
+prompt; quiet
+SH
+cp flake.lock ../flake.lock
+for shell in bash zsh; do
+  command -v $shell >/dev/null || continue
+  cp ../flake.lock flake.lock
+  assert_succeed "MISE_TEST_SHELL=$shell $shell -c '. ./session.sh; . ./steps.sh'"
+done
+cp ../flake.lock flake.lock
+
+# Another named shell that is not prepared, until it is.
+export -f prepare
+cat >steps.sh <<'SH'
+prompt; said "is not prepared"; said "mise install"
+is "${FLAKE_ONLY-none}" none
+is "$MIXED" mise
+prompt; quiet
+SH
+sed -i.bak 's/"default"/"ci"/' mise.toml
+in_shells
+prepare ci ci
+assert_contains "mise hook-env -s bash" "FLAKE_ONLY=ci"
+
+# Tasks get the shell their own config selects, also when `mise_env` or a
+# monorepo project selects another than the task before it in the same run.
+mkdir -p none
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["none"]
+
+[flake]
+shell = "default"
+
+[tasks.show]
+run = 'echo "show=${FLAKE_ONLY:-none}"'
+
+[tasks.show-ci]
+mise_env = "ci"
+run = 'echo "show-ci=${FLAKE_ONLY:-none}"'
+
+[tasks.show-qa]
+mise_env = "qa"
+run = 'echo "show-qa=${FLAKE_ONLY:-none}"'
+TOML
+printf '[flake]\nshell = false\n' >mise.qa.toml
+printf '[flake]\nshell = "ci"\n' >mise.ci.toml
+cat >none/mise.toml <<'TOML'
+[flake]
+shell = false
+
+[tasks.show]
+run = 'echo "none=${FLAKE_ONLY:-none} path=$PATH"'
+TOML
+prepare
+# mise run records trust, which the checks further down must not find.
+for order in "show ::: show-ci ::: show-qa ::: //none:show" "//none:show ::: show-qa ::: show-ci ::: show"; do
+  # shellcheck disable=SC2086
+  output=$(MISE_STATE_DIR="$PWD/../task-state" mise run --jobs=1 $order)
+  assert_contains "echo '$output'" "show=flake"
+  assert_contains "echo '$output'" "show-ci=ci"
+  assert_contains "echo '$output'" "show-qa=none"
+  assert_contains "echo '$output'" "none=none"
+  assert_not_contains "echo '$output' | grep none=" "$MISE_NIX_ROOT"
+done
+rm -r none mise.ci.toml mise.qa.toml
+printf '[flake]\nshell = "ci"\n\n[env]\nMIXED = "mise"\n' >mise.toml
+
+# In an activated shell, a command that goes without the flake shell does not
+# inherit what the prompt set for it. PATH keeps the shell's order for a
+# directory that was on it before, and gets it back.
+cat >steps.sh <<'SH'
+# mise x and mise run record trust, which the checks further down must not find.
+export MISE_STATE_DIR="$PWD/../task-state"
+export MIXED=own PATH="$PATH:$PWD/../inherited:$PWD/../last"
+export __MISE_ORIG_PATH="$PATH" # as mise activate does
+cd ../outside; prompt
+before=$PATH
+cd "$project"; prompt
+is "$FLAKE_ONLY $MIXED" "ci mise"
+is "$(mise x --no-flake -- sh -c 'echo ${FLAKE_ONLY-none} $MIXED')" "none mise"
+is "$(mise run --no-flake show)" "show=none"
+is "$(eval "$(mise env -s bash --no-flake)"; echo "${FLAKE_ONLY-none}")" none
+is "$(mise x -- sh -c 'echo $FLAKE_ONLY')" ci
+# A value the user set over the shell's stays.
+export FLAKE_ONLY=mine
+is "$(mise x --no-flake -- sh -c 'echo $FLAKE_ONLY')" mine
+is "$(eval "$(mise env -s bash --no-flake)"; echo "$FLAKE_ONLY")" mine
+export FLAKE_ONLY=ci
+first() { case "$PATH" in "$inputs:$project/../inherited:"*) ;; *) echo "PATH=$PATH"; exit 1 ;; esac; }
+first
+prompt; cd sub; prompt; cd ..; prompt
+first
+is "$(set +e; eval "$(mise deactivate)"; path)" "$(PATH=$before; path)"
+cd ../outside; prompt
+is "$PATH" "$before"
+is "${FLAKE_ONLY-none} $MIXED" "none own"
+SH
+mkdir -p ../inherited ../last
+printf '\n[tasks.show]\nquiet = true\nrun = '"'"'echo "show=${FLAKE_ONLY:-none}"'"'"'\n' >>mise.toml
+EXTRA_PATH="$project/../inherited" prepare ci ci
+export inputs="$MISE_NIX_ROOT/runtime/l/01/bin"
+in_shells
+
+# Also in a shell that keeps only the first of two equal directories.
+if command -v zsh >/dev/null; then
+  assert_succeed "MISE_TEST_SHELL=zsh zsh -c 'typeset -U path PATH; . ./session.sh; . ./steps.sh'"
+fi
+
+# Only what the shell moved: the user's own order stays for a directory of
+# another tool, which the shell does not name.
+cat >steps.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../task-state"
+system=$(path) own=$project/../own/bin
+export PATH="$system:$own" __MISE_ORIG_PATH="$system:$own"
+cd ../outside; prompt
+cd "$project"; prompt
+is "$FLAKE_ONLY" ci
+case "$(path)" in "$inputs:"*":$own") ;; *) echo "PATH=$PATH"; exit 1 ;; esac
+export PATH="$inputs:$own:$system"
+cd sub; prompt; cd ..; prompt
+is "$(path)" "$inputs:$own:$system"
+cd ../outside; prompt
+is "$(path)" "$own:$system"
+SH
+mkdir -p ../own/bin
+cp mise.toml ../mise.toml.bak
+printf '\n[tools]\nnode = "path:%s"\n' "$project/../own" >>mise.toml
+prepare ci ci
+in_shells
+# A directory that a global tool adds goes below the shell and the project's
+# tools, and above that tool's own, also for a shell that sets no PATH.
+plugin=$MISE_DATA_DIR/plugins/adder
+mkdir -p "$plugin/bin" "$MISE_DATA_DIR/installs/adder/1/bin"
+printf '#!/usr/bin/env bash\necho 1\n' >"$plugin/bin/list-all"
+printf '#!/usr/bin/env bash\nexport MISE_ADD_PATH=/added\n' >"$plugin/bin/exec-env"
+chmod +x "$plugin"/bin/*
+printf '[tools]\nadder = "1"\n' >"$MISE_CONFIG_DIR/config.toml"
+cat >../order.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../task-state"
+mise x -- sh -c 'echo "$PATH"' | tr : '\n' | sed -n -e "s|^$inputs\$|shell|p" -e 's|.*/own/bin$|project|p' \
+  -e 's|^/added$|added|p' -e 's|.*/adder/1/bin$|global|p' | paste -sd' ' -
+SH
+assert "bash ../order.sh" "project shell added global"
+NO_PATH=1 prepare ci
+assert "bash ../order.sh" "project added global"
+rm "$MISE_CONFIG_DIR/config.toml"
+mv ../mise.toml.bak mise.toml
+
+# A record of another source root, which another trust decision was for, is not
+# used: the flake can have become a worktree of its own since.
+sed -i.bak "s|\"root\": \"$project\"|\"root\": \"$project/..\"|" "$MISE_NIX_ROOT"/runtime/shells/*.json
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+prepare
+
+# `mise install` has nothing to do for a current shell, and has to prepare one
+# that another mise version prepared.
+prepare ci ci
+assert_succeed "mise install --dry-run-code"
+PREPARED_BY=2026.1.0 prepare ci ci
+assert_contains "mise install --dry-run 2>&1" "Would prepare flake shell"
+assert_fail "mise install --dry-run-code"
+prepare ci ci
+
+# MISE_FLAKE goes on top, and turns the project's shell off.
+assert_contains "MISE_FLAKE=$project mise hook-env -s bash" "MIXED=flake"
+assert_not_contains "MISE_FLAKE=false mise hook-env -s bash" "FLAKE_ONLY"
+assert "bash -c 'eval \"\$(mise activate bash)\"; mise shell --no-flake; echo \$MISE_FLAKE'" "false"
+assert_empty "bash -c 'eval \"\$(mise activate bash)\"; mise shell --no-flake; mise shell --unset --no-flake; echo \$MISE_FLAKE'"
+
+# Nothing is applied or read before the project is trusted.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+assert_not_contains "MISE_YES=0 mise hook-env -s bash 2>&1 </dev/null || true" "FLAKE_ONLY"
+# Nor when another variable selects it.
+assert_not_contains "cd ../outside && MISE_YES=0 MISE_FLAKE=$project mise hook-env -s bash 2>/dev/null" "FLAKE_ONLY"
+assert_contains "cd ../outside && MISE_YES=0 MISE_FLAKE=$project mise hook-env -s bash 2>&1" "untrusted flake project"
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+
+# A broken selection or no flake at all never fails the prompt.
+echo '{ broken' >flake.nix
+assert_succeed "mise hook-env -s bash"
+rm flake.nix
+assert_contains "mise hook-env -s bash 2>&1" "no flake.nix"
+assert_contains "mise hook-env -s bash 2>/dev/null" "MIXED=mise"
+
+# A global config selects no shell for every folder.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[flake]
+shell = "default"
+TOML
+rm mise.toml
+assert_not_contains "mise hook-env -s bash 2>&1" "no flake.nix"
+assert_contains "mise install --dry-run 2>&1" "[flake]"

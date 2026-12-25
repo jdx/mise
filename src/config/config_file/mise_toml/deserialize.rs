@@ -214,6 +214,7 @@ impl MiseToml {
             dotfile_groups: decl.dotfile_groups,
             history: decl.history,
             upgrade_prs: decl.upgrade_prs,
+            flake: decl.flake,
             vars: decl.vars,
             settings: decl.settings,
             monorepo_root: decl.monorepo_root,

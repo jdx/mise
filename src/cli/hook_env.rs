@@ -62,7 +62,7 @@ impl HookEnv {
         let untrusted_configs = crate::config::skipped_untrusted_configs();
         // Shell activation must stay fast and non-networked; missing tools are
         // handled by the normal install paths instead of hook-env.
-        let ts = ToolsetBuilder::new()
+        let mut ts = ToolsetBuilder::new()
             .with_resolve_options(ResolveOptions {
                 offline: true,
                 ..Default::default()
@@ -110,6 +110,11 @@ impl HookEnv {
             return Ok(());
         }
         time!("should_exit_early false");
+        // Only what an earlier command prepared: a prompt evaluates, downloads
+        // and builds nothing, and a broken flake is a message.
+        let mut flake = crate::flake::activation(&config);
+        ts.flake = flake.env.take();
+        time!("flake shell");
         let old_patches = hook_env::clear_old_env_patches(&*shell);
         let cleared_keys: BTreeSet<&str> = old_patches
             .iter()
@@ -226,14 +231,20 @@ impl HookEnv {
 
         let retain_shims = Settings::get().activate_shims
             && (Settings::get().not_found_auto_install || ts.has_lazy_declarations());
+        let flake_paths = ts
+            .flake
+            .as_ref()
+            .map(|flake| flake.path())
+            .unwrap_or_default();
         patches.extend(self.build_path_operations(
             &user_paths,
             &tool_paths,
+            &flake_paths,
             &__MISE_DIFF.path,
             retain_shims,
         )?);
         patches.push(self.build_diff_operation(&diff)?);
-        let session = hook_env::build_session(
+        let mut session = hook_env::build_session(
             &config,
             mise_env,
             new_aliases.clone(),
@@ -243,6 +254,12 @@ impl HookEnv {
             config_paths.clone(),
         )
         .await?;
+        let flake_notices = match flake.watch.as_mut() {
+            Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
+            None => flake.notices.iter().map(String::as_str).collect(),
+        };
+        session.flake = flake.watch;
+        session.flake_moved = in_original_path(flake_paths);
         patches.push(EnvDiffOperation::Add(
             "__MISE_SESSION".into(),
             hook_env::serialize(&session)?,
@@ -285,6 +302,11 @@ impl HookEnv {
             }
         }
         miseprint!("{daemon_commands}")?;
+        if !self.quiet {
+            for notice in flake_notices {
+                warn!("{notice}");
+            }
+        }
 
         // Build and output alias commands
         let alias_output =
@@ -403,10 +425,12 @@ impl HookEnv {
     /// modifies the PATH and optionally DIRENV_DIFF env var if it exists
     /// user_paths are paths from env._.path config that are prepended (filtered only against user manual additions)
     /// tool_paths are paths from tool installations that should be filtered if already in original PATH
+    /// flake_paths are those of tool_paths that a flake shell orders, so they keep their place
     fn build_path_operations(
         &self,
         user_paths: &[PathBuf],
         tool_paths: &[PathBuf],
+        flake_paths: &[PathBuf],
         to_remove: &[PathBuf],
         retain_shims: bool,
     ) -> Result<Vec<EnvDiffOperation>> {
@@ -481,6 +505,14 @@ impl HookEnv {
                     }
                 }
 
+                // A flake shell moves such a directory to its own place, and a shell that
+                // deduplicates PATH then has it only there. That is not the user's order.
+                hook_env::restore_order(
+                    &mut orig_reordered,
+                    &orig_paths,
+                    &PREV_SESSION.flake_moved,
+                );
+
                 (pre, orig_reordered, post_user)
             }
             _ => (
@@ -527,10 +559,12 @@ impl HookEnv {
                 // or where the canonical form differs from the string representation
 
                 // Filter against post (original PATH)
-                if post.contains(p) {
+                let is_flake = flake_paths.contains(p);
+                if !is_flake && post.contains(p) {
                     return false;
                 }
-                if let Some(canonical) = canonicalize_path_entry(p)
+                if !is_flake
+                    && let Some(canonical) = canonicalize_path_entry(p)
                     && post_canonical.contains(&canonical)
                 {
                     return false;
@@ -731,4 +765,15 @@ fn format_status(status: &str) -> Cow<'_, str> {
     } else {
         status.into()
     }
+}
+
+/// Those of `paths` that were on PATH before mise was activated.
+fn in_original_path(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some(orig) = &*env::__MISE_ORIG_PATH else {
+        return vec![];
+    };
+    let orig = crate::windows_posix::orig_path_for_windows(orig);
+    let orig: HashSet<PathBuf> = split_paths(orig.as_ref()).collect();
+    paths.retain(|path| orig.contains(path));
+    paths
 }
