@@ -143,6 +143,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"sha": sha, "commit": {"message": message, "tree": {"sha": tree}, "author": {"email": email}}}
                 for sha, tree, email, message in commits
             ])
+        if self.path.startswith(API + "/") and self.path.partition("?")[0].endswith("/files"):
+            return self.send(200, [{"filename": "Dockerfile"}, {"filename": ".github/workflows/ci.yml"}])
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -528,13 +530,17 @@ curl -sf "$pull" | jq '{head: .head.ref, body}' >../pull-1.json
 curl -sf -X PATCH -d '{"head":"mise/upgrade-github-actions"}' "$pull" >/dev/null
 curl -sf -d '{"body":"- [x] <!-- mise rebase --> Tick"}' "${pull/pulls/issues}/comments" >/dev/null
 assert_fail_contains "GITHUB_ACTIONS=true mise upgrade --pr --pr-rebase 1 2>&1" "mise/upgrade-github-actions was not rebased"
-curl -sf -X PATCH -d @../pull-1.json "$pull" >/dev/null
 # Neither can its group for images, which still looks at Dockerfiles.
 printf 'jobs:\n  test:\n    container: a/b:1.0\n' >.github/workflows/ci.yml
 images="GITHUB_ACTIONS=true MISE_HTTP_RETRIES=0 MISE_URL_REPLACEMENTS='{\"https://hub.docker.com\": \"http://127.0.0.1:1\"}' mise upgrade --pr --group docker"
 printf 'FROM c/d:1.0\n' >Dockerfile
 assert_fail_contains "$images 2>&1" "c/d"
 assert_not_contains "$images 2>&1 || true" "a/b"
+# A rebase of a pull request that changes a workflow would leave that out.
+curl -sf -X PATCH -d '{"head":"mise/upgrade-docker"}' "$pull" >/dev/null
+curl -sf -d '{"body":"- [x] <!-- mise rebase --> Tick"}' "${pull/pulls/issues}/comments" >/dev/null
+assert_fail_contains "GITHUB_ACTIONS=true mise upgrade --pr --pr-rebase 1 2>&1" "mise/upgrade-docker was not rebased"
+curl -sf -X PATCH -d @../pull-1.json "$pull" >/dev/null
 rm Dockerfile
 rm -r .github "$API_LOG.workflow-token"
 

@@ -242,7 +242,8 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         return Ok(Plan::default());
     }
     let mut config = Config::get().await?;
-    let tools = toolset(&mut config, lock.exists()).await?;
+    // Only an update runs gh-actions-lock, so a preview does not install it.
+    let tools = toolset(&mut config, lock.exists() && !opts.dry_run).await?;
     let (env, removed, paths) = tools.env_with_path_removals_and_paths(&config).await?;
     let paths = tool_paths(paths);
     let temp = super::super::private_tempdir()?;

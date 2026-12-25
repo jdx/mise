@@ -857,13 +857,17 @@ async fn run_groups(
         && super::upgrade_pr::uses_workflow_token().await
     {
         let why = "the workflow's own GITHUB_TOKEN cannot change workflow files. Generate the workflow again with `mise generate github-action --upgrade-pr --token-secret <SECRET> --write`";
-        if selected
+        let actions = selected
             .iter()
-            .any(|name| takes(&config, name, "github-actions"))
+            .any(|name| takes(&config, name, "github-actions"));
+        // Without the images in workflows, a rebase would drop them from a
+        // pull request that another token opened with them.
+        if let Some(request) = request
+            && (actions || request.changes_workflows().await?)
         {
-            if let Some(request) = request {
-                bail!("{} was not rebased: {why}", request.branch);
-            }
+            bail!("{} was not rebased: {why}", request.branch);
+        }
+        if actions {
             warn!("GitHub Actions and images in workflows were not updated: {why}");
         } else {
             info!("images in workflows, if there are any, are not updated: {why}");

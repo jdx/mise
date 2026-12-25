@@ -185,8 +185,9 @@ jobs:
     /// request whose rebase box someone ticked. Pull requests opened with the
     /// workflow's own `GITHUB_TOKEN` do not start other workflows, so
     /// --token-secret names another. The shared action does the work, so that a
-    /// fix to it needs no new workflow. `prefix` is the branch prefix `[upgrade_prs]` sets, when mise.toml has that table,
-    /// and `has_groups` whether the table has groups.
+    /// fix to it needs no new workflow. `prefix` is the branch prefix
+    /// `[upgrade_prs]` sets, when mise.toml has that table, and `has_groups`
+    /// whether the table has groups.
     fn generate_upgrade_pr(&self, prefix: Option<&str>, has_groups: bool) -> eyre::Result<String> {
         let name = self.name();
         if has_groups && (self.deps || self.task.is_some()) {
