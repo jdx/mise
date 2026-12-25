@@ -256,7 +256,7 @@ impl MiseToml {
                             let inline = crate::toolset::parse_tool_options(
                                 &full[start + 1..full.len() - 1],
                             );
-                            for (k, v) in inline.opts {
+                            for (k, v) in ba.alias_opts_for_entry(inline).opts {
                                 registry_opts.opts.entry(k).or_insert(v);
                             }
                         }

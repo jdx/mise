@@ -1194,13 +1194,7 @@ impl BackendArg {
         // `mise use --path` lays another project's entry over an alias that only the
         // current project has, whose credentials are for the URLs beside them. Those
         // that the entry or the command line sets are kept, also when they are the same.
-        let alias_opts = alias_opts.map(|alias| {
-            if config::takes_other_project_options(self) {
-                crate::toolset::without_credential_opts(&alias).unwrap_or(alias)
-            } else {
-                alias
-            }
-        });
+        let alias_opts = alias_opts.map(|alias| self.alias_opts_for_entry(alias));
         let mut opts = ResolvedToolOptions::default();
         opts.apply_registry(&self.registry_opts(), &self.full_without_opts());
         if let Some(manifest_opts) = self.install_manifest_opts() {
@@ -1264,6 +1258,16 @@ impl BackendArg {
 
     fn env_backend_override(&self) -> Option<String> {
         env_backend_override(&self.short)
+    }
+
+    /// `alias`, the options of this tool's `[tool_alias]` value, as they apply under an entry:
+    /// without the credentials when the entry is another project's.
+    pub(crate) fn alias_opts_for_entry(&self, alias: ToolVersionOptions) -> ToolVersionOptions {
+        if config::takes_other_project_options(self) {
+            crate::toolset::without_credential_opts(&alias).unwrap_or(alias)
+        } else {
+            alias
+        }
     }
 
     /// Whether this tool's `[tool_alias]` value carries credentials, such as `headers`.

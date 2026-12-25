@@ -1118,8 +1118,8 @@ impl Config {
     }
 
     /// Whether the `[tool_alias]` that gives `short` its backend here also does in `root`, with
-    /// `extra` as a file of its own. An alias with a template can render to something else there,
-    /// so it has to come from the same file.
+    /// `extra` as a file of its own. The same text means the same credentials: templates in an
+    /// alias render with the env mise was started with, not with a project's `[env]` or `[vars]`.
     pub async fn shares_tool_alias(
         &self,
         short: &str,
@@ -1128,20 +1128,13 @@ impl Config {
     ) -> Result<bool> {
         // the closest config first
         let alias_in = |files: &ConfigMap| {
-            files.iter().find_map(|(path, cf)| {
-                let alias = cf.backend_aliases().shift_remove(short)?;
-                Some((path.clone(), alias))
-            })
+            files
+                .values()
+                .find_map(|cf| cf.backend_aliases().shift_remove(short))
         };
         let files = files_seen_from_root(root, extra).await?;
-        Ok(match (alias_in(&self.config_files), alias_in(&files)) {
-            (Some((here, alias)), Some((there, other))) => {
-                alias == other
-                    && (!crate::tera::contains_template_syntax(&alias)
-                        || crate::lockfile::same_file_path(&here, &there))
-            }
-            _ => false,
-        })
+        let alias = alias_in(&self.config_files);
+        Ok(alias.is_some() && alias == alias_in(&files))
     }
 
     /// Whether this is another directory's config, not the current one's.
