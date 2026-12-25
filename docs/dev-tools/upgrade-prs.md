@@ -240,7 +240,7 @@ keep `persist-credentials: false` on `actions/checkout`, and pass the token to
     private-key: ${{ secrets.UPGRADE_APP_PRIVATE_KEY }}
     permission-contents: write
     permission-pull-requests: write
-    permission-workflows: write
+    # Add permission-workflows: write if any group updates .github/workflows/.
     # Add permission-packages: read if a Docker group checks ghcr.io release ages.
 - run: |
     if [ -n "$REBASE" ]; then
