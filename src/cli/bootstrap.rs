@@ -1226,7 +1226,12 @@ impl Bootstrap {
             let files = system::files::files_from_config(&config)?;
             let edits = system::edits::edits_from_config(&config)?;
             // a prune removes the account's dotfiles that are no longer declared
-            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
+            // and an apply drops what mise recorded for merges that are gone
+            if files.is_empty()
+                && edits.is_empty()
+                && !self.prune_dotfiles
+                && (self.dry_run || !as_user::has_merge_records(user))
+            {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
             } else {
                 as_user::run_part(user, BootstrapPart::Dotfiles, part_flags)?;

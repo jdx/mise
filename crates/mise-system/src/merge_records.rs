@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use eyre::{Result, bail, eyre};
 use mise_util::hash::hash_to_str;
 use mise_util::path::PathExt;
 use mise_util::structured_merge::OwnedKey;
@@ -33,7 +33,7 @@ struct MergeRecord {
     version: u8,
     target: PathBuf,
     id: String,
-    /// the config file that declared the entry
+    /// the config file that declared the entry, see [`config_identity`]
     config: PathBuf,
     keys: Vec<OwnedKey>,
 }
@@ -42,17 +42,41 @@ fn records_dir() -> PathBuf {
     dirs::STATE.join("dotfiles").join("merges")
 }
 
-fn record_path(req: &EditRequest) -> PathBuf {
-    let key = (lexical_normalize(&req.path), &req.id);
+/// The record of the entry `id` for `target` in `config`. The same target and
+/// id in another config file is another entry, with its own source and record.
+pub(crate) fn record_path(target: &Path, id: &str, config: &Path) -> PathBuf {
+    let key = (lexical_normalize(target), id, config_identity(config));
     records_dir().join(format!("{}.toml", hash_to_str(&key)))
 }
 
+/// What names a config file from one run to the next: its path, except that
+/// `mise bootstrap remote` runs from a new staging directory each time, which
+/// is left out.
+fn config_identity(config: &Path) -> PathBuf {
+    for dir in config.ancestors() {
+        let staging = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("mise-bootstrap."));
+        if staging
+            && let Some(parent) = dir.parent()
+            && [Path::new("/tmp"), Path::new("/private/tmp")].contains(&parent)
+            && let Ok(rest) = config.strip_prefix(dir)
+        {
+            return Path::new("mise-bootstrap-remote").join(rest);
+        }
+    }
+    config.to_path_buf()
+}
+
+fn record_path_of(req: &EditRequest) -> PathBuf {
+    record_path(&req.path, &req.id, &req.config_path)
+}
+
 /// The keys `req` last wrote. A missing, unreadable, or foreign record proves
-/// nothing, so it reads as no keys at all and nothing is removed. Neither does
-/// one of the same target and id in another config file: that is another
-/// entry, with another source.
+/// nothing, so it reads as no keys at all and nothing is removed.
 pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
-    let path = record_path(req);
+    let path = record_path_of(req);
     if !path.exists() {
         return vec![];
     }
@@ -62,13 +86,10 @@ pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
         Ok(record)
             if record.version == MERGE_RECORD_VERSION
                 && record.target == lexical_normalize(&req.path)
-                && record.id == req.id =>
+                && record.id == req.id
+                && record.config == config_identity(&req.config_path) =>
         {
-            if record.config == req.config_path {
-                record.keys
-            } else {
-                vec![]
-            }
+            record.keys
         }
         Ok(_) => {
             warn!(
@@ -91,12 +112,12 @@ pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
 /// later stays, which only warrants a warning. The old one must not outlive
 /// it, though: it would let a later apply remove a value the application wrote.
 pub(crate) fn save(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<()> {
-    let path = record_path(req);
+    let path = record_path_of(req);
     let record = MergeRecord {
         version: MERGE_RECORD_VERSION,
         target: lexical_normalize(&req.path),
         id: req.id.clone(),
-        config: req.config_path.clone(),
+        config: config_identity(&req.config_path),
         keys,
     };
     let current = file::read_to_string(&path)
@@ -128,22 +149,32 @@ pub(crate) fn save(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<()> {
 
 /// Drop the record of `req`: whatever it wrote so far stays in the target.
 pub(crate) fn forget(req: &EditRequest) -> Result<()> {
-    remove(&record_path(req))
+    remove(&record_path_of(req))
 }
 
 /// Drop the records of entries that are gone, so a new entry with the same
 /// target and id does not take over their keys. `configs` are the loaded
-/// config files and `declared` the edits in them. An entry of a config file
-/// that is not loaded, such as another project's, keeps its record.
+/// config files and `declared` the records of the entries in them. An entry of
+/// a config file that is not loaded, such as another project's, keeps its
+/// record.
 pub(crate) fn forget_undeclared(
     configs: &HashSet<PathBuf>,
-    declared: &[EditRequest],
+    declared: &HashSet<PathBuf>,
 ) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(records_dir()) else {
-        return Ok(());
+    let configs: HashSet<PathBuf> = configs.iter().map(|path| config_identity(path)).collect();
+    let dir = records_dir();
+    let unlisted = |err: std::io::Error| {
+        eyre!(
+            "failed to list the merge records in {}: {err}",
+            dir.display_user()
+        )
     };
-    let declared: HashSet<PathBuf> = declared.iter().map(record_path).collect();
-    for path in entries.flatten().map(|entry| entry.path()) {
+    let entries = match std::fs::read_dir(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(unlisted)?,
+    };
+    for entry in entries {
+        let path = entry.map_err(unlisted)?.path();
         if declared.contains(&path) {
             continue;
         }
@@ -153,7 +184,8 @@ pub(crate) fn forget_undeclared(
         else {
             continue;
         };
-        if configs.contains(&record.config) || !record.config.exists() {
+        let gone = record.config.is_absolute() && !record.config.exists();
+        if gone || configs.contains(&record.config) {
             remove(&path)?;
         }
     }
@@ -172,5 +204,28 @@ fn remove(path: &Path) -> Result<()> {
             path.display_user()
         ),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_staging_directory_of_a_remote_run_is_left_out() {
+        let remote = Path::new("mise-bootstrap-remote/project/sub/mise.toml");
+        for staged in [
+            "/tmp/mise-bootstrap.a1/project/sub/mise.toml",
+            "/private/tmp/mise-bootstrap.B2/project/sub/mise.toml",
+        ] {
+            assert_eq!(config_identity(Path::new(staged)), remote);
+        }
+        for path in [
+            "/tmp/project/mise.toml",
+            "/home/me/mise-bootstrap.a1/project/mise.toml",
+            "/home/me/.config/mise/config.toml",
+        ] {
+            assert_eq!(config_identity(Path::new(path)), Path::new(path));
+        }
     }
 }

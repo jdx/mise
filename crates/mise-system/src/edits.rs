@@ -25,6 +25,7 @@
 //! `(path, id)` — a more local config overrides an edit with the same id,
 //! exactly like whole-file entries override by target.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
@@ -1351,22 +1352,44 @@ pub fn forget_merged_keys(requests: &[EditRequest]) -> Result<()> {
     Ok(())
 }
 
-/// Forget what entries wrote that the loaded config files no longer declare. An
-/// entry of a group that is not selected is still declared.
+/// The merge edits of `groups`, whether or not they are selected.
+pub fn merges_of_groups(config: &Config, groups: &[String]) -> Vec<EditRequest> {
+    config
+        .bootstrap_config_maps()
+        .iter()
+        .flat_map(crate::dotfile_groups::group_edits)
+        .filter(|req| matches!(req.op, EditOp::Merge { .. }))
+        .filter(|req| req.group.as_ref().is_some_and(|name| groups.contains(name)))
+        .collect()
+}
+
+/// Forget what merges wrote that the loaded config files no longer declare. An
+/// entry is declared while its key is there, also when it is not valid, a more
+/// local file overrides it, or its group is not selected.
 pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
-    let maps = config.bootstrap_config_maps();
-    let declared: Vec<_> = maps
-        .iter()
-        .flat_map(|files| {
-            edits_from_config_files(files)
-                .into_iter()
-                .chain(crate::dotfile_groups::group_edits(files))
-        })
-        .collect();
-    let configs = maps
-        .iter()
-        .flat_map(|files| files.keys().cloned())
-        .collect();
+    let mut configs = HashSet::new();
+    let mut declared = HashSet::new();
+    for (path, cf) in config.bootstrap_config_maps().into_iter().flatten() {
+        let entries = cf.dotfiles_config().map(|dotfiles| dotfiles.0);
+        let group_entries = cf
+            .dotfile_groups_config()
+            .into_iter()
+            .flat_map(|groups| groups.0.into_values())
+            .filter_map(|group| group.get("entries")?.as_table().cloned());
+        for (key, value) in entries
+            .into_iter()
+            .flatten()
+            .chain(group_entries.into_iter().flatten())
+        {
+            if value.get("merge").is_some()
+                && let Some((path_raw, id)) = split_edit_key(&key)
+            {
+                let target = file::replace_path(&path_raw);
+                declared.insert(merge_records::record_path(&target, &id, &path));
+            }
+        }
+        configs.insert(path);
+    }
     merge_records::forget_undeclared(&configs, &declared)
 }
 

@@ -195,11 +195,15 @@ as `differs (no longer in the source: plugins."old@market".enabled)`, and
   chosen the value, so mise ignores an entry that has both, with a warning.
 - Deleting the whole entry removes nothing. To retire all of its keys, empty the
   source file and apply, then delete the entry.
-- An entry is its target, its id, and the config file that declares it. When you
-  move one to another config file, apply once before you delete a key from its
-  source. The next `mise dot apply` or `mise bootstrap` that loads the config
-  file drops the record of a deleted entry. If you add the entry back before
-  then, it still owns its old keys.
+- An entry is its target, its id, and the config file that declares it, so an
+  entry in another project does not remove what this one wrote. When you move
+  one to another config file, apply once before you delete a key from its source.
+- The next `mise dot apply` or `mise bootstrap` that loads the config file drops
+  the record of a deleted entry. If you add the entry back before then, it still
+  owns its old keys.
+- On a host that [`mise bootstrap remote`](/bootstrap/remote.html) copies projects
+  to, the config file is known by its path in the project. Give entries for the
+  same file in different projects different ids there.
 
 ### Switch from symlink to merge
 

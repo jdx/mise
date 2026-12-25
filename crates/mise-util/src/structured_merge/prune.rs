@@ -304,9 +304,11 @@ fn tree(format: Format, text: &str, what: &str) -> Result<Tree> {
             let mut tree = yaml_tree(&map)?;
             // parsed values drop tags, so `!secret a` would equal `a`
             match yaml_features(text) {
-                (true, true) => bail!(
-                    "the YAML {what} uses both tags and anchors or aliases; expand the aliases"
-                ),
+                // the tree with the tags does not resolve aliases, so any value
+                // may have a tag that is not seen here
+                (true, true) => tree
+                    .values_mut()
+                    .for_each(|node| mark_unsure(node, "tags and aliases")),
                 (true, false) => {
                     if let Doc::YamlTree(Some(doc)) = parse(format, text, what, false)? {
                         add_yaml_tags(&mut tree, &doc.root);
@@ -842,6 +844,16 @@ mod tests {
             assert_eq!(pruned.changed.len(), 1, "{source} {target}");
             assert_eq!(pruned.text, target);
         }
+        // with aliases as well, any value may have a tag, so all stay
+        let both = "x: 1\nbase: &b !secret a\nkid: *b\n";
+        let recorded = owned_keys(Format::Yaml, "x: 1\nkid: a\n").unwrap();
+        let pruned = prune(Format::Yaml, both, &recorded, &[]).unwrap();
+        assert_eq!(pruned.changed, ["x", "kid"]);
+        assert_eq!(pruned.text, both);
+        // and a source like that still says which keys it sets
+        let pruned = prune(Format::Yaml, "x: 1\nkid: a\n", &recorded, &[both]).unwrap();
+        assert_eq!(pruned.changed.len() + pruned.removed.len(), 0);
+        assert_eq!(owned_keys(Format::Yaml, both).unwrap().len(), 3);
         // the alias keeps its value when the anchor it named goes
         let recorded = owned_keys(Format::Yaml, "base: {x: 1}\n").unwrap();
         let pruned = prune(Format::Yaml, "base: &b {x: 1}\nkid: *b\n", &recorded, &[]).unwrap();

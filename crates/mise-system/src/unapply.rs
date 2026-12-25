@@ -11,7 +11,7 @@
 //! left in place unless `--force` is given, in the same way `mise dot unapply`
 //! preserves files it cannot identify as managed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eyre::Result;
@@ -361,10 +361,14 @@ pub async fn plan(
 
     let base_edits = edits::edits_from_config(&base)?
         .iter()
-        .map(edit_key)
-        .collect::<HashSet<_>>();
+        .map(|request| (edit_key(request), request.config_path.clone()))
+        .collect::<HashMap<_, _>>();
     for request in edits::edits_from_config(config)? {
-        if base_edits.contains(&edit_key(&request)) {
+        if let Some(base_config) = base_edits.get(&edit_key(&request)) {
+            // the edit stays, but the module's own declaration of it is gone
+            if *base_config != request.config_path {
+                unapply.released.push(request);
+            }
             continue;
         }
         let name = format!("{}/{}", request.path_raw, request.id);
