@@ -1206,7 +1206,9 @@ impl BackendArg {
         }
         // The layers that follow are a tool's entry in config, which in safe mode
         // can be a project's.
-        let beneath = Settings::safe_mode().then(|| opts.effective().opts.clone());
+        let withhold = config::takes_other_project_options(self)
+            || Settings::safe_mode() && config::safe_mode_withholds_credentials(self);
+        let beneath = withhold.then(|| opts.effective().opts.clone());
         if let Some(config_opts) = config_opts {
             opts.apply_overrides(&config_opts, ToolOptionSource::Config);
         }
@@ -1222,9 +1224,10 @@ impl BackendArg {
         // the entry of a project's tool changes any option, the credentials from
         // beneath it are withheld. They are told apart by value, not by source:
         // the entry's layers are effective options, which repeat the alias's.
+        // `mise use --path` lays another project's entry over an alias of the
+        // current one, where the same goes in any mode.
         if let Some(beneath) = beneath
             && opts.effective().opts != beneath
-            && config::safe_mode_withholds_credentials(self)
         {
             opts.withhold_credentials_from(&beneath);
         }

@@ -334,6 +334,7 @@ impl Use {
                 render_as_seen_from(target.as_ref(), view).await?;
             }
             let entries = self.target_entries(target.as_ref())?;
+            record_aliases_not_seen_from(&config, target.as_ref(), &entries);
             // Loading the project's config can run its env scripts, so a dry run, which runs
             // no hook, leaves it out.
             let mut runs_hook = false;
@@ -808,6 +809,26 @@ impl Use {
     /// Per-tool and global setting fallbacks are handled in ToolRequest::resolve.
     fn get_before_date(&self) -> Result<Option<Timestamp>> {
         resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())
+    }
+}
+
+/// Keep the credentials of an alias that the current project gives a tool of `entries` from the
+/// URLs those entries name. An alias from global config, or from a config above `cf` too,
+/// applies in the project of `cf` as well, so it keeps them.
+fn record_aliases_not_seen_from(config: &Config, cf: &dyn ConfigFile, entries: &ToolRequestSet) {
+    let root = cf.config_root();
+    let elsewhere = config
+        .config_files
+        .values()
+        .filter(|loaded| {
+            !config::is_global_config(loaded.get_path()) && !root.starts_with(loaded.config_root())
+        })
+        .flat_map(|loaded| loaded.backend_aliases().into_keys())
+        .collect::<std::collections::HashSet<_>>();
+    for ba in entries.list_tools() {
+        if elsewhere.contains(&ba.short) {
+            config::record_other_project_options(ba);
+        }
     }
 }
 

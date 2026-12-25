@@ -162,6 +162,27 @@ fn safe_mode_tools_name(tools: &std::sync::Mutex<BTreeSet<String>>, ba: &Backend
     tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
 }
 
+/// Records that `ba`, a tool that the current project aliases, takes the options of another
+/// project's entry; see [`takes_other_project_options`].
+pub fn record_other_project_options(ba: &BackendArg) {
+    OTHER_PROJECT_OPTIONS
+        .lock()
+        .unwrap()
+        .extend([ba.short.clone(), ba.full_without_opts()]);
+}
+
+static OTHER_PROJECT_OPTIONS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether another project's entry supplies options to `ba` on top of an alias that only the
+/// current project has, as with `mise use --path`. The credentials of that alias are not for
+/// the URLs of the other project.
+pub(crate) fn takes_other_project_options(ba: &BackendArg) -> bool {
+    // every tool's options are resolved through here, and hardly any command records one
+    !OTHER_PROJECT_OPTIONS.lock().unwrap().is_empty()
+        && safe_mode_tools_name(&OTHER_PROJECT_OPTIONS, ba)
+}
+
 /// The tools that global or system config declares or maps to a backend,
 /// recorded in safe mode by [`load_aliases`] and [`record_safe_mode_tool`]; see
 /// [`is_safe_mode_global_tool`] and [`safe_mode_withholds_credentials`].

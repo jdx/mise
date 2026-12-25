@@ -148,11 +148,11 @@ use trust::{
 pub(crate) use trust::{
     is_safe_mode_global_tool, is_safe_mode_global_tool_url, is_safe_mode_project_tool,
     record_safe_mode_global_tool_urls, record_safe_mode_global_tools, record_safe_mode_tool,
-    safe_mode_withholds_credentials, skip_untrusted_path,
+    safe_mode_withholds_credentials, skip_untrusted_path, takes_other_project_options,
 };
 pub use trust::{
-    skip_untrusted_configs, skip_untrusted_configs_for_shim, skipped_untrusted_configs,
-    skipped_untrusted_configs_with_reasons,
+    record_other_project_options, skip_untrusted_configs, skip_untrusted_configs_for_shim,
+    skipped_untrusted_configs, skipped_untrusted_configs_with_reasons,
 };
 pub use warnings::warn_use_toml_disabled;
 use warnings::{warn_if_auto_env_files_exist, warn_if_use_toml_loads_home_tool_versions};
