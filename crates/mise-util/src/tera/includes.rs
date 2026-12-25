@@ -206,7 +206,9 @@ fn included_name(tag: &str) -> Option<String> {
                 'n' => '\n',
                 't' => '\t',
                 'r' => '\r',
-                c => c,
+                c @ ('"' | '\'' | '/' | '\\') => c,
+                // a syntax error, which Tera reports better than a missing file
+                _ => return None,
             }),
             c => name.push(c),
         }

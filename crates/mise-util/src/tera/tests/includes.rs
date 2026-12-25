@@ -167,6 +167,11 @@ fn only_include_tags_are_loaded() {
         includes(r#"{% include "a\"b\\c" %}"#, false),
         [one("a\"b\\c")]
     );
+    // an escape Tera 2 rejects is left for it to report
+    let invalid = r#"{% include "a\qb" %}"#;
+    assert_eq!(includes(invalid, false), []);
+    let err = render_in(Path::new("/"), invalid, false).unwrap_err();
+    assert!(err.contains("unexpected escape character"), "{err}");
     assert_eq!(
         includes(
             "{% macro m() %}{% include 'macro' %}{% endmacro %}\
