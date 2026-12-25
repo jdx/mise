@@ -265,6 +265,12 @@ fn with_only(req: &FileRequest, only: Vec<PathBuf>) -> FileRequest {
 /// The target itself may be a link, which stays unless it is one of the first.
 /// Also the directories an apply that failed has left half way between the two.
 fn replaced_links(req: &FileRequest, path: &Path) -> Result<Vec<PathBuf>> {
+    if req.mode == FileMode::Copy {
+        // a link an earlier copy made, where the source has a directory now
+        let mut links = files::outgrown_links(&with_only(req, vec![path.to_path_buf()]))?;
+        links.retain(|link| beneath(path, link) && link.starts_with(&req.target));
+        return Ok(links);
+    }
     if req.mode != FileMode::SymlinkEach {
         return Ok(vec![]);
     }

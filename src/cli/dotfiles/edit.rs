@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
-use crate::system::files::FileMode;
+use crate::system::files::{CopyKind, FileMode};
 use crate::system::history::OperationScope;
 use crate::system::history::tracked::{self, TrackedSet};
 use crate::ui::prompt;
@@ -418,6 +418,17 @@ fn group_file_request(
             req.group.as_deref().unwrap_or_default()
         );
     };
+    // a single-file copy would follow the link and leave a file in its place
+    if req.mode == FileMode::Copy
+        && let CopyKind::Link(text) = system::files::copy_kind(req, &source)?
+    {
+        bail!(
+            "{}: dotfile group {} recreates this symlink to {}, so there is no file to apply; run `mise dot apply` to apply the group",
+            target.display_user(),
+            req.group.as_deref().unwrap_or_default(),
+            text.display_user()
+        );
+    }
     let mode = match req.mode {
         FileMode::SymlinkEach => FileMode::Symlink,
         mode => mode,
