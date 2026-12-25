@@ -193,8 +193,10 @@ impl Witness {
             }
         }
         // A command that left mise's group got none of them. If it left or
-        // came back meanwhile, passing on one too many beats losing one. The
-        // witness was asked all the same, so that nothing is left for later.
+        // came back meanwhile, passing on one too many beats losing one. One
+        // that was back before the first look cannot be told from one that
+        // never left, and misses the signal. The witness was asked all the
+        // same, so that nothing is left for later.
         if was_outside || outside() {
             self.expected = Default::default();
             return received;
