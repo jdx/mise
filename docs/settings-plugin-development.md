@@ -113,30 +113,27 @@ of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
 ```lua [hooks/settings_read.lua]
-local file = require("file")
+local cmd = require("cmd")
 local json = require("json")
 local NULL = json.decode("null")
 
-local function settings_path()
-  local home = os.getenv("HOME")
-  if not home then
-    error("HOME is not set")
-  end
-  return file.join_path(home, ".config", "desk", "settings.json")
-end
+local KEYS = {
+  ["appearance.blur"] = { option = "decoration:blur:enabled", as_bool = true },
+  ["appearance.blur_strength"] = { option = "decoration:blur:size" },
+}
 
 function PLUGIN:SettingsRead(ctx)
-  local path = settings_path()
-  if not file.exists(path) then
-    return { values = {} }
-  end
-
-  local data = json.decode(file.read(path))
   local values = {}
   for _, key in ipairs(ctx.keys) do
-    local current = data[key]
-    if current ~= nil and current ~= NULL then
-      values[key] = current
+    local spec = KEYS[key]
+    if spec then
+      local out = cmd.exec('hyprctl -j getoption "$OPT"', {
+        env = { OPT = spec.option },
+      })
+      local raw = json.decode(out).int
+      if raw ~= nil and raw ~= NULL then
+        values[key] = spec.as_bool and (raw ~= 0) or raw
+      end
     end
   end
   return { values = values }
@@ -154,46 +151,42 @@ unrelated keys. Return nothing, or `follow_up`, a list of steps the user must
 take for the change to show:
 
 ```lua [hooks/settings_write.lua]
-local file = require("file")
-local json = require("json")
+local cmd = require("cmd")
 
-local function settings_dir()
-  local home = os.getenv("HOME")
-  if not home then
-    error("HOME is not set")
-  end
-  return file.join_path(home, ".config", "desk")
-end
+local KEYS = {
+  ["appearance.blur"] = {
+    option = "decoration:blur:enabled",
+    format = function(v)
+      if type(v) ~= "boolean" then
+        error("appearance.blur must be a boolean")
+      end
+      return v and "true" or "false"
+    end,
+  },
+  ["appearance.blur_strength"] = {
+    option = "decoration:blur:size",
+    format = function(v)
+      if type(v) ~= "number" or math.abs(v) == math.huge or math.floor(v) ~= v then
+        error("appearance.blur_strength must be an integer")
+      end
+      return string.format("%d", v)
+    end,
+  },
+}
 
 function PLUGIN:SettingsWrite(ctx)
-  local dir = settings_dir()
-  local path = file.join_path(dir, "settings.json")
-  file.mkdir(dir)
-
-  local data = {}
-  if file.exists(path) then
-    data = json.decode(file.read(path))
-  end
-
   for _, change in ipairs(ctx.changes) do
-    data[change.key] = change.to
+    local spec = KEYS[change.key]
+    if not spec then
+      error("unknown setting: " .. change.key)
+    end
+    cmd.exec('hyprctl keyword "$OPT" "$VAL"', {
+      env = { OPT = spec.option, VAL = spec.format(change.to) },
+    })
   end
-
-  local encoded = json.encode(data) .. "\n"
-  local tmp = path .. ".tmp"
-  local handle, open_err = io.open(tmp, "w")
-  if not handle then
-    error("failed to open " .. tmp .. ": " .. tostring(open_err))
-  end
-  local ok, write_err = handle:write(encoded)
-  local closed, close_err = handle:close()
-  if not ok or not closed then
-    pcall(file.remove, tmp)
-    error("failed to write " .. path .. ": " .. tostring(write_err or close_err))
-  end
-  file.move(tmp, path)
-
-  return { follow_up = { "log out and back in to apply the new theme" } }
+  return {
+    follow_up = { "add the values to hyprland.conf to persist across restarts" },
+  }
 end
 ```
 
@@ -201,11 +194,10 @@ After `SettingsWrite`, mise calls `SettingsRead` again and fails if a key still
 differs, listing the `follow_up` steps in the error. mise compares numbers by
 value, so `4` and `4.0` match; other values must have the same type, so `4` and
 `"4"` differ. Lua 5.1 stores numbers as 64-bit floats and holds integers exactly
-only up to 2^53, so mise refuses to write a larger one. When a plugin decodes
-and rewrites a whole JSON file, unrelated integers in that file beyond 2^53 are
-also rounded during decode and are not caught by the post-write check, which
-inspects only changed keys; prefer targeted key-level commands when the target
-store holds large integers.
+only up to 2^53, so mise refuses to write a larger one. Prefer targeted
+key-level commands over decoding and rewriting whole configuration files, which
+can lose file permissions, race under concurrent runs, or round unrelated
+integers beyond 2^53.
 
 ## Rules {#rules}
 

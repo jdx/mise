@@ -103,5 +103,6 @@ the pinned version if it is available in the enabled repositories.
 
 [`mise oci`](/dev-tools/mise-oci.html) also reads `apk:` entries from
 `[bootstrap.packages]` when building images on top of an Alpine or Wolfi base
-image (on a Linux host with `apk` on `PATH`). Do not mix `apk:` and `apt:`
+image. This requires a Linux host with `apk` on `PATH` and mise running as root;
+OCI builds do not elevate through `sudo` or `doas`. Do not mix `apk:` and `apt:`
 entries in the same OCI image configuration.
