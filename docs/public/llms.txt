@@ -105,7 +105,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Remote cache protocol](https://mise.jdx.dev/tasks/remote-cache-protocol.md): Implement a server or client for version 1 of the protocol behind mise's remote task cache.
 - [Remote task execution](https://mise.jdx.dev/tasks/remote-execution.md): Run a task's commands on another machine over SSH with mise run --on, and get its output and declared outputs back.
 - [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.md): Run tasks across the projects in one repository with //path:task names, per-project tools and environment, and shared root configuration.
-- [Workspace project graph (experimental)](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
+- [Workspace project graph](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
 - [Project dependencies (experimental)](https://mise.jdx.dev/dev-tools/deps.md): Run your project's package installers, such as npm install or uv sync, when their lockfiles change or their outputs go missing.
 - [OpenTelemetry (experimental)](https://mise.jdx.dev/tasks/opentelemetry.md): Export OpenTelemetry traces and task output logs from mise run to Jaeger, Grafana Tempo, or any OTLP backend.
 - [Task configuration reference](https://mise.jdx.dev/tasks/task-configuration.md): Look up every task property, task_config option, task environment variable, and setting that controls mise tasks.
