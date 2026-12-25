@@ -1,0 +1,12 @@
+#:schema ../mise.json
+
+[skills.notes]
+source = "github:acme/skills"
+path = "skills/notes"
+version = "2"
+frontmatter = { disable-model-invocation = true }
+frontmatter_remove = ["model"]
+patches = ["notes.patch"]
+
+[skills.local]
+source = "path:skills/local"

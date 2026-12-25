@@ -437,6 +437,7 @@ fn generator() -> SchemaGenerator {
         .with_transform(Generated(drop_integer_format))
         .with_transform(Generated(drop_empty_default))
         .with_transform(Generated(reject_unknown_keys))
+        .with_transform(Generated(open_undescribed_table))
         .with_transform(Generated(describe_first))
         .into_generator()
 }
@@ -623,6 +624,34 @@ fn reject_unknown_keys(schema: &mut Schema) {
         && !object.contains_key("unevaluatedProperties")
     {
         object.insert("additionalProperties".into(), false.into());
+    }
+}
+
+/// Says that a table whose schema describes none of its keys, such as a daemon preset's `options`,
+/// takes any key.
+///
+/// That is what leaving `additionalProperties` out means, but tombi's strict mode, its default,
+/// reports every key of a table that does not spell it out.
+fn open_undescribed_table(schema: &mut Schema) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.get("type") == Some(&Value::from("object"))
+        && ![
+            OPEN,
+            "properties",
+            "patternProperties",
+            "additionalProperties",
+            "unevaluatedProperties",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "$ref",
+        ]
+        .iter()
+        .any(|key| object.contains_key(*key))
+    {
+        object.insert("additionalProperties".into(), true.into());
     }
 }
 
