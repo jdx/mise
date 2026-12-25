@@ -44,14 +44,15 @@ struct Selection<'a> {
 pub struct Selected {
     pub files: Vec<FileRequest>,
     pub edits: Vec<EditRequest>,
-    /// the arguments that name nothing, or a path nobody can look up (see
-    /// [`missing_source_above`]); [`no_match`] is the error for them
+    /// the arguments that name nothing
     pub unmatched: Vec<String>,
 }
 
 /// The requests `filters` name, in their order; everything without filters.
 /// Entries of a tree come back narrowed to the named paths (see
-/// [`FileRequest::only`]), so validate the composed footprint before this.
+/// [`FileRequest::only`]), so validate the composed footprint before this. A
+/// path in a tree whose source does not exist is an error, not an unmatched
+/// argument, which apply leaves out once it has reloaded the config.
 pub fn select(
     all_files: &[FileRequest],
     all_edits: &[EditRequest],
@@ -81,10 +82,14 @@ pub fn select(
             continue;
         }
         let path = files::resolve_target_arg(&from_cwd);
-        if !path.is_absolute()
-            || !selection.pick_path(&path)?
-            || missing_source_above(all_files, &path).is_some()
-        {
+        if let Some(req) = missing_source_above(all_files, &path) {
+            let target = req.target.display_user();
+            eyre::bail!(
+                "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
+                req.source.display_user(),
+            );
+        }
+        if !path.is_absolute() || !selection.pick_path(&path)? {
             unmatched.push(filter.clone());
         }
     }
@@ -194,7 +199,7 @@ fn missing_source_above<'a>(files: &'a [FileRequest], path: &Path) -> Option<&'a
     })
 }
 
-/// The error for the `filters` [`select`] could not match.
+/// The error for `filters` that name nothing.
 pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
     for filter in filters {
         let Some(path) = named_path(filter) else {
@@ -207,13 +212,6 @@ pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
             let target = req.target.display_user();
             return eyre::eyre!(
                 "{filter} is inside {target}, which mode = \"symlink\" deploys as one link to {}; use {target} instead",
-                req.source.display_user(),
-            );
-        }
-        if let Some(req) = missing_source_above(all_files, &path) {
-            let target = req.target.display_user();
-            return eyre::eyre!(
-                "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
                 req.source.display_user(),
             );
         }

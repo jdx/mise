@@ -257,6 +257,7 @@ EOF
     assert_fail "mise dot $command '~/stage' '~/late/f'" "~/late/f is inside ~/late, whose source ~/stage does not exist; apply ~/late or the whole config first"
   done
   assert_fail "test -e ~/stage"
+  assert_fail "test -e ~/late || test -L ~/late"
   # the entry itself waits for its source, and then has parts
   assert_succeed "mise dot apply --yes '~/stage' '~/late'"
   assert "cat ~/late/g" "2"
@@ -265,6 +266,23 @@ EOF
   assert "cat ~/late/f" "1"
   assert_fail "test -e ~/late/g"
 done
+
+# the same when only the config that this apply writes declares that entry
+mkdir -p tree/app
+echo 1 >tree/app/f
+cat <<EOF >mise.toml
+[dotfiles]
+"~/both" = { source = "tree", mode = "symlink-each" }
+"~/missing/x" = { content = "x" }
+"~/.config/mise/conf.d/more.toml" = { content = '''
+[dotfiles]
+"~/both/app" = { source = "$HOME/missing", mode = "symlink-each", depends = ["~/missing/x"] }
+''' }
+EOF
+assert_fail "mise dot apply --yes '~/.config/mise/conf.d/more.toml' '~/both/app/f'" "~/both/app/f is inside ~/both/app, whose source ~/missing does not exist"
+assert_succeed "test -e ~/.config/mise/conf.d/more.toml"
+assert_fail "test -e ~/both/app/f"
+rm "$HOME/.config/mise/conf.d/more.toml"
 
 # --- a plain directory entry, moved to another source ---
 
