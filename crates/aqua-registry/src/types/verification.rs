@@ -1,5 +1,16 @@
 use super::*;
 
+/// Variables naming the asset being verified, which aqua gives every verification template.
+pub fn asset_template_ctx(asset: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("Asset".to_string(), asset.to_string()),
+        (
+            "AssetWithoutExt".to_string(),
+            asset_without_ext(asset).to_string(),
+        ),
+    ])
+}
+
 // Implementation of merge methods for various types
 impl AquaChecksum {
     pub fn _type(&self) -> &AquaChecksumType {
@@ -21,7 +32,7 @@ impl AquaChecksum {
         for asset in pkg.asset_strs(v, os, arch)? {
             let checksum_asset = self.asset.as_ref().unwrap();
             let mut ctx = self.template_ctx(pkg, v, os, arch)?;
-            ctx.insert("Asset".to_string(), asset.to_string());
+            ctx.extend(asset_template_ctx(&asset));
             asset_strs.insert(pkg.parse_aqua_str(checksum_asset, v, &ctx, os, arch)?);
         }
         Ok(asset_strs)
@@ -188,8 +199,7 @@ impl AquaCosignSignature {
         let mut asset_strs = IndexSet::new();
         if let Some(cosign_asset_template) = &self.asset {
             for asset in pkg.asset_strs(v, os, arch)? {
-                let mut ctx = HashMap::new();
-                ctx.insert("Asset".to_string(), asset.to_string());
+                let ctx = asset_template_ctx(&asset);
                 asset_strs.insert(pkg.parse_aqua_str(cosign_asset_template, v, &ctx, os, arch)?);
             }
         }
@@ -233,8 +243,7 @@ impl AquaSlsaProvenance {
         let mut asset_strs = IndexSet::new();
         if let Some(slsa_asset_template) = &self.asset {
             for asset in pkg.asset_strs(v, os, arch)? {
-                let mut ctx = HashMap::new();
-                ctx.insert("Asset".to_string(), asset.to_string());
+                let ctx = asset_template_ctx(&asset);
                 asset_strs.insert(pkg.parse_aqua_str(slsa_asset_template, v, &ctx, os, arch)?);
             }
         }
@@ -296,8 +305,7 @@ impl AquaMinisign {
         os: &str,
         arch: &str,
     ) -> Result<String> {
-        let mut ctx = HashMap::new();
-        ctx.insert("Asset".to_string(), package_asset.to_string());
+        let ctx = asset_template_ctx(package_asset);
         pkg.parse_aqua_str(self.asset.as_ref().unwrap(), v, &ctx, os, arch)
     }
 

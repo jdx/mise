@@ -21,6 +21,7 @@ pub use compiled::{CompiledRegistry, ParsedRegistry};
 pub use types::{
     AquaChecksum, AquaChecksumType, AquaCosign, AquaFile, AquaGithubArtifactAttestations,
     AquaMinisign, AquaMinisignType, AquaPackage, AquaPackageType, AquaVar, RegistryYaml,
+    asset_template_ctx,
 };
 
 use thiserror::Error;

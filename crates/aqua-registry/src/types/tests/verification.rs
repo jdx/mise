@@ -176,3 +176,54 @@ packages:
         "https://example.com/mac-aarch64.checksums"
     );
 }
+
+/// foundry-rs/foundry and moby/buildkit name their cosign bundle this way.
+#[test]
+fn test_verification_assets_render_asset_without_ext() {
+    let pkg = first_registry_package(
+        r#"
+packages:
+  - asset: tool_{{.Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    format: tar.gz
+    cosign:
+      bundle:
+        type: github_release
+        asset: "{{.AssetWithoutExt}}.sigstore.json"
+    slsa_provenance:
+      type: github_release
+      asset: "{{.AssetWithoutExt}}.intoto.jsonl"
+    minisign:
+      type: github_release
+      asset: "{{.AssetWithoutExt}}.minisig"
+      public_key: minisign-public-key
+    checksum:
+      type: github_release
+      asset: "{{.AssetWithoutExt}}.sha256"
+      algorithm: sha256
+"#,
+    );
+    let (v, os, arch) = ("v1.11.0", "linux", "amd64");
+    let only = |name: &str| IndexSet::from([name.to_string()]);
+
+    let bundle = pkg.cosign.as_ref().unwrap().bundle.as_ref().unwrap();
+    assert_eq!(
+        bundle.asset_strs(&pkg, v, os, arch).unwrap(),
+        only("tool_v1.11.0_linux_amd64.sigstore.json")
+    );
+    let slsa = pkg.slsa_provenance.as_ref().unwrap();
+    assert_eq!(
+        slsa.asset_strs(&pkg, v, os, arch).unwrap(),
+        only("tool_v1.11.0_linux_amd64.intoto.jsonl")
+    );
+    let checksum = pkg.checksum.as_ref().unwrap();
+    assert_eq!(
+        checksum.asset_strs(&pkg, v, os, arch).unwrap(),
+        only("tool_v1.11.0_linux_amd64.sha256")
+    );
+    let package_asset = pkg.asset(v, os, arch).unwrap();
+    let minisign = pkg.minisign.as_ref().unwrap();
+    assert_eq!(
+        minisign.asset(&pkg, &package_asset, v, os, arch).unwrap(),
+        "tool_v1.11.0_linux_amd64.minisig"
+    );
+}
