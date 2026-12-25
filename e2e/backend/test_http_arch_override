@@ -28,6 +28,8 @@ version = "1.0.0"
 version = "1.0.0"
 bin = "by-template"
 bin_path = "bin-{{ os() }}-{{ arch() }}"
+install_env = { BUILT_FOR = "{{ os() }}-{{ arch() }}" }
+postinstall = 'echo "\$BUILT_FOR" >"\$MISE_TOOL_INSTALL_PATH/built-for"'
 headers = { X-Build = "{% if arch() == 'arm64' %}arm64{% else %}x64{% endif %}-{{ os() | upper }}" }
 url = "$BASE/{{ os() }}-{{ arch() }}/mytool"
 checksum_url = "$BASE/{{ os() }}-{{ arch() }}/mytool.sha256"
@@ -80,6 +82,7 @@ for os in linux macos; do
     assert "mise x -- by-table-$os-$arch" "built for $os-$arch"
     assert "mise x -- by-template" "built for $os-$arch"
     assert_contains "mise which by-template" "/bin-$os-$arch/by-template"
+    assert "cat '$MISE_DATA_DIR/installs/http-by-template/1.0.0/built-for'" "$os-$arch"
     assert_contains "cat '$HEADERS_LOG'/*" "\"$arch-$(tr '[:lower:]' '[:upper:]' <<<"$os")\""
     assert "mise tool-stub ./stub" "built for $os-$arch"
 

@@ -148,7 +148,7 @@ impl MiseToml {
         install_env_context.insert("version", "{{version}}");
         for value in options.core.install_env.values_mut() {
             if let EnvValue::String(s) = value {
-                *s = self.parse_template_with_context(&install_env_context, s)?;
+                *s = self.parse_tool_option_template(&install_env_context, s, false)?;
             }
         }
         for (k, v) in options.opts.iter_mut() {
@@ -354,13 +354,7 @@ impl MiseToml {
         let mut tera = if defer_os_arch {
             crate::tera::get_tera_preserving_os_arch(dir)
         } else {
-            let target = crate::backend::static_helpers::install_target();
-            crate::tera::get_tera_for_target(
-                dir,
-                target.os_name(),
-                target.arch_name(),
-                target.qualifier(),
-            )
+            crate::backend::static_helpers::install_tera(dir)
         };
         let output =
             render_config_str(&mut tera, input, context, &self.path).wrap_err_with(|| {

@@ -1081,17 +1081,24 @@ pub(crate) fn template_string_for_target(
     tv: &ToolVersion,
     target: &PlatformTarget,
 ) -> String {
-    render_template(template, &tv.version, tera_for(target))
+    render_template(template, &tv.version, tera_for(None, target))
 }
 
 /// The template engine whose `os()`, `arch()`, `libc()` and `avx2()` answer for `target`.
-fn tera_for(target: &PlatformTarget) -> crate::tera::TeraEngine {
+/// `dir` is where its functions run commands and read files.
+fn tera_for(dir: Option<&Path>, target: &PlatformTarget) -> crate::tera::TeraEngine {
     crate::tera::get_tera_for_target(
-        None,
+        dir,
         target.os_name(),
         target.arch_name(),
         target.qualifier(),
     )
+}
+
+/// The template engine for what configures an install: `os()` and `arch()` are those of the
+/// platform it downloads for ([`install_target`]).
+pub(crate) fn install_tera(dir: Option<&Path>) -> crate::tera::TeraEngine {
+    tera_for(dir, &install_target())
 }
 
 /// Renders a template that must not fall back to its source text on failure, such as
@@ -1110,7 +1117,7 @@ pub(crate) fn template_string_strict(
     if let Some(version) = version {
         ctx.insert("version", version);
     }
-    let mut tera = tera_for(target);
+    let mut tera = tera_for(None, target);
     Ok(crate::tera::render_str(&mut tera, template, &ctx)?)
 }
 
