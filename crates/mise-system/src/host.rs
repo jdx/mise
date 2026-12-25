@@ -155,6 +155,8 @@ pub struct Host {
     pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
     /// The directories the installed tools of the loaded configuration put on `PATH`.
     pub installed_tool_paths: fn() -> Vec<PathBuf>,
+    /// Whether a file is one of mise's shims, whatever directory it is in.
+    pub is_shim_file: fn(&Path) -> bool,
     /// Verify a minisign signature made with mise's release key.
     pub verify_release_signature: fn(&[u8], &str) -> Result<()>,
     /// Parse a config file from disk.
@@ -254,6 +256,10 @@ pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
 
 pub fn installed_tool_paths() -> Vec<PathBuf> {
     (host().installed_tool_paths)()
+}
+
+pub fn is_shim_file(path: &Path) -> bool {
+    (host().is_shim_file)(path)
 }
 
 pub fn verify_release_signature(data: &[u8], signature: &str) -> Result<()> {
