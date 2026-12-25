@@ -29,14 +29,15 @@ This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
 every Monday and on manual dispatch. No other configuration is needed. It opens
 one pull request for each of these that the project has:
 
-| Pull request                         | What it updates                                                                                               |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `mise/upgrade-tools`                 | Every tool in `mise.toml`, to its newest version                                                              |
-| `mise/upgrade-cargo`, `-npm`         | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory       |
-| `mise/upgrade-go`, `-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                         |
-| `mise/upgrade-<name>`                | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                          |
-| `mise/upgrade-github-actions`        | Actions in workflows, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre` |
-| `mise/upgrade-docker`                | Images in Dockerfiles and workflows, by digest or numeric tag                                                 |
+| Pull request                  | What it updates                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools |
+| `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory            |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                  |
+| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
+| `mise/upgrade-github-actions` | Actions in workflows, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre`      |
+| `mise/upgrade-docker`         | Images in Dockerfiles and workflows, by digest or numeric tag                                                      |
 
 With these built-in groups:
 
@@ -45,7 +46,9 @@ With these built-in groups:
 - Releases must be at least 7 days old, or as old as your
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting says. `go get` and custom providers with a `run` command cannot hold
-  back releases, so those two take the newest release.
+  back releases, so those two take the newest release. Cargo before 1.97 cannot
+  either: it takes the newest release with a warning unless you set
+  `minimum_release_age` explicitly, which it then reports as an error.
 - An action or Docker image that names a tag moves to the new tag, and one that
   names a commit or digest moves to the new commit or digest. Nothing gets
   pinned that was not already pinned.
@@ -398,7 +401,9 @@ Groups are matched in the order they appear in `mise.toml`:
   that tool, the `bump` group does both. A group with `pin = true` writes the
   exact resolved version into the requirement, so it always takes newer
   versions. `exclude_tools` leaves tools for a later group.
-- `[skills]` move with the first group that takes a tool.
+- `[skills]` move with the first group that takes a tool, or the first group
+  that lists `tools` when none matches a tool. When groups run across
+  directories, each skill moves in one pull request only.
 - The closest project config file with an `[upgrade_prs]` table is used,
   including for a group's `dir`, even when that subdirectory has a table of its
   own. Global config cannot declare groups.
@@ -503,8 +508,11 @@ Some package managers have constraints on release-age filtering:
   the group that takes them. In [single-PR mode](#single-pull-request), passing
   `--minimum-release-age` with `--deps` stops the run when the project contains
   one of these providers (for Go, a `go.mod` and `go.sum`).
-- `cargo` enforces a release age starting with Cargo 1.97. With an older Cargo,
-  set `minimum_release_age = "0s"` on Cargo groups.
+- `cargo` enforces a release age starting with Cargo 1.97. In built-in groups
+  without an explicit `minimum_release_age`, older Cargo takes the newest
+  release with a warning. With an explicit `minimum_release_age` (including in
+  custom groups), older Cargo reports an error; set
+  `minimum_release_age = "0s"` on Cargo groups instead.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
 - `docker` checks Docker Hub tag push times and GitHub Container Registry
@@ -769,7 +777,10 @@ Key flags in single-PR mode:
 
 Passing `--task <task>` to `mise generate github-action --upgrade-pr` generates
 a single-PR workflow running `mise upgrade --bump --pr --pr-verify <task>` (add
-`--deps` to include lockfile refreshes).
+`--deps` to include lockfile refreshes). If you later replace a single-PR
+workflow with the default grouped workflow, its pull request on `mise/upgrade`
+stays open and nothing updates it anymore; keep any commits you need and close
+it.
 
 To open a pull request for a single dependency provider on its own branch
 (`mise/deps-<provider>`), including `docker`, `github-actions`, or manifest
