@@ -679,12 +679,13 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         .fnox
         .as_ref()
         .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let mut cmd = crate::tool_path::command_by_name("fnox");
+    let missing = || eyre::eyre!("fnox is not installed or not on PATH");
+    let mut cmd = crate::tool_path::command_in("fnox", &fnox.dir).ok_or_else(missing)?;
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {
         cmd.arg("--profile").arg(profile);
     }
-    cmd.arg("--").arg(&fnox.key).current_dir(&fnox.dir);
+    cmd.arg("--").arg(&fnox.key);
     cmd.stdin(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped());
@@ -694,7 +695,7 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
     );
     let output = cmd.output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            eyre::eyre!("fnox is not installed or not on PATH")
+            missing()
         } else {
             eyre::eyre!("failed to run fnox: {err}")
         }
