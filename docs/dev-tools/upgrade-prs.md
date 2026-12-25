@@ -228,8 +228,9 @@ the workflow's own token.
 
 A GitHub App installation token expires after an hour, so it cannot be stored
 as a static secret. Mint one on each run with
-[`actions/create-github-app-token`](https://github.com/actions/create-github-app-token)
-and pass its output to `mise upgrade --pr`:
+[`actions/create-github-app-token`](https://github.com/actions/create-github-app-token),
+keep `persist-credentials: false` on `actions/checkout`, and pass the token to
+`mise upgrade --pr`:
 
 ```yaml
 - id: app
@@ -280,7 +281,8 @@ under `[upgrade_prs]` in `mise.toml`. Custom groups replace mise's built-in
 groups, and each opens a pull request on `mise/upgrade-<group>`. A
 `[upgrade_prs]` table without `[upgrade_prs.groups]`, such as setting only
 `automerge = true` or `minimum_release_age = "14d"`, keeps the built-in groups
-and applies those settings to all of them.
+and applies those settings to them (`go` and custom `run` providers still get
+`minimum_release_age = "0s"`, since they cannot hold releases back).
 
 ```toml [mise.toml]
 [settings]
@@ -801,9 +803,11 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
   verification tasks when updating project dependencies or running groups
   (tool-only single-PR runs with `--pr-verify` keep the environment's tokens).
 - When updating project dependencies, mise disables Git hooks while publishing.
-- Check out with `persist-credentials: false` in GitHub Actions (which the
-  generated workflow sets automatically) so resolvers and verification tasks
-  cannot read a persisted checkout credential.
+- Check out with `persist-credentials: false` in GitHub Actions so resolvers
+  and verification tasks cannot read a persisted checkout credential. The
+  generated workflow sets this automatically except for tool-only `--task`
+  workflows without `--deps` or `--token-secret`; add it yourself there,
+  including when publishing with a GitHub App token.
 - If a resolver modifies a tracked file outside the proposed commit, mise
   refuses to run verification on that checkout. If a task moves Git `HEAD`,
   mise stops and leaves the checkout for inspection.

@@ -294,9 +294,11 @@ mise generate github-action --upgrade-pr --write
 
 Without extra configuration, `mise upgrade --pr` opens one pull request for
 tools and one for each detected dependency provider, holding releases for 7
-days and splitting breaking package updates into their own pull requests. Use
-`[upgrade_prs]` in `mise.toml` to define custom groups, release ages,
-auto-merge, commit messages, and verification tasks.
+days where the provider supports release-age filtering (Go, custom `run`
+providers, and Cargo before 1.97 take the newest release) and splitting
+breaking package updates into their own pull requests. Use `[upgrade_prs]` in
+`mise.toml` to define custom groups, release ages, auto-merge, commit messages,
+and verification tasks.
 
 See [Automated update pull requests](/dev-tools/upgrade-prs.html) for the full
 guide, including [groups](/dev-tools/upgrade-prs.html#split-updates-into-groups),
