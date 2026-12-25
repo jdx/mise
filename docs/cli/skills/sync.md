@@ -12,7 +12,7 @@ description: "Link skills where an agent looks for them"
 Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
-at the directory of the tool version that is active here, at the fetched
+at the directory of the tool version that is active here, at mise's
 copy of a skill `[skills]` declares, or at the directory its `path:` or
 `node_modules:` source leads to. DIR defaults to each directory of the
 `skills.dirs` setting, or to the `skills.dir` setting, under the project

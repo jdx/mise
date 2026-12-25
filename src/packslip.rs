@@ -1313,6 +1313,7 @@ pub(crate) fn skills_of(
         missing,
         unread: vec![],
         unknown: vec![],
+        unusable: vec![],
     }
 }
 
