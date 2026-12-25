@@ -44,15 +44,23 @@ fn cache_scope(tools: &[PathBuf]) -> String {
             // a directory can be a link, such as `latest`, to the version
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
             // and one that was installed again has the same name
-            let modified = dir
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |time| time.as_nanos());
-            format!("\0{}\0{modified}", dir.display())
+            let times = dir.metadata().map(|meta| dir_times(&meta)).ok();
+            format!("\0{}\0{times:?}", dir.display())
         })
         .collect()
+}
+
+/// The times that tell a directory from the one an install put in its place.
+/// Unpacking an archive can restore the modification time, but not the other.
+fn dir_times(meta: &std::fs::Metadata) -> impl std::fmt::Debug + use<> {
+    #[cfg(unix)]
+    let system = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let system = meta.created().ok();
+    (meta.modified().ok(), system)
 }
 
 /// The template engine for a dotfile, whose `exec()` finds the installed tools.
@@ -215,6 +223,27 @@ mod tests {
         file::set_times(&bin[0], None, Some(later))?;
         assert_ne!(cache_scope(&bin), before);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_modification_time_does_not_hide_an_install() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = [dir.path().join("bin")];
+        std::fs::create_dir(&bin[0])?;
+        let modified = bin[0].metadata()?.modified()?;
+        let before = cache_scope(&bin);
+        // the clock of the file system can be coarse
+        for _ in 0..50 {
+            std::fs::remove_dir(&bin[0])?;
+            std::fs::create_dir(&bin[0])?;
+            file::set_times(&bin[0], None, Some(modified))?;
+            if cache_scope(&bin) != before {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the directory looks the same after an install");
     }
 
     #[cfg(unix)]
