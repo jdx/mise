@@ -82,7 +82,7 @@ pub(crate) fn config_identity(config: &Path) -> PathBuf {
     config.to_path_buf()
 }
 
-pub(crate) fn record_path_of(req: &EditRequest) -> PathBuf {
+fn record_path_of(req: &EditRequest) -> PathBuf {
     record_path(&req.path, &req.id, &req.config_path)
 }
 

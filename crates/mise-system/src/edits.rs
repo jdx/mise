@@ -1369,19 +1369,11 @@ pub fn records_of_edits(config: &Config, requests: &[EditRequest]) -> Result<Vec
     let selection = crate::dotfile_groups::selection(&config.config_files());
     let selected =
         |group: Option<&str>| crate::dotfile_groups::group_selected(group, selection.as_deref());
-    // a record's path names its entry, also when it cannot be read
-    let mut paths = loaded_configs(config)
-        .iter()
-        .flat_map(|config| {
-            requests
-                .iter()
-                .map(move |(target, id)| merge_records::record_path(target, id, config))
-        })
-        .collect::<HashSet<_>>();
-    for req in group_merges(config, |group| !selected(Some(group))) {
-        paths.remove(&merge_records::record_path_of(&req));
-    }
-    loaded_records(config, &paths, |record| {
+    let picked = |merge: &DeclaredMerge| {
+        requests.contains(&(lexical_normalize(&merge.target), merge.id.as_str()))
+            && selected(merge.group.as_deref())
+    };
+    loaded_records(config, picked, |record| {
         requests.contains(&(record.target.clone(), record.id.as_str()))
             && selected(record.group.as_deref())
     })
@@ -1390,36 +1382,33 @@ pub fn records_of_edits(config: &Config, requests: &[EditRequest]) -> Result<Vec
 /// The records to release when `groups` are unapplied: what their merges
 /// wrote, also when the group has changed or is no longer declared.
 pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathBuf>> {
-    let paths = merges_of_groups(config, groups)
-        .iter()
-        .map(merge_records::record_path_of)
-        .collect();
-    loaded_records(config, &paths, |record| {
-        record
-            .group
-            .as_ref()
-            .is_some_and(|name| groups.contains(name))
-    })
+    let picked = |group: &Option<String>| group.as_ref().is_some_and(|name| groups.contains(name));
+    loaded_records(
+        config,
+        |merge| picked(&merge.group),
+        |record| picked(&record.group),
+    )
 }
 
-/// The identities of the loaded config files.
-fn loaded_configs(config: &Config) -> HashSet<PathBuf> {
-    config
+/// The records of the loaded config files that `picked` accepts. One that
+/// cannot be read is known by its path, which names its entry: it is one of
+/// them when `declared` accepts the merge there.
+fn loaded_records(
+    config: &Config,
+    declared: impl Fn(&DeclaredMerge) -> bool,
+    picked: impl Fn(&merge_records::MergeRecord) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let configs = config
         .bootstrap_config_maps()
         .into_iter()
         .flatten()
         .map(|(path, _)| merge_records::config_identity(&path))
-        .collect()
-}
-
-/// The records of the loaded config files that `picked` accepts, and those
-/// among `paths` that cannot be read.
-fn loaded_records(
-    config: &Config,
-    paths: &HashSet<PathBuf>,
-    picked: impl Fn(&merge_records::MergeRecord) -> bool,
-) -> Result<Vec<PathBuf>> {
-    let configs = loaded_configs(config);
+        .collect::<HashSet<_>>();
+    let paths = declared_merges(config)
+        .iter()
+        .filter(|merge| declared(merge))
+        .map(DeclaredMerge::record_path)
+        .collect::<HashSet<_>>();
     let mut records = merge_records::list()?;
     records.retain(|(path, record)| match record {
         Some(record) => configs.contains(&record.config) && picked(record),
@@ -1447,17 +1436,12 @@ pub fn release_records(records: &[PathBuf], dry_run: bool) -> Result<()> {
 
 /// The merge edits of `groups`, whether or not they are selected.
 pub fn merges_of_groups(config: &Config, groups: &[String]) -> Vec<EditRequest> {
-    group_merges(config, |name| groups.iter().any(|group| group == name))
-}
-
-/// The merge edits of the groups that `picked` accepts.
-fn group_merges(config: &Config, picked: impl Fn(&str) -> bool) -> Vec<EditRequest> {
     config
         .bootstrap_config_maps()
         .iter()
         .flat_map(crate::dotfile_groups::group_edits)
         .filter(|req| matches!(req.op, EditOp::Merge { .. }))
-        .filter(|req| req.group.as_deref().is_some_and(&picked))
+        .filter(|req| req.group.as_ref().is_some_and(|name| groups.contains(name)))
         .collect()
 }
 
@@ -1467,34 +1451,61 @@ pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
     merge_records::forget_undeclared(&configs, &declared)
 }
 
-/// The loaded config files, and the record paths of the merges in them. An
-/// entry is declared while its key is there, also when it is not valid, a more
-/// local file overrides it, or its group is not selected.
+/// The loaded config files, and the record paths of the merges in them.
 pub(crate) fn declared_records(config: &Config) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
-    let mut configs = HashSet::new();
-    let mut declared = HashSet::new();
+    let configs = config.bootstrap_config_maps().into_iter().flatten();
+    let declared = declared_merges(config);
+    (
+        configs.map(|(path, _)| path).collect(),
+        declared.iter().map(DeclaredMerge::record_path).collect(),
+    )
+}
+
+/// A merge entry in one config file.
+struct DeclaredMerge {
+    target: PathBuf,
+    id: String,
+    config: PathBuf,
+    group: Option<String>,
+}
+
+impl DeclaredMerge {
+    fn record_path(&self) -> PathBuf {
+        merge_records::record_path(&self.target, &self.id, &self.config)
+    }
+}
+
+/// The merges in the loaded config files. An entry is declared while its key
+/// is there, also when it is not valid, a more local file overrides it, or its
+/// group is not selected.
+fn declared_merges(config: &Config) -> Vec<DeclaredMerge> {
+    let mut merges = vec![];
     for (path, cf) in config.bootstrap_config_maps().into_iter().flatten() {
-        let entries = cf.dotfiles_config().map(|dotfiles| dotfiles.0);
-        let group_entries = cf
-            .dotfile_groups_config()
-            .into_iter()
-            .flat_map(|groups| groups.0.into_values())
-            .filter_map(|group| group.get("entries")?.as_table().cloned());
-        for (key, value) in entries
-            .into_iter()
-            .flatten()
-            .chain(group_entries.into_iter().flatten())
-        {
-            if value.get("merge").is_some()
-                && let Some((path_raw, id)) = split_edit_key(&key)
-            {
-                let target = file::replace_path(&path_raw);
-                declared.insert(merge_records::record_path(&target, &id, &path));
+        let mut tables = vec![];
+        if let Some(dotfiles) = cf.dotfiles_config() {
+            tables.push((None, dotfiles.0.into_iter().collect::<Vec<_>>()));
+        }
+        for (name, group) in cf.dotfile_groups_config().into_iter().flat_map(|g| g.0) {
+            if let Some(entries) = group.get("entries").and_then(|entries| entries.as_table()) {
+                tables.push((Some(name), entries.clone().into_iter().collect()));
             }
         }
-        configs.insert(path);
+        for (group, entries) in tables {
+            for (key, value) in entries {
+                if value.get("merge").is_some()
+                    && let Some((path_raw, id)) = split_edit_key(&key)
+                {
+                    merges.push(DeclaredMerge {
+                        target: file::replace_path(&path_raw),
+                        id,
+                        config: path.clone(),
+                        group: group.clone(),
+                    });
+                }
+            }
+        }
     }
-    (configs, declared)
+    merges
 }
 
 /// `text` as apply leaves it for a fill-only entry: enforced merges first,

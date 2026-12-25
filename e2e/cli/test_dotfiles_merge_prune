@@ -439,6 +439,33 @@ assert_succeed "mise dotfiles unapply --yes"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
 rm mise.toml two.bak
 
+# --- so does one of a definition that a more local file overrides: it goes with
+# its group, and stays while its group is not selected
+rm -f ~/app/config.toml
+cat <<'TOML' >~/.config/mise/config.toml
+[dotfile_groups.pkg]
+root = "pkg"
+[dotfile_groups.pkg.entries]
+"~/app/config.toml/shared" = { source = "../codex.toml", merge = true, prune = true }
+TOML
+printf 'k = 1\n' >~/.dotfiles/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+merge=$(echo "$MISE_STATE_DIR"/dotfiles/merges/*.toml)
+echo '!' >"$merge"
+cat <<'TOML' >mise.toml
+[bootstrap]
+dotfile_groups = []
+[dotfiles]
+"~/app/config.toml/shared" = { source = "~/.dotfiles/codex.toml", merge = true }
+[dotfile_groups.pkg]
+root = "pkg2"
+TOML
+assert_contains "mise dotfiles unapply --yes 2>&1" "cannot be read, so it stays"
+assert_succeed "test -e $merge"
+assert_not_contains "mise dotfiles unapply --group pkg --yes 2>&1" "cannot be read, so it stays"
+assert_fail "test -e $merge"
+rm mise.toml ~/.config/mise/config.toml
+
 # --- a block that overrides a merge releases what the merge wrote
 rm ~/app/config.toml
 cat <<TOML >~/.config/mise/config.toml
