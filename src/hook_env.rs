@@ -597,6 +597,9 @@ pub struct HookEnvSession {
     /// What decides whether the flake shell in the environment still holds.
     #[serde(default)]
     pub flake: Option<crate::flake::Watch>,
+    /// Directories of the original PATH that the flake shell put in its own order.
+    #[serde(default, with = "session_paths")]
+    pub flake_moved: Vec<PathBuf>,
     /// When to repeat the stale deps warning, in milliseconds since the epoch.
     #[serde(default)]
     deps_reminder_at: Option<u128>,
@@ -913,6 +916,7 @@ pub async fn build_session(
             patterns: deps_sources.patterns.into_iter().collect(),
         }),
         flake: None,
+        flake_moved: vec![],
         loaded_configs,
         loaded_tools,
         config_paths,
@@ -1428,6 +1432,7 @@ mod tests {
             config_paths: [dir.join("bin")].into(),
             tera_files: vec![dir.join("file")],
             watch_files: vec![dir.join("watched")],
+            flake_moved: vec![dir.join("moved")],
             dir: Some(dir),
             ..Default::default()
         };
@@ -1436,6 +1441,7 @@ mod tests {
         assert_eq!(back.config_paths, session.config_paths);
         assert_eq!(back.tera_files, session.tera_files);
         assert_eq!(back.watch_files, session.watch_files);
+        assert_eq!(back.flake_moved, session.flake_moved);
         assert_eq!(back.dir, session.dir);
     }
 

@@ -254,6 +254,30 @@ if command -v zsh >/dev/null; then
   assert_succeed "MISE_TEST_SHELL=zsh zsh -c 'typeset -U path PATH; . ./session.sh; . ./steps.sh'"
 fi
 
+# Only what the shell moved: the user's own order stays for a directory of
+# another tool, which the shell does not name.
+cat >steps.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../task-state"
+path() { echo "$PATH" | tr : '\n' | grep -v '/mise/shims$' | paste -sd: -; }
+system=$(path) own=$project/../own/bin
+export PATH="$system:$own" __MISE_ORIG_PATH="$system:$own"
+cd ../outside; prompt
+cd "$project"; prompt
+is "$FLAKE_ONLY" ci
+case "$(path)" in "$inputs:"*":$own") ;; *) echo "PATH=$PATH"; exit 1 ;; esac
+export PATH="$inputs:$own:$system"
+cd sub; prompt; cd ..; prompt
+is "$(path)" "$inputs:$own:$system"
+cd ../outside; prompt
+is "$(path)" "$own:$system"
+SH
+mkdir -p ../own/bin
+cp mise.toml ../mise.toml.bak
+printf '\n[tools]\nnode = "path:%s"\n' "$project/../own" >>mise.toml
+prepare ci ci
+in_shells
+mv ../mise.toml.bak mise.toml
+
 # A record of another source root, which another trust decision was for, is not
 # used: the flake can have become a worktree of its own since.
 sed -i.bak "s|\"root\": \"$project\"|\"root\": \"$project/..\"|" "$MISE_NIX_ROOT"/runtime/shells/*.json
