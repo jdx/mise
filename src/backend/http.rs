@@ -2051,8 +2051,10 @@ impl Backend for HttpBackend {
         // A published checksum (`checksum_url`) is the expected digest when nothing else
         // pins the download. Without this, an install with no `mise.lock` entry would
         // record the download's own digest and never compare it to the published one.
-        let target = crate::platform::Platform::parse(&platform_key)
-            .map(crate::backend::PlatformTarget::new)?;
+        //
+        // Rendered for the platform the `url` and its headers are, not the one the lockfile
+        // key names: that leaves out `baseline` where no URL calls `avx2()`, and a header may.
+        let target = install_target();
         if pinned.is_none()
             && !has_lockfile_checksum
             && opts.checksum_url_for_target(&target).is_some()
@@ -2809,8 +2811,8 @@ mod tests {
         );
     }
 
-    /// `mise lock` for a platform sends that platform's headers to its `checksum_url`, whichever
-    /// platform this machine or `MISE_ARCH` is.
+    /// Header templates that reach the backend unrendered, as a registry entry's do, are
+    /// rendered for the platform `mise lock` resolves. Config load renders those of a mise.toml.
     #[test]
     fn headers_for_target_render_target_os_arch() {
         let raw: ToolVersionOptions = toml::from_str(

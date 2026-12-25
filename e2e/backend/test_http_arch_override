@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
 # MISE_OS and MISE_ARCH choose the platform a tool is downloaded for. The url, the bin, the
-# checksum_url and the lockfile entry must all be that platform's. The url used to be the one
-# of the platform mise was built for, so the install failed the other platform's checksum.
+# checksum_url and the lockfile entry must all be that platform's, and so must os() and arch()
+# in any other option. The url used to be the one of the platform mise was built for, so the
+# install failed the other platform's checksum.
 
 sha256() {
   python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
@@ -14,7 +15,8 @@ for platform in linux-x64 linux-arm64 macos-x64 macos-arm64; do
   printf '#!/bin/sh\necho "built for %s"\n' "$platform" >"$SRV/$platform/mytool"
   printf '%s  mytool\n' "$(sha256 "$SRV/$platform/mytool")" >"$SRV/$platform/mytool.sha256"
 done
-start_http_server --dir "$SRV"
+HEADERS_LOG="$PWD/headers-log"
+start_http_server --dir "$SRV" --headers-log "$HEADERS_LOG"
 BASE="http://127.0.0.1:${HTTP_PORT}"
 
 {
@@ -25,6 +27,8 @@ version = "1.0.0"
 [tools."http:by-template"]
 version = "1.0.0"
 bin = "by-template"
+bin_path = "bin-{{ os() }}-{{ arch() }}"
+headers = { X-Build = "{% if arch() == 'arm64' %}arm64{% else %}x64{% endif %}-{{ os() | upper }}" }
 url = "$BASE/{{ os() }}-{{ arch() }}/mytool"
 checksum_url = "$BASE/{{ os() }}-{{ arch() }}/mytool.sha256"
 EOT
@@ -69,12 +73,14 @@ for os in linux macos; do
   for arch in x64 arm64; do
     export MISE_OS="$os" MISE_ARCH="$arch"
     export MISE_DATA_DIR="$data_dir/$os-$arch"
-    rm -f mise.lock
+    rm -rf mise.lock "$HEADERS_LOG"
     touch mise.lock
 
     mise install
     assert "mise x -- by-table-$os-$arch" "built for $os-$arch"
     assert "mise x -- by-template" "built for $os-$arch"
+    assert_contains "mise which by-template" "/bin-$os-$arch/by-template"
+    assert_contains "cat '$HEADERS_LOG'/*" "\"$arch-$(tr '[:lower:]' '[:upper:]' <<<"$os")\""
     assert "mise tool-stub ./stub" "built for $os-$arch"
 
     # What the lockfile records under this platform's key is this platform's too.
