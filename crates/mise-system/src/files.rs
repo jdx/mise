@@ -968,6 +968,11 @@ struct SymlinkEachState {
     /// links stay until pruned, so reconciliation leaves them alone
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// directory links an apply set out to replace with directories of links
+    /// and did not finish: until one does, applying a path beneath one takes
+    /// in all of it, as it would have while the link was there
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacing: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -4125,6 +4130,9 @@ fn respell_symlink_each_state(mut state: SymlinkEachState, req: &FileRequest) ->
         link.source = respell(&link.source, &state.source, &source);
         link.target = respell(&link.target, &state.target, &target);
     }
+    for dir in &mut state.replacing {
+        *dir = respell(dir, &state.target, &target);
+    }
     state.source = source;
     state.target = target;
     state
@@ -4143,6 +4151,7 @@ fn desired_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
             })
             .collect(),
         group: req.group.clone(),
+        replacing: vec![],
     })
 }
 
@@ -4155,6 +4164,8 @@ fn applied_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
         state
             .links
             .extend(prior.iter().filter(|l| !req.selects(&l.target)).cloned());
+        state.replacing = unfinished_dirs(req);
+        state.replacing.retain(|dir| !req.selects(dir));
         // the same links in another order are the same record
         if state.links.len() == prior.len() && prior.iter().all(|l| state.links.contains(l)) {
             state.links = prior;
@@ -4163,15 +4174,15 @@ fn applied_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
     Ok(state)
 }
 
-/// The links `req`'s record names. Without a usable record, a narrowed apply
-/// is about to write a partial one, which would end the search for links from
+/// The links `req`'s record names. Without a usable record, the caller is
+/// about to write a partial one, which would end the search for links from
 /// before records existed (see [`legacy_stale_links`]): those links are found
 /// here instead. A group postdates the record, so it has none.
 fn prior_symlink_each_links(req: &FileRequest) -> Result<Vec<ManagedLink>> {
     if let LoadedSymlinkEachState::Present(state) = load_symlink_each_state(req) {
         return Ok(state.links);
     }
-    if req.only.is_empty() || req.group.is_some() {
+    if req.group.is_some() {
         return Ok(vec![]);
     }
     let whole = req.whole();
@@ -4191,6 +4202,63 @@ fn prior_symlink_each_links(req: &FileRequest) -> Result<Vec<ManagedLink>> {
     Ok(links)
 }
 
+/// Directories `req`'s record says an apply did not finish making out of a
+/// link (see [`SymlinkEachState::replacing`]).
+pub(crate) fn unfinished_dirs(req: &FileRequest) -> Vec<PathBuf> {
+    match load_symlink_each_state(req) {
+        LoadedSymlinkEachState::Present(state) => state.replacing,
+        LoadedSymlinkEachState::Missing | LoadedSymlinkEachState::Invalid => vec![],
+    }
+}
+
+/// Record the directory links this apply of `req` is about to replace, before
+/// the first one goes. The record a finished apply writes drops them.
+fn record_replaced_links(req: &FileRequest) -> Result<()> {
+    if cfg!(windows) && !windows_symlinks() {
+        return Ok(());
+    }
+    let mut replacing = folded_source_links(req)?
+        .into_iter()
+        .map(|(link, _)| link)
+        .collect::<Vec<_>>();
+    replacing.extend(
+        needed_dirs(req)?
+            .into_iter()
+            .filter(|dir| blocking_dir_link(req, dir) && dir.is_dir()),
+    );
+    if replacing.is_empty() {
+        return Ok(());
+    }
+    for dir in unfinished_dirs(req) {
+        if !replacing.contains(&dir) {
+            replacing.push(dir);
+        }
+    }
+    let state = SymlinkEachState {
+        version: SYMLINK_EACH_STATE_VERSION,
+        source: lexical_normalize(&req.source),
+        target: lexical_normalize(&req.target),
+        links: prior_symlink_each_links(req)?,
+        group: req.group.clone(),
+        replacing,
+    };
+    let pending = journal::begin_changes(
+        DOTFILES_PART,
+        &req.target_raw,
+        [symlink_each_state_path(req)],
+    )?;
+    write_symlink_each_state(req, &state);
+    journal::commit_changes(pending);
+    Ok(())
+}
+
+/// Whether applying `req` removes a link recorded for another source of the
+/// same target, which no entry of `active` deploys now.
+pub(crate) fn has_reconciled_links(req: &FileRequest, active: &[FileRequest]) -> Result<bool> {
+    let plan = plan_symlink_each_reconciliation(active, std::slice::from_ref(req))?;
+    Ok(!plan.stale_links.is_empty())
+}
+
 fn active_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
     if req.source.is_dir() {
         desired_symlink_each_state(req)
@@ -4201,6 +4269,7 @@ fn active_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
             target: lexical_normalize(&req.target),
             links: vec![],
             group: req.group.clone(),
+            replacing: vec![],
         })
     }
 }
@@ -4442,10 +4511,11 @@ fn save_partial_symlink_each_state(req: &FileRequest) -> bool {
                 state.links.push(link);
             }
         }
+        state.replacing = unfinished_dirs(req);
         Ok(state)
     })();
     match state {
-        Ok(state) if state.links.is_empty() => true,
+        Ok(state) if state.links.is_empty() && state.replacing.is_empty() => true,
         Ok(state) => write_symlink_each_state(req, &state),
         Err(err) => {
             warn!(
@@ -6479,7 +6549,7 @@ fn execute_layer(
             // a link to a source directory unfolded into a real one is a directory mise made
             let unfolded = written.len();
             let unfold = if req.mode == FileMode::SymlinkEach {
-                unfold_source_links(req, written)
+                record_replaced_links(req).and_then(|()| unfold_source_links(req, written))
             } else {
                 Ok(())
             };
@@ -6712,6 +6782,25 @@ fn plan_apply_after<'a>(
                 req.source.display_user()
             ));
             continue;
+        }
+        // the named paths may lie in a tree an earlier round has written only
+        // now; one that turns out not to hold them deploys nothing
+        if !req.only.is_empty() {
+            match crate::target_filter::names_nothing(req, active_requests) {
+                Ok(false) => {}
+                Ok(true) => {
+                    broken.push(format!(
+                        "  [dotfiles].\"{}\": {} holds nothing that deploys there",
+                        req.target_raw,
+                        req.source.display_user()
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    broken.push(format!("  [dotfiles].\"{}\": {err}", req.target_raw));
+                    continue;
+                }
+            }
         }
         // a permissions-only entry never creates its target and never
         // follows a link there: nothing to do is not an error. A missing
@@ -7703,7 +7792,7 @@ fn describe(req: &FileRequest) -> Result<String> {
         FileMode::Symlink => format!("{ln} {src} {tgt}"),
         // a directory an earlier round has yet to write has nothing to walk
         FileMode::SymlinkEach if !req.source.exists() => {
-            format!("{ln} {src}/* into {tgt}/ (once {src} is written)")
+            format!("{ln} {src}/* into {tgt}/ (once {src} is written){only}")
         }
         FileMode::SymlinkEach => {
             let stale = stale_links(req)?.len();
@@ -7727,7 +7816,7 @@ fn describe(req: &FileRequest) -> Result<String> {
             }
         }
         FileMode::Copy if req.source.is_dir() => format!("cp -r {src} {tgt}{only}"),
-        FileMode::Copy => format!("cp {src} {tgt}"),
+        FileMode::Copy => format!("cp {src} {tgt}{only}"),
         FileMode::Template => format!("render {src} -> {tgt}"),
         FileMode::Content => format!("write inline content to {tgt}"),
         FileMode::Fnox => format!("write the file fnox stores for {tgt}"),
@@ -11120,6 +11209,7 @@ source = "oldrc""#,
                 target: target.join(leaf),
             }],
             group: None,
+            replacing: vec![],
         };
         let home = state("/repo/home", ".zshrc");
         let work = state("/repo/work", ".gitconfig");
@@ -11144,6 +11234,7 @@ source = "oldrc""#,
                 target: target.join(".zshrc"),
             }],
             group: None,
+            replacing: vec![],
         };
         let active = SymlinkEachState {
             links: vec![],
@@ -11179,6 +11270,7 @@ source = "oldrc""#,
                 target: target.join("sub/a"),
             }],
             group: None,
+            replacing: vec![],
         };
         let active = SymlinkEachState {
             source: dir.path().join("other-src"),
@@ -11220,6 +11312,7 @@ source = "oldrc""#,
                 target: PathBuf::from("/home/example/./.zshrc"),
             }],
             group: None,
+            replacing: vec![],
         };
 
         assert_eq!(
@@ -11233,6 +11326,7 @@ source = "oldrc""#,
                     target: PathBuf::from("/home/example/.zshrc"),
                 }],
                 group: None,
+                replacing: vec![],
             }
         );
     }

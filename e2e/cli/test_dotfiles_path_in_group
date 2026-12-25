@@ -62,6 +62,12 @@ assert_fail "mise dot apply --yes '~/.config/app/skip.md'" "no dotfiles matched 
 echo mine >"$HOME/.config/app/mine.conf"
 assert_fail "mise dot diff '~/.config/app/mine.conf'" "no dotfiles matched target filter"
 assert_fail "mise dot status '~/.config/ap'" "no dotfiles matched target filter"
+# a target that names nothing is an error beside one that does, and nothing is written
+echo stale >"$HOME/top.conf"
+assert_fail "mise dot apply --yes '~/top.conf' '~/.config/app/skip.md'" "no dotfiles matched target filter: ~/.config/app/skip.md"
+assert "cat ~/top.conf" "stale"
+assert_fail "mise dot diff '~/top.conf' '~/nope'" "no dotfiles matched target filter: ~/nope"
+assert_fail "mise dot status '~/top.conf' '~/nope'" "no dotfiles matched target filter: ~/nope"
 assert_fail "mise dot apply --prune --yes '~/.config/app'" "cannot be combined with target arguments"
 
 # a narrowed apply keeps the group's record of the rest, an edited sibling included
@@ -80,6 +86,7 @@ rm home/top.conf
 assert_succeed "mise dot apply --yes '~/.config/app'"
 assert "cat ~/top.conf" "t1"
 assert_contains "mise dot status '~/top.conf'" "orphaned"
+assert_contains "mise dot status '~/top.conf' '~/.config/app/a.conf'" "orphaned"
 assert_succeed "mise dot apply --yes --prune"
 assert_fail "test -e ~/top.conf"
 assert "cat ~/.config/other/o.conf" "o1"
@@ -150,6 +157,111 @@ assert_fail "test -L ~/.config/app"
 assert_succeed "test -L ~/.config/app/a.conf"
 assert_succeed "test -L ~/.config/app/b.conf"
 assert "cat links/dot-config/app/a.conf" "a"
+# with the entries and edits inside it, which the link showed before
+assert "cat ~/.config/app/entry.conf" "entry"
+assert "cat ~/.config/app/edited.conf" "on = true"
+assert_fail "test -e links/dot-config/app/entry.conf"
+
+# an apply that fails after it replaced the link leaves some of the files out;
+# trying again with the same file deploys all of them
+if [ "$(id -u)" != 0 ]; then
+  rm -rf "$HOME/.config/app"
+  ln -s "$PWD/links/dot-config/app" "$HOME/.config/app"
+  mkdir -p links/dot-a "$HOME/.a"
+  echo z >links/dot-a/z
+  chmod 555 "$HOME/.a"
+  assert_fail "mise dot apply --yes '~/.a/z' '~/.config/app/a.conf'"
+  assert_fail "test -L ~/.config/app"
+  assert_fail "test -e ~/.config/app/b.conf"
+  assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+  assert_succeed "test -L ~/.config/app/a.conf"
+  assert_succeed "test -L ~/.config/app/b.conf"
+  assert "cat ~/.config/app/entry.conf" "entry"
+  # which is then finished: a file removed later is not put back by another
+  rm "$HOME/.config/app/b.conf"
+  assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+  assert_fail "test -L ~/.config/app/b.conf"
+  chmod 755 "$HOME/.a"
+  rm -rf links/dot-a "$HOME/.a"
+fi
+
+# a directory link that leads elsewhere is a conflict; --force replaces it, and
+# leaves nothing of the group out of the new directory
+mkdir -p "$HOME/elsewhere"
+echo theirs >"$HOME/elsewhere/a.conf"
+echo theirs >"$HOME/elsewhere/own.conf"
+rm -rf "$HOME/.config/app"
+ln -s "$HOME/elsewhere" "$HOME/.config/app"
+echo o >links/dot-config/other/o.conf
+assert_fail "mise dot apply --yes '~/.config/app/a.conf'" "refusing to overwrite"
+assert_succeed "test -L ~/.config/app"
+assert_succeed "mise dot apply --yes --force '~/.config/app/a.conf'"
+assert_fail "test -L ~/.config/app"
+assert "readlink ~/.config/app/a.conf" "$PWD/links/dot-config/app/a.conf"
+assert "readlink ~/.config/app/b.conf" "$PWD/links/dot-config/app/b.conf"
+assert "cat ~/.config/app/entry.conf" "entry"
+assert "cat ~/.config/app/edited.conf" "on = true"
+assert "cat ~/elsewhere/a.conf" "theirs"
+assert "cat ~/elsewhere/own.conf" "theirs"
+assert_fail "test -e ~/.config/other/o.conf"
+
+# --- relative paths start from the current directory ---
+
+# the config is not above ~, so it is named, and config_root is not here then
+export MISE_GLOBAL_CONFIG_FILE="$PWD/mise.toml"
+sed -i.bak "s|{{ config_root }}|$PWD|" mise.toml
+rm -rf "$HOME/.config/app"
+assert_contains "cd ~ && mise dot diff .config/app/a.conf" "~/.config/app/a.conf"
+assert_succeed "cd ~ && mise dot apply --yes .config/app/a.conf"
+assert_succeed "test -L ~/.config/app/a.conf"
+assert_fail "test -e ~/.config/app/b.conf"
+assert_succeed "cd ~/.config/app && mise dot apply --yes ."
+assert_succeed "test -L ~/.config/app/b.conf"
+assert "cat ~/.config/app/entry.conf" "entry"
+assert_fail "test -e ~/.config/other/o.conf"
+# a relative path to an entry's own target is that entry alone
+rm "$HOME/.config/app/entry.conf" "$HOME/.config/app/b.conf"
+assert_succeed "cd ~/.config && mise dot apply --yes app/entry.conf"
+assert "cat ~/.config/app/entry.conf" "entry"
+assert_fail "test -L ~/.config/app/b.conf"
+assert_fail "cd ~/.config && mise dot apply --yes app/nope.conf" "no dotfiles matched target filter: app/nope.conf"
+# an orphaned file is named the same way
+assert_succeed "mise dot apply --yes"
+rm links/dot-config/app/b.conf
+cp mise.toml keep.toml
+sed -i.bak 's/"x.conf"/"x.conf", "a.conf"/' mise.toml
+assert_contains "cd ~/.config && mise dot status app" "orphaned"
+mv keep.toml mise.toml
+unset MISE_GLOBAL_CONFIG_FILE
+
+# --- a source that an earlier entry of the same apply writes ---
+
+mkdir -p first
+echo 1 >first/f
+echo 2 >first/g
+write_pending() {
+  cat <<EOF >mise.toml
+[dotfiles]
+"~/stage" = { source = "first", mode = "copy" }
+"~/late" = { source = "$HOME/stage", mode = "$1", depends = ["~/stage"] }
+EOF
+}
+for mode in symlink-each copy; do
+  write_pending "$mode"
+  rm -rf "$HOME/stage" "$HOME/late"
+  assert_contains "mise dot apply --dry-run '~/stage' '~/late/f'" "(only ~/late/f)"
+  assert_succeed "mise dot apply --yes '~/stage' '~/late/f'"
+  assert "cat ~/late/f" "1"
+  assert_fail "test -e ~/late/g"
+  # on its own, the missing source is the error, as for the whole entry
+  rm -rf "$HOME/stage" "$HOME/late"
+  assert_fail "mise dot apply --yes '~/late'" "sources do not exist"
+  assert_fail "mise dot apply --yes '~/late/f'" "sources do not exist"
+  assert_contains "mise dot status '~/late/f'" "source missing"
+  # what the source turns out not to hold is still an error
+  assert_fail "mise dot apply --yes '~/stage' '~/late/nope'" "holds nothing that deploys there"
+  assert_fail "test -e ~/late"
+done
 
 # --- a plain directory entry, moved to another source ---
 
@@ -166,6 +278,10 @@ echo '[dotfiles]
 assert_succeed "mise dot apply --yes '~/tree/x'"
 assert "cat ~/tree/x" "2"
 assert "readlink ~/tree/sub/y" "$PWD/one/sub/y"
+# the link the old source left is named like any other
+assert_succeed "mise dot apply --yes '~/tree/sub/y'"
+assert_fail "test -L ~/tree/sub/y"
+assert_fail "test -e ~/tree/sub/z"
 assert_succeed "mise dot apply --yes"
 assert_fail "test -L ~/tree/sub/y"
 assert "cat ~/tree/sub/z" "2"

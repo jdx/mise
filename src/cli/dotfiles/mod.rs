@@ -48,16 +48,15 @@ fn select_requests(
     let all_files = crate::system::files::files_from_config(config)?;
     crate::system::files::validate_composed_file_footprints(&all_files)?;
     let all_edits = crate::system::edits::edits_from_config(config)?;
-    let (files, edits) = crate::system::target_filter::select(&all_files, &all_edits, targets)?;
-    if files.is_empty()
-        && edits.is_empty()
-        && strict
-        && !targets.is_empty()
-        && (!all_files.is_empty() || !all_edits.is_empty())
+    let selected = crate::system::target_filter::select(&all_files, &all_edits, targets)?;
+    if strict && !selected.unmatched.is_empty() && (!all_files.is_empty() || !all_edits.is_empty())
     {
-        return Err(crate::system::target_filter::no_match(&all_files, targets));
+        return Err(crate::system::target_filter::no_match(
+            &all_files,
+            &selected.unmatched,
+        ));
     }
-    Ok((files, edits))
+    Ok((selected.files, selected.edits))
 }
 
 /// Deploy, track, and sync dotfiles
