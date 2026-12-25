@@ -25,7 +25,7 @@
 //! `(path, id)` — a more local config overrides an edit with the same id,
 //! exactly like whole-file entries override by target.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
@@ -33,7 +33,7 @@ use indexmap::IndexMap;
 use mise_util::structured_merge::{self, Format, OwnedKey, Pruned};
 use serde::Deserialize;
 
-use crate::files::FileState;
+use crate::files::{FileState, lexical_normalize};
 use crate::history::journal::{self, Capture};
 use crate::host::{Config, ConfigMap};
 use crate::merge_records;
@@ -1328,6 +1328,15 @@ impl Prune {
     }
 }
 
+/// The text of `path`, empty when there is no such file.
+fn current_text(path: &Path) -> Result<String> {
+    if path.exists() {
+        file::read_to_string(path)
+    } else {
+        Ok(String::new())
+    }
+}
+
 /// The record of the keys `req` owns once it applied `desired`, with the
 /// retired ones that are `waiting`, to commit after that. An entry that does
 /// not prune has no record.
@@ -1348,20 +1357,59 @@ fn stage_record(
     merge_records::stage(req, keys).map(Some)
 }
 
-/// Forget what `requests` wrote, so keys that leave their sources later stay.
-/// That goes for the declarations they override in other loaded files too.
-/// A `dry_run` prints what would be forgotten.
-pub fn forget_merged_keys(config: &Config, requests: &[EditRequest], dry_run: bool) -> Result<()> {
-    let (configs, _) = declared_records(config);
-    for req in requests {
-        if matches!(req.op, EditOp::Merge { .. }) {
-            for path in &configs {
-                let record = merge_records::record_path(&req.path, &req.id, path);
-                merge_records::release(&record, dry_run)?;
-            }
+/// The records to release when `requests` are unapplied: what the merges with
+/// their targets and ids wrote, also those that they override in other loaded
+/// config files. An entry of a group that is not selected is not unapplied.
+pub fn records_of_edits(config: &Config, requests: &[EditRequest]) -> Result<Vec<PathBuf>> {
+    let requests = requests
+        .iter()
+        .map(|req| (lexical_normalize(&req.path), req.id.as_str()))
+        .collect::<HashSet<_>>();
+    loaded_records(config, |record, selection| {
+        requests.contains(&(record.target.clone(), record.id.as_str()))
+            && crate::dotfile_groups::group_selected(record.group.as_deref(), selection)
+    })
+}
+
+/// The records to release when `groups` are unapplied: what their merges
+/// wrote, also when the group has changed or is no longer declared.
+pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathBuf>> {
+    loaded_records(config, |record, _| {
+        record
+            .group
+            .as_ref()
+            .is_some_and(|name| groups.contains(name))
+    })
+}
+
+/// The records of the loaded config files that `picked` accepts, given the
+/// groups selected along with that file.
+fn loaded_records(
+    config: &Config,
+    picked: impl Fn(&merge_records::MergeRecord, Option<&[String]>) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut selections = HashMap::new();
+    for config_files in config.bootstrap_config_maps() {
+        let selection = crate::dotfile_groups::selection(&config_files);
+        for path in config_files.keys() {
+            selections.insert(merge_records::config_identity(path), selection.clone());
         }
     }
-    Ok(())
+    let mut records = merge_records::list()?;
+    records.retain(|(_, record)| {
+        selections
+            .get(&record.config)
+            .is_some_and(|selection| picked(record, selection.as_deref()))
+    });
+    Ok(records.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Stop owning the keys in `records`, so those that leave their sources later
+/// stay. A `dry_run` prints them.
+pub fn release_records(records: &[PathBuf], dry_run: bool) -> Result<()> {
+    records
+        .iter()
+        .try_for_each(|path| merge_records::release(path, dry_run))
 }
 
 /// The merge edits of `groups`, whether or not they are selected.
@@ -1969,7 +2017,7 @@ pub fn apply(
                 None => &[],
             };
             if let Some(record) = stage_record(req, desired, waiting)? {
-                record.commit()?;
+                record.commit();
             }
         }
         Ok(())
@@ -2051,22 +2099,19 @@ pub fn apply(
             let prune = plan.map(|(prune, _)| prune);
             // of the keys planned to go, those the file as it is now lets go
             let mut planned = Planned::default();
+            let mut before = String::new();
             let with_secrets = match desired.as_deref() {
                 Some(desired) => {
-                    let text = if req.path.exists() {
-                        file::read_to_string(&req.path)?
-                    } else {
-                        String::new()
-                    };
-                    if let Some((prune, before)) = plan {
-                        let merged = apply_to_string(req, Some(desired), None, &text)?;
+                    before = current_text(&req.path)?;
+                    if let Some((prune, earlier)) = plan {
+                        let merged = apply_to_string(req, Some(desired), None, &before)?;
                         planned = prune.run_all(&merged)?;
                         planned
                             .pruned
                             .changed
-                            .extend(before.pruned.changed.iter().cloned());
+                            .extend(earlier.pruned.changed.iter().cloned());
                     }
-                    source_with_secrets(config, req, desired, &text, secrets)?
+                    source_with_secrets(config, req, desired, &before, secrets)?
                 }
                 None => None,
             };
@@ -2075,31 +2120,42 @@ pub fn apply(
                 Some(desired) => stage_record(req, desired, &planned.waiting)?,
                 None => None,
             };
-            let pending =
-                journal::begin_changes_with(opts.part, &req.path_raw, edit_paths(&req.path))?;
-            let mode = creation_mode(&candidates, &req.path);
-            if apply_one(req, desired, prune, mode, written)?
-                && let Some(mode) = mode
-            {
-                waiting.push((req.path.clone(), mode));
-            }
-            let last = !todo[i + 1..]
-                .iter()
-                .any(|(later, _)| same_target(&later.path, &req.path));
-            if last
-                && let Some(at) = waiting
+            let changed = (|| -> Result<()> {
+                let pending =
+                    journal::begin_changes_with(opts.part, &req.path_raw, edit_paths(&req.path))?;
+                let mode = creation_mode(&candidates, &req.path);
+                if apply_one(req, desired, prune, mode, written)?
+                    && let Some(mode) = mode
+                {
+                    waiting.push((req.path.clone(), mode));
+                }
+                let last = !todo[i + 1..]
                     .iter()
-                    .position(|(path, _)| same_target(path, &req.path))
-            {
-                let (path, mode) = waiting.remove(at);
-                set_created_mode(&path, mode)?;
+                    .any(|(later, _)| same_target(&later.path, &req.path));
+                if last
+                    && let Some(at) = waiting
+                        .iter()
+                        .position(|(path, _)| same_target(path, &req.path))
+                {
+                    let (path, mode) = waiting.remove(at);
+                    set_created_mode(&path, mode)?;
+                }
+                journal::commit_changes(pending);
+                Ok(())
+            })();
+            if let Err(err) = changed {
+                if let Some(record) = record
+                    && current_text(&req.path).is_ok_and(|text| text == before)
+                {
+                    record.restore();
+                }
+                return Err(err);
             }
-            journal::commit_changes(pending);
             if let Some(prune) = prune {
                 prune.report(req, &planned);
             }
             if let Some(record) = record {
-                record.commit()?;
+                record.commit();
             }
         }
         Ok(())

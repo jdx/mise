@@ -27,14 +27,16 @@ const MERGE_RECORD_VERSION: u8 = 1;
 
 /// New fields must default, so a record written by an older mise still loads;
 /// bump the version only for an incompatible change.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-struct MergeRecord {
+pub(crate) struct MergeRecord {
     version: u8,
-    target: PathBuf,
-    id: String,
+    pub target: PathBuf,
+    pub id: String,
     /// the config file that declared the entry, see [`config_identity`]
-    config: PathBuf,
+    pub config: PathBuf,
+    /// the `[dotfile_groups]` table that declared it
+    pub group: Option<String>,
     keys: Vec<OwnedKey>,
 }
 
@@ -51,9 +53,20 @@ pub(crate) fn record_path(target: &Path, id: &str, config: &Path) -> PathBuf {
 
 /// What names a config file from one run to the next: its path, except that
 /// `mise bootstrap remote` runs from a new staging directory each time, which
-/// is left out.
-fn config_identity(config: &Path) -> PathBuf {
+/// is left out, and that a dry run for an account reads a temporary copy of the
+/// configuration instead of the one a real run keeps in the account's state.
+pub(crate) fn config_identity(config: &Path) -> PathBuf {
+    let account = dirs::STATE.join("bootstrap-user");
+    let is_account =
+        |dir: &Path| dir == account || account.canonicalize().is_ok_and(|account| dir == account);
     for dir in config.ancestors() {
+        if let (Some(name), Some(parent)) = (dir.file_name(), dir.parent())
+            && name.to_string_lossy().starts_with(".config-")
+            && is_account(parent)
+            && let Ok(rest) = config.strip_prefix(dir)
+        {
+            return parent.join("config").join(rest);
+        }
         let staging = dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -108,76 +121,129 @@ pub(crate) fn load(req: &EditRequest) -> Vec<OwnedKey> {
     }
 }
 
-/// A record written next to the one it replaces.
+/// The record of an entry that is about to write its target.
 #[must_use]
 pub(crate) struct Staged {
     path: PathBuf,
     /// the entry, for messages
     entry: String,
-    /// `None` when the record in place needs no change
-    file: Option<tempfile::NamedTempFile>,
+    /// the record before this apply, when it is no longer the one in place
+    old: Option<MergeRecord>,
+    /// `None` when the record in place says the same
+    new: Option<MergeRecord>,
 }
 
-/// Write `keys` as what `req` is about to write, without replacing the old
-/// record yet. Doing this before the target changes means that a record that
-/// can be neither replaced nor removed stops the apply while the two agree.
+/// Prepare the record of `keys` as what `req` is about to write. Until that is
+/// committed, the record in place holds only the keys that the write leaves as
+/// they are: those are mise's before and after it, so an apply that stops in
+/// between never leaves a record that lets a later one remove a value the
+/// application wrote. A record that can be neither replaced nor removed is an
+/// error, while the target is still unchanged.
 pub(crate) fn stage(req: &EditRequest, keys: Vec<OwnedKey>) -> Result<Staged> {
-    let mut staged = Staged {
-        path: record_path_of(req),
-        entry: format!("{} in {}", req.describe_op(), req.path.display_user()),
-        file: None,
-    };
-    let record = MergeRecord {
+    let path = record_path_of(req);
+    let new = MergeRecord {
         version: MERGE_RECORD_VERSION,
         target: lexical_normalize(&req.path),
         id: req.id.clone(),
         config: config_identity(&req.config_path),
+        group: req.group.clone(),
         keys,
     };
-    if read(&staged.path).as_ref() == Some(&record) {
+    let mut staged = Staged {
+        path,
+        entry: format!("{} in {}", req.describe_op(), req.path.display_user()),
+        old: None,
+        new: None,
+    };
+    let Some(old) = read(&staged.path).filter(|old| old.version == MERGE_RECORD_VERSION) else {
+        // it proves nothing now, but might be readable again later
+        remove(&staged.path)?;
+        staged.new = Some(new);
+        return Ok(staged);
+    };
+    if old == new {
         return Ok(staged);
     }
-    let file = (|| -> Result<tempfile::NamedTempFile> {
-        let dir = staged.path.parent().expect("merge record parent");
-        file::create_dir_all(dir)?;
-        // created readable by its owner only, and it keeps that mode
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(toml::to_string_pretty(&record)?.as_bytes())?;
-        Ok(file)
-    })();
-    match file {
-        Ok(file) => staged.file = Some(file),
-        Err(err) => staged.give_up(&err)?,
+    let mut kept = old.clone();
+    kept.keys.retain(|key| new.keys.contains(key));
+    if kept.keys.len() < old.keys.len() {
+        if let Err(err) = write(&staged.path, &kept) {
+            debug!(
+                "edits: failed to write merge record {}: {err}",
+                staged.path.display_user()
+            );
+            remove(&staged.path)?;
+        }
+        staged.old = Some(old);
     }
+    staged.new = Some(new);
     Ok(staged)
 }
 
 impl Staged {
-    /// Replace the old record, once the target holds what this one says.
-    pub(crate) fn commit(mut self) -> Result<()> {
-        match self.file.take().map(|file| file.persist(&self.path)) {
-            Some(Err(err)) => self.give_up(&err.into()),
-            _ => Ok(()),
+    /// Write the new record, once the target holds what it says. Without it a
+    /// key retired later stays, which only warrants a warning.
+    pub(crate) fn commit(self) {
+        if let Some(new) = &self.new {
+            self.write(new);
         }
     }
 
-    /// Without a new record a key retired later stays, which only warrants a
-    /// warning. The old one must not outlive it, though: it would let a later
-    /// apply remove a value the application wrote.
-    fn give_up(&self, err: &eyre::Report) -> Result<()> {
-        remove(&self.path)?;
-        warn!(
-            "edits: failed to write merge record {}, so keys of {} that leave its source before the next apply stay: {err}",
-            self.path.display_user(),
-            self.entry,
-        );
-        Ok(())
+    /// Put the old record back, after the target turned out to stay as it was.
+    pub(crate) fn restore(self) {
+        if let Some(old) = &self.old {
+            self.write(old);
+        }
     }
+
+    fn write(&self, record: &MergeRecord) {
+        if let Err(err) = write(&self.path, record) {
+            warn!(
+                "edits: failed to write merge record {}, so keys of {} that leave its source before the next apply may stay: {err}",
+                self.path.display_user(),
+                self.entry,
+            );
+        }
+    }
+}
+
+fn write(path: &Path, record: &MergeRecord) -> Result<()> {
+    let dir = path.parent().expect("merge record parent");
+    file::create_dir_all(dir)?;
+    // created readable by its owner only, and it keeps that mode
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(toml::to_string_pretty(record)?.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
 }
 
 fn read(path: &Path) -> Option<MergeRecord> {
     let contents = file::read_to_string(path).ok()?;
     toml::from_str(&contents).ok()
+}
+
+/// Every record that can be read, with its path.
+pub(crate) fn list() -> Result<Vec<(PathBuf, MergeRecord)>> {
+    let dir = records_dir();
+    let unlisted = |err: std::io::Error| {
+        eyre!(
+            "failed to list the merge records in {}: {err}",
+            dir.display_user()
+        )
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries.map_err(unlisted)?,
+    };
+    let mut records = vec![];
+    for entry in entries {
+        let path = entry.map_err(unlisted)?.path();
+        if let Some(record) = read(&path) {
+            records.push((path, record));
+        }
+    }
+    records.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(records)
 }
 
 /// Drop the record of `req`: whatever it wrote so far stays in the target.
@@ -195,27 +261,9 @@ pub(crate) fn forget_undeclared(
     declared: &HashSet<PathBuf>,
 ) -> Result<()> {
     let configs: HashSet<PathBuf> = configs.iter().map(|path| config_identity(path)).collect();
-    let dir = records_dir();
-    let unlisted = |err: std::io::Error| {
-        eyre!(
-            "failed to list the merge records in {}: {err}",
-            dir.display_user()
-        )
-    };
-    let entries = match std::fs::read_dir(&dir) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.map_err(unlisted)?,
-    };
-    for entry in entries {
-        let path = entry.map_err(unlisted)?.path();
-        if declared.contains(&path) {
-            continue;
-        }
-        let Some(record) = read(&path) else {
-            continue;
-        };
+    for (path, record) in list()? {
         let gone = record.config.is_absolute() && !record.config.exists();
-        if gone || configs.contains(&record.config) {
+        if !declared.contains(&path) && (gone || configs.contains(&record.config)) {
             remove(&path)?;
         }
     }
@@ -256,6 +304,17 @@ fn remove(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dry_run_for_an_account_reads_the_records_of_a_real_one() {
+        let account = dirs::STATE.join("bootstrap-user");
+        let kept = account.join("config/sub/mise.toml");
+        let staged = account.join(".config-a1/sub/mise.toml");
+        assert_eq!(config_identity(&staged), kept);
+        assert_eq!(config_identity(&kept), kept);
+        let elsewhere = Path::new("/home/me/bootstrap-user/.config-a1/mise.toml");
+        assert_eq!(config_identity(elsewhere), elsewhere);
+    }
 
     #[test]
     fn only_the_staging_directory_of_a_remote_run_is_left_out() {

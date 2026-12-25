@@ -195,6 +195,8 @@ as `differs (no longer in the source: plugins."old@market".enabled)`, and
   chosen the value, so mise ignores an entry that has both, with a warning.
 - Deleting the whole entry removes nothing. To retire all of its keys, empty the
   source file and apply, then delete the entry.
+- `mise dot unapply` leaves the keys in the file and stops counting them as
+  mise's. With `--group`, that goes for what the merges of that group wrote.
 - An entry is its target, its id, and the config file that declares it, so an
   entry in another project does not remove what this one wrote. When you move
   one to another config file, apply once before you delete a key from its source.

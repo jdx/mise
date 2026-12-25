@@ -191,7 +191,7 @@ assert_succeed "mise dotfiles apply --yes"
 : >src/codex.toml
 rm ~/ran
 assert_not_contains "mise dotfiles status '~/app/config.toml/shared'" "no longer in the source"
-assert "mise dotfiles diff '~/app/config.toml/shared'" ""
+assert "mise dotfiles diff '~/app/config.toml/shared' | wc -c | tr -d ' '" "0"
 assert_fail "test -e ~/ran"
 # a key that changed is given up at once, although nothing can be removed yet,
 # so it stays when the application goes back to the old value
@@ -307,6 +307,77 @@ assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '"
 assert_succeed "mise dotfiles apply --yes"
 assert "cat ~/app/config.toml" "k = 1"
 
+# --- only what the unapplied groups wrote is released, wherever it is declared
+merge_ids() { cat "$MISE_STATE_DIR"/dotfiles/merges/*.toml 2>/dev/null | sed -n 's/^id = //p' | sort | tr -d '\n'; }
+export -f merge_ids
+rm ~/app/config.toml
+mkdir -p ~/.config/mise
+cat <<'TOML' >~/.config/mise/config.toml
+[dotfile_groups.pkg]
+root = "pkg"
+[dotfile_groups.pkg.entries]
+"~/app/config.toml/shared" = { source = "../codex.toml", merge = true, prune = true }
+"~/app/config.toml/global" = { source = "../global.toml", merge = true, prune = true }
+TOML
+printf 'k = 1\n' >~/.dotfiles/codex.toml
+printf 'g = 1\n' >~/.dotfiles/global.toml
+mkdir -p ~/.dotfiles/pkg2
+rm mise.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "merge_ids" '"global""shared"'
+# another group has the same entry in another file
+cat <<'TOML' >mise.toml
+[bootstrap]
+dotfile_groups = ["pkg2"]
+[dotfile_groups.pkg2]
+root = "pkg2"
+[dotfile_groups.pkg2.entries]
+"~/app/config.toml/shared" = { source = "../codex.toml", merge = true, prune = true }
+TOML
+assert_succeed "mise dotfiles apply --yes"
+assert "merge_ids" '"global""shared""shared"'
+# without --group, the groups that are not selected keep their records
+assert_succeed "mise dotfiles unapply --yes"
+assert "merge_ids" '"global""shared"'
+assert_succeed "mise dotfiles apply --yes"
+assert_succeed "mise dotfiles unapply --group pkg --yes"
+assert "merge_ids" '"shared"'
+assert_contains "cat $MISE_STATE_DIR/dotfiles/merges/*.toml" 'group = "pkg2"'
+assert_succeed "mise dotfiles unapply --group pkg2 --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+# a more local definition of the group does not hide what the other one wrote
+rm mise.toml
+assert_succeed "mise dotfiles apply --yes"
+cat <<'TOML' >mise.toml
+[dotfile_groups.pkg]
+root = "pkg2"
+TOML
+assert_succeed "mise dotfiles unapply --group pkg --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+# nor does deleting the group
+rm mise.toml
+assert_succeed "mise dotfiles apply --yes"
+: >~/.config/mise/config.toml
+assert_contains "mise dotfiles unapply --group pkg --yes --dry-run" "(merge:global)"
+assert_succeed "mise dotfiles unapply --group pkg --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+
+# --- a block that overrides a merge releases what the merge wrote
+rm ~/app/config.toml
+cat <<TOML >~/.config/mise/config.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "$HOME/.dotfiles/codex.toml", merge = true, prune = true }
+TOML
+assert_succeed "mise dotfiles apply --yes"
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { block = "z = 1" }
+TOML
+assert_succeed "mise dotfiles apply --yes"
+assert_succeed "mise dotfiles unapply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+rm ~/.config/mise/config.toml
+
 # --- `mise bootstrap remote` runs each time from a new directory on the host
 rm ~/app/config.toml
 trap 'rm -rf /tmp/mise-bootstrap.prune-*-$$' EXIT
@@ -325,7 +396,7 @@ for run in a b; do
   fi
   rm -rf "/tmp/mise-bootstrap.prune-$run-$$"
 done
-assert "cat ~/app/config.toml" ""
+assert "wc -c <~/app/config.toml | tr -d ' '" "0"
 rm -r "$MISE_STATE_DIR/dotfiles/merges"
 
 # --- a record that is too large to write is dropped with a warning, instead of
@@ -346,14 +417,14 @@ rm ~/app/config.toml
 # --- a record that can be neither replaced nor removed is an error, since it
 # would let a later apply remove what the application wrote (root ignores modes)
 if [[ "$(id -u)" != 0 ]]; then
+  printf 'k = 1\n' >src/codex.toml
   assert_succeed "mise dotfiles apply --yes"
-  before=$(cat ~/app/config.toml)
   chmod 555 "$MISE_STATE_DIR/dotfiles/merges"
   assert_fail "mise dotfiles unapply --yes" "failed to remove merge record"
   printf 'k = 2\n' >src/codex.toml
   assert_fail "mise dotfiles apply --yes" "failed to remove merge record"
   # found out before the target changed, so the record still says what is there
-  assert "cat ~/app/config.toml" "$before"
+  assert "cat ~/app/config.toml" "k = 1"
   # nor can records of deleted entries be looked for in there
   chmod 000 "$MISE_STATE_DIR/dotfiles/merges"
   echo '[dotfiles]' >mise.toml
@@ -362,6 +433,19 @@ if [[ "$(id -u)" != 0 ]]; then
   chmod 755 "$MISE_STATE_DIR/dotfiles/merges"
   assert_succeed "mise dotfiles unapply --yes"
   assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+
+  # --- an apply that cannot write the target still owns the key the next time
+  printf 'k = 1\nj = 1\n' >src/codex.toml
+  assert_succeed "mise dotfiles apply --yes"
+  printf 'k = 1\n' >src/codex.toml
+  chmod 444 ~/app/config.toml
+  assert_fail "mise dotfiles apply --yes" "config.toml"
+  chmod 644 ~/app/config.toml
+  assert "cat ~/app/config.toml" "k = 1
+j = 1"
+  assert_succeed "mise dotfiles apply --yes"
+  assert "cat ~/app/config.toml" "k = 1"
+  assert_succeed "mise dotfiles unapply --yes"
 fi
 
 # --- mise cannot merge YAML with both tags and aliases, so the keys of a source
