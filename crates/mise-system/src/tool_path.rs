@@ -44,23 +44,26 @@ fn cache_scope(tools: &[PathBuf]) -> String {
             // a directory can be a link, such as `latest`, to the version
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
             // and one that was installed again has the same name
-            let times = dir.metadata().map(|meta| dir_times(&meta)).ok();
-            format!("\0{}\0{times:?}", dir.display())
+            let identity = dir_identity(&dir);
+            format!("\0{}\0{identity:?}", dir.display())
         })
         .collect()
 }
 
-/// The times that tell a directory from the one an install put in its place.
-/// Unpacking an archive can restore the modification time, but not the other.
-fn dir_times(meta: &std::fs::Metadata) -> impl std::fmt::Debug + use<> {
+/// What tells a directory from the one an install put in its place. Unpacking an
+/// archive can restore the modification time, so there is a second part that
+/// only the file system sets. On Windows that is not the creation time, which a
+/// directory made again within seconds can take over.
+fn dir_identity(dir: &Path) -> impl std::fmt::Debug + use<> {
+    let meta = dir.metadata().ok();
     #[cfg(unix)]
     let system = {
         use std::os::unix::fs::MetadataExt;
-        (meta.ctime(), meta.ctime_nsec())
+        meta.as_ref().map(|meta| (meta.ctime(), meta.ctime_nsec()))
     };
-    #[cfg(not(unix))]
-    let system = meta.created().ok();
-    (meta.modified().ok(), system)
+    #[cfg(windows)]
+    let system = file::windows_file_id(dir, true);
+    (meta.and_then(|meta| meta.modified().ok()), system)
 }
 
 /// The template engine for a dotfile, whose `exec()` finds the installed tools.
@@ -225,7 +228,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_restored_modification_time_does_not_hide_an_install() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
