@@ -493,6 +493,16 @@ impl Config {
         config
     }
 
+    /// This config of another directory with its env resolved again, for a caller that must see
+    /// what changed since: the env of a config is otherwise resolved once.
+    pub(crate) async fn with_env_resolved_again(&self) -> Result<Arc<Self>> {
+        let config = self.with_config_files(self.config_files.clone());
+        // Not from the env cache, as in `view_from`.
+        let env = config.load_env(false).await?;
+        let _ = config.env.set(env);
+        Ok(config)
+    }
+
     #[async_backtrace::framed]
     pub async fn load() -> Result<Arc<Self>> {
         backend::load_tools().await?;

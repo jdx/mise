@@ -198,6 +198,15 @@ impl UseTool {
         self.postinstall.is_some() || !self.tool_option.is_empty()
     }
 
+    /// Whether the command line gives this tool a `postinstall` hook.
+    fn sets_postinstall(&self) -> Result<bool> {
+        let inline = match &self.tool.tvr {
+            Some(tvr) => tvr.options().postinstall().is_some(),
+            None => self.tool.ba.opts().postinstall().is_some(),
+        };
+        Ok(inline || self.request_options()?.postinstall().is_some())
+    }
+
     fn request_options(&self) -> Result<ToolVersionOptions> {
         let mut options = ToolVersionOptions::default();
         let mut entries = Vec::new();
@@ -327,11 +336,17 @@ impl Use {
             let entries = self.target_entries(target.as_ref())?;
             // Loading the project's config can run its env scripts, so a dry run, which runs
             // no hook, leaves it out.
-            let runs_hook = !self.is_dry_run()
-                && entries
-                    .iter()
-                    .flat_map(|(_, requests, _)| requests)
-                    .any(|request| request.options().postinstall().is_some());
+            let mut runs_hook = false;
+            if !self.is_dry_run() {
+                for (ba, requests, _) in entries.iter() {
+                    runs_hook |= requests
+                        .iter()
+                        .any(|request| request.options().postinstall().is_some());
+                    for added in self.tools.iter().filter(|t| t.tool.ba.short == ba.short) {
+                        runs_hook |= added.sets_postinstall()?;
+                    }
+                }
+            }
             let hook_view = match &target_view {
                 _ if !runs_hook => None,
                 Some(view) => Some(view.clone()),

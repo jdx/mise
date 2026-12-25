@@ -203,21 +203,13 @@ impl Toolset {
         self.unloaded_view = hook_view;
     }
 
-    /// The config whose env the `postinstall` hook of `ba` runs with, when that is not the
-    /// config of the current directory: a hook from another project's file must not see the
-    /// env of this one, nor miss the env of its own.
+    /// The config the `postinstall` hook of `ba` runs with, when that is not the config of the
+    /// current directory: a hook from another project's file must not see the env and tools of
+    /// this one, nor miss its own.
     pub(crate) fn hook_view(&self, ba: &BackendArg) -> Option<&Arc<Config>> {
         self.unloaded_view
             .as_ref()
             .filter(|_| self.unloaded_requests.contains_key(ba))
-    }
-
-    /// This toolset with nothing remembered about the config its templates render with.
-    pub(crate) fn without_tera_ctx(&self) -> Self {
-        Self {
-            tera_ctx: OnceCell::new(),
-            ..self.clone()
-        }
     }
 
     /// Keeps only the tools `keep` accepts, as if the others had never been requested.

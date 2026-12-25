@@ -16,7 +16,7 @@ use crate::env;
 use crate::install_context::InstallContext;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, get_tera, render_str};
-use crate::toolset::{ToolVersion, install_state};
+use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder, install_state};
 use eyre::{Result, eyre};
 use indexmap::IndexMap;
 
@@ -69,8 +69,6 @@ struct SharedHookEnv {
     /// What [`POSTINSTALL_ENV_GENERATION`] read when this was resolved. A hook
     /// completing since then makes it stale.
     generation: u64,
-    /// The other project whose env this is, as in [`crate::toolset::Toolset::hook_view`].
-    view: Option<Arc<Config>>,
     env: IndexMap<String, String>,
 }
 
@@ -78,29 +76,77 @@ static POSTINSTALL_ENV: LazyLock<TokioMutex<Option<SharedHookEnv>>> =
     LazyLock::new(Default::default);
 static POSTINSTALL_ENV_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-async fn postinstall_config_env(
-    config: &Arc<Config>,
-    view: Option<&Arc<Config>>,
-) -> Result<IndexMap<String, String>> {
+async fn postinstall_config_env(config: &Arc<Config>) -> Result<IndexMap<String, String>> {
     let mut shared = POSTINSTALL_ENV.lock().await;
     let generation = POSTINSTALL_ENV_GENERATION.load(Ordering::SeqCst);
     if let Some(shared) = shared.as_ref()
         && shared.generation == generation
-        && match (&shared.view, view) {
-            (Some(shared), Some(view)) => Arc::ptr_eq(shared, view),
-            (None, None) => true,
-            _ => false,
-        }
     {
         return Ok(shared.env.clone());
     }
-    let env = view.unwrap_or(config).env_uncached().await?;
+    let env = config.env_uncached().await?;
     *shared = Some(SharedHookEnv {
         generation,
-        view: view.cloned(),
         env: env.clone(),
     });
     Ok(env)
+}
+
+/// The config of another project that the hooks taken from its file run with, its env resolved
+/// since the last hook completed. Shared as [`SharedHookEnv`] is, and for the same reasons.
+struct SharedHookProject {
+    generation: u64,
+    /// What `config` was made from: [`crate::toolset::Toolset::hook_view`].
+    view: Arc<Config>,
+    config: Arc<Config>,
+}
+
+static POSTINSTALL_PROJECT: LazyLock<TokioMutex<Option<SharedHookProject>>> =
+    LazyLock::new(Default::default);
+
+/// `ctx` as it is when the hook's own project installs the tool: with the config, tools and
+/// install dependencies of that project. `mise use --path` can take a hook from the file of a
+/// project other than the current directory's, whose env and tools are not for that hook.
+async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<InstallContext> {
+    let config = {
+        let mut shared = POSTINSTALL_PROJECT.lock().await;
+        let generation = POSTINSTALL_ENV_GENERATION.load(Ordering::SeqCst);
+        match shared.as_ref() {
+            Some(shared) if shared.generation == generation && Arc::ptr_eq(&shared.view, view) => {
+                shared.config.clone()
+            }
+            _ => {
+                let config = view.with_env_resolved_again().await?;
+                *shared = Some(SharedHookProject {
+                    generation,
+                    view: view.clone(),
+                    config: config.clone(),
+                });
+                config
+            }
+        }
+    };
+    // Offline, as install dependencies resolve: a tool that is not installed has no path to
+    // give the hook anyway.
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .build(&config)
+        .await?;
+    Ok(InstallContext {
+        config,
+        ts: Arc::new(ts),
+        pr: ctx.pr.clone(),
+        force: ctx.force,
+        dry_run: ctx.dry_run,
+        explicit_yes: ctx.explicit_yes,
+        locked: ctx.locked,
+        verify: ctx.verify,
+        before_date: ctx.before_date,
+        dependency_context: Default::default(),
+    })
 }
 
 /// Drop the shared resolution. Called after every hook, which may have changed a
@@ -126,10 +172,11 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // runtime_path()) and its PATH (list_bin_paths, e.g. `pip`) would resolve to a
     // stale install (#10347).
     let tv_exact = tv.clone().with_locked();
-    // A hook that `mise use --path` took from another project's file runs with the env of
-    // that project.
-    let view = ctx.ts.hook_view(tv.ba());
-    let hook_config = view.unwrap_or(&ctx.config);
+    let project_ctx = match ctx.ts.hook_view(tv.ba()) {
+        Some(view) => Some(Box::pin(project_context(ctx, view)).await?),
+        None => None,
+    };
+    let ctx = project_ctx.as_ref().unwrap_or(ctx);
 
     // Get pre-tools environment variables from config
     let mut env_vars = backend.exec_env(&ctx.config, &ctx.ts, &tv_exact).await?;
@@ -149,7 +196,11 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     //
     // Best-effort: a `[env]` that cannot resolve is reported by the command
     // that needs it, and should not be what fails an otherwise good install.
-    match postinstall_config_env(&ctx.config, view).await {
+    let config_env = match &project_ctx {
+        Some(ctx) => ctx.config.env().await,
+        None => postinstall_config_env(&ctx.config).await,
+    };
+    match config_env {
         Ok(config_env) => {
             for (k, v) in config_env {
                 env_vars.entry(k).or_insert(v);
@@ -190,7 +241,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // (#10282, follow-up to #10432)
     if !dependencies.declarations.is_empty() {
         let base = env_vars.clone();
-        let tool_vals = dependencies.toolset.tool_val_env(hook_config, &base).await;
+        let tool_vals = dependencies.toolset.tool_val_env(&ctx.config, &base).await;
         match tool_vals {
             Ok(vals) => {
                 for (k, v) in vals {
@@ -238,10 +289,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
 
     // Render tera template variables (e.g. {{tools.ripgrep.path}})
     let rendered_script = if contains_template_syntax(script) {
-        // The context a toolset remembers is that of the config it was first asked with.
-        let view_ts = view.map(|_| ctx.ts.without_tera_ctx());
-        let ts = view_ts.as_ref().unwrap_or(&ctx.ts);
-        let tera_ctx = ts.tera_ctx(hook_config).await?;
+        let tera_ctx = ctx.ts.tera_ctx(&ctx.config).await?;
         let dir = tv.request.source().path().and_then(|p| p.parent());
         let mut tera = get_tera(dir);
         render_str(&mut tera, script, tera_ctx)?
@@ -257,7 +305,18 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     })?;
 
     let token = install_state::PostinstallToken::start(tv.ba(), &tv.state_key())?;
-    let mut runner = CmdLineRunner::new(program)
+    let mut runner = CmdLineRunner::new(program);
+    if project_ctx.is_some() {
+        // An activated shell has set the env of the current directory's config in this process.
+        let base_env = ctx.config.base_env();
+        for (key, _) in env::vars_safe() {
+            if !base_env.contains_key(&key) {
+                runner = runner.env_remove(key);
+            }
+        }
+        runner = runner.envs(base_env);
+    }
+    let mut runner = runner
         .env(&*env::PATH_KEY, path_env.join())
         .env("MISE_TOOL_INSTALL_PATH", tv.install_path())
         .env("MISE_TOOL_NAME", tv.ba().short.clone())
@@ -275,7 +334,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // legacy alias for the global config, so pin the actual global path for nested mise calls.
     if let Some(source_path) = tv.request.source().path() {
         let config_root = config_root::config_root(source_path);
-        let project_root = hook_config.project_root.as_ref().unwrap_or(&config_root);
+        let project_root = ctx.config.project_root.as_ref().unwrap_or(&config_root);
         runner = runner
             .env("MISE_CONFIG_FILE", source_path)
             .env("MISE_GLOBAL_CONFIG_FILE", global_config_path())
