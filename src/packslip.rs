@@ -14,6 +14,7 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
+use packslip::{ResourceFile, ResourceFiles};
 use reqwest::header::HeaderMap;
 
 use crate::backend::packslip::{
@@ -356,17 +357,42 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
 /// Fetch the files the statement sources from separate release assets and
 /// from the source repository, so they are on disk before a shell asks for
 /// one. An asset must match the digest the statement signed; a repository
-/// file is pinned by the commit it is fetched at. Skills are directories
-/// and are not fetched here.
+/// file is pinned by the commit it is fetched at, and a skill's files are held
+/// to their signed digests too where the statement lists them. `signed` is the
+/// payload `statement` was read from, when it is at hand: `Statement` itself
+/// leaves those digests out.
 pub(crate) async fn fetch_files(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: Option<&[u8]>,
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
-    let fetched = fetch_files_inner(tv, statement, artifact, pr, false).await?;
-    note_unavailable_skills(&tv.install_path(), &fetched.unavailable_skills)?;
+    let fetched = fetch_files_inner(tv, statement, signed, artifact, pr, false).await?;
+    let install_path = tv.install_path();
+    note_unavailable_skills(&install_path, &fetched.unavailable_skills)?;
+    let kept = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
+    match signed {
+        Some(signed) if !fetched.unavailable_skills.is_empty() => file::write(kept, signed)?,
+        _ if kept.exists() => file::remove_file(kept)?,
+        _ => {}
+    }
     mark_fallback(&tv.install_path(), fetched.from_first_sources)
+}
+
+/// The payload of the packslip, kept in [`RESOURCES_DIR`] while a skill is
+/// still to be fetched after an outage: the install's own statement does not
+/// hold the digests that skill must match.
+const SIGNED_PAYLOAD_FILE: &str = "signed-statement.json";
+
+/// The payload an install with an unavailable skill kept, for [`fetch_files`].
+pub(crate) fn kept_payload(install_path: &Path) -> Result<Option<Vec<u8>>> {
+    let path = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
+    match std::fs::read(&path) {
+        Ok(payload) => Ok(Some(payload)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).wrap_err_with(|| format!("reading {}", path.display())),
+    }
 }
 
 /// For `install_tree_complete`: an install with a fallback skill is not a
@@ -395,10 +421,11 @@ pub(crate) const FALLBACK_FILE: &str = ".mise-packslip-fallback";
 pub(crate) async fn fetch_files_complete(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: &[u8],
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<bool> {
-    let fetched = fetch_files_inner(tv, statement, artifact, pr, true).await?;
+    let fetched = fetch_files_inner(tv, statement, Some(signed), artifact, pr, true).await?;
     Ok(fetched.from_first_sources && fetched_resources_present(tv, statement, artifact))
 }
 
@@ -422,10 +449,15 @@ struct SkillAttempt {
 async fn fetch_files_inner(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: Option<&[u8]>,
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
     for_lock: bool,
 ) -> Result<Fetched> {
+    let signed_files = match signed {
+        Some(signed) => ResourceFiles::read(signed)?,
+        None => ResourceFiles::default(),
+    };
     let base = tv.install_path().join(RESOURCES_DIR);
     let fetch_skills = Settings::get().skills.fetch;
     let mut resources = selected_resources(statement, artifact);
@@ -594,12 +626,23 @@ async fn fetch_files_inner(
                     Ok(staging) => {
                         let built =
                             fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
-                                .await;
+                                .await
+                                .and_then(|()| match signed_files.of(statement, resource) {
+                                    Some(files) => check_skill_files(&staging, files),
+                                    None => Ok(()),
+                                });
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
                 };
                 if let Err(err) = fetched {
+                    // As for an asset: files that arrive with the wrong digest
+                    // are not a failed fetch.
+                    if err.is::<WrongSkillFile>() {
+                        return Err(err.wrap_err(format!(
+                            "skill {rel} from the source repository does not match the packslip"
+                        )));
+                    }
                     if let Some(attempt) = &mut attempted {
                         attempt.unavailable = crate::http::is_unavailable(&err);
                     }
@@ -960,6 +1003,45 @@ pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Resul
             dir.display()
         )
     })
+}
+
+/// A file of a skill directory is not the one the packslip signed.
+#[derive(Debug, thiserror::Error)]
+#[error("{path}: sha256 is {actual}, the packslip says {expected}")]
+struct WrongSkillFile {
+    path: String,
+    actual: String,
+    expected: String,
+}
+
+/// Hold a fetched skill directory to the files the packslip lists for it:
+/// each must be there with its digest, and anything else is removed.
+fn check_skill_files(dir: &Path, files: &[ResourceFile]) -> Result<()> {
+    let mut expected = std::collections::BTreeSet::new();
+    for listed in files {
+        let path = dir.join(&listed.path);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            bail!("the packslip lists {}, which was not found", listed.path);
+        }
+        let (actual, _) = packslip::digest_file(&path)?;
+        if actual != listed.digest.sha256 {
+            return Err(WrongSkillFile {
+                path: listed.path.clone(),
+                actual,
+                expected: listed.digest.sha256.clone(),
+            }
+            .into());
+        }
+        expected.insert(path);
+    }
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() && !expected.contains(entry.path()) {
+            debug!("{} is not in the packslip", entry.path().display());
+            file::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// A repository at a commit, and the REST API that serves it.
@@ -2810,6 +2892,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repository_skill_is_held_to_its_signed_files() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(0);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        for (path, body) in [
+            (
+                "/repos/o/r/contents/skills/s?ref=abc",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"unlisted.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/s/SKILL.md?ref=abc", "skill"),
+            ("/repos/o/r/contents/skills/s/unlisted.md?ref=abc", "x"),
+            (
+                "/repos/o/r/contents/skills/s/refs?ref=abc",
+                r#"[{"name":"notes.md","type":"file"}]"#,
+            ),
+            (
+                "/repos/o/r/contents/skills/s/refs/notes.md?ref=abc",
+                "notes",
+            ),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+        }
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/o/r"),
+        );
+        let mut statement = statement_with(r#"[{"kind":"skill","name":"s","repo":"skills/s"}]"#);
+        statement.predicate.source = Some(packslip::Source {
+            repo: "https://github.com/o/r".into(),
+            commit: Some("abc".into()),
+            tag: None,
+        });
+        // The payload as signed, with the files `Statement` leaves out.
+        let signed = |files: &[(&str, &str)]| {
+            let mut payload = serde_json::to_value(&statement).unwrap();
+            if !files.is_empty() {
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|(path, content)| ResourceFile::new(*path, content.as_bytes()))
+                    .collect();
+                payload["predicate"]["resources"][0]["files"] = serde_json::json!(files);
+            }
+            serde_json::to_vec(&payload).unwrap()
+        };
+        let install = async |signed: &[u8]| {
+            let root = tempfile::tempdir().unwrap();
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+            tv.install_path = Some(root.path().to_path_buf());
+            let fetched = fetch_files(
+                &tv,
+                &statement,
+                Some(signed),
+                None,
+                &crate::ui::progress_report::QuietReport::new(),
+            )
+            .await;
+            let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
+            (root, skill, fetched)
+        };
+
+        let listed = signed(&[("SKILL.md", "skill"), ("refs/notes.md", "notes")]);
+        let (_root, skill, fetched) = install(&listed).await;
+        fetched.unwrap();
+        assert!(skill.join("refs/notes.md").is_file());
+        assert!(!skill.join("unlisted.md").exists());
+
+        // A different file fails the install, and nothing of the skill stays.
+        let changed = signed(&[("SKILL.md", "skill"), ("refs/notes.md", "other")]);
+        let (_root, skill, fetched) = install(&changed).await;
+        let err = format!("{:#}", fetched.unwrap_err());
+        assert!(err.contains("does not match the packslip"), "{err}");
+        assert!(err.contains("refs/notes.md: sha256 is"), "{err}");
+        assert!(!skill.exists());
+
+        // One the repository does not have leaves the skill missing.
+        let more = signed(&[("SKILL.md", "skill"), ("gone.md", "")]);
+        let (_root, skill, fetched) = install(&more).await;
+        fetched.unwrap();
+        assert!(!skill.exists());
+
+        // A packslip without the list is taken as before.
+        let (_root, skill, fetched) = install(&signed(&[])).await;
+        fetched.unwrap();
+        assert!(skill.join("unlisted.md").is_file());
+
+        // An outage keeps the list for the install that fetches the skill
+        // later, and that install is held to it.
+        server.reset();
+        let down = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(503)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let (root, _, fetched) = install(&changed).await;
+        fetched.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(changed));
+        down.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_fetch_repo_dir_refuses_a_directory_without_skill_md() {
         use crate::config::SettingsExt;
         use crate::config::settings::SettingsPartial;
@@ -4067,6 +4263,7 @@ mod tests {
             rt.block_on(fetch_files_inner(
                 &tv,
                 statement,
+                None,
                 artifact,
                 &crate::ui::progress_report::QuietReport::new(),
                 false,

@@ -472,3 +472,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [profile.dev]
 debug = 1
+
+[patch.crates-io]
+# Until packslip releases `ResourceFiles` (jdx/packslip#424).
+packslip = { git = "https://github.com/jdx/packslip", rev = "241e52eb793c6e415830a1574939def2c9a6e533" }

@@ -209,8 +209,9 @@ skills for every tool.
 
 A tool skill can come from the artifact, a separate signed asset, or the source
 repository at the release commit, and fetching it does not run the tool. A
-separate asset must match its signed digest, and a mismatch is a verification
-failure. A skill directory in the source repository may hold at most 1024
+separate asset must match its signed digest, and so must each file of a
+repository skill when the packslip lists them; a mismatch is a verification
+failure, and files the packslip does not list are left out. A skill directory in the source repository may hold at most 1024
 entries, files and subdirectories together, counting the symlinks and submodules
 mise leaves out; a larger one is not fetched. A skill offered only as an `exec`
 command is generated during installation when `packslip.exec` is on; that
