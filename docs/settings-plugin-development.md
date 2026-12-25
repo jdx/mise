@@ -1,9 +1,16 @@
 ---
-description: "[experimental] Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
+description: "Write an experimental Lua plugin that reads and writes bootstrap settings from mise.toml, such as desktop or app preferences."
 socialDescription: "Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
 ---
 
 # Writing settings plugins <Badge type="warning" text="experimental" />
+
+::: warning Experimental
+Settings plugins are experimental. Users must set
+[`experimental = true`](/configuration/settings.html#experimental) or
+`MISE_EXPERIMENTAL=1` to run them. The built-in `git`, `host`, and `macos`
+sections do not require `experimental`.
+:::
 
 A settings plugin applies the settings of one program or desktop, such as a
 Linux distro's appearance settings, from a `[bootstrap.settings.<plugin>]`
@@ -56,6 +63,24 @@ mise bootstrap settings apply desk
 mise bootstrap settings status --missing desk
 ```
 
+## metadata.lua {#metadata-lua}
+
+`metadata.lua` sits at the plugin root and defines the `PLUGIN` table. `name`
+and `version` are required; the other metadata fields are optional:
+
+```lua [metadata.lua]
+PLUGIN = {
+  name = "desk",
+  version = "0.1.0",
+  description = "Manage desktop appearance settings",
+  homepage = "https://github.com/your-org/mise-desk",
+  license = "MIT",
+}
+```
+
+Keep `metadata.lua` to static assignments: mise executes it every time it loads
+the plugin.
+
 ## mise.plugin.toml {#mise-plugin-toml}
 
 `mise.plugin.toml` is optional. Its `[bootstrap-settings]` table describes the
@@ -88,8 +113,40 @@ of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
 ```lua [hooks/settings_read.lua]
+local cmd = require("cmd")
+local json = require("json")
+local NULL = json.decode("null")
+
+local KEYS = {
+  ["appearance.blur"] = { option = "decoration:blur:enabled", as_bool = true },
+  ["appearance.blur_strength"] = { option = "decoration:blur:size" },
+}
+
 function PLUGIN:SettingsRead(ctx)
-  return { values = { ["appearance.blur"] = false, ["appearance.blur_strength"] = 2 } }
+  local values = {}
+  for _, key in ipairs(ctx.keys) do
+    local spec = KEYS[key]
+    if spec then
+      local out = cmd.exec('hyprctl -j getoption "$OPT"', {
+        env = { OPT = spec.option },
+      })
+      local decoded = json.decode(out)
+      local raw = decoded.bool
+      if raw == nil or raw == NULL then
+        raw = decoded.int
+      end
+      if raw ~= nil and raw ~= NULL then
+        if type(raw) == "boolean" then
+          values[key] = raw
+        elseif spec.as_bool then
+          values[key] = raw ~= 0
+        else
+          values[key] = raw
+        end
+      end
+    end
+  end
+  return { values = values }
 end
 ```
 
@@ -99,23 +156,73 @@ Keep it free of side effects and prompts.
 ## SettingsWrite {#settingswrite}
 
 `ctx.changes` holds only the keys whose value differs, each a table with
-`key`, `from` (`nil` when unset), and `to`. Write each one. Return nothing, or
-`follow_up`, a list of steps the user must take for the change to show:
+`key`, `from` (`nil` when unset), and `to`. Write each one without resetting
+unrelated keys. Return nothing, or `follow_up`, a list of steps the user must
+take for the change to show. This example uses `hyprctl keyword`, which applies
+to Hyprland's legacy `hyprland.conf` configuration:
 
 ```lua [hooks/settings_write.lua]
+local cmd = require("cmd")
+
+local FOLLOW_UP = "add the values to hyprland.conf to persist across restarts"
+local KEYS = {
+  ["appearance.blur"] = {
+    option = "decoration:blur:enabled",
+    format = function(v)
+      if type(v) ~= "boolean" then
+        error("appearance.blur must be a boolean")
+      end
+      return v and "true" or "false"
+    end,
+  },
+  ["appearance.blur_strength"] = {
+    option = "decoration:blur:size",
+    format = function(v)
+      if type(v) ~= "number" or math.abs(v) == math.huge or math.floor(v) ~= v then
+        error("appearance.blur_strength must be an integer")
+      end
+      return string.format("%d", v)
+    end,
+  },
+}
+
 function PLUGIN:SettingsWrite(ctx)
+  -- Validate every change before mutating any setting.
+  local pending = {}
   for _, change in ipairs(ctx.changes) do
-    -- write change.to for change.key
+    local spec = KEYS[change.key]
+    if not spec then
+      error("unknown setting: " .. change.key)
+    end
+    table.insert(pending, { option = spec.option, value = spec.format(change.to) })
   end
-  return { follow_up = { "log out and back in to apply the new theme" } }
+
+  local wrote = false
+  for _, item in ipairs(pending) do
+    local ok, err = pcall(cmd.exec, 'hyprctl keyword "$OPT" "$VAL"', {
+      env = { OPT = item.option, VAL = item.value },
+    })
+    if not ok then
+      if wrote then
+        error(tostring(err) .. " (earlier changes applied; " .. FOLLOW_UP .. ")")
+      end
+      error(err)
+    end
+    wrote = true
+  end
+
+  return { follow_up = { FOLLOW_UP } }
 end
 ```
 
 After `SettingsWrite`, mise calls `SettingsRead` again and fails if a key still
 differs, listing the `follow_up` steps in the error. mise compares numbers by
 value, so `4` and `4.0` match; other values must have the same type, so `4` and
-`"4"` differ. Lua holds integers exactly only up to 2^53, so mise refuses to
-write a larger one.
+`"4"` differ. Lua 5.1 stores numbers as 64-bit floats and holds integers exactly
+only up to 2^53, so mise refuses to write a larger one. Prefer targeted
+key-level commands over decoding and rewriting whole configuration files, which
+can lose file permissions, race under concurrent runs, or round unrelated
+integers beyond 2^53.
 
 ## Rules {#rules}
 
@@ -126,6 +233,17 @@ write a larger one.
 
 The hooks can use the `cmd`, `json`, `file`, and other modules in the
 [Plugin Lua reference](/plugin-lua-modules.html).
+
+## Troubleshooting {#troubleshooting}
+
+| Symptom                                                | Cause and fix                                                                                                                                                                         |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plugin <name> is not a bootstrap settings plugin`     | The directory must contain `metadata.lua` and both `hooks/settings_read.lua` and `hooks/settings_write.lua`, and must not contain `hooks/backend_install.lua`.                        |
+| Command refuses to run a settings plugin section       | Set [`experimental = true`](/configuration/settings.html#experimental) or `MISE_EXPERIMENTAL=1`.                                                                                      |
+| `<plugin>: <key> is <actual> after writing <declared>` | The post-write `SettingsRead` returned a different value or type (such as `"4"` instead of `4`). Check that both hooks read and write the same backing store and preserve TOML types. |
+| `<plugin> needs '<binary>', which was not found`       | A program listed in `requires` is missing from `PATH` and global `[tools]`. Install it on the host or add it to global `[tools]`.                                                     |
+| Integer value rejected before `SettingsWrite` runs     | Lua 5.1 represents numbers as 64-bit floats, which lose precision above 2^53. Store larger integers as strings instead.                                                               |
+| Hook fails with an unclear error                       | Run `MISE_DEBUG=1 mise bootstrap settings status <plugin>` or `MISE_DEBUG=1 mise bootstrap settings apply --dry-run <plugin>` to inspect Lua tracebacks and command output.           |
 
 ## Shipping with a distro {#system-plugins}
 

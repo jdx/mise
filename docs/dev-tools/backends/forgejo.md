@@ -8,14 +8,26 @@ The `forgejo` backend installs a tool from the release assets of a Forgejo
 repository. It uses [Codeberg](https://codeberg.org) unless you set `api_url`
 for another Forgejo or Gitea server. It shares its implementation with the
 [github backend](/dev-tools/backends/github.html) and accepts the same
-[tool options](/dev-tools/backends/github.html#tool-options); this page covers
-what is different.
+[tool options](/dev-tools/backends/github.html#tool-options), except the
+GitHub-only attestation and SLSA options.
 
 ## Usage
 
-Forgejo Runner publishes Linux binaries on code.forgejo.org, not Codeberg, so
-this example sets `api_url`. On Linux, install it in the current project and
-run it:
+For a repository on Codeberg (the default host), leave out `api_url`. Replace
+`owner/repo` with a Codeberg repository that publishes release assets:
+
+```sh
+mise use forgejo:owner/repo
+```
+
+```toml [mise.toml]
+[tools]
+"forgejo:owner/repo" = "latest"
+```
+
+For another Forgejo or Gitea server, set `api_url` to its `/api/v1` base URL.
+Forgejo Runner publishes Linux binaries on `code.forgejo.org`, so on Linux you
+can install it in the current project and run it:
 
 ```sh
 mise use 'forgejo:forgejo/runner[api_url=https://code.forgejo.org/api/v1,bin=forgejo-runner]'
@@ -31,8 +43,7 @@ following entry to `mise.toml`. Add `-g` to `mise use` for a global tool.
 ```
 
 This installs the runner executable; registering it with a server and running
-it as a service are separate steps. For a repository on Codeberg, leave out
-`api_url`.
+it as a service are separate steps.
 
 ## Differences from the github backend
 
@@ -95,3 +106,12 @@ forgejo backend``.
 The [`forgejo` settings](/configuration/settings.html#forgejo) choose the token
 mise sends; see
 [GitHub, GitLab, and Forgejo tokens](/dev-tools/github-tokens.html).
+
+## Troubleshooting
+
+| Symptom                                                  | Cause and fix                                                                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `404` or HTML response from a self-hosted instance       | `api_url` must point to the server's `/api/v1` base URL (such as `https://forgejo.mycompany.com/api/v1`), not the repository's web URL.                                                                                                                                                                                |
+| Private repository returns `401` or `404`                | mise looks up tokens by the host in `api_url` and sends them only to that origin. `MISE_FORGEJO_ENTERPRISE_TOKEN` applies only to hosts other than `codeberg.org`. Check `mise token forgejo <host>`.                                                                                                                  |
+| Downloaded binary has the wrong name or is not extracted | mise copies extensionless downloads as raw binaries and strips platform suffixes. Set [`format`](/dev-tools/backends/github.html#format) for an archive without an extension, or [`bin`](/dev-tools/backends/github.html#bin) / [`rename_exe`](/dev-tools/backends/github.html#rename-exe) to choose the command name. |
+| Installing from a Gitea server                           | Gitea exposes the same `/api/v1` release API as Forgejo. Set `api_url = "https://<gitea-host>/api/v1"` and configure a Forgejo token for that host.                                                                                                                                                                    |

@@ -5,11 +5,14 @@ socialDescription: "Watch mise run one-off commands, install global tools, and s
 
 # Demo
 
-This recording runs one-off commands with `mise exec`, installs global tools
-with `mise use --global`, and switches Node.js versions between a global default
-and a project. It was recorded in March 2025 with Node.js 22 and 23; the
-transcript below uses current versions, so its versions and output differ from
-the video.
+Watch mise run one-off commands with `mise exec`, install global tools with
+`mise use --global`, and switch Node.js versions between a global default and a
+project. For the broader feature overview showreel, see the
+[mise homepage](/).
+
+The terminal video below was recorded in March 2025 with Node.js 22 and 23. The
+[guided transcript](#transcript) uses current tool versions (`node@26` and
+`pnpm@10`), so its version numbers and output differ from the recording.
 
 <video style="max-width: 100%; height: auto;" controls="controls" src="./tapes/demo.mp4" />
 
