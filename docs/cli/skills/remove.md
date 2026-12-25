@@ -21,7 +21,7 @@ The skill's entry in `mise.lock` is dropped the next time `mise lock`
 runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync --prune`, or by the
 `skills.prune` setting.
 
-See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
+See <https://mise.jdx.dev/dev-tools/skills.html#removing-skills>
 
 ## Arguments
 - **`<NAME>…`** — Skills to remove, by their names in `[skills]`

@@ -24,7 +24,7 @@ named `mise`, that describes the version that is running; see
 `mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
-See <https://mise.jdx.dev/dev-tools/packslip-resources.html#skills>
+See <https://mise.jdx.dev/dev-tools/skills.html>
 
 ## Flags
 - **`-h --help`** — Print help

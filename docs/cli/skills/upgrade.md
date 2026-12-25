@@ -18,7 +18,7 @@ new releases and new commits of a branch. `mise upgrade` without a tool
 argument does the same for every skill. Skills that tools ship move with
 their tools.
 
-See <https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills>
+See <https://mise.jdx.dev/dev-tools/skills.html#upgrading-declared-skills>
 
 ## Arguments
 - **`[NAME]…`** — Skills to upgrade, by their names in `[skills]`; all of them when omitted

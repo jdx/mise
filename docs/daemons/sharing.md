@@ -54,7 +54,7 @@ port = { auto = true, base = 26379 }
 The daemon belongs to the project that declares it, as if the whole block were
 written there. Each project, and each checkout, gets its own process, ports and
 data directory, and relative paths resolve against that project. `auto` offsets
-the port of a [linked worktree](./worktrees.md), not of separate
+the port of a [linked worktree](/daemons/worktrees.html), not of separate
 repositories. Give projects that run at the same time port ranges that do not
 overlap, counting the slots their worktrees use: each slot adds `stride` (1 by
 default) to `port.base`. Two linked worktrees can also land on the same slot and
@@ -303,40 +303,27 @@ storage location.
 
 ### Clean up after deleted checkouts
 
-When you delete a checkout, for example with `git worktree remove`,
-[`mise daemons prune`](/daemons/data.html#clean-up-deleted-projects) drops the
-PostgreSQL or CockroachDB database that mise named after it, along with the
-checkout's daemon state. The preview lists each database next to the
-checkout it belonged to:
+[`mise daemons prune`](/daemons/data.html#clean-up-deleted-projects) cleans up
+deleted checkouts and also drops the PostgreSQL or CockroachDB databases mise
+named after them. For shared server providers, prune keeps:
 
-```sh
-mise daemons prune --dry-run
-```
-
-Prune drops only databases that mise named after a deleted checkout. It keeps:
-
-- databases with an explicit `resource`, which other checkouts may share
-- the databases of checkouts that still exist
+- databases with an explicit `resource` (which other checkouts may share), and
+  databases of checkouts that still exist
 - NATS accounts
-- databases that an older mise created for a checkout deleted before this
-  version recorded them
+- databases an older mise created before this version recorded them
 
-The provider has to be running for prune to drop a database. If it is stopped,
-or mise cannot ask its supervisor, prune keeps the deleted checkout's state,
-says which provider to start, and drops the database on a later run. PostgreSQL
-refuses to drop a database that a client is still connected to, so prune keeps
-the state then too: close the connection and prune again. CockroachDB drops the
-database even while a client is connected to it.
+Provider-specific cleanup rules:
 
-If the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`,
-no longer exists, prune removes the checkout's state without contacting a
-server. With the default `data_dir`, the provider's data went with that
-directory. A provider with a `data_dir` outside it keeps its data there, and
-prune no longer tracks the databases in it, so drop those with the server's own
-client. If you removed only the provider from your global config, its state and
-data remain. Put its `[daemon_providers]` entry back and start it to let prune
-finish, or delete its state directory once you no longer need any of its
-databases.
+- The provider must be running for prune to drop a database. If it is stopped,
+  its supervisor is unreachable, or PostgreSQL still has a client connected,
+  prune keeps the checkout's state so a later run can finish (CockroachDB drops
+  the database even with active clients).
+- If `$MISE_STATE_DIR/daemon-providers/<name>` no longer exists, prune removes
+  the checkout's state without contacting a server (if you configured a custom
+  `data_dir` outside it, drop those databases with the server's own client).
+- If you removed only the `[daemon_providers]` entry from global config, its
+  state and data remain; restore and start it to let prune finish, or delete its
+  state directory once you no longer need its databases.
 
 ### Share NATS without sharing messages
 

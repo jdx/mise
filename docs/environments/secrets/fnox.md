@@ -237,31 +237,23 @@ mise x --secrets GH_TOKEN -- gh release list
 mise x -- gh release list                   # nothing; fnox never runs
 ```
 
-- `mise run --secrets KEY[,KEY...]` gives the keys to the tasks named on the
-  command line. That includes tasks selected by a glob, by `default` or by
-  `--all`, but never their dependencies, post-dependencies or tasks started by a
-  `run` entry. A task's own `secrets` list still applies.
-- `--secrets-all` gives every key the project can inject (fnox `env = true` or
-  `"exec"`, never `env = false`), including keys produced by dynamic leases, to
-  the same named tasks. A key that mise itself sets for the task, or that the
-  task's sandbox would drop, is skipped with a warning instead of failing the
-  run.
-- `mise run` passes flags that come after the task name to the task, so
-  `mise run deploy --secrets X` gives `--secrets` to `deploy` and prints a
-  warning. Put mise flags first. Arguments after `--` always go to the task.
-- `mise x --secrets` and `--secrets-all` give the command the values and nothing
-  else. No setting or environment variable turns these flags on, and shims,
-  `mise en` and pitchfork daemon probes never pass them.
-- `mise x` cannot give file secrets (`as_file = true`), because mise hands the
-  process over with `exec` and cannot delete the file afterwards.
-  `--secrets GCP_SA_JSON` fails and `--secrets-all` skips file keys; use a task,
-  or `fnox exec -- <command>`. `--secrets-all` for `mise x` also asks fnox for
-  each key by name, so it never includes keys that only a dynamic lease would
-  produce.
-- mise does not redact the output of `mise x`, because `exec` replaces mise.
-  `fnox exec` behaves the same way.
-- The flags need a `[secrets.fnox]` source in the project, and safe mode refuses
-  them.
+| Aspect                          | `mise run --secrets` / `--secrets-all`                                                                                                                                                             | `mise x --secrets` / `--secrets-all`                                                                                                                         |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Recipients                      | Tasks named on the command line (including glob, `default`, or `--all` matches), plus each task's own `secrets` list; never dependencies, post-dependencies, or `run = [{ task = "..." }]` entries | Only the executed command                                                                                                                                    |
+| `--secrets-all` scope           | Every injectable key (`env = true` or `"exec"`, never `env = false`), including dynamic-lease keys; keys set by mise or dropped by the sandbox are skipped with a warning                          | Every injectable non-file key requested by name; skips file keys and never includes keys only a dynamic lease produces                                       |
+| File secrets (`as_file = true`) | Supported; deleted when the task ends                                                                                                                                                              | Not supported (`exec` replaces mise so it cannot delete the file); `--secrets` fails and `--secrets-all` skips them (use a task or `fnox exec -- <command>`) |
+| Output redaction                | Redacted                                                                                                                                                                                           | Not redacted (`exec` replaces mise, as with `fnox exec`)                                                                                                     |
+
+Additional rules for one-off grants:
+
+- Put `--secrets` and `--secrets-all` before the task name: `mise run` forwards
+  flags after the task name to the task (printing a warning for
+  `mise run deploy --secrets X`), and arguments after `--` always go to the
+  task.
+- No setting or environment variable turns these flags on, and shims, `mise en`,
+  and pitchfork daemon probes never pass them.
+- The flags require a `[secrets.fnox]` source in the project, and safe mode
+  refuses them.
 
 ## Compose values {#compose-values}
 
@@ -298,29 +290,13 @@ output. `DB_PASSWORD` itself is not exported unless the task also lists it in
 
 ### Composition rules {#composition-rules}
 
-- When `env_shell_expand` is on (the default), `$NAME`, `${...}` and `$$`
-  anywhere in the literal text of a composed value are an error, because mise
-  does not shell-expand a value it builds from secrets. A `$` right before a
-  reference, <span v-pre>`${{ secrets.X }}`</span>, is always an error.
-- An env value cannot take the name of a key the task exports: `secrets =
-  ["DB_PASSWORD"]` with <span v-pre>`env.DB_PASSWORD = "{{ secrets.DB_PASSWORD }}x"`</span>
-  is an error, because both would claim the name.
-- `--secrets-all` still gives the task every injectable key under its own name,
-  `DB_PASSWORD` included. A reference only keeps a key out of the checks for
-  listed keys, so a name that mise sets or the sandbox drops is skipped with a
-  warning instead of failing.
-- A composed value takes part in the usual env precedence. It overrides a
-  parent task's env (through a run entry), a template's or a lower config
-  block's value, and defaults. A dependency's or run entry's env replaces a
-  value from the task's own definition, but a value from a `[tasks.<name>]`
-  block layered over the task still wins, as plain values do. A higher block's
-  value or `env.NAME = false` replaces it, and then nothing is fetched. Env that
-  reaches a task from a dependency or a run entry is never a grant, so it cannot
-  carry a reference in. `[env]`, tools and settings must not set the same name.
-- mise checks env values, defaults and path directives in the config, and the
-  values it decrypts (age), for reads of the composed variable. What a directive
-  reads only while it renders, such as the contents of a `_.file` dotenv file or
-  a `_.source` script, is not checked and sees the value from before the secret.
+| Area            | Rule                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shell expansion | With `env_shell_expand` on (the default), `$NAME`, `${...}`, and `$$` in literal text of a composed value are an error, because mise does not shell-expand values built from secrets. A `$` right before a reference (<span v-pre>`${{ secrets.X }}`</span>) is always an error.                                                                                                                                  |
+| Name conflicts  | An env value cannot share the name of a key the task exports (for example, `secrets = ["DB_PASSWORD"]` with <span v-pre>`env.DB_PASSWORD = "{{ secrets.DB_PASSWORD }}x"`</span>), and `[env]`, tools, and settings must not set the same name.                                                                                                                                                                    |
+| `--secrets-all` | Still exports every injectable key under its own name (`DB_PASSWORD` included). A reference only exempts the key from listed-key errors, so a name set by mise or dropped by the sandbox is skipped with a warning instead of failing.                                                                                                                                                                            |
+| Precedence      | Follows usual env precedence: overrides a parent task's run-entry env, template env, lower config blocks, and defaults. A dependency's or run entry's env replaces a value from the task's own definition (though a higher `[tasks.<name>]` block still wins), and a higher block's value or `env.NAME = false` replaces it without fetching. Dependency and run-entry env can never carry a secret reference in. |
+| Config reads    | mise checks env values, defaults, path directives, and decrypted age values for reads of the composed variable. Directives evaluated only while rendering (such as `_.file` dotenv contents or `_.source` scripts) are not checked and see the pre-secret value.                                                                                                                                                  |
 
 ## Sign-in, CI and the fnox daemon {#signing-in-ci-and-the-fnox-daemon}
 
@@ -384,30 +360,13 @@ root = true
 enabled = true
 ```
 
-- A hit replaces the resolving `fnox env --json` call with one socket round
-  trip: no provider calls and no prompt. `MISE_DEBUG=1` shows
-  `secrets: fnox daemon hit`. mise still runs `fnox env --json --describe` once
-  per run to check the grants.
-- This includes the daemon that fnox's `[daemon] socket_scope = "user"` shares
-  between profiles and flags: `fnox env --json --describe` reports its address,
-  and mise reads from it there.
-- On a miss, when a key is not cached or needs a lease, mise runs
-  `fnox env --json` on your terminal. fnox resolves the values, prompts if it
-  must, and stores them in the daemon, so the next run hits for every key that
-  does not need a lease.
-- mise runs the fnox CLI and does not use the daemon when fnox's config sets
-  `[daemon] enabled = false` or `FNOX_DAEMON=0` is set, when no daemon is
-  running (a daemon from fnox before 1.51.0 listens on a socket mise does not
-  look for, so it counts as not running), when the daemon speaks a different
-  protocol or its socket is not owned by you, and in CI or without a terminal.
-  mise reads fnox's own decision from
-  `fnox env --json --describe`, so an fnox too old to report it also means CLI
-  only.
-- A daemon that accepts the connection but does not answer in time is skipped
-  for the rest of the run; the fnox CLI then runs with `--no-daemon`, still
-  interactively.
-- Optional keys that resolve to nothing, and keys that need a lease, always go
-  through the CLI.
+| Situation                      | What mise does                                                                                                                                                                                                                                                                                                 |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cache hit                      | Replaces `fnox env --json` with one socket round trip (no provider calls or prompt; `MISE_DEBUG=1` logs `secrets: fnox daemon hit`). Works with `[daemon] socket_scope = "user"` sockets reported by `fnox env --json --describe`, which mise still runs once per run to check grants.                         |
+| Cache miss                     | Runs `fnox env --json` on your terminal so fnox resolves values, prompts if needed, and caches non-lease keys in the daemon for later runs.                                                                                                                                                                    |
+| Timeout                        | Skips the daemon for the rest of the run and runs the fnox CLI interactively with `--no-daemon`.                                                                                                                                                                                                               |
+| Daemon bypassed                | Runs the fnox CLI directly when `[daemon] enabled = false`, `FNOX_DAEMON=0`, no daemon is running (daemons before fnox 1.51.0 use another socket path), the protocol differs, the socket is not owned by you, fnox is too old to report daemon status in `--describe`, or mise is in CI or without a terminal. |
+| Leases and empty optional keys | Optional keys that resolve to nothing and keys that need a lease always go through the CLI.                                                                                                                                                                                                                    |
 
 ## How mise protects values {#where-values-go-and-where-they-never-go}
 
