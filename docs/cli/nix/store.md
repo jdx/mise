@@ -27,6 +27,6 @@ description: "[experimental] Clean up and repair mise's Nix store, or set up /ni
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Store management](/dev-tools/backends/nix.html#store-management).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).

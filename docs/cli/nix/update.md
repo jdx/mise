@@ -50,6 +50,6 @@ mise -n nix update
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Lock and update flake inputs](/dev-tools/backends/nix.html#flake-lock).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).

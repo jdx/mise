@@ -25,6 +25,6 @@ each setup step it can attribute to mise. Other entries in
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Optional /nix/store without relocation](/dev-tools/backends/nix.html#system-store).
 - [`mise nix store <SUBCOMMAND>`](/cli/nix/store.html).
 - [Global flags and argument syntax](/cli/#global-flags).
