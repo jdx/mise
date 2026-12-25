@@ -238,18 +238,10 @@ fn supervise_with_ttou_blocked(
         let _ = pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None);
         while !signals.is_closed() {
             let mut received: Vec<_> = signals.wait().map(|info| info.si_signo).collect();
-            // A command that left mise's group gets nothing sent to it.
             if let Some(witness) = &mut witness
                 && !received.is_empty()
-                && rustix::process::getpgid(Some(pid)).ok() == Some(rustix::process::getpgrp())
             {
-                if received.contains(&SIGCONT) {
-                    let _stops = stops.lock().unwrap();
-                    if witness.resume_with(pid) {
-                        received.retain(|signal| *signal != SIGCONT);
-                    }
-                }
-                received = witness.sent_to_mise_alone(received, || {
+                received = witness.sent_to_mise_alone(received, pid, &stops, || {
                     witness::deliver_pending();
                     signals.pending().map(|info| info.si_signo).collect()
                 });
@@ -345,20 +337,39 @@ fn wait_without_reaping(
             Err(err) => return Err(err.into()),
             Ok(status) => status,
         };
-        if !status.is_some_and(|status| status.stopped()) {
+        let Some(status) = status.filter(|status| status.stopped()) else {
             return Ok(());
-        }
-        {
-            let _stops = stops.lock().unwrap();
-            // Take this stop, leaving any exit to be reaped later. It is gone
-            // if the command was continued since.
-            let taken = waitid(
-                WaitId::Pid(pid),
-                WaitIdOptions::STOPPED | WaitIdOptions::NOHANG,
-            )?;
-            if taken.is_none() || witness.is_some_and(witness::is_stopped) {
-                continue;
+        };
+        // SIGSTOP may be for the whole group, and the witness stop a moment
+        // after the command. Deciding too early could have mise stop itself
+        // after it was already continued.
+        let since = std::time::Instant::now();
+        let grace = match witness {
+            Some(_) if status.stopping_signal() == Some(Signal::STOP.as_raw()) => {
+                std::time::Duration::from_millis(50)
             }
+            _ => std::time::Duration::ZERO,
+        };
+        let stop_too = loop {
+            {
+                let _stops = stops.lock().unwrap();
+                let stopped = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
+                let status = waitid(WaitId::Pid(pid), stopped | WaitIdOptions::NOWAIT);
+                if !status.is_ok_and(|status| status.is_some()) {
+                    // Continued since, or ended, which can be an error here.
+                    break false;
+                }
+                let group = witness.is_some_and(witness::is_stopped);
+                if group || since.elapsed() >= grace {
+                    // Take this stop, leaving any exit to be reaped later.
+                    let _ = waitid(WaitId::Pid(pid), stopped);
+                    break !group;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        if !stop_too {
+            continue;
         }
         let foreground =
             terminal.filter(|tty| rustix::termios::tcgetpgrp(&tty.fd).ok() == Some(pid));

@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -141,26 +142,45 @@ impl Witness {
         }
     }
 
-    /// Keep the signals in `received` that went to mise alone, in order.
-    /// `more` takes all that mise was sent since, without waiting.
+    /// Keep the signals in `received` that `command` did not get itself, in
+    /// order. `more` takes all that mise was sent since, without waiting.
+    /// `stops` is held to continue the command (see [Self::resume_with]).
     pub(super) fn sent_to_mise_alone(
         &mut self,
         mut received: Vec<libc::c_int>,
+        command: Pid,
+        stops: &Mutex<()>,
         mut more: impl FnMut() -> Vec<libc::c_int>,
     ) -> Vec<libc::c_int> {
         let mut seen = Counts::default();
         // Signals keep arriving while mise asks. Go on until neither side has
-        // a new one, so that both have the same ones; bounded, so that a
-        // steady stream is passed on too.
+        // a new one; bounded, so that a steady stream is passed on too. Asking
+        // comes last: the witness gets a signal before mise does, so then it
+        // has accounted for all that mise has.
         for _ in 0..8 {
-            let (new, rest) = (self.take(), more());
-            if new == Counts::default() && rest.is_empty() {
-                break;
+            let rest = more();
+            let quiet = rest.is_empty();
+            received.extend(rest);
+            if let Some(at) = received.iter().position(|signal| *signal == libc::SIGCONT)
+                && self.resume_with(command, stops)
+            {
+                received.remove(at);
             }
+            // None once the witness is gone: a signal is then rather passed
+            // on twice than not at all.
+            let new = self.ask(command, stops).unwrap_or_default();
             for (seen, new) in seen.iter_mut().zip(new) {
                 *seen = seen.saturating_add(new);
             }
-            received.extend(rest);
+            if quiet && new == Counts::default() {
+                break;
+            }
+        }
+        // A command that left mise's group got none of them. The witness was
+        // asked all the same, so that nothing is left for when it is back.
+        if rustix::process::getpgid(Some(command)).ok() != Some(rustix::process::getpgrp()) {
+            self.expected = Default::default();
+            return received;
         }
         for (i, signal) in FORWARDED.into_iter().enumerate() {
             let new = seen[i] > 0;
@@ -185,22 +205,12 @@ impl Witness {
         received
     }
 
-    /// The signals the witness has received since the last call. None once it
-    /// is gone: a signal is then rather passed on twice than not at all.
-    fn take(&mut self) -> Counts {
-        self.ask().unwrap_or_default()
-    }
-
-    fn ask(&mut self) -> io::Result<Counts> {
+    /// The signals the witness has received since the last call.
+    fn ask(&mut self, command: Pid, stops: &Mutex<()>) -> io::Result<Counts> {
         self.requests.write_all(&[0])?;
-        loop {
-            if self.answered()? {
-                break;
-            }
-            // Otherwise it could not answer, when only mise was continued.
-            if is_stopped(self.pid()) {
-                self.resume()?;
-            }
+        while !poll(self.replies.as_raw_fd())? {
+            // It cannot answer while it is stopped.
+            self.resume_with(command, stops);
         }
         let mut seen = Counts::default();
         self.replies.read_exact(&mut seen)?;
@@ -211,32 +221,24 @@ impl Witness {
         Ok(seen)
     }
 
-    fn resume(&mut self) -> io::Result<()> {
-        kill_process(self.pid(), rustix::process::Signal::CONT)?;
-        self.resumed = self.resumed.saturating_add(1);
-        Ok(())
-    }
-
     /// When the whole group was stopped and then only mise continued,
     /// continue the command and the witness. Returns whether that was so.
-    /// The caller holds the lock under which mise looks at the command's
-    /// stops, so it sees either both stopped or the command running.
-    pub(super) fn resume_with(&mut self, command: Pid) -> bool {
+    /// mise looks at the command's stops under the same lock, so it sees
+    /// either both stopped or the command running.
+    fn resume_with(&mut self, command: Pid, stops: &Mutex<()>) -> bool {
+        let _stops = stops.lock().unwrap();
         if !is_stopped(self.pid()) {
             return false;
         }
         let _ = kill_process(command, rustix::process::Signal::CONT);
-        let _ = self.resume();
+        if kill_process(self.pid(), rustix::process::Signal::CONT).is_ok() {
+            self.resumed = self.resumed.saturating_add(1);
+        }
         true
     }
 
     pub(super) fn pid(&self) -> Pid {
         Pid::from_child(&self.child)
-    }
-
-    /// Wait up to 100 ms for the answer, or for the witness's end.
-    fn answered(&self) -> io::Result<bool> {
-        poll(self.replies.as_raw_fd())
     }
 }
 
@@ -273,14 +275,16 @@ pub(super) fn deliver_pending() {
 
 /// Whether there is an answer within 100 ms. Async-signal-safe.
 fn poll(replies: RawFd) -> io::Result<bool> {
+    let deadline = Instant::now() + Duration::from_millis(100);
     let mut fd = libc::pollfd {
         fd: replies,
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
+        let left = deadline.saturating_duration_since(Instant::now());
         // SAFETY: one valid pollfd, borrowed for the call.
-        match unsafe { libc::poll(&mut fd, 1, 100) } {
+        match unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int) } {
             -1 => {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::Interrupted {
