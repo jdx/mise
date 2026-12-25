@@ -5893,7 +5893,7 @@ pub struct SplitByTools {
 
 impl SplitByTools {
     /// The whole-file entries that the step before the tools has surely
-    /// applied, asked once that step has run. It leaves out permissions-only
+    /// applied, for when that step was another process. It leaves out permissions-only
     /// entries: whether one had to wait depends on what was on disk then. So it
     /// does for edits, which is why none are listed. Applying either a second
     /// time changes nothing.

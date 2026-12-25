@@ -178,8 +178,36 @@ target = "~"
 mode = "copy"
 requires_tools = true
 TOML
+assert_fail "mise bootstrap --only dotfiles --dry-run" ".claimed"
 assert_fail "mise bootstrap --only dotfiles --yes" ".claimed"
 assert_fail "test -e ~/.claimed"
+
+# the step after the tools does not repeat an edit of the first one, and prunes
+# also when a hook has dropped the entry that waited
+cat >~/.config/mise/conf.d/release.toml <<TOML
+[dotfile_groups.one]
+root = "$PWD/one"
+target = "~"
+mode = "copy"
+TOML
+rm mise.toml
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.claimed" "one"
+rm one/.claimed
+touch ~/once
+cat >mise.toml <<TOML
+[bootstrap.hooks.post-dotfiles]
+run = "sed -i.bak /requires_tools/d mise.toml; echo later >~/once"
+
+[dotfiles]
+"~/once/line" = { line = "once" }
+"~/waits" = { content = "x", requires_tools = true }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --prune-dotfiles --yes"
+assert "cat ~/once" "later"
+assert_fail "test -e ~/waits"
+assert_fail "test -e ~/.claimed"
+rm ~/.config/mise/conf.d/release.toml
 
 # a tracked file is never written, so it has nothing to wait for
 rm mise.toml

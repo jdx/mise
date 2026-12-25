@@ -455,13 +455,20 @@ fn checked(config: Arc<Config>) -> Result<Arc<Config>> {
     Ok(config)
 }
 
+/// Whole-file `[dotfiles]` entries, and edits.
+type DotfileEntries = (
+    Vec<system::files::FileRequest>,
+    Vec<system::edits::EditRequest>,
+);
+
 /// Which `[dotfiles]` entries a dotfiles step applies.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum DotfilesStep {
     /// all but the ones that wait for `[tools]`
     BeforeTools,
-    /// the ones with `requires_tools`, and what waits with them
-    AfterTools,
+    /// the ones with `requires_tools`, what waits with them, and any other that
+    /// is not among those the first step applied. An account's part does not
+    /// know them, as the first step was another process.
+    AfterTools(Option<DotfileEntries>),
 }
 
 /// The configuration after a dotfiles step.
@@ -471,6 +478,9 @@ struct AppliedDotfiles {
     dry_run_config_files: Option<config::ConfigMap>,
     /// the secrets read for a configuration that the step wrote
     secrets: Option<system::secrets::SecretValues>,
+    entries: DotfileEntries,
+    /// whether the prune was left to the step after the tools
+    prune_pending: bool,
 }
 
 impl Bootstrap {
@@ -1243,6 +1253,8 @@ impl Bootstrap {
         }
 
         let mut dotfile_secrets = None;
+        let mut early_entries = None;
+        let mut prune_pending = self.prune_dotfiles && in_user_part && as_user::after_tools();
         if skip.contains(&BootstrapPart::Dotfiles) {
             debug!("bootstrap: dotfiles skipped");
             if !self.dry_run {
@@ -1267,6 +1279,14 @@ impl Bootstrap {
             if !self.dry_run {
                 config = checked(Config::reset().await?)?;
                 hooks = system::hooks_from_config(&config);
+                // the account's part leaves the prune to the step after the tools
+                // when entries wait for them, even if a hook then drops those
+                let (files, edits) = system::files::split_by_tools(
+                    system::files::files_from_config(&config)?,
+                    system::edits::edits_from_config(&config)?,
+                )
+                .late;
+                prune_pending = self.prune_dotfiles && !(files.is_empty() && edits.is_empty());
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
                 .await?;
@@ -1287,6 +1307,8 @@ impl Bootstrap {
             };
             config = applied.config;
             dotfile_secrets = applied.secrets;
+            early_entries = Some(applied.entries);
+            prune_pending = applied.prune_pending;
             hooks = system::hooks_from_config(&config);
             dry_run_config_files = applied.dry_run_config_files;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
@@ -1508,7 +1530,7 @@ impl Bootstrap {
                 system::edits::edits_from_config(&config)?,
             )
             .late;
-            if files.is_empty() && edits.is_empty() {
+            if files.is_empty() && edits.is_empty() && !prune_pending {
                 debug!("bootstrap: no [dotfiles] entries wait for tools");
             } else {
                 if skip.contains(&BootstrapPart::Tools) && !in_user_part {
@@ -1537,7 +1559,7 @@ impl Bootstrap {
                         &config,
                         &secrets,
                         &mut simulated_bodies,
-                        DotfilesStep::AfterTools,
+                        DotfilesStep::AfterTools(early_entries),
                     ))
                     .await?
                     else {
@@ -1693,9 +1715,11 @@ impl Bootstrap {
     ) -> Result<Option<AppliedDotfiles>> {
         // what the step before the tools has applied: a config that this
         // step writes can add entries which that one did not know
+        let after_tools = matches!(step, DotfilesStep::AfterTools(_));
         let (before, before_edits) = match step {
             DotfilesStep::BeforeTools => Default::default(),
-            DotfilesStep::AfterTools => {
+            DotfilesStep::AfterTools(Some(entries)) => entries,
+            DotfilesStep::AfterTools(None) => {
                 let split = system::files::split_by_tools(
                     system::files::files_from_config(config)?,
                     system::edits::edits_from_config(config)?,
@@ -1718,13 +1742,11 @@ impl Bootstrap {
         let select = |config: &Config| -> Result<_> {
             let files = system::files::files_from_config(config)?;
             // each step checks only its own entries for two that claim a path
-            if !self.dry_run {
-                system::files::validate_composed_file_footprints(&files)?;
-            }
+            system::files::validate_composed_file_footprints(&files)?;
             let split =
                 system::files::split_by_tools(files, system::edits::edits_from_config(config)?);
             let (mut files, mut edits) = split.early;
-            if step == DotfilesStep::AfterTools {
+            if after_tools {
                 files.retain(|req| !known.contains(&format!("{req:?}")));
                 edits.retain(|req| !known.contains(&format!("{req:?}")));
                 files.extend(split.late.0);
@@ -1867,16 +1889,14 @@ impl Bootstrap {
         // configuration that declares or releases a file. A dry run for an
         // account cannot tell the step after the tools what this one writes,
         // so it does not count on that step.
-        let last = step == DotfilesStep::AfterTools
-            || (self.dry_run && system::bootstrap_user::running_as_user())
-            || {
-                let (files, edits) = system::files::split_by_tools(
-                    system::files::files_from_config(&config)?,
-                    system::edits::edits_from_config(&config)?,
-                )
-                .late;
-                files.is_empty() && edits.is_empty()
-            };
+        let last = after_tools || (self.dry_run && system::bootstrap_user::running_as_user()) || {
+            let (files, edits) = system::files::split_by_tools(
+                system::files::files_from_config(&config)?,
+                system::edits::edits_from_config(&config)?,
+            )
+            .late;
+            files.is_empty() && edits.is_empty()
+        };
         if self.prune_dotfiles && last {
             write_and_reload_with(&reload, self.dry_run, |written| {
                 info!("bootstrap: pruning dotfiles");
@@ -1888,6 +1908,11 @@ impl Bootstrap {
             config,
             dry_run_config_files,
             secrets: new_secrets,
+            entries: (
+                [config_pass_files, files].concat(),
+                [config_edits, edits].concat(),
+            ),
+            prune_pending: self.prune_dotfiles && !last,
         }))
     }
 
