@@ -191,7 +191,7 @@ assert_succeed "mise dotfiles apply --yes"
 : >src/codex.toml
 rm ~/ran
 assert_not_contains "mise dotfiles status '~/app/config.toml/shared'" "no longer in the source"
-assert "mise dotfiles diff '~/app/config.toml/shared' | wc -c | tr -d ' '" "0"
+assert "set -o pipefail; mise dotfiles diff '~/app/config.toml/shared' | wc -c | tr -d ' '" "0"
 assert_fail "test -e ~/ran"
 # a key that changed is given up at once, although nothing can be removed yet,
 # so it stays when the application goes back to the old value
@@ -348,6 +348,7 @@ assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '"
 # a more local definition of the group does not hide what the other one wrote
 rm mise.toml
 assert_succeed "mise dotfiles apply --yes"
+assert "merge_ids" '"global""shared"'
 cat <<'TOML' >mise.toml
 [dotfile_groups.pkg]
 root = "pkg2"
@@ -357,10 +358,48 @@ assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '"
 # nor does deleting the group
 rm mise.toml
 assert_succeed "mise dotfiles apply --yes"
+assert "merge_ids" '"global""shared"'
 : >~/.config/mise/config.toml
 assert_contains "mise dotfiles unapply --group pkg --yes --dry-run" "(merge:global)"
 assert_succeed "mise dotfiles unapply --group pkg --yes"
 assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+
+# --- the main configuration selects the groups of its config roots too
+rm ~/app/config.toml ~/.config/mise/config.toml
+mkdir -p member
+cat <<'TOML' >mise.toml
+[bootstrap]
+config_roots = ["member"]
+dotfile_groups = ["pkg"]
+TOML
+cat <<'TOML' >member/mise.toml
+[bootstrap]
+dotfile_groups = []
+[dotfile_groups.pkg]
+root = "pkg"
+[dotfile_groups.pkg.entries]
+"~/app/config.toml/shared" = { source = "../codex.toml", merge = true, prune = true }
+TOML
+assert_succeed "mise dotfiles apply --yes"
+assert "merge_ids" '"shared"'
+assert_succeed "mise dotfiles unapply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+rm -r member
+
+# --- a record that cannot be read is dropped, as it might be readable later
+# (root ignores modes)
+if [[ "$(id -u)" != 0 ]]; then
+  rm ~/app/config.toml
+  cp with.toml mise.toml
+  printf 'k = 1\n' >src/codex.toml
+  assert_succeed "mise dotfiles apply --yes"
+  chmod 000 "$MISE_STATE_DIR"/dotfiles/merges/*.toml
+  assert_contains "mise dotfiles unapply --yes --dry-run" "which cannot be read"
+  assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
+  assert_succeed "mise dotfiles unapply --yes"
+  assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+fi
+rm mise.toml
 
 # --- a block that overrides a merge releases what the merge wrote
 rm ~/app/config.toml

@@ -222,8 +222,8 @@ fn read(path: &Path) -> Option<MergeRecord> {
     toml::from_str(&contents).ok()
 }
 
-/// Every record that can be read, with its path.
-pub(crate) fn list() -> Result<Vec<(PathBuf, MergeRecord)>> {
+/// Every record with its path, or `None` in place of one that cannot be read.
+pub(crate) fn list() -> Result<Vec<(PathBuf, Option<MergeRecord>)>> {
     let dir = records_dir();
     let unlisted = |err: std::io::Error| {
         eyre!(
@@ -238,7 +238,9 @@ pub(crate) fn list() -> Result<Vec<(PathBuf, MergeRecord)>> {
     let mut records = vec![];
     for entry in entries {
         let path = entry.map_err(unlisted)?.path();
-        if let Some(record) = read(&path) {
+        // leaves out what an interrupted write left behind
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            let record = read(&path);
             records.push((path, record));
         }
     }
@@ -262,6 +264,8 @@ pub(crate) fn forget_undeclared(
 ) -> Result<()> {
     let configs: HashSet<PathBuf> = configs.iter().map(|path| config_identity(path)).collect();
     for (path, record) in list()? {
+        // one that cannot be read may be another project's
+        let Some(record) = record else { continue };
         let gone = record.config.is_absolute() && !record.config.exists();
         if !declared.contains(&path) && (gone || configs.contains(&record.config)) {
             remove(&path)?;
@@ -276,12 +280,17 @@ pub(crate) fn release(path: &Path, dry_run: bool) -> Result<()> {
     if !dry_run {
         return remove(path);
     }
-    if let Some(record) = read(path) {
-        miseprintln!(
+    match read(path) {
+        Some(record) => miseprintln!(
             "stop owning the merged keys of {} (merge:{})",
             record.target.display_user(),
             record.id
-        );
+        ),
+        None if path.symlink_metadata().is_ok() => miseprintln!(
+            "remove merge record {}, which cannot be read",
+            path.display_user()
+        ),
+        None => {}
     }
     Ok(())
 }

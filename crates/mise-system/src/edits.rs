@@ -25,7 +25,7 @@
 //! `(path, id)` — a more local config overrides an edit with the same id,
 //! exactly like whole-file entries override by target.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
@@ -1365,16 +1365,18 @@ pub fn records_of_edits(config: &Config, requests: &[EditRequest]) -> Result<Vec
         .iter()
         .map(|req| (lexical_normalize(&req.path), req.id.as_str()))
         .collect::<HashSet<_>>();
-    loaded_records(config, |record, selection| {
+    // the selection that `edits_from_config` applies to every config root
+    let selection = crate::dotfile_groups::selection(&config.config_files());
+    loaded_records(config, |record| {
         requests.contains(&(record.target.clone(), record.id.as_str()))
-            && crate::dotfile_groups::group_selected(record.group.as_deref(), selection)
+            && crate::dotfile_groups::group_selected(record.group.as_deref(), selection.as_deref())
     })
 }
 
 /// The records to release when `groups` are unapplied: what their merges
 /// wrote, also when the group has changed or is no longer declared.
 pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathBuf>> {
-    loaded_records(config, |record, _| {
+    loaded_records(config, |record| {
         record
             .group
             .as_ref()
@@ -1382,34 +1384,38 @@ pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathB
     })
 }
 
-/// The records of the loaded config files that `picked` accepts, given the
-/// groups selected along with that file.
+/// The records of the loaded config files that `picked` accepts.
 fn loaded_records(
     config: &Config,
-    picked: impl Fn(&merge_records::MergeRecord, Option<&[String]>) -> bool,
+    picked: impl Fn(&merge_records::MergeRecord) -> bool,
 ) -> Result<Vec<PathBuf>> {
-    let mut selections = HashMap::new();
-    for config_files in config.bootstrap_config_maps() {
-        let selection = crate::dotfile_groups::selection(&config_files);
-        for path in config_files.keys() {
-            selections.insert(merge_records::config_identity(path), selection.clone());
-        }
-    }
+    let configs = config
+        .bootstrap_config_maps()
+        .into_iter()
+        .flatten()
+        .map(|(path, _)| merge_records::config_identity(&path))
+        .collect::<HashSet<_>>();
     let mut records = merge_records::list()?;
     records.retain(|(_, record)| {
-        selections
-            .get(&record.config)
-            .is_some_and(|selection| picked(record, selection.as_deref()))
+        record
+            .as_ref()
+            .is_some_and(|record| configs.contains(&record.config) && picked(record))
     });
     Ok(records.into_iter().map(|(path, _)| path).collect())
 }
 
 /// Stop owning the keys in `records`, so those that leave their sources later
-/// stay. A `dry_run` prints them.
+/// stay. A record that cannot be read goes too: it may be one of them, and
+/// would count again once it can be read. A `dry_run` prints them.
 pub fn release_records(records: &[PathBuf], dry_run: bool) -> Result<()> {
+    let unreadable = merge_records::list()?
+        .into_iter()
+        .filter_map(|(path, record)| record.is_none().then_some(path));
     records
         .iter()
-        .try_for_each(|path| merge_records::release(path, dry_run))
+        .cloned()
+        .chain(unreadable)
+        .try_for_each(|path| merge_records::release(&path, dry_run))
 }
 
 /// The merge edits of `groups`, whether or not they are selected.
