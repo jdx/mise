@@ -6785,6 +6785,17 @@ fn plan_apply_after<'a>(
             todo.push((req, None));
             continue;
         }
+        // an earlier round can put a file where the paths were picked from a
+        // directory; it would replace the whole target, not only those paths
+        if !req.only.is_empty() && req.source.exists() && !req.source.is_dir() {
+            broken.push(format!(
+                "  [dotfiles].\"{}\": {} is no longer a directory; apply {} as a whole",
+                req.target_raw,
+                req.source.display_user(),
+                req.target.display_user()
+            ));
+            continue;
+        }
         if req.mode.has_source() && !req.source.exists() && !keeps_existing(req) {
             missing_sources.push(format!(
                 "  [dotfiles].\"{}\": {}",

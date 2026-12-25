@@ -360,3 +360,19 @@ EOF
 assert_succeed "mise dot apply --yes"
 assert_fail "mise dot apply --yes '~/linked/x'" 'is inside ~/linked, which mode = "symlink" deploys as one link'
 assert_fail "mise dot status '~/linked/x'" "use ~/linked instead"
+
+# --- a source that stops being a directory ---
+
+# what replaces it would take the place of the whole target
+mkdir -p swap ~/swapped
+echo a >swap/a
+echo keep >~/swapped/sibling
+echo file >swap-file
+cat <<EOF >mise.toml
+[dotfiles]
+"~/swapped" = { source = "$PWD/swap", mode = "copy", depends = ["$PWD/swap"] }
+"$PWD/swap" = { source = "$PWD/swap-file", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
+assert "cat ~/swapped/sibling" "keep"
+assert "cat swap" "file"
