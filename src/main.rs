@@ -40,6 +40,11 @@ mod test {
     mise_util::run_before_main!(init);
 
     fn init() {
+        #[cfg(nix_store)]
+        if let Some(code) = crate::cli::nix::run_if_witness() {
+            // SAFETY: ends this process, before the test harness has started.
+            unsafe { nix::libc::_exit(code.into()) }
+        }
         crate::cli::register_frontend();
         mise::testing::init();
     }
@@ -65,6 +70,10 @@ fn raise_nofile_limit() {
 fn main() -> ExitCode {
     #[cfg(all(nix_store, target_os = "linux"))]
     if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
+        return ExitCode::from(code);
+    }
+    #[cfg(nix_store)]
+    if let Some(code) = cli::nix::run_if_witness() {
         return ExitCode::from(code);
     }
     #[cfg(unix)]

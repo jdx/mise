@@ -5,8 +5,12 @@ mod lock;
 mod run;
 mod store;
 mod update;
+#[cfg(nix_store)]
+mod witness;
 
 use eyre::Result;
+#[cfg(nix_store)]
+pub(crate) use witness::run_if_witness;
 
 /// [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 ///
@@ -119,9 +123,13 @@ impl Source {
 /// stopped command stops mise, whose shell then sees its job stop and can
 /// continue it, in the foreground or not. A command a script starts in the
 /// background reads /dev/null, so it never takes the script's terminal.
+/// Without that terminal the command stays in mise's group, so that a kill or
+/// stop of the group, which mise cannot pass on, still includes it, and it
+/// can open the terminal itself.
 /// A signal sent to mise or to mise's group, as a service manager or a
-/// script sends it, is passed on once, since the command would have had that
-/// PID and group had mise replaced itself. The command is not reaped until
+/// script sends it, reaches the command once, since the command would have
+/// had that PID and group had mise replaced itself: mise passes on what the
+/// command did not get itself (see [witness]). The command is not reaped until
 /// forwarding has stopped, so its PID cannot be reused by then. The outer
 /// error is mise's own; the inner one is the command's failure to start.
 #[cfg(nix_store)]
@@ -141,15 +149,22 @@ pub(super) fn supervise(
     result
 }
 
+/// The signals mise passes on to the command.
+#[cfg(nix_store)]
+const FORWARDED: [nix::libc::c_int; 8] = {
+    use signal_hook::consts::*;
+    [
+        SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
+    ]
+};
+
 #[cfg(nix_store)]
 fn supervise_with_ttou_blocked(
     command: &mut std::process::Command,
     original_mask: nix::sys::signal::SigSet,
 ) -> Result<std::io::Result<std::process::ExitStatus>> {
     use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
-    use signal_hook::consts::{
-        SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGUSR1, SIGUSR2,
-    };
+    use signal_hook::consts::SIGCONT;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::process::CommandExt;
     let terminal = Terminal::open();
@@ -157,17 +172,28 @@ fn supervise_with_ttou_blocked(
     // queued for it rather than ending mise.
     let mut signals = signal_hook::iterator::SignalsInfo::<
         signal_hook::iterator::exfiltrator::WithRawSiginfo,
-    >::new([
-        SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
-    ])?;
+    >::new(FORWARDED)?;
     let handle = signals.handle();
     let foreground_fd = terminal
         .as_ref()
         .filter(|tty| tty.is_foreground())
         .map(|tty| tty.fd.as_raw_fd());
     let foreground = foreground_fd.is_some();
+    let mut witness = None;
     if foreground {
         command.process_group(0);
+    } else {
+        // Until both have started, only mise's other threads or a later
+        // unblocking take these, so none is lost in between.
+        pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&witness::forwarded_set()), None)?;
+        witness = witness::Witness::start()
+            .inspect_err(|err| {
+                debug!("signals to the process group may reach the command twice: {err}");
+            })
+            .ok();
+        if let Some(witness) = &witness {
+            witness.reset_before(command);
+        }
     }
     // SAFETY: only async-signal-safe calls; any foreground terminal fd stays
     // open until the command has started.
@@ -185,7 +211,11 @@ fn supervise_with_ttou_blocked(
             Ok(())
         });
     }
-    let child = match command.spawn() {
+    let spawned = command.spawn();
+    let mut mask = original_mask;
+    mask.add(Signal::SIGTTOU);
+    pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&mask), None)?;
+    let child = match spawned {
         Ok(child) => child,
         Err(err) => {
             handle.close();
@@ -198,45 +228,51 @@ fn supervise_with_ttou_blocked(
         let _ = rustix::termios::tcsetpgrp(tty.fd.as_fd(), pid);
     }
     let tty = terminal.as_ref().and_then(|tty| tty.fd.try_clone().ok());
+    let witness_pid = witness.as_ref().map(witness::Witness::pid);
     let forward = std::thread::spawn(move || {
         let mut ttou = SigSet::empty();
         ttou.add(Signal::SIGTTOU);
         let _ = pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None);
-        for info in signals.forever() {
-            let signal = info.si_signo;
-            if signal == SIGCONT {
+        while !signals.is_closed() {
+            let mut received: Vec<_> = signals.wait().map(|info| info.si_signo).collect();
+            // A command that left mise's group gets nothing sent to it.
+            if let Some(witness) = &mut witness
+                && !received.is_empty()
+                && rustix::process::getpgid(Some(pid)).ok() == Some(rustix::process::getpgrp())
+            {
+                // The group was stopped and only mise continued. Asking the
+                // witness continues it, so the command goes first.
+                if received.contains(&SIGCONT) && witness::is_stopped(witness.pid()) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
+                    received.retain(|signal| *signal != SIGCONT);
+                }
+                received = witness.sent_to_mise_alone(received, || {
+                    signals.pending().map(|info| info.si_signo).collect()
+                });
+            }
+            for signal in received {
                 // A shell continuing mise's job, as `fg` or `bg` does,
                 // continues the command's group too, and in the foreground
                 // hands it the terminal.
-                if let Some(tty) = &tty
+                if signal == SIGCONT
+                    && let Some(tty) = &tty
                     && rustix::termios::tcgetpgrp(tty).ok() == Some(rustix::process::getpgrp())
                 {
                     let _ = rustix::termios::tcsetpgrp(tty, pid);
                 }
-                if foreground {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::CONT);
+                let Some(signal) = rustix::process::Signal::from_named_raw(signal) else {
+                    continue;
+                };
+                let _ = if foreground {
+                    // The whole group, so worker processes get it too.
+                    rustix::process::kill_process_group(pid, signal)
                 } else {
-                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
-                }
-            } else if let Some(sig) = rustix::process::Signal::from_named_raw(signal) {
-                if foreground {
-                    // The command runs in its own process group; forward to
-                    // the whole group so worker processes receive termination.
-                    let _ = rustix::process::kill_process_group(pid, sig);
-                } else if !matches!(signal, SIGINT | SIGQUIT | SIGTSTP)
-                    || !is_kernel_signal(&info)
-                    || !is_foreground_tty()
-                {
-                    // In a shared process group on a foreground terminal,
-                    // terminal-generated SIGINT/SIGQUIT/SIGTSTP (kernel origin)
-                    // already hit the command; still forward PID-targeted
-                    // signals sent via `kill`.
-                    let _ = rustix::process::kill_process(pid, sig);
-                }
+                    rustix::process::kill_process(pid, signal)
+                };
             }
         }
     });
-    let waited = wait_without_reaping(pid, terminal.as_ref());
+    let waited = wait_without_reaping(pid, terminal.as_ref(), witness_pid);
     handle.close();
     let _ = forward.join();
     let mut child = child;
@@ -248,43 +284,6 @@ fn supervise_with_ttou_blocked(
     }
     waited?;
     Ok(Ok(status?))
-}
-
-/// Whether `info` came from the kernel (e.g. a controlling terminal's
-/// Ctrl+C / Ctrl+\ / Ctrl+Z) rather than a process-directed `kill`.
-#[cfg(nix_store)]
-fn is_kernel_signal(info: &nix::libc::siginfo_t) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        info.si_code == nix::libc::SI_KERNEL
-    }
-    #[cfg(target_os = "macos")]
-    {
-        info.si_pid == 0
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = info;
-        false
-    }
-}
-
-/// Whether mise's process group currently owns a controlling terminal, even
-/// when stdin itself was redirected.
-#[cfg(nix_store)]
-fn is_foreground_tty() -> bool {
-    let pgrp = rustix::process::getpgrp();
-    let stdout = std::io::stdout();
-    if rustix::termios::isatty(&stdout) && rustix::termios::tcgetpgrp(&stdout).ok() == Some(pgrp) {
-        return true;
-    }
-    let stderr = std::io::stderr();
-    if rustix::termios::isatty(&stderr) && rustix::termios::tcgetpgrp(&stderr).ok() == Some(pgrp) {
-        return true;
-    }
-    std::fs::File::open("/dev/tty")
-        .ok()
-        .is_some_and(|tty| rustix::termios::tcgetpgrp(&tty).ok() == Some(pgrp))
 }
 
 /// The terminal on mise's stdin, if any.
@@ -323,10 +322,13 @@ impl Terminal {
 /// a job stops on a suspend key or on reading the terminal from the
 /// background, mise stops too, with the terminal back in its group; when
 /// mise is continued, the command is continued, in the foreground if mise is.
+/// When the whole group was stopped, mise was stopped with it already, and
+/// may have been continued since, so it does not stop again.
 #[cfg(nix_store)]
 fn wait_without_reaping(
     pid: rustix::process::Pid,
     terminal: Option<&Terminal>,
+    witness: Option<rustix::process::Pid>,
 ) -> std::io::Result<()> {
     use rustix::process::{Signal, WaitId, WaitIdOptions, waitid};
     loop {
@@ -343,6 +345,9 @@ fn wait_without_reaping(
         }
         // Take this stop, leaving any exit to be reaped later.
         let _ = waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED);
+        if witness.is_some_and(witness::is_stopped) {
+            continue;
+        }
         let foreground =
             terminal.filter(|tty| rustix::termios::tcgetpgrp(&tty.fd).ok() == Some(pid));
         if let Some(tty) = foreground {
@@ -373,24 +378,97 @@ pub(super) fn exit_status(status: std::process::ExitStatus) -> Result<()> {
 mod tests {
     use super::*;
 
+    const LOG: &str = "MISE_TEST_SUPERVISED_LOG";
+
+    /// Run this test binary again, for one of the two ignored tests below.
+    fn this_binary(test: &str, log: &std::path::Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", "--nocapture"])
+            .arg(format!("cli::nix::tests::{test}"))
+            .env(LOG, log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        cmd
+    }
+
+    /// Stands in for mise in `group_signals_reach_the_command_once`.
     #[test]
-    fn is_kernel_signal_distinguishes_kill_from_kernel() {
-        // SAFETY: zeroed siginfo_t is valid for inspecting si_code / si_pid.
-        let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
-        #[cfg(target_os = "linux")]
-        {
-            info.si_code = nix::libc::SI_USER;
-            assert!(!is_kernel_signal(&info));
-            info.si_code = nix::libc::SI_KERNEL;
-            assert!(is_kernel_signal(&info));
+    #[ignore = "run by group_signals_reach_the_command_once"]
+    fn supervising_process() {
+        let Some(log) = std::env::var_os(LOG) else {
+            return;
+        };
+        let mut cmd = this_binary("supervised_command", log.as_ref());
+        supervise(&mut cmd).unwrap().unwrap();
+    }
+
+    /// Stands in for the command: logs each signal at once, so that a second
+    /// delivery cannot merge with a pending first one. SIGTERM ends it.
+    #[test]
+    #[ignore = "run by group_signals_reach_the_command_once"]
+    fn supervised_command() {
+        use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
+        use std::io::Write;
+        let Some(log) = std::env::var_os(LOG) else {
+            return;
+        };
+        let mut log = std::fs::File::options().append(true).open(log).unwrap();
+        let mut signals =
+            signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGUSR1, SIGUSR2]).unwrap();
+        writeln!(log, "started").unwrap();
+        for signal in signals.forever() {
+            let name = signal_hook::low_level::signal_name(signal).unwrap();
+            writeln!(log, "{name}").unwrap();
+            if signal == SIGTERM {
+                return;
+            }
         }
-        #[cfg(target_os = "macos")]
-        {
-            info.si_pid = 1234;
-            assert!(!is_kernel_signal(&info));
-            info.si_pid = 0;
-            assert!(is_kernel_signal(&info));
+    }
+
+    #[test]
+    fn group_signals_reach_the_command_once() {
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let mut mise = this_binary("supervising_process", log.path())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&mise);
+        let mut expected = vec!["started"];
+        let read = || std::fs::read_to_string(log.path()).unwrap();
+        let wait_for = |expected: &[&str]| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while read().lines().count() < expected.len() {
+                if Instant::now() > deadline {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                    panic!("expected {expected:?}, got {:?}", read());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for(&expected);
+        for _ in 0..10 {
+            kill_process_group(pid, Signal::USR1).unwrap();
+            expected.push("SIGUSR1");
+            wait_for(&expected);
+            // Sent to mise alone, so passed on. The first also shows that
+            // mise is done with the one before, which the second could
+            // otherwise merge with.
+            for (signal, name) in [(Signal::USR2, "SIGUSR2"), (Signal::USR1, "SIGUSR1")] {
+                kill_process(pid, signal).unwrap();
+                expected.push(name);
+                wait_for(&expected);
+            }
+            kill_process_group(pid, Signal::INT).unwrap();
+            expected.push("SIGINT");
+            wait_for(&expected);
         }
+        kill_process(pid, Signal::TERM).unwrap();
+        expected.push("SIGTERM");
+        assert!(mise.wait().unwrap().success());
+        assert_eq!(read().lines().collect::<Vec<_>>(), expected);
     }
 
     #[cfg(target_os = "linux")]

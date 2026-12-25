@@ -91,7 +91,7 @@ mod ls;
 mod ls_remote;
 mod lsp;
 mod mcp;
-mod nix;
+pub(crate) mod nix;
 mod oci;
 mod outdated;
 mod packages;
