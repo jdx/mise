@@ -119,6 +119,22 @@ Describe 'dotfiles-dir-links' {
         Get-Content -LiteralPath (Join-Path $root 'source\real-dir\inside.txt') | Should -Be 'inside'
     }
 
+    It 'force-unapplies a symlink-each entry with a directory link while windows_symlinks is off' {
+        # a source link to a directory is no file a copy could be made of, which is a rule of
+        # `copy` entries only: it used to fail this unapply whatever flags it was given
+        $root = New-Case 'symlink-each-junction-off' 'symlink-each' $false
+        New-Item -ItemType Junction -Path (Join-Path $root 'source\linkdir') -Target (Join-Path $root 'source\real-dir') | Out-Null
+        $target = Join-Path $root 'target'
+
+        $out = mise dot apply 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $out
+        $out = mise dot unapply --force 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $out
+        Test-Path -LiteralPath (Join-Path $target 'file.txt') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $target 'linkdir') | Should -BeFalse
+        Get-Content -LiteralPath (Join-Path $root 'source\real-dir\inside.txt') | Should -Be 'inside'
+    }
+
     It 'prunes a stale directory link once its source is deleted' {
         if (-not $script:CanSymlink) {
             Set-ItResult -Skipped -Because 'this runner cannot create file symbolic links'
