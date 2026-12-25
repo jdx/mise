@@ -230,6 +230,11 @@ is "$(mise x --no-flake -- sh -c 'echo ${FLAKE_ONLY-none} $MIXED')" "none mise"
 is "$(mise run --no-flake show)" "show=none"
 is "$(eval "$(mise env -s bash --no-flake)"; echo "${FLAKE_ONLY-none}")" none
 is "$(mise x -- sh -c 'echo $FLAKE_ONLY')" ci
+# A value the user set over the shell's stays.
+export FLAKE_ONLY=mine
+is "$(mise x --no-flake -- sh -c 'echo $FLAKE_ONLY')" mine
+is "$(eval "$(mise env -s bash --no-flake)"; echo "$FLAKE_ONLY")" mine
+export FLAKE_ONLY=ci
 first() { case "$PATH" in "$inputs:$project/../inherited:"*) ;; *) echo "PATH=$PATH"; exit 1 ;; esac; }
 first
 prompt; cd sub; prompt; cd ..; prompt
