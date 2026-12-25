@@ -130,9 +130,15 @@ function PLUGIN:SettingsRead(ctx)
       local out = cmd.exec('hyprctl -j getoption "$OPT"', {
         env = { OPT = spec.option },
       })
-      local raw = json.decode(out).int
+      local decoded = json.decode(out)
+      local raw = decoded.bool
+      if raw == nil or raw == NULL then
+        raw = decoded.int
+      end
       if raw ~= nil and raw ~= NULL then
-        if spec.as_bool then
+        if type(raw) == "boolean" then
+          values[key] = raw
+        elseif spec.as_bool then
           values[key] = raw ~= 0
         else
           values[key] = raw
@@ -152,11 +158,13 @@ Keep it free of side effects and prompts.
 `ctx.changes` holds only the keys whose value differs, each a table with
 `key`, `from` (`nil` when unset), and `to`. Write each one without resetting
 unrelated keys. Return nothing, or `follow_up`, a list of steps the user must
-take for the change to show:
+take for the change to show. This example uses `hyprctl keyword`, which applies
+to Hyprland's legacy `hyprland.conf` configuration:
 
 ```lua [hooks/settings_write.lua]
 local cmd = require("cmd")
 
+local FOLLOW_UP = "add the values to hyprland.conf to persist across restarts"
 local KEYS = {
   ["appearance.blur"] = {
     option = "decoration:blur:enabled",
@@ -179,18 +187,31 @@ local KEYS = {
 }
 
 function PLUGIN:SettingsWrite(ctx)
+  -- Validate every change before mutating any setting.
+  local pending = {}
   for _, change in ipairs(ctx.changes) do
     local spec = KEYS[change.key]
     if not spec then
       error("unknown setting: " .. change.key)
     end
-    cmd.exec('hyprctl keyword "$OPT" "$VAL"', {
-      env = { OPT = spec.option, VAL = spec.format(change.to) },
-    })
+    table.insert(pending, { option = spec.option, value = spec.format(change.to) })
   end
-  return {
-    follow_up = { "add the values to hyprland.conf to persist across restarts" },
-  }
+
+  local wrote = false
+  for _, item in ipairs(pending) do
+    local ok, err = pcall(cmd.exec, 'hyprctl keyword "$OPT" "$VAL"', {
+      env = { OPT = item.option, VAL = item.value },
+    })
+    if not ok then
+      if wrote then
+        error(tostring(err) .. " (earlier changes applied; " .. FOLLOW_UP .. ")")
+      end
+      error(err)
+    end
+    wrote = true
+  end
+
+  return { follow_up = { FOLLOW_UP } }
 end
 ```
 
