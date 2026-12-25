@@ -16,6 +16,20 @@ Show whether declared bootstrap secret inputs are available
 - **`--missing`** — Exit with status 1 if a declared secret input is unset, empty, or not valid Unicode
 - **`-h --help`** — Print help
 
+## Examples
+
+Show whether declared secret inputs are set
+
+```
+mise bootstrap secrets status
+```
+
+Exit with status 1 if any secret input is missing
+
+```
+mise bootstrap secrets status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

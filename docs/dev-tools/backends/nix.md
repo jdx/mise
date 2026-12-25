@@ -1,18 +1,29 @@
 ---
-description: "Install tools from nixpkgs, and build, run or develop local Nix flakes, without installing Nix."
+description: "Install nixpkgs tools and build, run, or develop local Nix flakes with mise, powered by jdix, without installing Nix."
 ---
 
 # nix backend <Badge type="warning" text="experimental" />
 
-The `nix` backend installs command-line tools from
-[nixpkgs](https://search.nixos.org/packages). It downloads prebuilt packages
-from the signed Nix cache. You do not need Nix, a `/nix` directory or root.
+Powered by [jdix](https://github.com/jdx/jdix), mise's native Nix support lets
+you install tools from [nixpkgs](https://search.nixos.org/packages) and work
+with local Nix flakes without installing Nix, creating `/nix`, running a daemon,
+or using root.
 
-mise can also use a project's own [flake](#flakes): build its packages, run its
-apps, and add its development shell to `mise exec` and `mise run`.
+This covers two workflows:
+
+- Install command-line tools from nixpkgs with `nix:<attr>` in `[tools]`. mise
+  downloads prebuilt packages from `cache.nixos.org`, verifies their signatures
+  and NAR hashes, and relocates them into a private user store.
+- Use a local project's [Nix flake](#flakes), either layered into `mise exec`,
+  `mise run`, and `mise env` with `--flake`, or directly through `mise nix`.
+
+To manage packages inside an existing Nix installation's user profile or export
+a NixOS module, use the [`nix` package manager](/bootstrap/packages/nix.html) of
+`mise bootstrap` instead.
 
 ::: warning Experimental
-This backend may change. It needs `experimental = true`:
+This backend and the `mise nix` commands may change. Enable experimental
+features before using them:
 
 ```sh
 mise settings experimental=true
@@ -20,67 +31,97 @@ mise settings experimental=true
 
 :::
 
-To install packages into the profile of a Nix you already have, see the
-[`nix` package manager](/bootstrap/packages/nix.html) of `mise bootstrap`
-instead.
+## Requirements and platform support {#requirements}
 
-## Requirements
+| Feature                                                     | Supported platforms              | Extra requirements                                                                                        |
+| ----------------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `nix:` tools in `[tools]`                                   | Linux x64, Apple Silicon macOS   | None                                                                                                      |
+| Local flakes (`--flake`, `mise nix`)                        | Linux x64/arm64, macOS x64/arm64 | [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux for dev shells and local builds |
+| Optional `/nix/store` ([`nix.system_store`](#system-store)) | Linux x64/arm64, macOS x64/arm64 | `sudo` during `mise nix store setup`                                                                      |
 
-- Linux x64 or Apple Silicon macOS for `nix:` tools
-- [Bubblewrap](https://github.com/containers/bubblewrap) on Linux for flake
-  development shells and local builds, such as `sudo apt install bubblewrap`
+Windows is not supported. On Linux, install Bubblewrap from your distribution's
+package manager (for example, `sudo apt install bubblewrap`) before running
+flake development shells, sandboxed flake apps, or local builds. On macOS, mise
+uses the built-in Seatbelt sandbox and needs no extra tools.
 
-## Install a tool
+Standard Linux and macOS release builds of mise, including static musl builds,
+include the `nix` feature. Custom builds compiled without the `nix` feature do
+not support this backend.
+
+## Install nixpkgs tools {#install-tools}
+
+<span id="install-a-tool"></span>
+
+Install a tool from nixpkgs in the current project and run it:
 
 ```sh
 mise use nix:jq
 mise exec -- jq --version
 ```
 
-This writes the following to `mise.toml`. Add `-g` for a global tool.
+`mise use` installs `jq` and adds it to `mise.toml` (pass `-g` for your global
+config):
 
 ```toml
 [tools]
 "nix:jq" = "latest"
 ```
 
-The name after `nix:` is the package's attribute in nixpkgs, such as `jq`,
-`ripgrep` or `python3Packages.pip`. Find it at
-[search.nixos.org](https://search.nixos.org/packages).
+The name after `nix:` is the package's attribute path in nixpkgs, including
+nested attributes. Look up attribute names at
+[search.nixos.org](https://search.nixos.org/packages):
 
-To try a tool without adding it to a config file:
+```toml
+[tools]
+"nix:ripgrep" = "latest"
+"nix:python3Packages.pip" = "latest"
+```
+
+To try a tool once without editing `mise.toml`:
 
 ```sh
 mise exec nix:tree -- tree --version
 ```
 
-### Versions
+`nix:` tools always install into your private user store and cannot use
+`--system`, `--shared`, or an explicit install directory.
 
-mise looks the package up in a signed index at `nix.jdx.dev`, which mise updates
-by itself. A package that is not in the index comes from the nixpkgs revision
-built into your mise release, which has one version of most packages.
+### Versions, the signed catalog, and lockfiles {#versions}
 
-`mise ls-remote nix:jq` lists the versions you can install, often a single one.
-Asking for another one fails and names the version that is available.
+When you resolve a `nix:` tool, mise checks two sources in order:
 
-`"latest"` follows the index, or your mise release for packages outside it. To
-keep the exact package, turn on the [lockfile](/dev-tools/mise-lock.html).
+1. The signed hosted catalog at `nix.jdx.dev`, which mise refreshes
+   automatically. Catalog lookups are fast and require no local nixpkgs
+   evaluation.
+2. For packages outside the catalog, the pinned `nixpkgs` revision embedded in
+   your mise release. The first lookup evaluates the attribute locally and
+   usually provides a single version.
 
-### Tools that do not work
+Run `mise ls-remote nix:jq` to list the versions available on your platform.
+Requesting a version that is not available fails and names what is available.
+Set `MISE_NIX_INDEX=nixpkgs` to bypass the hosted catalog and evaluate the
+embedded `nixpkgs` directly; in that mode mise cannot replay a lockfile entry
+recorded from the hosted catalog.
 
-- Packages with an unfree license, and those nixpkgs marks as broken or
-  insecure. mise does not read `NIXPKGS_ALLOW_UNFREE` or Nix's own
-  configuration.
-- Packages the signed Nix cache does not have. mise builds missing packages
-  only for [flakes](#flakes).
-- Some large packages that mise cannot evaluate yet. The error says so.
+`"latest"` tracks the catalog, or your mise release for unindexed packages. To
+keep a team and CI on identical Nix store paths and hashes, generate a
+[lockfile](/dev-tools/mise-lock.html):
 
-Use another [backend](/dev-tools/backends/) for these.
+```sh
+mise lock
+git add mise.toml mise.lock
+```
 
-### Prefer nix for registry tools
+Teammates and CI then install the exact locked outputs with
+`mise install --locked`.
 
-With [`nix.prefer`](/configuration/settings.html#nix.prefer), a short name such
-as `jq` uses this backend when the registry lists it for your platform:
+### Prefer nix for registry tools {#prefer-nix}
+
+<span id="prefer-nix-for-registry-tools"></span>
+
+Set [`nix.prefer`](/dev-tools/backends/nix.html#nix.prefer) to use the `nix` backend by default for
+registry short names that offer it on your platform (such as `jq`, `fd`, `fzf`,
+`just`, `hyperfine`, and `zoxide`):
 
 ```toml
 [settings]
@@ -88,114 +129,412 @@ experimental = true
 nix.prefer = true
 ```
 
-## Use a flake {#flakes}
+Run `mise registry jq` to see the backend order for a short name on your
+platform. An explicit backend prefix, a `[tool_alias]`, a
+`MISE_BACKENDS_<TOOL>` override, or a backend already pinned in `mise.lock`
+still takes precedence over `nix.prefer`. If you request a version that nixpkgs
+does not provide, select another backend explicitly.
 
-These commands work on a flake in a local directory. For a flake on GitHub,
-clone the repository first.
+### Packages that do not work {#unsupported-packages}
 
-In a Git repository a flake sees only files in the Git index, so add
-`flake.nix`, `flake.lock` and new source files with `git add`.
+<span id="tools-that-do-not-work"></span>
 
-A flake runs code, so [trust the project](/security.html#flakes) after you
-review it. Give the directory, which also works without a mise config:
+- Packages with an unfree license, or marked broken or insecure in nixpkgs.
+  mise ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files.
+- Packages missing from `cache.nixos.org`. `nix:` tools are cache-only; local
+  builds apply only to [flakes](#flakes).
+- Very large expressions that exceed mise's evaluation limits. The error
+  reports when a package hits this limit.
 
-```sh
-mise trust .
-```
+Use another [backend](/dev-tools/backends/) for these tools.
 
-In [paranoid mode](/paranoid.html) for `config`, trusting a directory is not
-enough. Add a `mise.toml` to the project and trust that file instead.
+## Use a local flake {#flakes}
 
-### Lock the inputs {#flake-lock}
+mise can evaluate, build, run, and open development shells from a `flake.nix`
+in a local directory. For a remote flake on GitHub or another host, clone the
+repository first.
 
-mise uses the versions in `flake.lock`. If that file is missing or does not
-match `flake.nix`, create or complete it:
+You can use a flake in two ways:
+
+- Pass `--flake` to `mise exec`, `mise run`, or `mise env` to layer the flake's
+  development shell on top of your project's `mise.toml` tools, environment,
+  and tasks.
+- Run [`mise nix`](/cli/nix.html) subcommands (`build`, `run`, `dev`, `eval`,
+  `lock`, `update`) to work with the flake on its own, isolated from
+  `mise.toml`.
+
+`flake.lock` and `mise.lock` are independent. Updating one never rewrites the
+other.
+
+### Trust and Git visibility {#prepare-flake}
+
+Before running any flake command in a local directory:
+
+1. Stage flake files in Git. Inside a Git repository, a flake sees only files
+   in the Git index, so run `git add` on `flake.nix`, `flake.lock`, and any new
+   source files it imports.
+2. Trust the project after reviewing its flake, since evaluating a flake runs
+   project code:
+
+   ```sh
+   mise trust .
+   ```
+
+   Trusting the directory works even when the repository has no `mise.toml`. In
+   [paranoid mode](/paranoid.html#config) for `config`, trusting a directory is
+   not enough: add a `mise.toml` to the project and trust that file instead.
+   See [Nix flake trust](/security.html#flakes) for full trust rules.
+
+### Lock and update flake inputs {#flake-lock}
+
+mise evaluates flakes against the revisions pinned in `flake.lock`. If that
+file is missing or does not match `flake.nix`, create or complete it with
+[`mise nix lock`](/cli/nix/lock.html) and stage it in Git:
 
 ```sh
 mise nix lock
 git add flake.lock
 ```
 
-[`mise nix lock`](/cli/nix/lock.html) keeps every input that is already locked.
-[`mise nix update`](/cli/nix/update.html) moves all inputs, or the ones you
-name, to their newest revision:
+`mise nix lock` keeps every already-locked input that still matches `flake.nix`.
+To move all inputs, or only the ones you name (including nested inputs such as
+`a/b`), to their newest revisions, run
+[`mise nix update`](/cli/nix/update.html):
 
 ```sh
+mise nix update
 mise nix update nixpkgs
 ```
 
-In CI, `mise nix lock --check` fails if `flake.lock` does not match `flake.nix`.
-It writes and downloads nothing.
+Pass `-n` (`mise -n nix lock` or `mise -n nix update`) to preview what changes
+without writing `flake.lock`. In CI, verify that `flake.lock` matches
+`flake.nix` without writing or downloading anything:
 
-Only these two commands write `flake.lock`. It is separate from
-[`mise.lock`](/dev-tools/mise-lock.html), and neither file changes the other.
-Give each input a URL such as `github:NixOS/nixpkgs/nixos-unstable`, because
-mise does not look up names like `nixpkgs` in the flake registry.
+```sh
+mise nix lock --check
+```
 
-### Add the development shell to your commands
+Only `mise nix lock` and `mise nix update` write `flake.lock`, and safe mode
+refuses both. Every other flake command leaves the checkout untouched. Keep
+these limits in mind when locking with mise:
 
-`--flake` adds the flake's development shell to one command, together with the
-project's mise tools, environment and tasks:
+- Give each input an explicit URL such as `github:NixOS/nixpkgs/nixos-unstable`.
+  mise does not look up short names like `nixpkgs` in the flake registry.
+- There is no `--override-input` flag yet; pin a specific revision directly in
+  its URL in `flake.nix`.
+- Requests use HTTPS without credentials and, unless a proxy is configured,
+  reach only public hosts (private repositories cannot be locked).
+- Locking accepts more input kinds than mise can evaluate (for example, a
+  GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
+  and NixOS release archives).
+
+### Combine a flake dev shell with mise {#flake-layer}
+
+<span id="add-the-development-shell-to-your-commands"></span>
+
+Pass `--flake` to `mise exec`, `mise run`, or `mise env` to evaluate the
+nearest flake's default development shell in a sandbox and layer its exported
+variables and `PATH` on top of your project's mise environment:
 
 ```sh
 mise exec --flake -- node --version
 mise run --flake test
+mise env --flake
 ```
 
-To use a shell other than the default, put its name after an equals sign:
+To select a named shell or another local directory, pass the flake reference
+after `=`:
 
 ```sh
 mise exec --flake=.#ci -- node --version
 ```
 
-Where both set the same variable or program, the flake wins. The flake's
-`shellHook` does not run unless you add `--hook`, which only `mise exec` has:
+The `=` is required; a space-separated flake reference after `--flake` is
+rejected so it is not confused with the command to run. Pass `--no-flake` to
+explicitly run without a flake development shell.
+
+Where both the flake and `mise.toml` provide a variable or executable, the
+flake wins. Passive shell activation (`mise activate`) never loads a flake.
+
+By default, mise runs `stdenv` setup in the sandbox and skips the flake's
+`shellHook` (and drops shell-code variables such as `BASH_ENV` and mise trust
+variables such as `MISE_PARANOID`). To run `shellHook` on the host before your
+command, pass `--hook` to `mise exec`:
 
 ```sh
 mise exec --flake --hook -- mise run test
 ```
 
-Shell activation never loads a flake.
+Only `mise exec` accepts `--hook`. The hook runs in Bash on the host with your
+permissions and files, and trusting the project is enough to run it (in
+paranoid mode's `config` category, mise displays the hook and asks you to
+approve it on a terminal whenever its text changes). When you wrap `mise run`
+as above, the task runs inside the hook's environment beneath the project's
+`[tools]` and `[env]`.
 
-### Work with the flake alone
+### Run standalone flake commands {#mise-nix-commands}
 
-| Command                                   | What it does                                             |
-| ----------------------------------------- | -------------------------------------------------------- |
-| [`mise nix build`](/cli/nix/build.html)   | Build a package and print its path                       |
-| [`mise nix run`](/cli/nix/run.html)       | Run an app with your permissions                         |
-| [`mise nix dev`](/cli/nix/dev.html)       | Run a command in the development shell, inside a sandbox |
-| [`mise nix eval`](/cli/nix/eval.html)     | Print the store path of an output without building it    |
-| [`mise nix lock`](/cli/nix/lock.html)     | Create or complete `flake.lock`                          |
-| [`mise nix update`](/cli/nix/update.html) | Update the inputs in `flake.lock`                        |
+<span id="work-with-the-flake-alone"></span>
+
+The `mise nix` commands operate on the flake alone. A `mise.toml` next to the
+flake does not add its `[tools]` or `[env]` to the command, even if you run it
+from an activated mise shell.
+
+| Command                                   | Purpose                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| [`mise nix build`](/cli/nix/build.html)   | Build a package and print the path to a private copy of its output       |
+| [`mise nix run`](/cli/nix/run.html)       | Run a flake app                                                          |
+| [`mise nix dev`](/cli/nix/dev.html)       | Run a command inside a sandboxed development shell (alias `develop`)     |
+| [`mise nix eval`](/cli/nix/eval.html)     | Resolve a package, app, or dev shell to its store paths without building |
+| [`mise nix lock`](/cli/nix/lock.html)     | Create or complete `flake.lock`, or verify it with `--check`             |
+| [`mise nix update`](/cli/nix/update.html) | Update all or named inputs in `flake.lock`                               |
+
+Common examples:
 
 ```sh
+# Build the default package and keep a ./result symlink
 mise nix build -o result
+
+# Select a non-default output (--output replaces Nix's ref^out syntax)
+mise nix build '.#zlib' --output dev
+
+# Run the default app with arguments
 mise nix run . -- --help
+
+# Run tests inside a disposable writable snapshot of the flake
 mise nix dev --snapshot -- make test
+
+# Inspect a development shell's resolved derivation and outputs as JSON
+mise nix eval '.#ci' --dev-shell --json
 ```
 
-On Linux, `mise nix dev` gives the command a read-only checkout, a temporary
-home and no network. On macOS the command does not see your checkout. With
-`--snapshot`, on either system, it gets a writable copy of the flake's files,
-and its changes are discarded. Use `mise exec --flake` for everyday work in the
-project.
+Key behavior differences to keep in mind:
 
-mise downloads what the signed cache has and builds the rest in a sandbox. Set
-[`nix.local_builds`](/configuration/settings.html#nix.local_builds) to `false`,
-or pass `--no-build`, to fail instead of building.
+- `mise nix build` prints an absolute path to a private copy under mise's Nix
+  root and does not create `./result` unless you pass `-o` / `--out-link`.
+  Outputs without a tracked `--out-link` are eligible for automatic cleanup
+  after seven unused days (see [Remove tools and reclaim space](#cleanup)).
+- `mise nix run` runs the app on the host with your permissions in the current
+  directory. On Linux, pass `--sandbox` to run it inside Bubblewrap with
+  original `/nix/store` paths and no checkout, host environment, or network
+  access.
+- `mise nix dev` isolates the command in a sandbox with a temporary home and no
+  network. On Linux (Bubblewrap), the checkout is mounted read-only,
+  `--shell-hook` runs `shellHook` inside the sandbox, and `--with-packages`
+  mounts locked Nix `[packages]` from `mise.toml` read-only for `pkg-config`
+  and CMake. On macOS (Seatbelt), the command has no live checkout or stdin and
+  its output is buffered until exit. Pass `--snapshot` on either OS to give the
+  command a fresh writable copy of the evaluated flake source whose changes are
+  discarded on exit. Use `mise exec --flake` for everyday interactive work in
+  your checkout.
+- `mise nix eval` caches its evaluation result and reuses it until an input
+  changes (evaluations that import generated files or fetch extra sources run
+  again each time).
 
-After one successful online run, the same command also works with
-`MISE_OFFLINE=1`.
+### Local builds, approvals, and offline replay {#local-builds}
 
-## Remove tools and free space
+Like Nix, `mise nix build`, `mise nix run`, `mise nix dev`, and `--flake`
+download every available object from `cache.nixos.org`, fetch uncached fixed
+outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
+and build remaining derivations locally in a sandbox with no network,
+credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). mise
+lists what it plans to download and build before starting.
+
+There is one exception to the missing network: dependencies that mise cannot
+download itself, such as npm packages, are downloaded by their own builder and
+checked against their pinned hash. For these builders:
+
+- Linux needs the device `/dev/net/tun` and the `ip` command of iproute2.
+  Containers often lack both: start Docker or Podman with
+  `--device /dev/net/tun` and install the package `iproute2` (`iproute` on
+  Fedora).
+- They use a proxy only if it is set in a variable such as `https_proxy`, not
+  the proxy from the macOS system settings. They cannot reach a proxy on this
+  machine (`localhost`), so mise refuses to start the builder with one.
+- mise refuses to start a builder that may run Go if your Go settings name
+  private modules, for example with `GOPRIVATE`, because it could send their
+  names to public servers.
+
+To forbid local builds and only substitute from the signed cache (equivalent to
+Nix's `--max-jobs 0`), pass `--no-build` or set
+[`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) to `false`:
+
+```toml
+[settings]
+nix.local_builds = false
+```
+
+Some flakes require explicit opt-in flags because they raise resource limits,
+build generated evaluation inputs, or fetch additional external sources:
+
+- `--large-eval` raises evaluation limits for large nixpkgs expressions (each
+  attempt can use over 2 GiB of memory).
+- `--build-import <DRV^OUTPUT>` allows building one generated import during
+  evaluation on Linux.
+- `--allow-shallow-git <PIN>` authorizes a verified shallow Git tree for
+  evaluation or local builds.
+- `--public-go-module`, `--public-go-sum`, `--go-vendor`, and `--go-toolchain`
+  authorize reviewed public Go module downloads from `proxy.golang.org` during
+  local builds (never pass private module names).
+
+See [`mise nix build`](/cli/nix/build.html) and
+[`mise nix dev`](/cli/nix/dev.html) for the exact flag syntax.
+
+Every downloaded cache object, fixed output, and recorded receipt is verified
+fail-closed against its signature and hash. After one successful online run,
+the same command works offline with `MISE_OFFLINE=1` (repeat any approval flags
+you used online). Offline mode reuses cached evaluations, signed receipts, and
+earlier local builds, but cannot plan new builds that have not run online yet.
+Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
+as other mise downloads and verify each download against its pinned hash.
+
+## Store management {#store-management}
+
+### Private store and relocation {#private-store}
+
+By default, mise keeps Nix objects in a private directory owned by your user,
+either `~/.local/share/mise/nix` or `~/.mpkg`, and relocates downloaded
+binaries so they run without `/nix/store`. mise chooses the shorter `~/.mpkg`
+path automatically when your data directory path is too long for ELF path
+relocation.
+
+If your home directory path is still too long for a package closure, mise tells
+you to set `MISE_NIX_ROOT` to a shorter private directory you own outside `/nix`
+and outside mise's data, config, and state directories (for example, `/mise` on
+a single-user machine):
+
+```sh
+export MISE_NIX_ROOT=/mise
+```
+
+Keep `MISE_NIX_ROOT` set to the same directory for future commands and
+uninstalls. mise never runs automatic cleanup, `mise nix store gc`, or
+`mise nix store repair` on a custom `MISE_NIX_ROOT`.
+
+### Optional `/nix/store` without relocation {#system-store}
+
+If you do not have Nix installed and want flake commands to keep inputs at
+their original `/nix/store` paths, you can let mise create a `/nix/store` owned
+by your user:
+
+```sh
+mise nix store setup --dry-run
+mise nix store setup
+mise nix store status
+```
+
+On Linux, setup creates `/nix` and `/nix/store` owned by your user. On macOS,
+it creates a hidden, case-sensitive APFS volume mounted at `/nix` via
+`/etc/synthetic.conf` and `/etc/fstab`. Setup prints each `sudo` command, asks
+before running it, refuses any `/nix` owned by an existing Nix installation or
+another user, and enables [`nix.system_store = true`](/dev-tools/backends/nix.html#nix.system_store) in
+your global config.
+
+Using `/nix/store` lets macOS flake development shells run without copying or
+re-signing their inputs. Keep three caveats in mind:
+
+- Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
+  store, and `mise nix build` and `mise nix run` still relocate their published
+  outputs.
+- Receipts are stored per store, so an offline flake command that previously
+  ran from the private store needs one online run after switching to
+  `/nix/store`.
+- If `nix.system_store = true` is set when `/nix/store` is not ready, mise
+  fails rather than falling back silently.
+
+To remove a mise-created `/nix/store` and unset `nix.system_store`:
+
+```sh
+mise nix store teardown --dry-run
+mise nix store teardown
+```
+
+On macOS, the empty `/nix` mountpoint disappears on the next reboot.
+
+### Remove tools and reclaim space {#cleanup}
+
+<span id="remove-tools-and-free-space"></span>
+
+Uninstalling a tool removes its tool slot but leaves shared Nix store objects
+in place:
 
 ```sh
 mise uninstall nix:jq@1.8.2
 mise nix store gc --dry-run
+mise nix store gc
 ```
 
-mise keeps downloaded packages in its own store, in its data directory or in
-`~/.mpkg`. Uninstalling a tool leaves its packages in the store. mise removes
-unused ones by itself after seven days, a few at a time.
-[`mise nix store gc`](/cli/nix/store/gc.html) runs the same cleanup now, with
-the same seven days of grace.
+mise cleans up unused store data automatically in the background:
+
+- After Nix installs and tool removals, mise checks eligible stores it created
+  and removes up to 8 unreferenced objects per store per day after a 7-day
+  grace period.
+- After `mise nix build`, at most once a day, mise removes up to 8 build
+  outputs that have gone unused for 7 days and have no tracked `--out-link`
+  pointing into them. Use `-o` / `--out-link` to keep a build output; a printed
+  path or a symlink you created or moved yourself is not tracked.
+
+[`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
+the same 7-day grace period, removing up to 32 objects per store per run.
+`--dry-run` counts reclaimable objects without deleting anything or advancing
+the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
+
+### Repair damaged objects and receipts {#repair}
+
+Tool installs hard-link files that relocation left unchanged directly from
+mise's Nix store, so editing an installed file in place modifies the store
+object too. When mise detects a damaged store object, it stops and names
+[`mise nix store repair`](/cli/nix/store/repair.html):
+
+```sh
+mise nix store repair /nix/store/...
+```
+
+Stop other mise commands first. `repair` sets the damaged object aside and
+lists every installed tool that shared its files so you can reinstall each one
+with `mise install --force <tool>@<version>`.
+
+Similarly, when a cached signed flake receipt fails verification, mise leaves
+the receipt untouched and refuses to fall back silently. Clear it explicitly
+with [`mise nix store forget-receipt`](/cli/nix/store/forget-receipt.html)
+using the selection from the error message so the next online run substitutes
+and records a fresh receipt:
+
+```sh
+mise nix store forget-receipt output:/nix/store/...
+```
+
+## Settings and environment variables {#settings}
+
+<script setup>
+import Settings from '/components/settings.vue';
+</script>
+<Settings child="nix" :level="3" />
+
+### Environment variables {#environment-variables}
+
+In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
+`MISE_NIX_PREFER`, and `MISE_NIX_SYSTEM_STORE`), mise reads these variables:
+
+| Variable           | Values / format                         | Effect                                                                                                                                                                                         |
+| ------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                           |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                               |
+| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first and lets unlocked lookups fall back to embedded `nixpkgs`. `hosted` uses only the catalog; `nixpkgs` evaluates embedded `nixpkgs` directly. |
+
+## Troubleshooting {#troubleshooting}
+
+| Symptom                                       | What to check                                                                                                                                   |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Experimental feature error                    | Enable experimental mode with `mise settings experimental=true`.                                                                                |
+| Missing or stale `flake.lock`                 | Run `mise nix lock` (or `mise nix update` to refresh pinned inputs) and stage it with `git add flake.lock`.                                     |
+| Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                         |
+| Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                       |
+| Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                               |
+| Unfree, broken, or uncached `nix:` package    | `nix:` tools are cache-only and exclude unfree/broken packages; install the tool with another [backend](/dev-tools/backends/) instead.          |
+| Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
+| Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
+| Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
+| Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |
+
+Implementation: [`src/backend/nix_backend.rs`](https://github.com/jdx/mise/blob/main/src/backend/nix_backend.rs).

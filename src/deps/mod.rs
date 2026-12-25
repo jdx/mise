@@ -12,6 +12,7 @@ use crate::hash::hash_to_str;
 use crate::{dirs, duration, env};
 
 pub use engine::{DepsEngine, DepsOptions, DepsStepResult};
+pub use rule::DepsProviderConfig;
 pub(crate) use rule::DepsTemplateContext;
 pub(crate) use rule::{DepsConfig, DepsDecl};
 

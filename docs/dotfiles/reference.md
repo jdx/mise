@@ -180,9 +180,9 @@ selects those in its subdirectories.
 ::: warning Deprecated: `*` crossing `/` in exclusions
 In an `exclude` pattern that contains `/`, `*` still matches across
 directories, so `"nvim/*.bak"` also skips `nvim/after/init.bak`. mise warns
-when a pattern skips a path only for that reason. Write `**` instead: `*` will
-stop at `/` in exclusions, as it already does in `.gitignore`, in include
-lists, and in patterns with a leading `/`.
+when a pattern skips a path only for that reason. Write `**` instead: a future
+release stops `*` at `/` in exclusions, matching `.gitignore`, include lists,
+and patterns with a leading `/`.
 :::
 
 An invalid glob in a deployed entry's `exclude` is reported, and the rest of
@@ -253,30 +253,99 @@ any entry or edit is `missing`, `source missing`, `differs`, or
 
 ### JSON output {#json-output}
 
-`mise dot status --json` prints an object with `files`, `edits`, and
-`history`, plus `orphaned` when a group left files behind.
+`mise dot status --json` prints `files`, `edits`, and `history`, plus
+`orphaned` when a deselected or removed group left files behind:
 
-- Each `files` element has `target`, `source`, `mode`, `origin`, `state`, and
-  the `omitted` and `nested` counts of a tracked entry. `mode` is one of the
-  modes, `content`, or `permissions`. `state` is `applied`, `missing`,
-  `differs`, `source_missing`, or `tracked`.
-- `source` is a display path with `~` for your home directory, and `null` for
-  inline content, permissions-only, `absent`, and `fnox` entries. Use
-  `origin.source` for the absolute path.
-- `origin` describes where the entry came from: the config file, its
-  `config_root`, any config environment in the file name, and the resolved
-  source path. These paths are strings when they are valid UTF-8; on Unix, a
-  path with other bytes is written as `mise:path-bytes:<base64url>`.
-- An entry that sets `permissions` includes them as an octal string.
-- A `differs` entry has a `reason`. An `absent` entry is `applied` once the
-  target is gone and `differs` while it is there, with a reason that ends in
-  `; will be removed`. A permissions-only entry whose target does not exist is
-  `applied` with a `reason`. A `tracked` entry whose variants all select
-  other machines, or tie, has a `reason` that names them.
-- Each `edits` element has `path`, `edit` (such as `block:aliases`), `origin`,
-  and `state`.
-- Each `orphaned` element has `target`, `group`, and `state`, which is
-  `orphaned` or `orphaned_changed`.
+```json
+{
+  "files": [
+    {
+      "target": "~/.zshrc",
+      "source": "~/.dotfiles/.zshrc",
+      "mode": "symlink",
+      "origin": {
+        "config": "/home/me/.config/mise/config.toml",
+        "config_root": "/home/me/.config/mise",
+        "environment": [],
+        "source": "/home/me/.dotfiles/.zshrc"
+      },
+      "state": "applied",
+      "omitted": 0,
+      "nested": 0
+    },
+    {
+      "target": "~/.ssh/config",
+      "source": null,
+      "mode": "permissions",
+      "origin": {
+        "config": "/home/me/.config/mise/config.toml",
+        "config_root": "/home/me/.config/mise",
+        "environment": [],
+        "source": null
+      },
+      "state": "applied",
+      "permissions": "0600",
+      "reason": "target absent; permissions not applied",
+      "omitted": 0,
+      "nested": 0
+    }
+  ],
+  "edits": [
+    {
+      "path": "~/.zprofile",
+      "edit": "block:aliases",
+      "origin": {
+        "config": "/home/me/.config/mise/config.toml",
+        "config_root": "/home/me/.config/mise",
+        "environment": [],
+        "source": null
+      },
+      "state": "applied"
+    }
+  ],
+  "orphaned": [
+    {
+      "target": "~/.config/old/app.conf",
+      "group": "legacy",
+      "state": "orphaned"
+    }
+  ],
+  "history": {
+    "enabled": true,
+    "tracked_entries": 1,
+    "tracked_files": 1,
+    "checkpoints": 4,
+    "latest": {
+      "id": 4,
+      "created_at": "2026-10-07T18:12:00Z",
+      "trigger": "save",
+      "description": "edited ~/.zshrc"
+    },
+    "unsaved": [],
+    "pending_operations": 0,
+    "watcher": "running",
+    "unavailable": null,
+    "health": null
+  }
+}
+```
+
+Field details:
+
+- `files[].mode` is one of the deployment or tracking modes, `content`, or
+  `permissions`. `files[].state` and `edits[].state` are `applied`, `missing`,
+  `differs`, `source_missing`, or `tracked`; `orphaned[].state` is `orphaned`
+  or `orphaned_changed`.
+- `files[].source` is a display path with `~`, or `null` for `content`,
+  `permissions`, `absent`, and `fnox` entries; use `origin.source` for the
+  resolved absolute path. On Unix, non-UTF-8 paths in `origin` serialize as
+  `mise:path-bytes:<base64url>`.
+- `files[].permissions` appears only when the entry sets `permissions` (as an
+  octal string).
+- `files[].reason` appears on `differs` entries (for `absent` entries still on
+  disk, ending in `; will be removed`), on `applied` permissions-only entries
+  whose target is absent, and on `tracked` entries whose variants select no
+  machine or tie.
 
 ## State files {#state-files}
 
@@ -525,45 +594,29 @@ with `autosave = false`. Only one watcher runs per history store.
 
 ### Adaptive scheduling {#adaptive-scheduling}
 
-mise schedules each tracked file on its own:
+mise schedules each tracked file independently:
 
-1. An ordinary edit is saved after
-   [`history.watch.debounce`](/configuration/settings.html#history.watch.debounce)
-   of quiet time.
-2. If a file keeps changing without settling between saves, its save interval
-   doubles, up to [`history.watch.max_interval`](/configuration/settings.html#history.watch.max_interval).
-   The interval doubles when at least two changes arrived since the previous
-   save and the file changed again within its settling period, so ordinary
-   editor saves spaced further apart keep the usual interval.
-3. When the file stops changing, mise saves its final contents after a
-   fraction of that interval, at most five minutes.
-4. After a quiet period of four intervals, and at least five minutes, the file
-   returns to the base interval.
-5. Files at the base interval wait for each other: when several change
-   together, mise saves them in one checkpoint once the last of them is quiet,
-   at most 30 seconds after the first changed.
-6. An automatic save that changes only files the newest checkpoint changed
-   replaces that checkpoint instead of following it, when that checkpoint is
-   also an automatic save, is less than five minutes old, and has not been
-   synced. The replacement keeps its number and its start time. A change to
-   what is tracked, an explicit save, or a sync starts a new checkpoint.
+| Stage                 | Behavior                                                                                                                                                                                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Ordinary edit         | Saved after [`history.watch.debounce`](/configuration/settings.html#history.watch.debounce) of quiet time. Files at the base interval batch together once the last is quiet, up to 30 seconds after the first edit.                                                |
+| Sustained churn       | Doubles the file's save interval (up to [`history.watch.max_interval`](/configuration/settings.html#history.watch.max_interval)) when at least two edits arrive since the previous save and another arrives within its settling period.                            |
+| Settling              | Saves final contents after a fraction of the stretched interval (at most five minutes), then returns to the base interval after four quiet intervals (at least five minutes).                                                                                      |
+| Checkpoint coalescing | An automatic save changing only files from the newest checkpoint replaces it (keeping its number and start time) while that checkpoint is also automatic, under five minutes old, and unsynced. A tracking change, explicit save, or sync starts a new checkpoint. |
 
-The longer interval affects only that file. Other files save normally, and
-explicit saves and the checkpoints before bootstrap, rollback, or undo still
-run immediately. A busy file is still saved periodically; mise never excludes
-it or switches it to manual saving. When another file triggers a checkpoint,
-or mise scans the full tracked set, a busy file keeps its last saved contents
-until its own save is due.
+Schedule scope and persistence:
 
-The watcher stores these schedules, with each busy file's last save and
-pending edits, in `watch-schedule.json`, so they survive a restart. At
-startup, a busy file keeps its saved version until its next save is due, even
-if it changed while the watcher was stopped. Changes to the `history.watch`
-settings in global config take effect while the watcher runs.
-
-When a full scan finds a new tracking entry, it saves the first version even
-with `autosave = false`. Later scans carry that version forward until you save
-the path explicitly.
+- A stretched interval affects only that busy file; other files save normally,
+  and explicit saves or protective checkpoints (bootstrap, rollback, undo) run
+  immediately. Busy files stay periodically saved (never excluded or switched to
+  manual) and keep their last saved version during other checkpoints or full
+  scans until their own save is due.
+- Schedules, last save times, and pending edit counts persist in
+  `watch-schedule.json` across restarts (on startup, a busy file keeps its saved
+  version until due even if edited while stopped). Changes to `history.watch`
+  settings take effect live.
+- A full scan that discovers a new tracking entry saves its first version even
+  when `autosave = false`; later scans carry that version forward until you run
+  `mise dot save`.
 
 ### Scans and failures {#reconciliation-and-failures}
 
@@ -573,6 +626,10 @@ every [`history.watch.reconcile`](/configuration/settings.html#history.watch.rec
 Set that setting to `0` to turn off the periodic scan. Edits to your global
 config, including `conf.d/`, reload the tracked paths and update the watches,
 and setting `history.enabled = false` stops the watcher.
+
+A tracked path that does not exist yet is saved once it appears. If its
+notification is missed, a check every minute finds the path, even with the
+periodic scan off.
 
 A failed save stays pending and is retried with delays that grow from one
 second to five minutes. A save that overlaps bootstrap, rollback, or undo

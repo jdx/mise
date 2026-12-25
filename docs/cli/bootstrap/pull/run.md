@@ -29,6 +29,20 @@ the commit, or failed to apply it.
   The commit is verified as usual.
 - **`-h --help`** — Print help
 
+## Examples
+
+Fetch, verify, and apply the pinned repository once
+
+```
+sudo mise bootstrap pull run
+```
+
+Re-apply the verified commit even if already applied
+
+```
+sudo mise bootstrap pull run --force
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

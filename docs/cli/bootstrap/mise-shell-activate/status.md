@@ -16,6 +16,20 @@ Show the state of the configured shell activation
 - **`--missing`** — Exit with status 1 if any shell activation differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured shell activations
+
+```
+mise bootstrap mise-shell-activate status
+```
+
+Exit with status 1 if any activation differs
+
+```
+mise bootstrap mise-shell-activate status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

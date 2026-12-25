@@ -447,7 +447,7 @@ Delete cached data
 .RE
 .TP
 \fBcache path\fR
-Print the cache directory path
+Print the path to mise's cache directory
 .RS
 \fIAliases: \fRdir
 .RE
@@ -504,16 +504,16 @@ Print the script to disable mise in the current shell session
 [experimental] Manage shared servers from global `[daemon_providers]`
 .TP
 \fBdaemons providers ls\fR
-[experimental] List shared servers
+[experimental] List shared servers declared in global `[daemon_providers]`
 .TP
 \fBdaemons providers start\fR
-[experimental] Start shared servers
+[experimental] Start one or more shared servers
 .TP
 \fBdaemons providers stop\fR
-[experimental] Stop shared servers (data is kept)
+[experimental] Stop one or more shared servers (data is kept)
 .TP
 \fBdaemons providers restart\fR
-[experimental] Restart shared servers with their current configuration
+[experimental] Restart one or more shared servers with their current configuration
 .TP
 \fBdaemons start\fR
 [experimental] Start project daemons and the daemons they depend on
@@ -840,25 +840,25 @@ Run the Model Context Protocol server over stdin/stdout
 .RE
 .TP
 \fBpackages add\fR
-Add or change native package requirements and install the group
+Add or update native package requirements in `[packages]` and install the group
 .TP
 \fBpackages remove\fR
-Remove declarations from the selected scope
+Remove native package declarations from `[packages]` in `mise.toml`
 .RS
 \fIAliases: \fRrm
 .RE
 .TP
 \fBpackages upgrade\fR
-Resolve the group again within its declared version requirements
+Re\-resolve and upgrade native packages within their declared version requirements
 .TP
 \fBpackages ls\fR
-Show the requested and locked libraries in this scope
+List requested and locked native libraries in `[packages]`
 .RS
 \fIAliases: \fRlist
 .RE
 .TP
 \fBpackages why\fR
-Show where a library was requested and how the group was resolved
+Explain why a native library is in the resolved package group
 .TP
 \fBpackslip\fR
 Inspect and reset the signers mise has pinned for packslip tools
@@ -1976,6 +1976,19 @@ Leave this user as it is: its `[bootstrap.users]` entry, and any group declared 
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview user and group changes
+.PP
+.RS 4
+mise bootstrap accounts apply \-\-dry\-run
+.RE
+.PP
+Apply user and group changes without prompting
+.PP
+.RS 4
+mise bootstrap accounts apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
 Show the state of the configured Linux and macOS users and groups
 .PP
@@ -1992,6 +2005,19 @@ Exit with status 1 if any account differs from the config (all are still listed)
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured users and groups
+.PP
+.RS 4
+mise bootstrap accounts status
+.RE
+.PP
+Exit with status 1 if any account differs from the config
+.PP
+.RS 4
+mise bootstrap accounts status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP COMPOSE"
 Manage Docker Compose projects from `[bootstrap.compose]`
 
@@ -2034,6 +2060,19 @@ Skip the confirmation prompt
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview Docker Compose project changes
+.PP
+.RS 4
+mise bootstrap compose apply \-\-dry\-run
+.RE
+.PP
+Apply Docker Compose projects without prompting
+.PP
+.RS 4
+mise bootstrap compose apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP COMPOSE STATUS"
 Show the state of Docker Compose projects from `[bootstrap.compose]`
 .PP
@@ -2050,6 +2089,19 @@ Exit with status 1 if any Compose project differs from the config (all are still
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured Docker Compose projects
+.PP
+.RS 4
+mise bootstrap compose status
+.RE
+.PP
+Exit with status 1 if any Compose project differs
+.PP
+.RS 4
+mise bootstrap compose status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP FILES"
 Manage system files and directories declared in `[bootstrap]`
 
@@ -2103,6 +2155,19 @@ Prompt securely for missing bootstrap secret inputs
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show which system files and directories would change
+.PP
+.RS 4
+mise bootstrap files apply \-\-dry\-run
+.RE
+.PP
+Apply changes without a confirmation prompt
+.PP
+.RS 4
+mise bootstrap files apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP FILES STATUS"
 Show the state of the configured system files and directories
 .PP
@@ -2122,6 +2187,19 @@ Prompt securely for missing bootstrap secret inputs
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured system files and directories
+.PP
+.RS 4
+mise bootstrap files status
+.RE
+.PP
+Exit with status 1 if any file or directory differs
+.PP
+.RS 4
+mise bootstrap files status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP FIREWALL"
 Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 
@@ -2167,6 +2245,19 @@ Skip the confirmation prompt
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview firewall policy and rule changes
+.PP
+.RS 4
+mise bootstrap firewall apply \-\-dry\-run
+.RE
+.PP
+Apply the configured firewall rules (prompts when stderr is a terminal)
+.PP
+.RS 4
+mise bootstrap firewall apply
+.RE
 .SH "MISE BOOTSTRAP FIREWALL STATUS"
 Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .PP
@@ -2183,6 +2274,19 @@ Exit with status 1 if the firewall differs from the config
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the firewall's state
+.PP
+.RS 4
+mise bootstrap firewall status
+.RE
+.PP
+Exit with status 1 if the firewall differs from the config
+.PP
+.RS 4
+mise bootstrap firewall status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP LINUX"
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
 
@@ -2231,6 +2335,19 @@ Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview systemd user unit changes
+.PP
+.RS 4
+mise bootstrap linux systemd\-units apply \-\-dry\-run
+.RE
+.PP
+Install and start units without prompting
+.PP
+.RS 4
+mise bootstrap linux systemd\-units apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP LINUX SYSTEMD-UNITS STATUS"
 Show the state of the configured systemd user units
 .PP
@@ -2247,6 +2364,19 @@ Exit with status 1 if any unit differs from the config (all are still listed)
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured systemd user units
+.PP
+.RS 4
+mise bootstrap linux systemd\-units status
+.RE
+.PP
+Exit with status 1 if any unit differs from the config
+.PP
+.RS 4
+mise bootstrap linux systemd\-units status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP MACOS"
 Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
 
@@ -2321,6 +2451,19 @@ Exit with status 1 if the tools are not installed
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show whether Xcode Command Line Tools are installed
+.PP
+.RS 4
+mise bootstrap macos command\-line\-tools status
+.RE
+.PP
+Exit with status 1 if the tools are not installed
+.PP
+.RS 4
+mise bootstrap macos command\-line\-tools status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP MACOS DEFAULTS"
 Manage macOS preferences such as Dock, Finder, and keyboard settings
 
@@ -2360,6 +2503,19 @@ Skip the confirmation prompt
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview macOS preference changes
+.PP
+.RS 4
+mise bootstrap macos defaults apply \-\-dry\-run
+.RE
+.PP
+Write macOS preferences without prompting
+.PP
+.RS 4
+mise bootstrap macos defaults apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP MACOS DEFAULTS STATUS"
 Show the state of the configured macOS preferences
 .PP
@@ -2376,6 +2532,19 @@ Exit with status 1 if any preference differs from the config (all are still list
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured macOS preferences
+.PP
+.RS 4
+mise bootstrap macos defaults status
+.RE
+.PP
+Exit with status 1 if any preference differs
+.PP
+.RS 4
+mise bootstrap macos defaults status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP MACOS LAUNCHD-AGENTS"
 Manage macOS LaunchAgents from `[bootstrap.macos.launchd.agents]`
 
@@ -2411,6 +2580,19 @@ Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview LaunchAgent changes
+.PP
+.RS 4
+mise bootstrap macos launchd\-agents apply \-\-dry\-run
+.RE
+.PP
+Install and load LaunchAgents without prompting
+.PP
+.RS 4
+mise bootstrap macos launchd\-agents apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP MACOS LAUNCHD-AGENTS STATUS"
 Show the state of the configured LaunchAgents
 .PP
@@ -2427,6 +2609,19 @@ Exit with status 1 if any LaunchAgent differs from the config (all are still lis
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured LaunchAgents
+.PP
+.RS 4
+mise bootstrap macos launchd\-agents status
+.RE
+.PP
+Exit with status 1 if any LaunchAgent differs
+.PP
+.RS 4
+mise bootstrap macos launchd\-agents status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP MACOS LAUNCHD-DAEMONS"
 Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
 
@@ -2462,6 +2657,19 @@ Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview LaunchDaemon changes
+.PP
+.RS 4
+mise bootstrap macos launchd\-daemons apply \-\-dry\-run
+.RE
+.PP
+Install and load LaunchDaemons without prompting
+.PP
+.RS 4
+mise bootstrap macos launchd\-daemons apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP MACOS LAUNCHD-DAEMONS STATUS"
 Show the state of the configured LaunchDaemons
 .PP
@@ -2478,6 +2686,19 @@ Exit with status 1 if any LaunchDaemon differs from the config (all are still li
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured LaunchDaemons
+.PP
+.RS 4
+mise bootstrap macos launchd\-daemons status
+.RE
+.PP
+Exit with status 1 if any LaunchDaemon differs
+.PP
+.RS 4
+mise bootstrap macos launchd\-daemons status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP MISE-SHELL-ACTIVATE"
 Manage mise shell activation from `[bootstrap.mise_shell_activate]`
 
@@ -2508,6 +2729,19 @@ Skip the confirmation prompt
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview changes to shell startup files
+.PP
+.RS 4
+mise bootstrap mise\-shell\-activate apply \-\-dry\-run
+.RE
+.PP
+Write activation blocks without prompting
+.PP
+.RS 4
+mise bootstrap mise\-shell\-activate apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP MISE-SHELL-ACTIVATE STATUS"
 Show the state of the configured shell activation
 .PP
@@ -2524,6 +2758,19 @@ Exit with status 1 if any shell activation differs from the config (all are stil
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured shell activations
+.PP
+.RS 4
+mise bootstrap mise\-shell\-activate status
+.RE
+.PP
+Exit with status 1 if any activation differs
+.PP
+.RS 4
+mise bootstrap mise\-shell\-activate status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP PACKAGES"
 Manage packages from `[bootstrap.packages]`
 
@@ -3195,6 +3442,19 @@ Show which plugins would be installed or reinstalled without changing anything
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show which package manager plugins would be installed
+.PP
+.RS 4
+mise bootstrap plugins apply \-\-dry\-run
+.RE
+.PP
+Install or reconcile declared package manager plugins
+.PP
+.RS 4
+mise bootstrap plugins apply
+.RE
 .SH "MISE BOOTSTRAP PLUGINS STATUS"
 Show whether declared package manager plugins are installed and whether their git checkouts match the config
 .PP
@@ -3208,6 +3468,19 @@ Exit with status 1 if a declared plugin is not installed or its git checkout dif
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of declared package manager plugins
+.PP
+.RS 4
+mise bootstrap plugins status
+.RE
+.PP
+Exit with status 1 if any plugin is missing or differs
+.PP
+.RS 4
+mise bootstrap plugins status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP PULL"
 Keep this host converged with a configuration repository, as root
 
@@ -3370,6 +3643,19 @@ The commit is verified as usual.
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Fetch, verify, and apply the pinned repository once
+.PP
+.RS 4
+sudo mise bootstrap pull run
+.RE
+.PP
+Re\-apply the verified commit even if already applied
+.PP
+.RS 4
+sudo mise bootstrap pull run \-\-force
+.RE
 .SH "MISE BOOTSTRAP PULL STATUS"
 Show the pinned repository, the applied commit, the last run and the last error
 
@@ -3425,6 +3711,19 @@ Also delete the pull directory: the pin, state, log and checkout
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Stop and remove the pull service while keeping the pull directory
+.PP
+.RS 4
+sudo mise bootstrap pull uninstall
+.RE
+.PP
+Remove the pull service and delete the pull directory
+.PP
+.RS 4
+sudo mise bootstrap pull uninstall \-\-purge
+.RE
 .SH "MISE BOOTSTRAP REMOTE"
 Bootstrap one or more machines over SSH
 
@@ -3894,6 +4193,19 @@ Skip repositories with local changes instead of failing
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview cloning and checkout commands
+.PP
+.RS 4
+mise bootstrap repos apply \-\-dry\-run
+.RE
+.PP
+Skip repositories with uncommitted changes
+.PP
+.RS 4
+mise bootstrap repos apply \-\-skip\-dirty
+.RE
 .SH "MISE BOOTSTRAP REPOS EXEC"
 Run a command in each configured Git repository
 
@@ -3958,6 +4270,19 @@ Exit with status 1 if any repository differs from the config (all are still list
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured Git repositories
+.PP
+.RS 4
+mise bootstrap repos status
+.RE
+.PP
+Exit with status 1 if any repository differs
+.PP
+.RS 4
+mise bootstrap repos status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP REPOS UPDATE"
 Clone missing Git repositories and fast\-forward the rest
 
@@ -4029,6 +4354,19 @@ Exit with status 1 if a declared secret input is unset, empty, or not valid Unic
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show whether declared secret inputs are set
+.PP
+.RS 4
+mise bootstrap secrets status
+.RE
+.PP
+Exit with status 1 if any secret input is missing
+.PP
+.RS 4
+mise bootstrap secrets status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP SERVICES"
 Manage services from `[bootstrap.services]`
 
@@ -4157,6 +4495,19 @@ Exit with status 1 if any service differs from the config (all are still listed)
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of every declared service
+.PP
+.RS 4
+mise bootstrap services status
+.RE
+.PP
+Exit with status 1 if any service differs from the config
+.PP
+.RS 4
+mise bootstrap services status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP SETTINGS"
 [experimental] Apply `[bootstrap.settings]` through bootstrap settings plugins
 
@@ -4194,6 +4545,19 @@ Print help
 .TP
 \fB<PLUGIN>\fR
 Plugins whose sections to apply; all of them by default
+\fBExamples:\fR
+.PP
+Preview settings that would change
+.PP
+.RS 4
+mise bootstrap settings apply \-\-dry\-run
+.RE
+.PP
+Apply only the [bootstrap.settings.git] section
+.PP
+.RS 4
+mise bootstrap settings apply git
+.RE
 .SH "MISE BOOTSTRAP SETTINGS STATUS"
 Show each setting in `[bootstrap.settings]` and its current value
 .PP
@@ -4215,6 +4579,19 @@ Print help
 .TP
 \fB<PLUGIN>\fR
 Plugins whose sections to show; all of them by default
+\fBExamples:\fR
+.PP
+Show all configured bootstrap settings and their current values
+.PP
+.RS 4
+mise bootstrap settings status
+.RE
+.PP
+Exit with status 1 if any git setting differs
+.PP
+.RS 4
+mise bootstrap settings status git \-\-missing
+.RE
 .SH "MISE BOOTSTRAP SSH"
 Manage SSH trust from `[bootstrap.ssh]`
 
@@ -4281,6 +4658,19 @@ Leave this user's authorized keys as they are; repeat for more
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview SSH authorized_keys and config changes
+.PP
+.RS 4
+mise bootstrap ssh apply \-\-dry\-run
+.RE
+.PP
+Apply SSH changes without prompting
+.PP
+.RS 4
+mise bootstrap ssh apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP SSH STATUS"
 Show the state of the configured authorized keys and ~/.ssh/config Host entries
 .PP
@@ -4297,6 +4687,19 @@ Exit with status 1 if any entry differs from the config (all are still listed)
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show the state of configured SSH entries
+.PP
+.RS 4
+mise bootstrap ssh status
+.RE
+.PP
+Exit with status 1 if any SSH entry differs
+.PP
+.RS 4
+mise bootstrap ssh status \-\-missing
+.RE
 .SH "MISE BOOTSTRAP STATUS"
 Show the state of every configured bootstrap part
 
@@ -4461,6 +4864,19 @@ Skip the confirmation prompt
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Preview login shell changes
+.PP
+.RS 4
+mise bootstrap user apply \-\-dry\-run
+.RE
+.PP
+Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)
+.PP
+.RS 4
+mise bootstrap user apply \-\-yes
+.RE
 .SH "MISE BOOTSTRAP USER STATUS"
 Show whether your login shell matches `[bootstrap.user]`
 .PP
@@ -4477,6 +4893,19 @@ Exit with status 1 if your login shell differs from the config
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Show whether your login shell matches the config
+.PP
+.RS 4
+mise bootstrap user status
+.RE
+.PP
+Exit with status 1 if your login shell differs
+.PP
+.RS 4
+mise bootstrap user status \-\-missing
+.RE
 .SH "MISE CACHE"
 Manage the mise cache
 
@@ -4538,7 +4967,11 @@ mise cache clear node
 mise cache clear \-\-task build
 .RE
 .SH "MISE CACHE PATH"
-Print the cache directory path
+Print the path to mise's cache directory
+
+Shows the cache directory, which holds version lists and other cached
+metadata (controlled by `MISE_CACHE_DIR`). Archives that installs use are
+stored under `MISE_DOWNLOADS_DIR`.
 .PP
 \fBUsage:\fR mise cache path [OPTIONS]
 .PP
@@ -4547,6 +4980,13 @@ Print the cache directory path
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+Print the cache directory path
+.PP
+.RS 4
+mise cache path
+.RE
 .SH "MISE CACHE PRUNE"
 Remove cache files that have not been accessed recently
 
@@ -5123,7 +5563,9 @@ Start the shared server named local\-postgres
 mise daemons providers start local\-postgres
 .RE
 .SH "MISE DAEMONS PROVIDERS LS"
-[experimental] List shared servers
+[experimental] List shared servers declared in global `[daemon_providers]`
+
+Shows each provider's name, preset, and current status, including stopped providers whose saved state still exists on disk.
 .PP
 \fBUsage:\fR mise daemons providers ls [OPTIONS]
 .PP
@@ -5135,8 +5577,23 @@ Output in JSON format
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+List shared servers and their status
+.PP
+.RS 4
+mise daemons providers ls
+.RE
+.PP
+Output providers with ports and data directories as JSON
+.PP
+.RS 4
+mise daemons providers ls \-\-json
+.RE
 .SH "MISE DAEMONS PROVIDERS START"
-[experimental] Start shared servers
+[experimental] Start one or more shared servers
+
+Installs any missing tools, prepares the provider configuration, and starts each named server from global `[daemon_providers]`.
 .PP
 \fBUsage:\fR mise daemons providers start [OPTIONS] [<NAMES>] ...
 .PP
@@ -5145,8 +5602,22 @@ Print help
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAMES>\fR
+Names of shared servers declared in global `[daemon_providers]`
+\fBExamples:\fR
+.PP
+Start the shared server named local\-postgres
+.PP
+.RS 4
+mise daemons providers start local\-postgres
+.RE
 .SH "MISE DAEMONS PROVIDERS STOP"
-[experimental] Stop shared servers (data is kept)
+[experimental] Stop one or more shared servers (data is kept)
+
+Stops each named server without deleting its data directory or databases.
 .PP
 \fBUsage:\fR mise daemons providers stop [OPTIONS] [<NAMES>] ...
 .PP
@@ -5155,8 +5626,22 @@ Print help
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAMES>\fR
+Names of shared servers declared in global `[daemon_providers]`
+\fBExamples:\fR
+.PP
+Stop the shared server named local\-postgres
+.PP
+.RS 4
+mise daemons providers stop local\-postgres
+.RE
 .SH "MISE DAEMONS PROVIDERS RESTART"
-[experimental] Restart shared servers with their current configuration
+[experimental] Restart one or more shared servers with their current configuration
+
+Stops each named server, reapplies its declaration from global `[daemon_providers]`, and starts it again.
 .PP
 \fBUsage:\fR mise daemons providers restart [OPTIONS] [<NAMES>] ...
 .PP
@@ -5165,6 +5650,18 @@ Print help
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAMES>\fR
+Names of shared servers declared in global `[daemon_providers]`
+\fBExamples:\fR
+.PP
+Restart local\-postgres to pick up configuration changes
+.PP
+.RS 4
+mise daemons providers restart local\-postgres
+.RE
 .SH "MISE DAEMONS START"
 [experimental] Start project daemons and the daemons they depend on
 
@@ -7623,12 +8120,13 @@ With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-pr` every Mond
 and on manual dispatch. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and \-\-daily\-group runs some
-groups on the other days too. With \-\-task, it keeps one pull request open
-with the newest versions of the tools instead, and of the dependencies with
-\-\-deps, which the task must pass before it is opened or updated.
+groups on the other days too. With \-\-task, for a mise.toml without groups,
+it keeps one pull request open with the newest versions of the tools
+instead, and of the dependencies with \-\-deps, which the task must pass
+before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
-https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
+https://mise.jdx.dev/dev\-tools/upgrade\-prs.html
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
 .PP
@@ -9064,7 +9562,10 @@ sandbox with no network, credentials or home directory: Bubblewrap on
 Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
-hashes. Use \-\-no\-build or nix.local_builds = false to only substitute.
+hashes. For those mise cannot download itself, such as npm dependencies,
+their own builder runs in the sandbox with network access, as in Nix, and
+its result is checked too. Use \-\-no\-build or nix.local_builds = false to only
+substitute.
 Offline, an earlier local build is verified and reused without building.
 
 Prints the absolute path of a private copy that remains available after
@@ -9168,7 +9669,9 @@ the rest in a sandbox with no network, credentials or home directory:
 Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
 never built. mise lists what it will download and build first. Uncached
 fixed outputs, such as source tarballs, are downloaded over HTTPS and
-checked against their pinned hashes. Later runs, including offline,
+checked against their pinned hashes. For those mise cannot download itself,
+such as npm dependencies, their own builder runs in the sandbox with network
+access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use \-\-no\-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
@@ -9980,7 +10483,9 @@ Preview changes to the group
 mise pkg upgrade openssl \-\-dry\-run
 .RE
 .SH "MISE PACKAGES ADD"
-Add or change native package requirements and install the group
+Add or update native package requirements in `[packages]` and install the group
+
+Writes package requirements to `[packages]` in `mise.toml` (or to a task's `packages` table with `\-\-task`), resolves the group together, and installs it into a private prefix.
 .PP
 \fBUsage:\fR mise packages add [OPTIONS] <PACKAGES> ...
 .PP
@@ -10000,8 +10505,35 @@ Print help
 .TP
 \fB<PACKAGES>\fR
 Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'
+\fBExamples:\fR
+.PP
+Add OpenSSL and zlib to [packages] and install them
+.PP
+.RS 4
+mise packages add openssl zlib
+.RE
+.PP
+Pin a provider and version constraint
+.PP
+.RS 4
+mise packages add 'conda:zlib@>=1.3'
+.RE
+.PP
+Add SQLite only to the test task
+.PP
+.RS 4
+mise packages add \-\-task test sqlite
+.RE
+.PP
+Preview changes without writing mise.toml or installing
+.PP
+.RS 4
+mise packages add \-\-dry\-run openssl
+.RE
 .SH "MISE PACKAGES REMOVE"
-Remove declarations from the selected scope
+Remove native package declarations from `[packages]` in `mise.toml`
+
+Removes the named entries from `[packages]` (or from a task's `packages` table with `\-\-task`) and re\-resolves the remaining group.
 .PP
 \fBUsage:\fR mise packages remove [OPTIONS] <PACKAGES> ...
 .PP
@@ -10020,11 +10552,30 @@ Print help
 .PP
 .TP
 \fB<PACKAGES>\fR
-Package names to remove
+Package names to remove from `[packages]`
+\fBExamples:\fR
+.PP
+Remove zlib from [packages] in mise.toml
+.PP
+.RS 4
+mise packages remove zlib
+.RE
+.PP
+Remove sqlite from the test task's packages
+.PP
+.RS 4
+mise packages remove \-\-task test sqlite
+.RE
+.PP
+Preview the removal without modifying mise.toml
+.PP
+.RS 4
+mise packages remove \-\-dry\-run zlib
+.RE
 .SH "MISE PACKAGES UPGRADE"
-Resolve the group again within its declared version requirements
+Re\-resolve and upgrade native packages within their declared version requirements
 
-A named library and its dependencies share one solution. Other members of the same group can also change. Preview these changes with \-\-dry\-run.
+A named library and its dependencies share one solution, so other members of the same group can also change. Preview these changes with `\-\-dry\-run`.
 .PP
 \fBUsage:\fR mise packages upgrade [OPTIONS] [<PACKAGES>] ...
 .PP
@@ -10044,8 +10595,29 @@ Print help
 .TP
 \fB<PACKAGES>\fR
 Require these direct dependencies to be present in the selected group
+\fBExamples:\fR
+.PP
+Re\-resolve and upgrade all packages in the project group
+.PP
+.RS 4
+mise packages upgrade
+.RE
+.PP
+Preview upgrading openssl and its group
+.PP
+.RS 4
+mise packages upgrade openssl \-\-dry\-run
+.RE
+.PP
+Upgrade packages for the test task
+.PP
+.RS 4
+mise packages upgrade \-\-task test
+.RE
 .SH "MISE PACKAGES LS"
-Show the requested and locked libraries in this scope
+List requested and locked native libraries in `[packages]`
+
+Shows each package in the selected scope, its locked version (or `unlocked`), and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the task's effective requirements).
 .PP
 \fBUsage:\fR mise packages ls [OPTIONS]
 .PP
@@ -10057,8 +10629,23 @@ Include packages visible to this task
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+List the project's native packages
+.PP
+.RS 4
+mise packages ls
+.RE
+.PP
+Include packages declared for the test task
+.PP
+.RS 4
+mise packages ls \-\-task test
+.RE
 .SH "MISE PACKAGES WHY"
-Show where a library was requested and how the group was resolved
+Explain why a native library is in the resolved package group
+
+Shows whether the library is a direct declaration in `[packages]` or a transitive dependency, along with the lockfile that pins it.
 .PP
 \fBUsage:\fR mise packages why [OPTIONS] <NAME>
 .PP
@@ -10075,6 +10662,19 @@ Print help
 .TP
 \fB<NAME>\fR
 Library to explain
+\fBExamples:\fR
+.PP
+Show whether openssl is a direct request or a transitive dependency of the group
+.PP
+.RS 4
+mise packages why openssl
+.RE
+.PP
+Explain sqlite in the test task's package group
+.PP
+.RS 4
+mise packages why \-\-task test sqlite
+.RE
 .SH "MISE PACKSLIP"
 Inspect and reset the signers mise has pinned for packslip tools
 
@@ -12550,7 +13150,7 @@ https://mise.jdx.dev/agents.html#mise\-skill
 `mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
+See https://mise.jdx.dev/dev\-tools/skills.html
 .PP
 \fBUsage:\fR mise skills [OPTIONS] [COMMAND]
 .PP
@@ -12572,7 +13172,7 @@ With `\-\-all`, every skill in a directory of the repository is added instead,
 and entries that are already there are kept. With no directory named, that
 is `skills`, or the whole repository if `skills` holds none.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#adding\-skills
 .PP
 \fBUsage:\fR mise skills add [OPTIONS] <SOURCE> [<PATH>] ...
 .PP
@@ -12694,7 +13294,7 @@ The skill's entry in `mise.lock` is dropped the next time `mise lock`
 runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync \-\-prune`, or by the
 `skills.prune` setting.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#removing\-skills
 .PP
 \fBUsage:\fR mise skills remove [OPTIONS] <NAME> ...
 .PP
@@ -12817,7 +13417,7 @@ new releases and new commits of a branch. `mise upgrade` without a tool
 argument does the same for every skill. Skills that tools ship move with
 their tools.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#declared\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#upgrading\-declared\-skills
 .PP
 \fBUsage:\fR mise skills upgrade [OPTIONS] [<NAME>] ...
 .PP
@@ -12849,6 +13449,10 @@ Print help
 Skills to upgrade, by their names in `[skills]`; all of them when omitted
 .SH "MISE SPONSORS"
 Show the companies sponsoring mise and the jdx.dev open source tools
+
+Prints the list of corporate sponsors supporting mise and links to
+https://jdx.dev/sponsors.html. For individual Patron\-tier supporters, see
+`mise patrons`.
 .PP
 \fBUsage:\fR mise sponsors [OPTIONS]
 .PP
@@ -12857,6 +13461,13 @@ Show the companies sponsoring mise and the jdx.dev open source tools
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBExamples:\fR
+.PP
+List mise's corporate sponsors
+.PP
+.RS 4
+mise sponsors
+.RE
 .SH "MISE SYNC"
 Use tool versions installed by other version managers
 
@@ -14578,11 +15189,11 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-On its own, `\-\-pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges to releases at least 7 days old, and gives each breaking package update a pull request of its own. `\-\-dry\-run` lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+On its own, `\-\-pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `\-\-dry\-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
-With tool names, `\-\-bump`, `\-\-deps` or another flag that says what to upgrade, all upgrades go into one pull request instead. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+With tool names, `\-\-bump`, `\-\-deps` or another flag that says what to upgrade, or with `\-\-pr\-title`, `\-\-pr\-branch` or `\-\-pr\-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
-With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-request\-groups. A group that fails is reported and the others still run.
+With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html#split\-updates\-into\-groups. A group that fails is reported and the others still run.
 
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
 .TP
@@ -14592,7 +15203,7 @@ With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob, or
 \fB\-\-json\fR
 With \-\-pr \-\-dry\-run, print the `[upgrade_prs]` groups' pull requests as JSON
 
-Lists each pull request's group, branch, directory, tools and packages.
+Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
 .TP
 \fB\-\-upgrade\-prs\-json\fR \fI<JSON>\fR
 The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it

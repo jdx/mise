@@ -19,6 +19,20 @@ Show each setting in `[bootstrap.settings]` and its current value
 - **`-J --json`** — Output in JSON format
 - **`-h --help`** — Print help
 
+## Examples
+
+Show all configured bootstrap settings and their current values
+
+```
+mise bootstrap settings status
+```
+
+Exit with status 1 if any git setting differs
+
+```
+mise bootstrap settings status git --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

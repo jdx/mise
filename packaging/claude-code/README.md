@@ -6,16 +6,26 @@
 only the `mise` directory next to this file, from the `main` branch. For users,
 see <https://mise.jdx.dev/agents.html#claude-code-plugin>.
 
+`.claude-plugin/marketplace.json` at the root of the repository is a copy of
+that file. Claude Code and claude.ai read it when someone adds `jdx/mise` as a
+marketplace, which is how cloud sessions get the plugin. It is not a symlink,
+because a raw GitHub address returns a symlink's target path instead of the
+file. Change both files together; the e2e test fails when they differ.
+
 - A change reaches users only when `version` in `plugin.json` goes up, so raise
   it with every change to the plugin.
-- Merging publishes a plugin change. A marketplace change waits for the docs
-  site, which is deployed with each release.
+- Merging publishes a plugin change. A marketplace change reaches people
+  who added `jdx/mise` on merge, but waits for the next release on the docs site.
 - Keep instructions about mise out of the plugin. They belong in `skills/mise`,
   which is built into mise and matches the version the user runs.
 - The directory follows the
   [plugin directory's checklist](https://claude.com/docs/plugins/pre-submission-checklist).
   A reviewer has to read any variable, command substitution or second file in
   the hook script, so keep it to what is there.
+- The directory notes that the hook is one line of text instead of `command` and
+  `args`. Leave it: with `args`, Claude Code starts `sh` without a shell, and a
+  default Git for Windows install has no `sh.exe` on `PATH`. Claude Code before
+  2.1.139 ignores `args` and would run `sh` alone.
 
 `mise run test:e2e cli/test_claude_code_plugin` runs the hook and the skill's
 command without Claude Code. To check the plugin itself:

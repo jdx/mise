@@ -28,7 +28,9 @@ the rest in a sandbox with no network, credentials or home directory:
 Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
 never built. mise lists what it will download and build first. Uncached
 fixed outputs, such as source tarballs, are downloaded over HTTPS and
-checked against their pinned hashes. Later runs, including offline,
+checked against their pinned hashes. For those mise cannot download itself,
+such as npm dependencies, their own builder runs in the sandbox with network
+access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use --no-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
@@ -124,6 +126,6 @@ mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go bu
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Run standalone flake commands](/dev-tools/backends/nix.html#mise-nix-commands).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).

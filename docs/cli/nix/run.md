@@ -63,6 +63,6 @@ mise nix run '.#demo' -- --version
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Run standalone flake commands](/dev-tools/backends/nix.html#mise-nix-commands).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+
+# An npm dependency that no cache has comes from its own builder, which has
+# network access. Only a trusted project may start it.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+if [[ $MISE_PLATFORM_OS == linux ]] && { [[ ! -c /dev/net/tun ]] || [[ $(ip -V 2>/dev/null) != *iproute2* ]]; }; then
+  echo "skipping: a builder with network access needs /dev/net/tun and iproute2"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+mkdir npm
+cat >npm/package.json <<'JSON'
+{ "name": "demo", "version": "1.0.0", "dependencies": { "left-pad": "1.3.0" } }
+JSON
+cat >npm/package-lock.json <<'JSON'
+{
+  "name": "demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": { "name": "demo", "version": "1.0.0", "dependencies": { "left-pad": "1.3.0" } },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=="
+    }
+  }
+}
+JSON
+cat >flake.nix <<NIX
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  outputs = { self, nixpkgs }:
+    let
+      pkgs = nixpkgs.legacyPackages.$system;
+      deps = hash: pkgs.fetchNpmDeps { name = "mise-e2e-npm-deps"; src = ./npm; inherit hash; };
+      app = hash: pkgs.runCommand "mise-e2e-npm-app" { } ''
+        mkdir -p \$out/bin
+        test -d \${deps hash}/_cacache
+        printf '#!\${pkgs.runtimeShell}\necho built\n' >\$out/bin/npm-app
+        chmod +x \$out/bin/npm-app
+      '';
+      good = app "sha256-NAWezRCn0/Xr0DPL2+vmirbLla3v06L8Q3eStMvWGCE=";
+    in {
+      packages.$system = {
+        default = good;
+        wrong = app "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+      };
+      devShells.$system.default = pkgs.mkShell { packages = [ good ]; };
+    };
+}
+NIX
+git add .
+
+# Without trust, nothing is evaluated, fetched or built.
+refused_without_trust() {
+  local command output
+  for command in "mise nix build" "mise nix dev -- true" "mise x --flake -- true"; do
+    output=$(env -u CI -u GITHUB_ACTIONS MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0 \
+      bash -c "$command" 2>&1 </dev/null) && fail "[$command] started in an untrusted project"
+    [[ $output == *"untrusted flake project"* ]] || fail "[$command] did not name the trust: $output"
+    [[ $output != *"with network access"* ]] || fail "[$command] planned a builder: $output"
+  done
+}
+# The harness trusts its whole directory, which the function takes back.
+refused_without_trust
+assert_fail "test -e $MISE_NIX_ROOT/runtime/store"
+
+export MISE_TRUSTED_CONFIG_PATHS="$PWD" MISE_YES=0
+# Without local builds, or with a wrong hash, there is no result.
+assert_fail_contains "mise nix build --no-build" "missing from the signed Nix cache"
+# That saved the evaluation, and the builder has not run. A project that is no
+# longer trusted gets neither from it.
+assert_contains "MISE_DEBUG=1 mise nix build --no-build 2>&1 || true" "project: Hit"
+refused_without_trust
+assert_fail_contains "mise nix build '.#wrong'" "hash mismatch"
+output=$(mise nix build 2>&1 >../built) || fail "the builder failed: $output"
+[[ $output == *"with network access"* ]] || fail "the builder was not announced: $output"
+assert "$(cat ../built)/bin/npm-app" "built"
+assert "mise nix dev -- npm-app" "built"
+# The result is reused offline.
+assert "MISE_OFFLINE=1 mise nix build" "$(cat ../built)"
+# With everything saved and built, trust is still needed.
+refused_without_trust

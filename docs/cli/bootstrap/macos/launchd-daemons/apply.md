@@ -17,10 +17,24 @@ Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
 - **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview LaunchDaemon changes
+
+```
+mise bootstrap macos launchd-daemons apply --dry-run
+```
+
+Install and load LaunchDaemons without prompting
+
+```
+mise bootstrap macos launchd-daemons apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation
 
-- [macOS defaults](/bootstrap/macos-defaults.html).
+- [LaunchDaemons](/bootstrap/launchd.html#launchdaemons).
 - [`mise bootstrap macos launchd-daemons <SUBCOMMAND>`](/cli/bootstrap/macos/launchd-daemons.html).
 - [Global flags and argument syntax](/cli/#global-flags).

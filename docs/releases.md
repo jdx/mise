@@ -11,10 +11,11 @@ import Releases from '@jdxcode/docs-releases/Releases.vue';
 import { data } from './releases.data';
 </script>
 
-This page lists every mise release with its changes and the issues it
-resolved, and explains how version numbers work. mise ships several releases a
-week. To update, run `mise self-update` or use the package manager that
-installed mise; see [Updating mise](/installing-mise.html#updating).
+mise ships several releases a week. Browse each release's changelog entries and,
+starting after September 23, 2026 when GitHub Issues were re-enabled, the issues
+its pull requests resolved. To update, run `mise self-update` or use the package
+manager that installed mise; see
+[Updating mise](/installing-mise.html#updating).
 
 ## Release timeline {#timeline}
 
@@ -43,4 +44,6 @@ project, set [`min_version`](/configuration.html#minimum-mise-version) in its
 A change is one entry in the
 [changelog](https://github.com/jdx/mise/blob/main/CHANGELOG.md): a feature, fix,
 registry addition, or dependency update. The count leaves out the New
-Contributors section and updates to the aqua registry that mise bundles.
+Contributors section and updates to the aqua registry that mise bundles. An
+issue counts when a pull request in the release closed it; releases before
+September 23, 2026, when GitHub Issues were turned back on, have no issue count.

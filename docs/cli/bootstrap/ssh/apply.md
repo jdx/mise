@@ -19,10 +19,24 @@ Write the configured authorized keys and ~/.ssh/config Host entries
 - **`--except-user <USER>`** — Leave this user's authorized keys as they are; repeat for more
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview SSH authorized_keys and config changes
+
+```
+mise bootstrap ssh apply --dry-run
+```
+
+Apply SSH changes without prompting
+
+```
+mise bootstrap ssh apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation
 
-- [Bootstrap workflow](/bootstrap.html).
+- [SSH keys and agents](/bootstrap/ssh.html).
 - [`mise bootstrap ssh <SUBCOMMAND>`](/cli/bootstrap/ssh.html).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -33,7 +33,17 @@ pub(super) enum BootstrapSettingsCommands {
 ///
 /// It does not ask for confirmation.
 #[derive(Debug, usage_rs::Args)]
-#[usage(verbatim_doc_comment)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap settings apply --dry-run",
+        help = "Preview settings that would change"
+    ),
+    example(
+        "mise bootstrap settings apply git",
+        help = "Apply only the [bootstrap.settings.git] section"
+    )
+)]
 pub(super) struct BootstrapSettingsApply {
     /// Plugins whose sections to apply; all of them by default
     #[usage(value_name = "PLUGIN")]
@@ -46,6 +56,16 @@ pub(super) struct BootstrapSettingsApply {
 
 /// Show each setting in `[bootstrap.settings]` and its current value
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap settings status",
+        help = "Show all configured bootstrap settings and their current values"
+    ),
+    example(
+        "mise bootstrap settings status git --missing",
+        help = "Exit with status 1 if any git setting differs"
+    )
+)]
 pub(super) struct BootstrapSettingsStatus {
     /// Plugins whose sections to show; all of them by default
     #[usage(value_name = "PLUGIN")]

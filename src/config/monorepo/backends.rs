@@ -453,11 +453,14 @@ impl MonorepoUnion {
             for asked in configured.iter() {
                 let mut request = request.clone();
                 if let Some(project) = asked.ba().project() {
-                    request = request.in_project(project);
-                    let own = configured.iter().copied().filter(|r| {
-                        (r.ba().project()).is_some_and(|other| Arc::ptr_eq(other, project))
-                    });
-                    if let Some(options) = configured_options_for_runtime_request(own, &request) {
+                    let own = (configured.iter().copied())
+                        .filter(|r| {
+                            (r.ba().project()).is_some_and(|other| Arc::ptr_eq(other, project))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    request = request.in_project(&Arc::new(project.with_requests(own.clone())));
+                    if let Some(options) = configured_options_for_runtime_request(&own, &request) {
                         request.apply_config_options(options);
                     }
                 }

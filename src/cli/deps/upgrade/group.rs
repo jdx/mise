@@ -13,6 +13,7 @@ use super::{
     github_token_vars,
 };
 use crate::config::Config;
+use crate::deps::DepsCommand;
 use crate::toolset::ToolsetBuilder;
 
 /// Which of a provider's packages a group takes.
@@ -91,7 +92,7 @@ pub(in crate::cli) struct Found {
 /// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
-    let custom = custom::discover(&config, root, None, None).await?;
+    let custom = custom::found(&config, root).await?;
     let mut found = vec![];
     for (provider, manifest, lockfiles) in super::BUILT_IN {
         let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
@@ -100,7 +101,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         };
         // A project's own provider for the lockfile updates it instead.
         let lockfile = dunce::canonicalize(root.join(lockfile))?;
-        let owned = custom.iter().flat_map(|provider| &provider.files);
+        let owned = custom.iter().flat_map(|(_, files, _)| files);
         if owned
             .into_iter()
             .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
@@ -114,13 +115,10 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         });
     }
     // One with a `run` command does as it likes; a `plan` command is told both.
-    found.extend(custom.iter().map(|provider| {
-        let plans = provider.refresh().is_none();
-        Found {
-            provider: provider.name().to_string(),
-            bump: plans,
-            release_age: plans,
-        }
+    found.extend(custom.into_iter().map(|(provider, _, plans)| Found {
+        provider,
+        bump: plans,
+        release_age: plans,
     }));
     found.extend(ci::found(root).await?.into_iter().map(|provider| Found {
         provider: provider.to_string(),
@@ -128,6 +126,26 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         release_age: true,
     }));
     Ok(found)
+}
+
+/// What the project's Cargo calls its version, when it is one that cannot
+/// resolve with a release age. None also when it does not run, which the
+/// update itself reports.
+pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<String>> {
+    let (env, remove) = planning_env().await?;
+    let cargo = DepsCommand {
+        inline: false,
+        program: "cargo".into(),
+        args: vec![],
+        env: Default::default(),
+        cwd: None,
+        description: String::new(),
+    };
+    Ok(super::probe(&cargo, &env, &remove, root, &["--version"])
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|version| !super::resolves_elsewhere(version)))
 }
 
 /// The names `provider`'s packages are matched by: what the manifests

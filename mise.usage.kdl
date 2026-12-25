@@ -949,11 +949,15 @@ state.
                 arg <USER>
             }
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap accounts apply --dry-run" help="Preview user and group changes"
+            example "mise bootstrap accounts apply --yes" help="Apply user and group changes without prompting"
         }
         cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any account differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap accounts status" help="Show the state of configured users and groups"
+            example "mise bootstrap accounts status --missing" help="Exit with status 1 if any account differs from the config"
         }
     }
     cmd config-roots hide=#true help="Show non-composed bootstrap declarations in each selected configuration root (deprecated)" effect=read {
@@ -978,11 +982,15 @@ machine.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap compose apply --dry-run" help="Preview Docker Compose project changes"
+            example "mise bootstrap compose apply --yes" help="Apply Docker Compose projects without prompting"
         }
         cmd status help="Show the state of Docker Compose projects from `[bootstrap.compose]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any Compose project differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap compose status" help="Show the state of configured Docker Compose projects"
+            example "mise bootstrap compose status --missing" help="Exit with status 1 if any Compose project differs"
         }
         example "mise bootstrap compose status" help="Show the state of every declared project"
         example "mise bootstrap compose apply --dry-run" help="Show what would change"
@@ -1691,12 +1699,16 @@ edit, use `[dotfiles]` and `mise dotfiles`.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap files apply --dry-run" help="Show which system files and directories would change"
+            example "mise bootstrap files apply --yes" help="Apply changes without a confirmation prompt"
         }
         cmd status help="Show the state of the configured system files and directories" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any file or directory differs from the config (all are still listed)"
             flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap files status" help="Show the state of configured system files and directories"
+            example "mise bootstrap files status --missing" help="Exit with status 1 if any file or directory differs"
         }
         example "mise bootstrap files status --missing" help="Exit with status 1 if any file or directory differs from the config"
         example "mise bootstrap files apply --dry-run" help="Show what would change"
@@ -1717,11 +1729,15 @@ current connection unless the config sets `allow_lockout = true`. Check
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap firewall apply --dry-run" help="Preview firewall policy and rule changes"
+            example "mise bootstrap firewall apply" help="Apply the configured firewall rules (prompts when stderr is a terminal)"
         }
         cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if the firewall differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap firewall status" help="Show the firewall's state"
+            example "mise bootstrap firewall status --missing" help="Exit with status 1 if the firewall differs from the config"
         }
         example "mise bootstrap firewall status" help="Show the firewall's state"
         example "mise bootstrap firewall apply --dry-run" help="Show the policy and rules that would change"
@@ -1738,11 +1754,15 @@ This older spelling keeps working.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap macos launchd-agents apply --dry-run" help="Preview LaunchAgent changes"
+            example "mise bootstrap macos launchd-agents apply --yes" help="Install and load LaunchAgents without prompting"
         }
         cmd status hide=#true help="Show the state of the configured LaunchAgents" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any LaunchAgent differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap macos launchd-agents status" help="Show the state of configured LaunchAgents"
+            example "mise bootstrap macos launchd-agents status --missing" help="Exit with status 1 if any LaunchAgent differs"
         }
     }
     cmd linux subcommand_required=#true help="Manage systemd user units from `[bootstrap.linux.systemd.units]`" effect=read {
@@ -1770,11 +1790,15 @@ on macOS and Windows, use `[bootstrap.services]`.
                 flag "-y --yes" help="Skip the confirmation prompt"
                 flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap linux systemd-units apply --dry-run" help="Preview systemd user unit changes"
+                example "mise bootstrap linux systemd-units apply --yes" help="Install and start units without prompting"
             }
             cmd status help="Show the state of the configured systemd user units" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any unit differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap linux systemd-units status" help="Show the state of configured systemd user units"
+                example "mise bootstrap linux systemd-units status --missing" help="Exit with status 1 if any unit differs from the config"
             }
         }
     }
@@ -1811,6 +1835,8 @@ with `softwareupdate`, as root, so it works over SSH where
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if the tools are not installed"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos command-line-tools status" help="Show whether Xcode Command Line Tools are installed"
+                example "mise bootstrap macos command-line-tools status --missing" help="Exit with status 1 if the tools are not installed"
             }
         }
         cmd defaults subcommand_required=#true help="Manage macOS preferences such as Dock, Finder, and keyboard settings" effect=read {
@@ -1835,11 +1861,15 @@ bootstrap settings plugins through `mise bootstrap settings`.
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos defaults apply --dry-run" help="Preview macOS preference changes"
+                example "mise bootstrap macos defaults apply --yes" help="Write macOS preferences without prompting"
             }
             cmd status help="Show the state of the configured macOS preferences" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any preference differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos defaults status" help="Show the state of configured macOS preferences"
+                example "mise bootstrap macos defaults status --missing" help="Exit with status 1 if any preference differs"
             }
         }
         cmd launchd-agents subcommand_required=#true help="Manage macOS LaunchAgents from `[bootstrap.macos.launchd.agents]`" effect=read {
@@ -1859,11 +1889,15 @@ with `scope = "user"`.
                 flag "-y --yes" help="Skip the confirmation prompt"
                 flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos launchd-agents apply --dry-run" help="Preview LaunchAgent changes"
+                example "mise bootstrap macos launchd-agents apply --yes" help="Install and load LaunchAgents without prompting"
             }
             cmd status help="Show the state of the configured LaunchAgents" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any LaunchAgent differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos launchd-agents status" help="Show the state of configured LaunchAgents"
+                example "mise bootstrap macos launchd-agents status --missing" help="Exit with status 1 if any LaunchAgent differs"
             }
         }
         cmd launchd-daemons subcommand_required=#true help="Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=read {
@@ -1882,11 +1916,15 @@ change. A loaded daemon whose plist matches is left alone.
                 flag "-y --yes" help="Skip the confirmation prompt"
                 flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos launchd-daemons apply --dry-run" help="Preview LaunchDaemon changes"
+                example "mise bootstrap macos launchd-daemons apply --yes" help="Install and load LaunchDaemons without prompting"
             }
             cmd status help="Show the state of the configured LaunchDaemons" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos launchd-daemons status" help="Show the state of configured LaunchDaemons"
+                example "mise bootstrap macos launchd-daemons status --missing" help="Exit with status 1 if any LaunchDaemon differs"
             }
         }
     }
@@ -1901,11 +1939,15 @@ This older spelling keeps working.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap macos defaults apply --dry-run" help="Preview macOS preference changes"
+            example "mise bootstrap macos defaults apply --yes" help="Write macOS preferences without prompting"
         }
         cmd status hide=#true help="Show the state of the configured macOS preferences" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any preference differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap macos defaults status" help="Show the state of configured macOS preferences"
+            example "mise bootstrap macos defaults status --missing" help="Exit with status 1 if any preference differs"
         }
     }
     cmd mise-shell-activate subcommand_required=#true help="Manage mise shell activation from `[bootstrap.mise_shell_activate]`" effect=read {
@@ -1922,11 +1964,15 @@ afterward.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap mise-shell-activate apply --dry-run" help="Preview changes to shell startup files"
+            example "mise bootstrap mise-shell-activate apply --yes" help="Write activation blocks without prompting"
         }
         cmd status help="Show the state of the configured shell activation" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any shell activation differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap mise-shell-activate status" help="Show the state of configured shell activations"
+            example "mise bootstrap mise-shell-activate status --missing" help="Exit with status 1 if any activation differs"
         }
     }
     cmd packages subcommand_required=#true help="Manage packages from `[bootstrap.packages]`" effect=read {
@@ -2290,10 +2336,14 @@ An installed git plugin whose URL, subdirectory, or ref no longer matches its en
 """#
             flag "-n --dry-run" help="Show which plugins would be installed or reinstalled without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap plugins apply --dry-run" help="Show which package manager plugins would be installed"
+            example "mise bootstrap plugins apply" help="Install or reconcile declared package manager plugins"
         }
         cmd status help="Show whether declared package manager plugins are installed and whether their git checkouts match the config" effect=read {
             flag --missing help="Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap plugins status" help="Show the state of declared package manager plugins"
+            example "mise bootstrap plugins status --missing" help="Exit with status 1 if any plugin is missing or differs"
         }
     }
     cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" effect=read {
@@ -2449,6 +2499,8 @@ The commit is verified as usual.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "sudo mise bootstrap pull run" help="Fetch, verify, and apply the pinned repository once"
+            example "sudo mise bootstrap pull run --force" help="Re-apply the verified commit even if already applied"
         }
         cmd status help="Show the pinned repository, the applied commit, the last run and the last error" effect=read {
             long_help #"""
@@ -2481,6 +2533,8 @@ stays on the host either way.
             }
             flag --purge help="Also delete the pull directory: the pin, state, log and checkout"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "sudo mise bootstrap pull uninstall" help="Stop and remove the pull service while keeping the pull directory"
+            example "sudo mise bootstrap pull uninstall --purge" help="Remove the pull service and delete the pull directory"
         }
     }
     cmd remote help="Bootstrap one or more machines over SSH" effect=destructive {
@@ -2889,6 +2943,8 @@ changes and continue with the rest.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --skip-dirty help="Skip repositories with local changes instead of failing"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap repos apply --dry-run" help="Preview cloning and checkout commands"
+            example "mise bootstrap repos apply --skip-dirty" help="Skip repositories with uncommitted changes"
         }
         cmd exec help="Run a command in each configured Git repository" {
             long_help #"""
@@ -2914,6 +2970,8 @@ warning. Use `--continue-on-error` to visit the rest after a failure.
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any repository differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap repos status" help="Show the state of configured Git repositories"
+            example "mise bootstrap repos status --missing" help="Exit with status 1 if any repository differs"
         }
         cmd update help="Clone missing Git repositories and fast-forward the rest" effect=write {
             long_help #"""
@@ -2945,6 +3003,8 @@ variables, or prompts for missing ones with `--prompt-secrets`.
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if a declared secret input is unset, empty, or not valid Unicode"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap secrets status" help="Show whether declared secret inputs are set"
+            example "mise bootstrap secrets status --missing" help="Exit with status 1 if any secret input is missing"
         }
     }
     cmd services subcommand_required=#true help="Manage services from `[bootstrap.services]`" effect=read {
@@ -2998,6 +3058,8 @@ also removes one that [bootstrap.linux.systemd.units] or
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any service differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap services status" help="Show the state of every declared service"
+            example "mise bootstrap services status --missing" help="Exit with status 1 if any service differs from the config"
         }
         example "mise bootstrap services status" help="Show the state of every declared service"
         example "mise bootstrap services apply --dry-run" help="Show what would change"
@@ -3024,12 +3086,16 @@ It does not ask for confirmation.
             flag "-n --dry-run" help="Show which settings would change without changing them"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PLUGIN]…" help="Plugins whose sections to apply; all of them by default" required=#false var=#true
+            example "mise bootstrap settings apply --dry-run" help="Preview settings that would change"
+            example "mise bootstrap settings apply git" help="Apply only the [bootstrap.settings.git] section"
         }
         cmd status help="Show each setting in `[bootstrap.settings]` and its current value" effect=read {
             flag --missing help="Exit with status 1 if a setting differs from the config or its plugin cannot run"
             flag "-J --json" help="Output in JSON format"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PLUGIN]…" help="Plugins whose sections to show; all of them by default" required=#false var=#true
+            example "mise bootstrap settings status" help="Show all configured bootstrap settings and their current values"
+            example "mise bootstrap settings status git --missing" help="Exit with status 1 if any git setting differs"
         }
     }
     cmd ssh subcommand_required=#true help="Manage SSH trust from `[bootstrap.ssh]`" effect=read {
@@ -3058,11 +3124,15 @@ lock you out. `--force` applies it anyway.
                 arg <USER>
             }
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap ssh apply --dry-run" help="Preview SSH authorized_keys and config changes"
+            example "mise bootstrap ssh apply --yes" help="Apply SSH changes without prompting"
         }
         cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any entry differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap ssh status" help="Show the state of configured SSH entries"
+            example "mise bootstrap ssh status --missing" help="Exit with status 1 if any SSH entry differs"
         }
         example "mise bootstrap ssh status --missing" help="Exit with status 1 if any SSH entry differs from the config"
         example "mise bootstrap ssh apply --dry-run" help="Show the changes, including every key an exact entry removes"
@@ -3121,11 +3191,15 @@ This older spelling keeps working.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap linux systemd-units apply --dry-run" help="Preview systemd user unit changes"
+            example "mise bootstrap linux systemd-units apply --yes" help="Install and start units without prompting"
         }
         cmd status hide=#true help="Show the state of the configured systemd user units" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any unit differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap linux systemd-units status" help="Show the state of configured systemd user units"
+            example "mise bootstrap linux systemd-units status --missing" help="Exit with status 1 if any unit differs from the config"
         }
     }
     cmd unapply help="Remove what a config environment's bootstrap sections created" effect=destructive {
@@ -3174,11 +3248,15 @@ future logins, not to the shell running this command.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap user apply --dry-run" help="Preview login shell changes"
+            example "mise bootstrap user apply --yes" help="Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)"
         }
         cmd status help="Show whether your login shell matches `[bootstrap.user]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if your login shell differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap user status" help="Show whether your login shell matches the config"
+            example "mise bootstrap user status --missing" help="Exit with status 1 if your login shell differs"
         }
     }
     example "mise bootstrap --dry-run" help="Preview every configured part"
@@ -3226,9 +3304,17 @@ rebuilds what it needs again.
         example "mise cache clear node" help="Refresh node's version list"
         example "mise cache clear --task build" help="[experimental] Forget the build task's cached artifacts"
     }
-    cmd path help="Print the cache directory path" effect=read {
+    cmd path help="Print the path to mise's cache directory" effect=read {
         alias dir
+        long_help #"""
+Print the path to mise's cache directory
+
+Shows the cache directory, which holds version lists and other cached
+metadata (controlled by `MISE_CACHE_DIR`). Archives that installs use are
+stored under `MISE_DOWNLOADS_DIR`.
+"""#
         flag "-h --help" help="Print help" action=help builtin=#true
+        example "mise cache path" help="Print the cache directory path"
     }
     cmd prune help="Remove cache files that have not been accessed recently" effect=write {
         alias p
@@ -3640,21 +3726,46 @@ See https://mise.jdx.dev/daemons.html
 A shared server is one PostgreSQL, CockroachDB, or NATS server declared in your global config, with a separate database or account for each checkout that uses it. Not supported on Windows. See https://mise.jdx.dev/daemons/sharing.html#shared-server-providers
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd ls help="[experimental] List shared servers" effect=read {
+        cmd ls help="[experimental] List shared servers declared in global `[daemon_providers]`" effect=read {
+            long_help #"""
+[experimental] List shared servers declared in global `[daemon_providers]`
+
+Shows each provider's name, preset, and current status, including stopped providers whose saved state still exists on disk.
+"""#
             flag --json help="Output in JSON format"
             flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise daemons providers ls" help="List shared servers and their status"
+            example "mise daemons providers ls --json" help="Output providers with ports and data directories as JSON"
         }
-        cmd start help="[experimental] Start shared servers" {
+        cmd start help="[experimental] Start one or more shared servers" {
+            long_help #"""
+[experimental] Start one or more shared servers
+
+Installs any missing tools, prepares the provider configuration, and starts each named server from global `[daemon_providers]`.
+"""#
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[NAMES]…" required=#false var=#true
+            arg "[NAMES]…" help="Names of shared servers declared in global `[daemon_providers]`" required=#false var=#true
+            example "mise daemons providers start local-postgres" help="Start the shared server named local-postgres"
         }
-        cmd stop help="[experimental] Stop shared servers (data is kept)" {
+        cmd stop help="[experimental] Stop one or more shared servers (data is kept)" {
+            long_help #"""
+[experimental] Stop one or more shared servers (data is kept)
+
+Stops each named server without deleting its data directory or databases.
+"""#
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[NAMES]…" required=#false var=#true
+            arg "[NAMES]…" help="Names of shared servers declared in global `[daemon_providers]`" required=#false var=#true
+            example "mise daemons providers stop local-postgres" help="Stop the shared server named local-postgres"
         }
-        cmd restart help="[experimental] Restart shared servers with their current configuration" {
+        cmd restart help="[experimental] Restart one or more shared servers with their current configuration" {
+            long_help #"""
+[experimental] Restart one or more shared servers with their current configuration
+
+Stops each named server, reapplies its declaration from global `[daemon_providers]`, and starts it again.
+"""#
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[NAMES]…" required=#false var=#true
+            arg "[NAMES]…" help="Names of shared servers declared in global `[daemon_providers]`" required=#false var=#true
+            example "mise daemons providers restart local-postgres" help="Restart local-postgres to pick up configuration changes"
         }
         example "mise daemons providers ls" help="List shared servers"
         example "mise daemons providers start local-postgres" help="Start the shared server named local-postgres"
@@ -4984,12 +5095,13 @@ With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. With --task, it keeps one pull request open
-with the newest versions of the tools instead, and of the dependencies with
---deps, which the task must pass before it is opened or updated.
+groups on the other days too. With --task, for a mise.toml without groups,
+it keeps one pull request open with the newest versions of the tools
+instead, and of the dependencies with --deps, which the task must pass
+before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
-https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
+https://mise.jdx.dev/dev-tools/upgrade-prs.html
 """#
         flag "-t --task" help="The task to run when the workflow is triggered [default: ci]" {
             long_help #"""
@@ -6171,7 +6283,10 @@ sandbox with no network, credentials or home directory: Bubblewrap on
 Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
-hashes. Use --no-build or nix.local_builds = false to only substitute.
+hashes. For those mise cannot download itself, such as npm dependencies,
+their own builder runs in the sandbox with network access, as in Nix, and
+its result is checked too. Use --no-build or nix.local_builds = false to only
+substitute.
 Offline, an earlier local build is verified and reused without building.
 
 Prints the absolute path of a private copy that remains available after
@@ -6249,7 +6364,9 @@ the rest in a sandbox with no network, credentials or home directory:
 Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
 never built. mise lists what it will download and build first. Uncached
 fixed outputs, such as source tarballs, are downloaded over HTTPS and
-checked against their pinned hashes. Later runs, including offline,
+checked against their pinned hashes. For those mise cannot download itself,
+such as npm dependencies, their own builder runs in the sandbox with network
+access, and its result is checked too. Later runs, including offline,
 verify and reuse the result. Use --no-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
@@ -6801,28 +6918,45 @@ cmd packages help="[experimental] Manage native libraries for a project or task"
 `mise pkg add` writes [packages] in mise.toml, resolves dependencies together and installs a private prefix. Use `mise use` for commands on PATH and `mise deps add` for language package managers. This preview supports native Conda packages on Unix.
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd add help="Add or change native package requirements and install the group" effect=write {
+    cmd add help="Add or update native package requirements in `[packages]` and install the group" effect=write {
+        long_help #"""
+Add or update native package requirements in `[packages]` and install the group
+
+Writes package requirements to `[packages]` in `mise.toml` (or to a task's `packages` table with `--task`), resolves the group together, and installs it into a private prefix.
+"""#
         flag --task help="Change just this TOML task" {
             arg <TASK>
         }
         flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <PACKAGES>… help="Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'" var=#true
+        example "mise packages add openssl zlib" help="Add OpenSSL and zlib to [packages] and install them"
+        example "mise packages add 'conda:zlib@>=1.3'" help="Pin a provider and version constraint"
+        example "mise packages add --task test sqlite" help="Add SQLite only to the test task"
+        example "mise packages add --dry-run openssl" help="Preview changes without writing mise.toml or installing"
     }
-    cmd remove help="Remove declarations from the selected scope" effect=destructive {
+    cmd remove help="Remove native package declarations from `[packages]` in `mise.toml`" effect=destructive {
         alias rm
+        long_help #"""
+Remove native package declarations from `[packages]` in `mise.toml`
+
+Removes the named entries from `[packages]` (or from a task's `packages` table with `--task`) and re-resolves the remaining group.
+"""#
         flag --task help="Change just this TOML task" {
             arg <TASK>
         }
         flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg <PACKAGES>… help="Package names to remove" var=#true
+        arg <PACKAGES>… help="Package names to remove from `[packages]`" var=#true
+        example "mise packages remove zlib" help="Remove zlib from [packages] in mise.toml"
+        example "mise packages remove --task test sqlite" help="Remove sqlite from the test task's packages"
+        example "mise packages remove --dry-run zlib" help="Preview the removal without modifying mise.toml"
     }
-    cmd upgrade help="Resolve the group again within its declared version requirements" effect=write {
+    cmd upgrade help="Re-resolve and upgrade native packages within their declared version requirements" effect=write {
         long_help #"""
-Resolve the group again within its declared version requirements
+Re-resolve and upgrade native packages within their declared version requirements
 
-A named library and its dependencies share one solution. Other members of the same group can also change. Preview these changes with --dry-run.
+A named library and its dependencies share one solution, so other members of the same group can also change. Preview these changes with `--dry-run`.
 """#
         flag --task help="Change just this TOML task" {
             arg <TASK>
@@ -6830,20 +6964,37 @@ A named library and its dependencies share one solution. Other members of the sa
         flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[PACKAGES]…" help="Require these direct dependencies to be present in the selected group" required=#false var=#true
+        example "mise packages upgrade" help="Re-resolve and upgrade all packages in the project group"
+        example "mise packages upgrade openssl --dry-run" help="Preview upgrading openssl and its group"
+        example "mise packages upgrade --task test" help="Upgrade packages for the test task"
     }
-    cmd ls help="Show the requested and locked libraries in this scope" effect=read {
+    cmd ls help="List requested and locked native libraries in `[packages]`" effect=read {
         alias list
+        long_help #"""
+List requested and locked native libraries in `[packages]`
+
+Shows each package in the selected scope, its locked version (or `unlocked`), and its requirement scope (`[packages]`, `[tasks.<name>.packages]`, or the task's effective requirements).
+"""#
         flag --task help="Include packages visible to this task" {
             arg <TASK>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
+        example "mise packages ls" help="List the project's native packages"
+        example "mise packages ls --task test" help="Include packages declared for the test task"
     }
-    cmd why help="Show where a library was requested and how the group was resolved" effect=read {
+    cmd why help="Explain why a native library is in the resolved package group" effect=read {
+        long_help #"""
+Explain why a native library is in the resolved package group
+
+Shows whether the library is a direct declaration in `[packages]` or a transitive dependency, along with the lockfile that pins it.
+"""#
         flag --task help="Inspect a task's effective requirements" {
             arg <TASK>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="Library to explain"
+        example "mise packages why openssl" help="Show whether openssl is a direct request or a transitive dependency of the group"
+        example "mise packages why --task test sqlite" help="Explain sqlite in the test task's package group"
     }
     example "mise pkg add openssl zlib" help="Install two libraries for this project"
     example "mise pkg add --task test sqlite" help="Make SQLite available to the test task"
@@ -8541,7 +8692,7 @@ https://mise.jdx.dev/agents.html#mise-skill
 `mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
+See https://mise.jdx.dev/dev-tools/skills.html
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd add help="Add skills from a GitHub repository to mise.toml" effect=write {
@@ -8558,7 +8709,7 @@ With `--all`, every skill in a directory of the repository is added instead,
 and entries that are already there are kept. With no directory named, that
 is `skills`, or the whole repository if `skills` holds none.
 
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+See https://mise.jdx.dev/dev-tools/skills.html#adding-skills
 """#
         flag "-g --global" help="Write to the global config file" {
             conflicts "--path" "--env"
@@ -8645,7 +8796,7 @@ The skill's entry in `mise.lock` is dropped the next time `mise lock`
 runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync --prune`, or by the
 `skills.prune` setting.
 
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+See https://mise.jdx.dev/dev-tools/skills.html#removing-skills
 """#
         flag "-g --global" help="Edit the global config file" {
             conflicts "--path" "--env"
@@ -8728,7 +8879,7 @@ new releases and new commits of a branch. `mise upgrade` without a tool
 argument does the same for every skill. Skills that tools ship move with
 their tools.
 
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
+See https://mise.jdx.dev/dev-tools/skills.html#upgrading-declared-skills
 """#
         flag "-g --global" help="Only upgrade the skills of the global config"
         flag "-b --bump" help="Move each `version` to the newest release first, keeping its precision" {
@@ -8752,7 +8903,15 @@ Overrides the `minimum_release_age` setting. Supports absolute dates such as "20
     }
 }
 cmd sponsors help="Show the companies sponsoring mise and the jdx.dev open source tools" effect=read {
+    long_help #"""
+Show the companies sponsoring mise and the jdx.dev open source tools
+
+Prints the list of corporate sponsors supporting mise and links to
+https://jdx.dev/sponsors.html. For individual Patron-tier supporters, see
+`mise patrons`.
+"""#
     flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise sponsors" help="List mise's corporate sponsors"
 }
 cmd sync subcommand_required=#true help="Use tool versions installed by other version managers" effect=read {
     long_help #"""
@@ -10278,11 +10437,11 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges to releases at least 7 days old, and gives each breaking package update a pull request of its own. `--dry-run` lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
-With tool names, `--bump`, `--deps` or another flag that says what to upgrade, all upgrades go into one pull request instead. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
-With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups. A group that fails is reported and the others still run.
+With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups. A group that fails is reported and the others still run.
 
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
 """#
@@ -10295,7 +10454,7 @@ Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tool
         long_help #"""
 With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
 
-Lists each pull request's group, branch, directory, tools and packages.
+Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
 """#
     }
     flag --upgrade-prs-json help="The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it" hide=#true requires=--pr {

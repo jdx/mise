@@ -47,6 +47,6 @@ mise status --json
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [What mise covers in a project](/agents.html#mise-status).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

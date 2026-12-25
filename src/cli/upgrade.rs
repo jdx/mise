@@ -254,12 +254,17 @@ pub(crate) struct Upgrade {
     /// On its own, `--pr` covers the whole project without any config: one pull
     /// request for the tools, one for each package manager with a lockfile, and
     /// one each for GitHub Actions (with arbitre) and Docker images. It moves
-    /// past the configured ranges to releases at least 7 days old, and gives
-    /// each breaking package update a pull request of its own. `--dry-run`
-    /// lists them. Groups in `[upgrade_prs]` in mise.toml take their place.
+    /// past the configured ranges, and gives each breaking package update a
+    /// pull request of its own. Releases have to be 7 days old, or as old as
+    /// `minimum_release_age` says when it is set, except for Go modules, a
+    /// `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run`
+    /// lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take
+    /// their place.
     ///
     /// With tool names, `--bump`, `--deps` or another flag that says what to
-    /// upgrade, all upgrades go into one pull request instead. A later run
+    /// upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all
+    /// upgrades go into one pull request instead, which only works while
+    /// mise.toml has no `[upgrade_prs]` groups. A later run
     /// force-pushes the same branch and rewrites the open pull request instead
     /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once
@@ -275,7 +280,7 @@ pub(crate) struct Upgrade {
     /// With `[upgrade_prs]` in mise.toml, each group there gets a pull request
     /// of its own on its own branch, and the tools and packages to upgrade,
     /// `--bump` and the release age come from the groups; see
-    /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups.
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups.
     /// A group that fails is reported and the others still run.
     ///
     /// Needs a clean working tree and a GitHub token (see
@@ -289,7 +294,7 @@ pub(crate) struct Upgrade {
 
     /// With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
     ///
-    /// Lists each pull request's group, branch, directory, tools and packages.
+    /// Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
     #[usage(long, requires = "pr")]
     json: bool,
 
@@ -312,6 +317,10 @@ pub(crate) struct Upgrade {
     /// an update within it to the other group.
     #[usage(skip)]
     requirement_only: Vec<ToolArg>,
+
+    /// The only `[skills]` an `[upgrade_prs]` group moves, or all without any.
+    #[usage(skip)]
+    skill_names: Vec<String>,
 
     /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
     /// group's `dir`, so that run keeps the group as the parent read it
@@ -372,6 +381,8 @@ pub(super) struct GroupUpgrade {
     pub requirement_only: Vec<ToolArg>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
+    /// The only ones it moves, or all without any.
+    pub skill_names: Vec<String>,
     /// `--jobs` and `--raw` from the command line.
     pub jobs: Option<usize>,
     pub raw: bool,
@@ -554,7 +565,7 @@ impl Upgrade {
         let upgrade = crate::skills::upgrade_bumped(
             config,
             scope,
-            &[],
+            &self.skill_names,
             self.get_before_date()?,
             self.is_dry_run(),
             self.bump,
@@ -633,6 +644,7 @@ impl Upgrade {
             pin: group.pin,
             requirement_only: group.requirement_only,
             skip_skills: !group.skills,
+            skill_names: group.skill_names,
             skip_plugins: true,
             jobs: group.jobs,
             raw: group.raw,

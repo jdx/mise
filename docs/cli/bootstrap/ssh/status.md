@@ -16,10 +16,24 @@ Show the state of the configured authorized keys and ~/.ssh/config Host entries
 - **`--missing`** — Exit with status 1 if any entry differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured SSH entries
+
+```
+mise bootstrap ssh status
+```
+
+Exit with status 1 if any SSH entry differs
+
+```
+mise bootstrap ssh status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation
 
-- [Bootstrap workflow](/bootstrap.html).
+- [SSH keys and agents](/bootstrap/ssh.html).
 - [`mise bootstrap ssh <SUBCOMMAND>`](/cli/bootstrap/ssh.html).
 - [Global flags and argument syntax](/cli/#global-flags).

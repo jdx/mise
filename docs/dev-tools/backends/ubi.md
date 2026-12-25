@@ -1,5 +1,5 @@
 ---
-description: "The ubi backend was removed from mise. Move ubi: tools to the github, gitlab or http backend."
+description: "Migrate removed ubi: tools to the github, gitlab, or http backend using the option mapping and behavior differences."
 ---
 
 # Migrating off the ubi backend <Badge type="danger" text="removed" />
@@ -50,18 +50,18 @@ works.
    mise exec -- <command> --version
    ```
 
-   For a tool you configure by its registry name, run
-   `mise install --force <tool>` instead. Its old installation is in the
-   directory the registry's backend installs to (`installs/gh` for `gh`), and
-   without `--force` mise would keep the version ubi installed there.
-   `--force` replaces only the versions your config selects. Other versions
-   ubi installed in that directory stay there; delete them with
-   `mise prune <tool>`, which keeps the versions a config still uses.
-   Prune can't tell which backend installed a version, so a version that
-   another project selects stays as ubi installed it: run
-   `mise install --force <tool>` in each project that uses the tool, after
-   removing its `ubi:` lock entries. `mise prune --dry-run <tool>` lists what
-   prune would delete.
+   For a tool configured by its registry name (such as `gh`), its old
+   installation lives in the same directory the registry backend uses
+   (`installs/gh`), so replace it with `--force`:
+
+   - Run `mise install --force <tool>` in each project that uses the tool, after
+     removing its `ubi:` lock entries. Without `--force`, mise keeps the version
+     ubi installed there.
+   - `--force` replaces only the versions your active config selects; other
+     versions ubi installed in that directory stay behind.
+   - Preview and remove unused versions with `mise prune --dry-run <tool>` and
+     `mise prune <tool>`. Prune cannot tell which backend installed a version,
+     so it keeps any version another project still selects.
 
 4. If you use a lockfile, run `mise lock` to write entries for the new tool.
    The old installation of a `ubi:owner/repo` tool stays in mise's data

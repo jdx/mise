@@ -21,7 +21,7 @@ mod upgrade;
 /// `mise skills remove` takes it out again.
 ///
 /// With no subcommand, lists the skills (same as `mise skills ls`).
-/// See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
+/// See https://mise.jdx.dev/dev-tools/skills.html
 #[derive(Debug, usage_rs::Args)]
 #[usage(alias = "skill", verbatim_doc_comment)]
 pub(crate) struct Skills {

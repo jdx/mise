@@ -76,6 +76,7 @@ Choose a command family below. Its page lists the available subcommands.
 - [`mise outdated`](/cli/outdated.html) — Show outdated tool versions
 - [`mise lock`](/cli/lock.html) — Create or refresh lockfile versions, checksums, and download URLs
 - [`mise sbom`](/cli/sbom.html) — Print a software bill of materials (SBOM) for the project's tools
+- [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise latest`](/cli/latest.html) — Print the latest version that matches a version request
 - [`mise ls`](/cli/ls.html) — List installed and active tool versions
 - [`mise ls-remote`](/cli/ls-remote.html) — List tool versions available to install
@@ -92,6 +93,8 @@ Choose a command family below. Its page lists the available subcommands.
 - [`mise reshim`](/cli/reshim.html) — Create shims for executables provided by installed tools
 - [`mise tool-stub`](/cli/tool-stub.html) — Run a tool stub file
 - [`mise packslip`](/cli/packslip.html) — Inspect and reset the signers mise has pinned for packslip tools
+- [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
+- [`mise nix`](/cli/nix.html) — [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
 ### Shell and environment
 
@@ -135,6 +138,7 @@ Choose a command family below. Its page lists the available subcommands.
 - [`mise trust`](/cli/trust.html) — Mark a config file as trusted
 - [`mise untrust`](/cli/untrust.html) — Remove explicit trust for a config
 - [`mise doctor`](/cli/doctor.html) — Check your mise setup for problems
+- [`mise status`](/cli/status.html) — Summarize what mise sets up here
 - [`mise cache`](/cli/cache.html) — Manage the mise cache
 - [`mise version`](/cli/version.html) — Show the version of mise
 - [`mise self-update`](/cli/self-update.html) — Update mise itself
@@ -148,18 +152,11 @@ Choose a command family below. Its page lists the available subcommands.
 ### Integrations and community
 
 - [`mise mcp`](/cli/mcp.html) — Run the Model Context Protocol server over stdin/stdout
+- [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
 - [`mise skills`](/cli/skills.html) — Add, remove, list and link agent skills
 - [`mise patrons`](/cli/patrons.html) — Show the individuals supporting mise as Patron-tier members
 - [`mise sponsors`](/cli/sponsors.html) — Show the companies sponsoring mise and the jdx.dev open source tools
 
-### Other commands
-
-- [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
-- [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
-- [`mise nix`](/cli/nix.html) — [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
-- [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
-- [`mise status`](/cli/status.html) — Summarize what mise sets up here
-
 ## Configuration
 
-- [Settings](/cli/configuration.html)
+- [Settings](/configuration/settings.html)

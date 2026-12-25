@@ -78,6 +78,7 @@ export const sidebar: SidebarItem[] = [
       { text: "Shims", link: "/dev-tools/shims" },
       { text: "Tool aliases", link: "/dev-tools/aliases" },
       { text: "Tool stubs", link: "/dev-tools/tool-stubs" },
+      { text: "Agent skills", link: "/dev-tools/skills" },
       { text: "Self-updating tools", link: "/dev-tools/self-updating-tools" },
       {
         text: "Lockfile (mise.lock)",
@@ -180,7 +181,7 @@ export const sidebar: SidebarItem[] = [
         collapsed: true,
         items: [
           {
-            text: "Workspace project graph (experimental)",
+            text: "Workspace project graph",
             link: "/tasks/workspace-graph",
           },
         ],
@@ -377,7 +378,10 @@ export const sidebar: SidebarItem[] = [
             text: "Package manager plugins",
             link: "/package-plugin-development",
           },
-          { text: "Settings plugins", link: "/settings-plugin-development" },
+          {
+            text: "Settings plugins (experimental)",
+            link: "/settings-plugin-development",
+          },
           { text: "Plugin Lua reference", link: "/plugin-lua-modules" },
           { text: "Publishing plugins", link: "/plugin-publishing" },
         ],

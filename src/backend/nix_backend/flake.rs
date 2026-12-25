@@ -725,6 +725,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             "--build-import requires up to eight exact /nix/store/...drv^output selections"
         );
         let grants = shallow::Grants::parse(&allow_shallow_git)?;
+        // Everything below runs for a trusted project only, also the builders
+        // that [runtime::plan_options] gives network access.
         let (project, output) = open_project(&config, &reference, prompt_trust)?;
         let system = system()?;
         let profile = if large_eval {

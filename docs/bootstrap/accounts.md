@@ -98,58 +98,79 @@ subuids = { start = 1000000, count = 2097152 }
 subgids = { start = 1000000, count = 2097152 }
 ```
 
-- The declared range becomes the user's only range in that file. mise removes
-  the user's other lines, because the kernel refuses a container ID map that
-  spans two ranges. When a run declares any range, `useradd` gives the users it
-  creates no default ranges. Once every declared range is in place, mise gives
-  each new non-system user the default range `useradd` would have given for
-  each kind it does not declare. It uses the first free range that fits
-  `SUB_UID_MIN`, `SUB_UID_MAX`, and `SUB_UID_COUNT` (or the `SUB_GID_` keys)
-  from `/etc/login.defs`. So a new user's default cannot take a declared
-  range.
-- A range that overlaps another user's line in the file is reported as
-  `unknown`, and apply fails. Two declared users cannot have overlapping ranges
-  of the same kind.
-- A range that the same run frees can be handed over in that run. mise runs
-  every account command first, so new users exist before old ones are removed.
-  Then it changes ranges in an order that frees each range before giving it
-  away: it removes the owner (an existing user declared `state = "absent"`;
-  `userdel` refuses while that user has processes), or moves the owner to
-  another range first. The plan says `takes over ... which this run releases
-  first`. A user that is already gone frees nothing, so delete its leftover
-  line by hand. Two users that swap ranges stay `unknown`; move one of them to
-  a free range first.
-- Right before giving a user a range, mise refuses if a running process uses an
-  ID in it outside the user's existing ranges, as its own ID, a supplementary
-  group, or through its user namespace's ID map. That catches a container or Podman pause process that
-  its former owner started before moving. Stopping the process does not
-  migrate the container storage the former owner made under that range, so
-  before the run that hands a range on, run `podman system migrate` (or
-  `podman system reset`) as the former owner, or hand the range on in two runs:
-  move the former owner first, migrate it, then declare the range for the new
-  user. mise also refuses if the user's UID changed since the plan, as when
-  someone removed and re-created the account.
-- A new user's default range, which mise gives in place of `useradd` when the
-  run declares any range, follows `useradd`'s rules: only users with a UID
-  between `UID_MIN` and `UID_MAX` get one, and it never takes a range that was
-  held when the run began or that the run declares.
-- mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
-  `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
-  atomically. Two runs of mise never change accounts at the same time, and
-  right before writing mise checks again that no other user holds the range.
-- A line that names the user's UID by number rather than its name counts as the
-  user's, but `usermod` cannot delete it. When such a line would have to go, or
-  the user's `uid` is about to change, the user is reported as `unknown` until
-  you delete the line by hand.
-- `mise bootstrap status` and `mise bootstrap plan` show the user's current
-  ranges next to the declared ones.
-- Podman keeps the ID mapping it started with. After mise changes the range of
-  a user that already had one, the plan and apply say so, even when a later
-  account change fails: run `podman system migrate` as that user, and
-  `podman system reset` if its existing images or containers no longer start.
-  mise runs neither.
+`subuids` and `subgids` work only on Linux; on macOS they fail. `mise bootstrap status`
+and `mise bootstrap plan` show the user's current ranges next to the declared
+ones.
 
-`subuids` and `subgids` work only on Linux; on macOS they fail.
+### Migrating Podman after range changes
+
+Podman keeps the ID mapping it started with. After mise changes the range of a
+user that already had one, the plan and apply warn you, even when a later
+account change fails: run `podman system migrate` as that user, and
+`podman system reset` if its existing images or containers no longer start.
+mise runs neither.
+
+Stopping a former owner's processes does not migrate the container storage it
+created under that range. Before a run that hands a range from one user to
+another, run `podman system migrate` (or `podman system reset`) as the former
+owner, or hand the range over in two runs: move the former owner first, migrate
+it, then declare the range for the new user.
+
+### Range ownership and default allocation
+
+The declared range becomes the user's only range in that file. mise removes the
+user's other lines, because the kernel refuses a container ID map that spans
+two ranges.
+
+When a run declares any range, `useradd` gives newly created users no default
+ranges. Once every declared range is in place, mise assigns each new non-system
+user the default range `useradd` would have given for each kind it does not
+declare, following `useradd`'s rules:
+
+- Only users with a UID between `UID_MIN` and `UID_MAX` get a default range.
+- mise picks the first free range that fits `SUB_UID_MIN`, `SUB_UID_MAX`, and
+  `SUB_UID_COUNT` (or the `SUB_GID_` keys) from `/etc/login.defs`.
+- A default range never takes a range that was held when the run began or that
+  the run declares.
+
+### Overlaps and handing ranges between users
+
+A range that overlaps another user's line in the file is reported as `unknown`,
+and apply fails. Two declared users cannot have overlapping ranges of the same
+kind.
+
+A range that the same run frees can be handed over in that run. mise runs every
+account command first, so new users exist before old ones are removed. Then it
+updates ranges in an order that frees each range before giving it away: it
+removes the former owner (an existing user declared `state = "absent"`;
+`userdel` refuses while that user has processes), or moves the owner to another
+range first. The plan says `takes over ... which this run releases first`.
+
+A user that is already gone frees nothing, so delete its leftover line by hand.
+Two users that swap ranges stay `unknown`; move one of them to a free range
+first.
+
+### Safety checks and file updates
+
+Right before giving a user a range, mise refuses if:
+
+- a running process uses an ID in that range outside the user's existing ranges
+  (as its own ID, a supplementary group, or through its user namespace's ID
+  map), which catches a container or Podman pause process that a former owner
+  started before moving
+- the user's UID changed since the plan, as when someone removed and re-created
+  the account
+
+mise edits `/etc/subuid` and `/etc/subgid` only through
+`usermod --del-subuids`, `--add-subuids`, `--del-subgids`, and `--add-subgids`,
+which lock and rewrite them atomically. Two runs of mise never change accounts
+at the same time, and right before writing mise checks again that no other user
+holds the range.
+
+A line that names the user's UID by number rather than its name counts as the
+user's, but `usermod` cannot delete it. When such a line would have to go, or
+the user's `uid` is about to change, the user is reported as `unknown` until
+you delete the line by hand.
 
 ## How configs combine
 
@@ -280,33 +301,30 @@ owns. The account differs from one that macOS creates for a person:
   accounts. So does a user that would be created or changed with such a group
   as its primary group or in `groups`.
 
-Some fields work differently on macOS:
+### Field differences on macOS
 
-- `uid` and `gid` are required to create a user or group, because `dscl` does
-  not choose IDs, and does not stop two records from sharing one. Pick an ID that no account uses: Apple's own accounts use IDs
-  below 500 and add new ones in macOS updates, and people's accounts start at 501. If the ID is taken, mise reports the resource as `unknown` and does not
-  apply it.
-- mise does not change the `uid` or `gid` of an existing account. A declaration
-  whose ID differs from the account's is reported as `unknown`, and apply fails.
-- `groups` compares and adds direct memberships, the ones a group lists in
-  `GroupMembership`. Memberships that macOS grants to every account, such as
-  `everyone` and `localaccounts`, are neither listed nor compared.
-- If creating an account fails partway, mise deletes the half-written record,
-  any group memberships it gained, and the home directory it just created if
-  that is still empty, so the next run creates it again. Anything it could not
-  undo is named in the error. A new user's home directory is created before its
-  record.
-- Right before it writes, mise checks again that the record is still missing,
-  that no other record has taken its UID or GID, that the primary group still
-  has the planned GID, and that every group in `groups` is in the local
-  directory node, which is the only one it edits. Before updating a user, it
-  checks that the name still has the user's UID, and it adds only the
-  memberships the user lacks at that moment. Two runs of mise never write
-  accounts at the same time.
-- Removing a user also takes it out of every group that lists it. Removing a
-  group fails while it is still a user's primary group.
-- `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, and
-  `subgids` fail on macOS rather than being ignored. `hidden` fails on Linux.
+| Field or action                                                                | Behavior on macOS                                                                                                                                                                      |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uid`, `gid` on create                                                         | Required, because `dscl` does not pick or deduplicate IDs. Apple accounts use IDs below 500 and add new ones in OS updates; human accounts start at 501. A taken ID reports `unknown`. |
+| `uid`, `gid` on update                                                         | Never changed on an existing account. A declaration whose ID differs from the account's reports `unknown`, and apply fails.                                                            |
+| `groups`                                                                       | Compares and adds direct memberships listed in `GroupMembership`. Implicit macOS memberships, such as `everyone` and `localaccounts`, are neither listed nor compared.                 |
+| Removing accounts                                                              | Removing a user removes it from every group that lists it. Removing a group fails while it is still a user's primary group.                                                            |
+| `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, `subgids` | Fail on macOS rather than being ignored. Conversely, `hidden` fails on Linux.                                                                                                          |
+
+### Creation rollback and pre-write checks
+
+A new user's home directory is created before its record. If creating an
+account fails partway, mise deletes the half-written record, any group
+memberships it gained, and the home directory it just created if that is still
+empty, so the next run creates it again. Anything it could not undo is named in
+the error.
+
+Two runs of mise never write accounts at the same time. Right before creating a
+record, mise checks again that it is still missing, that no other record has
+taken its UID or GID, that the primary group still has the planned GID, and
+that every group in `groups` is in the local directory node (the only node mise
+edits). Before updating a user, it checks that the name still has the user's
+UID and adds only the memberships the user lacks at that moment.
 
 ## On Windows
 
