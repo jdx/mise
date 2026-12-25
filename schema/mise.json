@@ -13016,12 +13016,12 @@
           },
           "frontmatter": {
             "type": "object",
-            "description": "keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
+            "description": "keys to set in the YAML frontmatter of the SKILL.md mise links, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
             "additionalProperties": true
           },
           "frontmatter_remove": {
             "type": "array",
-            "description": "keys to remove from the YAML frontmatter of the fetched skill's SKILL.md",
+            "description": "keys to remove from the YAML frontmatter of the SKILL.md mise links",
             "items": {
               "type": "string",
               "minLength": 1
@@ -13061,14 +13061,6 @@
             "patches": {
               "type": "array",
               "maxItems": 0
-            },
-            "frontmatter": {
-              "type": "object",
-              "maxProperties": 0
-            },
-            "frontmatter_remove": {
-              "type": "array",
-              "maxItems": 0
             }
           }
         },
@@ -13082,6 +13074,50 @@
                 }
               }
             }
+          },
+          "frontmatter": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter": {
+                    "type": "object",
+                    "maxProperties": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "frontmatter_remove": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter_remove": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                }
+              }
+            ]
           },
           "patches": {
             "anyOf": [

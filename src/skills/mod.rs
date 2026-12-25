@@ -38,7 +38,8 @@ pub struct Skill {
     pub version: String,
     pub path: PathBuf,
     /// Declared with a `path:` or `node_modules:` source, so `path` is wherever
-    /// that leads and not under one of [`link_roots`].
+    /// that leads and not under one of [`link_roots`], unless it is a copy with
+    /// other frontmatter.
     #[serde(skip)]
     pub local: bool,
     /// The directories `[skills]` limits the skill to, under the same root as
@@ -105,6 +106,9 @@ pub struct DeclaredSkills {
 pub struct UnknownSkills {
     /// The directory of a skill, or one that holds several.
     pub path: PathBuf,
+    /// Whether mise links copies, which it keeps in `<digest>/<name>` where the
+    /// skill itself would be.
+    pub copied: bool,
     /// The name of the one skill at `path`, or `None` where that holds several,
     /// each in the directory of its name.
     pub name: Option<String>,
@@ -117,7 +121,14 @@ pub struct UnknownSkills {
 impl UnknownSkills {
     /// Whether the link called `name`, made to `target`, may be to one of these.
     fn may_hold(&self, name: &str, target: &str) -> bool {
-        let target = Path::new(target);
+        let mut target = Path::new(target);
+        if self.copied {
+            let copies = target.parent().and_then(Path::parent);
+            let Some(copies) = copies.filter(|_| target.ends_with(name)) else {
+                return false;
+            };
+            target = copies;
+        }
         let would_link = match &self.name {
             Some(own) => own == name && target == self.path,
             None => target == self.path.join(name),
@@ -183,7 +194,7 @@ struct SyncState {
     #[serde(default)]
     links: BTreeMap<String, String>,
     /// The names in `links` made for a [local](Skill::local) skill, whose
-    /// targets are outside [`link_roots`].
+    /// targets may be outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
     /// When the last sync that wanted each of `links`, or had a reason to keep it,
@@ -1615,6 +1626,7 @@ mod tests {
         let tools = [skill("web", &shipped, false)];
         let held = |outranked: &[&str]| UnknownSkills {
             path: unknown.clone(),
+            copied: false,
             name: None,
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
@@ -1690,6 +1702,7 @@ mod tests {
     fn only_what_an_unavailable_entry_would_link_may_be_there() {
         let at = |name: Option<&str>| UnknownSkills {
             path: PathBuf::from("/p/node_modules/kit"),
+            copied: false,
             name: name.map(str::to_string),
             dirs: vec![],
             outranked: BTreeSet::new(),
@@ -1702,6 +1715,17 @@ mod tests {
         assert!(one.may_hold("web", "/p/node_modules/kit"));
         assert!(!one.may_hold("other", "/p/node_modules/kit"));
         assert!(!one.may_hold("web", "/p/node_modules/kit/web"));
+        // a copy is in a directory of its own there
+        let copied = |at: UnknownSkills| UnknownSkills { copied: true, ..at };
+        let several = copied(several);
+        assert!(several.may_hold("web", "/p/node_modules/kit/web/1f/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!several.may_hold("other", "/p/node_modules/kit/web/1f/web"));
+        let one = copied(one);
+        assert!(one.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit/1f/other"));
     }
 
     #[test]
@@ -1869,6 +1893,7 @@ mod tests {
         // It cannot tell what install 1 ships, nor what is at `gone`.
         let unknown = [UnknownSkills {
             path: linked[2].path.clone(),
+            copied: false,
             name: Some("gone".into()),
             dirs: vec![],
             outranked: Default::default(),

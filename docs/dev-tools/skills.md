@@ -638,6 +638,9 @@ As with patches, `mise install` changes a copy of the fetched skill, and
 frontmatter, or has frontmatter that is not valid YAML, such as an unquoted
 value containing `:`. Patch such a skill instead.
 
+The skills of an [npm package](#node-modules-changes) take frontmatter changes
+too, applied by `mise skills sync`.
+
 A key you set or remove stays that way when upstream rewrites it, so your value
 can fall out of date with the skill it describes. When `mise skills upgrade`,
 `mise upgrade` or `mise lock` moves such a skill, mise compares upstream's
@@ -738,8 +741,8 @@ How mise resolves and tracks `node_modules:` skills:
 - Your package manager installs the package and pins its version. mise fetches
   nothing, writes nothing to `mise.lock`, and leaves it alone during
   `mise outdated` and `mise skills upgrade`.
-- `ref`, `version`, `exclude`, `patches`, and `frontmatter` are not supported on
-  `node_modules:` entries.
+- `ref`, `version`, `exclude`, and `patches` are not supported on
+  `node_modules:` entries. [`frontmatter`](#node-modules-changes) is.
 
 `mise install` can run before dependencies are installed: it continues without
 the skill. Once your dependencies are in place, link the skills:
@@ -768,6 +771,32 @@ removes a skill. While the package is not installed or cannot be read, sync
 keeps its existing links even with `--prune`, and no tool's skill takes their
 names. That protection applies only in the directories the entry still links
 into: `--prune` removes links in a directory that `dirs` no longer names.
+
+#### Changing their frontmatter {#node-modules-changes}
+
+[`frontmatter` and `frontmatter_remove`](#skill-frontmatter) work on a
+`node_modules:` entry, for instance to narrow when an agent uses the skill:
+
+```toml
+[skills.foo]
+source = "node_modules:@acme/foo"
+frontmatter.description = "Use when running foo or changing its config."
+```
+
+mise leaves `node_modules` alone. `mise skills sync` copies the skill into mise's
+data directory, changes the copy, and links that. Entries without these keys keep
+the direct link.
+
+- The copy does not follow the package by itself. Run `mise skills sync` after
+  upgrading the package, or from the `prepare` script above, to link a copy of
+  the new version.
+- The copy holds the skill's directory only, without any `node_modules` in it. A
+  script in the skill that reads other files of the package through a relative
+  path does not find them there.
+- mise does not tell you when a new version of the package changes a key you
+  override, as it does for a skill it upgrades itself.
+- A skill whose frontmatter is missing or is not valid YAML is reported and not
+  linked. `mise install` still succeeds.
 
 ### Locking declared skills {#locking-declared-skills}
 

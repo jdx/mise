@@ -82,7 +82,9 @@ impl Origin {
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
 /// encoded as one directory. A skill with `exclude`, `patches` or `frontmatter`
 /// changes is kept as it is linked in
-/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
+/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too, and one of an npm
+/// package with `frontmatter` changes in
+/// `node_modules/<package>/<path>/<digest>/<name>`.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -285,7 +287,7 @@ impl Declaration {
             None => self.packaged_dir()?,
         };
         match local_problem(&dir) {
-            None => Ok(dir),
+            None => self.package_as_linked(dir),
             Some(problem) => Err(problem),
         }
     }
@@ -1078,22 +1080,22 @@ fn tree_digest(dir: &Path) -> Result<String> {
 
 /// [`tree_digest`] of the files whose names `skip` does not accept.
 fn tree_digest_without(dir: &Path, skip: fn(&str) -> bool) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
     let mut files = vec![];
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            let name = entry
-                .path()
-                .strip_prefix(dir)?
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .join("/");
+            let name = slashed(entry.path().strip_prefix(dir)?);
             if !skip(&name) {
                 files.push((name, entry.into_path()));
             }
         }
     }
+    digest_files(files)
+}
+
+/// A digest of `files`, each the name to record and where its contents are.
+fn digest_files(mut files: Vec<(String, PathBuf)>) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
     // by the names as recorded, which are the same on every platform
     files.sort();
     for (name, path) in files {
@@ -1340,9 +1342,11 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                         }
                         let name =
                             (!declaration.is_package_group()).then(|| declaration.name.clone());
+                        let copied = declaration.decl.changes_files();
                         let paths = declaration.package_paths().into_iter();
                         skills.unknown.extend(paths.map(|path| UnknownSkills {
                             path,
+                            copied,
                             name: name.clone(),
                             dirs: dirs.clone(),
                             outranked: outranked.clone(),
@@ -3706,14 +3710,18 @@ fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<()> {
         if exclude.is_excluded(&name) {
             continue;
         }
-        let dest = to.join(rel);
-        if let Some(parent) = dest.parent() {
-            file::create_dir_all(parent)?;
-        }
-        file::copy(entry.path(), &dest)?;
-        make_writable(&dest)?;
+        copy_file(entry.path(), &to.join(rel))?;
     }
     Ok(())
+}
+
+/// Copy one file of a skill, making its directory, so that it can be written.
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        file::create_dir_all(parent)?;
+    }
+    file::copy(from, to)?;
+    make_writable(to)
 }
 
 #[cfg(unix)]
