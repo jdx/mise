@@ -458,6 +458,7 @@ export const anchorRedirects = {
     "/daemons/sharing.html#environment-and-lifecycle",
   "/daemons.html#environment-and-tool-versions":
     "/daemons/presets.html#connection-variables-and-tool-versions",
+  "/daemons.html#environment-profiles": "/daemons.html#manage-running-daemons",
   "/daemons.html#example-cockroachdb-spicedb-and-nats":
     "/daemons/presets.html#example-cockroachdb-spicedb-and-nats",
   "/daemons.html#git-worktrees":
@@ -866,12 +867,57 @@ export const anchorRedirects = {
     "/dev-tools/mise-oci.html#what-goes-into-the-image",
   "/dev-tools/mise-oci.html#see-also": "/cli/oci/build.html",
   "/dev-tools/mise-oci.html#settings": "/dev-tools/mise-oci.html#precedence",
+  "/dev-tools/packslip-resources.html#adding-skills":
+    "/dev-tools/skills.html#adding-skills",
+  "/dev-tools/packslip-resources.html#auto-sync-monorepo":
+    "/dev-tools/skills.html#auto-sync-monorepo",
+  "/dev-tools/packslip-resources.html#choose-a-skill-directory":
+    "/dev-tools/skills.html#choose-a-skill-directory",
+  "/dev-tools/packslip-resources.html#choose-whether-to-fetch-or-generate-skills":
+    "/dev-tools/skills.html#choose-whether-to-fetch-or-generate-skills",
+  "/dev-tools/packslip-resources.html#declared-skills":
+    "/dev-tools/skills.html#declared-skills",
+  "/dev-tools/packslip-resources.html#enterprise-skills":
+    "/dev-tools/skills.html#enterprise-skills",
+  "/dev-tools/packslip-resources.html#excluding-skill-files":
+    "/dev-tools/skills.html#excluding-skill-files",
   "/dev-tools/packslip-resources.html#follow-the-active-version":
     "/dev-tools/packslip-resources.html#manual-setup-without-shell-activation",
   "/dev-tools/packslip-resources.html#generation-and-caching":
     "/dev-tools/packslip-resources.html#resource-selection-and-command-execution",
+  "/dev-tools/packslip-resources.html#git-skills":
+    "/dev-tools/skills.html#git-skills",
+  "/dev-tools/packslip-resources.html#keep-project-links-up-to-date":
+    "/dev-tools/skills.html#keep-project-links-up-to-date",
+  "/dev-tools/packslip-resources.html#leave-out-a-tools-skills":
+    "/dev-tools/skills.html#leave-out-a-tools-skills",
+  "/dev-tools/packslip-resources.html#link-a-skill-into-only-some-directories":
+    "/dev-tools/skills.html#link-a-skill-into-only-some-directories",
+  "/dev-tools/packslip-resources.html#link-into-several-directories":
+    "/dev-tools/skills.html#link-into-several-directories",
+  "/dev-tools/packslip-resources.html#local-skills":
+    "/dev-tools/skills.html#local-skills",
+  "/dev-tools/packslip-resources.html#locking-declared-skills":
+    "/dev-tools/skills.html#locking-declared-skills",
+  "/dev-tools/packslip-resources.html#node-modules-skills":
+    "/dev-tools/skills.html#node-modules-skills",
+  "/dev-tools/packslip-resources.html#patching-skills":
+    "/dev-tools/skills.html#patching-skills",
+  "/dev-tools/packslip-resources.html#removing-skills":
+    "/dev-tools/skills.html#removing-skills",
+  "/dev-tools/packslip-resources.html#skill-frontmatter":
+    "/dev-tools/skills.html#skill-frontmatter",
+  "/dev-tools/packslip-resources.html#skill-groups":
+    "/dev-tools/skills.html#skill-groups",
+  "/dev-tools/packslip-resources.html#skill-releases":
+    "/dev-tools/skills.html#skill-releases",
+  "/dev-tools/packslip-resources.html#skills": "/dev-tools/skills.html",
   "/dev-tools/packslip-resources.html#source-selection":
     "/dev-tools/packslip-resources.html#resource-selection-and-command-execution",
+  "/dev-tools/packslip-resources.html#upgrading-declared-skills":
+    "/dev-tools/skills.html#upgrading-declared-skills",
+  "/dev-tools/packslip-resources.html#when-a-declared-skill-is-not-installed":
+    "/dev-tools/skills.html#when-a-declared-skill-is-not-installed",
   "/dev-tools/packslip-verification.html#inspect-the-tool-and-accepted-signers":
     "/dev-tools/backends/packslip.html#troubleshooting",
   "/dev-tools/packslip-verification.html#interpreting-policy-failures":

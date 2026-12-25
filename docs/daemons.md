@@ -168,9 +168,9 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 
 ## Daemon templates {#daemon-templates}
 
-Define a daemon template when several daemons share keys. Each daemon names its
-template with `extends` and sets only what differs. A template is not a daemon:
-declaring one starts nothing.
+Define a daemon template under `[daemon_templates.<name>]` when several daemons
+share keys. Each daemon names its template with `extends` and overrides only
+what differs. A template is not a daemon and starts nothing on its own:
 
 ```toml
 [daemon_templates.registry]
@@ -192,20 +192,16 @@ port = { auto = true, base = 5532 }
 env = { POSTGRES_DB = "reporting" }
 ```
 
-A template takes the same keys as a daemon, except `extends`, `project`,
-`provider`, and `resource`. A key set on the daemon replaces the template's,
-including lists such as `init` and `runtime_args`. `env`, `ports`, and `options`
-are merged by key, so `reporting` above gets both variables. Relative paths in a
-template resolve against the project of the daemon that extends it.
+A template accepts the same keys as a daemon except `extends`, `project`,
+`provider`, and `resource`. A key set on the daemon replaces the template's
+(including lists such as `init` and `runtime_args`), while `env`, `ports`, and
+`options` merge by key. Container `init` commands can use the
+[container variables](/daemons/containers.html#variables).
 
 A daemon can extend a template from its own project, a parent directory, or
-global config, so a template in `~/.config/mise/config.toml` serves every
-repository on your machine. Teammates and CI need the same definition, so keep
-templates a project depends on in the repository. When several files define one
-name, the highest-precedence file wins.
-
-[`init` in a container daemon](/daemons/containers.html#variables) can use the
-container's image, name, runtime, and ports, as readiness checks do.
+global config; when several files define one name, the highest-precedence file
+wins. See [Reuse a declaration across projects](/daemons/sharing.html#reuse-a-declaration-across-projects)
+for global templates, path resolution, and port spacing across repositories.
 
 ## Daemon keys
 
@@ -445,13 +441,9 @@ Other flags pass through to pitchfork.
 
 `logs` and `tui` need a running supervisor and fail otherwise; start a daemon
 first. A change to a daemon's declaration takes effect on its next start or
-restart.
-
-### Environment profiles
-
-Only one [`MISE_ENV`](/configuration/environments.html) profile can run a
-project's daemons at a time. Before you switch profiles, stop the project's
-daemons and leave its shell sessions.
+restart. Only one [`MISE_ENV`](/configuration/environments.html) profile can run
+a project's daemons at a time; stop the project's daemons and leave its shell
+sessions before switching profiles.
 
 ## Start and stop with your shell {#automatic-start-and-stop}
 
@@ -586,6 +578,8 @@ run on Windows. Start and stop with your shell needs Bash, Zsh, or Fish.
   services, one URL per worktree, and a supervisor that starts at login.
 - [Service presets](/daemons/presets.html): PostgreSQL, Redis, CockroachDB,
   NATS, and SpiceDB, and their options.
+- [Container daemons](/daemons/containers.html): run container images with
+  Docker, Podman, or wslc alongside project daemons.
 - [Ports, URLs, and worktrees](/daemons/worktrees.html): run the same daemons
   in several Git worktrees at once.
 - [Share daemons across projects](/daemons/sharing.html): start another

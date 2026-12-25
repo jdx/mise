@@ -235,7 +235,7 @@ impl<'a> Remote<'a> {
             return Err(FormatMismatch {
                 url: self.url.clone(),
                 message: format!(
-                    "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
+                    "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#git-object-format",
                     self.url
                 ),
             }

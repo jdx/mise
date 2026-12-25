@@ -41,7 +41,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [npm](https://mise.jdx.dev/dev-tools/backends/npm.md): Install npm command-line packages, each in its own directory, with the embedded aube installer.
 - [packslip](https://mise.jdx.dev/dev-tools/backends/packslip.md): Install tools from signed packslip releases, with publisher verification, checksum checks, and version-matched completions and skills.
 - [Verification and policy](https://mise.jdx.dev/dev-tools/packslip-verification.md): Understand how mise finds packslip releases, verifies their publishers, enforces trust policies, and picks a build for your platform.
-- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use the man pages, shell completions, and agent skills a packslip release declares, matched to the tool version active in each project.
+- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use man pages, shell completions, and agent skills from packslip releases, plus declare completions for tools from other backends.
 - [pypi](https://mise.jdx.dev/dev-tools/backends/pypi.md): Install Python command-line applications from PyPI or Git into isolated environments.
 - [s3](https://mise.jdx.dev/dev-tools/backends/s3.md): Install tools from Amazon S3 or S3-compatible storage such as MinIO, using your AWS credentials.
 - [spinel (experimental)](https://mise.jdx.dev/dev-tools/backends/spinel.md): Compile a Ruby command-line tool from GitHub into a native executable with Spinel.
@@ -50,6 +50,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Shims](https://mise.jdx.dev/dev-tools/shims.md): Choose between shell activation, shims and mise exec, and run the right tool version from editors and scripts.
 - [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.md): Use [tool_alias] to point a tool name at a different backend or give a version request a stable name.
 - [Tool stubs](https://mise.jdx.dev/dev-tools/tool-stubs.md): Commit an executable file that names one tool and version, so ./bin/tool installs and runs it through mise.
+- [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
 - [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
 - [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
 - [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.

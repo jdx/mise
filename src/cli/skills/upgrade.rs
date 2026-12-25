@@ -13,7 +13,7 @@ use crate::skills::SkillsScope;
 /// argument does the same for every skill. Skills that tools ship move with
 /// their tools.
 ///
-/// See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
+/// See https://mise.jdx.dev/dev-tools/skills.html#upgrading-declared-skills
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(super) struct SkillsUpgrade {

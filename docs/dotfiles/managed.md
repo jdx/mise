@@ -277,15 +277,18 @@ on when needed, so no backup is ever overwritten. Apply prints where each one
 went, and `--dry-run` and the confirmation list what would move, with `<time>`
 not yet filled in. `MISE_STATE_DIR` moves the state directory.
 
-The `dotfiles-backups` directory is readable only by you. On the same
-filesystem a backup is the original itself, renamed, so it keeps its
-permissions. From another filesystem it is copied with its modes, owner, times,
-links and extended attributes, and the original is removed only after the copy
-is complete. A Windows copy from another drive takes the backup directory's
-ACL, and macOS does not copy the ACL of a directory. If a backup cannot be
-made, apply stops and keeps the original. That includes replacing a directory
-that holds the state directory. An apply killed during a copy between filesystems can leave the
-original as `<target>.mise-moving-<number>`; rename it back.
+Backup guarantees and edge cases:
+
+- `dotfiles-backups` is readable only by you.
+- On the same filesystem, a backup renames the original so it keeps its
+  permissions. Across filesystems, mise copies modes, owner, times, links, and
+  extended attributes, then removes the original only after the copy finishes
+  (a Windows copy from another drive takes the backup directory's ACL, and macOS
+  does not copy a directory's ACL).
+- If a backup cannot be made, including when replacing a directory that holds
+  the state directory, apply stops and leaves the original untouched.
+- If apply is killed mid-copy across filesystems, the original may remain at
+  `<target>.mise-moving-<number>`; rename it back.
 
 To put one back, first remove the entry from `[dotfiles]` so a later apply does
 not replace it again, then:
@@ -322,8 +325,9 @@ local API tokens, set `create_if_missing = true`:
 The source is not read, and a template is not rendered, while its target
 exists, so deleting the source does not make `apply` or `status` fail. A
 directory at the target is still a [conflict](#conflicts). `create_if_missing`
-takes a file source, so it cannot be combined with a directory source,
-`symlink`, `symlink-each`, `absent`, `track`, or a permissions-only entry.
+requires a file source (`copy`, `template`, or inline `content`); see
+[Modes and keys](/dotfiles/reference.html#modes-and-keys) for allowed key
+combinations.
 
 If an application rewrites the file and you only own some of its keys, a
 [`merge`](/dotfiles/edits.html#merge) entry fits better: it sets the keys you
@@ -442,13 +446,10 @@ sets others:
 ```
 
 `content` takes the place of `source` and `mode`. It can be combined with
-`permissions` and [`create_if_missing`](#create-if-missing), but not with
-`source`, `mode`, `exclude`, `manifest`, `encrypt = true`, `remove_empty`,
-`dot_prefix`, `relative = true`, target `variants`, the track-only keys
-`include` and `allow_plaintext`, or the edit options `block`, `line`,
-`template`, and `comment`. The
-[modes and keys table](/dotfiles/reference.html#modes-and-keys) compares all
-entry kinds.
+`permissions`, [`create_if_missing`](#create-if-missing), `enabled`, `depends`,
+and selector-only `variants`; see
+[Modes and keys](/dotfiles/reference.html#modes-and-keys) for the full
+compatibility table.
 
 ## Files stored in fnox {#fnox}
 
@@ -560,10 +561,10 @@ target, and `mise dot unapply` never removes one.
 A mode that denies even the owner read access, such as `0200`, makes mise
 check only the target's permissions, because it cannot read the content back.
 
-`permissions` cannot be combined with `symlink` or `symlink-each`, which have
-no permissions of their own, with `track`, whose history records the file's
-mode itself, or with a directory source. A permissions-only target cannot
-contain wildcards. On Windows, `permissions` is ignored with a warning.
+`permissions` applies only to file entries (`copy`, `template`, inline `content`,
+`fnox`, or permissions-only without wildcards), not symlinks, directory sources,
+or `track`; see [Modes and keys](/dotfiles/reference.html#modes-and-keys). On
+Windows, `permissions` is ignored with a warning.
 
 ## Remove files {#absent}
 
@@ -589,14 +590,15 @@ remove it yourself. The one exception is a parent directory that mise created
 when an earlier entry wrote this target: once the file is gone and the
 directory is empty, it goes too, as [for templates](#remove-empty).
 
-An `absent` entry takes no `source`, `content`, `exclude`, `manifest`,
-`permissions`, `encrypt = true`, `remove_empty`, `create_if_missing`,
-`relative = true`, `dot_prefix`, or block and line edit keys; mise warns and
-ignores an entry that sets one. No other entry can place a file beneath an
-`absent` target, and an edit entry cannot change the file it removes. The
-target names exactly one path, so it cannot contain `*`, `?`, or `[`. To
-remove a file whose name contains those characters, declare
-`state = "absent"` under
+An `absent` entry accepts `enabled`, `depends`, and `variants`, plus `autosave`
+(no effect) and explicit `false` values for `encrypt`, `relative`, and
+`main_checkout` (see [Modes and keys](/dotfiles/reference.html#modes-and-keys)).
+mise warns and ignores an entry that sets another entry or edit key; an unknown
+key (such as a misspelled `enable = false`) warns and ignores only that key,
+leaving the entry active. No other entry can place a file beneath an `absent`
+target, and an edit entry cannot change the file it removes. The target names
+one path and cannot contain `*`, `?`, or `[`; to remove a file whose name
+contains those characters, declare `state = "absent"` under
 [`[bootstrap.files]`](/bootstrap/files.html#removing-resources).
 
 When the removed path is [tracked](/dotfiles/history.html), the removal is
@@ -906,13 +908,15 @@ mise recorded about earlier applies to decide what each entry owns:
 | `absent`                                | Nothing. mise does not recreate the file it removed.                                         |
 | Block and line edits                    | Blocks with their markers. A plain line has no marker and needs `--force`. Merged keys stay. |
 
-When a `symlink-each` or `copy` directory entry removes its files, the
-directories under its target that mise created go too, once they are empty.
-A directory you made there stays, even when it is empty. A target that an
-older mise deployed is tracked from the first `mise dot apply` after the
-upgrade that applies an entry at that target, even one with nothing to change.
-Until then, any directory a removal empties goes, and from then on a directory
-that already held something mise deployed counts as mise's.
+When a `symlink-each` or `copy` directory entry removes its files, empty
+subdirectories under its target that mise created go too, while directories you
+made stay. For a target deployed by an older mise, directory tracking begins on
+the first `mise dot apply` that applies an entry at that target (even with
+nothing to change): until then, any directory a removal empties goes; once
+tracked, directories already holding `symlink-each` links or group-recorded
+files count as mise's, whereas pre-existing directories of an ordinary `copy`
+directory entry outside a group stay unowned and are left behind on unapply (see
+[Groups](/dotfiles/groups.html) for group directory cleanup).
 
 When a `symlink`, `copy`, `template`, or inline `content` target is removed,
 the parent directories that mise created for it go too, once they are empty.
@@ -943,14 +947,15 @@ file or keep [one block](/bootstrap/files.html#blocks) of it. A `[dotfiles]`
 block or line edit has no such retry, so on a root-owned file it still requires
 running mise as root.
 
-When mise runs as root, it follows a symlinked parent directory of a target
-only inside a directory that root owns and no other user can write, as
-[`[bootstrap.files]`](/bootstrap/files.html) does. Any other symlinked parent
-is refused, because the user who controls it could redirect root's write,
-edit, or removal to a file of their choosing. `mise dot status` and apply
-report the symlink such a target crosses, and apply and unapply fail for that
-entry. Declare the resolved path instead. As any other user, mise follows
-symlinked parents like any other path, so `~/.config` can still be a link.
+When mise runs as root, it refuses to follow a symlinked parent directory of a
+target unless that parent sits inside a directory owned by root and writable
+only by root (matching [`[bootstrap.files]`](/bootstrap/files.html)), preventing
+another user from redirecting a root write, edit, or removal:
+
+- `mise dot status` and `apply` report the symlink such a target crosses, and
+  `apply` and `unapply` fail for that entry. Declare the resolved path instead.
+- As any non-root user, mise follows symlinked parents normally, so `~/.config`
+  can still be a link.
 
 ## Manage the mise config itself {#self-managing-mise-config}
 
@@ -974,27 +979,28 @@ apply it.
 
 ## Windows {#windows}
 
-A `symlink` entry for a file creates a symbolic link when Windows allows it,
-which it does without elevation once Developer Mode is on, and copies the file
-otherwise. A directory link is a junction. `symlink-each` copies each file,
-and a copy does not follow its source. Once the source changes, the copy is a
-regular file where a link belongs, and `mise dot apply` refuses to overwrite
-it without `--force`, as it does any file in the way of a link: you or an
-application may have edited the copy. Refresh the copies of one entry with
-`mise dot apply --force <target>` (the old copies are [kept](#backups)), use
-`mode = "copy"` for files that apply should always overwrite, or turn on
-`dotfiles.windows_symlinks` (below) so the targets follow the source. `mise dot status` accepts either form on disk.
-`relative` and `permissions` are ignored on Windows.
+By default on Windows, symlinks work as follows (`relative` and `permissions`
+are ignored, and `mise dot status` accepts either links or fallback copies):
 
-Set [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
-to `true` to get real file links from both modes. `symlink-each` then links
-each file, and a file that cannot be linked fails the apply instead of
-becoming a copy, so Developer Mode or an elevated shell is required. Files
-earlier applies copied are regular files in the way, so replacing them with
-links needs `--force`. Turning the setting off again changes only what new
-files get: links already in place stay links, and `mise dot unapply` of a
-`symlink-each` entry that holds links needs `--force` unless the setting is
-on.
+- `symlink` creates a symbolic link for a file when Windows allows it (without
+  elevation once Developer Mode is on) and falls back to copying otherwise; a
+  directory link is a junction.
+- `symlink-each` copies each file. Because a copy does not follow its source, a
+  later source edit turns it into a regular file where a link belongs, so
+  `mise dot apply` refuses to overwrite it without `--force` (keeping the old
+  copy in [backups](#backups)). Refresh one entry with
+  `mise dot apply --force <target>`, use `mode = "copy"` to always overwrite, or
+  enable `dotfiles.windows_symlinks`.
+
+To require real file links for both `symlink` and `symlink-each`, set
+[`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
+to `true` (requires Developer Mode or an elevated shell):
+
+- Files that cannot be linked fail `apply` instead of falling back to copies.
+- Replacing earlier fallback copies with links requires `--force`.
+- Turning the setting off later affects only new files: existing links stay
+  links, and `mise dot unapply` on a `symlink-each` entry containing links
+  requires `--force` unless the setting is on.
 
 `~` is the user profile (`C:\Users\<user>`) on Windows, even from an MSYS2 or
 Cygwin shell whose home is elsewhere. To deploy and track the dotfiles in that

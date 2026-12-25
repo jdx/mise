@@ -74,7 +74,7 @@ The top level can contain:
 | `[package-pins]`                       | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend      |
 | `[package-pin-conflicts]`              | Conflicting [source repositories](#npm-package-provenance) recorded when a package's entries pin different repositories, keyed by backend |
 | `[[tools.<name>]]`                     | One locked version of a tool                                                                                                              |
-| `[[skills.<name>]]`                    | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                        |
+| `[[skills.<name>]]`                    | The commit and content a [declared skill](/dev-tools/skills.html#locking-declared-skills) is locked to                                    |
 | `[[bootstrap-plugins.<name>]]`         | The commit a [bootstrap plugin](#bootstrap-plugins) is locked to                                                                          |
 
 A `[conda-packages]` key is the package's file name without its extension, then
@@ -310,7 +310,7 @@ nothing.
 ## Declared skills {#declared-skills}
 
 Each `[[skills.<name>]]` entry pins one
-[declared skill](/dev-tools/packslip-resources.html#locking-declared-skills):
+[declared skill](/dev-tools/skills.html#locking-declared-skills):
 
 | Field      | Meaning                                                      |
 | ---------- | ------------------------------------------------------------ |

@@ -12551,7 +12551,7 @@ https://mise.jdx.dev/agents.html#mise\-skill
 `mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
+See https://mise.jdx.dev/dev\-tools/skills.html
 .PP
 \fBUsage:\fR mise skills [OPTIONS] [COMMAND]
 .PP
@@ -12573,7 +12573,7 @@ With `\-\-all`, every skill in a directory of the repository is added instead,
 and entries that are already there are kept. With no directory named, that
 is `skills`, or the whole repository if `skills` holds none.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#adding\-skills
 .PP
 \fBUsage:\fR mise skills add [OPTIONS] <SOURCE> [<PATH>] ...
 .PP
@@ -12695,7 +12695,7 @@ The skill's entry in `mise.lock` is dropped the next time `mise lock`
 runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync \-\-prune`, or by the
 `skills.prune` setting.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#removing\-skills
 .PP
 \fBUsage:\fR mise skills remove [OPTIONS] <NAME> ...
 .PP
@@ -12818,7 +12818,7 @@ new releases and new commits of a branch. `mise upgrade` without a tool
 argument does the same for every skill. Skills that tools ship move with
 their tools.
 
-See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#declared\-skills
+See https://mise.jdx.dev/dev\-tools/skills.html#upgrading\-declared\-skills
 .PP
 \fBUsage:\fR mise skills upgrade [OPTIONS] [<NAME>] ...
 .PP

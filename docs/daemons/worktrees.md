@@ -14,6 +14,13 @@ Daemons are experimental. Enable them with `experimental = true` under
 `[settings]`; see [Requirements](/daemons.html#requirements).
 :::
 
+| Topic                                                                   | Covers                                                                            |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [Namespaces](#namespaces)                                               | Predictable daemon IDs, parent inheritance, and per-worktree suffixes             |
+| [Share one daemon across worktrees](#share-one-daemon-across-worktrees) | Run one heavy service in the main checkout with `main_checkout = true`            |
+| [Ports](#ports)                                                         | Fixed, named, and automatic per-worktree ports, exported variables, and conflicts |
+| [Stable URLs per worktree](#stable-urls-per-worktree)                   | Pitchfork HTTPS proxy hostnames, labels, on-demand startup, and idle timeouts     |
+
 With `namespace = "shop"` and `port = { auto = true, base = 3000 }`, an `api`
 daemon looks like this in the primary checkout and in a linked worktree:
 
@@ -69,31 +76,28 @@ adopts the new namespace and removes the old IDs from mise's state.
 ### Namespace inheritance
 
 `[daemons_settings]` merges key by key across config files, so setting only
-`namespace_per_worktree` in `mise.local.toml` keeps the `namespace` from
-`mise.toml`. Child projects inherit daemon settings from their parent's config.
-If several projects inherit one namespace, give their daemons different names
-or set a namespace in each project. mise rejects duplicate IDs among the
-projects it loads, but it cannot detect a collision with a project outside that
-hierarchy and its references.
+`namespace_per_worktree` in `mise.local.toml` keeps `namespace` from
+`mise.toml`. Global and system config cannot set `[daemons_settings]`; mise
+ignores it there with a warning.
 
-When a parent config declares the namespace, mise registers that parent
-directory with pitchfork, so every project inheriting the namespace runs under
-it and shares one proxy project name, as in `http://api.shop.localhost`. Each
-daemon still runs from its own project directory. A parent config above the git
-repository is not registered; each project then registers its own directory.
+When child projects inherit a namespace from a parent config:
 
-Entering one such project starts only its own `auto = ["start"]` daemons, not
-those of the other projects in the namespace. mise starts them, so they do not
-start from pitchfork's shell hook alone; activate mise in your shell.
-
-pitchfork 2.39.0 and older cannot move a namespace that is already registered to
-another directory. A project that older mise registered keeps working where it
-is, and mise warns that you need a newer pitchfork before the other projects in
-the namespace can start. While that project's daemons are running, mise leaves
-its registration where it is; stop them and start again to move it.
-
-Global and system config cannot set `[daemons_settings]`; mise ignores the
-table there with a warning.
+- Give each project's daemons distinct names (or set a per-project `namespace`).
+  mise rejects duplicate IDs among loaded projects, but cannot detect collisions
+  with unrelated projects outside that hierarchy and its references.
+- mise registers the parent directory with pitchfork (unless the parent config
+  lives above the git repository, in which case each project registers its own
+  directory), so all inheriting projects share one proxy project name (such as
+  `http://api.shop.localhost`) while each daemon still runs from its own project
+  directory.
+- Entering one project starts only its own `auto = ["start"]` daemons, not the
+  other projects' daemons in that namespace. mise starts them, so activate mise
+  in your shell rather than relying on pitchfork's shell hook alone.
+- pitchfork 2.39.0 and older cannot move an already-registered namespace to
+  another directory. An existing registration keeps working where it is while
+  mise warns that a newer pitchfork is needed before other projects in the
+  namespace can start; after upgrading pitchfork, stop any running daemons in
+  that project and start again to move the registration.
 
 ### Namespaces in Git worktrees
 
@@ -616,16 +620,14 @@ templates but exports no `<NAME>_URL`, and mise warns. `url` needs pitchfork
 
 ### Choose hostname labels
 
-The project label is `[daemons_settings] label` if set, otherwise the
-`namespace` without its worktree suffix, otherwise the primary checkout's
-directory name. A namespace read from a pitchfork file is not used. mise passes
-the project label to pitchfork when it registers the project. If the installed
-pitchfork cannot take a label, set `namespace` explicitly and leave `label`
-unset, or the URLs mise prints do not route.
-
-The worktree label is the linked worktree's directory name. To choose it
-yourself, set `worktree_label` in a pitchfork config file inside that worktree,
-which is where pitchfork reads it:
+- Project label: `[daemons_settings] label` if set, otherwise `namespace`
+  without its worktree suffix, otherwise the primary checkout's directory name
+  (a namespace read from a pitchfork file is not used). mise passes this label
+  to pitchfork on registration; if an older pitchfork cannot take a label, set
+  `namespace` and leave `label` unset so URLs route properly.
+- Worktree label: defaults to the linked worktree's directory name. Override it
+  in a pitchfork config file inside that worktree (`pitchfork.local.toml`,
+  gitignored unless it is a template so each worktree gets its own label):
 
 <!-- schema: skip -->
 
@@ -634,48 +636,35 @@ which is where pitchfork reads it:
 worktree_label = "pr-42"
 ```
 
-mise reads the key from the same place, so the URL it exports and the hostname
-the proxy serves agree.
+- Primary label: the primary checkout has no label of its own unless a pitchfork
+  config file sets `primary_label` (pitchfork 2.39.0 or later), such as
+  `primary_label = "main"` for `https://api.main.shop.localhost` (and
+  `https://main.shop.localhost` with `proxy = "@"`). If a linked worktree
+  already has that name, the worktree keeps it and the primary checkout has no
+  label.
 
-The primary checkout has no label of its own unless a pitchfork config file in
-it sets `primary_label`, which mise reads too (pitchfork 2.39.0 or later). With
-`primary_label = "main"`, its `api` daemon is at
-`https://api.main.shop.localhost` and a `proxy = "@"` daemon is at
-`https://main.shop.localhost`. Both keys can be
-[templates](https://pitchfork.jdx.dev/guides/port-management.html). They get
-pitchfork's template functions, not mise's, so they cannot run commands or read
-files.
+Label resolution details:
 
-mise reads both keys from the checkout root, then from the project's own
-directory when the project is below the root. pitchfork also reads them from
-other projects it has registered in the checkout, which mise cannot see, so in a
-checkout with several projects set them at the root. If a linked worktree already
-has the `primary_label` name, it keeps it and the primary checkout has no label.
-
-Unless `worktree_label` is a template, set it in `pitchfork.local.toml` and
-gitignore it: a tracked file is shared by every checkout, and each worktree
-needs a different label.
-
-If the project sets no `[daemons_settings] namespace` and has no other
-pitchfork file, this file also changes the worktree's namespace from
-`<directory>-<hash>` to its directory name, as step 3 of
-[the namespace order](#namespaces) describes. Stop the worktree's daemons before
-you add it. The same goes for the primary checkout when you add its first
-pitchfork file to set `primary_label`.
-
-Labels are folded to lowercase letters, digits, and `-`. When two daemons,
-worktrees, or projects fold to the same hostname, pitchfork routes none of
-them, so mise exports no URL for them and warns. The daemons still run on their
-ports. If exactly one of the claimants is a daemon this project reaches through
-a `project` reference, its own project registers it, so pitchfork serves that
-one and the local daemons get no URL; the warning names it.
-
-Worktrees of a bare repository have no primary checkout, so each one is
-labeled by its own directory name and has no worktree component: a daemon in
-`shop/main` is `api.main.localhost`, not `api.main.shop.localhost`. Do not put
-`namespace` in a config file these worktrees share, or they all get the same
-hostname, which `worktree_label` cannot separate; mise warns when it sees this.
-Set a namespace per worktree in a gitignored `mise.local.toml` instead:
+- Both `worktree_label` and `primary_label` accept
+  [pitchfork templates](https://pitchfork.jdx.dev/guides/port-management.html)
+  (using pitchfork's template functions, not mise's, so they cannot run commands
+  or read files). mise reads them from the checkout root, then from the
+  project's directory when nested; set them at the checkout root when a checkout
+  holds several projects so mise and pitchfork agree.
+- Adding the first pitchfork file to a checkout that has no
+  `[daemons_settings] namespace` changes its namespace from `<directory>-<hash>`
+  to its directory name (step 3 of [Namespaces](#namespaces)); stop its daemons
+  before adding the file.
+- Labels fold to lowercase letters, digits, and `-`. When two daemons,
+  worktrees, or projects fold to the same hostname, pitchfork routes none of
+  them, mise warns and exports no URL, and the daemons still run on their ports.
+  If exactly one claimant is a `project` reference, its own project registers
+  and serves that hostname while local daemons get no URL.
+- Worktrees of a bare repository have no primary checkout, so each is labeled by
+  its own directory name with no worktree component (`api.main.localhost`, not
+  `api.main.shop.localhost`). Do not put a shared `namespace` in their tracked
+  config or they collide on one hostname (which `worktree_label` cannot
+  separate); set a per-worktree namespace in gitignored `mise.local.toml`:
 
 ```toml
 # mise.local.toml, in one worktree of the bare repository
@@ -686,17 +675,14 @@ namespace = "shop-pr-42"
 ### Register for on-demand startup
 
 Run [`mise daemons register`](/cli/daemons/register.html) in each checkout to
-tell pitchfork about its daemons without starting them. It installs missing
-tools, checks the definitions and their dependencies, and includes daemons
-outside the `default` group and the daemons from other projects they depend on.
-Daemons that are already running keep running; registering does not restart
-them or initialize database data.
+install missing tools, validate definitions and dependencies (including daemons
+outside `default` and referenced projects), and register the project with
+pitchfork without starting or restarting daemons or initializing database data.
 
-With the supervisor running and its proxy enabled, the first request to a
-registered hostname starts that daemon and its dependencies. Listing URLs does
-not register the project. The
-[development stack guide](/daemons/development-stack.html) walks through the
-whole setup.
+Once registered with the proxy enabled, the first request to a daemon's URL
+starts it and its dependencies; see
+[Open it by URL](/daemons/development-stack.html#open-it-by-url) for the
+walkthrough. Listing URLs does not register a project.
 
 ### List URLs
 
@@ -745,10 +731,10 @@ primary checkout prints no stack page, because its stack is the project.
 
 ### Stop idle daemons
 
-Opening a daemon's URL starts it, and its `depends`, if it is not running. By
-default nothing stops it again, because pitchfork's idle shutdown is off. Set
-`proxy_idle_timeout` to have pitchfork stop the daemon after that long without
-proxy traffic:
+By default, proxy-started daemons stay running. Set `proxy_idle_timeout` per
+daemon (or pitchfork's machine-wide `proxy.idle_timeout`, as shown in
+[Open it by URL](/daemons/development-stack.html#open-it-by-url)) to stop idle
+stacks automatically:
 
 ```toml
 [daemons.web]
@@ -762,34 +748,28 @@ preset = "postgres"
 version = "18"
 ```
 
-Visiting `https://web.shop.localhost` then starts `db` and `web`. Thirty
-minutes after the last request, `web` stops, then `db` if nothing else needs
-it, and the next visit starts both again.
-
 | `proxy_idle_timeout`     | Effect                                                                                                                     |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | Not set                  | Uses the timeout of the daemon whose request started this one, otherwise pitchfork's `proxy.idle_timeout` (off unless set) |
 | `"30m"`, `"1h"`, `"90s"` | Stops the daemon after that long without proxy traffic                                                                     |
 | `false` or `"0"`         | Never stops the daemon for inactivity, even as a dependency of a daemon with a timeout or when `proxy.idle_timeout` is set |
 
-To turn on idle shutdown for every proxy-started daemon, set pitchfork's
-`proxy.idle_timeout`, for example with `PITCHFORK_PROXY_IDLE_TIMEOUT=15m` or
-`idle_timeout = "15m"` under `[settings.proxy]` in pitchfork's user config. A
-dependency that is already running keeps the timeout it started with.
+Idle shutdown rules:
 
-Only daemons the proxy started stop this way. A daemon you start with
-`mise daemons start`, the shell hook, or `boot_start`, and its dependencies,
-keep running however long they sit idle. A request counts as activity until
-its response finishes, and an open WebSocket, streaming response, or TLS
-passthrough connection keeps the daemon active, so a browser tab holding a
-hot-reload socket keeps a dev server up. Traffic sent straight to the daemon's
-port does not count, so set `false` on a daemon that clients reach directly.
-
-pitchfork checks for idle daemons every `general.interval`, and it stops a
-daemon only when no running daemon depends on it and no tracked shell session
-needs it, so a daemon can outlive its timeout a little. See pitchfork's
-[idle shutdown](https://pitchfork.jdx.dev/guides/port-management#idle-shutdown)
-rules.
+- Only proxy-started daemons stop this way; daemons started with
+  `mise daemons start`, the shell hook, or `boot_start` (and their dependencies)
+  stay running. A dependency that is already running keeps the timeout it
+  started with.
+- Active responses, WebSockets, streaming responses, and TLS passthrough
+  connections count as activity. Traffic sent directly to a daemon's port does
+  not, so set `proxy_idle_timeout = false` on daemons clients reach directly.
+- pitchfork checks on `general.interval` and stops a daemon only when no running
+  dependent daemon or tracked shell session needs it, so a daemon can outlive
+  its timeout briefly. Set `PITCHFORK_PROXY_IDLE_TIMEOUT` or
+  `[settings.proxy] idle_timeout` in pitchfork's user config for a default across
+  all stacks; see pitchfork's
+  [idle shutdown](https://pitchfork.jdx.dev/guides/port-management#idle-shutdown)
+  rules.
 
 ### Where the scheme and port come from
 
