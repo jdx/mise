@@ -703,7 +703,7 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         .fnox
         .as_ref()
         .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let mut cmd = crate::tool_path::command("fnox", Some(&fnox.dir))
+    let mut cmd = crate::tool_path::command("fnox", &crate::tool_path::live_path(&fnox.dir))
         .ok_or_else(|| eyre::eyre!("fnox is not installed or not on PATH"))?;
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {

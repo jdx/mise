@@ -91,6 +91,22 @@ assert "cat ~/token" "secret-TOKEN"
 assert_succeed "mise dot edit ~/.npmrc"
 assert "cat ~/edited" "edited $HOME/.npmrc"
 
+# in safe mode, which a project can still give tools, those do not choose the
+# fnox that handles secrets
+mkdir -p ~/.config/mise mine
+cat >~/.config/mise/config.toml <<'TOML'
+[dotfiles]
+"~/.global-npmrc" = { mode = "fnox" }
+TOML
+printf '#!/bin/sh\necho from-path\n' >mine/fnox
+chmod +x mine/fnox
+assert_succeed "MISE_SAFE=1 PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
+assert "cat ~/.global-npmrc" "from-path"
+rm ~/.global-npmrc
+assert_succeed "PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
+assert "cat ~/.global-npmrc" "stored by from-tools"
+rm ~/.config/mise/config.toml
+
 # a fnox that is not in [tools] can be on a relative PATH entry, which starts at
 # the directory of the config
 rm ~/token
@@ -117,3 +133,19 @@ TOML
 echo '{{ exec(command="echo hi") }}' >echo.tera
 assert_not_contains "MISE_TRACE=1 mise dot apply --yes 2>&1" "releases-index.json"
 assert "cat ~/echoed" "hi"
+
+# a tool that a bootstrap hook installs is there for the dotfiles after it, also
+# when a template was checked before the hook ran
+cat >mise.toml <<TOML
+[tools]
+"github:acme/hooked" = "1.0.0"
+
+[bootstrap.hooks.pre-dotfiles]
+run = "mise link github:acme/hooked@1.0.0 $PWD/dist/tool"
+
+[dotfiles]
+"~/hooked" = { source = "hooked.tera", mode = "template" }
+TOML
+echo '{{ exec(command="mytool || echo not found") }}' >hooked.tera
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/hooked" "from-tools"

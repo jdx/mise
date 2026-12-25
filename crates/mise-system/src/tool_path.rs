@@ -74,26 +74,35 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
     tera
 }
 
-/// A command for `program` from the installed tools, or else from `PATH`, which
-/// can hold mise's shims. The command gets the tools on its `PATH` too. `dir`
-/// is the directory it will run in, if not the current one: a relative
-/// directory on `PATH` starts there.
-pub fn command(program: &str, dir: Option<&Path>) -> Option<std::process::Command> {
-    let tools = crate::host::installed_tool_paths();
-    let on_path = |path: &[PathBuf]| match dir {
-        Some(dir) => {
-            let path = path.iter().map(|entry| dir.join(entry)).collect::<Vec<_>>();
-            file::which_spawnable_in(program, &path)
-        }
-        None => file::which_spawnable_in(program, path),
+/// A command for `program` from the installed tools, or else from
+/// `fallback`. The command gets the tools on its `PATH` too.
+///
+/// In safe mode the tools are left out. A project can still select those, and
+/// it must not choose what handles the operator's secrets.
+pub fn command(program: &str, fallback: &[PathBuf]) -> Option<std::process::Command> {
+    let tools = if mise_settings::Settings::get().safe {
+        vec![]
+    } else {
+        crate::host::installed_tool_paths()
     };
     let bin = file::which_spawnable_in(program, &tools)
-        .or_else(|| on_path(&env::PATH))
-        .or_else(|| on_path(&env::PATH_NON_PRISTINE))?;
+        .or_else(|| file::which_spawnable_in(program, fallback))?;
     let mut command = std::process::Command::new(bin);
     let live = env::var(&*PATH_KEY).ok();
     command.env(&*PATH_KEY, prepend(&tools, live.as_deref()));
     Some(command)
+}
+
+/// The directories of the current `PATH` for a command that will run in `dir`,
+/// where a relative one starts.
+pub(crate) fn live_path(dir: &Path) -> Vec<PathBuf> {
+    env::var(&*PATH_KEY)
+        .ok()
+        .as_deref()
+        .into_iter()
+        .flat_map(env::split_paths)
+        .map(|entry| dir.join(entry))
+        .collect()
 }
 
 #[cfg(test)]
