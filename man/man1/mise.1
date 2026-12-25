@@ -1503,6 +1503,11 @@ so projects that include the same file share one. A `[tool_alias]` that
 gives a tool another backend has to be the same in all of these directories
 and in the current one, or the audit fails.
 
+`\-\-inactive` also checks every installed version that the current config does
+not ask for, which are the rest of the versions `mise ls` lists. It finds
+what other projects left installed. `mise upgrade \-\-vulnerable \-\-inactive`
+upgrades the affected ones.
+
 `\-\-no\-global` leaves out the tools that only global and system configs or
 `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
 depends on the project alone.
@@ -1511,22 +1516,27 @@ depends on the project alone.
 has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
 `version` and `source`. `source` says what asked for the version: its
-`type`, and the `path` of the file when it is one.
+`type`, and the `path` of the file when it is one. The `type` is `unknown`
+for an installed version that `\-\-inactive` adds.
 
 `\-\-format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 accepts. Each result points at the line of the config file that asks for
 the tool, relative to the root of the git repository. For a tool a config
 gets from a local file in its `include`, that is the line of the included
-file. An advisory for a
-version that no file asks for, such as one named on the command line, has
-no location to report, so it is listed as a notification instead of a
-result. Nothing is printed when a version does not resolve, so a partial
-report cannot close alerts.
+file. An advisory for a version that no file asks for, such as one named on
+the command line or one that `\-\-inactive` adds, has no location to report,
+so it is listed as a notification instead of a result. Nothing is printed
+when a version does not resolve, so a partial report cannot close alerts.
 .PP
 \fBUsage:\fR mise audit [OPTIONS] [<TOOL@VERSION>] ...
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-inactive\fR
+Also check installed versions that the current config does not ask for
+
+With a tool named, checks every installed version of that tool.
 .TP
 \fB\-J, \-\-json\fR
 Output in JSON format, the same as `\-\-format json`
@@ -1573,6 +1583,12 @@ Check only some tools
 .PP
 .RS 4
 mise audit node python
+.RE
+.PP
+Check every installed version, not only those the current config uses
+.PP
+.RS 4
+mise audit \-\-inactive
 .RE
 .PP
 Print the advisories as JSON

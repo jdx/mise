@@ -803,9 +803,10 @@ mise sbom --no-global > mise.cdx.json
 
 It covers the same tools as [`mise audit`](/cli/audit.html), which checks them
 for known vulnerabilities, and takes the same `--monorepo` and `--no-global`
-flags. Without `--no-global` it also lists the tools of your global config. A
-tool whose [`os`](/dev-tools/#tool-options) excludes the machine you run
-it on is left out, with a warning.
+flags. Installed versions that no config asks for are left out; check those with
+`mise audit --inactive`. Without `--no-global` it also lists the tools of your
+global config. A tool whose [`os`](/dev-tools/#tool-options) excludes the
+machine you run it on is left out, with a warning.
 
 Each tool version is one component. The same version from two sources, such as
 two registries set with tool options, is two, and `mise:option:*` properties say
