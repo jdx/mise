@@ -18,7 +18,7 @@ use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{self, Config, Settings, SettingsExt};
 use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
-use crate::toolset::{ResolveOptions, Toolset};
+use crate::toolset::{ResolveOptions, Toolset, install_state};
 
 /// A loaded config file, seen through the narrow interface the system modules use.
 ///
@@ -184,18 +184,27 @@ impl BootstrapConfig for Config {
     }
 }
 
+/// What [`installed_tool_paths`] found, and what it was found for.
+struct FoundTools {
+    config: Weak<Config>,
+    generation: u64,
+    paths: Vec<PathBuf>,
+}
+
 /// The `PATH` directories of the installed tools the loaded config selects, looked up once per
-/// loaded config. A tool that is not installed is left out, and nothing is fetched to find out what
+/// loaded config until a tool is installed. A tool that is not installed is left out, and nothing is fetched to find out what
 /// a selector like `latest` means now.
 fn installed_tool_paths() -> Vec<PathBuf> {
-    static FOUND: Mutex<Option<(Weak<Config>, Vec<PathBuf>)>> = Mutex::new(None);
+    static FOUND: Mutex<Option<FoundTools>> = Mutex::new(None);
     let Some(config) = Config::maybe_get() else {
         return vec![];
     };
-    if let Some((of, paths)) = FOUND.lock().unwrap().as_ref()
-        && of.as_ptr() == Arc::as_ptr(&config)
+    let generation = install_state::generation();
+    if let Some(found) = FOUND.lock().unwrap().as_ref()
+        && found.config.as_ptr() == Arc::as_ptr(&config)
+        && found.generation == generation
     {
-        return paths.clone();
+        return found.paths.clone();
     }
     // the dotfiles modules are synchronous; `block_in_place` needs the multi-threaded runtime
     // that `main` starts
@@ -224,7 +233,11 @@ fn installed_tool_paths() -> Vec<PathBuf> {
             toolset.list_paths(&config).await
         }))
     });
-    *FOUND.lock().unwrap() = Some((Arc::downgrade(&config), paths.clone()));
+    *FOUND.lock().unwrap() = Some(FoundTools {
+        config: Arc::downgrade(&config),
+        generation,
+        paths: paths.clone(),
+    });
     paths
 }
 

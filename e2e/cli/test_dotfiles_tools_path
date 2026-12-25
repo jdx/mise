@@ -22,6 +22,7 @@ chmod +x dist/tool/bin/mytool dist/fnox/bin/fnox
 cat >out.tera <<'TERA'
 path: {{ exec(command="command -v mytool || echo not found") }}
 run: {{ exec(command="mytool || echo not found") }}
+cached: {{ exec(command="mytool || echo not found", cache_key="k") }}
 TERA
 cat >secret.tera <<'TERA'
 {{ secret(name="token") }}
@@ -38,6 +39,8 @@ TOML
 # a tool that is not installed is not on PATH, and nothing tries to install it
 assert_succeed "mise dot apply --yes"
 assert_contains "cat ~/out" "run: not found"
+# output cached now must not be used once the tool is there
+assert_contains "cat ~/out" "cached: not found"
 
 mise link github:acme/mytool@1.0.0 "$PWD/dist/tool"
 installed="$(mise where github:acme/mytool)/bin/mytool"
@@ -47,7 +50,8 @@ for prefix in "" "mise exec -- " "PATH=\"$MISE_DATA_DIR/shims:\$PATH\" "; do
   rm -f ~/out ~/rc
   assert_succeed "${prefix}mise dot apply --yes"
   assert "cat ~/out" "path: $installed
-run: from-tools"
+run: from-tools
+cached: from-tools"
   assert_contains "cat ~/rc" "from-tools"
   assert_contains "${prefix}mise dot status" "2 entries up to date"
 done

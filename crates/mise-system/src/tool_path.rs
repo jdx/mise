@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use mise_util::env::{self, PATH_KEY};
 use mise_util::env_diff::EnvMap;
 use mise_util::file;
-use mise_util::tera::{TeraEngine, get_tera, tera_exec, tera1_exec};
+use mise_util::tera::{TeraEngine, get_tera, tera_exec_scoped, tera1_exec};
 
 /// `tools`, then the directories of `path`, as one `PATH` value. A directory
 /// whose name `PATH` cannot hold is left out.
@@ -26,15 +26,25 @@ fn prepend(tools: &[PathBuf], path: Option<&str>) -> OsString {
 }
 
 /// The environment `exec()` runs with in a dotfile template: the one mise
-/// started with, and the installed tools first on its `PATH`.
-fn exec_env() -> EnvMap {
+/// started with, and `tools` first on its `PATH`.
+fn exec_env(tools: &[PathBuf]) -> EnvMap {
     let mut env = env::PRISTINE_ENV.clone();
-    let path = prepend(
-        &crate::host::installed_tool_paths(),
-        env.get(&*PATH_KEY).map(String::as_str),
-    );
+    let path = prepend(tools, env.get(&*PATH_KEY).map(String::as_str));
     env.insert(PATH_KEY.to_string(), path.to_string_lossy().into_owned());
     env
+}
+
+/// Names the installed tools for the cache of `exec()`, so output cached before
+/// a tool was installed or upgraded is not used after it.
+fn cache_scope(tools: &[PathBuf]) -> String {
+    tools
+        .iter()
+        .map(|dir| {
+            // a directory can be a link, such as `latest`, to the version
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            format!("\0{}", dir.display())
+        })
+        .collect()
 }
 
 /// The template engine for a dotfile, whose `exec()` finds the installed tools.
@@ -49,13 +59,15 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
         TeraEngine::V2(tera) => tera.register_function(
             "exec",
             move |args: tera::Kwargs, state: &tera::State| -> tera::TeraResult<tera::Value> {
-                tera_exec(dir.clone(), exec_env())(args, state)
+                let tools = crate::host::installed_tool_paths();
+                tera_exec_scoped(dir.clone(), exec_env(&tools), cache_scope(&tools))(args, state)
             },
         ),
         TeraEngine::V1(tera) => tera.register_function(
             "exec",
             move |args: &std::collections::HashMap<String, serde_json::Value>| {
-                tera1_exec(dir.clone(), exec_env())(args)
+                // Tera 1's exec() caches nothing
+                tera1_exec(dir.clone(), exec_env(&crate::host::installed_tool_paths()))(args)
             },
         ),
     }

@@ -2452,6 +2452,16 @@ pub fn tera_exec(
     dir: Option<PathBuf>,
     env: EnvMap,
 ) -> impl Fn(Kwargs, &State) -> TeraResult<Value> {
+    tera_exec_scoped(dir, env, String::new())
+}
+
+/// `exec()` whose cached output is used again only under the same `cache_scope`. The cache does
+/// not look at `env`, so the scope names what in it can change the output.
+pub fn tera_exec_scoped(
+    dir: Option<PathBuf>,
+    env: EnvMap,
+    cache_scope: String,
+) -> impl Fn(Kwargs, &State) -> TeraResult<Value> {
     move |args: Kwargs, _: &State| -> TeraResult<Value> {
         if let Some(why) = exec_refused() {
             return Err(tera_err(why));
@@ -2542,7 +2552,8 @@ pub fn tera_exec(
                             .as_ref()
                             .map(|d| d.to_string_lossy().to_string())
                             .unwrap_or_default()
-                            + &command),
+                            + &command
+                            + &cache_scope),
                     )[..8]
                         .to_string();
                     // The output may be a secret, such as a token a credential helper prints.

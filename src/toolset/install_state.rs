@@ -189,6 +189,12 @@ static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 /// before whatever made the reset necessary, so it must not repopulate the memo.
 static RESET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Changes with every reset, which a finished install does too: something remembered about the
+/// installed tools under another value may be out of date.
+pub(crate) fn generation() -> u64 {
+    RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn shared_install_dirs_for_scan() -> Vec<PathBuf> {
     if crate::config::settings::is_loaded() {
         env::shared_install_dirs()
