@@ -21,7 +21,7 @@ APP_ENV = "development"
 
 [tasks.check-env]
 description = "Print the active Node version and APP_ENV"
-run = "node --version && echo APP_ENV=$APP_ENV"
+run = 'node -e "console.log(process.version, process.env.APP_ENV)"'
 ```
 
 Run it with [`mise run`](/cli/run.html):
@@ -31,9 +31,8 @@ mise run check-env
 ```
 
 ```text
-[check-env] $ node --version && echo APP_ENV=$APP_ENV
-v24.x.x
-APP_ENV=development
+[check-env] $ node -e "console.log(process.version, process.env.APP_ENV)"
+v24.x.x development
 ```
 
 mise prints the command it runs, then the command's output. Shell activation is
