@@ -800,7 +800,9 @@ Entries without these keys keep the direct link.
 - mise does not tell you when a new version of the package changes a key you
   override, as it does for a skill it upgrades itself.
 - A skill whose frontmatter is missing or is not valid YAML is reported and not
-  linked. `mise install` still succeeds.
+  linked. `mise install` still succeeds. If an earlier sync linked the skill,
+  agents go on using that link: `mise skills sync` warns about it, and
+  `mise skills sync --prune` removes it.
 
 ### Locking declared skills {#locking-declared-skills}
 

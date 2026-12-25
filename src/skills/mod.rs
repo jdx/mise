@@ -1573,6 +1573,21 @@ fn obstacle_after(path: &Path, links: u8) -> Option<Obstacle> {
     None
 }
 
+/// The link in `dir` that an earlier sync made for a skill of an npm package that
+/// `missing` says cannot be linked now. A sync leaves it, so agents go on using
+/// the skill without the changes its entry asks for, until one prunes. `None`
+/// where a prune keeps it too.
+pub fn left_link(dir: &Path, missing: &MissingSkill, unknown: &[UnknownSkills]) -> Option<PathBuf> {
+    if !missing.from_config || !missing.tool.starts_with("node_modules:") {
+        return None;
+    }
+    let link = dir.join(&missing.name);
+    let state = read_sync_state(dir).ok()?;
+    let target = state.links.get(&missing.name)?;
+    let kept = unknown.iter().any(|at| at.may_hold(&missing.name, target));
+    (!kept && file::is_symlink_or_junction(&link) && points_at(&link, target)).then_some(link)
+}
+
 /// Whether the state beside `link` records it as one mise made. A state that
 /// cannot be read records nothing here; syncing that directory reports it.
 fn is_recorded(link: &Path) -> bool {

@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills, left_link};
 
 /// Link skills where an agent looks for them
 ///
@@ -165,6 +165,18 @@ impl SkillsSync {
                 ),
             };
             left_out |= found.len() < all;
+            if !prune {
+                for link in skills
+                    .missing
+                    .iter()
+                    .filter_map(|missing| left_link(&sync.target.dir, missing, &unknown))
+                {
+                    warn!(
+                        "agents still use {}, which an earlier sync linked; `mise skills sync --prune` removes it",
+                        display_path(link)
+                    );
+                }
+            }
             collected.push((sync.target, found, unknown, skills.unread, start));
         }
         if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
