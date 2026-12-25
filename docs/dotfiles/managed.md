@@ -592,12 +592,14 @@ directory is empty, it goes too, as [for templates](#remove-empty).
 
 An `absent` entry accepts `enabled`, `depends`, and `variants`, plus `autosave`
 (no effect) and explicit `false` values for `encrypt`, `relative`, and
-`main_checkout` (see [Modes and keys](/dotfiles/reference.html#modes-and-keys));
-mise warns and ignores an entry that sets other keys. No other entry can place a
-file beneath an `absent` target, and an edit entry cannot change the file it
-removes. The target names one path and cannot contain `*`, `?`, or `[`; to
-remove a file whose name contains those characters, declare `state = "absent"`
-under [`[bootstrap.files]`](/bootstrap/files.html#removing-resources).
+`main_checkout` (see [Modes and keys](/dotfiles/reference.html#modes-and-keys)).
+mise warns and ignores an entry that sets another entry or edit key; an unknown
+key (such as a misspelled `enable = false`) warns and ignores only that key,
+leaving the entry active. No other entry can place a file beneath an `absent`
+target, and an edit entry cannot change the file it removes. The target names
+one path and cannot contain `*`, `?`, or `[`; to remove a file whose name
+contains those characters, declare `state = "absent"` under
+[`[bootstrap.files]`](/bootstrap/files.html#removing-resources).
 
 When the removed path is [tracked](/dotfiles/history.html), the removal is
 recorded like any other apply, so `mise dot undo` restores the file.
