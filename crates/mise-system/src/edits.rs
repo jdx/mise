@@ -1391,8 +1391,8 @@ pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathB
 }
 
 /// The records of the loaded config files that `picked` accepts. One that
-/// cannot be read is known by its path, which names its entry: it is one of
-/// them when `declared` accepts the merge there.
+/// cannot be read is known by its path, which names its target, id and config
+/// file: it is one of them when `declared` accepts every merge with these.
 fn loaded_records(
     config: &Config,
     declared: impl Fn(&DeclaredMerge) -> bool,
@@ -1404,11 +1404,15 @@ fn loaded_records(
         .flatten()
         .map(|(path, _)| merge_records::config_identity(&path))
         .collect::<HashSet<_>>();
-    let paths = declared_merges(config)
+    let (ours, others): (Vec<_>, Vec<_>) = declared_merges(config).into_iter().partition(declared);
+    let mut paths = ours
         .iter()
-        .filter(|merge| declared(merge))
         .map(DeclaredMerge::record_path)
         .collect::<HashSet<_>>();
+    // one file can declare the same target and id in a group and outside it
+    for other in &others {
+        paths.remove(&other.record_path());
+    }
     let mut records = merge_records::list()?;
     records.retain(|(path, record)| match record {
         Some(record) => configs.contains(&record.config) && picked(record),

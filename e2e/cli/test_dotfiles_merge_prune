@@ -464,7 +464,20 @@ assert_contains "mise dotfiles unapply --yes 2>&1" "cannot be read, so it stays"
 assert_succeed "test -e $merge"
 assert_not_contains "mise dotfiles unapply --group pkg --yes 2>&1" "cannot be read, so it stays"
 assert_fail "test -e $merge"
-rm mise.toml ~/.config/mise/config.toml
+
+# one file can declare the target and id both in a group that is not selected and
+# outside it, so the record may be of either
+rm mise.toml
+echo '!' >"$merge"
+cat <<'TOML' >>~/.config/mise/config.toml
+[bootstrap]
+dotfile_groups = []
+[dotfiles]
+"~/app/config.toml/shared" = { source = "~/.dotfiles/codex.toml", merge = true }
+TOML
+assert_contains "mise dotfiles unapply --yes 2>&1" "cannot be read, so it stays"
+assert_succeed "test -e $merge"
+rm "$merge" ~/.config/mise/config.toml
 
 # --- a block that overrides a merge releases what the merge wrote
 rm ~/app/config.toml
