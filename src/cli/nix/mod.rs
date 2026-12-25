@@ -228,6 +228,9 @@ fn supervise_with_ttou_blocked(
         let _ = rustix::termios::tcsetpgrp(tty.fd.as_fd(), pid);
     }
     let tty = terminal.as_ref().and_then(|tty| tty.fd.try_clone().ok());
+    // Held to look at the command's stops, or to continue it with the witness.
+    let stops = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let command_stops = stops.clone();
     let witness_pid = witness.as_ref().map(witness::Witness::pid);
     let forward = std::thread::spawn(move || {
         let mut ttou = SigSet::empty();
@@ -240,13 +243,14 @@ fn supervise_with_ttou_blocked(
                 && !received.is_empty()
                 && rustix::process::getpgid(Some(pid)).ok() == Some(rustix::process::getpgrp())
             {
-                // The group was stopped and only mise continued. Asking the
-                // witness continues it, so the command goes first.
-                if received.contains(&SIGCONT) && witness::is_stopped(witness.pid()) {
-                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
-                    received.retain(|signal| *signal != SIGCONT);
+                if received.contains(&SIGCONT) {
+                    let _stops = stops.lock().unwrap();
+                    if witness.resume_with(pid) {
+                        received.retain(|signal| *signal != SIGCONT);
+                    }
                 }
                 received = witness.sent_to_mise_alone(received, || {
+                    witness::deliver_pending();
                     signals.pending().map(|info| info.si_signo).collect()
                 });
             }
@@ -272,7 +276,7 @@ fn supervise_with_ttou_blocked(
             }
         }
     });
-    let waited = wait_without_reaping(pid, terminal.as_ref(), witness_pid);
+    let waited = wait_without_reaping(pid, terminal.as_ref(), witness_pid, &command_stops);
     handle.close();
     let _ = forward.join();
     let mut child = child;
@@ -329,6 +333,7 @@ fn wait_without_reaping(
     pid: rustix::process::Pid,
     terminal: Option<&Terminal>,
     witness: Option<rustix::process::Pid>,
+    stops: &std::sync::Mutex<()>,
 ) -> std::io::Result<()> {
     use rustix::process::{Signal, WaitId, WaitIdOptions, waitid};
     loop {
@@ -343,10 +348,17 @@ fn wait_without_reaping(
         if !status.is_some_and(|status| status.stopped()) {
             return Ok(());
         }
-        // Take this stop, leaving any exit to be reaped later.
-        let _ = waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED);
-        if witness.is_some_and(witness::is_stopped) {
-            continue;
+        {
+            let _stops = stops.lock().unwrap();
+            // Take this stop, leaving any exit to be reaped later. It is gone
+            // if the command was continued since.
+            let taken = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::STOPPED | WaitIdOptions::NOHANG,
+            )?;
+            if taken.is_none() || witness.is_some_and(witness::is_stopped) {
+                continue;
+            }
         }
         let foreground =
             terminal.filter(|tty| rustix::termios::tcgetpgrp(&tty.fd).ok() == Some(pid));
@@ -463,6 +475,32 @@ mod tests {
             }
             kill_process_group(pid, Signal::INT).unwrap();
             expected.push("SIGINT");
+            wait_for(&expected);
+        }
+        // Only mise is stopped, so its copies of two group signals merge. The
+        // one it does not account for must not cost a later signal to it.
+        let pause = || std::thread::sleep(Duration::from_millis(30));
+        kill_process(pid, Signal::STOP).unwrap();
+        pause();
+        for _ in 0..2 {
+            kill_process_group(pid, Signal::USR1).unwrap();
+            expected.push("SIGUSR1");
+            wait_for(&expected);
+        }
+        kill_process(pid, Signal::CONT).unwrap();
+        for (signal, name) in [(Signal::USR2, "SIGUSR2"), (Signal::USR1, "SIGUSR1")] {
+            kill_process(pid, signal).unwrap();
+            expected.push(name);
+            wait_for(&expected);
+        }
+        // The whole group is stopped and only mise continued: mise continues
+        // the command and does not stop again itself.
+        for _ in 0..3 {
+            kill_process_group(pid, Signal::STOP).unwrap();
+            pause();
+            kill_process(pid, Signal::CONT).unwrap();
+            kill_process(pid, Signal::USR2).unwrap();
+            expected.push("SIGUSR2");
             wait_for(&expected);
         }
         kill_process(pid, Signal::TERM).unwrap();

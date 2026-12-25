@@ -17,12 +17,15 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-/// Both the name the process list shows and how `main` recognizes it. Without
-/// "mise", and within the 15 bytes Linux keeps.
+/// The name the process list shows. Without "mise", and within the 15 bytes
+/// Linux keeps.
 const NAME: &str = "flake-signals";
 
-/// How long after the witness mise may notice the same signal.
-const EARLY: Duration = Duration::from_millis(500);
+/// Set for the witness process only: a tool's shim can have any name.
+const MARKER: &str = "__MISE_FLAKE_SIGNALS";
+
+/// How long mise may take to handle a signal after the witness did.
+const LATE: Duration = Duration::from_millis(500);
 
 /// How often each signal of [FORWARDED] was received.
 type Counts = [u8; FORWARDED.len()];
@@ -50,7 +53,7 @@ extern "C" fn note(signal: libc::c_int) {
 /// The witness process: answers each byte with the signals received since the
 /// last one, until mise is gone. `None` in any other process.
 pub(crate) fn run_if_witness() -> Option<u8> {
-    if std::env::args_os().next()? != NAME {
+    if std::env::args_os().next()? != NAME || std::env::var_os(MARKER).is_none() {
         return None;
     }
     Some(u8::from(answer().is_err()))
@@ -82,9 +85,8 @@ pub(super) struct Witness {
     child: Child,
     requests: ChildStdin,
     replies: ChildStdout,
-    /// Signals the witness has and mise did not yet, and since when.
-    early: Counts,
-    early_at: Instant,
+    /// Signals the witness got and mise did not handle yet, and since when.
+    expected: [Option<Instant>; FORWARDED.len()],
     /// How often mise itself continued the witness since it last answered.
     resumed: u8,
 }
@@ -100,6 +102,7 @@ impl Witness {
         let mut child = Command::new(link)
             .arg0(NAME)
             .env_clear()
+            .env(MARKER, "1")
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -112,8 +115,7 @@ impl Witness {
             child,
             requests,
             replies,
-            early: Counts::default(),
-            early_at: Instant::now(),
+            expected: Default::default(),
             resumed: 0,
         })
     }
@@ -123,6 +125,7 @@ impl Witness {
     /// the signals, which the command inherits.
     pub(super) fn reset_before(&self, command: &mut Command) {
         let (requests, replies) = (self.requests.as_raw_fd(), self.replies.as_raw_fd());
+        let witness = self.pid();
         // SAFETY: only async-signal-safe calls. The pipes stay open until the
         // command has started, and mise asks nothing before.
         unsafe {
@@ -132,24 +135,20 @@ impl Witness {
                     libc::signal(signal, libc::SIG_IGN);
                     libc::signal(signal, libc::SIG_DFL);
                 }
-                forget(requests, replies);
+                forget(requests, replies, witness);
                 Ok(())
             });
         }
     }
 
     /// Keep the signals in `received` that went to mise alone, in order.
-    /// `more` takes what mise has received since, without waiting.
+    /// `more` takes all that mise was sent since, without waiting.
     pub(super) fn sent_to_mise_alone(
         &mut self,
         mut received: Vec<libc::c_int>,
         mut more: impl FnMut() -> Vec<libc::c_int>,
     ) -> Vec<libc::c_int> {
-        if self.early == Counts::default() || self.early_at.elapsed() >= EARLY {
-            self.early = Counts::default();
-            self.early_at = Instant::now();
-        }
-        let mut seen = self.early;
+        let mut seen = Counts::default();
         // Signals keep arriving while mise asks. Go on until neither side has
         // a new one, so that both have the same ones; bounded, so that a
         // steady stream is passed on too.
@@ -163,6 +162,18 @@ impl Witness {
             }
             received.extend(rest);
         }
+        for (i, signal) in FORWARDED.into_iter().enumerate() {
+            let new = seen[i] > 0;
+            let expected = self.expected[i].take().filter(|at| at.elapsed() < LATE);
+            seen[i] = seen[i].saturating_add(expected.is_some().into());
+            // mise gets every signal the witness does. If it has none of this
+            // kind yet, one of its threads is about to handle it. If it has
+            // one, the others merged with it, and expecting more could cost a
+            // later signal that is for mise alone.
+            if seen[i] > 0 && !received.contains(&signal) {
+                self.expected[i] = if new { Some(Instant::now()) } else { expected };
+            }
+        }
         received.retain(|signal| {
             let Some(seen) = index(*signal).and_then(|i| seen.get_mut(i)) else {
                 return true;
@@ -171,7 +182,6 @@ impl Witness {
             *seen = seen.saturating_sub(1);
             alone
         });
-        self.early = seen;
         received
     }
 
@@ -184,13 +194,12 @@ impl Witness {
     fn ask(&mut self) -> io::Result<Counts> {
         self.requests.write_all(&[0])?;
         loop {
-            // Otherwise it could not answer, when only mise was continued.
-            if is_stopped(self.pid()) {
-                kill_process(self.pid(), rustix::process::Signal::CONT)?;
-                self.resumed = self.resumed.saturating_add(1);
-            }
             if self.answered()? {
                 break;
+            }
+            // Otherwise it could not answer, when only mise was continued.
+            if is_stopped(self.pid()) {
+                self.resume()?;
             }
         }
         let mut seen = Counts::default();
@@ -202,29 +211,32 @@ impl Witness {
         Ok(seen)
     }
 
+    fn resume(&mut self) -> io::Result<()> {
+        kill_process(self.pid(), rustix::process::Signal::CONT)?;
+        self.resumed = self.resumed.saturating_add(1);
+        Ok(())
+    }
+
+    /// When the whole group was stopped and then only mise continued,
+    /// continue the command and the witness. Returns whether that was so.
+    /// The caller holds the lock under which mise looks at the command's
+    /// stops, so it sees either both stopped or the command running.
+    pub(super) fn resume_with(&mut self, command: Pid) -> bool {
+        if !is_stopped(self.pid()) {
+            return false;
+        }
+        let _ = kill_process(command, rustix::process::Signal::CONT);
+        let _ = self.resume();
+        true
+    }
+
     pub(super) fn pid(&self) -> Pid {
         Pid::from_child(&self.child)
     }
 
     /// Wait up to 100 ms for the answer, or for the witness's end.
     fn answered(&self) -> io::Result<bool> {
-        let mut fd = libc::pollfd {
-            fd: self.replies.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            // SAFETY: one valid pollfd, borrowed for the call.
-            match unsafe { libc::poll(&mut fd, 1, 100) } {
-                -1 => {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-                ready => return Ok(ready > 0),
-            }
-        }
+        poll(self.replies.as_raw_fd())
     }
 }
 
@@ -244,25 +256,116 @@ impl Drop for Witness {
     }
 }
 
+/// Have the kernel hand mise the signals it was already sent but no thread
+/// has taken yet: unblocking a pending signal delivers it before returning.
+pub(super) fn deliver_pending() {
+    let mut mask = SigSet::empty();
+    if pthread_sigmask(
+        SigmaskHow::SIG_BLOCK,
+        Some(&forwarded_set()),
+        Some(&mut mask),
+    )
+    .is_ok()
+    {
+        let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&mask), None);
+    }
+}
+
+/// Whether there is an answer within 100 ms. Async-signal-safe.
+fn poll(replies: RawFd) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: replies,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd, borrowed for the call.
+        match unsafe { libc::poll(&mut fd, 1, 100) } {
+            -1 => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+            ready => return Ok(ready > 0),
+        }
+    }
+}
+
 /// Have the witness start over. Runs between fork and exec, so it uses only
 /// async-signal-safe calls. A witness that is gone has nothing to forget.
-fn forget(requests: RawFd, replies: RawFd) {
+fn forget(requests: RawFd, replies: RawFd, witness: Pid) {
+    // SAFETY: only changes this process's disposition, and puts it back.
+    unsafe {
+        // Writing to a witness that is gone must not end the command.
+        let pipe = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        while exchange(requests, replies, witness) == Ok(true) {}
+        libc::signal(libc::SIGPIPE, pipe);
+    }
+}
+
+/// Ask the witness and drop the answer. Returns whether it had to be
+/// continued to answer, and so has a signal more to forget.
+fn exchange(requests: RawFd, replies: RawFd, witness: Pid) -> Result<bool, ()> {
     let mut answer = Counts::default();
     let mut len = 0;
+    let mut continued = false;
+    let interrupted = || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
     // SAFETY: the caller keeps both pipes open, and the reads stay in bounds.
     unsafe {
-        if libc::write(requests, [0u8].as_ptr().cast(), 1) != 1 {
-            return;
+        while libc::write(requests, [0u8].as_ptr().cast(), 1) != 1 {
+            if !interrupted() {
+                return Err(());
+            }
         }
         while len < answer.len() {
+            // The witness may have been stopped with the group and only mise
+            // continued, and nothing else can continue it yet.
+            while !poll(replies).map_err(|_| ())? {
+                let _ = kill_process(witness, rustix::process::Signal::CONT);
+                continued = true;
+            }
             match libc::read(
                 replies,
                 answer[len..].as_mut_ptr().cast(),
                 answer.len() - len,
             ) {
                 n if n > 0 => len += n.unsigned_abs(),
-                _ => return,
+                -1 if interrupted() => {}
+                _ => return Err(()),
             }
         }
+    }
+    Ok(continued)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Start a witness, send it `signal`, then start a command after it.
+    fn command_starts_after(signal: rustix::process::Signal) {
+        let witness = Witness::start().unwrap();
+        kill_process(witness.pid(), signal).unwrap();
+        // Until it is stopped or gone.
+        while waitid(
+            WaitId::Pid(witness.pid()),
+            WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .is_err()
+        {}
+        let mut command = Command::new("true");
+        witness.reset_before(&mut command);
+        assert!(command.status().unwrap().success());
+    }
+
+    #[test]
+    fn a_stopped_witness_does_not_block_the_command() {
+        command_starts_after(rustix::process::Signal::STOP);
+    }
+
+    #[test]
+    fn a_dead_witness_does_not_end_the_command() {
+        command_starts_after(rustix::process::Signal::KILL);
     }
 }
