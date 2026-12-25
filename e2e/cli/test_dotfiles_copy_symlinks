@@ -91,6 +91,36 @@ assert_succeed "mise dot apply --yes"
 assert_contains "mise dot add ~/skills/link 2>&1" "nothing to capture"
 assert_link home/skills/link real
 
+# so does capturing the regular file an older mise copied from the link
+rm "$HOME/bin/alias"
+echo two >"$HOME/bin/alias"
+assert_contains "mise dot add ~/bin/alias 2>&1" "nothing to capture"
+assert_link home/bin/alias tool2
+# an edit of that copy, or a link leading elsewhere, never replaces the link
+echo edited >"$HOME/bin/alias"
+assert_fail_contains "mise dot add --yes ~/bin/alias" "pass --force to replace the symlink"
+rm "$HOME/bin/alias"
+ln -s tool "$HOME/bin/alias"
+assert_fail_contains "mise dot add --force ~/bin/alias" "change the symlink in the source instead"
+assert_link home/bin/alias tool2
+assert "cat home/bin/tool2" "two"
+# nor is a file made where a dangling link leads
+rm "$HOME/dangling"
+assert_contains "mise dot add ~/dangling 2>&1" "nothing to capture"
+assert_link home/dangling not-there-yet
+assert_fail "test -e home/not-there-yet"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/bin/alias" tool2
+# --force captures an edited file over the link, also one that leads nowhere
+ln -s nowhere home/bin/stale
+echo kept >"$HOME/bin/stale"
+assert_fail_contains "mise dot add ~/bin/stale" "pass --force to replace the symlink"
+assert_succeed "mise dot add --force ~/bin/stale"
+assert_fail "test -L home/bin/stale"
+assert "cat home/bin/stale" "kept"
+assert_fail "test -e home/bin/nowhere"
+rm home/bin/stale
+
 # a link the source replaced with a directory is not written through
 rm home/skills/link
 mkdir home/skills/link
@@ -101,6 +131,19 @@ assert_fail "test -L ~/skills/link"
 assert "cat ~/skills/link/S.md" "other"
 assert "cat ~/skills/real/S.md" "s"
 assert_succeed "mise dot status --missing"
+
+# a copy never creates the source's empty directories, so a link replaced with
+# one is left over like any deleted source file: status names it, prune takes it
+ln -s real home/skills/other
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/skills/other" real
+rm home/skills/other
+mkdir home/skills/other home/skills/empty
+assert_contains "mise dot status" "orphaned"
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -L ~/skills/other"
+assert_fail "test -e ~/skills/empty"
+assert "cat ~/skills/real/S.md" "s"
 
 # prune removes recreated links that left the source, dangling ones included
 rm home/dangling home/bin/alias
@@ -154,3 +197,60 @@ assert_succeed "mise dot apply --yes"
 assert_link "$HOME/gittree/link" real
 assert_link "$HOME/gittree/dangling" missing
 assert_succeed "mise dot status --missing"
+cd ..
+
+# capturing a whole directory keeps the source's links where the target still
+# holds the files an older mise copied from them
+mkdir -p whole/tree
+cd whole || exit 1
+echo hi >tree/tool
+ln -s tool tree/alias
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/whole" = { source = "tree", mode = "copy" }
+EOF2
+mkdir "$HOME/whole"
+echo edited >"$HOME/whole/alias"
+echo new >"$HOME/whole/tool"
+assert_fail_contains "mise dot add ~/whole" "pass --force to replace the symlink"
+assert "cat tree/tool" "hi"
+assert_link tree/alias tool
+echo hi >"$HOME/whole/alias"
+echo more >"$HOME/whole/extra"
+assert_succeed "mise dot add ~/whole"
+assert "cat tree/tool" "new"
+assert "cat tree/extra" "more"
+assert_link tree/alias tool
+assert_link "$HOME/whole/alias" tool
+assert_succeed "mise dot status --missing"
+cd ..
+
+# a group that takes over from another puts its directory in place of the link
+# the other one made, rather than writing into what that leads to
+mkdir -p takeover/first/real takeover/second/link
+cd takeover || exit 1
+echo first >first/real/S.md
+ln -s real first/link
+echo second >second/link/S.md
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.first]
+root = "first"
+target = "~/takeover"
+mode = "copy"
+EOF2
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/takeover/link" real
+sed -i.bak 's/first/second/' mise.toml
+assert_contains "mise dot apply --dry-run 2>&1" "takeover"
+assert_contains "mise dot diff" "link is a symlink where the source has a directory"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/takeover/link"
+assert "cat ~/takeover/link/S.md" "second"
+assert "cat ~/takeover/real/S.md" "first"
+assert_not_contains "mise dot status" "takeover/link"
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/takeover/link/S.md" "second"
+assert_fail "test -e ~/takeover/real"

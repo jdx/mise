@@ -255,6 +255,10 @@ Dotfiles are written as files in the image:
 
 - `symlink` and `symlink-each` entries are copied as file contents, because a
   link to the build host's checkout would be broken in the container.
+- A directory `copy` keeps a symlink in its source as a symlink when it leads to
+  a file the same entry puts in the image, to a directory, or to nothing. Any
+  other symlink to a file, such as an absolute one or one to a file that
+  `exclude` leaves out, is copied as file contents.
 - Targets that start with `~/` are written under `/root/`.
 - An `absent` entry, or a `remove_empty` template that renders empty, adds an
   OCI whiteout, so a file the base image has at that path is hidden.

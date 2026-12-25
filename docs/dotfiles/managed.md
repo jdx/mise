@@ -203,6 +203,11 @@ $EDITOR ~/.config/starship.toml
 mise dot add ~/.config/starship.toml
 ```
 
+When the source of a file in a directory `copy` is a symlink, `mise dot add`
+does not replace the link: it has nothing to capture while the target matches,
+and stops if you changed the target. Edit what the link leads to instead, or
+pass `--force` to replace the link with the changed file.
+
 `mise dot add` refuses to capture a `template` target, because the rendered file
 would replace the template code in the source, and any `exec()` output with it;
 edit the source instead. `--force` overwrites the source anyway.

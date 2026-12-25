@@ -1282,7 +1282,7 @@ pub fn orphaned(active: &[FileRequest]) -> Vec<GroupRecord> {
         // a declared group that failed to expand still owns its files
         .filter(|record| !unexpanded().contains(&record.group))
         .filter_map(|mut record| {
-            record.paths.retain(|path| !claimed.contains(&path.target));
+            record.paths.retain(|path| !is_claimed(path, &claimed));
             (!record.paths.is_empty()).then_some(record)
         })
         .collect()
@@ -1300,11 +1300,22 @@ pub fn without_claimed(record: &GroupRecord, active: &[FileRequest]) -> GroupRec
         paths: record
             .paths
             .iter()
-            .filter(|path| !claimed.contains(&path.target))
+            .filter(|path| !is_claimed(path, &claimed))
             .cloned()
             .collect(),
         ..record.clone()
     }
+}
+
+/// Whether `path` is one of the `claimed` paths, or a recreated link that one
+/// of them lies beneath: apply puts a directory in its place, and until then
+/// removing the link would take the way to that file along.
+fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
+    claimed.contains(&path.target)
+        || path.link_text.is_some()
+            && claimed
+                .iter()
+                .any(|target| target.starts_with(&path.target))
 }
 
 /// Every target path an active entry deploys: its target, and each file of

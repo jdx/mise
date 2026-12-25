@@ -13,7 +13,7 @@ use crate::config::{
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
-use crate::system::files::{CopyKind, FileManifest, FileMode, FileRequest};
+use crate::system::files::{FileManifest, FileMode, FileRequest};
 use crate::system::history::OperationScope;
 use crate::system::history::journal;
 use crate::ui::prompt;
@@ -407,17 +407,20 @@ impl DotfilesAdd {
                     rel,
                     req.dot_prefix,
                 ));
-                // capturing the link the group made would put what it leads
-                // to in place of the source's own link
-                if req.mode == FileMode::Copy
-                    && let CopyKind::Link(text) = system::files::copy_kind(req, &source)?
-                    && system::files::link_holds(&target, &text)
-                {
-                    info!(
-                        "dotfiles: {target_raw} is the symlink group {} deploys, nothing to capture",
-                        req.group.as_deref().unwrap_or_default()
-                    );
-                    continue;
+                // capturing the target would put a file in place of the
+                // source's own link
+                if req.mode == FileMode::Copy && source.is_symlink() {
+                    let replaces = std::fs::symlink_metadata(&target).is_ok()
+                        && !same_file(&target, &source)
+                        && !deploys_link_as(req, &source, &target)?
+                        && replaces_link(&source, &target, self.force)?;
+                    if !replaces {
+                        info!(
+                            "dotfiles: {target_raw} comes from a symlink in group {}, nothing to capture; `mise dot apply` deploys it",
+                            req.group.as_deref().unwrap_or_default()
+                        );
+                        continue;
+                    }
                 }
                 let item = PlannedAdd {
                     target_raw: normalized_target_raw(&target),
@@ -429,6 +432,7 @@ impl DotfilesAdd {
                     explicit_mode: false,
                     already_managed: Some(req.clone()),
                     group_capture: true,
+                    kept_links: vec![],
                 };
                 if !planned
                     .iter()
@@ -467,6 +471,10 @@ impl DotfilesAdd {
                     mode.name()
                 );
             }
+            let kept_links = match existing {
+                Some(req) => source_links_to_keep(req, self.force)?,
+                None => vec![],
+            };
             let item = PlannedAdd {
                 target_raw: normalized_target_raw(&target),
                 target,
@@ -477,6 +485,7 @@ impl DotfilesAdd {
                 explicit_mode: self.mode.is_some(),
                 already_managed: existing.cloned(),
                 group_capture: false,
+                kept_links,
             };
             // Wildcard expansion and equivalent spellings can resolve more
             // than one argument to the same config key. The eventual config
@@ -639,6 +648,10 @@ impl DotfilesAdd {
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
                         }
+                        for (link, text) in &item.kept_links {
+                            remove_path(link)?;
+                            file::restore_symlink(text, link)?;
+                        }
                         info!(
                             "dotfiles: copied {} to {}",
                             item.target.display_user(),
@@ -787,6 +800,76 @@ fn is_changed(source: &std::path::Path, target: &std::path::Path) -> Result<bool
     Ok(file::read(source)? != file::read(target)?)
 }
 
+/// Whether `target` holds the link the directory copy `req` makes of the
+/// symlink `source`.
+fn deploys_link_as(
+    req: &FileRequest,
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<bool> {
+    Ok(target.is_symlink()
+        && matches!(
+            system::files::copy_kind(req, source)?,
+            system::files::CopyKind::Link(text) if system::files::link_holds(target, &text)
+        ))
+}
+
+/// Whether capturing `target` replaces the symlink `source` with it. A copy of
+/// the file the link leads to, such as one mise made before it recreated
+/// links, holds nothing to capture. An edit does, but losing the link takes
+/// `--force`.
+fn replaces_link(source: &std::path::Path, target: &std::path::Path, force: bool) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(target)?;
+    if meta.is_file() && source.is_file() && !is_changed(source, target)? {
+        return Ok(false);
+    }
+    let text = std::fs::read_link(source)?;
+    // copying it would put the file it leads to in the source
+    if meta.file_type().is_symlink() {
+        bail!(
+            "{} is a symlink that differs from its source {}, a symlink to {}; change the symlink in the source instead",
+            target.display_user(),
+            source.display_user(),
+            text.display_user()
+        );
+    }
+    if !force {
+        bail!(
+            "{} differs from its source {}, which is a symlink to {}; edit what the symlink leads to, or pass --force to replace the symlink with the target",
+            target.display_user(),
+            source.display_user(),
+            text.display_user()
+        );
+    }
+    Ok(true)
+}
+
+/// The symlinks in the source of the directory copy `req` that capturing its
+/// target would replace with the files copied from them, each with its text.
+fn source_links_to_keep(req: &FileRequest, force: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
+    // a Git manifest's capture leaves symlinks alone
+    if req.mode != FileMode::Copy
+        || req.manifest.is_some()
+        || !req.source.is_dir()
+        || !req.target.is_dir()
+        || same_file(&req.target, &req.source)
+    {
+        return Ok(vec![]);
+    }
+    let mut links = vec![];
+    for (source, target) in system::files::directory_source_files(req)? {
+        // a link at the target is captured as a link
+        if source.is_symlink()
+            && std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+            && !replaces_link(&source, &target, force)?
+        {
+            let text = std::fs::read_link(&source)?;
+            links.push((source, text));
+        }
+    }
+    Ok(links)
+}
+
 #[derive(Debug)]
 struct PlannedAdd {
     target_raw: String,
@@ -801,6 +884,9 @@ struct PlannedAdd {
     already_managed: Option<FileRequest>,
     /// a new file captured into the tree of `already_managed`, a group
     group_capture: bool,
+    /// symlinks in the source to put back after a directory is captured
+    /// over them, each with its text
+    kept_links: Vec<(PathBuf, PathBuf)>,
 }
 
 impl PlannedAdd {

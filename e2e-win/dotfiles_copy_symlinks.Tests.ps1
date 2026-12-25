@@ -39,8 +39,15 @@ Describe 'dotfiles-copy-symlinks' {
         }
         # sorts before the directory it leads to, so it is made while that is still missing
         cmd /c mklink /D source\link real 2>&1 | Out-Null
+        # and this one leads to a directory only once the next has become a directory link
+        cmd /c mklink /D source\chain link 2>&1 | Out-Null
         mise dot apply --yes
         $LASTEXITCODE | Should -Be 0
+        # reading through a link of the wrong kind can work, so its kind is what tells
+        foreach ($link in 'chain', 'link') {
+            [System.IO.File]::GetAttributes((Join-Path (Get-Location) "target\$link")) -band [System.IO.FileAttributes]::Directory |
+                Should -Be ([System.IO.FileAttributes]::Directory) -Because "$link leads to a directory"
+        }
         (Get-Item -LiteralPath 'target\alias').LinkType | Should -Be 'SymbolicLink'
         Get-Content -LiteralPath 'target\alias' | Should -Be 'hi'
         (Get-Item -LiteralPath 'target\link').LinkType | Should -Be 'SymbolicLink'
@@ -65,5 +72,31 @@ Describe 'dotfiles-copy-symlinks' {
         $output = (mise dot apply --yes 2>&1) -join "`n"
         $LASTEXITCODE | Should -Not -Be 0
         $output | Should -Match 'dotfiles.windows_symlinks'
+    }
+
+    It 'captures a changed file over a stale link without dotfiles.windows_symlinks' {
+        if (-not (New-Case 'add' 'false')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        $target = (Join-Path (Get-Location) 'target') -replace '\\', '/'
+        "[settings.dotfiles]`nroot = `"{{ config_root }}`"`nwindows_symlinks = false`n`n[dotfile_groups.g]`nroot = `"source`"`ntarget = `"$target`"`nmode = `"copy`"`n" |
+            Out-File mise.toml -Encoding ascii
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        # the copy of the link's own file holds nothing to capture
+        mise dot add --force "$target/alias"
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'source\alias').LinkType | Should -Be 'SymbolicLink'
+
+        cmd /c mklink source\stale nowhere 2>&1 | Out-Null
+        Set-Content -LiteralPath 'target\stale' -Value 'mine'
+        $output = (mise dot add --no-apply "$target/stale" 2>&1) -join "`n"
+        $LASTEXITCODE | Should -Not -Be 0
+        $output | Should -Match 'pass --force'
+        mise dot add --force --no-apply "$target/stale"
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'source\stale').LinkType | Should -BeNullOrEmpty
+        Get-Content -LiteralPath 'source\stale' | Should -Be 'mine'
     }
 }
