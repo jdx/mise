@@ -74,6 +74,29 @@ Describe 'dotfiles-copy-symlinks' {
         $output | Should -Match 'dotfiles.windows_symlinks'
     }
 
+    It 'puts a directory in place of a recreated link for an entry beneath it' {
+        if (-not (New-Case 'beneath' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        # outside dotfiles.root, where mise takes every file for a source
+        $live = "$((Get-Location).Path)-live"
+        $target = $live -replace '\\', '/'
+        $config = "[settings.dotfiles]`nroot = `"{{ config_root }}`"`nwindows_symlinks = true`n`n[dotfile_groups.g]`nroot = `"source`"`ntarget = `"$target`"`nmode = `"copy`"`n"
+        $config | Out-File mise.toml -Encoding ascii
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath "$live\link").LinkType | Should -Be 'SymbolicLink'
+        cmd /c rmdir source\link 2>&1 | Out-Null
+        "$config`n[dotfiles]`n`"$target/link/S.md`" = { content = `"mine`" }`n" | Out-File mise.toml -Encoding ascii
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath "$live\link").LinkType | Should -BeNullOrEmpty
+        Get-Content -LiteralPath "$live\link\S.md" | Should -Be 'mine'
+        Get-Content -LiteralPath "$live\real\S.md" | Should -Be 's'
+    }
+
     It 'captures a changed file over a stale link without dotfiles.windows_symlinks' {
         if (-not (New-Case 'add' 'false')) {
             Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'

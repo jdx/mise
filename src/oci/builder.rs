@@ -1368,8 +1368,9 @@ fn add_source_files(
 
 /// The text of the link the image gets for `source`, when it gets one. A link
 /// to a file the layer does not hold under the name the link spells, because
-/// it is absolute or its file is excluded, would lead nowhere in the image, so
-/// the image gets the file. `placed` maps what the entry deploys to its source.
+/// it is absolute, its file is excluded or it goes through a directory that
+/// holds no file, would lead nowhere in the image, so the image gets the file.
+/// `placed` maps what the entry deploys to its source.
 fn layer_link(
     req: &FileRequest,
     source: &Path,
@@ -1383,17 +1384,31 @@ fn layer_link(
         return Ok(None);
     };
     if source.is_file() {
-        let leads_to = deployed
+        // a name that is not UTF-8, or that holds a backslash which is no
+        // separator, is spelled differently in the layer
+        let spelled = text
+            .to_str()
+            .is_some_and(|name| cfg!(windows) || !name.contains('\\'));
+        let mut steps = deployed
             .parent()
-            .map(|dir| crate::system::files::lexical_normalize(&dir.join(&text)));
+            .into_iter()
+            .flat_map(|dir| {
+                text.components().scan(dir.to_path_buf(), |at, component| {
+                    *at = crate::system::files::lexical_normalize(&at.join(component));
+                    Some(at.clone())
+                })
+            })
+            .collect::<Vec<_>>();
         let held = text.is_relative()
-            && leads_to.is_some_and(|path| {
-                // a name that is not UTF-8 is spelled differently in the layer
-                path.to_str().is_some()
-                    && placed
-                        .get(path.as_path())
-                        .is_some_and(|held| file::same_file(held, source))
-            });
+            && spelled
+            && steps
+                .pop()
+                .and_then(|path| placed.get(path.as_path()))
+                .is_some_and(|held| file::same_file(held, source))
+            // the layer has only the directories its files lie in
+            && steps
+                .iter()
+                .all(|dir| placed.keys().any(|path| path != dir && path.starts_with(dir)));
         if !held {
             return Ok(None);
         }
@@ -1562,6 +1577,12 @@ fn oci_target_path(req: &FileRequest) -> Result<String> {
             .to_string_lossy()
             .replace('\\', "/")
     };
+    // one spelling per path, so that entries are compared by where they go
+    let path = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
     if path.is_empty() || path.split('/').any(|p| p == "..") {
         bail!(
             "[dotfiles].\"{}\": target is not a safe OCI path",
@@ -2298,6 +2319,24 @@ mod tests {
     }
 
     #[test]
+    fn a_target_has_one_oci_path_however_it_is_spelled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut req = dot_prefix_req(dir.path())?;
+        for (raw, path) in [
+            ("~", "root"),
+            ("~/", "root"),
+            ("~/x/a", "root/x/a"),
+            ("~/./x//a/", "root/x/a"),
+        ] {
+            req.target_raw = raw.into();
+            assert_eq!(oci_target_path(&req)?, path, "{raw}");
+        }
+        req.target_raw = "~/x/../a".into();
+        assert!(oci_target_path(&req).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dot_prefix_entries_use_the_filtered_walk() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut req = dot_prefix_req(dir.path())?;
@@ -2378,6 +2417,23 @@ mod tests {
                 assert_eq!(entries.files["root/.raw"].0, b"raw");
                 std::fs::remove_file(source.join(name))?;
                 std::fs::remove_file(source.join("dot-raw"))?;
+            }
+            // neither does it hold a directory without files, nor a backslash
+            file::create_dir_all(source.join("empty"))?;
+            file::write(source.join("back\\slash"), "slashed")?;
+            symlink("empty/../dot-bashrc", source.join("dot-roundabout"))?;
+            symlink("dot-config/../dot-bashrc", source.join("dot-detour"))?;
+            symlink("back\\slash", source.join("dot-slashed"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.files["root/.roundabout"].0, b"dotted");
+            assert_eq!(entries.files["root/.slashed"].0, b"slashed");
+            assert_eq!(
+                entries.links["root/.detour"],
+                PathBuf::from(".config/../.bashrc")
+            );
+            for name in ["back\\slash", "dot-roundabout", "dot-detour", "dot-slashed"] {
+                std::fs::remove_file(source.join(name))?;
             }
             for link in [
                 "dot-app",

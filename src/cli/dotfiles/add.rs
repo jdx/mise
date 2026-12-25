@@ -422,6 +422,7 @@ impl DotfilesAdd {
                         continue;
                     }
                 }
+                let kept_links = source_links_to_keep(req, &source, &target, self.force)?;
                 let item = PlannedAdd {
                     target_raw: normalized_target_raw(&target),
                     source,
@@ -432,7 +433,7 @@ impl DotfilesAdd {
                     explicit_mode: false,
                     already_managed: Some(req.clone()),
                     group_capture: true,
-                    kept_links: vec![],
+                    kept_links,
                 };
                 if !planned
                     .iter()
@@ -472,7 +473,7 @@ impl DotfilesAdd {
                 );
             }
             let kept_links = match existing {
-                Some(req) => source_links_to_keep(req, self.force)?,
+                Some(req) => source_links_to_keep(req, &req.source, &req.target, self.force)?,
                 None => vec![],
             };
             let item = PlannedAdd {
@@ -844,27 +845,34 @@ fn replaces_link(source: &std::path::Path, target: &std::path::Path, force: bool
     Ok(true)
 }
 
-/// The symlinks in the source of the directory copy `req` that capturing its
-/// target would replace with the files copied from them, each with its text.
-fn source_links_to_keep(req: &FileRequest, force: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
+/// The symlinks in `source` that capturing `target` would replace with the
+/// files copied from them, each with its text. The two are the directories of
+/// the directory copy `req`, or one beneath each.
+fn source_links_to_keep(
+    req: &FileRequest,
+    source: &std::path::Path,
+    target: &std::path::Path,
+    force: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     // a Git manifest's capture leaves symlinks alone
     if req.mode != FileMode::Copy
         || req.manifest.is_some()
-        || !req.source.is_dir()
-        || !req.target.is_dir()
-        || same_file(&req.target, &req.source)
+        || !source.is_dir()
+        || !target.is_dir()
+        || same_file(target, source)
     {
         return Ok(vec![]);
     }
     let mut links = vec![];
-    for (source, target) in system::files::directory_source_files(req)? {
+    for (link, deployed) in system::files::directory_source_files(req)? {
         // a link at the target is captured as a link
-        if source.is_symlink()
-            && std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
-            && !replaces_link(&source, &target, force)?
+        if link.starts_with(source)
+            && link.is_symlink()
+            && std::fs::symlink_metadata(&deployed).is_ok_and(|meta| !meta.file_type().is_symlink())
+            && !replaces_link(&link, &deployed, force)?
         {
-            let text = std::fs::read_link(&source)?;
-            links.push((source, text));
+            let text = std::fs::read_link(&link)?;
+            links.push((link, text));
         }
     }
     Ok(links)

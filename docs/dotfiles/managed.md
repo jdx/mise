@@ -151,6 +151,11 @@ links only with
 on: without it, a link to a file is copied as that file, and any other link is
 an error.
 
+When a [group](/dotfiles/groups.html) made such a link and an entry now places
+a file beneath it, apply replaces the link with a directory first, so the file
+does not land where the link leads. A directory link you made yourself stays,
+and files are written through it.
+
 ::: warning Copies do not flow back
 Applying a `copy` entry overwrites changes made directly to the target. Save
 them to the source first with `mise dot add`; see

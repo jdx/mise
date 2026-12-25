@@ -1048,7 +1048,18 @@ impl RecordedPath {
     }
 
     fn exists(&self) -> bool {
-        self.target.symlink_metadata().is_ok()
+        self.target.symlink_metadata().is_ok() && !self.is_replaced_link()
+    }
+
+    /// Whether a real directory has taken the place of the link recorded here.
+    /// Apply does that when a file belongs beneath the link. The entry stays
+    /// for `mise dot undo`: a link it brings back is still known as mise's, and
+    /// the next apply does not write through it. The directory itself is not
+    /// what is recorded, so nothing lists or removes it.
+    fn is_replaced_link(&self) -> bool {
+        self.link_text.is_some()
+            && self.target.is_dir()
+            && !file::is_symlink_or_junction(&self.target)
     }
 
     /// Whether removing the path deletes only what sits at it. A symlinked
@@ -1230,7 +1241,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         record.paths.retain(|path| {
             !deployed.iter().any(|p| p.target == path.target)
                 && path.safe_to_remove()
-                && (!roots.contains(&path.root) || path.is_owned())
+                && (!roots.contains(&path.root) || path.is_owned() || path.is_replaced_link())
         });
         record.paths.extend(deployed);
         save_record(&record);
@@ -1282,7 +1293,9 @@ pub fn orphaned(active: &[FileRequest]) -> Vec<GroupRecord> {
         // a declared group that failed to expand still owns its files
         .filter(|record| !unexpanded().contains(&record.group))
         .filter_map(|mut record| {
-            record.paths.retain(|path| !is_claimed(path, &claimed));
+            record
+                .paths
+                .retain(|path| !is_claimed(path, &claimed) && !path.is_replaced_link());
             (!record.paths.is_empty()).then_some(record)
         })
         .collect()
