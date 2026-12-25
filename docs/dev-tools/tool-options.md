@@ -251,7 +251,8 @@ first. In them, <code v-pre>{{ os() }}</code> and <code v-pre>{{ arch() }}</code
 are the platform mise downloads the tool for, which the
 [`os`](/configuration/settings.html#os) and
 [`arch`](/configuration/settings.html#arch) settings can change. The command
-always runs on this machine, so use `uname` to ask about the machine itself.
+always runs on this machine. To ask about the machine itself, use `uname`, or
+`%PROCESSOR_ARCHITECTURE%` in the `cmd` shell that is the default on Windows.
 It also receives:
 
 - `MISE_TOOL_NAME`: the tool's short name, such as `node`.
