@@ -132,7 +132,11 @@ function PLUGIN:SettingsRead(ctx)
       })
       local raw = json.decode(out).int
       if raw ~= nil and raw ~= NULL then
-        values[key] = spec.as_bool and (raw ~= 0) or raw
+        if spec.as_bool then
+          values[key] = raw ~= 0
+        else
+          values[key] = raw
+        end
       end
     end
   end
