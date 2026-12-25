@@ -674,14 +674,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                 // Only an event says that a pending path appeared, and an
                 // event can be lost: look, so one that was does not leave
                 // the path unwatched and unsaved.
-                let found = if state.pending_moved() {
-                    Some(Found::Check)
-                } else if retry_missing(&mut debouncer, &mut installed, &state.plan.anchors) {
-                    Some(Found::Missing)
-                } else {
-                    None
-                };
-                if let Some(found) = found {
+                if state.pending_moved() {
                     let followed = follow_tracked_paths(
                         &mut debouncer,
                         &mut installed,
@@ -689,7 +682,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                         &mut capture,
                         &mut intervals,
                         &mut next_reconcile,
-                        found,
+                        Found::Check,
                     )
                     .await;
                     if let Some(code) = followed {
@@ -1346,6 +1339,12 @@ impl State {
             return Ok(false);
         }
         let tracked = TrackedSet::effective().await?;
+        self.replan(tracked)?;
+        Ok(true)
+    }
+
+    /// Plans the watches for `tracked` as the disk is now.
+    fn replan(&mut self, tracked: TrackedSet) -> Result<()> {
         let mut fresh = Self::from_tracked(tracked)?;
         // a link whose target is between two versions derives nothing
         // right now; the link is remembered while it is one, and consulted
@@ -1356,7 +1355,7 @@ impl State {
             }
         }
         *self = fresh;
-        Ok(true)
+        Ok(())
     }
 
     /// Whether a path the plan waits for appeared, or the directory it is
@@ -1368,7 +1367,7 @@ impl State {
         if self.plan.pending.is_empty() {
             return false;
         }
-        let now = build_plan(&self.tracked);
+        let now = build_plan(&self.watched);
         self.plan.pending.iter().any(|path| {
             !now.pending.contains(path)
                 || nearest_existing(path).is_some_and(|dir| !self.plan.watches(&dir))
@@ -1570,9 +1569,6 @@ enum Found {
     Replaced,
     /// The periodic check; the event was lost or has not arrived yet.
     Check,
-    /// The periodic check: a watch that could not be set up before works
-    /// now, or what it was for is gone.
-    Missing,
 }
 
 /// Moves the watches to where the tracked paths are now and saves what is
@@ -1587,7 +1583,10 @@ async fn follow_tracked_paths(
     found: Found,
 ) -> Option<i32> {
     match state.reload().await {
-        Ok(true) => {}
+        Ok(true) => {
+            apply_intervals(capture, intervals, next_reconcile);
+            refresh_sync_plan(capture, Instant::now());
+        }
         Ok(false) => {
             stop_disabled(capture, &state.tracked).await;
             return Some(0);
@@ -1600,25 +1599,16 @@ async fn follow_tracked_paths(
                 ),
                 json!({ "message": format!("{err:#}") }),
             );
-            // What appeared is in the previous set too, so it is saved with
-            // that one, as a reconciliation does. A save that fails is
-            // retried, which the next check would not do for a minute.
-            capture.reconcile(&state.tracked, "a tracked path appeared");
-            capture.write_health();
-            return None;
+            // What appeared is in the previous set too: watch and save it
+            // with that one, so it is not found again at every check.
+            if let Err(err) = state.replan(state.tracked.clone()) {
+                debug!("history watch: replan: {err:#}");
+            }
         }
     }
-    apply_intervals(capture, intervals, next_reconcile);
-    refresh_sync_plan(capture, Instant::now());
-    // The check cannot tell whether a watched directory was replaced while
-    // its events were lost, so it does not keep any watch either.
     let outcome = match found {
-        Found::Event | Found::Missing => {
-            install(debouncer, installed, &state.plan.anchors, capture)
-        }
-        Found::Replaced | Found::Check => {
-            reinstall(debouncer, installed, &state.plan.anchors, capture)
-        }
+        Found::Replaced => reinstall(debouncer, installed, &state.plan.anchors, capture),
+        Found::Event | Found::Check => install(debouncer, installed, &state.plan.anchors, capture),
     };
     *installed = match outcome {
         Ok(installed) => installed,
@@ -1638,7 +1628,6 @@ async fn follow_tracked_paths(
     let what = match found {
         Found::Event | Found::Replaced => "a tracked path appeared",
         Found::Check => "a tracked path appeared without a filesystem event",
-        Found::Missing => "a missing watch was tried again",
     };
     capture.out.emit(
         "replan",
@@ -1666,48 +1655,13 @@ fn reinstall(
     install(debouncer, &[], wanted, capture)
 }
 
-/// Tries every wanted watch that is not installed again, whichever install
-/// it failed in, and adds the ones that work now to `installed`. Returns
-/// whether the watches have to be planned again: one works now, or the path
-/// of one is gone. A watch that fails again is not reported again: the
-/// install it failed in did that, and this runs every minute.
-fn retry_missing(
-    debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
-    installed: &mut Vec<Anchor>,
-    wanted: &[Anchor],
-) -> bool {
-    let mut changed = false;
-    for anchor in wanted {
-        if installed.contains(anchor) {
-            continue;
-        }
-        match debouncer.watch(&anchor.path, anchor.mode.into()) {
-            Ok(()) => {
-                installed.push(anchor.clone());
-                changed = true;
-            }
-            Err(err) => {
-                debug!("history watch: watch {}: {err}", anchor.path.display());
-                changed |= !anchor.path.exists();
-            }
-        }
-    }
-    changed
-}
-
 /// Opens the degraded-coverage message for a recursive watch that was
 /// installed for its root but missed paths below it.
 const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
 
-impl From<Mode> for RecursiveMode {
-    fn from(mode: Mode) -> Self {
-        match mode {
-            Mode::Recursive => Self::Recursive,
-            Mode::Flat => Self::NonRecursive,
-        }
-    }
-}
-
+/// Moves the watches from `installed` to `wanted`. A watch that is still
+/// wanted is left alone, so it cannot be lost here, unless its directory was
+/// replaced: that watch is dead, and the event saying so may have been lost.
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     installed: &[Anchor],
@@ -1719,8 +1673,13 @@ fn install(
     // register stays unwatched: its warning has to outlive this install
     capture.health.watcher.degraded.clear();
     let previous = std::mem::take(&mut capture.partial_watch);
+    let known = std::mem::take(&mut capture.anchor_ids);
     for anchor in installed {
-        if wanted.contains(anchor) {
+        if wanted.contains(anchor) && !anchor_replaced(&known, &anchor.path) {
+            // the identity it was watched with, not the one it has by now
+            if let Some(id) = known.get(&anchor.path) {
+                capture.anchor_ids.insert(anchor.path.clone(), *id);
+            }
             current.push(anchor.clone());
             // a warning belongs to the exact anchor that missed the path, so
             // a similarly named or enclosing anchor never keeps it alive
@@ -1740,8 +1699,20 @@ fn install(
         if current.contains(anchor) {
             continue;
         }
-        match debouncer.watch(&anchor.path, anchor.mode.into()) {
-            Ok(()) => current.push(anchor.clone()),
+        let mode = match anchor.mode {
+            Mode::Recursive => RecursiveMode::Recursive,
+            Mode::Flat => RecursiveMode::NonRecursive,
+        };
+        // read first: a directory replaced in between then counts as
+        // replaced instead of passing for the one that is watched
+        let id = anchor_id(&anchor.path);
+        match debouncer.watch(&anchor.path, mode) {
+            Ok(()) => {
+                if let Some(id) = id {
+                    capture.anchor_ids.insert(anchor.path.clone(), id);
+                }
+                current.push(anchor.clone());
+            }
             Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
                 if current.is_empty() {
                     bail!(
@@ -1780,23 +1751,23 @@ fn install(
     if current.is_empty() && !wanted.is_empty() {
         bail!("no watch could be installed for the tracked set");
     }
-    capture.anchor_ids = current
-        .iter()
-        .filter_map(|anchor| {
-            file_id::get_file_id(&anchor.path)
-                .ok()
-                .map(|id| (anchor.path.clone(), id))
-        })
-        .collect();
     Ok(current)
 }
 
-fn anchor_replaced(
-    ids: &std::collections::BTreeMap<PathBuf, file_id::FileId>,
-    path: &Path,
-) -> bool {
+/// Tells a directory from another one at the same path. The creation time,
+/// where the filesystem has one, is part of it because ext4 gives a new
+/// directory the inode of one just removed.
+type AnchorId = (file_id::FileId, Option<std::time::SystemTime>);
+
+fn anchor_id(path: &Path) -> Option<AnchorId> {
+    let id = file_id::get_file_id(path).ok()?;
+    let created = std::fs::metadata(path).and_then(|meta| meta.created());
+    Some((id, created.ok()))
+}
+
+fn anchor_replaced(ids: &std::collections::BTreeMap<PathBuf, AnchorId>, path: &Path) -> bool {
     ids.get(path)
-        .is_some_and(|before| file_id::get_file_id(path).ok().as_ref() != Some(before))
+        .is_some_and(|before| anchor_id(path).as_ref() != Some(before))
 }
 
 /// Captures with the operation lock respected, failures backed off, the
@@ -1816,7 +1787,7 @@ struct Capture {
     retry_at: Option<Instant>,
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
-    anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
+    anchor_ids: std::collections::BTreeMap<PathBuf, AnchorId>,
     /// The recursive anchor that failed to register something below its root,
     /// with the degraded message that produced; kept until that exact anchor
     /// is reinstalled or removed.
@@ -2441,7 +2412,10 @@ mod tests {
             state
         };
         let state = load();
-        assert_eq!(state.plan.pending, [missing.clone()]);
+        assert_eq!(
+            state.plan.pending.as_slice(),
+            std::slice::from_ref(&missing)
+        );
         assert!(!state.pending_moved(), "nothing changed");
         std::fs::write(root.join("unrelated"), "activity").unwrap();
         assert!(!state.pending_moved(), "unrelated activity is ignored");
@@ -2459,33 +2433,51 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_watch_is_tried_again_until_it_works() {
+    fn only_the_watch_of_a_replaced_directory_is_renewed() {
         let dir = tempfile::tempdir().unwrap();
-        let anchor = |name: &str| Anchor {
-            path: dir.path().join(name),
-            mode: Mode::Recursive,
-        };
-        std::fs::create_dir(dir.path().join("there")).unwrap();
-        let wanted = [anchor("there"), anchor("gone")];
+        let store = Store::open_in(&dir.path().join("history")).unwrap();
+        let mut capture = Capture::new(
+            store,
+            Output { json: false },
+            Limits {
+                base: Duration::from_secs(2),
+                max: Duration::from_secs(86400),
+            },
+        );
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
             Config::default(),
             |_: DebounceEventResult| {},
             NoCache,
         )
         .unwrap();
-        let mut installed = vec![];
-        assert!(retry_missing(&mut debouncer, &mut installed, &wanted[..1]));
-        assert_eq!(installed, wanted[..1]);
-        assert!(
-            !retry_missing(&mut debouncer, &mut installed, &wanted[..1]),
-            "nothing is missing any more"
-        );
-        // its path is gone, so the watch belongs on an ancestor now
-        assert!(retry_missing(&mut debouncer, &mut installed, &wanted));
-        assert_eq!(installed, wanted[..1]);
-        std::fs::create_dir(dir.path().join("gone")).unwrap();
-        assert!(retry_missing(&mut debouncer, &mut installed, &wanted));
+        let wanted = ["kept", "replaced"].map(|name| Anchor {
+            path: dir.path().join(name),
+            mode: Mode::Flat,
+        });
+        for anchor in &wanted {
+            std::fs::create_dir(&anchor.path).unwrap();
+        }
+        let installed = install(&mut debouncer, &[], &wanted, &mut capture).unwrap();
         assert_eq!(installed, wanted);
+        // a watch that is left alone keeps the warning about what it missed
+        for anchor in &wanted {
+            let message = anchor.path.display().to_string();
+            capture.partial_watch.push((anchor.clone(), message));
+        }
+        let before = capture.anchor_ids.clone();
+        std::fs::remove_dir(&wanted[1].path).unwrap();
+        std::fs::create_dir(&wanted[1].path).unwrap();
+        let installed = install(&mut debouncer, &installed, &wanted, &mut capture).unwrap();
+        assert_eq!(installed, wanted);
+        let renewed = wanted.iter().filter(|anchor| {
+            !capture
+                .partial_watch
+                .iter()
+                .any(|(kept, _)| kept == *anchor)
+        });
+        assert_eq!(renewed.collect::<Vec<_>>(), [&wanted[1]]);
+        assert_eq!(capture.anchor_ids[&wanted[0].path], before[&wanted[0].path]);
+        assert!(!anchor_replaced(&capture.anchor_ids, &wanted[1].path));
         debouncer.stop();
     }
 
@@ -2494,7 +2486,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path().join("anchor");
         std::fs::create_dir(&anchor).unwrap();
-        let ids = [(anchor.clone(), file_id::get_file_id(&anchor).unwrap())]
+        let ids = [(anchor.clone(), anchor_id(&anchor).unwrap())]
             .into_iter()
             .collect();
         std::fs::write(anchor.join("unrelated"), "activity").unwrap();
