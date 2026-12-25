@@ -30,7 +30,7 @@ pub(super) fn list() -> Listing {
                     listing.uninspected += 1;
                     listing.incomplete |= own
                         .as_ref()
-                        .is_none_or(|own| normally_readable(&proc_dir, own));
+                        .is_none_or(|own| may_hide_a_version(&proc_dir, own));
                 }
                 None
             }
@@ -79,14 +79,30 @@ fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
 }
 
-/// Whether the kernel lets this process read the executable of the one at
-/// `proc_dir` when nothing else, such as the sandbox of `mise exec`, forbids it.
-/// Some of the user's processes are never readable, such as `ssh-agent` or the
-/// user's systemd instance; they must not keep versions from being pruned.
-fn normally_readable(proc_dir: &Path, own: &Credentials) -> bool {
+/// Whether the process at `proc_dir`, whose executable this one may not read, can be
+/// one of the user's that runs from an installed version. Some of the user's
+/// processes are never readable, such as `ssh-agent` or the user's systemd instance;
+/// they must not keep versions from being pruned.
+fn may_hide_a_version(proc_dir: &Path, own: &Credentials) -> bool {
+    let Some(other) = Credentials::read(proc_dir) else {
+        return false;
+    };
     // The files of a process that hides itself (`PR_SET_DUMPABLE`) belong to root.
-    std::fs::symlink_metadata(proc_dir.join("exe")).is_ok_and(|exe| exe.uid() == own.uids[3])
-        && Credentials::read(proc_dir).is_some_and(|other| own.may_inspect(&other))
+    let owned =
+        std::fs::symlink_metadata(proc_dir.join("exe")).is_ok_and(|exe| exe.uid() == own.uids[3]);
+    let same_namespace = id_maps(proc_dir) == id_maps(Path::new("/proc/self"));
+    own.expects_to_read(&other, same_namespace, owned)
+        // It may have ended meanwhile.
+        && proc_dir.try_exists().unwrap_or(true)
+}
+
+/// The ID maps of a process, which show the user namespace it runs in: anyone may
+/// read them, while the link in `/proc/<pid>/ns` needs the same access as the
+/// executable. The initial namespace maps every ID, project IDs included. A kernel
+/// without user namespaces has no such files.
+fn id_maps(proc_dir: &Path) -> [Option<String>; 3] {
+    ["uid_map", "gid_map", "projid_map"]
+        .map(|name| std::fs::read_to_string(proc_dir.join(name)).ok())
 }
 
 /// What `ptrace(2)` compares under "Ptrace access mode checking".
@@ -117,6 +133,20 @@ impl Credentials {
             permitted: capabilities("CapPrm")?,
             effective: capabilities("CapEff")?,
         })
+    }
+
+    /// Whether a refusal by `other` says that this process is restricted or can't
+    /// tell, rather than that nobody but root may read `other`. `owned` says that the
+    /// files of `other` in `/proc` belong to this user.
+    fn expects_to_read(&self, other: &Self, same_namespace: bool, owned: bool) -> bool {
+        if same_namespace {
+            owned && self.may_inspect(other)
+        } else {
+            // The user may read what runs in a namespace of their own, unless it hides
+            // itself, so this one is hidden or root made the namespace. The
+            // capabilities of `other` count only there and say nothing here.
+            owned && other.uids.contains(&self.uids[3])
+        }
     }
 
     /// Whether `other` runs as the same user and group and has no capability that
@@ -233,10 +263,39 @@ mod tests {
     }
 
     #[test]
-    fn this_process_is_readable() {
+    fn a_process_in_another_user_namespace_may_hide_a_version() {
+        let own = Credentials::parse(STATUS).unwrap();
+        // It has every capability, but only in its own namespace.
+        let privileged = STATUS
+            .replace("CapPrm:\t0000000000000000", "CapPrm:\t000001ffffffffff")
+            .replace("CapEff:\t0000000000000000", "CapEff:\t000001ffffffffff");
+        let other = Credentials::parse(&privileged).unwrap();
+        assert!(own.expects_to_read(&other, false, true));
+        assert!(!own.expects_to_read(&other, true, true));
+        let elsewhere = privileged.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t7\t7\t7\t7");
+        let elsewhere = Credentials::parse(&elsewhere).unwrap();
+        assert!(!own.expects_to_read(&elsewhere, false, true));
+    }
+
+    #[test]
+    fn a_process_that_hides_itself_hides_no_version() {
+        let own = Credentials::parse(STATUS).unwrap();
+        for same_namespace in [true, false] {
+            assert!(own.expects_to_read(&own, same_namespace, true));
+            assert!(!own.expects_to_read(&own, same_namespace, false));
+        }
+    }
+
+    #[test]
+    fn this_process_may_hide_a_version() {
         let proc_dir = Path::new("/proc/self");
-        assert!(normally_readable(
+        assert!(may_hide_a_version(
             proc_dir,
+            &Credentials::read(proc_dir).unwrap()
+        ));
+        let ended = Path::new("/proc/0");
+        assert!(!may_hide_a_version(
+            ended,
             &Credentials::read(proc_dir).unwrap()
         ));
     }
