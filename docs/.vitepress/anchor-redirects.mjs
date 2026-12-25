@@ -835,6 +835,8 @@ export const anchorRedirects = {
     "/dev-tools/mise-lock-reference.html#platform-keys",
   "/dev-tools/mise-lock.html#python-dependency-graphs":
     "/dev-tools/mise-lock.html#dependency-graphs",
+  "/dev-tools/mise-lock.html#rebasing-upgrade-pull-requests":
+    "/dev-tools/upgrade-prs.html#rebase-a-pull-request",
   "/dev-tools/mise-lock.html#ruby-precompiled-build-revision-releases":
     "/dev-tools/mise-lock-reference.html#ruby-precompiled-build-revision-releases",
   "/dev-tools/mise-lock.html#runtime-resolution":
@@ -848,6 +850,8 @@ export const anchorRedirects = {
     "/dev-tools/mise-lock.html#overview",
   "/dev-tools/mise-lock.html#tool-entry-fields":
     "/dev-tools/mise-lock-reference.html#tool-entry-fields",
+  "/dev-tools/mise-lock.html#upgrade-pull-request-groups":
+    "/dev-tools/upgrade-prs.html#split-updates-into-groups",
   "/dev-tools/mise-lock.html#updating-versions":
     "/dev-tools/mise-lock.html#workflow",
   "/dev-tools/mise-lock.html#version-control":

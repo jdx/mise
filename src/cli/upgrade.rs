@@ -280,7 +280,7 @@ pub(crate) struct Upgrade {
     /// With `[upgrade_prs]` in mise.toml, each group there gets a pull request
     /// of its own on its own branch, and the tools and packages to upgrade,
     /// `--bump` and the release age come from the groups; see
-    /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups.
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups.
     /// A group that fails is reported and the others still run.
     ///
     /// Needs a clean working tree and a GitHub token (see
