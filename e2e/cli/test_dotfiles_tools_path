@@ -95,14 +95,25 @@ assert "cat ~/edited" "edited $HOME/.npmrc"
 # fnox that handles secrets
 mkdir -p ~/.config/mise mine
 cat >~/.config/mise/config.toml <<'TOML'
+[bootstrap.secrets.global]
+env = "GLOBAL_TOKEN"
+fnox = "TOKEN"
+
 [dotfiles]
 "~/.global-npmrc" = { mode = "fnox" }
+"~/global-token" = { source = "~/global.tera", mode = "template" }
 TOML
-printf '#!/bin/sh\necho from-path\n' >mine/fnox
+echo '{{ secret(name="global") }}' >~/global.tera
+printf '#!/bin/sh\necho "from-path $(command -v mytool || echo no tools)"\n' >mine/fnox
 chmod +x mine/fnox
-assert_succeed "MISE_SAFE=1 PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
-assert "cat ~/.global-npmrc" "from-path"
-rm ~/.global-npmrc
+# an activated shell has the project's tools ahead of the rest of PATH
+for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"'; do
+  # shellcheck disable=SC2016
+  assert_succeed "PATH=\"$PWD/mine:\$PATH\"; $shell; MISE_SAFE=1 mise dot apply --yes ~/.global-npmrc ~/global-token"
+  assert "cat ~/.global-npmrc" "from-path no tools"
+  assert "cat ~/global-token" "from-path no tools"
+  rm ~/.global-npmrc ~/global-token
+done
 assert_succeed "PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
 assert "cat ~/.global-npmrc" "stored by from-tools"
 rm ~/.config/mise/config.toml
