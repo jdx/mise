@@ -5,7 +5,8 @@ use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
 use crate::toolset::{
-    ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache,
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder, ToolSource,
+    reset_install_path_cache,
 };
 use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
@@ -522,7 +523,7 @@ impl Config {
                 &mut [],
             )
             .await?;
-        Ok(union.tool_request_set)
+        Ok(union.installs(self))
     }
 
     /// Loads the union plus the monorepo root directory's own effective
@@ -584,6 +585,10 @@ impl Config {
 
         let mut union = ToolRequestSet::new();
         let mut root_requests = ToolRequestSet::new();
+        let mut unique = match root_toolset {
+            RootToolset::FromRoot | RootToolset::Beside => UniqueRequests::by_lockfile(self),
+            RootToolset::Omit | RootToolset::Invocation => UniqueRequests::default(),
+        };
         // The union is not ordered by precedence (declared roots are appended
         // after global config), so `[plugins]` is merged one hierarchy at a
         // time: what a root adds replaces what this config already has.
@@ -608,7 +613,7 @@ impl Config {
                 .without_runtime_args()
                 .build(self)
                 .await?;
-            extend_monorepo_tool_request_set(&mut union, &root_trs);
+            extend_monorepo_tool_request_set(&mut union, &root_trs, &mut unique);
         }
 
         if root_toolset != RootToolset::Omit {
@@ -652,7 +657,7 @@ impl Config {
             } else {
                 &mut union
             };
-            extend_monorepo_tool_request_set(into, &root_trs);
+            extend_monorepo_tool_request_set(into, &root_trs, &mut unique);
         }
 
         // No config root replaces an entry of a global override file, or of the
@@ -697,6 +702,9 @@ enum RootToolset {
 
 pub struct MonorepoUnion {
     pub config_files: ConfigMap,
+    /// What the projects ask for. In a union for installing, projects that ask for the
+    /// same thing each have a request here if they have different lockfiles to record it
+    /// in; [`Self::installs`] has it once.
     pub tool_request_set: ToolRequestSet,
     pub repo_urls: HashMap<String, String>,
     /// The aliases and plugins of each project whose requests these are.
@@ -751,22 +759,66 @@ async fn load_config_hierarchy(
     load_config_files_from_paths(&paths, &dir_idiomatic_filenames).await
 }
 
-fn extend_monorepo_tool_request_set(union: &mut ToolRequestSet, requests: &ToolRequestSet) {
+fn extend_monorepo_tool_request_set(
+    union: &mut ToolRequestSet,
+    requests: &ToolRequestSet,
+    unique: &mut UniqueRequests,
+) {
     union
         .unknown_tools
         .extend(requests.unknown_tools.iter().cloned());
     for (_ba, tool_requests, source) in requests.iter() {
         for request in tool_requests {
-            let already_present = union.tools.get(request.ba()).is_some_and(|existing| {
-                existing
-                    .iter()
-                    .any(|existing| same_install(existing, request))
-            });
-            if !already_present {
+            let existing = union.tools.get(request.ba());
+            if unique.is_new(existing.map_or(&[], Vec::as_slice), request) {
                 union.add_version(request.clone(), source);
             }
         }
     }
+}
+
+/// Tells which requests a set of them has already.
+#[derive(Default)]
+struct UniqueRequests<'a> {
+    /// Set where requests for the same install are kept apart when they are recorded in
+    /// different lockfiles.
+    config: Option<&'a Config>,
+    lockfiles: HashMap<ToolSource, Option<PathBuf>>,
+}
+
+impl<'a> UniqueRequests<'a> {
+    fn by_lockfile(config: &'a Config) -> Self {
+        Self {
+            config: Some(config),
+            ..Default::default()
+        }
+    }
+
+    fn is_new(&mut self, existing: &[ToolRequest], request: &ToolRequest) -> bool {
+        let lockfile = self.lockfile_of(request.source());
+        !existing.iter().any(|other| {
+            self.lockfile_of(other.source()) == lockfile && same_install(other, request)
+        })
+    }
+
+    fn lockfile_of(&mut self, source: &ToolSource) -> Option<PathBuf> {
+        let config = self.config?;
+        if let Some(lockfile) = self.lockfiles.get(source) {
+            return lockfile.clone();
+        }
+        let lockfile = lockfile_of(config, source);
+        self.lockfiles.insert(source.clone(), lockfile.clone());
+        lockfile
+    }
+}
+
+/// The lockfile that the tools of `source` are written to, if one is in use.
+fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
+    if !Settings::get().lockfile_enabled() {
+        return None;
+    }
+    let (path, _) = lockfile::lockfile_path_for_tool_source(config, source)?;
+    (config.lockfile_creation_enabled() || path.exists()).then_some(path)
 }
 
 /// Whether two projects ask for the same thing by the same tool name.

@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::config::Settings;
-use crate::config::{Config, SettingsExt};
+use crate::config::{Config, LockedProjects, SettingsExt};
 use crate::errors::split_install_result;
 use crate::hooks::Hooks;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
@@ -12,8 +12,8 @@ use crate::task::TaskLoadContext;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
-    InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions,
-    Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
+    InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersion,
+    ToolVersionOptions, Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
 };
 use crate::ui::install_progress::install_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -454,7 +454,9 @@ impl Install {
             Some(union) => union.tool_request_set.clone(),
             None => config.get_tool_request_set().await?.clone(),
         };
-        let mut trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let installs = (monorepo_union.as_ref())
+            .map_or_else(|| base_trs.clone(), |union| union.installs(&install_config));
+        let mut trs = extend_tool_request_set(installs, &task_requests);
 
         // Expand wildcards (e.g., "pipx:*") to actual ToolArgs from config
         let mut has_unmatched_wildcard = false;
@@ -491,6 +493,7 @@ impl Install {
             .iter()
             .map(|ta| ta.ba.short.clone())
             .collect();
+        let mut named_tools: BTreeSet<String> = tools.iter().cloned().collect();
         // Collect set of tools that appear in any config file or in a
         // MISE_<TOOL>_VERSION env var. We can't use trs.sources here because
         // load_runtime_args overrides the underlying source with
@@ -561,7 +564,7 @@ impl Install {
                 )
                 .await?;
             base_trs = union.tool_request_set.clone();
-            trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+            trs = extend_tool_request_set(union.installs(&install_config), &task_requests);
         }
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
@@ -577,8 +580,11 @@ impl Install {
                 .await?;
         }
         tool_versions.extend(task_requests);
-        dedup_tool_requests(&mut tool_versions);
+        // Projects can make one request that their lockfiles pin differently.
+        let pins = monorepo_union.as_ref().map(|_| &*install_config);
+        dedup_tool_requests(&mut tool_versions, pins);
         ensure_compatible_install_requests(&tool_versions)?;
+        named_tools.extend(tool_versions.iter().map(|tr| tr.ba().short.clone()));
         let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
             warn!("no runtimes to install");
@@ -630,7 +636,7 @@ impl Install {
                 let ts = if self.monorepo {
                     ts_owned = Self::resolved_toolset_from_trs(
                         &rebuild_config,
-                        recorded(&monorepo_union, &base_trs),
+                        recorded(&rebuild_config, &monorepo_union, &base_trs),
                     )
                     .await?;
                     &ts_owned
@@ -639,16 +645,7 @@ impl Install {
                         .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
                         .await?
                 };
-                let current_versions = ts.list_current_versions();
-                // Match the configured package and options, not graph identity: accepting
-                // an edited sidecar deliberately changes the installed graph identity.
-                versions.retain(|tv| {
-                    current_versions.iter().any(|(_, cv)| {
-                        tv.ba() == cv.ba()
-                            && tv.version == cv.version
-                            && tv.request.options() == cv.request.options()
-                    })
-                });
+                let versions = configured_versions(&versions, ts);
 
                 config::rebuild_shims_and_runtime_symlinks_targeting(
                     &rebuild_config,
@@ -656,6 +653,7 @@ impl Install {
                     &versions,
                     &targeted_dirs,
                     crate::lockfile::LockfileUpdateMode::Normal,
+                    self.locked_projects(LockedProjects::Using(named_tools)),
                 )
                 .await
             }
@@ -716,6 +714,15 @@ impl Install {
             return Ok(vec![]);
         };
         Ok(tools.map(|ba| root.join(ba.tool_dir_name())).collect())
+    }
+
+    /// `projects` with `--monorepo`, and otherwise only the current one.
+    fn locked_projects(&self, projects: LockedProjects) -> LockedProjects {
+        if self.monorepo {
+            projects
+        } else {
+            LockedProjects::Current
+        }
     }
 
     /// How to resolve what the projects of a monorepo ask for, to see what they would
@@ -877,7 +884,9 @@ impl Install {
                 None => config.get_tool_request_set().await?.clone(),
             }
         });
-        let trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let installs = (monorepo_union.as_ref())
+            .map_or_else(|| base_trs.clone(), |union| union.installs(&install_config));
+        let trs = extend_tool_request_set(installs, &task_requests);
         let install_candidates = trs
             .tools
             .values()
@@ -1044,7 +1053,7 @@ impl Install {
                     let ts = if self.monorepo {
                         ts_owned = Self::resolved_toolset_from_trs(
                             &rebuild_config,
-                            recorded(&monorepo_union, &base_trs),
+                            recorded(&rebuild_config, &monorepo_union, &base_trs),
                         )
                         .await?;
                         &ts_owned
@@ -1053,24 +1062,14 @@ impl Install {
                             .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
                             .await?
                     };
-                    let current_versions = ts.list_current_versions();
-                    let versions = versions
-                        .iter()
-                        .filter(|tv| {
-                            current_versions.iter().any(|(_, current)| {
-                                tv.ba() == current.ba()
-                                    && tv.version == current.version
-                                    && tv.request.options() == current.request.options()
-                            })
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    let versions = configured_versions(&versions, ts);
                     config::rebuild_shims_and_runtime_symlinks_targeting(
                         &rebuild_config,
                         ts,
                         &versions,
                         &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
                         crate::lockfile::LockfileUpdateMode::Normal,
+                        self.locked_projects(LockedProjects::All),
                     )
                     .await
                 }
@@ -1141,6 +1140,50 @@ impl Install {
     }
 }
 
+/// Those of the `installed` versions that the config, resolved as `ts`, asks for. Projects of
+/// a monorepo that ask for the same thing share its install: it is in the result for each of
+/// them, as if installed there, so that each one's lockfile records it.
+fn configured_versions(installed: &[ToolVersion], ts: &Toolset) -> Vec<ToolVersion> {
+    let current = ts.list_current_versions();
+    let mut configured = vec![];
+    for tv in installed {
+        // Match the configured package and options, not graph identity: accepting
+        // an edited sidecar deliberately changes the installed graph identity.
+        let matching = (current.iter().map(|(_, cv)| cv))
+            .filter(|cv| {
+                tv.ba() == cv.ba()
+                    && tv.version == cv.version
+                    && tv.request.options() == cv.request.options()
+            })
+            .collect_vec();
+        if matching.is_empty() {
+            continue;
+        }
+        configured.push(tv.clone());
+        // A version named on the command line is no project's request.
+        if !(matching.iter()).any(|cv| cv.request.source() == tv.request.source()) {
+            continue;
+        }
+        for cv in matching {
+            // The tool name can stand for another backend in each project.
+            let shares_install = cv.ba().full_without_opts() == tv.ba().full_without_opts()
+                && cv.request.version() == tv.request.version()
+                && !(installed.iter()).any(|other| {
+                    other.request.source() == cv.request.source()
+                        && other.ba() == cv.ba()
+                        && other.version == cv.version
+                });
+            // What a lockfile has for the version already stays as it is.
+            if shares_install && !cv.resolved_from_lockfile() {
+                let mut tv = tv.clone();
+                tv.request = cv.request.clone();
+                configured.push(tv);
+            }
+        }
+    }
+    configured
+}
+
 /// Report a failed install ahead of a failure in the shim and lockfile rebuild
 /// that follows it. The rebuild refuses to write lockfiles after any failed
 /// install, so without this its generic "previous lockfiles were preserved"
@@ -1176,10 +1219,14 @@ fn tool_request_identity(request: &ToolRequest) -> ToolRequestIdentity {
 }
 
 /// The requests of a monorepo install as the lockfiles record them.
-fn recorded(union: &Option<config::MonorepoUnion>, installed: &ToolRequestSet) -> ToolRequestSet {
+fn recorded(
+    config: &Config,
+    union: &Option<config::MonorepoUnion>,
+    installed: &ToolRequestSet,
+) -> ToolRequestSet {
     let installed = installed.clone();
     match union {
-        Some(union) => union.recorded_requests(installed),
+        Some(union) => union.recorded_requests(config, installed),
         None => installed,
     }
 }
@@ -1202,9 +1249,16 @@ fn extend_tool_request_set(
     requests
 }
 
-fn dedup_tool_requests(requests: &mut Vec<ToolRequest>) {
+/// Keep one of the requests for the same thing, or with `pins` one for each version that
+/// the lockfiles of that config pin it at.
+fn dedup_tool_requests(requests: &mut Vec<ToolRequest>, pins: Option<&Config>) {
     let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(tool_request_identity(request)));
+    requests.retain(|request| {
+        seen.insert((
+            tool_request_identity(request),
+            pins.map(|config| request.pinned_version(config)),
+        ))
+    });
 }
 
 fn extend_toolset(toolset: &mut Toolset, additional: &[ToolRequest]) {

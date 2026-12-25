@@ -944,6 +944,14 @@ impl ToolRequest {
         self.lockfile_resolve_with_prefix(config, &query, prefix_boundary, false)
     }
 
+    /// The version that the lockfile pins this request at, or else the one it asks for.
+    pub fn pinned_version(&self, config: &Config) -> String {
+        match self.lockfile_resolve(config) {
+            Ok(Some(locked)) => locked.version,
+            _ => self.version(),
+        }
+    }
+
     /// The string used to match this request against lockfile entries, plus
     /// whether the match must respect version-separator boundaries.
     ///
