@@ -97,6 +97,7 @@ pub mod login_shell;
 mod macos_acl;
 pub mod macos_firewall;
 pub mod managed_files;
+mod merge_records;
 pub mod on_change;
 mod package_config;
 pub use mise_system_packages as packages;

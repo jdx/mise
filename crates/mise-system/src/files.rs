@@ -1919,6 +1919,18 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
         record_invalid(target, config, "format is only valid with merge", local);
         return None;
     }
+    if value
+        .as_table()
+        .is_some_and(|t| t.contains_key("prune") && !is_edit_merge(t))
+    {
+        record_invalid(
+            target,
+            config,
+            "prune is only valid with merge = true",
+            local,
+        );
+        return None;
+    }
     let encryption_declared = value
         .as_table()
         .is_some_and(|table| table.contains_key("encrypt"));

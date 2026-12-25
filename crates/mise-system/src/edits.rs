@@ -25,16 +25,18 @@
 //! `(path, id)` — a more local config overrides an edit with the same id,
 //! exactly like whole-file entries override by target.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
-use mise_util::structured_merge::{self, Format};
+use mise_util::structured_merge::{self, Format, OwnedKey, Pruned};
 use serde::Deserialize;
 
-use crate::files::FileState;
+use crate::files::{FileState, lexical_normalize};
 use crate::history::journal::{self, Capture};
 use crate::host::{Config, ConfigMap};
+use crate::merge_records;
 use crate::resources::ResourceOrigin;
 use crate::secrets::{self, SecretValues};
 use mise_ui::prompt;
@@ -90,6 +92,10 @@ pub(crate) struct EditTomlTable {
     /// newer mise versions warn and skip instead of failing to parse
     #[serde(default)]
     pub format: Option<String>,
+    /// `merge = true` only: remove a key that left the source from the target,
+    /// if it still holds the value mise last wrote
+    #[serde(default)]
+    pub prune: Option<bool>,
     /// merge only: octal permissions for the target when apply creates it;
     /// an existing target keeps the mode it has
     #[serde(default)]
@@ -125,6 +131,8 @@ pub enum EditOp {
         format: Format,
         /// only set keys the target has no value for
         missing_only: bool,
+        /// take keys that left the source out of the target again
+        prune: bool,
         /// the mode of the target when apply creates it (Unix only)
         permissions: Option<u32>,
     },
@@ -155,6 +163,11 @@ impl EditOp {
                 ..
             }
         )
+    }
+
+    /// a merge that removes the keys its source no longer sets
+    fn prunes(&self) -> bool {
+        matches!(self, Self::Merge { prune: true, .. })
     }
 
     /// whether rendering the edit's content runs the template engine
@@ -548,6 +561,7 @@ fn resolve_entry(
             comment: None,
             merge: None,
             format: None,
+            prune: None,
             permissions: None,
         },
         EditTomlEntry::Table(table) => table,
@@ -575,6 +589,9 @@ fn resolve_entry(
     }
     if entry.format.is_some() {
         bail!("\"{path_raw}\".{id}: format is only valid with merge, ignoring entry")
+    }
+    if entry.prune.is_some() {
+        bail!("\"{path_raw}\".{id}: prune is only valid with merge = true, ignoring entry")
     }
     let is_block = entry.block.is_some() || entry.source.is_some();
     let op = match (&is_block, &entry.line) {
@@ -765,6 +782,11 @@ fn merge_op(
             "\"{path_raw}\".{id}: merge must be true or \"missing\" when present, ignoring entry"
         ),
     };
+    if missing_only && entry.prune.is_some() {
+        bail!(
+            "\"{path_raw}\".{id}: prune needs merge = true: a key that merge = \"missing\" sets may hold a value the application chose, ignoring entry"
+        );
+    }
     if entry.block.is_some() || entry.line.is_some() {
         bail!("\"{path_raw}\".{id}: merge cannot be combined with block or line, ignoring entry");
     }
@@ -831,6 +853,7 @@ fn merge_op(
         template,
         format,
         missing_only,
+        prune: entry.prune == Some(true),
         permissions,
     })
 }
@@ -1050,7 +1073,7 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
 /// target, missing file, absent or corrupted markers) has been ruled out,
 /// and `--dry-run` skips template rendering entirely (see [`apply`]).
 pub fn check(config: &Config, req: &EditRequest) -> Result<FileState> {
-    let selected = if req.op.fills_missing_only() {
+    let selected = if req.op.fills_missing_only() || req.op.prunes() {
         edits_from_config(config)?
     } else {
         vec![]
@@ -1092,9 +1115,404 @@ pub fn check_selected(
                     },
                 );
             }
-            block_state(req, desired.as_deref())
+            let state = block_state(req, desired.as_deref())?;
+            if matches!(state, FileState::Applied)
+                && let Some(desired) = desired.as_deref()
+                && let Some(prune) = Prune::from_config(config, req, desired, selected)?
+            {
+                let pruned = prune.run(&file::read_to_string(&req.path)?)?;
+                if !pruned.removed.is_empty() {
+                    return Ok(FileState::Differs(format!(
+                        "no longer in the source: {}",
+                        pruned.removed.join(", ")
+                    )));
+                }
+            }
+            Ok(state)
         }
     }
+}
+
+/// A merge source rendered in this run.
+type RenderedMerge<'a> = (&'a EditRequest, Format, String);
+
+/// The keys a `prune = true` merge wrote and its source no longer sets, with
+/// what decides whether they can go.
+struct Prune {
+    format: Format,
+    /// every key the entry last wrote; once planned, only those to remove
+    recorded: Vec<OwnedKey>,
+    /// the source of the entry and of every other merge into the same file; a
+    /// key any of them sets stays
+    sources: Vec<String>,
+    /// other merges into the file whose source this run does not read. A
+    /// retired key may be one of theirs, so nothing is removed until an apply
+    /// that reads them.
+    unread: Vec<String>,
+    /// a dry run does not render the template of another entry it lists, so
+    /// what that entry sets is not known yet
+    conditional: bool,
+}
+
+/// What pruning does to a target.
+#[derive(Default)]
+struct Planned {
+    /// the text left, and the keys removed or given up
+    pruned: Pruned,
+    /// keys that would go, but wait for an apply that reads every other merge
+    waiting: Vec<OwnedKey>,
+}
+
+impl Prune {
+    /// `None` when `req` does not prune, or its source still sets every key it
+    /// wrote. `others` are the config's edits. A template among them that is
+    /// not in `rendered` is read only when it is one of `selected`, the
+    /// entries the command looks at, and never rendered for a `dry_run`.
+    fn new(
+        config: &Config,
+        req: &EditRequest,
+        desired: &str,
+        others: &[EditRequest],
+        rendered: &[RenderedMerge<'_>],
+        selected: &[EditRequest],
+        dry_run: bool,
+    ) -> Result<Option<Self>> {
+        let Some((format, recorded)) = Self::recorded(req, desired)? else {
+            return Ok(None);
+        };
+        let mut prune = Self {
+            format,
+            recorded,
+            sources: vec![desired.to_string()],
+            unread: vec![],
+            conditional: false,
+        };
+        let is = |a: &EditRequest, b: &EditRequest| a.path == b.path && a.id == b.id;
+        for other in others {
+            let EditOp::Merge {
+                format: other_format,
+                ..
+            } = &other.op
+            else {
+                continue;
+            };
+            if is(other, req) || !same_target(&other.path, &req.path) {
+                continue;
+            }
+            let known = rendered.iter().find(|(known, ..)| is(known, other));
+            let is_selected = selected.iter().any(|listed| is(listed, other));
+            let source = if *other_format != format {
+                None
+            } else if let Some((.., source)) = known {
+                Some(source.clone())
+            } else if other.op.is_template() && dry_run && is_selected {
+                prune.conditional = true;
+                continue;
+            } else if other.op.is_template() && !is_selected {
+                None
+            } else {
+                // a source that cannot be read is reported by its own entry
+                desired_content(config, other).ok().flatten()
+            };
+            match source {
+                Some(source) => prune.sources.push(source),
+                None => prune.unread.push(other.describe_op()),
+            }
+        }
+        let retired = prune.retired()?;
+        Ok((!retired.is_empty()).then_some(prune))
+    }
+
+    /// [`Self::new`] for a command that writes nothing and looks at the
+    /// `selected` entries, so it finds what applying those would remove. The
+    /// config is only read when a key is retired.
+    fn from_config(
+        config: &Config,
+        req: &EditRequest,
+        desired: &str,
+        selected: &[EditRequest],
+    ) -> Result<Option<Self>> {
+        if Self::recorded(req, desired)?.is_none() {
+            return Ok(None);
+        }
+        let others = edits_from_config(config)?;
+        Self::new(config, req, desired, &others, &[], selected, false)
+    }
+
+    /// The record of an entry that prunes, when `desired` retires a key in it.
+    fn recorded(req: &EditRequest, desired: &str) -> Result<Option<(Format, Vec<OwnedKey>)>> {
+        let EditOp::Merge {
+            format,
+            prune: true,
+            ..
+        } = &req.op
+        else {
+            return Ok(None);
+        };
+        let recorded = merge_records::load(req);
+        let retired = structured_merge::retired(*format, &recorded, &[desired])?;
+        Ok((!retired.is_empty()).then_some((*format, recorded)))
+    }
+
+    fn sources(&self) -> Vec<&str> {
+        self.sources.iter().map(String::as_str).collect()
+    }
+
+    fn retired(&self) -> Result<Vec<OwnedKey>> {
+        structured_merge::retired(self.format, &self.recorded, &self.sources())
+    }
+
+    /// Decide on `text`, which already has the source merged in. From here on
+    /// only the keys this removes can go, so a write removes no more than what
+    /// was confirmed.
+    fn plan(&mut self, text: &str) -> Result<Planned> {
+        let planned = self.run_all(text)?;
+        let (held, _) =
+            structured_merge::compare(self.format, text, &self.recorded, &self.sources())?;
+        self.recorded = held;
+        Ok(planned)
+    }
+
+    fn run_all(&self, text: &str) -> Result<Planned> {
+        if self.unread.is_empty() {
+            return Ok(Planned {
+                pruned: self.run(text)?,
+                waiting: vec![],
+            });
+        }
+        let (waiting, changed) =
+            structured_merge::compare(self.format, text, &self.recorded, &self.sources())?;
+        Ok(Planned {
+            pruned: Pruned {
+                text: text.to_string(),
+                removed: vec![],
+                changed: changed.iter().map(OwnedKey::display).collect(),
+            },
+            waiting,
+        })
+    }
+
+    /// Take the retired keys out of `text`, which already has the source
+    /// merged in.
+    fn run(&self, text: &str) -> Result<Pruned> {
+        if !self.unread.is_empty() {
+            return Ok(Pruned {
+                text: text.to_string(),
+                ..Default::default()
+            });
+        }
+        structured_merge::prune(self.format, text, &self.recorded, &self.sources())
+    }
+
+    /// Say what happened to the keys that left the source. The record drops
+    /// all but the waiting ones next, so this is said once.
+    fn report(&self, req: &EditRequest, planned: &Planned) {
+        let path = req.path.display_user();
+        let pruned = &planned.pruned;
+        if !pruned.removed.is_empty() {
+            info!("edits: removed {} from {path}", pruned.removed.join(", "));
+        }
+        if !pruned.changed.is_empty() {
+            warn!(
+                "edits: {} left the source of {} for {path}, but its value there is not known to be the one mise wrote, so it stays; remove it by hand if it is no longer needed",
+                pruned.changed.join(", "),
+                req.describe_op(),
+            );
+        }
+        if !planned.waiting.is_empty() {
+            let keys: Vec<_> = planned.waiting.iter().map(OwnedKey::display).collect();
+            info!(
+                "edits: {} left the source of {} for {path}; it stays until an apply that also includes {}",
+                keys.join(", "),
+                req.describe_op(),
+                self.unread.join(", ")
+            );
+        }
+    }
+}
+
+/// The text of `path`, empty when there is no such file.
+fn current_text(path: &Path) -> Result<String> {
+    if path.exists() {
+        file::read_to_string(path)
+    } else {
+        Ok(String::new())
+    }
+}
+
+/// The record of the keys `req` owns once it applied `desired`, with the
+/// retired ones that are `waiting`, to commit after that. An entry that does
+/// not prune has no record.
+fn stage_record(
+    req: &EditRequest,
+    desired: &str,
+    waiting: &[OwnedKey],
+) -> Result<Option<merge_records::Staged>> {
+    let EditOp::Merge { format, .. } = &req.op else {
+        return Ok(None);
+    };
+    if !req.op.prunes() {
+        merge_records::forget(req)?;
+        return Ok(None);
+    }
+    let mut keys = structured_merge::owned_keys(*format, desired)?;
+    keys.extend_from_slice(waiting);
+    merge_records::stage(req, keys).map(Some)
+}
+
+/// The records to release when `requests` are unapplied: what the merges with
+/// their targets and ids wrote, also those that they override in other loaded
+/// config files. An entry of a group that is not selected is not unapplied.
+pub fn records_of_edits(config: &Config, requests: &[EditRequest]) -> Result<Vec<PathBuf>> {
+    let requests = requests
+        .iter()
+        .map(|req| (lexical_normalize(&req.path), req.id.as_str()))
+        .collect::<HashSet<_>>();
+    // the selection that `edits_from_config` applies to every config root
+    let selection = crate::dotfile_groups::selection(&config.config_files());
+    let selected =
+        |group: Option<&str>| crate::dotfile_groups::group_selected(group, selection.as_deref());
+    let picked = |merge: &DeclaredMerge| {
+        requests.contains(&(lexical_normalize(&merge.target), merge.id.as_str()))
+            && selected(merge.group.as_deref())
+    };
+    loaded_records(config, picked, |record| {
+        requests.contains(&(record.target.clone(), record.id.as_str()))
+            && selected(record.group.as_deref())
+    })
+}
+
+/// The records to release when `groups` are unapplied: what their merges
+/// wrote, also when the group has changed or is no longer declared.
+pub fn records_of_groups(config: &Config, groups: &[String]) -> Result<Vec<PathBuf>> {
+    let picked = |group: &Option<String>| group.as_ref().is_some_and(|name| groups.contains(name));
+    loaded_records(
+        config,
+        |merge| picked(&merge.group),
+        |record| picked(&record.group),
+    )
+}
+
+/// The records of the loaded config files that `picked` accepts. One that
+/// cannot be read is known by its path, which names its target, id and config
+/// file: it is one of them when `declared` accepts every merge with these.
+fn loaded_records(
+    config: &Config,
+    declared: impl Fn(&DeclaredMerge) -> bool,
+    picked: impl Fn(&merge_records::MergeRecord) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let configs = config
+        .bootstrap_config_maps()
+        .into_iter()
+        .flatten()
+        .map(|(path, _)| merge_records::config_identity(&path))
+        .collect::<HashSet<_>>();
+    let (ours, others): (Vec<_>, Vec<_>) = declared_merges(config).into_iter().partition(declared);
+    let mut paths = ours
+        .iter()
+        .map(DeclaredMerge::record_path)
+        .collect::<HashSet<_>>();
+    // one file can declare the same target and id in a group and outside it
+    for other in &others {
+        paths.remove(&other.record_path());
+    }
+    let mut records = merge_records::list()?;
+    records.retain(|(path, record)| match record {
+        Some(record) => configs.contains(&record.config) && picked(record),
+        None => paths.contains(path),
+    });
+    Ok(records.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Stop owning the keys in `records`, so those that leave their sources later
+/// stay. Any other record that cannot be read stays, with a warning: it may be
+/// of an entry that is not unapplied. A `dry_run` prints them.
+pub fn release_records(records: &[PathBuf], dry_run: bool) -> Result<()> {
+    for (path, record) in merge_records::list()? {
+        if record.is_none() && !records.contains(&path) {
+            warn!(
+                "edits: merge record {} cannot be read, so it stays; delete it if it is of a merge you unapplied, or a later apply with prune = true may remove keys mise no longer owns",
+                path.display_user()
+            );
+        }
+    }
+    records
+        .iter()
+        .try_for_each(|path| merge_records::release(path, dry_run))
+}
+
+/// The merge edits of `groups`, whether or not they are selected.
+pub fn merges_of_groups(config: &Config, groups: &[String]) -> Vec<EditRequest> {
+    config
+        .bootstrap_config_maps()
+        .iter()
+        .flat_map(crate::dotfile_groups::group_edits)
+        .filter(|req| matches!(req.op, EditOp::Merge { .. }))
+        .filter(|req| req.group.as_ref().is_some_and(|name| groups.contains(name)))
+        .collect()
+}
+
+/// Forget what merges wrote that the loaded config files no longer declare.
+pub fn forget_undeclared_keys(config: &Config) -> Result<()> {
+    let (configs, declared) = declared_records(config);
+    merge_records::forget_undeclared(&configs, &declared)
+}
+
+/// The loaded config files, and the record paths of the merges in them.
+pub(crate) fn declared_records(config: &Config) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let configs = config.bootstrap_config_maps().into_iter().flatten();
+    let declared = declared_merges(config);
+    (
+        configs.map(|(path, _)| path).collect(),
+        declared.iter().map(DeclaredMerge::record_path).collect(),
+    )
+}
+
+/// A merge entry in one config file.
+struct DeclaredMerge {
+    target: PathBuf,
+    id: String,
+    config: PathBuf,
+    group: Option<String>,
+}
+
+impl DeclaredMerge {
+    fn record_path(&self) -> PathBuf {
+        merge_records::record_path(&self.target, &self.id, &self.config)
+    }
+}
+
+/// The merges in the loaded config files. An entry is declared while its key
+/// is there, also when it is not valid, a more local file overrides it, or its
+/// group is not selected.
+fn declared_merges(config: &Config) -> Vec<DeclaredMerge> {
+    let mut merges = vec![];
+    for (path, cf) in config.bootstrap_config_maps().into_iter().flatten() {
+        let mut tables = vec![];
+        if let Some(dotfiles) = cf.dotfiles_config() {
+            tables.push((None, dotfiles.0.into_iter().collect::<Vec<_>>()));
+        }
+        for (name, group) in cf.dotfile_groups_config().into_iter().flat_map(|g| g.0) {
+            if let Some(entries) = group.get("entries").and_then(|entries| entries.as_table()) {
+                tables.push((Some(name), entries.clone().into_iter().collect()));
+            }
+        }
+        for (group, entries) in tables {
+            for (key, value) in entries {
+                if value.get("merge").is_some()
+                    && let Some((path_raw, id)) = split_edit_key(&key)
+                {
+                    merges.push(DeclaredMerge {
+                        target: file::replace_path(&path_raw),
+                        id,
+                        config: path.clone(),
+                        group: group.clone(),
+                    });
+                }
+            }
+        }
+    }
+    merges
 }
 
 /// `text` as apply leaves it for a fill-only entry: enforced merges first,
@@ -1325,10 +1743,7 @@ fn split_existing(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
 /// this run applies is compared with the others it applies and with the
 /// config's other entries for the file; entries this run leaves alone are not
 /// compared with each other, since nothing here would write them.
-fn merge_conflicts(
-    applied: &[(&EditRequest, Format, String)],
-    unapplied: &[(&EditRequest, Format, String)],
-) -> Vec<String> {
+fn merge_conflicts(applied: &[RenderedMerge<'_>], unapplied: &[RenderedMerge<'_>]) -> Vec<String> {
     let mut problems = vec![];
     for (i, first) in applied.iter().enumerate() {
         for second in applied[i + 1..].iter().chain(unapplied) {
@@ -1339,8 +1754,8 @@ fn merge_conflicts(
 }
 
 fn merge_conflict(
-    (first, format, first_content): &(&EditRequest, Format, String),
-    (second, second_format, second_content): &(&EditRequest, Format, String),
+    (first, format, first_content): &RenderedMerge<'_>,
+    (second, second_format, second_content): &RenderedMerge<'_>,
 ) -> Option<String> {
     if !same_target(&first.path, &second.path) || format != second_format {
         return None;
@@ -1422,8 +1837,8 @@ fn unapplied_siblings<'a>(
     config: &Config,
     requests: &[EditRequest],
     siblings: &'a [EditRequest],
-    merged: &[(&EditRequest, Format, String)],
-) -> Vec<(&'a EditRequest, Format, String)> {
+    merged: &[RenderedMerge<'_>],
+) -> Vec<RenderedMerge<'a>> {
     let mut found = vec![];
     for sibling in siblings {
         let EditOp::Merge { format, .. } = &sibling.op else {
@@ -1481,12 +1896,16 @@ pub fn apply(
         .iter()
         .any(|req| matches!(req.op, EditOp::Merge { .. }))
     {
-        edits_from_config(config).unwrap_or_default()
+        match edits_from_config(config) {
+            // without the other entries, a key one of them sets could be removed
+            Err(err) if requests.iter().any(|req| req.op.prunes()) => return Err(err),
+            siblings => siblings.unwrap_or_default(),
+        }
     } else {
         vec![]
     };
     // every merge source rendered this run, for the cross-entry conflict check
-    let mut merged: Vec<(&EditRequest, Format, String)> = vec![];
+    let mut merged: Vec<RenderedMerge<'_>> = vec![];
     for req in requests {
         if let Some(p) = req.op.source_file()
             && !p.exists()
@@ -1579,6 +1998,54 @@ pub fn apply(
             todo.push((req, desired));
         }
     }
+    // keys that left the source of a `prune = true` entry. An entry with none
+    // to remove, and nothing else to change, still has its record to update
+    let mut prunes: Vec<(&EditRequest, Prune, Planned)> = vec![];
+    for (req, _, desired) in &merged {
+        let prune = Prune::new(
+            config,
+            req,
+            desired,
+            &siblings,
+            &merged,
+            if opts.dry_run { requests } else { &[] },
+            opts.dry_run,
+        );
+        let planned = prune.and_then(|prune| {
+            let Some(mut prune) = prune else {
+                return Ok(None);
+            };
+            let text = if req.path.exists() {
+                file::read_to_string(&req.path)?
+            } else {
+                String::new()
+            };
+            let planned = prune.plan(&apply_to_string(req, Some(desired), None, &text)?)?;
+            Ok(Some((prune, planned)))
+        });
+        match planned {
+            Ok(Some((prune, planned))) => {
+                if !planned.pruned.removed.is_empty()
+                    && !todo.iter().any(|(r, _)| std::ptr::eq(*r, *req))
+                {
+                    todo.push((req, Some(desired.clone())));
+                }
+                prunes.push((req, prune, planned));
+            }
+            Ok(None) => {}
+            Err(err) => problems.push(format!(
+                "  \"{}\" ({}): {err}",
+                req.path_raw,
+                req.describe_op()
+            )),
+        }
+    }
+    let pruned_by = |req: &EditRequest| {
+        prunes
+            .iter()
+            .find(|(r, ..)| std::ptr::eq(*r, req))
+            .map(|(_, prune, planned)| (prune, planned))
+    };
     // defaults go in after the values other entries set
     todo.sort_by_key(|(req, _)| req.op.fills_missing_only());
     let unapplied = unapplied_siblings(config, requests, &siblings, &merged);
@@ -1591,7 +2058,30 @@ pub fn apply(
             problems.join("\n")
         );
     }
+    // the entries this run leaves as they are: their keys are in place, so they
+    // are recorded as owned too
+    let record_unchanged = || -> Result<()> {
+        for (req, _, desired) in &merged {
+            if todo.iter().any(|(r, _)| std::ptr::eq(*r, *req)) {
+                continue;
+            }
+            let waiting = match pruned_by(req) {
+                Some((prune, planned)) => {
+                    prune.report(req, planned);
+                    planned.waiting.as_slice()
+                }
+                None => &[],
+            };
+            if let Some(record) = stage_record(req, desired, waiting)? {
+                record.commit();
+            }
+        }
+        Ok(())
+    };
     if todo.is_empty() {
+        if !opts.dry_run {
+            record_unchanged()?;
+        }
         info!("edits: all edits are applied");
         return Ok(true);
     }
@@ -1609,13 +2099,30 @@ pub fn apply(
             if opts.verbose && !conditional {
                 miseprintln!("  desired {}", req.describe_op());
             }
+            if let Some((prune, planned)) = pruned_by(req) {
+                let suffix = if prune.conditional {
+                    " (unless another entry sets it)"
+                } else {
+                    ""
+                };
+                for key in &planned.pruned.removed {
+                    miseprintln!("  remove {key}{suffix}");
+                }
+            }
         }
         return Ok(true);
     }
     if !opts.yes && console::user_attended_stderr() {
         let list = todo
             .iter()
-            .map(|(r, _)| format!("{} ({})", r.path_raw, r.describe_op()))
+            .map(|(r, _)| {
+                let removes = pruned_by(r)
+                    .map(|(_, planned)| &planned.pruned.removed)
+                    .filter(|removed| !removed.is_empty())
+                    .map(|removed| format!(", removing {}", removed.join(", ")))
+                    .unwrap_or_default();
+                format!("{} ({}{removes})", r.path_raw, r.describe_op())
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if !prompt::confirm(format!("edits: apply {list}?"))?.is_yes() {
@@ -1623,6 +2130,7 @@ pub fn apply(
             return Ok(false);
         }
     }
+    record_unchanged()?;
     let candidates = todo
         .iter()
         .map(|(req, _)| *req)
@@ -1643,38 +2151,68 @@ pub fn apply(
             // only those, once the file as earlier entries left it is known.
             // This comes before the journal, so a secret that cannot be read
             // leaves nothing to recover
+            let plan = pruned_by(req);
+            let prune = plan.map(|(prune, _)| prune);
+            // of the keys planned to go, those the file as it is now lets go
+            let mut planned = Planned::default();
+            let mut before = String::new();
             let with_secrets = match desired.as_deref() {
                 Some(desired) => {
-                    let text = if req.path.exists() {
-                        file::read_to_string(&req.path)?
-                    } else {
-                        String::new()
-                    };
-                    source_with_secrets(config, req, desired, &text, secrets)?
+                    before = current_text(&req.path)?;
+                    if let Some((prune, earlier)) = plan {
+                        let merged = apply_to_string(req, Some(desired), None, &before)?;
+                        planned = prune.run_all(&merged)?;
+                        planned
+                            .pruned
+                            .changed
+                            .extend(earlier.pruned.changed.iter().cloned());
+                    }
+                    source_with_secrets(config, req, desired, &before, secrets)?
                 }
                 None => None,
             };
             let desired = with_secrets.as_deref().or(desired.as_deref());
-            let pending =
-                journal::begin_changes_with(opts.part, &req.path_raw, edit_paths(&req.path))?;
-            let mode = creation_mode(&candidates, &req.path);
-            if apply_one(req, desired, mode, written)?
-                && let Some(mode) = mode
-            {
-                waiting.push((req.path.clone(), mode));
-            }
-            let last = !todo[i + 1..]
-                .iter()
-                .any(|(later, _)| same_target(&later.path, &req.path));
-            if last
-                && let Some(at) = waiting
+            let record = match desired {
+                Some(desired) => stage_record(req, desired, &planned.waiting)?,
+                None => None,
+            };
+            let changed = (|| -> Result<()> {
+                let pending =
+                    journal::begin_changes_with(opts.part, &req.path_raw, edit_paths(&req.path))?;
+                let mode = creation_mode(&candidates, &req.path);
+                if apply_one(req, desired, prune, mode, written)?
+                    && let Some(mode) = mode
+                {
+                    waiting.push((req.path.clone(), mode));
+                }
+                let last = !todo[i + 1..]
                     .iter()
-                    .position(|(path, _)| same_target(path, &req.path))
-            {
-                let (path, mode) = waiting.remove(at);
-                set_created_mode(&path, mode)?;
+                    .any(|(later, _)| same_target(&later.path, &req.path));
+                if last
+                    && let Some(at) = waiting
+                        .iter()
+                        .position(|(path, _)| same_target(path, &req.path))
+                {
+                    let (path, mode) = waiting.remove(at);
+                    set_created_mode(&path, mode)?;
+                }
+                journal::commit_changes(pending);
+                Ok(())
+            })();
+            if let Err(err) = changed {
+                if let Some(record) = record
+                    && current_text(&req.path).is_ok_and(|text| text == before)
+                {
+                    record.restore();
+                }
+                return Err(err);
             }
-            journal::commit_changes(pending);
+            if let Some(prune) = prune {
+                prune.report(req, &planned);
+            }
+            if let Some(record) = record {
+                record.commit();
+            }
         }
         Ok(())
     })();
@@ -1747,9 +2285,25 @@ pub fn print_diffs(config: &Config, requests: &[EditRequest]) -> Result<()> {
                 continue;
             }
         };
+        let prune = match desired
+            .as_deref()
+            .map(|desired| Prune::from_config(config, req, desired, requests))
+        {
+            Some(Ok(prune)) => prune,
+            None => None,
+            Some(Err(err)) => {
+                problems.push(format!(
+                    "  \"{}\" ({}): {err}",
+                    req.path_raw,
+                    req.describe_op()
+                ));
+                continue;
+            }
+        };
         if pre.is_none() && !req.op.fills_missing_only() {
             match block_state(req, desired.as_deref()) {
-                Ok(FileState::Applied) => continue,
+                // nothing left to compare unless keys may have to go
+                Ok(FileState::Applied) if prune.is_none() => continue,
                 Ok(_) => {}
                 Err(err) => {
                     problems.push(format!(
@@ -1788,7 +2342,7 @@ pub fn print_diffs(config: &Config, requests: &[EditRequest]) -> Result<()> {
                 continue;
             }
         };
-        let output = match apply_to_string(req, desired.as_deref(), &current) {
+        let output = match apply_to_string(req, desired.as_deref(), prune.as_ref(), &current) {
             Ok(output) => output,
             Err(err) => {
                 problems.push(format!(
@@ -2099,7 +2653,12 @@ pub fn apply_dry_run_to_string(
         return Ok(None);
     }
     let desired = desired_content(config, req)?;
-    apply_to_string(req, desired.as_deref(), text).map(Some)
+    let prune = match desired.as_deref() {
+        // the template of another entry is not rendered here either
+        Some(desired) => Prune::from_config(config, req, desired, &[])?,
+        None => None,
+    };
+    apply_to_string(req, desired.as_deref(), prune.as_ref(), text).map(Some)
 }
 
 /// The paths an edit may create or change: the file itself, captured whole,
@@ -2124,6 +2683,7 @@ fn edit_paths(path: &Path) -> Vec<(PathBuf, Capture)> {
 fn apply_one(
     req: &EditRequest,
     desired: Option<&str>,
+    prune: Option<&Prune>,
     create_mode: Option<u32>,
     written: &mut Vec<PathBuf>,
 ) -> Result<bool> {
@@ -2148,7 +2708,7 @@ fn apply_one(
             .wrap_err_with(|| format!("failed to replace symlink: {}", req.path.display_user()))?;
         // the copy is the raw source, which a template may leave unparseable;
         // fail before the link is gone rather than after
-        apply_to_string(req, desired, &file::read_to_string(tmp.path())?)?;
+        apply_to_string(req, desired, prune, &file::read_to_string(tmp.path())?)?;
         // a read-only source (a Nix store file, `chmod -w`) must not leave a
         // copy the merge cannot write
         #[cfg(unix)]
@@ -2183,7 +2743,7 @@ fn apply_one(
     } else {
         String::new()
     };
-    let out = apply_to_string(req, desired, &text)?;
+    let out = apply_to_string(req, desired, prune, &text)?;
     // a placeholder must never reach the file as if it were the secret
     if req.op.is_template() && secrets::has_deferred(&out) && !secrets::has_deferred(&text) {
         bail!(
@@ -2341,7 +2901,14 @@ pub(crate) fn splice_block(
     Ok(out)
 }
 
-fn apply_to_string(req: &EditRequest, desired: Option<&str>, text: &str) -> Result<String> {
+/// `text` with the edit applied, and with the keys of `prune` taken out after
+/// the merge, so a table that gets a new key as it loses its last one stays.
+fn apply_to_string(
+    req: &EditRequest,
+    desired: Option<&str>,
+    prune: Option<&Prune>,
+    text: &str,
+) -> Result<String> {
     match &req.op {
         EditOp::Merge {
             format,
@@ -2354,7 +2921,12 @@ fn apply_to_string(req: &EditRequest, desired: Option<&str>, text: &str) -> Resu
             } else {
                 structured_merge::merge(*format, text, desired)
             };
-            merged.wrap_err_with(|| format!("merge into \"{}\" failed", req.path.display_user()))
+            merged
+                .and_then(|merged| match prune {
+                    Some(prune) => Ok(prune.run(&merged)?.text),
+                    None => Ok(merged),
+                })
+                .wrap_err_with(|| format!("merge into \"{}\" failed", req.path.display_user()))
         }
         EditOp::Block { comment, .. } => {
             let desired = desired.expect("resolved block content");
@@ -2418,7 +2990,7 @@ mod tests {
 
         // a writable file is recorded and edited
         let mut written = vec![];
-        apply_one(&req, None, None, &mut written)?;
+        apply_one(&req, None, None, None, &mut written)?;
         assert_eq!(written, vec![path.clone()]);
         assert!(file::read_to_string(&path)?.contains("mise activate"));
 
@@ -2431,7 +3003,7 @@ mod tests {
             return Ok(());
         }
         let mut written = vec![];
-        assert!(apply_one(&req, None, None, &mut written).is_err());
+        assert!(apply_one(&req, None, None, None, &mut written).is_err());
         assert!(written.is_empty());
         assert_eq!(file::read_to_string(&path)?, "before\n");
         Ok(())
@@ -2455,6 +3027,7 @@ mod tests {
                 template: true,
                 format: Format::Ini,
                 missing_only: false,
+                prune: false,
                 permissions: None,
             },
             base: dir.path().to_path_buf(),
@@ -2468,7 +3041,7 @@ mod tests {
             group: None,
         };
         let mut written = vec![];
-        let err = apply_one(&req, Some("[app]\nk = 1\n"), None, &mut written).unwrap_err();
+        let err = apply_one(&req, Some("[app]\nk = 1\n"), None, None, &mut written).unwrap_err();
         assert!(
             format!("{err:?}").contains("failed to parse the INI target"),
             "{err:?}"
@@ -2506,6 +3079,7 @@ mod tests {
                     template: false,
                     format,
                     missing_only: false,
+                    prune: false,
                     permissions: None,
                 }
             );
@@ -2781,6 +3355,16 @@ mod tests {
                 "~/a/settings.json",
                 "block = \"x\"\nformat = \"jsonc\"",
                 "format is only valid with merge",
+            ),
+            (
+                "~/a/settings.json",
+                "source = \"s\"\nmerge = \"missing\"\nprune = true",
+                "prune needs merge = true",
+            ),
+            (
+                "~/a/settings.json",
+                "line = \"x\"\nprune = true",
+                "prune is only valid with merge = true",
             ),
         ] {
             let err = resolve(path, entry).unwrap_err().to_string();
