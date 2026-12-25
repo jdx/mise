@@ -2247,7 +2247,6 @@ fn merge_file_entry(
     let remove_empty = remove_empty.unwrap_or(false);
     let create_if_missing = create_if_missing.unwrap_or(false);
     let depends = depends.unwrap_or_default();
-    let requires_tools = requires_tools.unwrap_or(false);
     let dot_prefix = dot_prefix.unwrap_or(false);
     if let Some(group) = &group
         && let Err(err) = crate::dotfile_groups::validate_group_name(group)
@@ -2285,6 +2284,7 @@ fn merge_file_entry(
         include: include.is_some(),
         requires_tools: requires_tools.is_some(),
     };
+    let requires_tools = requires_tools.unwrap_or(false);
     let enabled = enabled.unwrap_or(true);
     let variants = variants.unwrap_or_default();
     let implied_variant_source = match validate_file_variants(
