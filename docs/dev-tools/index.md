@@ -154,6 +154,11 @@ or `--no-prune` to keep it; set
 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) to
 `false` to keep replaced versions by default.
 
+To keep a repository's tools, `mise.lock`, and project dependencies current
+with scheduled GitHub pull requests in place of Renovate or Dependabot, use
+`mise upgrade --pr`; see
+[Automated update pull requests](/dev-tools/upgrade-prs.html).
+
 ## Automatic tool updates {#automatic-tool-updates}
 
 A tool in your global config (`~/.config/mise/config.toml`) can keep itself up
@@ -363,6 +368,8 @@ feels slow.
   and the other languages mise installs itself.
 - [Lockfile](/dev-tools/mise-lock.html) records resolved versions and checksums
   so everyone gets the same builds.
+- [Update pull requests](/dev-tools/upgrade-prs.html) keep tools, lockfiles,
+  and project dependencies current with scheduled GitHub pull requests.
 - [Shims](/dev-tools/shims.html) covers editors and other programs that never
   see an activated shell, lazy tools, and command wrappers.
 - [Git provider tokens](/dev-tools/github-tokens.html) covers GitHub rate
