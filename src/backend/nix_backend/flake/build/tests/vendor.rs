@@ -374,6 +374,9 @@ echo 'module example.org/demo' > "$4/modules.txt"
         .unwrap();
     fs::set_permissions(vendor_file.path(), fs::Permissions::from_mode(0o600))?;
     fs::write(vendor_file.path(), "tampered")?;
+    // The retained build does not read the vendor tree, but restoring does.
+    assert_eq!(fs::read(replay(Some(&approvals))?)?, MODULE);
+    forget_retained_build(data.path())?;
     assert!(replay(Some(&approvals)).is_err());
     Ok(())
 }
