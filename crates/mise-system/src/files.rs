@@ -3919,7 +3919,7 @@ pub(crate) fn render_template(
         .render_dotfile(config, &raw, &req.base, &req.origin.config)
         .map_err(|err| {
             eyre::eyre!(
-                "[dotfiles].\"{}\": failed to render template {}: {err}",
+                "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                 req.target_raw,
                 req.source.display_user()
             )
@@ -3933,7 +3933,7 @@ pub fn render_template_for_oci(config: &Config, req: &FileRequest) -> Result<Str
         SecretValues::render_dotfile_for_oci(config, &raw, &req.base, &req.origin.config).map_err(
             |err| {
                 eyre::eyre!(
-                    "[dotfiles].\"{}\": failed to render template {}: {err}",
+                    "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                     req.target_raw,
                     req.source.display_user()
                 )

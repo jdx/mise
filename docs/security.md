@@ -557,9 +557,9 @@ build scripts, such as a `cargo:` crate's `build.rs`.
 These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
 
 - `exec()`, `read_file()`, `read_json()`, `read_yaml()`, `read_toml()` and
-  `get_env()` in templates, the `hash_file`, `file_size`, `last_modified`,
-  `canonicalize` and `worktree_slot` filters, and the `dir`, `file` and `exists` tests, in any
-  config.
+  `get_env()` in templates, `include` in dotfile templates, the `hash_file`,
+  `file_size`, `last_modified`, `canonicalize` and `worktree_slot` filters, and
+  the `dir`, `file` and `exists` tests, in any config.
 - Running tasks.
 - The tool options `postinstall` and `install_env`, and the `spm:` backend's
   `install_command`. `mise lock` does not run uv for a `pypi:` tool that sets
