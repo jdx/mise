@@ -1354,15 +1354,15 @@ fn add_source_files(
         let rel = deployed.strip_prefix(&req.target)?;
         for dir in rel.ancestors().skip(1) {
             if !dir.as_os_str().is_empty() {
-                entries.add_dir(oci_join(target, dir))?;
+                entries.add_dir(oci_join(target, dir)?)?;
             }
         }
         if let Some(text) = link {
-            entries.add_link(oci_join(target, rel), text)?;
+            entries.add_link(oci_join(target, rel)?, text)?;
             continue;
         }
         entries.add_file(
-            oci_join(target, rel),
+            oci_join(target, rel)?,
             file::read(source)?,
             source_mode(source)?,
         )?;
@@ -1424,8 +1424,9 @@ fn layer_link(
     }))
 }
 
-fn oci_join(target: &str, rel: &std::path::Path) -> String {
-    format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"))
+fn oci_join(target: &str, rel: &std::path::Path) -> Result<String> {
+    let path = format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"));
+    safe_oci_path(&path).ok_or_else(|| eyre::eyre!("[dotfiles]: {path:?} is not a safe OCI path"))
 }
 
 fn collect_source_as_files(
@@ -1440,10 +1441,7 @@ fn collect_source_as_files(
             if entry.file_type().is_dir() {
                 let rel = entry.path().strip_prefix(source)?;
                 if !rel.as_os_str().is_empty() {
-                    entries.add_dir(format!(
-                        "{target}/{}",
-                        rel.to_string_lossy().replace('\\', "/")
-                    ))?;
+                    entries.add_dir(oci_join(target, rel)?)?;
                 }
                 continue;
             }
@@ -1456,7 +1454,7 @@ fn collect_source_as_files(
                 continue;
             }
             let rel = entry.path().strip_prefix(source)?;
-            let path = format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"));
+            let path = oci_join(target, rel)?;
             entries.add_file(path, file::read(entry.path())?, source_mode(entry.path())?)?;
         }
     } else {
@@ -1581,19 +1579,22 @@ fn oci_target_path(req: &FileRequest) -> Result<String> {
             .to_string_lossy()
             .replace('\\', "/")
     };
-    // one spelling per path, so that entries are compared by where they go
-    let path = path
-        .split('/')
-        .filter(|part| !matches!(*part, "" | "."))
-        .collect::<Vec<_>>()
-        .join("/");
-    if path.is_empty() || path.split('/').any(|p| p == "..") {
-        bail!(
+    safe_oci_path(&path).ok_or_else(|| {
+        eyre::eyre!(
             "[dotfiles].\"{}\": target is not a safe OCI path",
             req.target_raw
-        );
-    }
-    Ok(path)
+        )
+    })
+}
+
+/// The one spelling of `path` in a layer, so that entries are compared by where
+/// they go. None for a path that is empty or steps up.
+fn safe_oci_path(path: &str) -> Option<String> {
+    let parts = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>();
+    (!parts.is_empty() && !parts.contains(&"..")).then(|| parts.join("/"))
 }
 
 fn source_mode(path: &std::path::Path) -> Result<u32> {
@@ -2439,6 +2440,17 @@ mod tests {
             for name in ["back\\slash", "dot-roundabout", "dot-detour", "dot-slashed"] {
                 std::fs::remove_file(source.join(name))?;
             }
+            // a name with backslashes is a path there, in its one spelling
+            symlink("nowhere", source.join("x\\.\\a"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.links["root/x/a"], PathBuf::from("nowhere"));
+            assert!(
+                entries
+                    .add_file("root/x/a/file".to_string(), vec![], 0o644)
+                    .is_err()
+            );
+            std::fs::remove_file(source.join("x\\.\\a"))?;
             // nor a directory that holds only what the layer skips
             nix::unistd::mkfifo(
                 &source.join("empty/pipe"),

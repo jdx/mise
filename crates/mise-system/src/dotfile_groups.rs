@@ -1525,6 +1525,10 @@ fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
             target.display_user()
         );
     }
+    // on Windows, a directory link is not removed as a file
+    if file::is_symlink_or_junction(target) {
+        return file::remove_symlink_or_junction(target);
+    }
     file::remove_file(target)
 }
 

@@ -80,6 +80,8 @@ Describe 'dotfiles-copy-symlinks' {
             return
         }
         cmd /c mklink /D source\link real 2>&1 | Out-Null
+        # deployed as a file link, since it leads nowhere yet
+        cmd /c mklink /D source\dangling missing 2>&1 | Out-Null
         mise dot apply --yes
         $LASTEXITCODE | Should -Be 0
         Set-Content -LiteralPath 'target\extra' -Value 'more'
@@ -92,8 +94,11 @@ Describe 'dotfiles-copy-symlinks' {
         Get-Content -LiteralPath 'source\alias' | Should -Be 'hi'
         (Get-Item -LiteralPath 'source\link').LinkType | Should -Be 'SymbolicLink'
         (Get-Item -LiteralPath 'source\link').Target | Should -Be 'real'
-        [System.IO.File]::GetAttributes((Join-Path (Get-Location) 'source\link')) -band [System.IO.FileAttributes]::Directory |
-            Should -Be ([System.IO.FileAttributes]::Directory)
+        (Get-Item -LiteralPath 'source\dangling').Target | Should -Be 'missing'
+        foreach ($link in 'link', 'dangling') {
+            [System.IO.File]::GetAttributes((Join-Path (Get-Location) "source\$link")) -band [System.IO.FileAttributes]::Directory |
+                Should -Be ([System.IO.FileAttributes]::Directory) -Because "$link is a directory link"
+        }
     }
 
     It 'gives a link its kind once the directory it leads to appears' {
@@ -109,8 +114,17 @@ Describe 'dotfiles-copy-symlinks' {
         New-Item -ItemType Directory -Path 'target\later' | Out-Null
         mise dot status --missing
         $LASTEXITCODE | Should -Not -Be 0
+        # the link is a written path, so its reload command runs
+        $root = (Get-Location).Path -replace '\\', '/'
+        "[history.reload]`n`"$root/target/early`" = `"echo reloaded> $root/reloaded`"`n" |
+            Out-File 'global.toml' -Encoding ascii
+        $global = [Environment]::GetEnvironmentVariable('MISE_GLOBAL_CONFIG_FILE', 'Process')
+        $env:MISE_GLOBAL_CONFIG_FILE = "$root/global.toml"
         mise dot apply --yes
-        $LASTEXITCODE | Should -Be 0
+        $applied = $LASTEXITCODE
+        [Environment]::SetEnvironmentVariable('MISE_GLOBAL_CONFIG_FILE', $global, 'Process')
+        $applied | Should -Be 0
+        'reloaded' | Should -Exist
         [System.IO.File]::GetAttributes((Join-Path (Get-Location) 'target\early')) -band [System.IO.FileAttributes]::Directory |
             Should -Be ([System.IO.FileAttributes]::Directory)
         mise dot status --missing
@@ -138,6 +152,70 @@ Describe 'dotfiles-copy-symlinks' {
         (Get-Item -LiteralPath "$live\link").LinkType | Should -BeNullOrEmpty
         Get-Content -LiteralPath "$live\link\S.md" | Should -Be 'mine'
         Get-Content -LiteralPath "$live\real\S.md" | Should -Be 's'
+    }
+
+    It 'removes a directory link by <Name>' -ForEach @(
+        @{ Name = 'unapply'; Declared = $true; Arguments = @('unapply', '--group', 'g', '--yes') }
+        @{ Name = 'unapply once undeclared'; Declared = $false; Arguments = @('unapply', '--group', 'g', '--yes') }
+        @{ Name = 'prune'; Declared = $false; Arguments = @('apply', '--prune', '--yes') }
+    ) {
+        if (-not (New-Case "group $Name" 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        $root = (Get-Location).Path -replace '\\', '/'
+        # the target lies outside dotfiles.root, where nothing is mise's to remove
+        "[settings.dotfiles]`nwindows_symlinks = true`nroot = `"$root/source`"`n`n[dotfile_groups.g]`nroot = `".`"`ntarget = `"$root/target`"`nmode = `"copy`"`n" |
+            Out-File 'mise.toml' -Encoding ascii
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'target\link').LinkType | Should -Be 'SymbolicLink'
+        if (-not $Declared) {
+            cmd /c rmdir source\link 2>&1 | Out-Null
+        }
+        mise dot @Arguments
+        $LASTEXITCODE | Should -Be 0
+        Test-Path -LiteralPath 'target\link' | Should -BeFalse
+        Get-Content -LiteralPath 'source\real\S.md' | Should -Be 's'
+    }
+
+    It 'puts a file in place of a directory link it recreated' {
+        if (-not (New-Case 'tofile' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        cmd /c rmdir source\link 2>&1 | Out-Null
+        Set-Content -LiteralPath 'source\link' -Value 'now'
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'target\link').LinkType | Should -BeNullOrEmpty
+        Get-Content -LiteralPath 'target\link' | Should -Be 'now'
+        Get-Content -LiteralPath 'target\real\S.md' | Should -Be 's'
+    }
+
+    It 'knows a recreated link when the config spells its directory in another case' {
+        if (-not (New-Case 'respelled' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        cmd /c rmdir source\link 2>&1 | Out-Null
+        New-Item -ItemType Directory -Path 'source\link' | Out-Null
+        Set-Content -LiteralPath 'source\link\S.md' -Value 'other'
+        (Get-Content -LiteralPath 'mise.toml' -Raw) -creplace '/target"', '/TARGET"' |
+            Out-File 'mise.toml' -Encoding ascii
+        (mise dot apply --dry-run 2>&1) -join "`n" | Should -Match 'replace symlink .*link with a directory'
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'target\link').LinkType | Should -BeNullOrEmpty
+        Get-Content -LiteralPath 'target\link\S.md' | Should -Be 'other'
+        Get-Content -LiteralPath 'target\real\S.md' | Should -Be 's'
     }
 
     It 'puts a directory in place of a link an entry outside a group recreated' {

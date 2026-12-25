@@ -649,9 +649,9 @@ impl DotfilesAdd {
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
                         }
-                        for (link, text) in &item.kept_links {
+                        for (link, saved) in &item.kept_links {
                             remove_path(link)?;
-                            file::restore_symlink(text, link)?;
+                            saved.write(link)?;
                         }
                         info!(
                             "dotfiles: copied {} to {}",
@@ -846,14 +846,14 @@ fn replaces_link(source: &std::path::Path, target: &std::path::Path, force: bool
 }
 
 /// The symlinks in `source` that capturing `target` would replace with the
-/// files copied from them, each with its text. The two are the directories of
-/// the directory copy `req`, or one beneath each.
+/// files copied from them. The two are the directories of the directory copy
+/// `req`, or one beneath each.
 fn source_links_to_keep(
     req: &FileRequest,
     source: &std::path::Path,
     target: &std::path::Path,
     force: bool,
-) -> Result<Vec<(PathBuf, PathBuf)>> {
+) -> Result<Vec<(PathBuf, file::SavedLink)>> {
     // a Git manifest's capture leaves symlinks alone
     if req.mode != FileMode::Copy
         || req.manifest.is_some()
@@ -875,8 +875,8 @@ fn source_links_to_keep(
             Err(_) => false,
         };
         if keep {
-            let text = std::fs::read_link(&link)?;
-            links.push((link, text));
+            let saved = file::SavedLink::read(&link)?;
+            links.push((link, saved));
         }
     }
     Ok(links)
@@ -897,8 +897,8 @@ struct PlannedAdd {
     /// a new file captured into the tree of `already_managed`, a group
     group_capture: bool,
     /// symlinks in the source to put back after a directory is captured
-    /// over them, each with its text
-    kept_links: Vec<(PathBuf, PathBuf)>,
+    /// over them
+    kept_links: Vec<(PathBuf, file::SavedLink)>,
 }
 
 impl PlannedAdd {
@@ -1071,12 +1071,12 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 enum PathBackup {
     Missing,
     Copied(PathBuf),
-    Symlink(PathBuf),
+    Symlink(file::SavedLink),
 }
 
 fn backup_path(path: &std::path::Path, backup: &std::path::Path) -> Result<PathBackup> {
     if path.is_symlink() {
-        Ok(PathBackup::Symlink(std::fs::read_link(path)?))
+        Ok(PathBackup::Symlink(file::SavedLink::read(path)?))
     } else if path.exists() {
         system::files::copy_path(path, backup)?;
         Ok(PathBackup::Copied(backup.to_path_buf()))
@@ -1093,11 +1093,11 @@ fn restore_paths(backups: &[(PathBuf, PathBackup)]) -> Result<()> {
             match backup {
                 PathBackup::Missing => {}
                 PathBackup::Copied(backup) => system::files::copy_path(backup, path)?,
-                PathBackup::Symlink(target) => {
+                PathBackup::Symlink(saved) => {
                     if let Some(parent) = path.parent() {
                         file::create_dir_all(parent)?;
                     }
-                    file::restore_symlink(target, path)?;
+                    saved.write(path)?;
                 }
             }
             Ok(())
@@ -1197,6 +1197,30 @@ fn rollback_add(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_restores_a_directory_link_that_leads_nowhere() -> Result<()> {
+        use std::os::windows::fs::FileTypeExt;
+
+        let root = tempfile::tempdir()?;
+        let link = root.path().join("link");
+        // needs Developer Mode or elevation
+        if std::os::windows::fs::symlink_dir("missing", &link).is_err() {
+            return Ok(());
+        }
+        let backup = backup_path(&link, &root.path().join("backup"))?;
+        remove_path(&link)?;
+        file::write(&link, "captured")?;
+        restore_paths(&[(link.clone(), backup)])?;
+        assert_eq!(std::fs::read_link(&link)?, PathBuf::from("missing"));
+        assert!(
+            std::fs::symlink_metadata(&link)?
+                .file_type()
+                .is_symlink_dir()
+        );
+        Ok(())
+    }
 
     #[test]
     fn rollback_uses_staged_cross_device_original() {

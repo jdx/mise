@@ -5572,8 +5572,8 @@ pub enum CopyKind {
 /// How the directory copy `req` deploys `source`, a path from its walk. A
 /// symlink is recreated with the same text, as `cp -P` does, whether or not
 /// it leads anywhere. A relative link that leaves the source directory for a
-/// regular file is copied as that file, because the same text leads somewhere
-/// else from the target.
+/// regular file, itself or through another link, is copied as that file,
+/// because the same text leads somewhere else from the target.
 pub fn copy_kind(req: &FileRequest, source: &Path) -> Result<CopyKind> {
     if !source.is_symlink() {
         return Ok(CopyKind::Content);
@@ -5581,7 +5581,7 @@ pub fn copy_kind(req: &FileRequest, source: &Path) -> Result<CopyKind> {
     let text = std::fs::read_link(source)?;
     let leaves_source = leaves_source(req, source, &text);
     let is_file = source.is_file();
-    if leaves_source && is_file {
+    if is_file && (leaves_source || leaves_through_link(req, source, &text)) {
         return Ok(CopyKind::Content);
     }
     // Windows refuses links by default, so they are opt-in there
@@ -5616,7 +5616,7 @@ fn deployed_link_text(req: &FileRequest, source: &Path, text: &Path) -> PathBuf 
         return target_rel(req, text);
     };
     let mut at = Some(dir);
-    let mut links = 40;
+    let mut links = MAX_LINKS;
     let mut out = PathBuf::new();
     for component in text.components() {
         let name = Path::new(component.as_os_str());
@@ -5625,32 +5625,67 @@ fn deployed_link_text(req: &FileRequest, source: &Path, text: &Path) -> PathBuf 
             continue;
         };
         out.push(target_rel(req, name));
-        at = deployed_step(&root, &dir, name, &mut links);
+        at = deployed_step(&root, &dir, name, &mut links).ok();
     }
     out
+}
+
+/// How many links [`deployed_step`] follows for one path, as many as Linux does.
+const MAX_LINKS: usize = 40;
+
+/// Why a deployed path does not lead to the deployed copy of a place.
+#[derive(Debug, PartialEq, Eq)]
+enum Astray {
+    /// it steps out of the entry's source directory
+    LeavesSource,
+    /// it goes through an absolute link, or cannot be followed
+    Elsewhere,
 }
 
 /// Where `name` leads from `dir`, a real directory of the source at `root`,
 /// while the deployed path leads to the deployed copy of the same place. An
 /// absolute link does not, even one back into the source: its text is deployed
 /// as it is. `links` is how many more links may be followed.
-fn deployed_step(root: &Path, dir: &Path, name: &Path, links: &mut usize) -> Option<PathBuf> {
+fn deployed_step(
+    root: &Path,
+    dir: &Path,
+    name: &Path,
+    links: &mut usize,
+) -> std::result::Result<PathBuf, Astray> {
     let path = lexical_normalize(&dir.join(name));
     if !path.starts_with(root) {
-        return None;
+        return Err(Astray::LeavesSource);
     }
     if !path.is_symlink() {
-        return Some(path);
+        return Ok(path);
     }
-    let text = std::fs::read_link(&path).ok()?;
-    *links = links.checked_sub(1)?;
+    let text = std::fs::read_link(&path).map_err(|_| Astray::Elsewhere)?;
+    *links = links.checked_sub(1).ok_or(Astray::Elsewhere)?;
     if !text.is_relative() {
-        return None;
+        return Err(Astray::Elsewhere);
     }
-    text.components()
-        .try_fold(path.parent()?.to_path_buf(), |at, component| {
-            deployed_step(root, &at, Path::new(component.as_os_str()), links)
-        })
+    let parent = path.parent().ok_or(Astray::Elsewhere)?.to_path_buf();
+    text.components().try_fold(parent, |at, component| {
+        deployed_step(root, &at, Path::new(component.as_os_str()), links)
+    })
+}
+
+/// Whether `text`, the relative link at `source`, goes through a directory link
+/// that leaves the source directory. That link is recreated and leads somewhere
+/// else from the target. What the last name is does not matter: a link there
+/// is deployed as whatever [`copy_kind`] makes of it.
+fn leaves_through_link(req: &FileRequest, source: &Path, text: &Path) -> bool {
+    let (Some(through), Ok(root), Some(Ok(dir))) = (
+        text.parent().filter(|_| text.is_relative()),
+        req.source.canonicalize(),
+        source.parent().map(Path::canonicalize),
+    ) else {
+        return false;
+    };
+    let mut links = MAX_LINKS;
+    through.components().try_fold(dir, |at, component| {
+        deployed_step(&root, &at, Path::new(component.as_os_str()), &mut links)
+    }) == Err(Astray::LeavesSource)
 }
 
 /// Whether `text`, the relative link at `source`, steps out of the entry's
@@ -5700,6 +5735,9 @@ fn link_in_place(target: &Path, text: &Path) -> bool {
 /// not its to remove. A `symlink-each` entry handles links beneath its target
 /// itself. `permissions` entries and edits still go through every link: unlike
 /// the others, they may lie beneath one that is still deployed.
+///
+/// The links are spelled as `req` spells them: on Windows, a config may name a
+/// directory in another case than it did when the link was recorded.
 fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     let walks = req.mode == FileMode::Copy && req.source.is_dir();
     let links_each = req.mode == FileMode::SymlinkEach && req.source.is_dir();
@@ -5719,7 +5757,10 @@ fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
         .flat_map(|record| record.paths)
         .chain(crate::copied_links::load()?)
         .filter(|path| path.link_text.is_some())
-        .filter(|path| path.target.starts_with(&req.target) || req.target.starts_with(&path.target))
+        .filter(|path| {
+            mise_util::path::strip_prefix_fs(&path.target, &req.target).is_some()
+                || mise_util::path::strip_prefix_fs(&req.target, &path.target).is_some()
+        })
         .filter(|path| path.is_owned())
         .map(|path| path.target)
         .unique()
@@ -5737,11 +5778,16 @@ fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     };
     Ok(links
         .into_iter()
-        .filter(|link| {
-            files
-                .iter()
-                .any(|target| (links_each || target != link) && target.starts_with(link))
+        .filter_map(|link| {
+            files.iter().find_map(|target| {
+                target
+                    .ancestors()
+                    .skip(usize::from(!links_each))
+                    .find(|dir| file::same_location_ignoring_case(dir, &link))
+            })
         })
+        .map(Path::to_path_buf)
+        .unique()
         .collect())
 }
 
@@ -9117,7 +9163,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                         // copied leaves the link alone and one that changes
                         // meanwhile cannot leave the target missing
                         let mut from = CopySource::open(&source, &target)?;
-                        file::remove_file(&target)?;
+                        file::remove_symlink_or_junction(&target)?;
                         written.push(target.clone());
                         let to = create_private(&target)
                             .wrap_err_with(copy_failure(&source, &target))?;
@@ -9161,6 +9207,9 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                         if file::symlink_needs_retype(link) {
                             file::retype_symlink(link)?;
                             changed = true;
+                            if !written.contains(link) {
+                                written.push(link.clone());
+                            }
                         }
                     }
                     if !changed {

@@ -54,6 +54,17 @@ assert_succeed "mise dot apply --yes"
 assert_fail "test -L ~/rc"
 assert "cat ~/rc" "shared"
 assert_succeed "mise dot status --missing"
+# also when it leaves through another link, which leads elsewhere from the target
+ln -s ../shared home/outward
+ln -s outward/rc home/through
+ln -s rc home/direct
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/outward" ../shared
+assert_fail "test -L ~/through"
+assert "cat ~/through" "shared"
+assert_link "$HOME/direct" rc
+assert "cat ~/direct" "shared"
+assert_succeed "mise dot status --missing"
 
 # a changed link is repointed, a link the user changed is put back, and
 # neither is written through

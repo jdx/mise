@@ -144,8 +144,9 @@ A symlink inside the source of a directory `copy` is recreated at the target
 with the same link text, like `cp -P`, whether it leads to a file, to a
 directory, or to nothing yet. With [`dot_prefix`](/dotfiles/groups.html), the
 names the link goes through are translated too. A relative link that leads out
-of the source directory to a file is copied as that file instead, because the
-same text would lead somewhere else from the target. On Windows, mise recreates
+of the source directory to a file, itself or through another link, is copied as
+that file instead, because the same text would lead somewhere else from the
+target. On Windows, mise recreates
 links only with
 [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
 on: without it, a link to a file is copied as that file, and any other link is
