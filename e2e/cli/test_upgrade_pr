@@ -508,11 +508,13 @@ assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-verify close 
 assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
 assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
 rm "$MISE_CONFIG_DIR/config.toml"
-# Nor does one that someone closes as the push lands.
+# Nor does one that someone closes as the push lands. The new title makes this
+# commit differ from the last one even within the same second: git would not
+# push the same commit again, and the hook would not run.
 python3 ../close.py open
 printf '#!/bin/sh\npython3 "%s/../close.py"\n' "$PWD" >"$REMOTE/hooks/post-receive"
 chmod +x "$REMOTE/hooks/post-receive"
-assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr 2>&1" "pull request #1 was closed while mise/upgrade was pushed"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-title 'closed by the push' 2>&1" "pull request #1 was closed while mise/upgrade was pushed"
 assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
 rm "$REMOTE/hooks/post-receive"
 python3 ../close.py open
