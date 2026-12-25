@@ -479,7 +479,8 @@ fnox set --file ~/.npmrc
 with permissions `0600`, unless [`permissions`](#permissions) sets others.
 `mise dot edit ~/.npmrc` runs `fnox edit --file`, which stores your change in
 fnox; apply again to deploy it. mise uses the `fnox` installed from `[tools]`,
-or else the one on `PATH`. When a variant
+or else the one on `PATH`, and only the one on `PATH` in
+[safe mode](/security.html#safe-mode). When a variant
 selects another `target`, fnox looks the file up by that path, so store it
 there with `fnox set --file`. `mise dot add` does not capture fnox files,
 because it would copy the secret into your dotfiles repository.
