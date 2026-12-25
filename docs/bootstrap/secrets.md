@@ -119,7 +119,8 @@ the input as `fnox` without contacting fnox.
 
 fnox must be installed from [`[tools]`](/dev-tools/) or on `PATH` when mise
 resolves the secret. In [safe mode](/security.html#safe-mode) mise uses
-only the one on `PATH`. A full `mise bootstrap`
+only the one on `PATH`, without the directories that `mise activate` and shims
+add. A full `mise bootstrap`
 renders most templates before it changes anything, so install fnox before you
 run it. The exception is a `merge = "missing"` template, whose secrets mise
 resolves when it applies that entry, so an earlier bootstrap phase can install
