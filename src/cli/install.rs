@@ -207,20 +207,15 @@ pub(crate) fn reject_os_excluded(requests: Vec<ToolRequest>) -> Result<Vec<ToolR
 
 impl Install {
     /// a bare `mise install` (install everything missing from config), as run
-    /// by `mise bootstrap`
+    /// by `mise bootstrap`, which hints about missing packages itself once it
+    /// has installed the ones it is going to
     pub(crate) fn new_bare(dry_run: bool, yes: bool) -> Self {
         Self {
             dry_run,
             yes,
+            skip_packages_hint: true,
             ..Default::default()
         }
-    }
-
-    /// `mise bootstrap` installs plugin packages after its tools, so a hint
-    /// that they are missing would suggest what the same run does next
-    pub(crate) fn skip_packages_hint(mut self, skip: bool) -> Self {
-        self.skip_packages_hint = skip;
-        self
     }
 
     pub(crate) fn inherit_root_yes(&mut self, yes: bool) {

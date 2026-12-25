@@ -1571,19 +1571,9 @@ impl Bootstrap {
                 .await?;
             if let Some(user) = &as_user {
                 as_user::run_part(user, BootstrapPart::Tools, part_flags)?;
-                // The account's part never hints: root installs the packages.
-                if skip.contains(&BootstrapPart::Packages) {
-                    Install::hint_missing_system_packages().await;
-                }
             } else {
                 info!("bootstrap: tools");
-                // Packages are installed below, or by the root bootstrap this
-                // part runs for, which hints itself when it skips them.
-                let packages_follow = !skip.contains(&BootstrapPart::Packages) || in_user_part;
-                Install::new_bare(self.dry_run, self.yes)
-                    .skip_packages_hint(packages_follow)
-                    .run()
-                    .await?;
+                Install::new_bare(self.dry_run, self.yes).run().await?;
                 if self.upgrade {
                     info!("bootstrap: upgrading tools");
                     Upgrade::new_bare(self.dry_run, self.yes)
@@ -1629,6 +1619,15 @@ impl Bootstrap {
                 self.run_hooks(&config, &hooks, BootstrapHookPhase::PostPackages)
                     .await?;
             }
+        }
+
+        // The hint `mise install` ends with, once no package step is left: what is
+        // missing now stays missing, such as a package a dotfile just declared. A
+        // dry run that covers packages has already listed the missing ones, and
+        // the account's part leaves the hint to the root bootstrap.
+        let packages_previewed = self.dry_run && !skip.contains(&BootstrapPart::Packages);
+        if !skip.contains(&BootstrapPart::Tools) && !in_user_part && !packages_previewed {
+            Install::hint_missing_system_packages().await;
         }
 
         // Settings plugins run after tools, like package plugins: a plugin's `requires` may be a

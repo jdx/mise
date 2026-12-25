@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 # `mise install` hints once when [bootstrap.packages] entries are missing.
-# `mise bootstrap` installs plugin packages right after its tools, so it does not
-# suggest what it is about to do, and does not use up the one-time hint.
+# `mise bootstrap` hints only after its last package step, so it does not suggest
+# what it is about to do, and does not use up the one-time hint.
 
 require_cmd script
 
@@ -52,6 +52,11 @@ EOS
 
 hint="1 system package(s) from [bootstrap.packages] are missing"
 
+# forgets that the hint was shown and that the packages were checked today
+reset_hint() {
+  rm -rf "$MISE_STATE_DIR/hints" "$MISE_STATE_DIR/system-packages-checked"
+}
+
 on_pty() {
   timeout 60 script -qec "$1" /dev/null </dev/null 2>&1
 }
@@ -64,14 +69,63 @@ output="$(on_pty 'mise bootstrap --yes')"
 assert_contains_text "$output" "bootstrap: plugin packages"
 assert_not_contains_text "$output" "$hint"
 assert_succeed "test -e $HOME/.fake-packages/hello"
+assert_fail "test -e $MISE_STATE_DIR/hints/system_packages_missing"
 
 # Without the packages part nothing installs them, so the hint is still useful.
 rm "$HOME/.fake-packages/hello"
+reset_hint
 output="$(on_pty 'mise bootstrap --yes --skip packages')"
 assert_contains_text "$output" "$hint"
 assert_fail "test -e $HOME/.fake-packages/hello"
 
 # `mise install` still hints.
-rm -rf "$MISE_STATE_DIR/hints" "$MISE_STATE_DIR/system-packages-checked"
+reset_hint
 output="$(on_pty 'mise install')"
+assert_contains_text "$output" "$hint"
+
+# A dotfile can declare a system package after the system packages step. That run
+# does not install it, so it says so, and counts only that package.
+if [[ "$(uname -s)" != "Linux" ]]; then
+  exit 0
+fi
+mkdir -p fakebin
+cat <<'EOS' >fakebin/pacman
+#!/bin/sh
+# nothing is installed
+case "$1" in
+-T)
+	shift 2
+	printf '%s\n' "$@"
+	exit 127
+	;;
+-Qi) ;;
+-Q)
+	shift 2
+	for arg in "$@"; do echo "error: package '$arg' was not found" >&2; done
+	exit 1
+	;;
+*)
+	echo "unexpected: pacman $*" >&2
+	exit 99
+	;;
+esac
+EOS
+chmod +x fakebin/pacman
+export PATH="$PWD/fakebin:$PATH"
+
+cat >late.toml <<'EOS'
+[bootstrap.packages]
+"pacman:late" = "latest"
+EOS
+cat >mise.toml <<'EOS'
+[bootstrap.packages]
+"fake:hello" = "latest"
+
+[dotfiles]
+"~/.config/mise/conf.d/late.toml" = { source = "late.toml", mode = "copy" }
+EOS
+rm -f "$HOME/.fake-packages/hello"
+reset_hint
+output="$(on_pty 'mise bootstrap --yes')"
+assert_succeed "test -e $HOME/.fake-packages/hello"
 assert_contains_text "$output" "$hint"
