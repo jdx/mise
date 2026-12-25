@@ -743,7 +743,7 @@ pub(crate) fn unpack_read_contents() -> bool {
 /// Every option lookup and template of an install uses this one, and not the platform mise
 /// was built for, so that the `url`, its checksum and the lockfile key name the same build.
 /// `baseline` is there on an x64 CPU without AVX2, for `avx2()`.
-fn install_target() -> PlatformTarget {
+pub(crate) fn install_target() -> PlatformTarget {
     unpack_target().unwrap_or_else(|| {
         let mut platform = Platform::current();
         if platform.arch == "x64" && !crate::platform::host_has_avx2() {
@@ -1097,7 +1097,12 @@ fn tera_for(target: &PlatformTarget) -> crate::tera::TeraEngine {
 /// Renders a template that must not fall back to its source text on failure, such as
 /// a credential header: sending a literal `{{ env.TOKEN }}` to a server is worse than
 /// failing. `version` is only defined for templates rendered for a concrete version.
-pub(crate) fn template_string_strict(template: &str, version: Option<&str>) -> Result<String> {
+/// `os()` and `arch()` are those of `target`, the platform the request is for.
+pub(crate) fn template_string_strict(
+    template: &str,
+    version: Option<&str>,
+    target: &PlatformTarget,
+) -> Result<String> {
     if !crate::tera::contains_template_syntax(template) {
         return Ok(template.to_string());
     }
@@ -1105,7 +1110,7 @@ pub(crate) fn template_string_strict(template: &str, version: Option<&str>) -> R
     if let Some(version) = version {
         ctx.insert("version", version);
     }
-    let mut tera = tera_for(&install_target());
+    let mut tera = tera_for(target);
     Ok(crate::tera::render_str(&mut tera, template, &ctx)?)
 }
 
