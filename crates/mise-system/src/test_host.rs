@@ -58,6 +58,7 @@ fn init() {
         mise_env_with_auto: || &[],
         mise_env_for_child: Vec::new,
         installed_tool_paths: Vec::new,
+        is_shim_file: |_| false,
         verify_release_signature,
         parse_config_file: |path| {
             let body = mise_util::file::read_to_string(path)?;

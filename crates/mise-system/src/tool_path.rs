@@ -88,7 +88,7 @@ pub fn command(program: &str) -> Option<Command> {
     let path = env::path_before_activation();
     if mise_settings::Settings::get().safe {
         let path = without_mise(&path);
-        let bin = file::which_spawnable_in(program, &path)?;
+        let bin = which_no_shim(program, &path)?;
         return Some(with_path(Command::new(bin), &path, None));
     }
     let tools = crate::host::installed_tool_paths();
@@ -106,7 +106,7 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
         let path = without_mise(&env::path_before_activation());
         // looked up here, as Windows goes on to the `PATH` of this process for
         // a name that is not on the one the command gets
-        let bin = file::which_spawnable_in(program, &path)?;
+        let bin = which_no_shim(program, &path)?;
         with_path(Command::new(bin), &path, None)
     } else {
         let tools = crate::host::installed_tool_paths();
@@ -115,6 +115,14 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     };
     command.current_dir(dir);
     Some(command)
+}
+
+/// `program` in `path`, passing over a shim, as mise's can also be in a shared
+/// directory that [`without_mise`] keeps.
+fn which_no_shim(program: &str, path: &[PathBuf]) -> Option<PathBuf> {
+    path.iter()
+        .filter_map(|dir| file::which_spawnable_in(program, std::slice::from_ref(dir)))
+        .find(|bin| !crate::host::is_shim_file(bin))
 }
 
 /// `path` for a command that handles secrets in safe mode. A project can still
@@ -178,9 +186,10 @@ mod tests {
         let before = cache_scope(&bin);
         assert_eq!(cache_scope(&bin), before);
         std::fs::remove_dir(&bin[0])?;
-        // file times can be coarse
-        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::create_dir(&bin[0])?;
+        // set, as file times can be too coarse to tell the two apart
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        file::set_times(&bin[0], None, Some(later))?;
         assert_ne!(cache_scope(&bin), before);
         Ok(())
     }
