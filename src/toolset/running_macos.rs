@@ -14,12 +14,17 @@ const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * libc::MAXPATHLEN as usize;
 
 pub(super) fn list() -> Listing {
     let mut listing = Listing::default();
-    for pid in pids() {
+    let pids = pids();
+    // At least this process runs.
+    listing.incomplete = pids.is_empty();
+    for pid in pids {
         let exe = exe_path(pid);
-        if exe.is_none() {
-            // Other users' processes, and zombies.
+        if let Err(err) = &exe {
+            // Zombies, and processes the system gives no details about.
             listing.uninspected += 1;
+            listing.incomplete |= err.kind() == std::io::ErrorKind::PermissionDenied;
         }
+        let exe = exe.ok();
         let args = command_line_paths(pid);
         if exe.is_none() && args.is_empty() {
             continue;
@@ -56,13 +61,16 @@ fn pids() -> Vec<libc::pid_t> {
     pids
 }
 
-fn exe_path(pid: libc::pid_t) -> Option<PathBuf> {
+fn exe_path(pid: libc::pid_t) -> std::io::Result<PathBuf> {
     let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: the buffer is `buf.len()` bytes long.
     let len =
         unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
-    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or_else(std::io::Error::last_os_error)?;
+    Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
 fn process_name(pid: libc::pid_t, exe: Option<&std::path::Path>) -> String {

@@ -283,7 +283,8 @@ alone, so a tool that is still configured installs again on the next
 used, and no tool stub that has run, still needs. mise records those files in
 `~/.local/state/mise/tracked-configs` and `tracked-stubs`. It keeps versions
 that a running process started from. When some of your processes are hidden from mise,
-such as under `mise exec --deny-write` on Linux, it deletes nothing. Run `mise ls --prunable` or
+such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-env` on
+macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
 
 A recorded file that is deleted stops protecting its versions straight away.

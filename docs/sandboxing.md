@@ -194,7 +194,9 @@ exported there stays readable to a command running as the same user. None of
 this holds for a command running as root. Against a command you do not trust,
 also restrict writes with `--deny-write` or `--deny-all`: on Linux a command
 under a read or write restriction runs in a Landlock domain, which cannot read
-the environment of processes outside it.
+the environment of processes outside it. On macOS a command under environment
+filtering or a read or write restriction cannot read the environment of processes
+outside its sandbox; see [macOS](#macos).
 
 ## When the sandbox blocks something
 
@@ -328,6 +330,15 @@ When reads are restricted, sandboxed programs can still list the names directly
 under `/` and look up the directories that lead to each allowed path, which many
 runtimes need to find their own location. They cannot list those directories or
 read anything else in them.
+
+When environment variables, reads or writes are restricted, a command cannot read the
+environment of processes outside its sandbox. Some information about other processes
+stays visible, including their arguments, so do not pass secrets as arguments.
+
+A restricted command can start another restricted command only if both have the same
+read, write, network and process restrictions, because macOS refuses a second sandbox
+that differs from the first. Their environment lists may differ. For example, a task
+with `deny_env = true` cannot run a task with `deny_net = true`.
 
 ### Windows
 
