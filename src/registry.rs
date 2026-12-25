@@ -2642,19 +2642,36 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
     // `platforms.<key>.url`, and `platform_aliases()` has no emulation rule of its own, so
     // windows/arm64 would resolve a backend and fail to find a URL. `android-cli` declares the
     // block explicitly rather than relying on a lookup fallback, and it has to stay pointed at the
-    // x64 download -- Google publishes no arm64 build at all.
+    // x64 download -- Google publishes no Windows arm64 build.
     #[test]
     fn android_cli_serves_windows_arm64_the_x64_download() {
         use super::*;
 
         let rt = BAKED_REGISTRY.get("android-cli").unwrap();
-        let opts = rt.backend_options("http:android-cli", None);
-        for key in ["url", "checksum_url", "bin"] {
-            let arm64 = opts.get_nested_string(&format!("platforms.windows-arm64.{key}"));
-            let x64 = opts.get_nested_string(&format!("platforms.windows-x64.{key}"));
-            assert!(arm64.is_some(), "platforms.windows-arm64.{key} is missing");
-            assert_eq!(arm64, x64, "windows-arm64 {key} should be the x64 one");
+        for version in ["1.0.15985488", "1.1.17205650"] {
+            let opts = rt.backend_options("http:android-cli", Some(version));
+            for key in ["url", "checksum_url", "bin"] {
+                let arm64 = opts.get_nested_string(&format!("platforms.windows-arm64.{key}"));
+                let x64 = opts.get_nested_string(&format!("platforms.windows-x64.{key}"));
+                assert!(arm64.is_some(), "platforms.windows-arm64.{key} is missing");
+                assert_eq!(arm64, x64, "windows-arm64 {key} should be the x64 one");
+            }
         }
+    }
+
+    // Google has linux-arm64 downloads for the 1.1 builds and not for the 1.0 ones. A URL that
+    // 404s fails the whole `mise lock` of a project pinned to 1.0, not only that platform.
+    #[test]
+    fn android_cli_has_linux_arm64_from_1_1() {
+        use super::*;
+
+        let rt = BAKED_REGISTRY.get("android-cli").unwrap();
+        let url = |version| {
+            rt.backend_options("http:android-cli", Some(version))
+                .get_nested_string("platforms.linux-arm64.url")
+        };
+        assert!(url("1.1.17205650").is_some_and(|url| url.contains("/linux_arm64/")));
+        assert_eq!(url("1.0.15985488"), None);
     }
 
     // `pre-commit` ships a `.pyz` zipapp rather than a native binary, so aqua marks the package

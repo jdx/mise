@@ -1503,6 +1503,15 @@ so projects that include the same file share one. A `[tool_alias]` that
 gives a tool another backend has to be the same in all of these directories
 and in the current one, or the audit fails.
 
+`\-\-inactive` also checks every installed version that the current config does
+not ask for, which are the rest of the versions `mise ls` lists. It finds
+what other projects left installed. `mise upgrade \-\-vulnerable \-\-inactive`
+upgrades the affected ones. A package from a private registry is not looked
+up, and for these versions the registry is the one recorded when they were
+installed. `npm:` installs, gems installed without a `source` option, and any
+install made without the identity install layout have no such record, so mise
+goes by the tool's options and the settings in effect now.
+
 `\-\-no\-global` leaves out the tools that only global and system configs or
 `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
 depends on the project alone.
@@ -1511,22 +1520,27 @@ depends on the project alone.
 has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
 `version` and `source`. `source` says what asked for the version: its
-`type`, and the `path` of the file when it is one.
+`type`, and the `path` of the file when it is one. The `type` is `unknown`
+for an installed version that `\-\-inactive` adds.
 
 `\-\-format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 accepts. Each result points at the line of the config file that asks for
 the tool, relative to the root of the git repository. For a tool a config
 gets from a local file in its `include`, that is the line of the included
-file. An advisory for a
-version that no file asks for, such as one named on the command line, has
-no location to report, so it is listed as a notification instead of a
-result. Nothing is printed when a version does not resolve, so a partial
-report cannot close alerts.
+file. An advisory for a version that no file asks for, such as one named on
+the command line or one that `\-\-inactive` adds, has no location to report,
+so it is listed as a notification instead of a result. Nothing is printed
+when a version does not resolve, so a partial report cannot close alerts.
 .PP
 \fBUsage:\fR mise audit [OPTIONS] [<TOOL@VERSION>] ...
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-inactive\fR
+Also check installed versions that the current config does not ask for
+
+With a tool named, checks every installed version of that tool.
 .TP
 \fB\-J, \-\-json\fR
 Output in JSON format, the same as `\-\-format json`
@@ -1573,6 +1587,12 @@ Check only some tools
 .PP
 .RS 4
 mise audit node python
+.RE
+.PP
+Check every installed version, not only those the current config uses
+.PP
+.RS 4
+mise audit \-\-inactive
 .RE
 .PP
 Print the advisories as JSON
@@ -6101,7 +6121,7 @@ Print help
 .PP
 .TP
 \fB<TARGET>\fR
-Only apply these targets
+Only apply these targets, or the files a group or directory entry deploys at or below a path
 \fBExamples:\fR
 .PP
 Deploy every entry that is out of date
@@ -6114,6 +6134,12 @@ Print what would change
 .PP
 .RS 4
 mise dot apply \-\-dry\-run
+.RE
+.PP
+Apply only what deploys into one directory, such as part of a group
+.PP
+.RS 4
+mise dot apply ~/.config/app
 .RE
 .PP
 Also remove files left by dotfile groups
@@ -6229,7 +6255,7 @@ Print help
 .PP
 .TP
 \fB<TARGET>\fR
-Only show these targets
+Only show these targets, or the files a group or directory entry deploys at or below a path
 \fBExamples:\fR
 .PP
 Show every pending change
@@ -6242,6 +6268,12 @@ Show the change for one target
 .PP
 .RS 4
 mise dot diff ~/.zshrc
+.RE
+.PP
+Show the changes in one directory, such as part of a group
+.PP
+.RS 4
+mise dot diff ~/.config/app
 .RE
 .SH "MISE DOTFILES EDIT"
 Open a dotfile's source in your editor
@@ -7114,7 +7146,7 @@ Print help
 .PP
 .TP
 \fB<TARGET>\fR
-Only show these targets
+Only show these targets, or the files a group or directory entry deploys at or below a path
 \fBExamples:\fR
 .PP
 Show what needs attention
@@ -7133,6 +7165,12 @@ Show one target
 .PP
 .RS 4
 mise dot status ~/.zshrc
+.RE
+.PP
+Show one directory, such as part of a group
+.PP
+.RS 4
+mise dot status ~/.config/app
 .RE
 .PP
 Print the state as JSON

@@ -240,6 +240,7 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.agents.<key>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive` (`boolean`): write KeepAlive. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive_on_failure` (`boolean`): write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive. Default: `false`.
+- `bootstrap.macos.launchd.agents.<key>.keep_alive_crashed` (`boolean`): write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive_path_state` (`table`): write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive_path_state.<key>` (`boolean`): true to keep the job running while this path exists, false while it does not.
 - `bootstrap.macos.launchd.agents.<key>.start_interval` (`integer`): write StartInterval in seconds.
@@ -289,6 +290,7 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.daemons.<name>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive` (`boolean`): write KeepAlive. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive_on_failure` (`boolean`): write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive. Default: `false`.
+- `bootstrap.macos.launchd.daemons.<name>.keep_alive_crashed` (`boolean`): write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive_path_state` (`table`): write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` is not expanded for a daemon): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive_path_state.<key>` (`boolean`): true to keep the job running while this path exists, false while it does not.
 - `bootstrap.macos.launchd.daemons.<name>.start_interval` (`integer`): write StartInterval in seconds.

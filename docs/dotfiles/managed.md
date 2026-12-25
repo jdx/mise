@@ -39,7 +39,8 @@ To check your work, preview with `mise dot apply --dry-run` (add `--verbose`
 to see content diffs) or [`mise dot diff`](/cli/dotfiles/diff.html), apply with
 `mise dot apply`, and confirm with
 [`mise dot status`](/cli/dotfiles/status.html). Apply skips targets that
-already match. The [reference](/dotfiles/reference.html#entry-keys) lists
+already match. Name a target, or a directory, to limit any of them to
+[part of your dotfiles](/dotfiles/groups.html#apply-part-of-a-group). The [reference](/dotfiles/reference.html#entry-keys) lists
 every entry key.
 
 `mise dot diff` reads the entries declared in your config, not only those you

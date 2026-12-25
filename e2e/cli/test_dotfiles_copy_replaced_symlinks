@@ -304,3 +304,21 @@ EOF2
   assert "cat ~/plain/link/S.md" "three"
   assert "cat ~/plain/real/S.md" "one"
 fi
+
+# a path beneath an old link: the directory that replaces it gets its other files too
+if [[ "$(uname)" == "Linux" || "$(uname)" == "Darwin" ]]; then
+  rm -rf home/link "$HOME/plain"
+  mkdir -p home/real
+  ln -s real home/link
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/plain/link" real
+  rm home/link
+  mkdir home/link
+  echo a >home/link/a.md
+  echo b >home/link/b.md
+  assert_succeed "mise dot apply --yes ~/plain/link/a.md"
+  assert_fail "test -L ~/plain/link"
+  assert "cat ~/plain/link/a.md" "a"
+  assert "cat ~/plain/link/b.md" "b"
+  assert_fail "test -e ~/plain/real/a.md"
+fi

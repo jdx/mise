@@ -501,6 +501,15 @@ so projects that include the same file share one. A `[tool_alias]` that
 gives a tool another backend has to be the same in all of these directories
 and in the current one, or the audit fails.
 
+`--inactive` also checks every installed version that the current config does
+not ask for, which are the rest of the versions `mise ls` lists. It finds
+what other projects left installed. `mise upgrade --vulnerable --inactive`
+upgrades the affected ones. A package from a private registry is not looked
+up, and for these versions the registry is the one recorded when they were
+installed. `npm:` installs, gems installed without a `source` option, and any
+install made without the identity install layout have no such record, so mise
+goes by the tool's options and the settings in effect now.
+
 `--no-global` leaves out the tools that only global and system configs or
 `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
 depends on the project alone.
@@ -509,18 +518,25 @@ depends on the project alone.
 has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
 `version` and `source`. `source` says what asked for the version: its
-`type`, and the `path` of the file when it is one.
+`type`, and the `path` of the file when it is one. The `type` is `unknown`
+for an installed version that `--inactive` adds.
 
 `--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 accepts. Each result points at the line of the config file that asks for
 the tool, relative to the root of the git repository. For a tool a config
 gets from a local file in its `include`, that is the line of the included
-file. An advisory for a
-version that no file asks for, such as one named on the command line, has
-no location to report, so it is listed as a notification instead of a
-result. Nothing is printed when a version does not resolve, so a partial
-report cannot close alerts.
+file. An advisory for a version that no file asks for, such as one named on
+the command line or one that `--inactive` adds, has no location to report,
+so it is listed as a notification instead of a result. Nothing is printed
+when a version does not resolve, so a partial report cannot close alerts.
 """#
+    flag --inactive help="Also check installed versions that the current config does not ask for" conflicts=--no-global {
+        long_help #"""
+Also check installed versions that the current config does not ask for
+
+With a tool named, checks every installed version of that tool.
+"""#
+    }
     flag "-J --json" help="Output in JSON format, the same as `--format json`" overrides=--format
     flag --format help="Output format [default: table]" overrides=--json {
         arg <FORMAT> {
@@ -554,6 +570,7 @@ npm:lodash  4.17.15  GHSA-35jh-r3h4-6jhm  high      4.17.21  Command Injection i
 go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior from Is methods for IPv4-mapped IPv6 addresses in net/netip
 """# help="Check every tool in the current config"
     example "mise audit node python" help="Check only some tools"
+    example "mise audit --inactive" help="Check every installed version, not only those the current config uses"
     example "mise audit --json" help="Print the advisories as JSON"
     example "mise audit --monorepo --no-global" help="Check every project of a monorepo, without your global tools"
     example "mise audit --format sarif > mise-audit.sarif" help="Write a report for GitHub code scanning"
@@ -1083,9 +1100,10 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
             flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
             flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[TARGET]…" help="Only apply these targets" required=#false var=#true
+            arg "[TARGET]…" help="Only apply these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
             example "mise dot apply" help="Deploy every entry that is out of date"
             example "mise dot apply --dry-run" help="Print what would change"
+            example "mise dot apply ~/.config/app" help="Apply only what deploys into one directory, such as part of a group"
             example "mise dot apply --prune" help="Also remove files left by dotfile groups"
             example "mise dot apply --force --yes" help="Overwrite conflicting files without prompting"
         }
@@ -1132,9 +1150,10 @@ Prints a unified diff for every whole-file entry and edit that `mise dot apply` 
 """#
             flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[TARGET]…" help="Only show these targets" required=#false var=#true
+            arg "[TARGET]…" help="Only show these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
             example "mise dot diff" help="Show every pending change"
             example "mise dot diff ~/.zshrc" help="Show the change for one target"
+            example "mise dot diff ~/.config/app" help="Show the changes in one directory, such as part of a group"
         }
         cmd edit help="Open a dotfile's source in your editor" effect=write {
             long_help #"""
@@ -1549,10 +1568,11 @@ By default the table lists only entries that need attention or have omitted file
             }
             flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg "[TARGET]…" help="Only show these targets" required=#false var=#true
+            arg "[TARGET]…" help="Only show these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
             example "mise dot status" help="Show what needs attention"
             example "mise dot status --verbose" help="List every entry"
             example "mise dot status ~/.zshrc" help="Show one target"
+            example "mise dot status ~/.config/app" help="Show one directory, such as part of a group"
             example "mise dot status --json" help="Print the state as JSON"
             example "mise dot status --missing" help="Exit 1 if anything is out of date, for scripts and CI"
         }
@@ -4028,9 +4048,10 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
         flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
         flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg "[TARGET]…" help="Only apply these targets" required=#false var=#true
+        arg "[TARGET]…" help="Only apply these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
         example "mise dot apply" help="Deploy every entry that is out of date"
         example "mise dot apply --dry-run" help="Print what would change"
+        example "mise dot apply ~/.config/app" help="Apply only what deploys into one directory, such as part of a group"
         example "mise dot apply --prune" help="Also remove files left by dotfile groups"
         example "mise dot apply --force --yes" help="Overwrite conflicting files without prompting"
     }
@@ -4077,9 +4098,10 @@ Prints a unified diff for every whole-file entry and edit that `mise dot apply` 
 """#
         flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg "[TARGET]…" help="Only show these targets" required=#false var=#true
+        arg "[TARGET]…" help="Only show these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
         example "mise dot diff" help="Show every pending change"
         example "mise dot diff ~/.zshrc" help="Show the change for one target"
+        example "mise dot diff ~/.config/app" help="Show the changes in one directory, such as part of a group"
     }
     cmd edit help="Open a dotfile's source in your editor" effect=write {
         long_help #"""
@@ -4494,10 +4516,11 @@ By default the table lists only entries that need attention or have omitted file
         }
         flag --prompt-secrets help="Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg "[TARGET]…" help="Only show these targets" required=#false var=#true
+        arg "[TARGET]…" help="Only show these targets, or the files a group or directory entry deploys at or below a path" required=#false var=#true
         example "mise dot status" help="Show what needs attention"
         example "mise dot status --verbose" help="List every entry"
         example "mise dot status ~/.zshrc" help="Show one target"
+        example "mise dot status ~/.config/app" help="Show one directory, such as part of a group"
         example "mise dot status --json" help="Print the state as JSON"
         example "mise dot status --missing" help="Exit 1 if anything is out of date, for scripts and CI"
     }
