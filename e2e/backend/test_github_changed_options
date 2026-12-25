@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Changing an option that decides how a release asset is installed applies to a
+# version that is already installed, without --force.
+# https://github.com/jdx/mise/issues/17546
+
+export MISE_GPG_VERIFY=false
+
+tool="github:jdx/tiny"
+bin_dir="$MISE_DATA_DIR/installs/github-jdx-tiny/2.0.0/bin"
+record="$MISE_DATA_DIR/installs/github-jdx-tiny/2.0.0/.mise-install-options.toml"
+
+configure() {
+  cat <<TOML >mise.toml
+[tools]
+"$tool" = { version = "2.0.0"$1 }
+TOML
+}
+
+configure ""
+mise install
+assert "ls '$bin_dir'" "tiny"
+
+# Added, naming the tool as the issue does.
+configure ', rename_exe = "my-tiny"'
+assert_contains "mise install --dry-run 2>&1" "would install"
+mise install "$tool"
+assert "ls '$bin_dir'" "my-tiny"
+assert_contains "mise x -- my-tiny" "tiny v2."
+
+# Unchanged options leave the install alone, whatever else changed.
+touch "$bin_dir/marker"
+configure ', rename_exe = "my-tiny", prerelease = true'
+mise install
+mise install "$tool"
+assert "ls '$bin_dir'" "marker
+my-tiny"
+
+# So does a bare version where no config sets options for the tool.
+mkdir -p "$HOME/elsewhere"
+assert_contains "cd '$HOME/elsewhere' && mise x $tool@2.0.0 -- my-tiny" "tiny v2."
+assert "ls '$bin_dir'" "marker
+my-tiny"
+
+# Changed, then removed.
+configure ', rename_exe = "other-tiny"'
+mise install
+assert "ls '$bin_dir'" "other-tiny"
+configure ""
+mise install
+assert "ls '$bin_dir'" "tiny"
+
+# A tool stub names its own bin, and must not replace the install a config made,
+# nor have it replaced.
+cat <<'STUB' >"$HOME/tiny"
+#!/usr/bin/env -S mise tool-stub
+tool = "github:jdx/tiny"
+version = "2.0.0"
+STUB
+configure ', filter_bins = "tiny"'
+mise install
+touch "$bin_dir/marker"
+assert_contains "mise tool-stub '$HOME/tiny'" "tiny v2."
+mise install
+assert "ls '$bin_dir'" "marker
+tiny"
+
+# An install without a record, as an older mise made it, is not replaced.
+rm "$record"
+configure ', rename_exe = "my-tiny"'
+mise install
+assert "ls '$bin_dir'" "marker
+tiny"
+mise install --force
+assert "ls '$bin_dir'" "my-tiny"
+
+# `bin`, for an asset that is a single file.
+fixtures="$MISE_DATA_DIR/installs/github-jdx-mise-test-fixtures/1.0.0"
+raw() {
+  cat <<TOML >mise.toml
+[tools]
+"github:jdx/mise-test-fixtures" = { version = "1.0.0", asset_pattern = "$1", bin = "$2" }
+TOML
+}
+raw hello-world.sh linux
+mise install
+assert "ls '$fixtures'" "linux"
+raw hello-world.sh hello
+mise install
+assert "ls '$fixtures'" "hello"
+# Another asset of the release.
+raw fzf-test.sh hello
+mise install
+assert_contains "cat '$fixtures/hello'" "fzf"
