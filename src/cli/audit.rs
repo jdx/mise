@@ -40,7 +40,11 @@ use crate::{dirs, exit};
 /// `--inactive` also checks every installed version that the current config does
 /// not ask for, which are the rest of the versions `mise ls` lists. It finds
 /// what other projects left installed. `mise upgrade --vulnerable --inactive`
-/// upgrades the affected ones.
+/// upgrades the affected ones. A package from a private registry is not looked
+/// up, and for these versions the registry is the one recorded when they were
+/// installed. `npm:` installs, and any made without the identity install layout,
+/// have no such record, so mise goes by the tool's options and the settings in
+/// effect now.
 ///
 /// `--no-global` leaves out the tools that only global and system configs or
 /// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
@@ -240,11 +244,18 @@ impl Audit {
         } else {
             let tools = report.findings.iter().map(|f| &f.tool).unique().count();
             let n = report.findings.len();
+            let mut upgrade = "mise upgrade --vulnerable".to_string();
+            if self.inactive {
+                // Without the names it would upgrade tools this audit left out.
+                upgrade += " --inactive";
+                for tool in &self.tool {
+                    upgrade += &format!(" {}", tool.short);
+                }
+            }
             info!(
-                "{n} known vulnerabilit{} in {tools} tool{}. Run `mise upgrade --vulnerable{}` to upgrade them.",
+                "{n} known vulnerabilit{} in {tools} tool{}. Run `{upgrade}` to upgrade them.",
                 if n == 1 { "y" } else { "ies" },
                 if tools == 1 { "" } else { "s" },
-                if self.inactive { " --inactive" } else { "" },
             );
         }
         Ok(())

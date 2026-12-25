@@ -1438,6 +1438,21 @@ impl Backend for UnifiedGitBackend {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
+    async fn installed_advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+        options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        let public = options
+            .get("api_url")
+            .is_none_or(|url| url == self.default_api_url());
+        if !public || options.contains_key("workflow") {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
     fn version_order(&self, opts: &ToolVersionOptions) -> Result<VersionOrder> {
         VersionOrder::from_dated_options_or(
             opts,
@@ -5173,6 +5188,7 @@ mod release_tag_tests {
 mod tests {
     use super::*;
     use crate::backend::static_helpers::try_release_tags;
+    use crate::toolset::ToolSource;
 
     /// An install recording an asset it downloaded through a login keeps its
     /// md5 pin from mise.lock through `record_release_asset`; the pin taken
@@ -6805,6 +6821,31 @@ mod tests {
             "github:test/repo".to_string(),
             Some("github:test/repo".to_string()),
         ))
+    }
+
+    #[tokio::test]
+    async fn test_installed_advisory_queries_use_the_recorded_host() {
+        let backend = create_test_backend();
+        let request = ToolRequest::new(backend.ba().clone(), "1.0.0", ToolSource::Unknown).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".to_string());
+        let config = Config::get().await.unwrap();
+        for (options, public) in [
+            (vec![], true),
+            (
+                vec![("api_url", "https://github.example.com/api/v3")],
+                false,
+            ),
+            (vec![("workflow", "build.yml")], false),
+        ] {
+            let options = options
+                .iter()
+                .map(|(key, value): &(&str, &str)| (key.to_string(), value.to_string()))
+                .collect();
+            let queries = backend
+                .installed_advisory_queries(&config, &tv, &options)
+                .await;
+            assert_eq!(!queries.is_empty(), public, "{options:?}");
+        }
     }
 
     /// Legacy `{placeholder}`s in a pattern whose text the config-load render escaped are

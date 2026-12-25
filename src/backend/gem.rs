@@ -17,7 +17,7 @@ use eyre::{WrapErr, ensure};
 use indoc::formatdoc;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -141,6 +141,27 @@ impl Backend for GemBackend {
                 .await
                 .map_or(true, is_rubygems_source),
             Err(_) => false,
+        };
+        if !public {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
+    /// The recorded `source` decides, whatever the current config names.
+    /// Without one the gem came from `gem sources`.
+    async fn installed_advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        let public = match options.get("source") {
+            Some(source) => is_rubygems_source(source),
+            None => self
+                .detect_gem_source(config)
+                .await
+                .map_or(true, is_rubygems_source),
         };
         if !public {
             return vec![];
@@ -1165,6 +1186,26 @@ mod tests {
         assert!(is_rubygems_source("https://rubygems.org"));
         assert!(!is_rubygems_source("https://gems.example.com/"));
         assert!(!is_rubygems_source("https://rubygems.org.example.com/"));
+    }
+
+    #[tokio::test]
+    async fn test_installed_advisory_queries_use_the_recorded_source() {
+        use crate::toolset::{ToolRequest, ToolSource};
+
+        let backend = GemBackend::from_arg("gem:rack".into());
+        let request = ToolRequest::new(backend.ba.clone(), "3.0.0", ToolSource::Unknown).unwrap();
+        let tv = ToolVersion::new(request, "3.0.0".to_string());
+        let config = Config::get().await.unwrap();
+        for (source, public) in [
+            ("https://rubygems.org/", true),
+            ("https://gems.example.com/", false),
+        ] {
+            let options = BTreeMap::from([("source".to_string(), source.to_string())]);
+            let queries = backend
+                .installed_advisory_queries(&config, &tv, &options)
+                .await;
+            assert_eq!(!queries.is_empty(), public, "{source}");
+        }
     }
 
     /// The wrapper must run the executable it was generated for, even when the

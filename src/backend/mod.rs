@@ -839,6 +839,18 @@ pub trait Backend: Debug + Send + Sync {
     ) -> Vec<crate::audit::AdvisoryQuery> {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
+    /// [`Self::advisory_queries`] for an installed version that no config asks
+    /// for. `options` are its [`Self::install_identity_options`] from when it was
+    /// installed. A backend that records which registry a version came from goes
+    /// by them, since the current config may name another.
+    async fn installed_advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        _options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        self.advisory_queries(config, tv).await
+    }
     fn get_plugin_type(&self) -> Option<PluginType> {
         None
     }

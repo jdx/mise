@@ -27,6 +27,7 @@ assert "mise audit --inactive --json 2>/dev/null | $versions" '[["1.22.0","unkno
 # Naming a tool limits the check to its versions, installed or configured.
 assert "mise audit --inactive go --json 2>/dev/null | $versions" '[["1.22.0","unknown"],["1.22.1","mise.toml"]]'
 assert "mise audit --inactive go --json 2>/dev/null | jq '.unchecked | length'" "0"
+assert_fail_contains "mise audit --inactive go 2>&1" 'Run `mise upgrade --vulnerable --inactive go` to upgrade them.'
 assert_contains "mise audit --inactive zig 2>&1" "not checked, no known advisory source: zig@0.13.0"
 assert_fail_contains "mise audit --inactive node" "no version of node is configured or installed."
 assert_fail_contains "mise audit --inactive go@1.22.0" "TOOL@VERSION cannot be combined with --inactive"
@@ -42,6 +43,10 @@ short = "pipx:black"
 full = "pipx:black"
 explicit_backend = true
 [pipx-black.opts]
-registry_url = "https://pypi.example.com/simple"
+registry_url = "https://pypi.example.com/simple/{}/"
 EOF
 assert_contains "mise audit --inactive pipx:black 2>&1" "not checked, no known advisory source: pipx:black@24.1.0"
+
+# The same install from PyPI is looked up.
+sed -i.bak 's/pypi.example.com/pypi.org/' "$MISE_DATA_DIR/installs/.mise-installs.toml"
+assert_not_contains "mise audit --inactive pipx:black 2>&1" "not checked"

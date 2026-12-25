@@ -734,6 +734,26 @@ impl Backend for PIPXBackend {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
+    async fn installed_advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+        options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        let public = match self.tool_name().parse() {
+            Ok(PipxRequest::Git(_)) => true,
+            Ok(PipxRequest::Pypi(_)) => ["registry_url", PYPI_REGISTRY_IDENTITY_KEY]
+                .iter()
+                .find_map(|key| options.get(*key))
+                .is_none_or(|url| is_pypi_index(url)),
+            Err(_) => false,
+        };
+        if !public {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
     async fn remote_version_cache_context(&self, config: &Arc<Config>) -> Result<Option<String>> {
         match self.tool_name().parse()? {
             PipxRequest::Pypi(_) => {
@@ -1406,7 +1426,7 @@ impl Backend for PIPXBackend {
         if let Some(registry) = &settings.pypi.registry_url
             && registry != DEFAULT_REGISTRY_URL
         {
-            options.insert("pypi.registry".to_string(), registry.clone());
+            options.insert(PYPI_REGISTRY_IDENTITY_KEY.to_string(), registry.clone());
         }
         // A later entry installs from the first entry's registry, so that one is
         // part of what it is, under the keys it would have if the entry named it.
@@ -1459,6 +1479,8 @@ fn validate_registry_url(registry_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// The identity key for the registry a setting names.
+const PYPI_REGISTRY_IDENTITY_KEY: &str = "pypi.registry";
 /// The `pypi.registry_url` default: PyPI itself.
 const DEFAULT_REGISTRY_URL: &str = "https://pypi.org/pypi/{}/json";
 
@@ -2746,6 +2768,42 @@ mod tests {
             "",
         ] {
             assert!(validate_pypi_version("ruff", version).is_err(), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_installed_advisory_queries_use_the_recorded_index() {
+        let backend = PIPXBackend::from_arg("pipx:black".into());
+        let request = ToolRequest::new(backend.ba().clone(), "1.0.0", ToolSource::Unknown).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".to_string());
+        let config = Config::get().await.unwrap();
+        for (options, public) in [
+            (vec![], true),
+            (vec![("registry_url", "https://pypi.org/simple/{}/")], true),
+            (
+                vec![("registry_url", "https://pypi.example.com/simple/{}/")],
+                false,
+            ),
+            (
+                vec![("pypi.registry", "https://pypi.example.com/simple/{}/")],
+                false,
+            ),
+            (
+                vec![
+                    ("registry_url", "https://pypi.org/simple/{}/"),
+                    ("pypi.registry", "https://pypi.example.com/simple/{}/"),
+                ],
+                true,
+            ),
+        ] {
+            let options = options
+                .iter()
+                .map(|(key, value): &(&str, &str)| (key.to_string(), value.to_string()))
+                .collect();
+            let queries = backend
+                .installed_advisory_queries(&config, &tv, &options)
+                .await;
+            assert_eq!(!queries.is_empty(), public, "{options:?}");
         }
     }
 

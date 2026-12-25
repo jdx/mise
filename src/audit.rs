@@ -438,10 +438,22 @@ pub async fn advisory_queries(
     // OSV knows the release.
     let mut release = tv.clone();
     release.strip_install_path_identity();
-    if is_release(&release.version) {
-        backend.advisory_queries(config, &release).await
-    } else {
-        vec![]
+    if !is_release(&release.version) {
+        return vec![];
+    }
+    // No config asks for this version, so only its install record can say which
+    // registry it came from. The current config may name another one.
+    let recorded = matches!(tv.request.source(), ToolSource::Unknown)
+        .then_some(tv.install_path.as_deref())
+        .flatten()
+        .and_then(crate::install_layout::resolver::recorded_options);
+    match recorded {
+        Some(options) => {
+            backend
+                .installed_advisory_queries(config, &release, &options)
+                .await
+        }
+        None => backend.advisory_queries(config, &release).await,
     }
 }
 
