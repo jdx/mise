@@ -425,6 +425,9 @@ entry, as for [`read_file()`](/templates.html#exec), in an included file too.
 The name must be a literal string. An included file can include others, but not
 one that includes it. A missing file is an error.
 
+An included file can do whatever the template that includes it can, such as run
+commands with `exec()`. Include only files you trust.
+
 [Components](/templates.html#parameterized-snippets-with-components) that an
 included file defines can be called from the template that includes it.
 
