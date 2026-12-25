@@ -501,7 +501,7 @@ impl Session<'_> {
     ) -> Result<jdix_nix_build::DevShellPlan> {
         let closure = &self.resolved.closure;
         let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline);
-        super::inputs::restore(inputs, offline, |inputs| {
+        super::inputs::restore(inputs, |inputs| {
             receipt
                 .restore_dev_shell(
                     self.snapshot,

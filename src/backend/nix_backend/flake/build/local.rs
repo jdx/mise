@@ -252,7 +252,7 @@ impl Local<'_> {
 
         let inputs = || inputs::for_plan(self.snapshot, self.cache, closure, offline);
         if let Some((receipt, store, builds)) = entry.existing()? {
-            let package = inputs::restore(inputs(), offline, |inputs| {
+            let package = inputs::restore(inputs(), |inputs| {
                 #[cfg(target_os = "linux")]
                 if let Some(v) = vendor {
                     let dirs = (store.as_path(), builds.as_path());

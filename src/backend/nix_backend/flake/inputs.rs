@@ -39,21 +39,22 @@ pub(super) fn for_plan(
 
 /// Restore a recorded build with the inputs from [for_plan]. An earlier build
 /// may have taken an input's tree from the signed cache and kept it, and then
-/// restoring needs no inputs. So offline, a missing input matters only if
-/// restoring without it fails too. Online, a failed download or hash check
-/// always stops.
+/// restoring needs no inputs. So failing to load them matters only if restoring
+/// without them fails too. That never reads what failed to load, and checks the
+/// recorded build as always.
 pub(super) fn restore<T>(
     inputs: Result<Option<FetchedSources>>,
-    offline: bool,
     restore: impl FnOnce(Option<&FetchedSources>) -> Result<T>,
 ) -> Result<T> {
     match inputs {
         Ok(inputs) => restore(inputs.as_ref()),
-        Err(missing) if offline => restore(None).map_err(|err| {
-            debug!("restoring a local Nix build without its flake inputs: {err:#}");
-            missing
-        }),
-        Err(failed) => Err(failed),
+        Err(failed) => {
+            debug!("restoring a local Nix build without its flake inputs: {failed:#}");
+            restore(None).map_err(|err| {
+                debug!("could not restore it without them: {err:#}");
+                failed
+            })
+        }
     }
 }
 
@@ -301,18 +302,16 @@ mod tests {
     }
 
     #[test]
-    fn offline_a_missing_input_matters_only_if_restoring_without_it_fails() {
+    fn a_failed_input_matters_only_if_restoring_without_it_fails() {
         let missing = || Err(eyre::eyre!("missing input"));
-        let restored = restore(missing(), true, |inputs| {
+        let restored = restore(missing(), |inputs| {
             assert!(inputs.is_none());
             Ok(42)
         });
         assert_eq!(restored.unwrap(), 42);
-        let failed = restore::<()>(missing(), true, |_| Err(eyre::eyre!("changed receipt")));
+        let failed = restore::<()>(missing(), |_| Err(eyre::eyre!("changed receipt")));
         assert_eq!(failed.unwrap_err().to_string(), "missing input");
-        let failed = restore::<()>(missing(), false, |_| unreachable!());
-        assert_eq!(failed.unwrap_err().to_string(), "missing input");
-        let failed = restore::<()>(Ok(None), true, |_| Err(eyre::eyre!("changed receipt")));
+        let failed = restore::<()>(Ok(None), |_| Err(eyre::eyre!("changed receipt")));
         assert_eq!(failed.unwrap_err().to_string(), "changed receipt");
     }
 
