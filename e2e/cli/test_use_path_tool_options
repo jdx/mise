@@ -72,3 +72,17 @@ TOML
 assert "mise use --path $PROJ http:hi@2"
 assert_contains "cat $PROJ" '"http:hi" = { version = "2", '
 assert_contains "cat $PROJ" 'dummy = "{{ vars.missing }}"'
+
+# options that do not render stop the command: writing the entry without them,
+# or with those of the current directory, would lose what the file has
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.missing }}/hi-{{ version }}", bin = "hi" }
+TOML
+cat >mise.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "cwd" }
+TOML
+BEFORE="$(cat "$PROJ")"
+assert_fail "mise use --path $PROJ http:hi@2" "failed to read the options of the tools to update"
+assert "cat $PROJ" "$BEFORE"

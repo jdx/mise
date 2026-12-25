@@ -4,7 +4,7 @@ use std::{
 };
 
 use console::{Term, style};
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -318,7 +318,9 @@ impl Use {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
         let target_view = self.target_view(&config, cf.as_ref()).await;
-        if let Some(entries) = self.unloaded_entries(&config, cf.as_ref(), target_view.as_deref()) {
+        if let Some(entries) =
+            self.unloaded_entries(&config, cf.as_ref(), target_view.as_deref())?
+        {
             ts.take_options_from(&entries);
             // Backends read the options that list a tool's versions from the config.
             let mut requests = config.get_tool_request_set().await?.clone();
@@ -570,14 +572,17 @@ impl Use {
     /// The entries `cf` has for the tools this command adds, when the config of the current
     /// directory does not include them. Their options apply to the new version, as they do
     /// when the command runs in the directory of `cf`.
+    ///
+    /// Fails when they do not render: going on would replace the options in `cf` with those of
+    /// the current directory, or with none.
     fn unloaded_entries(
         &self,
         config: &Config,
         cf: &dyn ConfigFile,
         view: Option<&Config>,
-    ) -> Option<ToolRequestSet> {
+    ) -> Result<Option<ToolRequestSet>> {
         if !self.rewrites_unloaded_entry(config, cf) {
-            return None;
+            return Ok(None);
         }
         let path = cf.get_path();
         let viewed = view.and_then(|view| {
@@ -594,14 +599,12 @@ impl Use {
             Some(file) => file.to_tool_request_set_of(&shorts),
             None => cf.to_tool_request_set_of(&shorts),
         };
-        entries
-            .inspect_err(|err| {
-                warn!(
-                    "not using the tool options in {}: {err:#}",
-                    display_path(path)
-                );
-            })
-            .ok()
+        entries.map(Some).wrap_err_with(|| {
+            format!(
+                "failed to read the options of the tools to update in {}",
+                display_path(path)
+            )
+        })
     }
 
     fn global_write_paths(&self, config: &Config) -> Result<(IndexSet<PathBuf>, bool)> {
