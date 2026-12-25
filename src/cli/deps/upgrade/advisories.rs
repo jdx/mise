@@ -472,7 +472,7 @@ mod tests {
             globs.map(|globs| is_private_module("github.com/acme/lib", &globs))
         };
         for pattern in [
-            "[!a]cme", "[ab]cme", "[a-c]cme", "[^b]cme", "?cme", r"\acme", "a*",
+            "[!a]cme", "[ab]cme", "[a-c]cme", "[^b]cme", "?cme", r"\acme", "a*", "**/lib",
         ] {
             assert_eq!(
                 matches(&format!("github.com/{pattern}")),
@@ -480,7 +480,7 @@ mod tests {
                 "{pattern}"
             );
         }
-        for pattern in ["[^a]cme", "{acme,b}", "acm", "acme.", "**/lib"] {
+        for pattern in ["[^a]cme", "{acme,b}", "acm", "acme."] {
             assert_eq!(
                 matches(&format!("github.com/{pattern}")),
                 Some(false),
