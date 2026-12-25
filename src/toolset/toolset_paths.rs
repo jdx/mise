@@ -138,7 +138,7 @@ impl Toolset {
             let ours = self.project_flake().map(|flake| flake.path());
             let ours = ours.unwrap_or_default();
             let last = paths.iter().rposition(|path| ours.contains(path));
-            let at = last.map_or(paths.len(), |last| last + 1);
+            let at = last.map_or(0, |last| last + 1);
             paths.splice(at..at, below.iter().cloned());
         }
         paths

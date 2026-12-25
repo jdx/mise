@@ -1465,7 +1465,7 @@ impl Run {
     }
 
     /// `--on` runs every task on the host or none: refuse what it cannot carry there.
-    fn check_on_flags(&self) -> Result<()> {
+    fn check_on_flags(&self, config: &Config) -> Result<()> {
         Settings::get().ensure_experimental("remote task execution")?;
         if cfg!(windows) {
             bail!("mise run --on is not supported from Windows yet");
@@ -1489,8 +1489,8 @@ impl Run {
             (self.outputs_archive.is_some(), "--outputs-archive"),
             (self.remote_worker, "--remote-worker"),
             (
-                self.flake.flake.is_some(),
-                "--flake: a flake shell's inputs stay on this machine",
+                self.flake.explicit(config),
+                "--flake or MISE_FLAKE: a flake shell's inputs stay on this machine",
             ),
         ];
         if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
@@ -1672,7 +1672,7 @@ impl Run {
         // of this run on the host or fails here.
         let on_host = match &self.on {
             Some(on) => {
-                self.check_on_flags()?;
+                self.check_on_flags(&config)?;
                 Some(crate::task::task_remote_exec::resolve_host(&config, on)?)
             }
             None => None,

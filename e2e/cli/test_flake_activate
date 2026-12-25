@@ -220,7 +220,8 @@ printf '[flake]\nshell = "ci"\n\n[env]\nMIXED = "mise"\n' >mise.toml
 cat >steps.sh <<'SH'
 # mise x and mise run record trust, which the checks further down must not find.
 export MISE_STATE_DIR="$PWD/../task-state"
-export MIXED=own PATH="$PATH:$PWD/../inherited"
+export MIXED=own PATH="$PATH:$PWD/../inherited:$PWD/../last"
+export __MISE_ORIG_PATH="$PATH" # as mise activate does
 cd ../outside; prompt
 before=$PATH
 cd "$project"; prompt
@@ -237,11 +238,16 @@ cd ../outside; prompt
 is "$PATH" "$before"
 is "${FLAKE_ONLY-none} $MIXED" "none own"
 SH
-mkdir -p ../inherited
+mkdir -p ../inherited ../last
 printf '\n[tasks.show]\nquiet = true\nrun = '"'"'echo "show=${FLAKE_ONLY:-none}"'"'"'\n' >>mise.toml
 EXTRA_PATH="$project/../inherited" prepare ci ci
 export inputs="$MISE_NIX_ROOT/runtime/l/01/bin"
 in_shells
+
+# Also in a shell that keeps only the first of two equal directories.
+if command -v zsh >/dev/null; then
+  assert_succeed "MISE_TEST_SHELL=zsh zsh -c 'typeset -U path PATH; . ./session.sh; . ./steps.sh'"
+fi
 
 # A record of another source root, which another trust decision was for, is not
 # used: the flake can have become a worktree of its own since.

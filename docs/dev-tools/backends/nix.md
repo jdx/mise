@@ -308,6 +308,9 @@ mise shell --unset --flake  # back to what the project selects
   own Git revision. Commands check those again on every run, and the prompt can
   miss changes there. It also does not notice files you add to or remove from
   the Git index.
+- A task with `sources` does not run again just because the shell changed, as
+  with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
+  `sources` if its outputs depend on the shell.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
 

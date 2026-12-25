@@ -223,6 +223,9 @@ assert_empty "cat $ssh_log"
 # A run without a flake shell is also one on the host.
 assert_contains "mise run --on box flake 2>&1" "flake=unset"
 assert_contains "mise run --on box --no-flake flake 2>&1" "flake=false"
+assert_contains "MISE_FLAKE=false mise run --on box flake 2>&1" "flake=false"
+assert_fail_contains "MISE_FLAKE=. mise run --on box flake 2>&1" "--on cannot be combined with --flake or MISE_FLAKE"
+assert_contains "MISE_FLAKE=. mise run --on box --no-flake flake 2>&1" "flake=false"
 
 assert_fail_contains "mise run --on box fail 2>&1" "nope"
 assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
