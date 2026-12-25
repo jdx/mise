@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { description, index, markdownUrl } from "./llms.ts";
+import { description, excludedFromLlms, index, markdownUrl } from "./llms.ts";
 
 test("the description is the whole frontmatter value", () => {
   const long = `Install tools ${"and more tools ".repeat(30)}for a project.`;
@@ -84,4 +84,32 @@ test("the index lists the CLI overview in place of every command page", () => {
 `,
   );
   assert.ok(out.startsWith("# mise\n\n> One CLI\n\n"));
+});
+
+test("pages in excludedFromLlms are omitted from the index", () => {
+  assert.ok(excludedFromLlms.has("/mise-en-place"));
+  const out = index(
+    [
+      {
+        text: "About",
+        items: [
+          { text: "About mise", link: "/about" },
+          { text: "mise run: the song", link: "/mise-en-place" },
+        ],
+      },
+      {
+        text: "Only excluded",
+        items: [{ text: "mise run: the song", link: "/mise-en-place" }],
+      },
+    ],
+    { name: "mise", tagline: "One CLI" },
+    (link) => `About ${link}.`,
+  );
+  assert.equal(
+    out.slice(out.indexOf("## ")),
+    `## About
+
+- [About mise](https://mise.jdx.dev/about.md): About /about.
+`,
+  );
 });

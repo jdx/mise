@@ -180,7 +180,7 @@ export const sidebar: SidebarItem[] = [
         collapsed: true,
         items: [
           {
-            text: "Workspace project graph (experimental)",
+            text: "Workspace project graph",
             link: "/tasks/workspace-graph",
           },
         ],
@@ -377,7 +377,10 @@ export const sidebar: SidebarItem[] = [
             text: "Package manager plugins",
             link: "/package-plugin-development",
           },
-          { text: "Settings plugins", link: "/settings-plugin-development" },
+          {
+            text: "Settings plugins (experimental)",
+            link: "/settings-plugin-development",
+          },
           { text: "Plugin Lua reference", link: "/plugin-lua-modules" },
           { text: "Publishing plugins", link: "/plugin-publishing" },
         ],

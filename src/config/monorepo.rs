@@ -728,7 +728,7 @@ fn project_tools(
         root,
         aliases,
         plugins,
-        Box::new(move |short, version| {
+        Arc::new(move |short, version| {
             lockfile::get_locked_backend_for_version(&config, short, version)
         }),
     )))

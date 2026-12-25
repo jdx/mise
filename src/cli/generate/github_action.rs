@@ -36,7 +36,7 @@ const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new?
 /// before it is opened or updated.
 /// It also runs when someone ticks the rebase box mise comments on one of the
 /// pull requests, and redoes that pull request from the latest base branch. See
-/// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
+/// https://mise.jdx.dev/dev-tools/upgrade-prs.html
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,

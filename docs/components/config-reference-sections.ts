@@ -119,8 +119,8 @@ export const guides: Record<string, Guide> = {
   },
   tools: { text: "Dev tools", link: "/dev-tools/" },
   upgrade_prs: {
-    text: "Upgrade pull request groups",
-    link: "/dev-tools/mise-lock.html#upgrade-pull-request-groups",
+    text: "Update pull requests",
+    link: "/dev-tools/upgrade-prs.html#split-updates-into-groups",
   },
   vars: { text: "Config variables", link: "/configuration/vars.html" },
   watch_files: { text: "Hooks", link: "/hooks.html" },
@@ -363,6 +363,34 @@ const keyGuides: Record<string, Guide> = {
   "oci.copy": {
     text: "Copy files into the image",
     link: "/dev-tools/mise-oci.html#copy-files-into-the-image",
+  },
+  "upgrade_prs.minimum_release_age": {
+    text: "Release age",
+    link: "/dev-tools/upgrade-prs.html#release-age",
+  },
+  "upgrade_prs.commit_message": {
+    text: "Commit messages",
+    link: "/dev-tools/upgrade-prs.html#commit-messages",
+  },
+  "upgrade_prs.fixup_authors": {
+    text: "Let a CI job fix a pull request",
+    link: "/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request",
+  },
+  "upgrade_prs.automerge": {
+    text: "Auto-merge",
+    link: "/dev-tools/upgrade-prs.html#auto-merge",
+  },
+  "upgrade_prs.groups.<key>.minimum_release_age": {
+    text: "Release age",
+    link: "/dev-tools/upgrade-prs.html#release-age",
+  },
+  "upgrade_prs.groups.<key>.commit_message": {
+    text: "Commit messages",
+    link: "/dev-tools/upgrade-prs.html#commit-messages",
+  },
+  "upgrade_prs.groups.<key>.automerge": {
+    text: "Auto-merge",
+    link: "/dev-tools/upgrade-prs.html#auto-merge",
   },
 };
 

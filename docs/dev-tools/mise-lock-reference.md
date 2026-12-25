@@ -65,15 +65,17 @@ binds to `24.21.0`. Platform metadata sits under a quoted key such as
 
 The top level can contain:
 
-| Key                            | Meaning                                                                                                                              |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `lockfile_version`             | The [format version](#format-versions); absent in version 0 files                                                                    |
-| `tool-stubs`                   | [Tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) whose entries the lockfile holds, as paths relative to the lockfile        |
-| `[conda-packages.<platform>]`  | Conda dependency packages, keyed per channel, each with `url` and `checksum`; platform entries refer to them through `conda_deps`    |
-| `[package-pins]`               | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend |
-| `[[tools.<name>]]`             | One locked version of a tool                                                                                                         |
-| `[[skills.<name>]]`            | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                   |
-| `[[bootstrap-plugins.<name>]]` | The commit a [bootstrap plugin](#bootstrap-plugins) is locked to                                                                     |
+| Key                                    | Meaning                                                                                                                                   |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `lockfile_version`                     | The [format version](#format-versions); absent in version 0 files                                                                         |
+| `tool-stubs`                           | [Tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) whose entries the lockfile holds, as paths relative to the lockfile             |
+| `[conda-packages.<platform>]`          | Conda dependency packages, keyed per channel, each with `url` and `checksum`; platform entries refer to them through `conda_deps`         |
+| `[native-packages.<platform>.<scope>]` | Experimental per-platform native package locks for `project` or `task:<name>` scopes, written at version 7                                |
+| `[package-pins]`                       | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend      |
+| `[package-pin-conflicts]`              | Conflicting [source repositories](#npm-package-provenance) recorded when a package's entries pin different repositories, keyed by backend |
+| `[[tools.<name>]]`                     | One locked version of a tool                                                                                                              |
+| `[[skills.<name>]]`                    | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                        |
+| `[[bootstrap-plugins.<name>]]`         | The commit a [bootstrap plugin](#bootstrap-plugins) is locked to                                                                          |
 
 A `[conda-packages]` key is the package's file name without its extension, then
 `@` and a hash of the channel subdir that serves it, as in
@@ -101,16 +103,32 @@ checksum.
 | 4                  | `provenance`, the [source repository](#npm-package-provenance) of an npm tool        |
 | 5                  | `[package-pins]`, which keeps an npm package's pin once its pinned entries are gone  |
 | 6                  | `[[skills.<name>]]`, the pins of [declared skills](#declared-skills)                 |
+| 7                  | `[native-packages]`, experimental per-platform native package locks                  |
 | 8                  | `[[bootstrap-plugins.<name>]]`, the pins of [bootstrap plugins](#bootstrap-plugins)  |
 
-New lockfiles use version 5. Version 6 is only for a lockfile that records a
-[declared skill](#declared-skills): recording one moves a version 5 lockfile
-there, and removing the last one moves it back. Otherwise mise keeps an existing
-lockfile at its version during ordinary updates, so teammates on an older mise can still read it. A
-lockfile older than version 3 omits packslip repository IDs, one older than
-version 4 omits npm source repositories, and one older than version 5 drops an
-npm package's pin when its pinned entries are pruned; mise warns when a release
-provides them. A mise that is older than a lockfile's format refuses to read it.
+New lockfiles use version 5. Versions 6, 7, and 8 are written only when a
+version 5 lockfile records those sections, so an older mise that does not
+recognize them refuses to rewrite the file instead of dropping them:
+
+- Version 8 is written when the lockfile records locked
+  [bootstrap plugins](#bootstrap-plugins) (even if it also records native
+  packages or declared skills).
+- Version 7 is written when the lockfile records `[native-packages]` and no
+  bootstrap plugins. Locking native packages in a lockfile older than version 5
+  fails until you run `mise lock --upgrade`.
+- Version 6 is written when the lockfile records
+  [declared skills](#declared-skills) and neither bootstrap plugins nor native
+  packages.
+
+Removing the last entry from those sections moves the file back down to the
+highest remaining feature version, or back to version 5 when none remain.
+Otherwise mise keeps an existing lockfile at its version during ordinary
+updates, so teammates on an older mise can still read it. A lockfile older than
+version 3 omits packslip repository IDs, one older than version 4 omits npm
+source repositories, one older than version 5 drops an npm package's pin when
+its pinned entries are pruned and omits locked skills or bootstrap plugins; mise
+warns when a release provides them. A mise that is older than a lockfile's
+format refuses to read it.
 
 Run `mise lock --upgrade` to move a lockfile to the latest format. It processes
 every configured tool and cannot be combined with tool arguments. `mise lock`
@@ -145,19 +163,21 @@ to another backend; see
 
 ### Platform fields {#platform-information}
 
-| Field                  | Meaning                                                                                                                                                                                                   |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `url`                  | Download URL of the artifact                                                                                                                                                                              |
-| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                              |
-| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                    |
-| `checksum_source`      | `"mise-versions"` when `mise lock` took the checksum from mise-versions without downloading; it is compared after a download but never reuses a kept one ([details](/dev-tools/mise-lock.html#checksums)) |
-| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                              |
-| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                      |
-| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`        |
-| `conda_deps`           | Keys of the tool's dependency packages in `[conda-packages]`                                                                                                                                              |
-| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                       |
-| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                      |
-| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)   |
+| Field                  | Meaning                                                                                                                                                                                                                        |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `url`                  | Download URL of the artifact                                                                                                                                                                                                   |
+| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                                                   |
+| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                                         |
+| `checksum_source`      | `"mise-versions"` when `mise lock` took the checksum from mise-versions without downloading; it is compared after a download but never reuses a kept one ([details](/dev-tools/mise-lock.html#checksums))                      |
+| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                                                   |
+| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                                           |
+| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`                             |
+| `conda_deps`           | Keys of the tool's dependency packages in `[conda-packages]`                                                                                                                                                                   |
+| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                                            |
+| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                                           |
+| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)                        |
+| `tree`                 | Experimental: digest of the unpacked installation files before `postinstall`, recorded with [`verify_installs`](/configuration/settings.html#verify_installs) ([details](/dev-tools/mise-lock.html#verifying-installed-tools)) |
+| `tree_source`          | `"mise-versions"` when `tree` was computed from a mise-versions file list rather than unpacked locally; an unlocked install confirms or replaces the digest and clears this field (`--locked` leaves it unchanged)             |
 
 mise still reads some fields that it no longer writes. `size` is ignored.
 `provenance_verified` is kept unchanged on unchanged artifacts but no longer
@@ -221,23 +241,29 @@ provenance = { repository = "github.com/sigstore/sigstore-js" }
 
 `repository` is `github.com/owner/repo` or `gitlab.com/group/project`. A later
 install must show provenance from that repository, so a release published from
-another repository fails. A package that stops publishing provenance fails too,
-rather than installing unchecked. The pin also covers a version the lockfile has
-no entry for yet, such as the one `mise upgrade` moves to: it must show the
-repository the package's locked versions are pinned to, and its new entry keeps
-the pin. A version locked without a pin keeps none. To follow a package that
-moved to another repository, or to move to an unlocked release from before it
-published provenance, first edit or remove the `provenance` line in every entry
-of the package and its `[package-pins]` or `[package-pin-conflicts]` record: while its entries pin different
-repositories, a version with no entry has none to be checked against, so installing it fails. The entry is
-recorded only while `npm.provenance` or the paranoid `provenance` category is
-on, by `mise install` and by `mise lock`. `mise lock` checks the package against
-the integrity its dependency graph pins, which is what an install of that graph
-fetches, so a lockfile it writes does not change on the first install. It does
-not check again a version whose entry already names a repository. A version that
-is already installed is not verified again by `mise install`; reinstall it to
-check it against the entry. To add the pin to an existing version 3 lockfile,
-run `mise lock --upgrade`.
+another repository fails, and a package that stops publishing provenance fails
+rather than installing unchecked.
+
+- The pin also covers a version the lockfile has no entry for yet, such as the
+  one `mise upgrade` moves to: it must show the repository the package's locked
+  versions are pinned to, and its new entry keeps the pin. A version locked
+  without a pin keeps none.
+- `mise install` and `mise lock` record the entry only while `npm.provenance` or
+  the paranoid `provenance` category is on. `mise lock` checks the package
+  against the integrity its dependency graph pins, so a lockfile it writes does
+  not change on the first install.
+- Existing entries and installs are not re-verified automatically: `mise lock`
+  does not re-check a version whose entry already names a repository, and
+  `mise install` does not re-verify a version that is already installed
+  (reinstall it to check it against the entry).
+- To add the pin to an existing version 3 lockfile, run `mise lock --upgrade`.
+
+To follow a package that moved to another repository, or to move to an unlocked
+release from before it published provenance, first edit or remove the
+`provenance` line in every entry of the package and its `[package-pins]` or
+`[package-pin-conflicts]` record. While a package's entries pin different
+repositories, a version with no entry has no single repository to check against,
+so installing it fails.
 
 Locking a package back to a release from before it published provenance prunes
 the entries that named its repository. A version 5 lockfile keeps that
@@ -457,8 +483,8 @@ lockfile_mode = "merge"
 ```
 
 ::: warning `merge` mode is deprecated
-mise will start warning about `lockfile_mode = "merge"` in 2027.4.0 and remove
-it in 2027.10.0. Remove the setting to use the default `generate` mode.
+mise starts warning about `lockfile_mode = "merge"` in 2027.4.0 and removes it
+in 2027.10.0. Remove the setting to use the default `generate` mode.
 :::
 
 `lockfile_mode` does not turn on lockfile creation: run `mise lock` first, or

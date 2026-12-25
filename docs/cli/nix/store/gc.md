@@ -38,6 +38,6 @@ mise nix store gc --dry-run
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Remove tools and reclaim space](/dev-tools/backends/nix.html#cleanup).
 - [`mise nix store <SUBCOMMAND>`](/cli/nix/store.html).
 - [Global flags and argument syntax](/cli/#global-flags).

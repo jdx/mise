@@ -635,6 +635,7 @@ _.source = "scripts/env.sh"
 | `[[watch_files]]`                   | Commands run when files change                                          | [Hooks](/hooks.html)                                                   |
 | `[shell_alias]`                     | Shell aliases defined while you are in the directory; needs activation  | [Shell aliases](/shell-aliases.html)                                   |
 | `[wrappers]`                        | Commands that intercept a binary name                                   | [Command wrappers](/dev-tools/shims.html#command-wrappers)             |
+| `[upgrade_prs]` (experimental)      | Groups and settings for automated update pull requests                  | [Update pull requests](/dev-tools/upgrade-prs.html)                    |
 | `[completions]` (experimental)      | Shell completions for the commands of active tools; needs activation    | [Completions](/dev-tools/packslip-resources.html#declared-completions) |
 | `include`                           | Config files merged into this one                                       | [`include`](#include)                                                  |
 | `min_version`                       | Oldest mise release that can use this file                              | [`min_version`](#minimum-mise-version)                                 |

@@ -28,6 +28,9 @@ const SITE_URL = "https://mise.jdx.dev";
 
 const CLI_OVERVIEW = "/cli/";
 
+/** Sidebar links kept on the website but omitted from llms.txt and agent docs. */
+export const excludedFromLlms = new Set(["/mise-en-place"]);
+
 /** `/dev-tools/` -> `dev-tools/index.md`, `/demo` -> `demo.md` */
 function markdownPath(link: string): string {
   const rel = link.replace(/^\//, "").replace(/#.*$/, "");
@@ -81,7 +84,10 @@ export function index(
       ({ link }) => link.startsWith(CLI_OVERVIEW) && link !== CLI_OVERVIEW,
     );
     const lines = entries
-      .filter((entry) => !commands.includes(entry))
+      .filter(
+        (entry) =>
+          !commands.includes(entry) && !excludedFromLlms.has(entry.link),
+      )
       .map(({ text, link }) => {
         const pages =
           link === CLI_OVERVIEW && commands.length > 0

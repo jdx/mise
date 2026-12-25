@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::plugins::PluginType;
+use crate::toolset::ToolRequest;
 
 /// What a project's config says about where a short tool name comes from.
 ///
@@ -14,6 +15,7 @@ use crate::plugins::PluginType;
 /// config of the directory mise runs in. `mise install --monorepo` also installs the
 /// tools of other projects, which can give the same name another backend, so those
 /// carry the entries of their own project.
+#[derive(Clone)]
 pub struct ProjectTools {
     root: PathBuf,
     /// The backend of each `[tool_alias]`.
@@ -21,11 +23,13 @@ pub struct ProjectTools {
     /// `[plugins]`, keyed as written.
     plugins: HashMap<String, String>,
     locked_backend: LockedBackend,
+    /// The entries of its config for a tool named on the command line.
+    requests: Vec<ToolRequest>,
 }
 
 /// The backend that a project's lockfiles keep a tool on, given its short name and the
 /// version asked for.
-pub(crate) type LockedBackend = Box<dyn Fn(&str, Option<&str>) -> Option<String> + Send + Sync>;
+pub(crate) type LockedBackend = Arc<dyn Fn(&str, Option<&str>) -> Option<String> + Send + Sync>;
 
 impl fmt::Debug for ProjectTools {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -62,7 +66,22 @@ impl ProjectTools {
             aliases,
             plugins,
             locked_backend,
+            requests: vec![],
         }
+    }
+
+    /// This project for a tool that is named on the command line, and that its config has
+    /// `requests` for. Their options also apply to the version named.
+    pub(crate) fn with_requests(&self, requests: Vec<ToolRequest>) -> Self {
+        Self {
+            requests,
+            ..self.clone()
+        }
+    }
+
+    /// The config entries for `short` that [`Self::with_requests`] gave.
+    pub(crate) fn requests(&self, short: &str) -> Option<&Vec<ToolRequest>> {
+        Some(&self.requests).filter(|r| r.first().is_some_and(|r| r.ba().short == short))
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -128,7 +147,7 @@ mod tests {
                 root.into(),
                 Default::default(),
                 Default::default(),
-                Box::new(|_, _| None),
+                Arc::new(|_, _| None),
             ))
         };
         let root = || ProjectTools::current().map(|project| project.root().to_path_buf());

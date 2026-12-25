@@ -574,6 +574,10 @@ Set that setting to `0` to turn off the periodic scan. Edits to your global
 config, including `conf.d/`, reload the tracked paths and update the watches,
 and setting `history.enabled = false` stops the watcher.
 
+A tracked path that does not exist yet is saved once it appears. If its
+notification is missed, a check every minute finds the path, even with the
+periodic scan off.
+
 A failed save stays pending and is retried with delays that grow from one
 second to five minutes. A save that overlaps bootstrap, rollback, or undo
 waits and retries after that operation finishes. At shutdown, the watcher
