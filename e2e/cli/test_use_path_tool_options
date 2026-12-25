@@ -63,6 +63,17 @@ assert "mise use --path $PROJ http:hi@4"
 assert_contains "cat $PROJ" '"http:hi" = { version = "4", url = "{{ vars.files }}/hi-{{ version }}", bin = "{{ env.HI_BIN }}" }'
 assert "mise -C ../proj x -- hi" "hi-4"
 
+# also those of an entry for another platform, which has no options to give
+cat >"$PROJ" <<TOML
+[vars]
+files = "$FILES"
+
+[tools]
+"http:hi" = { version = "1", os = ["windows"], url = "{{ vars.files }}/hi-{{ version }}", bin = "win" }
+TOML
+assert "mise use --path $PROJ 'http:hi[url=$FILES/hi-1,bin=hi]@1'"
+assert "mise -C ../proj x -- hi" "hi-1"
+
 # a template of another tool that does not render is not in the way
 cat >"$PROJ" <<TOML
 [tools]
@@ -86,3 +97,42 @@ TOML
 BEFORE="$(cat "$PROJ")"
 assert_fail "mise use --path $PROJ http:hi@2" "failed to read the options of the tools to update"
 assert "cat $PROJ" "$BEFORE"
+
+# neither do the vars of the current directory stand in for those of a project
+# whose config does not load, here because a parent of it is not trusted
+mkdir -p ../parent/child
+CHILD="$(cd ../parent/child && pwd)/mise.toml"
+cat >../parent/mise.toml <<TOML
+[env]
+_.source = "env.sh"
+
+[vars]
+files = "$FILES"
+TOML
+touch ../parent/env.sh
+cat >"$CHILD" <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.files }}/hi-{{ version }}", bin = "child" }
+TOML
+cat >mise.toml <<'TOML'
+[vars]
+files = "file:///nonexistent"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$PWD:${CHILD%/*}" MISE_YES=0
+BEFORE="$(cat "$CHILD")"
+assert_fail "mise use --path $CHILD http:hi@2" "parent/mise.toml is not trusted"
+assert "cat $CHILD" "$BEFORE"
+
+mise trust ../parent
+assert "mise use --path $CHILD http:hi@2"
+assert_contains "cat $CHILD" 'version = "2", url = "{{ vars.files }}/hi-{{ version }}"'
+
+# safe mode, which ignores the vars and env of a project, needs no trust
+mkdir -p ../untrusted/child
+cp ../parent/mise.toml ../untrusted/mise.toml
+cat >../untrusted/child/mise.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+assert_fail "mise use -n --path ../untrusted/child/mise.toml http:hi@2" "not trusted"
+assert_contains "MISE_SAFE=1 mise use -n --path ../untrusted/child/mise.toml http:hi@2 2>&1" "http:hi@2"

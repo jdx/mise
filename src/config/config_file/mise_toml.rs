@@ -361,6 +361,15 @@ impl ConfigFile for MiseToml {
         self.build_tool_request_set(|ba, _| shorts.contains(&ba.short))
     }
 
+    fn has_templates_of(&self, shorts: &[String]) -> bool {
+        self.tools
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ba, _)| shorts.contains(&ba.short))
+            .any(|(_, tvp)| tvp.0.iter().any(tool_has_template))
+    }
+
     fn tool_option_templates(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         let tools = self.tools.lock().unwrap();
         let entries = tools

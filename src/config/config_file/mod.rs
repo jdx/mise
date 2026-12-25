@@ -361,6 +361,11 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn has_templated_tool_versions(&self) -> bool {
         !self.templated_tool_backends().is_empty()
     }
+    /// Whether an entry [`Self::to_tool_request_set_of`] renders for `shorts` has a template
+    /// in it, also one that is for another platform.
+    fn has_templates_of(&self, _shorts: &[String]) -> bool {
+        false
+    }
     /// [`ConfigFile::to_tool_request_set`] without the templated versions, for a
     /// caller that has another source for them.
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {

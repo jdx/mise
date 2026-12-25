@@ -1059,7 +1059,7 @@ impl Config {
 
     /// The config as mise sees it from `root`, loading `extra` too when the
     /// hierarchy of `root` does not include it. Vars and env that do not resolve
-    /// are left out. Fails when a TOML config there is not trusted.
+    /// are left out. Fails when a TOML config there is not trusted, except in safe mode.
     pub async fn seen_from_root(&self, root: &Path, extra: Option<&Path>) -> Result<Arc<Self>> {
         let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
         let extra = extra.filter(|extra| {
@@ -1074,8 +1074,10 @@ impl Config {
         // Loading another project's files must not trust them on this command's behalf.
         let mut trusted = vec![];
         for path in paths {
-            // Some configs, such as one that only lists tools, load without trust.
-            if is_global_config(&path)
+            // Some configs, such as one that only lists tools, load without trust, and
+            // safe mode loads all of them, as nothing in them runs.
+            if Settings::safe_mode()
+                || is_global_config(&path)
                 || config_file::is_path_trusted(&path)
                 || !config_file::config_requires_trust(&path)
             {

@@ -317,10 +317,11 @@ impl Use {
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
-        let target_view = self.target_view(&config, cf.as_ref()).await;
-        if let Some(entries) =
-            self.unloaded_entries(&config, cf.as_ref(), target_view.as_deref())?
-        {
+        let target_view = self.target_view(&config, cf.as_ref()).await?;
+        if let Some(view) = &target_view {
+            render_as_seen_from(cf.as_ref(), view).await?;
+        }
+        if let Some(entries) = self.unloaded_entries(&config, cf.as_ref())? {
             ts.take_options_from(&entries);
             // Backends read the options that list a tool's versions from the config.
             let mut requests = config.get_tool_request_set().await?.clone();
@@ -416,8 +417,7 @@ impl Use {
             cf = latest_cf;
             // The templates the file has are written back only if they render as they did above.
             if let Some(view) = &target_view {
-                cf.set_template_view(&cf.config_root(), &view.vars, None);
-                cf.set_template_env(view.env_results().await?);
+                render_as_seen_from(cf.as_ref(), view).await?;
             }
             Some(lock)
         };
@@ -542,31 +542,44 @@ impl Use {
             .config_files
             .keys()
             .any(|path| file::same_file(path, cf.get_path()));
-        !is_loaded && self.adds_any_of(&cf.tool_backends())
+        let declared = cf.tool_backends();
+        !is_loaded
+            && self
+                .added_tools()
+                .iter()
+                .any(|short| declared.contains(short))
     }
 
-    fn adds_any_of(&self, shorts: &[String]) -> bool {
+    fn added_tools(&self) -> Vec<String> {
         self.tools
             .iter()
-            .any(|target| shorts.contains(&target.tool.ba.short))
+            .map(|target| target.tool.ba.short.to_string())
+            .collect()
     }
 
     /// The config as seen from the directory of `cf`, when that is needed to render the entry
     /// this command rewrites: its templates can use the vars and env of that project.
-    async fn target_view(&self, config: &Arc<Config>, cf: &dyn ConfigFile) -> Option<Arc<Config>> {
-        if !self.rewrites_unloaded_entry(config, cf)
-            || !self.adds_any_of(&cf.templated_tool_backends())
-        {
-            return None;
+    ///
+    /// Fails when that config does not load. The vars and env of the current directory are no
+    /// substitute: a template could render with them to another value than it has there.
+    async fn target_view(
+        &self,
+        config: &Arc<Config>,
+        cf: &dyn ConfigFile,
+    ) -> Result<Option<Arc<Config>>> {
+        if !self.rewrites_unloaded_entry(config, cf) || !cf.has_templates_of(&self.added_tools()) {
+            return Ok(None);
         }
         let path = cf.get_path();
-        match Box::pin(config.seen_from_root(&cf.config_root(), Some(path))).await {
-            Ok(view) => Some(view),
-            Err(err) => {
-                debug!("not using the env of {}: {err:#}", display_path(path));
-                None
-            }
-        }
+        let view = Box::pin(config.seen_from_root(&cf.config_root(), Some(path)))
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "failed to load the config that the templates in {} render with",
+                    display_path(path)
+                )
+            })?;
+        Ok(Some(view))
     }
 
     /// The entries `cf` has for the tools this command adds, when the config of the current
@@ -579,32 +592,19 @@ impl Use {
         &self,
         config: &Config,
         cf: &dyn ConfigFile,
-        view: Option<&Config>,
     ) -> Result<Option<ToolRequestSet>> {
         if !self.rewrites_unloaded_entry(config, cf) {
             return Ok(None);
         }
-        let path = cf.get_path();
-        let viewed = view.and_then(|view| {
-            view.config_files
-                .values()
-                .find(|file| file::same_file(file.get_path(), path))
-        });
-        let shorts = self
-            .tools
-            .iter()
-            .map(|target| target.tool.ba.short.to_string())
-            .collect_vec();
-        let entries = match viewed {
-            Some(file) => file.to_tool_request_set_of(&shorts),
-            None => cf.to_tool_request_set_of(&shorts),
-        };
-        entries.map(Some).wrap_err_with(|| {
-            format!(
-                "failed to read the options of the tools to update in {}",
-                display_path(path)
-            )
-        })
+        let entries = cf
+            .to_tool_request_set_of(&self.added_tools())
+            .wrap_err_with(|| {
+                format!(
+                    "failed to read the options of the tools to update in {}",
+                    display_path(cf.get_path())
+                )
+            })?;
+        Ok(Some(entries))
     }
 
     fn global_write_paths(&self, config: &Config) -> Result<(IndexSet<PathBuf>, bool)> {
@@ -766,4 +766,12 @@ impl Use {
     fn get_before_date(&self) -> Result<Option<Timestamp>> {
         resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())
     }
+}
+
+/// Render the templates of `cf` with the vars and env of `view`, the config as seen from the
+/// directory of `cf`, instead of those of the current directory.
+async fn render_as_seen_from(cf: &dyn ConfigFile, view: &Arc<Config>) -> Result<()> {
+    cf.set_template_view(&cf.config_root(), &view.vars, None);
+    cf.set_template_env(view.env_results().await?);
+    Ok(())
 }
