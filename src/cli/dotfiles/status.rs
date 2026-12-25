@@ -210,6 +210,14 @@ impl DotfilesStatus {
             }
         }
 
+        // an orphaned file found at such a path does not make up for the tree
+        // that cannot be checked there
+        let missing_sources: Vec<_> = unmatched
+            .iter()
+            .filter_map(|filter| {
+                system::target_filter::missing_source(&all_files, std::slice::from_ref(filter))
+            })
+            .collect();
         let mut json_orphans = vec![];
         for record in system::dotfile_groups::orphaned(&all_files) {
             for path in &record.paths {
@@ -255,6 +263,10 @@ impl DotfilesStatus {
 
         if !unmatched.is_empty() && (!all_files.is_empty() || !all_edits.is_empty()) {
             return Err(system::target_filter::no_match(&all_files, &unmatched));
+        }
+        for err in missing_sources {
+            warn!("{err}");
+            any_missing = true;
         }
         let mut edit_rows: Vec<Vec<String>> = vec![];
         let mut json_edits = vec![];

@@ -299,6 +299,10 @@ cat <<EOF >mise.toml
 "~/nest" = { source = "$HOME/missing", mode = "symlink-each" }
 EOF
 assert_contains "mise dot status '~/nest/f'" "orphaned"
+# but the tree there cannot be checked, which --missing reports as for all of it
+assert_contains "mise dot status '~/nest/f' 2>&1" "whose source ~/missing does not exist"
+assert_fail "mise dot status --missing '~/nest/f'" "orphaned"
+assert_fail "mise dot status --missing"
 # next to what is declared there
 mkdir -p gone/sub
 echo 1 >gone/sub/f
