@@ -487,9 +487,17 @@ jobs:
       # The sandboxed Nix tests need Bubblewrap and a static BusyBox.
       - run: sudo apt-get update -q && sudo apt-get install -y -q ruby bubblewrap busybox-static
       # Ubuntu's AppArmor policy denies Bubblewrap the user namespaces it needs.
+      # Allow them for Bubblewrap only.
       - run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true
       - run: mise run test:unit-ci
 
   lint:
