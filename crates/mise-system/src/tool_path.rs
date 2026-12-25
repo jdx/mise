@@ -88,7 +88,7 @@ pub fn command(program: &str) -> Option<Command> {
     let path = env::path_before_activation();
     if mise_settings::Settings::get().safe {
         let path = without_mise(&path);
-        let bin = which_no_shim(program, &path)?;
+        let bin = which_skipping(program, &path, crate::host::leads_to_shim)?;
         return Some(with_path(Command::new(bin), &path, None));
     }
     let tools = crate::host::installed_tool_paths();
@@ -106,7 +106,7 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
         let path = without_mise(&env::path_before_activation());
         // looked up here, as Windows goes on to the `PATH` of this process for
         // a name that is not on the one the command gets
-        let bin = which_no_shim(program, &path)?;
+        let bin = which_skipping(program, &path, crate::host::leads_to_shim)?;
         with_path(Command::new(bin), &path, None)
     } else {
         let tools = crate::host::installed_tool_paths();
@@ -117,12 +117,18 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     Some(command)
 }
 
-/// `program` in `path`, passing over a shim, as mise's can also be in a shared
-/// directory that [`without_mise`] keeps.
-fn which_no_shim(program: &str, path: &[PathBuf]) -> Option<PathBuf> {
+/// `program` in `path`, passing over what `is_shim` picks out, as a shim can
+/// also be in a shared directory that [`without_mise`] keeps. On Windows the
+/// program can be next to it under another extension.
+fn which_skipping(
+    program: &str,
+    path: &[PathBuf],
+    is_shim: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let names = file::executable_names(program);
     path.iter()
-        .filter_map(|dir| file::which_spawnable_in(program, std::slice::from_ref(dir)))
-        .find(|bin| !crate::host::is_shim_file(bin))
+        .flat_map(|dir| names.iter().map(|name| dir.join(name)))
+        .find(|bin| file::is_spawnable(bin) && !is_shim(bin))
 }
 
 /// `path` for a command that handles secrets in safe mode. A project can still
@@ -176,6 +182,23 @@ mod tests {
             without_mise(&[path[1].clone(), absolute.clone()]),
             [absolute]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_next_to_a_shim_is_found() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["fnox.exe", "fnox.cmd"] {
+            std::fs::write(dir.path().join(name), "@echo off\r\n")?;
+        }
+        let path = [dir.path().to_path_buf()];
+        let is_exe = |bin: &Path| bin.extension().is_some_and(|ext| ext == "exe");
+        assert_eq!(
+            which_skipping("fnox", &path, is_exe),
+            Some(dir.path().join("fnox.cmd"))
+        );
+        assert_eq!(which_skipping("fnox", &path, |_| true), None);
+        Ok(())
     }
 
     #[test]

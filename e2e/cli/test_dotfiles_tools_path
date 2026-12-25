@@ -112,9 +112,14 @@ ln -s "$(command -v mise)" other/shims/fnox
 # and so does a shim in a directory that holds other programs as well
 mkdir -p shared
 ln -s "$(command -v mise)" shared/fnox
+# also when it is a link to a shim, here one that is a script
+mkdir -p linked scripts
+printf '#!/bin/sh\n# mise generated shim\nexec mise x -- fnox "$@"\n' >scripts/fnox
+chmod +x scripts/fnox
+ln -s "$PWD/scripts/fnox" linked/fnox
 # an activated shell has the project's tools ahead of the rest of PATH
 # (and PATH need not be Unicode)
-for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"' 'PATH="$PWD/other/shims:$PATH"' 'PATH="$PWD/shared:$PATH"' 'PATH="$MISE_DATA_DIR/shims:$PATH:/opt/$(printf "\377")"'; do
+for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"' 'PATH="$PWD/other/shims:$PATH"' 'PATH="$PWD/shared:$PATH"' 'PATH="$PWD/linked:$PATH"' 'PATH="$MISE_DATA_DIR/shims:$PATH:/opt/$(printf "\377")"'; do
   # shellcheck disable=SC2016
   assert_succeed "PATH=\"$PWD/mine:\$PATH\"; $shell; MISE_SAFE=1 mise dot apply --yes ~/.global-npmrc ~/global-token"
   assert "cat ~/.global-npmrc" "from-path no tools"
