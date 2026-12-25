@@ -340,6 +340,21 @@ and build remaining derivations locally in a sandbox with no network,
 credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). mise
 lists what it plans to download and build before starting.
 
+There is one exception to the missing network: dependencies that mise cannot
+download itself, such as npm packages, are downloaded by their own builder and
+checked against their pinned hash. For these builders:
+
+- Linux needs the device `/dev/net/tun` and the `ip` command of iproute2.
+  Containers often lack both: start Docker or Podman with
+  `--device /dev/net/tun` and install the package `iproute2` (`iproute` on
+  Fedora).
+- They use a proxy only if it is set in a variable such as `https_proxy`, not
+  the proxy from the macOS system settings. They cannot reach a proxy on this
+  machine (`localhost`), so mise refuses to start the builder with one.
+- mise refuses to start a builder that may run Go if your Go settings name
+  private modules, for example with `GOPRIVATE`, because it could send their
+  names to public servers.
+
 To forbid local builds and only substitute from the signed cache (equivalent to
 Nix's `--max-jobs 0`), pass `--no-build` or set
 [`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) to `false`:

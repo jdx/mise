@@ -478,7 +478,7 @@ impl Session<'_> {
     /// The planning options of this shell's local build: the evaluation's
     /// locked fetches and, when approved, the public Go module proxy.
     fn plan_options(&self) -> PlanOptions<'_> {
-        let options = PlanOptions::new().with_fetches(self.fetched);
+        let options = runtime::plan_options(self.fetched);
         match self.go {
             Some(go) => options.with_public_go_proxy(&go.policy),
             None => options,
