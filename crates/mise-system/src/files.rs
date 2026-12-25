@@ -5926,23 +5926,7 @@ pub fn apply_layers(
                 return Err(err);
             }
         }
-        let created = layer_requests
-            .iter()
-            .filter(|req| {
-                !matches!(
-                    req.mode,
-                    FileMode::Absent | FileMode::Permissions | FileMode::Track
-                ) && !req.remove_empty
-            })
-            .map(|req| {
-                // a directory an earlier round creates is not on disk yet in
-                // a dry run, so copying or linking it still deploys a tree
-                let walks = walks_directory(req)
-                    || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
-                        && pending_directory(&req.source, &pending);
-                (req.target.clone(), walks)
-            })
-            .collect::<Vec<_>>();
+        let created = created_paths(&layer_requests, &pending);
         pending.extend(created);
     }
     Ok(true)
@@ -6071,6 +6055,43 @@ fn waits_for(from: usize, to: usize, edges: &[Vec<usize>]) -> bool {
         }
     }
     false
+}
+
+/// The targets `requests` create, and whether each deploys a directory.
+/// `pending` are those of earlier rounds.
+fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
+    requests
+        .iter()
+        .filter(|req| {
+            !matches!(
+                req.mode,
+                FileMode::Absent | FileMode::Permissions | FileMode::Track
+            ) && !req.remove_empty
+        })
+        .map(|req| {
+            // a directory an earlier round creates is not on disk yet in
+            // a dry run, so copying or linking it still deploys a tree
+            let walks = walks_directory(req)
+                || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
+                    && pending_directory(&req.source, pending);
+            (req.target.clone(), walks)
+        })
+        .collect()
+}
+
+/// Whether the source of a narrowed request became a file since its paths were
+/// picked from a directory. That file would replace the whole target.
+fn narrowed_to_file(req: &FileRequest) -> bool {
+    !req.only.is_empty() && req.source.exists() && !req.source.is_dir()
+}
+
+fn narrowed_to_file_reason(req: &FileRequest) -> String {
+    format!(
+        "[dotfiles].\"{}\": {} is no longer a directory; apply {} as a whole",
+        req.target_raw,
+        req.source.display_user(),
+        req.target.display_user()
+    )
 }
 
 /// Whether `source` is a directory an earlier round creates, or a path in one.
@@ -6556,6 +6577,9 @@ fn execute_layer(
             current = Some((*req, written.len()));
             recheck_removal(req, rendered.as_deref(), opts.force)?;
             refuse_untrusted_parents(req)?;
+            if narrowed_to_file(req) {
+                bail!("{}", narrowed_to_file_reason(req));
+            }
             // a link to a source directory unfolded into a real one is a directory mise made
             let unfolded = written.len();
             let unfold = if req.mode == FileMode::SymlinkEach {
@@ -6758,7 +6782,7 @@ fn plan_apply_after<'a>(
     let mut record_templates = vec![];
     let mut prune_leftovers = vec![];
     let mut missing_permission_targets = vec![];
-    for req in requests {
+    for (index, req) in requests.iter().enumerate() {
         // a tracked file is never written: history captures it as it is
         if req.mode == FileMode::Track {
             continue;
@@ -6785,15 +6809,19 @@ fn plan_apply_after<'a>(
             todo.push((req, None));
             continue;
         }
-        // an earlier round can put a file where the paths were picked from a
-        // directory; it would replace the whole target, not only those paths
-        if !req.only.is_empty() && req.source.exists() && !req.source.is_dir() {
-            broken.push(format!(
-                "  [dotfiles].\"{}\": {} is no longer a directory; apply {} as a whole",
-                req.target_raw,
-                req.source.display_user(),
-                req.target.display_user()
-            ));
+        // what an earlier entry puts there is not written yet in a dry run, or
+        // when both are in this round
+        let replaced = || {
+            let source = lexical_normalize(&req.source);
+            pending
+                .iter()
+                .cloned()
+                .chain(created_paths(&requests[..index], pending))
+                .rfind(|(target, _)| *target == source)
+                .is_some_and(|(_, walks)| !walks)
+        };
+        if !req.only.is_empty() && (replaced() || narrowed_to_file(req)) {
+            broken.push(format!("  {}", narrowed_to_file_reason(req)));
             continue;
         }
         if req.mode.has_source() && !req.source.exists() && !keeps_existing(req) {

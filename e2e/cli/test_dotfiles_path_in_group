@@ -373,6 +373,19 @@ cat <<EOF >mise.toml
 "~/swapped" = { source = "$PWD/swap", mode = "copy", depends = ["$PWD/swap"] }
 "$PWD/swap" = { source = "$PWD/swap-file", mode = "copy" }
 EOF
+assert_fail "mise dot apply --dry-run --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
 assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
 assert "cat ~/swapped/sibling" "keep"
 assert "cat swap" "file"
+# also when nothing says that one entry needs the other
+rm swap
+mkdir swap
+echo a >swap/a
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/swap" = { source = "$PWD/swap-file", mode = "copy" }
+"~/swapped" = { source = "$PWD/swap", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
+assert "cat ~/swapped/sibling" "keep"
+assert "cat swap/a" "a"
