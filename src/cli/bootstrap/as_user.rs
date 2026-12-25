@@ -2,7 +2,7 @@
 //! that account is and how mise starts as it are in
 //! `mise_system::bootstrap_user`; this module starts the part and runs it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -18,6 +18,11 @@ use crate::system::bootstrap_user::{self, BootstrapUser};
 /// `EX_TEMPFAIL`: run it again once they are fixed.
 pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 
+/// The exit code of a first dotfiles part that left entries to the second one.
+/// The account's copy of the configuration can declare some that root's
+/// checkout does not, once a dotfile has edited it.
+const WAITING_EXIT_CODE: i32 = 76;
+
 /// Set for the second dotfiles part of a root run, which applies what waits
 /// for the account's tools (`requires_tools`). The first one leaves it out.
 const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
@@ -31,14 +36,19 @@ pub(super) fn after_tools() -> bool {
 /// applied, for the second one, which is another process.
 const APPLIED_FILE_ENV: &str = "__MISE_BOOTSTRAP_APPLIED_DOTFILES";
 
-/// Records the `[dotfiles]` entries that this part applied.
-pub(super) fn record_applied(entries: impl Iterator<Item = String>) -> Result<()> {
+/// The line that says entries wait for the second part.
+const WAITING: &str = "waiting";
+
+/// Records the `[dotfiles]` entries that this part applied, and whether
+/// others wait for the tools.
+pub(super) fn record_applied(entries: impl Iterator<Item = String>, waiting: bool) -> Result<()> {
     let Some(path) = std::env::var_os(APPLIED_FILE_ENV) else {
         return Ok(());
     };
     // hashes, as an entry can hold a secret
     let names = entries
         .map(|entry| hash::hash_sha256_to_str(&entry) + "\n")
+        .chain(waiting.then(|| format!("{WAITING}\n")))
         .collect::<String>();
     crate::file::write(Path::new(&path), names)
 }
@@ -111,44 +121,79 @@ pub(super) struct PartFlags {
     pub after_tools: bool,
 }
 
-/// Names each path beneath `root` along with what is there, a directory with
-/// everything in it. Only the names of two trees are compared. A path that
-/// cannot be read has none, nor do the directories it is in.
-fn names_of(root: &Path) -> HashMap<PathBuf, String> {
-    fn visit(root: &Path, rel: &Path, names: &mut HashMap<PathBuf, String>) -> Option<String> {
-        let path = root.join(rel);
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        let what = if meta.is_symlink() {
-            format!("link {:?}", std::fs::read_link(&path).ok()?)
-        } else if meta.is_dir() {
-            let mut entries = std::fs::read_dir(&path)
-                .ok()?
-                .map(|entry| entry.map(|entry| rel.join(entry.file_name())))
-                .collect::<std::io::Result<Vec<_>>>()
-                .ok()?;
-            entries.sort();
-            // every entry is visited, also after one that has no name
-            let entries = entries
-                .iter()
-                .map(|rel| visit(root, rel, names))
-                .collect::<Vec<_>>();
-            let entries = entries.into_iter().collect::<Option<Vec<_>>>()?;
-            format!("directory {}", entries.join(" "))
-        } else {
-            format!("file {}", hash::file_hash_blake3(&path, None).ok()?)
-        };
-        #[cfg(unix)]
-        let what = {
-            use std::os::unix::fs::PermissionsExt;
-            format!("{what} {:o}", meta.permissions().mode())
-        };
-        let name = hash::hash_sha256_to_str(&format!("{rel:?} {what}"));
-        names.insert(rel.to_path_buf(), name.clone());
-        Some(name)
+/// What is at each path of a tree, as a digest: a directory's covers
+/// everything in it. A path that cannot be read has none, nor do the
+/// directories it is in.
+type Digests = BTreeMap<PathBuf, String>;
+
+/// Adds the digests of `rel` in `root` and of everything beneath it, and
+/// returns its own.
+fn digest(root: &Path, rel: &Path, digests: &mut Digests) -> Option<String> {
+    let path = root.join(rel);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let what = if meta.is_symlink() {
+        format!("link {:?}", std::fs::read_link(&path).ok()?)
+    } else if meta.is_dir() {
+        let mut entries = std::fs::read_dir(&path)
+            .ok()?
+            .map(|entry| entry.map(|entry| rel.join(entry.file_name())))
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()?;
+        entries.sort();
+        // every entry is visited, also after one that has no digest
+        let entries = entries
+            .iter()
+            .map(|rel| Some(format!("{rel:?} {}", digest(root, rel, digests)?)))
+            .collect::<Vec<_>>();
+        let entries = entries.into_iter().collect::<Option<Vec<_>>>()?;
+        format!("directory {}", entries.join(" "))
+    } else {
+        format!("file {}", hash::file_hash_blake3(&path, None).ok()?)
+    };
+    #[cfg(unix)]
+    let what = {
+        use std::os::unix::fs::PermissionsExt;
+        format!("{what} {:o}", meta.permissions().mode())
+    };
+    let digest = hash::hash_sha256_to_str(&what);
+    digests.insert(rel.to_path_buf(), digest.clone());
+    Some(digest)
+}
+
+fn digests_of(root: &Path) -> Digests {
+    let mut digests = Digests::new();
+    digest(root, Path::new(""), &mut digests);
+    digests
+}
+
+/// Brings the account's copy `dest` up to date with `src`, which root just
+/// sent, taking everything out of `src` that it needs. `sent` is what root
+/// sent the last time and `now` what it sent this time: only what differs
+/// between them changes in `dest`.
+fn refresh(src: &Path, dest: &Path, sent: &Digests, now: &Digests) -> Result<()> {
+    // what root has deleted, unless the account has changed it. A directory
+    // comes before what is in it, and goes as a whole when nothing in it changed
+    for (rel, digest_sent) in sent {
+        // never through a link the account put in place of a directory
+        let linked = rel
+            .ancestors()
+            .skip(1)
+            .any(|dir| dir != Path::new("") && dest.join(dir).is_symlink());
+        if !linked
+            && std::fs::symlink_metadata(src.join(rel)).is_err()
+            && digest(dest, rel, &mut Digests::new()).as_ref() == Some(digest_sent)
+        {
+            let path = dest.join(rel);
+            if std::fs::symlink_metadata(&path)?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
     }
-    let mut names = HashMap::new();
-    visit(root, Path::new(""), &mut names);
-    names
+    overlay(src, dest, Path::new(""), &|rel| {
+        now.get(rel).is_none_or(|now| sent.get(rel) != Some(now))
+    })
 }
 
 /// Moves the entries of `src` that `changed` accepts into `dest`, replacing
@@ -163,11 +208,15 @@ fn overlay(src: &Path, dest: &Path, rel: &Path, changed: &dyn Fn(&Path) -> bool)
         if !changed(&rel) {
             continue;
         }
+        let permissions = entry.metadata()?.permissions();
         let existing = std::fs::symlink_metadata(&to).ok();
         if entry.file_type()?.is_dir() {
             match existing {
                 Some(meta) if meta.is_dir() => {
                     overlay(&from, &to, &rel, changed)?;
+                    if cfg!(unix) && meta.permissions() != permissions {
+                        std::fs::set_permissions(&to, permissions)?;
+                    }
                     continue;
                 }
                 Some(_) => std::fs::remove_file(&to)?,
@@ -228,14 +277,14 @@ impl BootstrapAsUser {
         bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
         let config = ceiling.join("config");
         // The first part of a root run replaces the copy. A later part lays
-        // root's copy over it: files that a root hook has changed in root's
-        // checkout since are refreshed, and what an earlier part did stays,
+        // root's copy over it: what a root hook has changed in root's
+        // checkout since is refreshed, and what an earlier part did stays,
         // such as a repository `[bootstrap.repos]` cloned into the project, or
         // an edit `[dotfiles]` made to a mise config, without which the prune
         // after the tools would take a file it declares for an orphan.
         let run_file = ceiling.join("run");
-        // names what root sent last, to tell what it has changed
-        let sent_file = ceiling.join("sent");
+        // the digests of what root sent last, to tell what it has changed
+        let sent_file = ceiling.join("sent.json");
         let applied_file = ceiling.join("applied-dotfiles");
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
@@ -246,14 +295,15 @@ impl BootstrapAsUser {
         } else {
             config.clone()
         };
-        let names = if self.dry_run {
-            HashMap::new()
-        } else {
-            names_of(staging.path())
-        };
-        let write_sent = || {
-            let names = names.values().map(|name| format!("{name}\n"));
-            std::fs::write(&sent_file, names.collect::<String>())
+        let mut now = Digests::new();
+        if !self.dry_run {
+            now = digests_of(staging.path());
+            // JSON has no other names; such a file is refreshed every time
+            now.retain(|rel, _| rel.to_str().is_some());
+        }
+        let write_sent = || -> Result<()> {
+            std::fs::write(&sent_file, serde_json::to_string(&now)?)?;
+            Ok(())
         };
         if !same_run && !self.dry_run {
             // it is of another run
@@ -275,13 +325,11 @@ impl BootstrapAsUser {
             write_sent()?;
             std::fs::write(&run_file, &self.run)?;
         } else if !self.dry_run {
-            let sent = std::fs::read_to_string(&sent_file).unwrap_or_default();
-            let sent = sent.lines().collect::<HashSet<_>>();
-            overlay(staging.path(), &config, Path::new(""), &|rel| {
-                !names
-                    .get(rel)
-                    .is_some_and(|name| sent.contains(name.as_str()))
-            })?;
+            let sent = std::fs::read_to_string(&sent_file)
+                .ok()
+                .and_then(|sent| serde_json::from_str(&sent).ok())
+                .unwrap_or_default();
+            refresh(staging.path(), &config, &sent, &now)?;
             write_sent()?;
         }
         // kept until the part finishes; a staging copy that replaced the
@@ -325,6 +373,14 @@ impl BootstrapAsUser {
         if !status.success() {
             bail!("mise bootstrap --only {} failed with {status}", self.part);
         }
+        if self.part == bootstrap_part_name(&BootstrapPart::Dotfiles)
+            && !self.after_tools
+            && !self.dry_run
+            && std::fs::read_to_string(&applied_file)
+                .is_ok_and(|applied| applied.lines().any(|line| line == WAITING))
+        {
+            return Err(crate::request_exit(WAITING_EXIT_CODE));
+        }
         Ok(())
     }
 }
@@ -338,6 +394,19 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
     }
 }
 
+/// Runs the first dotfiles part as `user`, and returns whether the account has
+/// entries that wait for the second one. A dry run does not tell.
+pub(super) fn run_early_dotfiles(user: &BootstrapUser, flags: PartFlags) -> Result<bool> {
+    match run_part_status(user, BootstrapPart::Dotfiles, flags)? {
+        0 => Ok(false),
+        WAITING_EXIT_CODE => Ok(true),
+        code => bail!(
+            "bootstrap dotfiles as {} failed with code {code}",
+            user.name
+        ),
+    }
+}
+
 /// Like `run_part`, but a part that finished with settings left for a person
 /// to fix returns them for the caller to report at the end.
 pub(super) fn run_part_deferring(
@@ -345,6 +414,19 @@ pub(super) fn run_part_deferring(
     part: BootstrapPart,
     flags: PartFlags,
 ) -> Result<Option<eyre::Report>> {
+    let name = bootstrap_part_name(&part);
+    match run_part_status(user, part, flags)? {
+        0 => Ok(None),
+        DEFERRED_EXIT_CODE => Ok(Some(eyre::eyre!(
+            "bootstrap {name} as {} left settings unapplied; see the errors above",
+            user.name
+        ))),
+        code => bail!("bootstrap {name} as {} failed with code {code}", user.name),
+    }
+}
+
+/// Runs `part` as `user` and returns its exit code: 0, or one of those above.
+fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) -> Result<i32> {
     let name = bootstrap_part_name(&part);
     info!("bootstrap: {name} as {}", user.name);
     let root = std::env::current_dir()?;
@@ -379,17 +461,14 @@ pub(super) fn run_part_deferring(
     let written = writer
         .join()
         .unwrap_or_else(|_| Err(eyre::eyre!("copying the configuration panicked")));
-    let deferred = status.code() == Some(DEFERRED_EXIT_CODE);
-    if !status.success() && !deferred {
+    let code = status
+        .code()
+        .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE].contains(code));
+    let Some(code) = code else {
         bail!("bootstrap {name} as {} failed with {status}", user.name);
-    }
+    };
     written.wrap_err_with(|| format!("copying the configuration for {}", user.name))?;
-    Ok(deferred.then(|| {
-        eyre::eyre!(
-            "bootstrap {name} as {} left settings unapplied; see the errors above",
-            user.name
-        )
-    }))
+    Ok(code)
 }
 
 /// Names this root run, so the account's copy is replaced once per run.
@@ -419,11 +498,32 @@ mod tests {
             }
             Ok(root)
         };
-        let first = [("mise.toml", "a"), ("sub/hook", "a"), ("sub/gone", "a")];
-        let sent = names_of(&tree("first", &first)?);
+        let first = [
+            ("mise.toml", "a"),
+            ("sub/hook", "a"),
+            ("sub/gone", "a"),
+            ("deleted", "a"),
+            ("deleted-edited", "a"),
+            ("old/one", "a"),
+            ("old/sub/two", "a"),
+            ("mixed/one", "a"),
+            ("linked/one", "a"),
+            ("linked/two", "a"),
+        ];
+        let sent = digests_of(&tree("first", &first)?);
         // the account's copy, after an earlier part changed it
-        let copy = tree("copy", &[("mise.toml", "edited"), ("sub/hook", "edited")])?;
-        crate::file::write(copy.join("sub/added"), "added")?;
+        let copy = tree("copy", &first)?;
+        tree(
+            "copy",
+            &[
+                ("mise.toml", "edited"),
+                ("sub/hook", "edited"),
+                ("sub/added", "added"),
+                ("deleted-edited", "edited"),
+                ("mixed/added", "added"),
+            ],
+        )?;
+        std::fs::remove_file(copy.join("sub/gone"))?;
         let second = [
             ("mise.toml", "a"),
             ("sub/hook", "b"),
@@ -431,16 +531,35 @@ mod tests {
             ("sub/new", "b"),
         ];
         let second = tree("second", &second)?;
-        let names = names_of(&second);
-        overlay(&second, &copy, Path::new(""), &|rel| {
-            sent.get(rel) != names.get(rel)
-        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(second.join("sub"), std::fs::Permissions::from_mode(0o700))?;
+            std::fs::remove_dir_all(copy.join("linked"))?;
+            let outside = tree("outside", &[("one", "a")])?;
+            std::os::unix::fs::symlink(outside, copy.join("linked"))?;
+        }
+        refresh(&second, &copy, &sent, &digests_of(&second))?;
         let read = |path: &str| std::fs::read_to_string(copy.join(path)).ok();
         assert_eq!(read("mise.toml").as_deref(), Some("edited"));
         assert_eq!(read("sub/hook").as_deref(), Some("b"));
         assert_eq!(read("sub/new").as_deref(), Some("b"));
         assert_eq!(read("sub/added").as_deref(), Some("added"));
         assert_eq!(read("sub/gone"), None);
+        // what root deleted goes, unless the account changed or added it
+        assert_eq!(read("deleted"), None);
+        assert_eq!(read("deleted-edited").as_deref(), Some("edited"));
+        assert!(!copy.join("old").exists());
+        assert_eq!(read("mixed/one"), None);
+        assert_eq!(read("mixed/added").as_deref(), Some("added"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(copy.join("sub"))?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // a file elsewhere is not the account's copy
+            assert_eq!(read("linked/one").as_deref(), Some("a"));
+        }
         Ok(())
     }
 

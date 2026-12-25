@@ -139,9 +139,10 @@ copy into `bootstrap-user/config` inside its own
 `~/.local/state/mise/bootstrap-user/config`, which only the account can read,
 and applies the part from there without hooks.
 
-The first per-user part of a run replaces that directory, and each later part
-refreshes only the files that changed in root's checkout since, for example in a
-hook. A relative [repository](/bootstrap/repos.html) cloned into the directory,
+The first per-user part of a run replaces that directory. Each later part
+updates only what changed in root's checkout since, for example in a hook: it
+writes new and edited files, and removes deleted ones unless the account has
+changed them. A relative [repository](/bootstrap/repos.html) cloned into the directory,
 or a mise config that a dotfile edits there, stays as it is for the rest of the
 run and is cloned or edited again on the next run. Tools that only a dotfile
 with [`requires_tools`](/dotfiles/managed.html#requires-tools) adds to a config there are not

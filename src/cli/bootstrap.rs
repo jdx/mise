@@ -1255,6 +1255,9 @@ impl Bootstrap {
 
         let mut dotfile_secrets = None;
         let mut early_entries = None;
+        // the account's configuration has dotfiles that wait for the tools,
+        // which root's may not
+        let mut account_waits = false;
         let mut prune_pending = self.prune_dotfiles && in_user_part && as_user::after_tools();
         if skip.contains(&BootstrapPart::Dotfiles) {
             debug!("bootstrap: dotfiles skipped");
@@ -1274,7 +1277,7 @@ impl Bootstrap {
             if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
             } else {
-                as_user::run_part(user, BootstrapPart::Dotfiles, part_flags)?;
+                account_waits = as_user::run_early_dotfiles(user, part_flags)?;
             }
             // as in the branch below: a hook may have changed root's config
             if !self.dry_run {
@@ -1531,7 +1534,7 @@ impl Bootstrap {
                 system::edits::edits_from_config(&config)?,
             )
             .late;
-            if files.is_empty() && edits.is_empty() && !prune_pending {
+            if files.is_empty() && edits.is_empty() && !prune_pending && !account_waits {
                 debug!("bootstrap: no [dotfiles] entries wait for tools");
             } else {
                 if skip.contains(&BootstrapPart::Tools) && !in_user_part {
@@ -1918,6 +1921,7 @@ impl Bootstrap {
                     .iter()
                     .map(|req| format!("{req:?}"))
                     .chain(edits.iter().map(|req| format!("{req:?}"))),
+                !last,
             )?;
         }
         Ok(Some(AppliedDotfiles {
