@@ -317,11 +317,13 @@ impl Use {
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
-        let target_view = self.target_view(&config, cf.as_ref()).await?;
-        if let Some(view) = &target_view {
-            render_as_seen_from(cf.as_ref(), view).await?;
-        }
-        if let Some(entries) = self.unloaded_entries(&config, cf.as_ref())? {
+        let mut target_view = None;
+        if let Some(target) = self.unloaded_target(&config, &cf).await? {
+            target_view = self.target_view(&config, target.as_ref()).await?;
+            if let Some(view) = &target_view {
+                render_as_seen_from(target.as_ref(), view).await?;
+            }
+            let entries = self.target_entries(target.as_ref())?;
             ts.take_options_from(&entries);
             // Backends read the options that list a tool's versions from the config.
             let mut requests = config.get_tool_request_set().await?.clone();
@@ -535,19 +537,32 @@ impl Use {
         config_file::parse_or_init(&path).await
     }
 
-    /// Whether `cf`, the file to write, declares a tool this command adds but is not loaded
-    /// from the current directory, as with `--path ../other/mise.toml`.
-    fn rewrites_unloaded_entry(&self, config: &Config, cf: &dyn ConfigFile) -> bool {
+    /// `cf`, the file to write, with its includes, when it declares a tool this command adds but
+    /// is not loaded from the current directory, as with `--path ../other/mise.toml`.
+    async fn unloaded_target(
+        &self,
+        config: &Config,
+        cf: &Arc<dyn ConfigFile>,
+    ) -> Result<Option<Arc<dyn ConfigFile>>> {
         let is_loaded = config
             .config_files
             .keys()
             .any(|path| file::same_file(path, cf.get_path()));
+        if is_loaded {
+            return Ok(None);
+        }
+        let added = self.added_tools();
         let declared = cf.tool_backends();
-        !is_loaded
-            && self
-                .added_tools()
-                .iter()
-                .any(|short| declared.contains(short))
+        // The entries of the file itself rank above those of its includes.
+        if added.iter().all(|short| declared.contains(short)) {
+            return Ok((!added.is_empty()).then(|| cf.clone()));
+        }
+        let target = config::apply_includes(cf.clone()).await?;
+        let declared = target.tool_backends();
+        Ok(added
+            .iter()
+            .any(|short| declared.contains(short))
+            .then_some(target))
     }
 
     fn added_tools(&self) -> Vec<String> {
@@ -560,18 +575,18 @@ impl Use {
     /// The config as seen from the directory of `cf`, when that is needed to render the entry
     /// this command rewrites: its templates can use the vars and env of that project.
     ///
-    /// Fails when that config does not load. The vars and env of the current directory are no
-    /// substitute: a template could render with them to another value than it has there.
+    /// Fails when that config does not load or resolve. The vars and env of the current directory
+    /// are no substitute: a template could render with them to another value than it has there.
     async fn target_view(
         &self,
         config: &Arc<Config>,
         cf: &dyn ConfigFile,
     ) -> Result<Option<Arc<Config>>> {
-        if !self.rewrites_unloaded_entry(config, cf) || !cf.has_templates_of(&self.added_tools()) {
+        if !cf.has_templates_of(&self.added_tools()) {
             return Ok(None);
         }
         let path = cf.get_path();
-        let view = Box::pin(config.seen_from_root(&cf.config_root(), Some(path)))
+        let view = Box::pin(config.seen_from_root_strict(&cf.config_root(), Some(path)))
             .await
             .wrap_err_with(|| {
                 format!(
@@ -582,29 +597,19 @@ impl Use {
         Ok(Some(view))
     }
 
-    /// The entries `cf` has for the tools this command adds, when the config of the current
-    /// directory does not include them. Their options apply to the new version, as they do
-    /// when the command runs in the directory of `cf`.
+    /// The entries `cf` has for the tools this command adds. Their options apply to the new
+    /// version, as they do when the command runs in the directory of `cf`.
     ///
     /// Fails when they do not render: going on would replace the options in `cf` with those of
     /// the current directory, or with none.
-    fn unloaded_entries(
-        &self,
-        config: &Config,
-        cf: &dyn ConfigFile,
-    ) -> Result<Option<ToolRequestSet>> {
-        if !self.rewrites_unloaded_entry(config, cf) {
-            return Ok(None);
-        }
-        let entries = cf
-            .to_tool_request_set_of(&self.added_tools())
+    fn target_entries(&self, cf: &dyn ConfigFile) -> Result<ToolRequestSet> {
+        cf.to_tool_request_set_of(&self.added_tools())
             .wrap_err_with(|| {
                 format!(
                     "failed to read the options of the tools to update in {}",
                     display_path(cf.get_path())
                 )
-            })?;
-        Ok(Some(entries))
+            })
     }
 
     fn global_write_paths(&self, config: &Config) -> Result<(IndexSet<PathBuf>, bool)> {

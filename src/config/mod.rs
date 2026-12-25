@@ -49,6 +49,7 @@ pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
 mod remote_include;
+pub use remote_include::apply as apply_includes;
 pub mod schema;
 pub mod settings;
 mod tasks;
@@ -1060,7 +1061,32 @@ impl Config {
     /// The config as mise sees it from `root`, loading `extra` too when the
     /// hierarchy of `root` does not include it. Vars and env that do not resolve
     /// are left out. Fails when a TOML config there is not trusted, except in safe mode.
-    pub async fn seen_from_root(&self, root: &Path, extra: Option<&Path>) -> Result<Arc<Self>> {
+    pub(crate) async fn seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        // Cleanup and lockfiles matter more than a complete env: what does not
+        // resolve is left out.
+        self.load_seen_from_root(root, extra, true).await
+    }
+
+    /// [`Self::seen_from_root`] for a caller that uses what the vars and env render to, so it
+    /// fails when they do not resolve, as loading the config in `root` does.
+    pub async fn seen_from_root_strict(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        self.load_seen_from_root(root, extra, false).await
+    }
+
+    async fn load_seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+        best_effort: bool,
+    ) -> Result<Arc<Self>> {
         let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
         let extra = extra.filter(|extra| {
             extra.is_file()
@@ -1088,9 +1114,7 @@ impl Config {
             // Other untrusted files only pick versions, so they can be left out.
         }
         let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
-        // Cleanup and lockfiles matter more than a complete env: what does not
-        // resolve is left out.
-        self.seen_from(root, files, true).await
+        self.seen_from(root, files, best_effort).await
     }
 
     /// Whether this is another directory's config, not the current one's.

@@ -74,6 +74,38 @@ TOML
 assert "mise use --path $PROJ 'http:hi[url=$FILES/hi-1,bin=hi]@1'"
 assert "mise -C ../proj x -- hi" "hi-1"
 
+# env of the project that does not resolve is an error, as it is in the project:
+# the process env must not supply the value instead
+cat >"$PROJ" <<TOML
+[env]
+HI_FILES = "$FILES"
+BAD = "{{ vars.missing }}"
+
+[tools]
+"http:hi" = { version = "1", url = "{{ env.HI_FILES }}/hi-{{ version }}", bin = "hi" }
+TOML
+BEFORE="$(cat "$PROJ")"
+assert_fail "mise -C ../proj use http:hi@2" "vars.missing"
+assert_fail "HI_FILES=file:///nonexistent mise use --path $PROJ http:hi@2" "vars.missing"
+assert "cat $PROJ" "$BEFORE"
+
+# a file the project includes is part of its config, so a tool declared only
+# there gives its options too, as it does inside the project
+cat >../proj/tools.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "included" }
+TOML
+cat >"$PROJ" <<'TOML'
+include = ["tools.toml"]
+TOML
+cp "$PROJ" "$PROJ.orig"
+assert "mise -C ../proj use http:hi@2"
+INSIDE="$(cat "$PROJ")"
+cp "$PROJ.orig" "$PROJ"
+assert "mise use --path $PROJ http:hi@2"
+assert "cat $PROJ" "$INSIDE"
+assert_contains "cat $PROJ" 'bin = "included"'
+
 # a template of another tool that does not render is not in the way
 cat >"$PROJ" <<TOML
 [tools]
