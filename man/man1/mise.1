@@ -777,7 +777,7 @@ Run the language server for mise config files over stdin/stdout
 Run the Model Context Protocol server over stdin/stdout
 .TP
 \fBnix\fR
-[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
+[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 .TP
 \fBnix build\fR
 [experimental] Build a local flake package using the signed Nix cache
@@ -790,6 +790,9 @@ Run the Model Context Protocol server over stdin/stdout
 .TP
 \fBnix eval\fR
 [experimental] Resolve a package, app or development shell to its Nix store paths
+.TP
+\fBnix lock\fR
+[experimental] Create or complete a flake's flake.lock
 .TP
 \fBnix run\fR
 [experimental] Run a trusted local flake app
@@ -814,6 +817,9 @@ Run the Model Context Protocol server over stdin/stdout
 .TP
 \fBnix store teardown\fR
 [experimental] Remove the /nix/store that `mise nix store setup` created
+.TP
+\fBnix update\fR
+[experimental] Update the inputs in a flake's flake.lock
 .TP
 \fBoci\fR
 [experimental] Build, push, and run OCI images of a project's tools
@@ -9037,10 +9043,10 @@ Serve a project from another directory, as an MCP client config does
 mise \-\-cd /path/to/project mcp
 .RE
 .SH "MISE NIX"
-[experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
+[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
 Named like jdix's commands, without installing Nix. So far mise has dev,
-build, run, eval and store; build selects an output with \-\-output NAME,
+build, run, eval, lock, update and store; build selects an output with \-\-output NAME,
 not jdix's ref^out syntax. To use a flake's development shell in mise's
 own commands, pass \-\-flake to mise exec, mise run or mise env.
 .PP
@@ -9340,6 +9346,51 @@ Inspect a named development shell
 .RS 4
 mise nix eval '.#ci' \-\-dev\-shell \-\-json
 .RE
+.SH "MISE NIX LOCK"
+[experimental] Create or complete a flake's flake.lock
+
+Pins each input that flake.nix declares, as `nix flake lock` does, without
+Nix. Inputs that are already locked and still match flake.nix keep their
+revision. Use `mise nix update` to move them.
+
+Only this command and `mise nix update` write flake.lock. Other flake
+commands leave the checkout untouched, and mise.lock is separate. In a Git
+repository, add the new file with `git add flake.lock`: a flake sees only
+files in the index.
+
+Requires a trusted project on Linux or macOS. An input needs an explicit
+URL such as github:NixOS/nixpkgs/nixos\-unstable: mise does not look up
+names in the flake registry. It uses HTTPS without credentials and, unless
+a proxy is configured, connects only to public hosts.
+.PP
+\fBUsage:\fR mise nix lock [OPTIONS] [<FLAKE>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-check\fR
+Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions.
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<FLAKE>\fR
+Local flake directory (defaults to the nearest flake)
+\fBExamples:\fR
+.PP
+Lock the nearest flake
+.PP
+.RS 4
+mise nix lock
+.RE
+.PP
+Fail in CI if flake.lock does not match flake.nix
+.PP
+.RS 4
+mise nix lock \-\-check
+.RE
 .SH "MISE NIX RUN"
 [experimental] Run a trusted local flake app
 
@@ -9560,6 +9611,51 @@ Print the plan without changing anything
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE NIX UPDATE"
+[experimental] Update the inputs in a flake's flake.lock
+
+Locks each input to the newest revision of what flake.nix declares, as
+`nix flake update` does, without Nix. Name inputs to update only those.
+Creates flake.lock if it is missing.
+
+Only this command and `mise nix lock` write flake.lock. mise.lock is
+separate: update its tools with `mise upgrade`. Requires a trusted project
+on Linux or macOS, and a network connection for remote inputs.
+.PP
+\fBUsage:\fR mise nix update [OPTIONS] [<INPUTS>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-flake\fR \fI<FLAKE>\fR
+Local flake directory (defaults to the nearest flake)
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<INPUTS>\fR
+Inputs to update, or all without any. Name an input of an input as a/b.
+\fBExamples:\fR
+.PP
+Update every input
+.PP
+.RS 4
+mise nix update
+.RE
+.PP
+Update one input
+.PP
+.RS 4
+mise nix update nixpkgs
+.RE
+.PP
+Show what would change
+.PP
+.RS 4
+mise \-n nix update
+.RE
 .SH "MISE OCI"
 [experimental] Build, push, and run OCI images of a project's tools
 

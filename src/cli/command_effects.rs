@@ -307,6 +307,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("ls-remote", Read),
     ("lsp", Read),
     ("nix", Read),
+    ("nix lock", Write),
     ("nix store", Read),
     // Forgets one cached flake receipt so the next run substitutes a fresh one.
     ("nix store forget-receipt", Write),
@@ -315,6 +316,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // Moves a damaged object out of the store; the installs that link it
     // need a reinstall.
     ("nix store repair", Destructive),
+    ("nix update", Write),
     ("oci", Read),
     ("oci build", Write),
     ("oci push", Write),

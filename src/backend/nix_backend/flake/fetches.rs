@@ -13,6 +13,7 @@ use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::OnceLock;
 
 /// A boxed sender, so every caller names one [LockedFetches] type.
 pub(super) type Sender = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> + Send>;
@@ -66,7 +67,59 @@ pub(super) fn none() -> &'static Fetches<'static> {
 
 fn sender(mode: Mode) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     let mut transport = Transport::new(mode);
-    move |request| transport.send(request.url, request.headers, request.body)
+    move |request| {
+        transport.send(
+            request.url,
+            request.headers,
+            request.body,
+            Answer::default(),
+        )
+    }
+}
+
+/// The sender for flake inputs that are not locked yet, for an online run. Any
+/// flake that an input leads to names URLs too, so the same boundary applies.
+/// It also reports redirects and the servers' `Link` headers, which name the
+/// fixed archive behind a moving one.
+pub(super) fn unlocked() -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    let mut transport = Transport::new(Mode::new(false, true));
+    move |request| {
+        let answer = Answer {
+            final_url: request.final_url,
+            link: request.link,
+        };
+        transport.send(request.url, request.headers, request.body, answer)
+    }
+}
+
+/// Where to put what the fetcher wants to know besides the body.
+#[derive(Clone, Copy, Default)]
+struct Answer<'a> {
+    /// The URL that answered, after redirects.
+    final_url: Option<&'a OnceLock<String>>,
+    /// The `Link` headers of every response on the way, one per line.
+    link: Option<&'a OnceLock<String>>,
+}
+
+impl Answer<'_> {
+    fn record(self, url: &reqwest::Url, links: &[String]) {
+        if let Some(slot) = self.final_url {
+            let _ = slot.set(url.to_string());
+        }
+        if let Some(slot) = self.link
+            && !links.is_empty()
+        {
+            let _ = slot.set(links.join("\n"));
+        }
+    }
+}
+
+/// The readable `Link` headers of one response.
+fn links(headers: &reqwest::header::HeaderMap) -> impl Iterator<Item = String> + '_ {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
 }
 
 /// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
@@ -94,9 +147,10 @@ impl Transport {
         url: &str,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
+        answer: Answer<'_>,
     ) -> io::Result<Box<dyn Read>> {
         let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
-        send(&mut self.clients, self.mode, url, headers, body)
+        send(&mut self.clients, self.mode, url, headers, body, answer)
     }
 }
 
@@ -127,6 +181,7 @@ fn send(
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    answer: Answer<'_>,
 ) -> io::Result<Box<dyn Read>> {
     if let Some(refusal) = mode.refusal(url) {
         return Err(refusal);
@@ -146,7 +201,7 @@ fn send(
         )));
     }
     if headers.is_empty() && body.is_none() {
-        return fetch(clients, parsed, Kind::Get);
+        return fetch(clients, parsed, Kind::Get, answer);
     }
     // Git smart HTTP: only the two read-only upload-pack endpoints, with
     // the protocol headers mise-pkg sets.
@@ -157,7 +212,7 @@ fn send(
     if git_endpoint(&parsed) != Some(expected) {
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
-    fetch(clients, parsed, Kind::Git(headers, body))
+    fetch(clients, parsed, Kind::Git(headers, body), answer)
 }
 
 /// What a request sends at every hop.
@@ -178,9 +233,11 @@ fn fetch(
     clients: &mut Clients,
     mut url: reqwest::Url,
     kind: Kind<'_>,
+    answer: Answer<'_>,
 ) -> io::Result<Box<dyn Read>> {
     use crate::config::{Settings, SettingsExt};
     let deadline = std::time::Instant::now() + Settings::get().http_download_timeout();
+    let mut seen = Vec::new();
     for followed in 0.. {
         let left = time_left(deadline, &url)?;
         let route = clients.route(&url);
@@ -191,10 +248,15 @@ fn fetch(
             Kind::Git(headers, body) => inputs::upload_pack(client, url.as_str(), headers, body)?,
         };
         let response = install::respond(request.timeout(left))?;
+        seen.extend(links(response.headers()));
         let location = response.headers().get(reqwest::header::LOCATION);
         match next_hop(&url, response.status(), location, kind, followed) {
             Ok(Some(next)) => url = next,
-            Ok(None) => return install::read(response),
+            Ok(None) => {
+                let body = install::read(response)?;
+                answer.record(&url, &seen);
+                return Ok(body);
+            }
             Err(reason) => return Err(io::Error::other(reason)),
         }
     }
@@ -287,7 +349,7 @@ pub(super) fn guarded_get(url: reqwest::Url) -> io::Result<Box<dyn Read>> {
         routes: Some(Matcher::from_system()),
         ..Clients::default()
     };
-    fetch(&mut clients, url, Kind::Get)
+    fetch(&mut clients, url, Kind::Get, Answer::default())
 }
 
 /// The proxy that carries `url`: `https_proxy`, else `all_proxy`, in either
@@ -502,20 +564,51 @@ mod tests {
             // localhost passes the URL checks, so the request reaches the
             // resolver, which refuses it without using the network.
             let url = "https://localhost/source.tar.gz";
-            transport.send(url, &[], None).map(drop).map_err(|error| {
-                let mut text = error.to_string();
-                let mut source = std::error::Error::source(&error);
-                while let Some(cause) = source {
-                    text = format!("{text}: {cause}");
-                    source = cause.source();
-                }
-                text
-            })
+            transport
+                .send(url, &[], None, Answer::default())
+                .map(drop)
+                .map_err(|error| {
+                    let mut text = error.to_string();
+                    let mut source = std::error::Error::source(&error);
+                    while let Some(cause) = source {
+                        text = format!("{text}: {cause}");
+                        source = cause.source();
+                    }
+                    text
+                })
         })
         .join()
         .expect("the evaluation thread must not panic");
         let error = result.unwrap_err();
         assert!(error.contains("no public network address"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_keeps_every_link_header_and_the_last_url() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        let immutable = "<https://releases.example/1.tar.xz>; rel=\"immutable\"";
+        let mut redirect = HeaderMap::new();
+        redirect.append(LINK, HeaderValue::from_static("<https://a.example>; rel=x"));
+        redirect.append(LINK, HeaderValue::from_str(immutable).unwrap());
+        let seen: Vec<String> = links(&redirect).chain(links(&HeaderMap::new())).collect();
+        let (final_url, link) = (OnceLock::new(), OnceLock::new());
+        let answer = Answer {
+            final_url: Some(&final_url),
+            link: Some(&link),
+        };
+        let url = reqwest::Url::parse("https://b.example/x").unwrap();
+        answer.record(&url, &seen);
+        assert_eq!(final_url.get().unwrap(), "https://b.example/x");
+        let expected = format!("<https://a.example>; rel=x\n{immutable}");
+        assert_eq!(link.get(), Some(&expected));
+        // No header at all is not an empty one.
+        let none = OnceLock::new();
+        let answer = Answer {
+            final_url: None,
+            link: Some(&none),
+        };
+        answer.record(&url, &[]);
+        assert!(none.get().is_none());
     }
 
     #[test]
@@ -773,6 +866,7 @@ mod tests {
                 url,
                 headers,
                 body,
+                Answer::default(),
             ) {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => err.to_string(),

@@ -1,15 +1,17 @@
 mod build;
 mod dev;
 mod eval;
+mod lock;
 mod run;
 mod store;
+mod update;
 
 use eyre::Result;
 
-/// [experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
+/// [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 ///
 /// Named like jdix's commands, without installing Nix. So far mise has dev,
-/// build, run, eval and store; build selects an output with --output NAME,
+/// build, run, eval, lock, update and store; build selects an output with --output NAME,
 /// not jdix's ref^out syntax. To use a flake's development shell in mise's
 /// own commands, pass --flake to mise exec, mise run or mise env.
 #[derive(Debug, usage_rs::Args)]
@@ -25,8 +27,10 @@ enum Command {
     #[usage(visible_alias = "develop")]
     Dev(dev::Dev),
     Eval(eval::Eval),
+    Lock(lock::Lock),
     Run(run::Run),
     Store(store::Store),
+    Update(update::Update),
 }
 
 impl Nix {
@@ -35,8 +39,10 @@ impl Nix {
             Command::Build(args) => args.run().await,
             Command::Dev(args) => args.run().await,
             Command::Eval(args) => args.run().await,
+            Command::Lock(args) => args.run().await,
             Command::Run(args) => args.run().await,
             Command::Store(cmd) => cmd.run(),
+            Command::Update(args) => args.run().await,
         }
     }
 
@@ -49,8 +55,15 @@ impl Nix {
         match &mut self.command {
             Command::Store(store) => store.inherit_dry_run(dry_run),
             Command::Build(build) => build.inherit_dry_run(dry_run),
+            Command::Lock(lock) => lock.inherit_dry_run(dry_run),
+            Command::Update(update) => update.inherit_dry_run(dry_run),
             _ => {}
         }
+    }
+
+    /// `mise nix lock --check` writes nothing, so nothing is pruned before it.
+    pub(crate) fn is_lock_check(&self) -> bool {
+        matches!(&self.command, Command::Lock(lock) if lock.is_check())
     }
 
     /// Store cleanup runs alone, without mise's other automatic pruning.
