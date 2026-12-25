@@ -122,10 +122,12 @@ the application wrote. A missing target is created from the source.
 
 - Tables and objects that exist on both sides merge recursively; all other
   values, including arrays, are replaced by the source's value.
-- Keys that exist only in the target stay untouched, and removing a key from
-  the source does not remove it from the target.
+- Keys that exist only in the target stay untouched. Removing a key from the
+  source leaves it in the target unless the entry sets
+  [`prune = true`](#merge-prune).
 - `mise dot status` and `mise dot diff` inspect only keys present in the source,
-  so keys added by the application never show as drift.
+  and with `prune` the keys that left it, so keys added by the application never
+  show as drift.
 - `template = "tera"` renders the source before merging, as for blocks.
 - Omitting `source` reads the target's path under
   [`dotfiles.root`](/configuration/settings.html#dotfiles.root) (for example,
@@ -148,6 +150,47 @@ the application wrote. A missing target is created from the source.
 
 Any target that fails to parse in its configured format is reported and never
 overwritten.
+
+### Remove keys that leave the source {#merge-prune}
+
+By default, a key you delete from the source stays in every target it was
+merged into. Set `prune = true` to retire it there too:
+
+```toml
+[dotfiles]
+"~/.codex/config.toml/shared" = { source = "codex/shared.toml", merge = true, prune = true }
+```
+
+Suppose `codex/shared.toml` enabled a plugin:
+
+<!-- schema: skip -->
+
+```toml
+[plugins."old@market"]
+enabled = true
+```
+
+After you delete that table from the source, `mise dot status` reports the entry
+as `differs (no longer in the source: plugins."old@market".enabled)`, and
+`mise dot apply` removes the key and the tables it leaves empty.
+
+- mise records which keys the entry wrote, with a digest of each value. The
+  record starts with the first apply that has `prune = true`, so keys that left
+  the source before then stay. Apply once with `prune = true` before you delete
+  a key.
+- A key goes only if it still holds the value mise last wrote. If the value
+  changed, apply leaves it, says so once, and no longer counts it as mise's.
+- A key that another merge entry for the same file sets stays. When you apply
+  only some entries and another one for the file is a template, the removal
+  waits for an apply that includes both.
+- An array is one value, so a removed item is an ordinary change to the array.
+- Every key in the source counts as mise's, including one the file already had.
+  When you [switch from a symlink](#switch-from-symlink-to-merge), trim the
+  source down to the keys you own before you add `prune`.
+- `prune` needs `merge = true`. With `merge = "missing"` the application may have
+  chosen the value, so mise ignores the entry with a warning.
+- Deleting the whole entry removes nothing. To retire all of its keys, empty the
+  source file and apply, then delete the entry.
 
 ### Switch from symlink to merge
 
@@ -251,7 +294,8 @@ Deleting an edit entry from your config leaves its block, line, or keys in the
 file. [`mise dot unapply`](/cli/dotfiles/unapply.html) removes a block
 together with its markers. A plain line has no marker to prove mise added it,
 so removing one needs `mise dot unapply --force`. Merged keys stay, because
-the application may have changed them since.
+the application may have changed them since, and `unapply` also clears the
+record that [`prune`](#merge-prune) uses.
 
 Edit entries merge across config files by target path and id, so a more local
 config replaces an edit with the same id. An edit declared in

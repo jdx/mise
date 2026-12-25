@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+
+# `prune = true` on a merge entry removes a key from the target once it leaves
+# the source, as long as it still holds what mise wrote
+mkdir -p src ~/app
+
+# --- the retired table goes, and what the application wrote stays
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "src/codex.toml", merge = true, prune = true }
+TOML
+cat <<'TOML' >src/codex.toml
+model = "gpt-5"
+
+[plugins."old@market"]
+enabled = true
+
+[plugins."edited@market"]
+enabled = true
+TOML
+cat <<'TOML' >~/app/config.toml
+# written by the app
+seen = 3
+
+[plugins."app@market"]
+enabled = true # mine
+TOML
+assert_succeed "mise dotfiles apply --yes"
+assert_contains "cat ~/app/config.toml" 'old@market'
+
+# the record names keys, never values, and only its owner can read it
+record=$(find "$MISE_STATE_DIR/dotfiles/merges" -name '*.toml')
+assert_contains "cat $record" 'old@market'
+assert_not_contains "cat $record" 'gpt-5'
+if [[ "$(uname)" == Linux ]]; then
+  assert "stat -c %a $record" "600"
+fi
+
+# the application turned one of the two off, so that one is no longer mise's
+sed -i.bak '/edited@market/,/enabled/ s/enabled = true/enabled = false/' ~/app/config.toml
+echo 'model = "gpt-5"' >src/codex.toml
+
+assert_contains "mise dotfiles status" 'no longer in the source: plugins."old@market".enabled'
+assert_fail "mise dotfiles status --missing"
+assert_contains "mise dotfiles diff" '-[plugins."old@market"]'
+assert_not_contains "mise dotfiles diff" '-[plugins."edited@market"]'
+assert_contains "mise dotfiles apply --dry-run" 'remove plugins."old@market".enabled'
+assert_not_contains "mise dotfiles apply --dry-run" 'remove plugins."edited@market".enabled'
+assert_contains "cat ~/app/config.toml" 'old@market'
+
+output=$(mise dotfiles apply --yes 2>&1)
+assert_contains "echo '$output'" 'removed plugins."old@market".enabled'
+assert_contains "echo '$output'" 'plugins."edited@market".enabled left the source'
+assert_not_contains "cat ~/app/config.toml" 'old@market'
+assert_contains "cat ~/app/config.toml" '[plugins."edited@market"]
+enabled = false'
+assert_contains "cat ~/app/config.toml" '# written by the app
+seen = 3'
+assert_contains "cat ~/app/config.toml" '[plugins."app@market"]
+enabled = true # mine'
+
+# the changed key is mentioned once, and is not drift
+assert_not_contains "mise dotfiles apply --yes 2>&1" 'edited@market'
+assert_succeed "mise dotfiles status --missing"
+
+# --- a key with a new value is still owned, and one the app deleted is fine
+printf 'model = "gpt-6"\nextra = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+printf 'extra = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+assert_not_contains "cat ~/app/config.toml" 'model'
+sed -i.bak '/^extra/d' ~/app/config.toml
+: >src/codex.toml
+assert_contains "mise dotfiles apply --yes 2>&1" "all edits are applied"
+
+# --- keys retired before prune was set, or after it was unset, stay
+rm ~/app/config.toml
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "src/codex.toml", merge = true }
+TOML
+printf 'early = 1\na = 1\nb = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+printf 'a = 1\nb = 1\n' >src/codex.toml
+sed -i.bak 's/merge = true/merge = true, prune = true/' mise.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "early = 1
+a = 1
+b = 1"
+# already in place, so nothing was written, and the keys are owned all the same
+printf 'b = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "early = 1
+b = 1"
+# unapply leaves merged keys, which are not mise's to remove afterwards
+assert_succeed "mise dotfiles unapply --yes"
+: >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "early = 1
+b = 1"
+
+# --- a key another entry for the file sets stays, whichever kind it is
+rm ~/app/config.toml
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "src/codex.toml", merge = true, prune = true }
+"~/app/config.toml/work" = { source = "src/work.toml", merge = true }
+"~/app/config.toml/defaults" = { source = "src/defaults.toml", merge = "missing" }
+"~/app/config.toml/host" = { source = "src/host.toml", merge = true, template = "tera" }
+TOML
+printf '[t]\nshared = 1\ndefault = 1\nhost = 1\ngone = 1\n' >src/codex.toml
+printf '[t]\nshared = 1\n' >src/work.toml
+printf '[t]\ndefault = 2\n' >src/defaults.toml
+printf '[t]\nhost = {{ 1 }}\n' >src/host.toml
+assert_succeed "mise dotfiles apply --yes"
+: >src/codex.toml
+assert_contains "mise dotfiles status" "no longer in the source: t.gone"
+# a dry run does not render the template, so it cannot know t.host is set there
+assert_contains "mise dotfiles apply --dry-run" "remove t.gone (unless another entry sets it)"
+# applying one entry does not run the template of another, so nothing goes yet
+assert_contains "mise dotfiles apply --yes '~/app/config.toml/shared' 2>&1" "it stays until an apply that also includes merge:host"
+assert_contains "cat ~/app/config.toml" "gone = 1"
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "[t]
+shared = 1
+default = 1
+host = 1"
+assert_succeed "mise dotfiles status --missing"
+
+# --- every format
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/a.json/x" = { source = "src/a.json", merge = true, prune = true }
+"~/app/a.jsonc/x" = { source = "src/a.jsonc", merge = true, prune = true }
+"~/app/a.yaml/x" = { source = "src/a.yaml", merge = true, prune = true }
+"~/app/a.ini/x" = { source = "src/a.ini", merge = true, prune = true }
+TOML
+echo '{"keep": 1, "mcp": {"old": {"cmd": ["a", "b"]}}}' >src/a.json
+echo '{"keep": 1, "mcp": {"old": {"cmd": ["a", "b"]}}}' >src/a.jsonc
+printf 'keep: 1\nmcp:\n  old:\n    cmd: [a, b]\n' >src/a.yaml
+printf '[s]\nkeep = 1\n\n[old]\ncmd = a\n' >src/a.ini
+printf '{\n  "mcp": {\n    "app": true\n  }\n}\n' >~/app/a.json
+printf '{\n  // servers\n  "mcp": {\n    "app": true, // mine\n  },\n}\n' >~/app/a.jsonc
+printf '# servers\nmcp:\n  app: true # mine\n' >~/app/a.yaml
+printf '; mine\n[s]\napp = 1\n' >~/app/a.ini
+assert_succeed "mise dotfiles apply --yes"
+for file in a.json a.jsonc a.yaml a.ini; do
+  assert_contains "cat ~/app/$file" "cmd"
+done
+echo '{"keep": 1}' >src/a.json
+echo '{"keep": 1}' >src/a.jsonc
+echo 'keep: 1' >src/a.yaml
+printf '[s]\nkeep = 1\n' >src/a.ini
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/a.json" '{
+  "mcp": {
+    "app": true
+  },
+  "keep": 1
+}'
+assert "cat ~/app/a.jsonc" '{
+  // servers
+  "mcp": {
+    "app": true, // mine
+  },
+  "keep": 1,
+}'
+assert "cat ~/app/a.yaml" "# servers
+mcp:
+  app: true # mine
+keep: 1"
+assert "cat ~/app/a.ini" "; mine
+[s]
+app = 1
+keep = 1"
+assert_succeed "mise dotfiles status --missing"
+
+# --- prune does not fit an entry that leaves values to the application
+# schema: invalid
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/a.json/x" = { source = "src/a.json", merge = "missing", prune = true }
+TOML
+assert_contains "mise dotfiles status 2>&1" "prune needs merge = true"

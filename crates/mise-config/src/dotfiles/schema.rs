@@ -25,6 +25,7 @@ pub(crate) fn entry_rules(schema: &mut Schema) {
         rule_11(),
         rule_12(),
         rule_13(),
+        rule_15(),
     ];
     schema.insert("allOf".into(), rules.into());
     // an encrypted entry is a whole file from a source, never inline content or an edit
@@ -305,6 +306,16 @@ fn rule_10() -> Value {
         "anyOf": [
             {"properties": {"format": false}},
             {"properties": {"merge": {"enum": [true, "missing"]}}, "required": ["merge"]}
+        ]
+    })
+}
+
+/// `prune` removes keys a merge enforced, which only `merge = true` does.
+fn rule_15() -> Value {
+    json!({
+        "anyOf": [
+            {"properties": {"prune": {"const": false}}},
+            {"properties": {"merge": {"const": true}}, "required": ["merge"]}
         ]
     })
 }

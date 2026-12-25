@@ -63,6 +63,9 @@ pub struct Unapply {
     systemd_units: Vec<SystemdRequest>,
     dotfiles: Vec<files::FileRequest>,
     edits: Vec<edits::EditRequest>,
+    /// edits that leave nothing to remove; a merge among them stops owning the
+    /// keys it wrote
+    released: Vec<edits::EditRequest>,
     pub removals: Vec<Removal>,
     pub skipped: Vec<Skip>,
     pub uncovered: Vec<Uncovered>,
@@ -369,6 +372,7 @@ pub async fn plan(
                 unapply.edits.push(request);
             }
             Ok(false) => {
+                unapply.released.push(request);
                 if opts.verbose {
                     unapply.skipped.push(Skip {
                         kind: "edit",
@@ -672,6 +676,9 @@ pub async fn execute(
 
     if !unapply.edits.is_empty() {
         edits::execute_unapply(&edit_plan, &edit_opts)?;
+    }
+    if !opts.dry_run {
+        edits::forget_merged_keys(&unapply.released);
     }
     if !unapply.dotfiles.is_empty() {
         files::execute_unapply(config, &dotfile_plan, &dotfile_opts)?;

@@ -14,7 +14,8 @@
 //! - A key present on both sides whose values are both tables/objects merges
 //!   recursively.
 //! - Any other value, including an array, is replaced by the source's.
-//! - Keys only the target has are never touched, and nothing is ever removed.
+//! - Keys only the target has are never touched, and a merge removes nothing.
+//!   [`prune`] takes out keys an earlier merge wrote.
 //! - An empty target is an empty table.
 
 use crate::ini_merge;
@@ -29,6 +30,10 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, TableLike};
+
+mod prune;
+
+pub use prune::{OwnedKey, Pruned, owned_keys, prune, retired};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, strum::EnumIter)]
 pub enum Format {

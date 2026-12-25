@@ -8155,6 +8155,11 @@
                   }
                 ]
               },
+              "prune": {
+                "type": "boolean",
+                "description": "merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay",
+                "default": false
+              },
               "variants": {
                 "type": "array",
                 "description": "OS/profile variants: history streams for track mode, or optional destinations for deployment modes",
@@ -8649,6 +8654,25 @@
                 ]
               },
               {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "prune": {
+                        "const": false
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "merge": {
+                        "const": true
+                      }
+                    },
+                    "required": ["merge"]
+                  }
+                ]
+              },
+              {
                 "if": {
                   "properties": {
                     "merge": {
@@ -8962,6 +8986,11 @@
                           "type": "string"
                         }
                       ]
+                    },
+                    "prune": {
+                      "type": "boolean",
+                      "description": "merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay",
+                      "default": false
                     }
                   },
                   "allOf": [
@@ -9406,6 +9435,25 @@
                             "block": false,
                             "line": false
                           }
+                        }
+                      ]
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "prune": {
+                              "const": false
+                            }
+                          }
+                        },
+                        {
+                          "properties": {
+                            "merge": {
+                              "const": true
+                            }
+                          },
+                          "required": ["merge"]
                         }
                       ]
                     }
