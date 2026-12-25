@@ -71,10 +71,10 @@ A tools update on `mise/upgrade-tools` opens a pull request titled
 `chore(deps): upgrade 2 tools (node, ruff)` with a description like:
 
 ```md
-| Tool | From | To | Release notes |
-| --- | --- | --- | --- |
+| Tool | From    | To      | Release notes                                                   |
+| ---- | ------- | ------- | --------------------------------------------------------------- |
 | node | 24.10.0 | 24.11.0 | [24.11.0](https://github.com/nodejs/node/releases/tag/v24.11.0) |
-| ruff | 0.14.0 | 0.14.2 | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
+| ruff | 0.14.0  | 0.14.2  | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
 
 ### Files
 
@@ -532,6 +532,8 @@ lookup fails, mise warns and every release waits.
 mise sends OSV.dev the names and versions of the locked packages that come from
 public registries, and no others. An npm package with a scope can be private, so
 mise first asks the npm registry, without a token, whether anyone can see it.
+If [`url_replacements`](/configuration/settings.html#url_replacements) sends
+these lookups to a mirror, its answers decide which releases skip the wait.
 
 ## Pull request lifecycle {#pull-request-lifecycle}
 

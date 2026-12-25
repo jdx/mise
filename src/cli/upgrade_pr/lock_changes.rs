@@ -10,6 +10,7 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 use serde::Deserialize;
 
+use super::deps_upgrade::group::go_unquote;
 use super::links::{self, Source};
 
 /// Rows beyond this are only counted.
@@ -304,7 +305,9 @@ fn go_packages(contents: &str) -> Vec<Locked> {
     let mut required = false;
     let mut packages: Vec<Locked> = vec![];
     let mut replaced: Vec<(String, Option<String>)> = vec![];
-    let locked = |name, version| (unquote(name), unquote(version), Some(Source::Go));
+    // A word Go would not read as a module or version names nothing.
+    let read = |word: &str| go_unquote(word).filter(|w| !w.contains(char::is_whitespace));
+    let locked = |name, version| Some((read(name)?, read(version)?, Some(Source::Go)));
     for line in contents.lines() {
         let words = line.split("//").next().unwrap_or_default();
         let words = words.split_whitespace().collect_vec();
@@ -312,15 +315,15 @@ fn go_packages(contents: &str) -> Vec<Locked> {
             // `replace` names the module on the line or opens a block of them,
             // with the one version it is for, if any.
             ["replace", name, "=>", ..] | [name, "=>", ..] => {
-                replaced.push((unquote(name), None));
+                replaced.extend(read(name).map(|name| (name, None)));
             }
             ["replace", name, version, "=>", ..] | [name, version, "=>", ..] => {
-                replaced.push((unquote(name), Some(unquote(version))));
+                replaced.extend(read(name).zip(read(version).map(Some)));
             }
             ["require", "("] => required = true,
             [")"] => required = false,
-            ["require", name, version] => packages.push(locked(name, version)),
-            [name, version] if required => packages.push(locked(name, version)),
+            ["require", name, version] => packages.extend(locked(name, version)),
+            [name, version] if required => packages.extend(locked(name, version)),
             _ => {}
         }
     }
@@ -333,10 +336,6 @@ fn go_packages(contents: &str) -> Vec<Locked> {
         }
     }
     packages
-}
-
-fn unquote(word: &str) -> String {
-    word.trim_matches('"').to_string()
 }
 
 /// The JavaScript formats, read by the parsers of the embedded aube.
@@ -619,6 +618,28 @@ mod tests {
             go.contains("| [`v1.1.0`](https://pkg.go.dev/x.dev/b@v1.1.0) |"),
             "{go}"
         );
+    }
+
+    #[test]
+    fn reads_quoted_modules_as_go_does() {
+        let names = |go_mod: &str| {
+            let packages = public_packages(Path::new("go.mod"), go_mod).unwrap();
+            packages.into_iter().map(|(name, ..)| name).collect_vec()
+        };
+        for module in [
+            r#""git.\x63orp.dev/b""#,
+            "`git.corp.dev/b`",
+            r#""git.corp.dev/b""#,
+        ] {
+            let required = format!("module a\n\nrequire {module} v1.0.0\n");
+            assert_eq!(names(&required), ["git.corp.dev/b"]);
+            let replaced = format!("{required}\nreplace git.corp.dev/b => ../b\n");
+            assert!(names(&replaced).is_empty());
+        }
+        // Go reads no module from these.
+        for module in [r#""git.\qcorp.dev/b""#, r#""git.corp.dev/b"#, r#""a\nb""#] {
+            assert!(names(&format!("module a\n\nrequire {module} v1.0.0\n")).is_empty());
+        }
     }
 
     #[test]

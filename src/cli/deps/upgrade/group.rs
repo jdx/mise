@@ -438,7 +438,7 @@ fn go_modules(go_mod: &str) -> BTreeSet<String> {
 
 /// A go.mod token as Go reads it: a quoted path is a Go string literal,
 /// escapes and all, and a backquoted one is raw. None for one Go would reject.
-fn go_unquote(token: &str) -> Option<String> {
+pub(in crate::cli) fn go_unquote(token: &str) -> Option<String> {
     if let Some(raw) = token.strip_prefix('`') {
         return raw.strip_suffix('`').map(str::to_string);
     }

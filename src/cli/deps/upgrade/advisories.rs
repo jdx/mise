@@ -195,11 +195,20 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     let moved = moved.map(|(name, ..)| name.clone()).collect();
     let old = locked(path, before, Some(&moved)).await?;
     let new = locked(path, after, Some(&moved)).await?;
-    // One that now comes from elsewhere is still there.
+    // One that now comes from elsewhere cannot be looked up, so nothing says that
+    // it does not have the advisory too.
+    let known: BTreeSet<_> = new
+        .iter()
+        .map(|(name, version, _)| (name, version))
+        .collect();
     let all = all_packages(path, after)?;
+    let unknown = all
+        .iter()
+        .filter(|(name, version)| !known.contains(&(name, version)));
+    let unknown: BTreeSet<_> = unknown.map(|(name, _)| name).collect();
     let gone = old
         .difference(&new)
-        .filter(|(name, version, _)| !all.contains(&(name.clone(), version.clone())))
+        .filter(|(name, ..)| !unknown.contains(name))
         .cloned()
         .collect_vec();
     if gone.is_empty() {
@@ -280,10 +289,20 @@ impl ProjectLock {
         let locked = osv(locked(&self.lockfile, &contents, None).await?);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
+        let held = |ids: &Vec<String>| -> Vec<Advisory> {
+            ids.iter().filter_map(|id| known.get(id).cloned()).collect()
+        };
+        let mut versions: HashMap<OsvPackage, Vec<Held>> = HashMap::new();
+        for ((package, version), ids) in locked.iter().zip(&ids) {
+            if let Ok(version) = Version::parse(version) {
+                let versions = versions.entry(package.clone()).or_default();
+                versions.push((version, held(ids)));
+            }
+        }
         let found = locked.into_iter().zip(&ids);
         let candidates = found.filter_map(|((package, version), ids)| {
-            let held = ids.iter().filter_map(|id| known.get(id).cloned()).collect();
-            Candidate::new(package, version, held)
+            let locked = versions.get(&package).cloned().unwrap_or_default();
+            Candidate::new(package, version, held(ids), locked)
         });
         let mut candidates = candidates.collect_vec();
         let mut fixes = Fixes::new();
@@ -339,6 +358,9 @@ impl ProjectLock {
 /// How many releases of a package are tried, each with an advisory of its own.
 const MAX_ROUNDS: usize = 5;
 
+/// A locked version and the advisories for it.
+type Held = (Version, Vec<Advisory>);
+
 /// A release that fixes what a locked version has an advisory for.
 struct Candidate {
     package: OsvPackage,
@@ -346,6 +368,8 @@ struct Candidate {
     version: String,
     /// The advisories for the locked version.
     held: Vec<Advisory>,
+    /// Every version of the package that the lockfile holds.
+    locked: Vec<Held>,
     /// The ones for the releases tried since.
     new: Vec<Advisory>,
     fix: Version,
@@ -360,13 +384,19 @@ enum Checked {
 }
 
 impl Candidate {
-    fn new(package: OsvPackage, version: String, held: Vec<Advisory>) -> Option<Self> {
+    fn new(
+        package: OsvPackage,
+        version: String,
+        held: Vec<Advisory>,
+        locked: Vec<Held>,
+    ) -> Option<Self> {
         let candidate = Self {
             fix: Version::new(0, 0, 0),
             new: vec![],
             package,
             version,
             held,
+            locked,
         };
         candidate.with_first_fix()
     }
@@ -385,8 +415,17 @@ impl Candidate {
     /// The wait is what keeps a compromised release out, so one with an advisory
     /// that the locked version does not have must not skip it. One that the
     /// locked version has too is no reason to wait: updating makes it no worse.
+    /// That goes for each older version in the lockfile, which can move too.
     fn check<'a>(mut self, advisories: impl Iterator<Item = &'a Advisory>) -> Checked {
-        let is_held = |advisory: &Advisory| self.held.iter().any(|held| held.is_same(advisory));
+        let has = |held: &[Advisory], new: &Advisory| held.iter().any(|held| held.is_same(new));
+        let older = self
+            .locked
+            .iter()
+            .filter(|(version, _)| *version < self.fix);
+        let older = older.map(|(_, held)| held).collect_vec();
+        let is_held = |advisory: &Advisory| {
+            has(&self.held, advisory) && older.iter().all(|held| has(held, advisory))
+        };
         let new = advisories.filter(|a| !is_held(a)).cloned().collect_vec();
         if new.is_empty() {
             return Checked::Safe;
@@ -519,11 +558,12 @@ mod tests {
         };
         let held = advisory("OSV-1", "1.0.0", Some("1.0.1"));
         let unfixed = advisory("OSV-2", "1.0.0", None);
-        let candidate = || {
+        let candidate_with = |locked: Vec<Held>| {
             let package = OsvPackage::new("npm", "a");
             let held = vec![held.clone(), unfixed.clone()];
-            Candidate::new(package, "1.0.0".into(), held).unwrap()
+            Candidate::new(package, "1.0.0".into(), held, locked).unwrap()
         };
+        let candidate = || candidate_with(vec![]);
         assert_eq!(candidate().fix, Version::new(1, 0, 1));
         let check = |new: &[Advisory]| candidate().check(new.iter());
         assert!(matches!(check(&[]), Checked::Safe));
@@ -532,6 +572,14 @@ mod tests {
             check(std::slice::from_ref(&unfixed)),
             Checked::Safe
         ));
+        // An older version in the lockfile does not, and could move there too.
+        let check_with = |version: Version| {
+            let locked = candidate_with(vec![(version, vec![])]);
+            locked.check(std::iter::once(&unfixed))
+        };
+        let older = check_with(Version::new(0, 9, 0));
+        assert!(matches!(older, Checked::Unsafe(id) if id == "OSV-2"));
+        assert!(matches!(check_with(Version::new(2, 0, 0)), Checked::Safe));
         let compromised = advisory("MAL-1", "1.0.1", None);
         assert!(matches!(check(&[compromised]), Checked::Unsafe(id) if id == "MAL-1"));
         let regression = advisory("OSV-3", "1.0.1", Some("1.0.3"));
