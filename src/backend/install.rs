@@ -200,6 +200,16 @@ pub(crate) fn ensure_provenance_setting_enabled(
     Ok(())
 }
 
+/// Whether `tv` is a system install that this user can only replace through the
+/// elevated path, because it cannot write the install or the directory it is in.
+#[cfg(unix)]
+fn replaced_through_elevation(tv: &ToolVersion) -> bool {
+    tv.install_path_is_explicit
+        && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
+        && (crate::system_install::needs_elevation(&tv.install_path())
+            || crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path()))
+}
+
 /// The default [`Backend::install_version`]: everything around a backend's own
 /// [`Backend::install_version_`], from validating the request to recording the install.
 pub(super) async fn install_version<B: Backend + ?Sized>(
@@ -435,12 +445,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // sudo), is replaced through the elevated path, which stages the new
     // files before anything is removed and takes these locks itself.
     #[cfg(unix)]
-    if tree_differs
-        && tv.install_path_is_explicit
-        && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
-        && (crate::system_install::needs_elevation(&tv.install_path())
-            || crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path()))
-    {
+    if tree_differs && replaced_through_elevation(&tv) {
         drop(_state_lock);
         drop(_identity_lock);
         let mut ctx = ctx;
@@ -448,7 +453,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         return crate::system_install::install(backend, ctx, tv).await;
     }
     install_satisfied &= !tree_differs;
-    let force = ctx.force || tree_differs;
+    let mut force = ctx.force || tree_differs;
 
     // An identity-layout installation found in a read-only shared root, or a
     // variant standing in for a bare version, is used as it is; anything that
@@ -500,7 +505,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
     }
 
-    let will_uninstall = (force
+    let mut will_uninstall = (force
         || (rolling_reinstall && !backend.updates_rolling_version_in_place()))
         && backend.is_version_installed(&ctx.config, &tv, true);
 
@@ -566,9 +571,38 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         crate::install_layout::resolver::note_satisfied(&tv);
         backend.finish_install_changes(&ctx, &tv).await?;
         backend.verify_repaired_install(&ctx, &tv).await?;
-        install_state::clear_incomplete_marker_best_effort(tv.ba(), &tv.state_key());
-        ctx.pr.finish_with_message("updated".to_string());
-        return Ok(tv);
+        // The check above skipped this install because it was not complete. The
+        // repair changed none of the files that were there, so they are checked
+        // now, unless something is still missing and the digest cannot match.
+        let tree_check = if !install_tree::enabled(ctx.verify) {
+            InstalledTree::NotChecked
+        } else if backend.install_tree_complete(&tv) {
+            backend.check_installed_tree(&ctx, &tv)
+        } else {
+            InstalledTree::NotVerified("it does not have every file its release lists")
+        };
+        install_tree::note(tv.to_string(), tree_check);
+        if tree_check == InstalledTree::Refused {
+            bail!(
+                "{}: the installed files differ from mise.lock and were not replaced",
+                tv.style()
+            );
+        }
+        if tree_check != InstalledTree::Differs {
+            install_state::clear_incomplete_marker_best_effort(tv.ba(), &tv.state_key());
+            ctx.pr.finish_with_message("updated".to_string());
+            return Ok(tv);
+        }
+        #[cfg(unix)]
+        if replaced_through_elevation(&tv) {
+            drop(_state_lock);
+            drop(_identity_lock);
+            let mut ctx = ctx;
+            ctx.force = true;
+            return crate::system_install::install(backend, ctx, tv).await;
+        }
+        force = true;
+        will_uninstall = true;
     }
 
     // Query backend for its operation plan and set up progress tracking
