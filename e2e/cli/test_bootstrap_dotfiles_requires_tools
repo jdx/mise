@@ -264,6 +264,11 @@ cat >one.toml <<'TOML'
 source = "two.toml"
 mode = "copy"
 variants = [{ default = true, target = "{{ config_root }}/.config/mise/conf.d/two.toml" }]
+
+[dotfiles.near]
+source = "source"
+mode = "copy"
+variants = [{ default = true, target = "~/.near-{{ vars.name }}" }]
 TOML
 cat >two.toml <<TOML
 [dotfiles]
@@ -277,9 +282,21 @@ variants = [{ default = true, target = "~/.{{ vars.name }}" }]
 TOML
 assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "ignoring entry"
 assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "~/.plain"
+assert_contains "mise bootstrap --only dotfiles --prune-dotfiles --dry-run 2>&1" "pruning is not previewed"
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.dynamic" "dyn"
+assert "cat ~/.near-dynamic" "dyn"
 assert "cat ~/.plain" "x"
+# any other path that does not render still fails the preview
+cat >>two.toml <<'TOML'
+
+[dotfiles.broken]
+source = "source"
+mode = "copy"
+requires_tools = true
+variants = [{ default = true, target = "~/.{{ vars.missing }}" }]
+TOML
+assert_fail "mise bootstrap --only dotfiles --dry-run" "vars.missing"
 cd .. && rm -r dyn
 
 # a tracked file is never written, so it has nothing to wait for

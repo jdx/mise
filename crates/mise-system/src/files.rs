@@ -603,12 +603,14 @@ pub(crate) fn record_template_error(group: Option<&str>, message: String) {
 
 thread_local! {
     static SKIP_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when [`check_template_errors`] let an entry be skipped for that.
+    static SKIPPED_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `read` on the configuration a dry run simulates, which leaves out the
 /// vars that need a command. An entry whose path reads one is skipped with a
 /// warning, where it would otherwise fail the preview of all the others. Not
-/// for pruning, which would take the file of a skipped entry for an orphan.
+/// for pruning (see [`skips_unresolved`]).
 pub fn skipping_unresolved<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
     let outer = SKIP_UNRESOLVED.replace(true);
     let result = read();
@@ -616,25 +618,58 @@ pub fn skipping_unresolved<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
     result
 }
 
+/// Whether [`skipping_unresolved`] skips an entry of `config`. Pruning would
+/// take the file of that entry for an orphan.
+pub fn skips_unresolved(config: &Config) -> Result<bool> {
+    SKIPPED_UNRESOLVED.set(false);
+    skipping_unresolved(|| {
+        files_from_config(config)?;
+        crate::edits::edits_from_config(config)
+    })?;
+    Ok(SKIPPED_UNRESOLVED.get())
+}
+
+/// Matches a read of a var that the dry run `config` is for left out, in the
+/// template that every error of a path template quotes.
+fn unresolved_var_reads(config: &Config) -> Result<Option<Regex>> {
+    let names = config
+        .config_files()
+        .keys()
+        .flat_map(|path| config.bootstrap_dry_run_unresolved_vars(path))
+        .unique()
+        .map(|name| regex::escape(name))
+        .join("|");
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let read = format!(r#"\bvars\s*\??(?:\.\s*|\[\s*\\?["'`])(?:{names})(?:[^\w-]|$)"#);
+    Ok(Some(Regex::new(&read)?))
+}
+
 /// Fail on the path templates that did not render since
 /// [`reset_template_errors`], except those of groups this machine leaves out.
 pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
     let errors = TEMPLATE_ERRORS.take();
-    let config_files = config.config_files();
-    let unresolved = |path| !config.bootstrap_dry_run_unresolved_vars(path).is_empty();
-    if errors.is_empty()
-        || SKIP_UNRESOLVED.get() && config_files.keys().any(|path| unresolved(path))
-    {
+    if errors.is_empty() {
         return Ok(());
     }
     let selection = crate::dotfile_groups::selection(&config.config_files());
-    let messages = errors
+    let mut messages = errors
         .into_iter()
         .filter(|error| {
             crate::dotfile_groups::group_selected(error.group.as_deref(), selection.as_deref())
         })
         .map(|error| error.message)
         .collect_vec();
+    if SKIP_UNRESOLVED.get()
+        && let Some(reads) = unresolved_var_reads(config)?
+    {
+        let all = messages.len();
+        messages.retain(|message| !reads.is_match(message));
+        if messages.len() < all {
+            SKIPPED_UNRESOLVED.set(true);
+        }
+    }
     if !messages.is_empty() {
         bail!("{}", messages.join("\n"));
     }

@@ -465,12 +465,17 @@ type DotfileEntries = (
 /// The entries that wait for the tools. A dry run can ask this of a
 /// configuration it simulates.
 fn waiting_entries(config: &Config) -> Result<DotfileEntries> {
+    Ok(split_entries(config)?.late)
+}
+
+/// The entries of a configuration, which a dry run may have simulated, by
+/// whether they wait for the tools.
+fn split_entries(config: &Config) -> Result<system::files::SplitByTools> {
     system::files::skipping_unresolved(|| {
-        let split = system::files::split_by_tools(
+        Ok(system::files::split_by_tools(
             system::files::files_from_config(config)?,
             system::edits::edits_from_config(config)?,
-        );
-        Ok(split.late)
+        ))
     })
 }
 
@@ -481,13 +486,7 @@ fn simulate_early_dotfiles(
     config: &Arc<Config>,
     texts: &mut DryRunTexts,
 ) -> Result<(Arc<Config>, DotfileEntries)> {
-    let early = |config: &Config| -> Result<DotfileEntries> {
-        let split = system::files::split_by_tools(
-            system::files::files_from_config(config)?,
-            system::edits::edits_from_config(config)?,
-        );
-        Ok(split.early)
-    };
+    let early = |config: &Config| -> Result<DotfileEntries> { Ok(split_entries(config)?.early) };
     // both passes read the files into the configuration on disk, as that step does
     let mut simulate = |base: &Config, (files, edits): &DotfileEntries| {
         let simulated = simulate_dotfiles_dry_run(base, files, edits, texts)?;
@@ -1821,17 +1820,12 @@ impl Bootstrap {
         // edits are loaded before any file is written: this also refuses
         // an edit on a file an absent entry removes
         let select = |config: &Config| -> Result<_> {
-            let read = || {
+            let (files, all_edits) = system::files::skipping_unresolved(|| {
                 Ok((
                     system::files::files_from_config(config)?,
                     system::edits::edits_from_config(config)?,
                 ))
-            };
-            let (files, all_edits) = if after_tools {
-                system::files::skipping_unresolved(read)?
-            } else {
-                read()?
-            };
+            })?;
             // each step checks only its own entries for two that claim a path
             system::files::validate_composed_file_footprints(&files)?;
             let split = system::files::split_by_tools(files, all_edits);
@@ -1992,7 +1986,12 @@ impl Bootstrap {
             let (files, edits) = waiting_entries(&config)?;
             files.is_empty() && edits.is_empty()
         };
-        if self.prune_dotfiles && last {
+        if self.prune_dotfiles && last && self.dry_run && system::files::skips_unresolved(&config)?
+        {
+            warn!(
+                "bootstrap: pruning is not previewed, as the path of an entry reads a var that needs a command"
+            );
+        } else if self.prune_dotfiles && last {
             write_and_reload_with(&reload, self.dry_run, |written| {
                 info!("bootstrap: pruning dotfiles");
                 prune_orphans(&config, self.dry_run, false, self.yes, written)?;
