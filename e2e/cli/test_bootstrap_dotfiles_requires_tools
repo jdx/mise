@@ -78,8 +78,8 @@ run = "ls -A ~ >after-early"
 "~/.source" = { content = "from early\n" }
 "~/.from-source" = { source = "~/.source", mode = "copy", requires_tools = true }
 "~/tree-source/file" = { content = "file\n" }
-"~/.tree" = { source = "~/tree-source", mode = "copy", requires_tools = true }
-"~/.tree/file/extra" = { line = "extra=1" }
+"~/.copied" = { source = "~/tree-source", mode = "copy", requires_tools = true }
+"~/.copied/file/extra" = { line = "extra=1" }
 "~/.private" = { permissions = "0700" }
 "~/.private/key" = { content = "key\n", requires_tools = true }
 "~/.config/mise/conf.d/added.toml" = { content = """
@@ -89,19 +89,19 @@ run = "ls -A ~ >after-early"
 """, requires_tools = true }
 TOML
 mise bootstrap --only dotfiles --dry-run >dry-run 2>&1
-for target in .from-source .tree .private .added .added-late; do
+for target in .from-source .copied .private .added .added-late; do
   assert_contains "cat dry-run" "$target"
 done
 assert_fail "test -e ~/.source"
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/.from-source" "from early"
-assert "cat ~/.tree/file" "file
+assert "cat ~/.copied/file" "file
 extra=1"
 assert "ls -ld ~/.private | cut -c1-10" "drwx------"
 assert "cat ~/.added" "added"
 assert "cat ~/.added-late" "added late"
 assert_contains "cat after-early" ".source"
-for late in .from-source .tree .private .added; do
+for late in .from-source .copied .private .added; do
   assert_not_contains "cat after-early" "$late"
 done
 rm ~/.config/mise/conf.d/added.toml
