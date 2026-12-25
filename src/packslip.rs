@@ -381,7 +381,7 @@ pub(crate) async fn fetch_files(
     let kept = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
     match signed {
         Some(signed) if fetched.listed_skill_missing => {
-            if Settings::get().skills.fetch && !kept.exists() {
+            if Settings::get().skills.fetch || kept.exists() {
                 file::create_dir_all(install_path.join(RESOURCES_DIR))?;
                 file::write(kept, signed)?;
             }
@@ -3062,6 +3062,10 @@ mod tests {
         assert!(!skill.exists());
         install_at(root.path(), &more).await.unwrap();
         assert_eq!(kept_payload(root.path()).unwrap(), Some(more));
+        // A list that is at hand replaces the one kept from before.
+        let other = signed(&[("SKILL.md", "skill"), ("missing.md", "")]);
+        install_at(root.path(), &other).await.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(other));
         // Nor does a file that is there already pass for a checked one.
         file::create_dir_all(&skill).unwrap();
         file::write(skill.join("SKILL.md"), "not the skill").unwrap();
