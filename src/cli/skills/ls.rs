@@ -2,6 +2,7 @@ use eyre::Result;
 use tabled::{Table, Tabled};
 
 use crate::config::Config;
+use crate::skills::Copies;
 use crate::ui::table;
 
 /// List the skills of the active tools and of `[skills]`
@@ -45,7 +46,7 @@ struct Row {
 impl SkillsLs {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let skills = crate::skills::active_skills(&config).await?;
+        let skills = crate::skills::active_skills(&config, Copies::Find).await?;
         // A declared skill that is not on disk is the one case an empty
         // listing cannot explain by itself, so say it before the listing.
         for missing in &skills.missing {

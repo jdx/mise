@@ -23,7 +23,8 @@ mod patch;
 pub use add::{AddRequest, add_declared};
 
 use super::{
-    DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills, source_obstacle,
+    Copies, DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills,
+    source_obstacle,
 };
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
@@ -281,13 +282,13 @@ impl Declaration {
 
     /// The directory to link for a skill that is not [remote](Self::is_remote),
     /// or why there is none.
-    fn local_skill(&self) -> std::result::Result<PathBuf, Unusable> {
+    fn local_skill(&self, copies: Copies) -> std::result::Result<PathBuf, Unusable> {
         let dir = match self.local_dir() {
             Some(dir) => dir,
             None => self.packaged_dir()?,
         };
         match local_problem(&dir) {
-            None => self.package_as_linked(dir),
+            None => self.package_as_linked(dir, copies),
             Some(problem) => Err(problem),
         }
     }
@@ -1282,7 +1283,11 @@ fn every_declaration(
 
 /// The declared skills in `scope`: the fetched ones, and the ones still to be
 /// fetched.
-pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
+pub(super) fn skills(
+    config: &Config,
+    scope: SkillsScope,
+    copies: Copies,
+) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     let declarations = declarations(config, scope)?;
     // The names that come before any group's, and then those of the groups so
@@ -1324,7 +1329,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                 Some(_) => declaration.package_version(),
                 None => Some(LOCAL_VERSION.to_string()),
             };
-            match declaration.local_skill() {
+            match declaration.local_skill(copies) {
                 Ok(path) => skills.found.push(Skill {
                     name: declaration.name,
                     tool: declaration.decl.source,
@@ -1423,7 +1428,7 @@ impl DeclaredFetch {
             if declaration.is_remote() || declaration.package_members().is_some() {
                 continue;
             }
-            let why = match declaration.local_skill() {
+            let why = match declaration.local_skill(Copies::Make) {
                 Ok(dir) => {
                     usable.push(dir);
                     continue;

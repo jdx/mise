@@ -247,11 +247,21 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
     file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
+/// What listing the declared skills does about a changed copy of an npm
+/// package's skill that is not in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copies {
+    /// Make it, to link it.
+    Make,
+    /// Say that it is missing, as listing the skills to show them writes none.
+    Find,
+}
+
 /// The skills of every tool active in the current directory, and mise's own.
-pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+pub async fn active_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
     // Declared skills come first: where a tool ships one of the same name,
     // the config is what keeps it.
-    let mut skills = declared::skills(config, SkillsScope::Active)?;
+    let mut skills = declared::skills(config, SkillsScope::Active, copies)?;
     let ts = config.get_toolset().await?;
     skills.append(skills_of_toolset(config, ts, |_| true)?);
     skills.append_builtin(builtin::skills());
@@ -263,8 +273,8 @@ pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// directory does not list them a second time. A tool a project file also
 /// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
 /// selects.
-pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Project)?;
+pub async fn project_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
+    let mut skills = declared::skills(config, SkillsScope::Project, copies)?;
     let local = ToolsetBuilder::new()
         .with_scope(ConfigScope::LocalOnly)
         .without_runtime_env()
@@ -282,7 +292,7 @@ pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// and mise's own, which no project selects. It is what belongs in the home
 /// directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Global)?;
+    let mut skills = declared::skills(config, SkillsScope::Global, Copies::Make)?;
     let ts = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
         .without_runtime_env()
@@ -514,11 +524,11 @@ pub fn global_syncs(config: &Config) -> Vec<PlannedSync> {
         .collect()
 }
 
-/// The skills `scope` links.
+/// The skills `scope` links, to link them.
 pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<DeclaredSkills> {
     match scope {
-        SkillsScope::Active => active_skills(config).await,
-        SkillsScope::Project => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Make).await,
+        SkillsScope::Project => project_skills(config, Copies::Make).await,
         SkillsScope::Global => global_skills(config).await,
     }
 }
@@ -1000,7 +1010,7 @@ async fn planned_skills(plan: &Plan, again: bool) -> Result<DeclaredSkills> {
         // Declared skills depend on no tool, and neither does mise's own, so
         // they are linked even when the tools' cannot be listed.
         Err(err) => {
-            let mut known = declared::skills(config, *scope)?;
+            let mut known = declared::skills(config, *scope, Copies::Make)?;
             if *scope != SkillsScope::Project {
                 known.append_builtin(builtin::skills());
             }
@@ -1031,8 +1041,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
         return;
     }
     let skills = match scope {
-        SkillsScope::Active => active_skills(config).await,
-        _ => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Find).await,
+        _ => project_skills(config, Copies::Find).await,
     };
     let Ok(skills) = skills else {
         return;

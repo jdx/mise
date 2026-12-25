@@ -787,6 +787,7 @@ mise leaves `node_modules` alone. `mise skills sync` copies the skill into mise'
 data directory, changes the copy, and links that. Entries without these keys keep
 the direct link.
 
+- `mise skills ls` makes no copy. It warns when a sync has yet to make one.
 - The copy does not follow the package by itself. Run `mise skills sync` after
   upgrading the package, or from the `prepare` script above, to link a copy of
   the new version.
