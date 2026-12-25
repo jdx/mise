@@ -60,12 +60,13 @@ bin = "android.exe"
 checksum_url = "https://dl.google.com/android/cli/{{ version }}/windows_x86_64/android.exe.sha256"
 url = "https://dl.google.com/android/cli/{{ version }}/windows_x86_64/android.exe"
 
-# The 1.0 builds have no linux-arm64 download. Listing it for them would make
-# `mise lock` fail on a project that pins one.
+# The 1.0 builds have no linux-arm64 download, and a URL that 404s would make
+# `mise lock` fail on a project that pins one. `platforms` still lists it: an
+# arm64 machine would otherwise not see this entry and use the 1.1 URLs for 1.0.
 [[backends]]
 full = "http:android-cli"
 max_version = "1.1.0"
-platforms = ["macos", "linux-x64", "windows-x64"]
+platforms = ["macos", "linux-x64", "linux-arm64", "windows-x64"]
 
 [backends.options]
 bin = "android"
