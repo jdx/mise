@@ -1568,6 +1568,14 @@ impl Bootstrap {
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostTools)
                 .await?;
+            let hooked = hooks
+                .iter()
+                .any(|hook| hook.phase == BootstrapHookPhase::PostTools);
+            if hooked && !self.dry_run {
+                // one may have changed what the dotfiles after the tools are
+                config = checked(Config::reset().await?)?;
+                hooks = system::hooks_from_config(&config);
+            }
         }
 
         // in an account's part, the root bootstrap starts another one for these

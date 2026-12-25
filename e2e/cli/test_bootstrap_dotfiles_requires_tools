@@ -211,6 +211,26 @@ assert "cat ~/waits" "x"
 assert_fail "test -e ~/.claimed"
 rm ~/.config/mise/conf.d/release.toml
 
+# a hook after the tools can still change which entries wait: a file it puts in
+# the place of one whose removal it withdrew stays
+touch ~/replaced
+cat >~/.config/mise/conf.d/withdrawn.toml <<'TOML'
+[dotfiles]
+"~/replaced" = { mode = "absent", requires_tools = true }
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-tools]
+run = """
+rm ~/.config/mise/conf.d/withdrawn.toml
+echo new >~/replaced
+printf '[dotfiles]\\n"~/added" = { content = "x", requires_tools = true }\\n' >~/.config/mise/conf.d/added.toml
+"""
+TOML
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/replaced" "new"
+assert "cat ~/added" "x"
+rm ~/.config/mise/conf.d/added.toml
+
 # a tracked file is never written, so it has nothing to wait for
 rm mise.toml
 mkdir -p ~/.config/mise
