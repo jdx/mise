@@ -50,8 +50,8 @@ reads = [
 ]
 record = dict(
     format=1, mise=version, drv=drv, attribute=f'devShells.{name or "default"}',
-    dir=project, root=project, slot=number, reads=reads, more=False,
-    variables=dict(PATH=str(tools), MIXED=value, FLAKE_ONLY=value,
+    dir=project, root=project, slot=number, reads=reads, more=False, index=None,
+    variables=dict(PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
                    PAGER='flake-pager', BASH_ENV='/flake-bash-env'))
 key = digest(project.encode() + b'\0\0' + name.encode())[:32]
 shells = root / 'runtime/shells'
@@ -213,6 +213,41 @@ for order in "show ::: show-ci ::: show-qa ::: //none:show" "//none:show ::: sho
 done
 rm -r none mise.ci.toml mise.qa.toml
 printf '[flake]\nshell = "ci"\n\n[env]\nMIXED = "mise"\n' >mise.toml
+
+# In an activated shell, a command that goes without the flake shell does not
+# inherit what the prompt set for it. PATH keeps the shell's order for a
+# directory that was on it before, and gets it back.
+cat >steps.sh <<'SH'
+# mise x and mise run record trust, which the checks further down must not find.
+export MISE_STATE_DIR="$PWD/../task-state"
+export MIXED=own PATH="$PATH:$PWD/../inherited"
+cd ../outside; prompt
+before=$PATH
+cd "$project"; prompt
+is "$FLAKE_ONLY $MIXED" "ci mise"
+is "$(mise x --no-flake -- sh -c 'echo ${FLAKE_ONLY-none} $MIXED')" "none mise"
+is "$(mise run --no-flake show)" "show=none"
+is "$(eval "$(mise env -s bash --no-flake)"; echo "${FLAKE_ONLY-none}")" none
+is "$(mise x -- sh -c 'echo $FLAKE_ONLY')" ci
+first() { case "$PATH" in "$inputs:$project/../inherited:"*) ;; *) echo "PATH=$PATH"; exit 1 ;; esac; }
+first
+prompt; cd sub; prompt; cd ..; prompt
+first
+cd ../outside; prompt
+is "$PATH" "$before"
+is "${FLAKE_ONLY-none} $MIXED" "none own"
+SH
+mkdir -p ../inherited
+printf '\n[tasks.show]\nquiet = true\nrun = '"'"'echo "show=${FLAKE_ONLY:-none}"'"'"'\n' >>mise.toml
+EXTRA_PATH="$project/../inherited" prepare ci ci
+export inputs="$MISE_NIX_ROOT/runtime/l/01/bin"
+in_shells
+
+# A record of another source root, which another trust decision was for, is not
+# used: the flake can have become a worktree of its own since.
+sed -i.bak "s|\"root\": \"$project\"|\"root\": \"$project/..\"|" "$MISE_NIX_ROOT"/runtime/shells/*.json
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+prepare
 
 # `mise install` has nothing to do for a current shell, and has to prepare one
 # that another mise version prepared.

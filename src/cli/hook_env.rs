@@ -231,12 +231,18 @@ impl HookEnv {
 
         let retain_shims = Settings::get().activate_shims
             && (Settings::get().not_found_auto_install || ts.has_lazy_declarations());
-        patches.extend(self.build_path_operations(
-            &user_paths,
-            &tool_paths,
-            &__MISE_DIFF.path,
-            retain_shims,
-        )?);
+        patches.extend(
+            self.build_path_operations(
+                &user_paths,
+                &tool_paths,
+                &ts.flake
+                    .as_ref()
+                    .map(|flake| flake.path())
+                    .unwrap_or_default(),
+                &__MISE_DIFF.path,
+                retain_shims,
+            )?,
+        );
         patches.push(self.build_diff_operation(&diff)?);
         let mut session = hook_env::build_session(
             &config,
@@ -248,11 +254,10 @@ impl HookEnv {
             config_paths.clone(),
         )
         .await?;
-        let flake_notices = flake
-            .watch
-            .as_mut()
-            .map(|watch| watch.show(&flake.notices, PREV_SESSION.flake.as_ref()))
-            .unwrap_or_default();
+        let flake_notices = match flake.watch.as_mut() {
+            Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
+            None => flake.notices.iter().map(String::as_str).collect(),
+        };
         session.flake = flake.watch;
         patches.push(EnvDiffOperation::Add(
             "__MISE_SESSION".into(),
@@ -419,10 +424,12 @@ impl HookEnv {
     /// modifies the PATH and optionally DIRENV_DIFF env var if it exists
     /// user_paths are paths from env._.path config that are prepended (filtered only against user manual additions)
     /// tool_paths are paths from tool installations that should be filtered if already in original PATH
+    /// flake_paths are those of tool_paths that a flake shell orders, so they keep their place
     fn build_path_operations(
         &self,
         user_paths: &[PathBuf],
         tool_paths: &[PathBuf],
+        flake_paths: &[PathBuf],
         to_remove: &[PathBuf],
         retain_shims: bool,
     ) -> Result<Vec<EnvDiffOperation>> {
@@ -543,10 +550,12 @@ impl HookEnv {
                 // or where the canonical form differs from the string representation
 
                 // Filter against post (original PATH)
-                if post.contains(p) {
+                let is_flake = flake_paths.contains(p);
+                if !is_flake && post.contains(p) {
                     return false;
                 }
-                if let Some(canonical) = canonicalize_path_entry(p)
+                if !is_flake
+                    && let Some(canonical) = canonicalize_path_entry(p)
                     && post_canonical.contains(&canonical)
                 {
                     return false;

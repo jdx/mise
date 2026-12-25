@@ -6,9 +6,12 @@
 //! Records are in the Nix root's private runtime directory. Each keeps its
 //! slot from being filled for another shell, since the shells of the user name
 //! the slot's paths and hold no lock.
-use super::super::super::roots::{NixRoot, slots::SLOTS};
+use super::super::super::roots::{
+    NixRoot,
+    slots::{SLOTS, open_lock},
+};
 use super::super::evaluations::Reads;
-use super::super::project::{self, Location};
+use super::super::project::{self, Location, Project};
 use super::super::{authorize, ensure_enabled, parse_reference};
 use super::slots;
 use crate::config::Config;
@@ -19,8 +22,9 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,6 +135,16 @@ pub(super) struct Prepared {
     more: bool,
 }
 
+/// What a shell was evaluated from.
+pub(super) struct Source<'a> {
+    pub(super) project: &'a Project,
+    /// Every path in the snapshot of the project.
+    pub(super) snapshot: BTreeSet<PathBuf>,
+    pub(super) reads: Reads,
+    /// Before the snapshot was taken.
+    pub(super) started: SystemTime,
+}
+
 /// A path that evaluation read.
 #[derive(Debug, Serialize, Deserialize)]
 struct Read {
@@ -209,24 +223,28 @@ fn inspect(path: &Path) -> (State, Option<Stamp>) {
     (state, Some(Stamp::new(&meta)))
 }
 
-/// A digest of the names in `path` that a flake is likely to load. The source
-/// root collects build output and editor files, so there only Nix files count.
+/// Whether a flake is likely to load a file of this name. The source root
+/// collects build output and editor files, so there only Nix files count.
+fn is_listed(name: &OsStr, is_root: bool) -> bool {
+    let name = name.to_string_lossy();
+    if is_root {
+        name.ends_with(".nix")
+    } else {
+        !name.starts_with('.') && !name.ends_with('~')
+    }
+}
+
+fn names(dir: &Path, is_root: bool) -> Option<BTreeSet<OsString>> {
+    let names = dir.read_dir().ok()?.flatten();
+    let names = names.map(|entry| entry.file_name());
+    Some(names.filter(|name| is_listed(name, is_root)).collect())
+}
+
+/// A digest of the names in `path` that a flake is likely to load.
 fn listing(path: &Path, is_root: bool) -> State {
-    let Ok(entries) = path.read_dir() else {
+    let Some(names) = names(path, is_root) else {
         return State::Missing;
     };
-    let names: BTreeSet<_> = entries
-        .flatten()
-        .map(|entry| entry.file_name())
-        .filter(|name| {
-            let name = name.to_string_lossy();
-            if is_root {
-                name.ends_with(".nix")
-            } else {
-                !name.starts_with('.') && !name.ends_with('~')
-            }
-        })
-        .collect();
     let mut sha = Sha256::new();
     for name in names {
         sha.update(name.as_encoded_bytes());
@@ -245,23 +263,41 @@ fn below(root: &Path, path: &str) -> PathBuf {
 }
 
 impl Read {
-    /// The state of `path` now, if nothing changed it since `started`, when
-    /// the evaluated snapshot was not taken yet.
-    fn entry(root: &Path, path: String, started: SystemTime) -> Self {
-        let (mut state, stamp) = inspect(&below(root, &path));
-        if state != State::Dir && stamp.as_ref().is_some_and(|s| s.changed_since(started)) {
+    /// The state of `path` now, if it is still what the snapshot has.
+    fn entry(source: &Source, path: String) -> Self {
+        let (mut state, stamp) = inspect(&below(&source.project.root, &path));
+        let changed = match &stamp {
+            Some(stamp) => state != State::Dir && stamp.changed_since(source.started),
+            None => source.snapshot.contains(Path::new(&path)),
+        };
+        if changed {
             state = State::Unknown;
         }
         Self { path, state, stamp }
     }
 
-    fn listed(root: &Path, path: String) -> Self {
-        let host = below(root, &path);
-        Self {
-            state: listing(&host, path.is_empty()),
-            stamp: host.symlink_metadata().ok().as_ref().map(Stamp::new),
-            path,
-        }
+    /// As [Self::entry], for the names in a directory.
+    fn listed(source: &Source, path: String) -> Self {
+        let (host, is_root) = (below(&source.project.root, &path), path.is_empty());
+        let stamp = host.symlink_metadata().ok().as_ref().map(Stamp::new);
+        let dir = Path::new(&path);
+        let now = names(&host, is_root).unwrap_or_default();
+        let added = now
+            .iter()
+            .map(|name| dir.join(name))
+            .any(|child| source.project.includes(&child) && !source.snapshot.contains(&child));
+        let removed = source.snapshot.iter().any(|child| {
+            child.parent() == Some(dir)
+                && child
+                    .file_name()
+                    .is_some_and(|name| is_listed(name, is_root) && !now.contains(name))
+        });
+        let state = if added || removed {
+            State::Unknown
+        } else {
+            listing(&host, is_root)
+        };
+        Self { path, state, stamp }
     }
 
     fn is_current(&self, root: &Path) -> bool {
@@ -284,40 +320,35 @@ impl Read {
 impl Prepared {
     pub(super) fn new(
         shell: &Shell,
-        (reads, started): (&Reads, SystemTime),
-        index: impl FnOnce(&mut dyn Iterator<Item = &str>) -> Option<String>,
+        source: &Source,
         (drv, attribute, slot): (&str, &str, usize),
         variables: &BTreeMap<String, String>,
     ) -> Self {
-        let source_root = &shell.root;
-        let mut entries = reads.entries.clone();
+        let mut entries = source.reads.entries.clone();
         // Whatever evaluation reported, the flake and its lock decide the shell.
-        if let Ok(flake) = shell.dir.strip_prefix(source_root) {
+        if let Ok(flake) = shell.dir.strip_prefix(&shell.root) {
             for name in ["flake.nix", "flake.lock"] {
                 entries.extend(flake.join(name).to_str().map(str::to_string));
             }
         }
-        let entries = entries
-            .into_iter()
-            .map(|path| Read::entry(source_root, path, started));
-        let listings = reads
-            .listings
-            .iter()
-            .map(|path| Read::listed(source_root, path.clone()));
-        let more = reads.more;
+        let entries = entries.into_iter().map(|path| Read::entry(source, path));
+        let listings = source.reads.listings.iter();
+        let listings = listings.map(|path| Read::listed(source, path.clone()));
         let reads: Vec<Read> = entries.chain(listings).collect();
+        let paths = reads.iter().map(|read| read.path.as_str());
         Self {
             format: FORMAT,
             mise: env!("CARGO_PKG_VERSION").to_string(),
             drv: drv.to_string(),
             attribute: attribute.to_string(),
             dir: shell.dir.clone(),
-            root: source_root.to_path_buf(),
+            root: shell.root.clone(),
             slot,
             variables: variables.clone(),
-            index: index(&mut reads.iter().map(|read| read.path.as_str())),
+            index: source.project.index_digest(paths),
             reads,
-            more,
+            // Nor does the record follow the indexes of submodules.
+            more: source.reads.more || !source.project.gitlinks.is_empty(),
         }
     }
 
@@ -328,12 +359,22 @@ impl Prepared {
         super::super::runtime::private_dir(dir)?;
         // Created readable by the user alone: variables may be private.
         let temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(io::BufWriter::new(temp.as_file()), self)?;
+        let mut writer = io::BufWriter::new(temp.as_file());
+        serde_json::to_writer(&mut writer, self)?;
+        writer.flush()?;
+        drop(writer);
+        let _lock = lock(dir)?;
         temp.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
 
-    pub(super) fn load(path: &Path) -> Option<Self> {
+    /// The record at `path`, if the shell was prepared from the source root
+    /// `shell` has now, which is the one the user trusts.
+    pub(super) fn load_for(path: &Path, shell: &Shell) -> Option<Self> {
+        Self::load(path).filter(|prepared| prepared.root == shell.root)
+    }
+
+    fn load(path: &Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
         serde_json::from_slice::<Self>(&bytes)
             .ok()
@@ -355,7 +396,6 @@ impl Prepared {
     /// mise.
     pub(super) fn is_unchanged(&self, shell: &Shell) -> bool {
         self.mise == env!("CARGO_PKG_VERSION")
-            && self.root == shell.root
             && self.changed().is_none()
             && self.has_index_of(shell)
     }
@@ -393,17 +433,26 @@ impl Prepared {
     }
 }
 
+/// Held to replace a record, or to remove one after another look at it.
+fn lock(records: &Path) -> io::Result<fs::File> {
+    let lock = open_lock(&records.join("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// How long ago the record at `path` was last used.
+fn unused_for(path: &Path) -> io::Result<Duration> {
+    let used = path.metadata()?.modified()?;
+    Ok(used.elapsed().unwrap_or_default())
+}
+
 /// Note that the record at `path` is in use, so that it keeps its slot.
 pub(super) fn note_use(path: &Path) {
-    let old = |time: SystemTime| time.elapsed().is_ok_and(|age| age > NOTE);
-    if path
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .is_ok_and(old)
-        && let Err(err) = fs::File::options()
-            .write(true)
-            .open(path)
-            .and_then(|file| file.set_modified(SystemTime::now()))
+    if unused_for(path).is_ok_and(|age| age > NOTE)
+        && let Err(err) = lock(path.parent().unwrap()).and_then(|_lock| {
+            let file = fs::File::options().write(true).open(path)?;
+            file.set_modified(SystemTime::now())
+        })
     {
         debug!("could not note the use of {}: {err}", path.display());
     }
@@ -411,26 +460,32 @@ pub(super) fn note_use(path: &Path) {
 
 /// The slots below `runtime` that records keep, by number and derivation.
 /// Records that are unused for [KEEP], or whose flake is gone, are removed.
-pub(super) fn kept_slots(runtime: &Path) -> BTreeMap<usize, String> {
-    let mut kept = BTreeMap::new();
-    let Ok(records) = runtime.join("shells").read_dir() else {
+pub(super) fn kept_slots(runtime: &Path) -> BTreeSet<(usize, String)> {
+    let mut kept = BTreeSet::new();
+    let dir = runtime.join("shells");
+    let Ok(records) = dir.read_dir() else {
         return kept;
+    };
+    let load = |path: &Path| {
+        let used = unused_for(path).is_ok_and(|age| age <= KEEP);
+        Prepared::load(path).filter(|prepared| used && prepared.dir.join("flake.nix").exists())
     };
     for entry in records.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let used = entry.metadata().and_then(|meta| meta.modified());
-        let expired = used.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > KEEP));
-        match Prepared::load(&path) {
-            Some(prepared) if !expired && prepared.dir.join("flake.nix").exists() => {
-                kept.insert(prepared.slot, prepared.drv);
-            }
-            _ => {
+        let mut prepared = load(&path);
+        if prepared.is_none()
+            && let Ok(_lock) = lock(&dir)
+        {
+            // It can have been prepared again since.
+            prepared = load(&path);
+            if prepared.is_none() {
                 let _ = fs::remove_file(&path);
             }
         }
+        kept.extend(prepared.map(|prepared| (prepared.slot, prepared.drv)));
     }
     kept
 }
@@ -501,7 +556,7 @@ fn last(config: &Config, selection: &Selection) -> Result<Activation> {
     note_use(&record);
     // Before the record is read: a change meanwhile shows at the next prompt.
     let watch = Some(Watch::new(Some(record.clone()), vec![]));
-    let prepared = Prepared::load(&record)
+    let prepared = Prepared::load_for(&record, &shell)
         .filter(|prepared| slots::is_filled(&root, prepared.slot, &prepared.drv));
     let Some(prepared) = prepared else {
         return Ok(Activation {
@@ -541,13 +596,39 @@ mod tests {
         Shell::new(found, explicit_path, name)
     }
 
-    fn prepared(dir: &Path, reads: Reads) -> Prepared {
+    fn project(dir: &Path, explicit_path: bool) -> Project {
+        Project::discover(dir, explicit_path, |_, _| Ok(())).unwrap()
+    }
+
+    /// The source `reads` are from, as it is on disk now.
+    fn source(project: &Project, reads: Reads) -> Source<'_> {
         // A file system can round times down by a clock tick.
         std::thread::sleep(Duration::from_millis(20));
-        let shell = shell(dir, false, "default");
-        let source = (&reads, SystemTime::now());
-        let slot = ("a.drv", "default", 3);
-        Prepared::new(&shell, source, |_| None, slot, &BTreeMap::new())
+        let paths = walkdir::WalkDir::new(&project.root).into_iter();
+        let paths = paths.map(|entry| entry.unwrap().into_path());
+        let paths = paths.map(|path| path.strip_prefix(&project.root).unwrap().to_owned());
+        Source {
+            project,
+            snapshot: paths.filter(|path| project.includes(path)).collect(),
+            reads,
+            started: SystemTime::now(),
+        }
+    }
+
+    fn record(source: &Source) -> Prepared {
+        let project = source.project;
+        let shell = Shell::new(project.location(), project.explicit_path, "default");
+        Prepared::new(&shell, source, ("a.drv", "default", 3), &BTreeMap::new())
+    }
+
+    fn prepared(dir: &Path, reads: Reads) -> Prepared {
+        record(&source(&project(dir, true), reads))
+    }
+
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        (tmp, dir)
     }
 
     fn reads(entries: &[&str], listings: &[&str]) -> Reads {
@@ -559,19 +640,43 @@ mod tests {
         }
     }
 
+    /// Put `names` into the Git index of `dir`, and into `dir` if absent.
+    fn track(dir: &Path, names: &[&str]) {
+        use gix::index::{File, State, entry};
+        gix::init(dir).ok();
+        let hash = gix::hash::Kind::Sha1;
+        let mut state = State::new(hash);
+        for name in names {
+            if !dir.join(name).exists() {
+                write(&dir.join(name), "");
+            }
+            state.dangerously_push_entry(
+                Default::default(),
+                hash.empty_blob(),
+                entry::Flags::empty(),
+                entry::Mode::FILE,
+                (*name).into(),
+            );
+        }
+        state.sort_entries();
+        File::from_state(state, dir.join(".git/index"))
+            .write(Default::default(), Default::default())
+            .unwrap();
+    }
+
     #[test]
     fn a_record_is_out_of_date_when_what_was_read_changed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+        let (_tmp, dir) = root();
+        let dir = dir.as_path();
         write(&dir.join("flake.nix"), "{ }");
         write(&dir.join("shell.nix"), "{ }");
         write(&dir.join("notes"), "a");
         let record = prepared(dir, reads(&["", "shell.nix", "absent.nix"], &[]));
-        assert!(record.is_unchanged(&shell(dir, false, "")) && !record.needs_evaluation());
+        assert!(record.is_unchanged(&shell(dir, true, "")) && !record.needs_evaluation());
 
         let mut older = prepared(dir, reads(&[], &[]));
         older.mise = "2026.1.0".into();
-        assert!(!older.is_unchanged(&shell(dir, false, "")));
+        assert!(!older.is_unchanged(&shell(dir, true, "")));
 
         // Not read, and read but touched only.
         write(&dir.join("notes"), "b");
@@ -591,8 +696,8 @@ mod tests {
 
     #[test]
     fn a_new_file_in_a_listed_directory_counts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+        let (_tmp, dir) = root();
+        let dir = dir.as_path();
         write(&dir.join("flake.nix"), "{ }");
         fs::create_dir(dir.join("shells")).unwrap();
         let record = prepared(dir, reads(&[], &["", "shells"]));
@@ -600,7 +705,7 @@ mod tests {
         write(&dir.join("shells/.ci.nix.swp"), "");
         assert_eq!(record.changed(), None);
         // The digest skips names, so commands check with an evaluation.
-        assert!(record.is_unchanged(&shell(dir, false, "")) && record.needs_evaluation());
+        assert!(record.is_unchanged(&shell(dir, true, "")) && record.needs_evaluation());
         write(&dir.join("shells/ci.nix"), "");
         assert_eq!(record.changed(), Some("shells"));
         fs::remove_file(dir.join("shells/ci.nix")).unwrap();
@@ -610,41 +715,12 @@ mod tests {
 
     #[test]
     fn a_change_of_the_git_index_needs_an_evaluation() {
-        use gix::index::{File, State, entry};
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
-        gix::init(&dir).unwrap();
-        for name in ["flake.nix", "label"] {
-            write(&dir.join(name), "");
-        }
-        let track = |names: &[&str]| {
-            let hash = gix::hash::Kind::Sha1;
-            let mut state = State::new(hash);
-            for name in names {
-                state.dangerously_push_entry(
-                    Default::default(),
-                    hash.empty_blob(),
-                    entry::Flags::empty(),
-                    entry::Mode::FILE,
-                    (*name).into(),
-                );
-            }
-            state.sort_entries();
-            File::from_state(state, dir.join(".git/index"))
-                .write(Default::default(), Default::default())
-                .unwrap();
-        };
+        let (_tmp, dir) = root();
+        let track = |names: &[&str]| track(&dir, names);
         track(&["flake.nix", "label"]);
-        let mut shell = shell(&dir, false, "");
-        shell.in_git = true;
-        std::thread::sleep(Duration::from_millis(20));
-        let record = Prepared::new(
-            &shell,
-            (&reads(&["label"], &[]), SystemTime::now()),
-            |paths| project::index_digest(&dir, paths),
-            ("a.drv", "default", 3),
-            &BTreeMap::new(),
-        );
+        let project = project(&dir, false);
+        let shell = Shell::new(project.location(), false, "");
+        let record = record(&source(&project, reads(&["label"], &[""])));
         assert!(record.is_unchanged(&shell));
         track(&["flake.nix", "label", "unrelated"]);
         assert!(record.is_unchanged(&shell));
@@ -654,12 +730,39 @@ mod tests {
     }
 
     #[test]
-    fn a_file_changed_during_the_preparation_is_never_current() {
-        let tmp = tempfile::tempdir().unwrap();
-        let started = SystemTime::now() - Duration::from_secs(5);
-        write(&tmp.path().join("flake.nix"), "{ }");
-        let read = Read::entry(tmp.path(), "flake.nix".into(), started);
-        assert!(!read.is_current(tmp.path()));
+    fn a_file_missing_from_the_worktree_is_still_in_the_index() {
+        let (_tmp, dir) = root();
+        track(&dir, &["flake.nix", "flake.lock"]);
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        let project = project(&dir, false);
+        let shell = Shell::new(project.location(), false, "");
+        assert!(record(&source(&project, reads(&[], &[]))).is_unchanged(&shell));
+    }
+
+    #[test]
+    fn what_changed_during_the_preparation_is_never_current() {
+        let (_tmp, dir) = root();
+        fs::create_dir(dir.join("shells")).unwrap();
+        for name in ["flake.nix", "flake.lock", "shells/a.nix"] {
+            write(&dir.join(name), "{ }");
+        }
+        let project = project(&dir, true);
+        let source = source(&project, reads(&["absent.nix"], &["", "shells"]));
+        write(&dir.join("build.log"), "");
+        assert_eq!(record(&source).changed(), None);
+
+        write(&dir.join("shells/b.nix"), "{ }");
+        assert_eq!(record(&source).changed(), Some("shells"));
+        fs::remove_file(dir.join("shells/b.nix")).unwrap();
+        fs::remove_file(dir.join("shells/a.nix")).unwrap();
+        assert_eq!(record(&source).changed(), Some("shells"));
+        write(&dir.join("shells/a.nix"), "{ }");
+        assert_eq!(record(&source).changed(), None);
+
+        write(&dir.join("flake.nix"), "{ }");
+        assert_eq!(record(&source).changed(), Some("flake.nix"));
+        fs::remove_file(dir.join("flake.nix")).unwrap();
+        assert_eq!(record(&source).changed(), Some("flake.nix"));
     }
 
     #[test]
@@ -674,7 +777,14 @@ mod tests {
         let path = shell.record(tmp.path());
         assert_eq!(kept_slots(&runtime).len(), 0);
         prepared(&project, reads(&[], &[])).save(&path).unwrap();
-        assert_eq!(kept_slots(&runtime)[&3], "a.drv");
+        let kept = |drv: &str| kept_slots(&runtime).contains(&(3, drv.to_string()));
+        assert!(kept("a.drv"));
+        // Another shell's record can name the slot it had before.
+        let mut other = prepared(&project, reads(&[], &[]));
+        other.drv = "b.drv".into();
+        other.save(&path.with_file_name("other.json")).unwrap();
+        assert!(kept("a.drv") && kept("b.drv"));
+        fs::remove_file(path.with_file_name("other.json")).unwrap();
         assert!(
             watched_by(&path)
                 .iter()

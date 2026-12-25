@@ -419,8 +419,16 @@ impl TaskArtifactCacheBuilder {
                     env_material.push('\0');
                 }
                 let env_digest = hash::hash_blake3_to_str(&env_material);
+                // The same tools and shell run other programs in another order.
+                let below = toolset
+                    .list_current_versions()
+                    .into_iter()
+                    .filter(|(_, tv)| flake.is_above(tv.request.source()))
+                    .map(|(_, tv)| tv.ba().full_without_opts())
+                    .sorted()
+                    .join(",");
                 format!(
-                    "{} hook:{} explicit:{} env:{}",
+                    "{} hook:{} explicit:{} above:{below} env:{}",
                     flake.shell,
                     flake.trusted,
                     flake.is_explicit(),

@@ -132,10 +132,15 @@ pub(super) fn acquire<T>(
                 Err(err) => return Err(err.into()),
             }
         }
-        for n in candidates(&dir, &existing, &kept(&dir), stale) {
+        let recorded = kept(&dir);
+        for n in candidates(&dir, &existing, &recorded, stale) {
             let slot = Slot::new(&dir, n);
             let lock = open_lock(&slot.lock)?;
             if lock.try_lock().is_err() {
+                continue;
+            }
+            // Its last user can have recorded it before letting it go.
+            if !recorded.contains(&n) && kept(&dir).contains(&n) {
                 continue;
             }
             // Remove the identity first and write it last, so an
@@ -269,7 +274,8 @@ fn trim(dir: &Path, ours: usize) {
         let Ok(lock) = open_lock(&slot.lock) else {
             continue;
         };
-        if lock.try_lock().is_err() {
+        // Its last user can have recorded it before letting it go.
+        if lock.try_lock().is_err() || kept(dir).contains(&n) {
             continue;
         }
         let emptied = remove_if_present(&slot.id)

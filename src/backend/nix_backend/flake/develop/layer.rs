@@ -13,6 +13,8 @@ use crate::toolset::FlakeEnv;
 use eyre::{Result, WrapErr};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -89,7 +91,7 @@ pub fn last_layer(
         return Ok(Err(missing()));
     };
     let path = shell.record(root.path());
-    let Some(record) = prepared::Prepared::load(&path) else {
+    let Some(record) = prepared::Prepared::load_for(&path, &shell) else {
         return Ok(Err(missing()));
     };
     let Some(hold) = slots::hold(root.path(), record.slot(), &record.drv) else {
@@ -219,13 +221,19 @@ pub async fn prepare_layer(
                     .split_once('#')
                     .map_or("", |(_, name)| name);
                 let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
-                let mut reads = reads;
-                // Nor does the record follow the indexes of submodules.
-                reads.more |= !project.gitlinks.is_empty();
+                let source = snapshot.source()?;
+                let source = prepared::Source {
+                    project,
+                    snapshot: source
+                        .entries()
+                        .map(|(path, _)| PathBuf::from(OsStr::from_bytes(path)))
+                        .collect(),
+                    reads,
+                    started,
+                };
                 prepared::Prepared::new(
                     &shell,
-                    (&reads, started),
-                    |paths| project.index_digest(paths),
+                    &source,
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
                 )

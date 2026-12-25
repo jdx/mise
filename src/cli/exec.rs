@@ -793,7 +793,10 @@ impl Exec {
         }
         time!("exec");
         // The project's shell is one of the layers mise composed, and the
-        // command keeps its lock when mise becomes the command.
+        // command keeps its lock when mise becomes the command. One that
+        // closes the lock still has the record that keeps the inputs. mise
+        // does not wait for it instead: it would be between every command of
+        // the project and the signals sent to it.
         let flake_paths = ts.explicit_flake().map(|flake| flake.path());
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional

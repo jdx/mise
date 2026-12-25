@@ -34,6 +34,12 @@ pub struct Selection {
     pub project: Option<PathBuf>,
 }
 
+/// Whether `MISE_FLAKE` selects no shell, not even the one `[flake]` does.
+pub fn turned_off() -> bool {
+    let value = PRISTINE_ENV.get(FLAKE_ENV).map(|value| value.trim());
+    matches!(value, Some("false" | "0"))
+}
+
 /// The shell this process's environment includes when no flag says otherwise.
 pub fn selection(config: &Config) -> Option<Selection> {
     selection_in(&config.config_files)
@@ -41,12 +47,11 @@ pub fn selection(config: &Config) -> Option<Selection> {
 
 /// [selection] for the config hierarchy `files`, such as a monorepo task's.
 pub fn selection_in(files: &ConfigMap) -> Option<Selection> {
-    if Settings::safe_mode() {
+    if Settings::safe_mode() || turned_off() {
         return None;
     }
     match PRISTINE_ENV.get(FLAKE_ENV).map(|value| value.trim()) {
         None | Some("") => {}
-        Some("false" | "0") => return None,
         Some(reference) => {
             return Some(Selection {
                 reference: reference.to_string(),

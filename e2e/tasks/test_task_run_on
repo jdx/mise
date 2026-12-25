@@ -110,6 +110,11 @@ run = 'printf "<%s>\n" "\$@"'
 sources = ["src/**"]
 outputs = []
 
+[tasks.flake]
+run = 'echo "flake=\${MISE_FLAKE:-unset}"'
+sources = ["src/**"]
+outputs = []
+
 [tasks.cached]
 run = '''
 mkdir -p out
@@ -215,6 +220,10 @@ assert_contains "mise run --on box build 2>&1" "sources up-to-date, skipping"
 assert_empty "cat $ssh_log"
 
 # A failing task fails the run with its exit status, and the host is still cleaned up.
+# A run without a flake shell is also one on the host.
+assert_contains "mise run --on box flake 2>&1" "flake=unset"
+assert_contains "mise run --on box --no-flake flake 2>&1" "flake=false"
+
 assert_fail_contains "mise run --on box fail 2>&1" "nope"
 assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
 # reported once, by this machine

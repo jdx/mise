@@ -20,6 +20,9 @@ pub(super) struct Project {
     pub(super) flake_dir: PathBuf,
     /// Selected with `path:`, so Git does not decide what is in the source.
     pub(super) explicit_path: bool,
+    /// What the Git index has, itself or as a directory.
+    indexed: Option<BTreeSet<PathBuf>>,
+    /// [Self::indexed] without files missing from the worktree.
     tracked: Option<BTreeSet<PathBuf>>,
     pub(super) gitlinks: BTreeSet<PathBuf>,
     replaced_gitlink: bool,
@@ -136,6 +139,7 @@ impl Project {
             root,
             flake_dir: PathBuf::new(),
             explicit_path,
+            indexed: None,
             tracked: None,
             gitlinks: BTreeSet::new(),
             replaced_gitlink: false,
@@ -166,12 +170,14 @@ impl Project {
 
         let mut replaced_gitlink = false;
         let mut gitlinks = BTreeSet::new();
+        let mut indexed = BTreeSet::new();
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
             let bytes: &[u8] = entry.path(&index).as_ref();
             let relative = index_path(root, bytes)?;
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
             let kind = worktree_kind(root, relative)?;
+            indexed.extend(relative.ancestors().map(Path::to_owned));
             if gitlink {
                 gitlinks.insert(relative.to_owned());
                 // A missing checkout is normal. A file or symlink replacing the
@@ -192,6 +198,7 @@ impl Project {
             root: root.to_owned(),
             flake_dir,
             explicit_path: false,
+            indexed: Some(indexed),
             tracked: Some(tracked),
             gitlinks,
             replaced_gitlink,
@@ -225,9 +232,9 @@ impl Project {
 
     /// [index_digest] of the index this project was read from.
     pub(super) fn index_digest<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<String> {
-        self.tracked
+        self.indexed
             .as_ref()
-            .map(|_| digest_of(paths, |path| self.includes(path)))
+            .map(|indexed| digest_of(paths, |path| indexed.contains(path)))
     }
 
     /// Query a source-relative entry during a walk that does not follow symlinks.

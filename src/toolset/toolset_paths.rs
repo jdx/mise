@@ -126,6 +126,24 @@ impl Toolset {
             .collect()
     }
 
+    /// [Self::list_paths] with the directories that the tools below the
+    /// project's flake shell added: after the shell's, before those tools' own.
+    pub(super) async fn list_paths_with(
+        &self,
+        config: &Arc<Config>,
+        below: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut paths = self.list_paths(config).await;
+        if !below.is_empty() {
+            let ours = self.project_flake().map(|flake| flake.path());
+            let ours = ours.unwrap_or_default();
+            let last = paths.iter().rposition(|path| ours.contains(path));
+            let at = last.map_or(paths.len(), |last| last + 1);
+            paths.splice(at..at, below.iter().cloned());
+        }
+        paths
+    }
+
     /// same as list_paths but includes config.list_paths, venv paths, and MISE_ADD_PATHs from self.env()
     pub async fn list_final_paths(
         &self,
@@ -149,7 +167,8 @@ impl Toolset {
         paths.extend(env_results.tool_add_paths);
 
         // 5. Tool paths
-        paths.extend(self.list_paths(config).await);
+        let below = &env_results.tool_add_paths_below;
+        paths.extend(self.list_paths_with(config, below).await);
 
         // 6. `_.path` entries with `position = "append"` go after the tool paths
         paths.extend(env_results.env_paths_append);
@@ -193,7 +212,8 @@ impl Toolset {
         tool_paths.extend(env_results.tool_add_paths);
 
         // Tool installation paths
-        tool_paths.extend(self.list_paths(config).await);
+        let below = &env_results.tool_add_paths_below;
+        tool_paths.extend(self.list_paths_with(config, below).await);
 
         // `_.path` entries with `position = "append"` follow the tool paths. They are filtered
         // against the original PATH like tool paths, so one the shell already has stays where

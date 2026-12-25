@@ -2142,7 +2142,10 @@ impl Run {
                     host,
                     tasks.all(),
                     self.skip_deps,
-                    self.no_deps,
+                    (
+                        self.no_deps,
+                        self.flake.no_flake || crate::flake::turned_off(),
+                    ),
                     self.tmpdir.clone(),
                 )
                 .await?;

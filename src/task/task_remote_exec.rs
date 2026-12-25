@@ -42,6 +42,8 @@ pub struct RemoteExec {
     cwd: String,
     /// `mise run --no-deps`, passed on to the host.
     no_deps: bool,
+    /// Whether this run is without a flake shell, passed on to the host.
+    no_flake: bool,
     /// Where archives are kept on this machine while they travel.
     tmp: PathBuf,
     session: tokio::sync::OnceCell<TaskHost>,
@@ -197,7 +199,7 @@ impl RemoteExec {
         host: RemoteHost,
         tasks: impl Iterator<Item = &'a Task>,
         skip_deps: bool,
-        no_deps: bool,
+        (no_deps, no_flake): (bool, bool),
         tmp: PathBuf,
     ) -> Result<Self> {
         let mut root: Option<PathBuf> = None;
@@ -281,6 +283,7 @@ impl RemoteExec {
             root,
             cwd,
             no_deps,
+            no_flake,
             tmp,
             session: tokio::sync::OnceCell::new(),
             connecting: tokio::sync::Mutex::new(None),
@@ -447,6 +450,12 @@ impl RemoteExec {
                 Some(value) => command.env.push((name.clone(), value.clone())),
                 None => command.unset.push(name.clone()),
             }
+        }
+        if self.no_flake {
+            // Not `--no-flake`, which an older mise on the host does not have.
+            command
+                .env
+                .push((crate::flake::FLAKE_ENV.into(), "false".into()));
         }
         let (program, args) = session.command(&id, &command).await?;
         Ok(RemoteJob {
@@ -1270,6 +1279,7 @@ mod tests {
             root: dir.to_path_buf(),
             cwd: String::new(),
             no_deps: false,
+            no_flake: false,
             tmp: dir.to_path_buf(),
             session: tokio::sync::OnceCell::new(),
             connecting: tokio::sync::Mutex::new(None),

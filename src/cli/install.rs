@@ -326,6 +326,9 @@ impl Install {
                 self.install_missing_runtimes(config.clone(), task_requests, pending)
                     .await?;
                 if flake && !self.is_dry_run() {
+                    // A postinstall hook can have changed the config, which was
+                    // then read again.
+                    let config = Config::get().await.unwrap_or(config);
                     Box::pin(super::flake_args::install(&config, false)).await?;
                 }
             }

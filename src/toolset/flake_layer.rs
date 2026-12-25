@@ -199,7 +199,7 @@ impl FlakeEnv {
     /// Whether the layer goes above a tool that `source` configures. A tool
     /// named on the command line or in a variable is above it, as the
     /// project's own are.
-    pub(super) fn is_above(&self, source: &ToolSource) -> bool {
+    pub(crate) fn is_above(&self, source: &ToolSource) -> bool {
         let FlakePosition::Project(roots) = &self.position else {
             return true;
         };
