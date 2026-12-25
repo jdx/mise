@@ -75,6 +75,12 @@ impl Unapply {
     pub fn is_empty(&self) -> bool {
         self.removals.is_empty()
     }
+
+    /// Stop owning the keys of the merges in this plan, which stay in their
+    /// files. A plan that removes nothing may still have some.
+    pub fn release(&self) -> Result<()> {
+        edits::forget_merged_keys(&self.released)
+    }
 }
 
 /// Plan the removal of everything `environments` adds to the desired state.
@@ -678,7 +684,7 @@ pub async fn execute(
         edits::execute_unapply(&edit_plan, &edit_opts)?;
     }
     if !opts.dry_run {
-        edits::forget_merged_keys(&unapply.released);
+        unapply.release()?;
     }
     if !unapply.dotfiles.is_empty() {
         files::execute_unapply(config, &dotfile_plan, &dotfile_opts)?;

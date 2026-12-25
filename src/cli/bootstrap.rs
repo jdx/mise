@@ -1372,6 +1372,7 @@ impl Bootstrap {
                 dry_run_config_files = Some(config_files);
             } else {
                 config = checked(Config::reset().await?)?;
+                system::edits::forget_undeclared_keys(&config)?;
                 hooks = system::hooks_from_config(&config);
             }
             // after the reload, so a configuration entry that deselects a group

@@ -33,7 +33,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 
 mod prune;
 
-pub use prune::{OwnedKey, Pruned, owned_keys, prune, retired};
+pub use prune::{OwnedKey, Pruned, compare, owned_keys, prune, retired};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, strum::EnumIter)]
 pub enum Format {

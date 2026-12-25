@@ -182,15 +182,24 @@ as `differs (no longer in the source: plugins."old@market".enabled)`, and
   changed, apply leaves it, says so once, and no longer counts it as mise's.
 - A key that another merge entry for the same file sets stays. When you apply
   only some entries and another one for the file is a template, the removal
-  waits for an apply that includes both.
+  waits for an apply that includes both. `status` and `diff` with a target
+  argument show the same.
+- In YAML, a key that is not text (such as `80:`), a mapping with a tag, and a
+  list with a tag inside it stay with the same message, because mise cannot
+  tell whether the application changed them.
 - An array is one value, so a removed item is an ordinary change to the array.
 - Every key in the source counts as mise's, including one the file already had.
   When you [switch from a symlink](#switch-from-symlink-to-merge), trim the
   source down to the keys you own before you add `prune`.
 - `prune` needs `merge = true`. With `merge = "missing"` the application may have
-  chosen the value, so mise ignores the entry with a warning.
+  chosen the value, so mise ignores an entry that has both, with a warning.
 - Deleting the whole entry removes nothing. To retire all of its keys, empty the
   source file and apply, then delete the entry.
+- An entry is its target, its id, and the config file that declares it. When you
+  move one to another config file, apply once before you delete a key from its
+  source. The next `mise dot apply` or `mise bootstrap` that loads the config
+  file drops the record of a deleted entry. If you add the entry back before
+  then, it still owns its old keys.
 
 ### Switch from symlink to merge
 

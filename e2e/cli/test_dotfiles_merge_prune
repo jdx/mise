@@ -175,6 +175,103 @@ app = 1
 keep = 1"
 assert_succeed "mise dotfiles status --missing"
 
+# --- status, diff and apply of one entry agree, and none runs the template of
+# another entry
+rm -f ~/app/config.toml ~/ran
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "src/codex.toml", merge = true, prune = true }
+"~/app/config.toml/host" = { source = "src/host.toml", merge = true, template = "tera" }
+TOML
+cat <<'TOML' >src/host.toml
+host = "{{ exec(command='echo ran >>~/ran; echo h') }}"
+TOML
+printf 'k = 1\nj = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+: >src/codex.toml
+rm ~/ran
+assert_not_contains "mise dotfiles status '~/app/config.toml/shared'" "no longer in the source"
+assert "mise dotfiles diff '~/app/config.toml/shared'" ""
+assert_fail "test -e ~/ran"
+# a key that changed is given up at once, although nothing can be removed yet,
+# so it stays when the application goes back to the old value
+sed -i.bak 's/^k = 1/k = 2/' ~/app/config.toml
+output=$(mise dotfiles apply --yes '~/app/config.toml/shared' 2>&1)
+assert_contains "echo '$output'" "k left the source"
+assert_contains "echo '$output'" "j left the source"
+assert_fail "test -e ~/ran"
+sed -i.bak 's/^k = 2/k = 1/' ~/app/config.toml
+assert_contains "mise dotfiles status" "no longer in the source: j"
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" 'k = 1
+host = "h"'
+
+# --- an entry that is deleted takes its record with it on the next apply
+rm ~/app/config.toml
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/config.toml/shared" = { source = "src/codex.toml", merge = true, prune = true }
+TOML
+cp mise.toml with.toml
+printf 'k = 1\n' >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+# an apply in another project does not know the entry, and leaves its record
+mkdir -p ~/other
+echo '[dotfiles]' >~/other/mise.toml
+assert_succeed "cd ~/other && mise dotfiles apply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
+# nor does the same target and id there own what this project's entry wrote
+mkdir ~/other/src
+: >~/other/src/codex.toml
+cp mise.toml ~/other/mise.toml
+assert_not_contains "cd ~/other && mise dotfiles status" "no longer in the source"
+assert_succeed "cd ~/other && mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "k = 1"
+assert_succeed "mise dotfiles apply --yes"
+echo '[dotfiles]' >mise.toml
+assert_succeed "mise dotfiles apply --yes --dry-run"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
+assert_succeed "mise dotfiles apply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+cp with.toml mise.toml
+: >src/codex.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "k = 1"
+
+# --- bootstrap unapply releases the keys, also when it has nothing to remove
+echo '[dotfiles]' >mise.toml
+cp with.toml mise.work.toml
+printf 'k = 1\n' >src/codex.toml
+assert_succeed "mise -E work dotfiles apply --yes"
+assert_contains "mise bootstrap unapply work --dry-run 2>&1" "nothing to remove"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "1"
+assert_contains "mise bootstrap unapply work --yes 2>&1" "nothing to remove"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+rm mise.work.toml
+cp with.toml mise.toml
+
+# --- a record that can be neither replaced nor removed is an error, since it
+# would let a later apply remove what the application wrote (root ignores modes)
+if [[ "$(id -u)" != 0 ]]; then
+  assert_succeed "mise dotfiles apply --yes"
+  chmod 555 "$MISE_STATE_DIR/dotfiles/merges"
+  assert_fail "mise dotfiles unapply --yes" "failed to remove merge record"
+  printf 'k = 2\n' >src/codex.toml
+  assert_fail "mise dotfiles apply --yes" "failed to remove merge record"
+  chmod 755 "$MISE_STATE_DIR/dotfiles/merges"
+  assert_succeed "mise dotfiles unapply --yes"
+  assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+fi
+
+# --- like format, prune needs a merge, whatever its value
+echo whole >src/whole
+# schema: invalid
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/app/whole" = { source = "src/whole", mode = "copy", prune = false }
+TOML
+assert_contains "mise dotfiles status 2>&1" "prune is only valid with merge = true"
+
 # --- prune does not fit an entry that leaves values to the application
 # schema: invalid
 cat <<'TOML' >mise.toml

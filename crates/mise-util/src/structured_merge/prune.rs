@@ -24,6 +24,8 @@ pub struct OwnedKey {
     /// one segment per table; an INI key is `[section, key]`, with an empty
     /// section for the keys before the first header
     pub path: Vec<String>,
+    /// empty when the value cannot be told apart from a similar one, so it
+    /// never counts as unchanged
     pub digest: String,
 }
 
@@ -58,6 +60,9 @@ type Tree = IndexMap<String, Node>;
 /// What an empty table counts as when a source declares one.
 const EMPTY_TABLE: &str = "{}";
 
+/// Starts the text of a leaf that does not say everything about its value.
+const UNSURE: char = '\0';
+
 /// Every key `source` sets, tables descended into. An empty table is a key of
 /// its own.
 pub fn owned_keys(format: Format, source: &str) -> Result<Vec<OwnedKey>> {
@@ -76,6 +81,24 @@ pub fn retired(format: Format, recorded: &[OwnedKey], sources: &[&str]) -> Resul
         .collect())
 }
 
+/// The [`retired`] keys `target` still has: those that hold the recorded value,
+/// and those that hold another one, or one that cannot be compared.
+pub fn compare(
+    format: Format,
+    target: &str,
+    recorded: &[OwnedKey],
+    sources: &[&str],
+) -> Result<(Vec<OwnedKey>, Vec<OwnedKey>)> {
+    let target = tree(format, target, "target")?;
+    Ok(retired(format, recorded, sources)?
+        .into_iter()
+        .filter(|key| lookup(&target, &key.path).is_some())
+        .partition(|key| {
+            !key.digest.is_empty()
+                && lookup(&target, &key.path).is_some_and(|node| digest(node) == key.digest)
+        }))
+}
+
 /// Remove from `target` the `recorded` keys none of the `sources` sets any
 /// more, where they still hold the recorded value.
 pub fn prune(
@@ -84,31 +107,18 @@ pub fn prune(
     recorded: &[OwnedKey],
     sources: &[&str],
 ) -> Result<Pruned> {
+    let (held, changed) = compare(format, target, recorded, sources)?;
     let mut out = Pruned {
         text: target.to_string(),
-        ..Default::default()
+        removed: held.iter().map(OwnedKey::display).collect(),
+        changed: changed.iter().map(OwnedKey::display).collect(),
     };
+    if held.is_empty() {
+        return Ok(out);
+    }
     let kept = kept_keys(format, sources)?;
-    let retired = retired(format, recorded, sources)?;
-    if retired.is_empty() {
-        return Ok(out);
-    }
+    let removed: Vec<_> = held.into_iter().map(|key| key.path).collect();
     let mut left = tree(format, target, "target")?;
-    let mut removed = vec![];
-    for key in retired {
-        let Some(node) = lookup(&left, &key.path) else {
-            continue;
-        };
-        if digest(node) == key.digest {
-            out.removed.push(key.display());
-            removed.push(key.path);
-        } else {
-            out.changed.push(key.display());
-        }
-    }
-    if removed.is_empty() {
-        return Ok(out);
-    }
     for path in &removed {
         take(&mut left, path);
     }
@@ -199,6 +209,7 @@ fn collect_keys(tree: &Tree, prefix: &mut Vec<String>, keys: &mut Vec<OwnedKey>)
 
 fn digest(node: &Node) -> String {
     match node {
+        Node::Leaf(value) if value.starts_with(UNSURE) => String::new(),
         Node::Leaf(value) => digest_text(value),
         Node::Table(table) if table.is_empty() => digest_text(EMPTY_TABLE),
         // no recorded key is a table with keys in it
@@ -292,10 +303,16 @@ fn tree(format: Format, text: &str, what: &str) -> Result<Tree> {
         Doc::YamlValues(map) => {
             let mut tree = yaml_tree(&map)?;
             // parsed values drop tags, so `!secret a` would equal `a`
-            if yaml_features(text) == (true, false)
-                && let Doc::YamlTree(Some(doc)) = parse(format, text, what, false)?
-            {
-                add_yaml_tags(&mut tree, &doc.root);
+            match yaml_features(text) {
+                (true, true) => bail!(
+                    "the YAML {what} uses both tags and anchors or aliases; expand the aliases"
+                ),
+                (true, false) => {
+                    if let Doc::YamlTree(Some(doc)) = parse(format, text, what, false)? {
+                        add_yaml_tags(&mut tree, &doc.root);
+                    }
+                }
+                _ => {}
             }
             tree
         }
@@ -348,10 +365,14 @@ fn canonical_toml(value: &toml::Value) -> String {
 fn yaml_tree(map: &yaml::Mapping) -> Result<Tree> {
     let mut tree = Tree::new();
     for (key, value) in map {
-        let node = match value {
+        let mut node = match value {
             yaml::Value::Mapping(map) => Node::Table(yaml_tree(map)?),
             _ => Node::Leaf(canonical_yaml(value)),
         };
+        // a path does not tell `1` from `"1"`
+        if !matches!(key, yaml::Value::String(_)) {
+            mark_unsure(&mut node, "key");
+        }
         let name = yaml_key(key);
         if tree.insert(name.clone(), node).is_some() {
             bail!("the YAML mapping has keys that differ only in type: {name}");
@@ -381,23 +402,48 @@ fn canonical_yaml(value: &yaml::Value) -> String {
     }
 }
 
-/// Add the tags in each value's text to its leaf.
+/// Mark every value in `node` as one that cannot be compared, because of
+/// `why`, which still counts when two trees are.
+fn mark_unsure(node: &mut Node, why: &str) {
+    match node {
+        Node::Table(table) if !table.is_empty() => {
+            table.values_mut().for_each(|node| mark_unsure(node, why));
+        }
+        Node::Table(_) => *node = Node::Leaf(format!("{UNSURE}{EMPTY_TABLE} {why}")),
+        Node::Leaf(value) => *value = format!("{UNSURE}{value} {why}"),
+    }
+}
+
+/// Add the tag of each scalar to its leaf. A tag on a mapping, or on
+/// something inside a sequence, leaves the value unsure instead.
 fn add_yaml_tags(tree: &mut Tree, map: &yaml_edit::Mapping) {
-    for (key, value) in map.iter() {
-        let Some(node) = yaml_node_name(&key).and_then(|name| tree.get_mut(&name)) else {
+    let mut nodes: IndexMap<String, yaml_edit::YamlNode> = map
+        .iter()
+        .filter_map(|(key, value)| Some((yaml_node_name(&key)?, value)))
+        .collect();
+    for (name, node) in tree {
+        let Some(value) = nodes.swap_remove(name) else {
+            mark_unsure(node, "tag");
             continue;
         };
-        match (node, value.as_mapping()) {
-            (Node::Table(table), Some(map)) => add_yaml_tags(table, map),
-            (Node::Leaf(leaf), _) => {
-                for (kind, tag) in yaml_edit::lex(&value.to_string()) {
-                    if kind == yaml_edit::SyntaxKind::TAG {
-                        leaf.push(' ');
-                        leaf.push_str(tag);
-                    }
-                }
+        if let (Node::Table(table), yaml_edit::YamlNode::Mapping(map)) = (&mut *node, &value) {
+            add_yaml_tags(table, map);
+            continue;
+        }
+        let text = value.to_string();
+        let tags: Vec<_> = yaml_edit::lex(&text)
+            .into_iter()
+            .filter(|(kind, _)| *kind == yaml_edit::SyntaxKind::TAG)
+            .map(|(_, tag)| tag)
+            .collect();
+        match node {
+            _ if tags.is_empty() => {}
+            // text is quoted, so only a list starts this way
+            Node::Leaf(leaf) if !leaf.starts_with('[') => {
+                leaf.push(' ');
+                leaf.push_str(&tags.join(" "));
             }
-            _ => {}
+            _ => mark_unsure(node, &tags.join(" ")),
         }
     }
 }
@@ -781,6 +827,21 @@ mod tests {
         assert_eq!(pruned.changed, ["k"]);
         let pruned = prune(Format::Yaml, "k: !secret a\nz: 1\n", &recorded, &[]).unwrap();
         assert_eq!(pruned.text, "z: 1\n");
+        // where a tag is inside a list, or that a mapping has one, is not
+        // compared, so these stay
+        for (source, target) in [
+            ("k: [!secret a, a]\n", "k: [a, !secret a]\n"),
+            ("k: [!secret a]\n", "k: [!secret a]\n"),
+            ("k: {a: 1}\n", "k: !set {a: 1}\n"),
+            ("k: !set {a: 1}\n", "k: {a: 1}\n"),
+            ("k:\n  a: 1\n", "k: !set\n  a: 1\n"),
+        ] {
+            let recorded = owned_keys(Format::Yaml, source).unwrap();
+            let pruned = prune(Format::Yaml, target, &recorded, &[]).unwrap();
+            assert_eq!(pruned.removed, [""; 0], "{source} {target}");
+            assert_eq!(pruned.changed.len(), 1, "{source} {target}");
+            assert_eq!(pruned.text, target);
+        }
         // the alias keeps its value when the anchor it named goes
         let recorded = owned_keys(Format::Yaml, "base: {x: 1}\n").unwrap();
         let pruned = prune(Format::Yaml, "base: &b {x: 1}\nkid: *b\n", &recorded, &[]).unwrap();
@@ -792,6 +853,25 @@ mod tests {
         let text = "base: &b {x: 1, y: 2}\nkid: *b\n";
         let err = prune(Format::Yaml, text, &recorded, &[]).unwrap_err();
         assert!(err.to_string().contains("edit this file by hand"), "{err}");
+    }
+
+    #[test]
+    fn a_yaml_key_that_is_not_text_stays() {
+        for (source, target) in [
+            ("1: old\n", "\"1\": old\n"),
+            ("\"1\": old\n", "1: old\n"),
+            ("1: old\n", "1: old\n"),
+            ("true: {a: {}}\n", "\"true\": {a: {}}\n"),
+        ] {
+            let recorded = owned_keys(Format::Yaml, source).unwrap();
+            let pruned = prune(Format::Yaml, target, &recorded, &[]).unwrap();
+            assert_eq!(pruned.text, target, "{source}");
+            assert_eq!(pruned.changed.len(), 1, "{source}");
+        }
+        // one elsewhere in the file does not get in the way
+        let recorded = owned_keys(Format::Yaml, "k: 1\n").unwrap();
+        let pruned = prune(Format::Yaml, "80: web\nk: 1\n", &recorded, &[]).unwrap();
+        assert_eq!(pruned.text, "80: web\n");
     }
 
     #[test]

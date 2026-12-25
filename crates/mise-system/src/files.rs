@@ -1896,11 +1896,10 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
         record_invalid(target, config, "format is only valid with merge", local);
         return None;
     }
-    if value.as_table().is_some_and(|t| {
-        t.get("prune").and_then(toml::Value::as_bool) != Some(false)
-            && t.contains_key("prune")
-            && !is_edit_merge(t)
-    }) {
+    if value
+        .as_table()
+        .is_some_and(|t| t.contains_key("prune") && !is_edit_merge(t))
+    {
         record_invalid(
             target,
             config,

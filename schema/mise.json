@@ -8657,9 +8657,7 @@
                 "anyOf": [
                   {
                     "properties": {
-                      "prune": {
-                        "const": false
-                      }
+                      "prune": false
                     }
                   },
                   {
@@ -9442,9 +9440,7 @@
                       "anyOf": [
                         {
                           "properties": {
-                            "prune": {
-                              "const": false
-                            }
+                            "prune": false
                           }
                         },
                         {

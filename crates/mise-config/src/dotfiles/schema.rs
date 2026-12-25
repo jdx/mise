@@ -314,7 +314,7 @@ fn rule_10() -> Value {
 fn rule_15() -> Value {
     json!({
         "anyOf": [
-            {"properties": {"prune": {"const": false}}},
+            {"properties": {"prune": false}},
             {"properties": {"merge": {"const": true}}, "required": ["merge"]}
         ]
     })
