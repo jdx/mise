@@ -5950,12 +5950,14 @@ pub fn split_by_tools(
             waits[i] = true;
         }
     }
-    let writers = Writers::new(&files);
+    let writers = (!edits.is_empty() && waits.contains(&true)).then(|| Writers::new(&files));
     let mut edit_waits = edits
         .iter()
         .map(|edit| {
             edit.requires_tools
-                || (0..files.len()).any(|i| waits[i] && writers.writes(i, &edit.path))
+                || writers
+                    .as_ref()
+                    .is_some_and(|writers| writers.any_writes(|i| waits[i], &edit.path))
         })
         .collect::<Vec<_>>();
     // the edits of one file depend on each other: defaults are merged last, the
@@ -5993,96 +5995,126 @@ pub fn split_by_tools(
 }
 
 /// Tells which entries write a path, however it is spelled.
-struct Writers<'a> {
-    files: &'a [FileRequest],
-    /// what each directory entry deploys, or `None` for one whose source is
-    /// not there yet
-    walks: Vec<std::cell::OnceCell<Option<Vec<PathBuf>>>>,
+struct Writers {
+    written: Vec<Written>,
 }
 
-impl<'a> Writers<'a> {
-    fn new(files: &'a [FileRequest]) -> Self {
-        Self {
-            files,
-            walks: files.iter().map(|_| Default::default()).collect(),
+/// Something that applying `entry` writes.
+struct Written {
+    entry: usize,
+    place: Place,
+    /// anything beneath the path as well: what a missing source will hold is
+    /// not known, and neither is what a linked directory shows
+    tree: bool,
+    /// the entries that `entry` gets it from, and itself
+    chain: Vec<usize>,
+}
+
+impl Writers {
+    /// Starts from what each entry deploys now. What lands in the source of a
+    /// directory entry is then deployed by that one too. An entry does not get
+    /// back what it wrote itself: one that deploys into its own source would do
+    /// so without end.
+    fn new(files: &[FileRequest]) -> Self {
+        let mut written = vec![];
+        let mut sources = vec![];
+        for (entry, req) in files.iter().enumerate() {
+            if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
+                continue;
+            }
+            let mut add = |path: PathBuf, tree| {
+                written.push(Written {
+                    entry,
+                    place: Place::new(path),
+                    tree,
+                    chain: vec![entry],
+                });
+            };
+            match walks_source_dir(req).then(|| walk_source_files(req)) {
+                Some(Ok(walk)) => {
+                    add(req.target.clone(), false);
+                    for (_, target) in walk {
+                        add(target, false);
+                    }
+                    sources.push((entry, Place::new(req.source.clone())));
+                }
+                _ => add(req.target.clone(), true),
+            }
         }
+        // the chains by which an entry already got a path
+        let mut seen: HashMap<(usize, PathBuf, bool), Vec<Vec<usize>>> = HashMap::new();
+        let mut next = 0;
+        while next < written.len() {
+            let mut added = vec![];
+            let from = &written[next];
+            for (entry, source) in &sources {
+                let req = &files[*entry];
+                if files[from.entry].mode == FileMode::Absent || from.chain.contains(entry) {
+                    continue;
+                }
+                let path = match from.place.beneath(source) {
+                    Some(rel) if rel.as_os_str().is_empty() => req.target.clone(),
+                    Some(rel) => req.target.join(target_rel(req, &rel)),
+                    None if from.tree && source.beneath(&from.place).is_some() => {
+                        req.target.clone()
+                    }
+                    None => continue,
+                };
+                let chains = seen.entry((*entry, path.clone(), from.tree)).or_default();
+                // a shorter chain leads everywhere that a longer one does
+                if chains
+                    .iter()
+                    .any(|chain| chain.iter().all(|entry| from.chain.contains(entry)))
+                {
+                    continue;
+                }
+                chains.push(from.chain.clone());
+                added.push(Written {
+                    entry: *entry,
+                    place: Place::new(path),
+                    tree: from.tree,
+                    chain: from.chain.iter().copied().chain([*entry]).collect(),
+                });
+            }
+            written.extend(added);
+            next += 1;
+        }
+        Self { written }
     }
 
-    /// Whether applying entry `index` writes `path`. A source that is not there
-    /// yet, as an earlier entry may create it, counts as a directory that holds
-    /// it, and so does one that another entry adds the file to.
-    fn writes(&self, index: usize, path: &Path) -> bool {
-        self.asked(index, path, &mut vec![], &mut HashSet::new())
-    }
-
-    /// [`Self::writes`], where `chain` holds the entries this question comes
-    /// from. An entry is not in it twice: one that deploys into a directory
-    /// above its own source would lead to an ever longer path. `seen` holds what
-    /// was already asked.
-    fn asked(
-        &self,
-        index: usize,
-        path: &Path,
-        chain: &mut Vec<usize>,
-        seen: &mut HashSet<(usize, PathBuf)>,
-    ) -> bool {
-        let req = &self.files[index];
-        if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
-            return false;
-        }
-        if crate::edits::same_target(path, &req.target) {
-            return true;
-        }
-        let rel = beneath(path, &req.target);
-        if !walks_source_dir(req) {
-            return rel.is_some();
-        }
-        let walk = self.walks[index].get_or_init(|| {
-            let files = walk_source_files(req).ok()?;
-            Some(files.into_iter().map(|(_, target)| target).collect())
-        });
-        let Some(targets) = walk else {
-            return rel.is_some();
-        };
-        if targets.iter().any(|target| {
-            target.file_name() == path.file_name() && crate::edits::same_target(path, target)
-        }) {
-            return true;
-        }
-        let Some(rel) = rel else {
-            return false;
-        };
-        let rel = crate::dotfile_groups::source_rel_for(&req.source, &rel, req.dot_prefix);
-        let source = lexical_normalize(&req.source.join(rel));
-        chain.push(index);
-        let written = (0..self.files.len()).any(|other| {
-            self.files[other].mode != FileMode::Absent
-                && !chain.contains(&other)
-                && seen.insert((other, source.clone()))
-                && self.asked(other, &source, chain, seen)
-        });
-        chain.pop();
-        written
+    /// Whether applying one of the entries that `picked` accepts writes `path`.
+    fn any_writes(&self, picked: impl Fn(usize) -> bool, path: &Path) -> bool {
+        let place = Place::new(path.to_path_buf());
+        self.written.iter().any(|written| {
+            picked(written.entry)
+                && (crate::edits::same_target(path, &written.place.path)
+                    || written.tree && place.beneath(&written.place).is_some())
+        })
     }
 }
 
-/// `path` relative to `dir`, when it lies beneath it as written or once the
-/// links in both are followed.
-fn beneath(path: &Path, dir: &Path) -> Option<PathBuf> {
-    let resolved = |path: &Path| {
-        let (existing, tail) = crate::edits::split_existing(path);
+/// A path as written, and with the links in it followed.
+struct Place {
+    path: PathBuf,
+    resolved: PathBuf,
+}
+
+impl Place {
+    fn new(path: PathBuf) -> Self {
+        let (existing, tail) = crate::edits::split_existing(&path);
         let mut resolved = existing.canonicalize().unwrap_or(existing);
         resolved.extend(tail);
-        resolved
-    };
-    path.strip_prefix(dir)
-        .map(Path::to_path_buf)
-        .or_else(|_| {
-            resolved(path)
-                .strip_prefix(resolved(dir))
-                .map(Path::to_path_buf)
-        })
-        .ok()
+        Self { path, resolved }
+    }
+
+    /// This path relative to `dir`, when it lies beneath it either way.
+    fn beneath(&self, dir: &Place) -> Option<PathBuf> {
+        self.path
+            .strip_prefix(&dir.path)
+            .or_else(|_| self.resolved.strip_prefix(&dir.resolved))
+            .map(Path::to_path_buf)
+            .ok()
+    }
 }
 
 /// Whether a permissions-only entry leaves its owner able to write.
@@ -10245,22 +10277,30 @@ variants = [{{ {field} = "linux" }}]"#
     }
 
     #[test]
-    fn a_tree_deployed_above_its_own_source_is_searched_once() -> Result<()> {
+    fn trees_deployed_above_their_own_sources_are_followed_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let home = dir.path();
-        let source = home.join("dotfiles");
-        std::fs::create_dir(&source)?;
-        std::fs::write(source.join("rc"), "x")?;
-        let tree = FileRequest {
-            mode: FileMode::Copy,
-            requires_tools: true,
-            source,
-            ..dependent(&home.to_string_lossy(), None, &[])
-        };
-        let files = [tree];
+        // as groups that all deploy into the home directory do
+        let files = (0..12)
+            .map(|i| {
+                let source = home.join(format!("dotfiles/{i}"));
+                std::fs::create_dir_all(source.join("dotfiles"))?;
+                std::fs::write(source.join(format!("rc{i}")), "x")?;
+                Ok(link_req(&source, home, FileMode::Copy))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let writers = Writers::new(&files);
-        assert!(writers.writes(0, &home.join("rc")));
-        assert!(!writers.writes(0, &home.join("notes")));
+        assert!(writers.any_writes(|i| i == 3, &home.join("rc3")));
+        assert!(!writers.any_writes(|i| i == 3, &home.join("rc4")));
+        assert!(!writers.any_writes(|_| true, &home.join("notes")));
+        // one whose source is missing can write into all of the others
+        let mut files = files;
+        std::fs::remove_dir_all(home.join("dotfiles/0"))?;
+        assert!(Writers::new(&files).any_writes(|i| i == 3, &home.join("notes")));
+        // and one into its own source does not go on forever
+        files.truncate(1);
+        files[0] = link_req(home, &home.join("backup"), FileMode::Copy);
+        assert!(!Writers::new(&files).any_writes(|_| true, &home.join("notes")));
         Ok(())
     }
 
@@ -10403,6 +10443,10 @@ variants = [{{ {field} = "linux" }}]"#
         assert!(!waits(&file, "real/other", FileMode::Content));
         assert!(waits(&home, "real/conf", FileMode::Copy));
         assert!(!waits(&home, "real/other", FileMode::Copy));
+        // a link with another name
+        std::fs::write(home.join("real/conf"), "")?;
+        std::os::unix::fs::symlink(home.join("real/conf"), home.join("alias"))?;
+        assert!(waits(&home, "alias", FileMode::Copy));
         Ok(())
     }
 
