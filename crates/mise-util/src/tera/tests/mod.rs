@@ -5,6 +5,7 @@ use pretty_assertions::assert_str_eq;
 mod basics;
 mod compatibility;
 mod functions;
+mod includes;
 mod targets;
 
 struct SettingsGuard {

@@ -15,32 +15,65 @@ use serde::{Deserialize, Deserializer};
 /// A skill directory, in a GitHub, GitHub Enterprise or other git repository, in an npm package the project has installed, or elsewhere on this machine.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+// Each branch says it is open: tombi's strict mode reads a branch as a table of its own and
+// reports every key the branch does not name.
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
-    "if" = {"properties": {"source": {"type": "string", "pattern": "^(path|node_modules):"}}, "required": ["source"]},
-    "then" = {"properties": {
-        "ref": false,
-        "version": false,
-        "exclude": {"type": "array", "maxItems": 0},
-        "patches": {"type": "array", "maxItems": 0}
-    }},
+    "if" = {
+        "properties": {"source": {"type": "string", "pattern": "^(path|node_modules):"}},
+        "required": ["source"],
+        "additionalProperties": true
+    },
+    "then" = {
+        "properties": {
+            "ref": false,
+            "version": false,
+            "exclude": {"type": "array", "maxItems": 0},
+            "patches": {"type": "array", "maxItems": 0}
+        },
+        "additionalProperties": true
+    },
     "dependentSchemas" = {
         // a `path:` source is the skill's directory itself
-        "path": {"properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}}},
+        "path": {
+            "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+            "additionalProperties": true
+        },
         "frontmatter": {"anyOf": [
-            {"properties": {"frontmatter": {"type": "object", "maxProperties": 0}}},
-            {"properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}}}
+            {
+                "properties": {"frontmatter": {"type": "object", "maxProperties": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+                "additionalProperties": true
+            }
         ]},
         "frontmatter_remove": {"anyOf": [
-            {"properties": {"frontmatter_remove": {"type": "array", "maxItems": 0}}},
-            {"properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}}}
+            {
+                "properties": {"frontmatter_remove": {"type": "array", "maxItems": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+                "additionalProperties": true
+            }
         ]},
         "patches": {"anyOf": [
-            {"properties": {"patches": {"type": "array", "maxItems": 0}}},
-            {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+            {
+                "properties": {"patches": {"type": "array", "maxItems": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}},
+                "additionalProperties": true
+            }
         ]},
         // releases are GitHub's, so a `git::` source takes no `version`
-        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
+        "version": {
+            "properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}},
+            "additionalProperties": true
+        }
     }
 ))]
 pub struct SkillDecl {

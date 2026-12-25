@@ -141,6 +141,23 @@ source had, repoints shared paths, and leaves unmanaged files alone.
 A directory `copy` is additive. It keeps target files whose sources you
 deleted or excluded, so remove those leftover copies yourself.
 
+A symlink inside the source of a directory `copy` is recreated at the target
+with the same link text, like `cp -P`, whether it leads to a file, to a
+directory, or to nothing yet. With [`dot_prefix`](/dotfiles/groups.html), the
+names the link goes through are translated too. A relative link that leads out
+of the source directory to a file, itself or through another link, is copied as
+that file instead, because the same text would lead somewhere else from the
+target. On Windows, mise recreates
+links only with
+[`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
+on: without it, a link to a file is copied as that file, and any other link is
+an error.
+
+When mise made such a link and an entry now places a file beneath it, apply
+replaces the link with a directory first, so the file does not land where the
+link leads. A directory link you made yourself stays,
+and files are written through it.
+
 ::: warning Copies do not flow back
 Applying a `copy` entry overwrites changes made directly to the target. Save
 them to the source first with `mise dot add`; see
@@ -192,6 +209,11 @@ the change back to its source:
 $EDITOR ~/.config/starship.toml
 mise dot add ~/.config/starship.toml
 ```
+
+When the source of a file in a directory `copy` is a symlink, `mise dot add`
+does not replace the link: it has nothing to capture while the target matches,
+and stops if you changed the target. Edit what the link leads to instead, or
+pass `--force` to replace the link with the changed file.
 
 `mise dot add` refuses to capture a `template` target, because the rendered file
 would replace the template code in the source, and any `exec()` output with it;
@@ -384,6 +406,57 @@ trusted config.
 The experimental [`mise oci build`](/dev-tools/mise-oci.html#bootstrap-and-dotfiles-in-oci-images)
 renders templates with a restricted context; see that page for what it
 rejects.
+
+### Share template parts between files {#template-includes}
+
+A dotfile template can include another file, which is rendered in its place with
+the same variables and functions. Here two targets share one block:
+
+```toml
+[dotfiles]
+"~/.claude/CLAUDE.md" = { source = "claude.tera", mode = "template" }
+"~/.codex/AGENTS.md" = { source = "codex.tera", mode = "template" }
+
+[vars]
+who = "Ada"
+```
+
+`claude.tera` has its own heading, then the shared part:
+
+<div v-pre>
+
+```jinja
+# Claude Code
+{% include "shared.tera" %}
+```
+
+</div>
+
+`shared.tera` is itself a template:
+
+<div v-pre>
+
+```jinja
+Rules for {{ vars.who }}.
+{% if os() == "macos" %}Install packages with brew.{% endif %}
+```
+
+</div>
+
+A relative path starts from the directory of the config file that declares the
+entry, as for [`read_file()`](/templates.html#exec), in an included file too.
+The name must be a literal string. An included file can include others, but not
+one that includes it. A missing file is an error.
+
+An included file can do whatever the template that includes it can, such as run
+commands with `exec()`. Include only files you trust.
+
+[Components](/templates.html#parameterized-snippets-with-components) that an
+included file defines can be called from the template that includes it.
+
+`include` also works in [blocks and merge sources](/dotfiles/edits.html) with
+`template = "tera"`. It does not work in the values of `mise.toml`, and
+[safe mode](/security.html#safe-mode) refuses it.
 
 ### Remove the target when a template renders empty {#remove-empty}
 
@@ -992,12 +1065,15 @@ are ignored, and `mise dot status` accepts either links or fallback copies):
   copy in [backups](#backups)). Refresh one entry with
   `mise dot apply --force <target>`, use `mode = "copy"` to always overwrite, or
   enable `dotfiles.windows_symlinks`.
+- A directory `copy` copies the file a symlink in its source leads to, and fails
+  on a link that does not lead to a file.
 
 To require real file links for both `symlink` and `symlink-each`, set
 [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
 to `true` (requires Developer Mode or an elevated shell):
 
 - Files that cannot be linked fail `apply` instead of falling back to copies.
+- A directory `copy` recreates the symlinks in its source, as on other systems.
 - Replacing earlier fallback copies with links requires `--force`.
 - Turning the setting off later affects only new files: existing links stay
   links, and `mise dot unapply` on a `symlink-each` entry containing links

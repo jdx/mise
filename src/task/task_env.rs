@@ -452,8 +452,8 @@ impl Task {
         // whose command wrappers stay ahead of the task's own directories.
         if !env_results.env_paths.is_empty() {
             let leading = ts
-                .flake
-                .iter()
+                .explicit_flake()
+                .into_iter()
                 .flat_map(|layer| layer.path())
                 .collect::<Vec<_>>();
             let mut path_env = PathEnv::from_child_path_with_leading(

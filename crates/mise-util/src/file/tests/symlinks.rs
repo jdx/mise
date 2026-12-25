@@ -1099,6 +1099,40 @@ fn test_restore_symlink_keeps_relative_targets_and_kind() {
 
 #[cfg(windows)]
 #[test]
+fn test_copy_dir_all_keeps_each_kind_of_windows_link() {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let from = root.path().join("from");
+    let to = root.path().join("to");
+    fs::create_dir_all(from.join("real")).unwrap();
+    fs::write(from.join("real/file"), "hi").unwrap();
+    // Windows keeps this text but does not resolve it
+    symlink_file("real/file", from.join("slash")).unwrap();
+    symlink_dir("missing", from.join("dangling")).unwrap();
+    junction::create(from.join("real"), from.join("junction")).unwrap();
+
+    copy_dir_all_preserve_symlinks(&from, &to).unwrap();
+
+    assert_eq!(fs::read_to_string(to.join("slash")).unwrap(), "hi");
+    let dangling = fs::symlink_metadata(to.join("dangling")).unwrap();
+    assert!(dangling.file_type().is_symlink_dir());
+    assert!(junction::get_target(to.join("dangling")).is_err());
+    assert_eq!(
+        fs::read_link(to.join("dangling")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(
+        junction::get_target(to.join("junction")).unwrap(),
+        from.join("real")
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn test_retype_symlink_follows_a_target_written_after_the_link() {
     use std::os::windows::fs::FileTypeExt;
 

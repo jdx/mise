@@ -445,19 +445,22 @@ pub fn build_layer_from_files(
     files: &[(String, Vec<u8>, u32)],
     owner: LayerOwner,
 ) -> Result<LayerBlob> {
-    build_layer_from_files_and_dirs(files, &[], owner)
+    build_layer_from_parts(files, &[], &[], owner)
 }
 
-/// Build a layer from in-memory file and directory entries.
-pub fn build_layer_from_files_and_dirs(
+/// Build a layer from in-memory file, directory and (path, text) symlink entries.
+pub fn build_layer_from_parts(
     files: &[(String, Vec<u8>, u32)],
     dirs: &[String],
+    links: &[(String, PathBuf)],
     owner: LayerOwner,
 ) -> Result<LayerBlob> {
     let mut sorted: Vec<&(String, Vec<u8>, u32)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut sorted_dirs: Vec<&String> = dirs.iter().collect();
     sorted_dirs.sort();
+    let mut sorted_links: Vec<&(String, PathBuf)> = links.iter().collect();
+    sorted_links.sort();
 
     let mut tar_bytes = Vec::new();
     {
@@ -491,6 +494,22 @@ pub fn build_layer_from_files_and_dirs(
             builder
                 .append_data(&mut header, path, contents.as_slice())
                 .wrap_err_with(|| format!("writing file entry {path}"))?;
+        }
+
+        for (path, text) in sorted_links {
+            for dir in parent_dirs(path) {
+                if emitted_dirs.insert(dir.clone()) {
+                    emit_dir(&mut builder, &dir, owner)?;
+                }
+            }
+            let mut header = Header::new_gnu(EntryType::Symlink);
+            header.set_mode(0o777);
+            apply_owner(&mut header, owner);
+            header.set_size(0);
+            header.set_mtime(0);
+            builder
+                .append_link(&mut header, path, text)
+                .wrap_err_with(|| format!("writing symlink entry {path}"))?;
         }
         builder.finish()?;
     }

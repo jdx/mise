@@ -310,6 +310,7 @@ fn check_exit_early_fast() -> bool {
     // record it so its watch_files hook still runs.
     if session_files_changed(watch_files::add_modified_file)
         || deps_sources_changed()
+        || flake_changed()
         || deps_reminder_due()
     {
         return force_full_run();
@@ -394,6 +395,7 @@ pub fn session_is_current() -> bool {
         && !have_mise_env_vars_been_modified()
         && !has_untrusted_config_warning_marker()
         && !session_files_changed(drop)
+        && !flake_changed()
 }
 
 /// Check if hook-env can exit early after config is loaded.
@@ -430,7 +432,7 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if deps_sources_changed() || deps_reminder_due() {
+    if deps_sources_changed() || flake_changed() || deps_reminder_due() {
         return false;
     }
     // The fast path already decided this run is necessary. Check it only after
@@ -512,6 +514,19 @@ fn deps_sources_changed() -> bool {
     changed
 }
 
+/// Whether the project's flake shell was prepared again, or a file it was made
+/// from changed. Compares file stamps only.
+fn flake_changed() -> bool {
+    let changed = PREV_SESSION
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.changed());
+    if changed {
+        trace!("flake shell changed");
+    }
+    changed
+}
+
 /// Whether it is time to repeat the stale deps warning, which takes a full run
 /// to check that a provider is still stale.
 fn deps_reminder_due() -> bool {
@@ -579,6 +594,12 @@ pub struct HookEnvSession {
     /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
     deps_sources: Option<DepsSources>,
+    /// What decides whether the flake shell in the environment still holds.
+    #[serde(default)]
+    pub flake: Option<crate::flake::Watch>,
+    /// Directories of the original PATH that the flake shell put in its own order.
+    #[serde(default, with = "session_paths")]
+    pub flake_moved: Vec<PathBuf>,
     /// When to repeat the stale deps warning, in milliseconds since the epoch.
     #[serde(default)]
     deps_reminder_at: Option<u128>,
@@ -894,6 +915,8 @@ pub async fn build_session(
             paths: deps_sources.paths.into_iter().collect(),
             patterns: deps_sources.patterns.into_iter().collect(),
         }),
+        flake: None,
+        flake_moved: vec![],
         loaded_configs,
         loaded_tools,
         config_paths,
@@ -1089,6 +1112,26 @@ pub(crate) fn clear_aliases(shell: &dyn Shell) -> String {
     output
 }
 
+/// Put the `moved` entries of `paths` back where `orig` has them: after the closest entry before
+/// them that is there. The others keep their order.
+pub fn restore_order(paths: &mut Vec<PathBuf>, orig: &[PathBuf], moved: &[PathBuf]) {
+    if moved.is_empty() {
+        return;
+    }
+    paths.retain(|path| !moved.contains(path));
+    for (i, path) in orig.iter().enumerate() {
+        if !moved.contains(path) || paths.contains(path) || file::is_mise_shims_dir(path) {
+            continue;
+        }
+        let at = orig[..i]
+            .iter()
+            .rev()
+            .find_map(|before| paths.iter().position(|path| path == before))
+            .map_or(0, |before| before + 1);
+        paths.insert(at, path.clone());
+    }
+}
+
 /// Compute PATH after deactivation, preserving user additions
 fn compute_deactivated_path() -> String {
     // Get current PATH (may include user additions since last hook-env)
@@ -1187,6 +1230,9 @@ fn compute_deactivated_path() -> String {
         }
     }
 
+    let pristine_paths: Vec<PathBuf> = env::split_paths(&pristine_path).collect();
+    restore_order(&mut final_paths, &pristine_paths, &PREV_SESSION.flake_moved);
+
     env::join_paths(final_paths.iter())
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or(pristine_path)
@@ -1278,6 +1324,25 @@ mod tests {
     use crate::env;
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_directory_the_flake_shell_moved_goes_back_to_its_place() {
+        use super::restore_order;
+        use std::path::PathBuf;
+
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let orig = paths(&["/system", "/shared", "/last", "/first"]);
+        let moved = paths(&["/shared"]);
+        // Once, as in a shell that deduplicates PATH, or twice. The user moved /first.
+        for current in [
+            paths(&["/shared", "/first", "/system", "/last"]),
+            paths(&["/shared", "/first", "/system", "/shared", "/last"]),
+        ] {
+            let mut current = current;
+            restore_order(&mut current, &orig, &moved);
+            assert_eq!(current, paths(&["/first", "/system", "/shared", "/last"]));
+        }
+    }
 
     #[test]
     fn without_added_entry_removes_only_the_copy_activation_added() {
@@ -1409,6 +1474,7 @@ mod tests {
             config_paths: [dir.join("bin")].into(),
             tera_files: vec![dir.join("file")],
             watch_files: vec![dir.join("watched")],
+            flake_moved: vec![dir.join("moved")],
             dir: Some(dir),
             ..Default::default()
         };
@@ -1417,6 +1483,7 @@ mod tests {
         assert_eq!(back.config_paths, session.config_paths);
         assert_eq!(back.tera_files, session.tera_files);
         assert_eq!(back.watch_files, session.watch_files);
+        assert_eq!(back.flake_moved, session.flake_moved);
         assert_eq!(back.dir, session.dir);
     }
 

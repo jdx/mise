@@ -92,12 +92,24 @@ impl DotfilesUnapply {
             })
             .cloned()
             .collect::<Vec<_>>();
+        // the edits of a group stay, but what its merges wrote stops being mise's
+        let group_merges = system::edits::merges_of_groups(&config, &self.group);
+        let released = if self.group.is_empty() {
+            system::edits::records_of_edits(&config, &edits)?
+        } else {
+            system::edits::records_of_groups(&config, &self.group)?
+        };
         let mut records = vec![];
         for group in &self.group {
             system::dotfile_groups::validate_group_name(group)?;
             match system::dotfile_groups::load_record(group) {
                 Some(record) => records.push(record),
-                None if files.iter().any(|req| req.group.as_ref() == Some(group)) => {}
+                None if files.iter().any(|req| req.group.as_ref() == Some(group))
+                    || group_merges
+                        .iter()
+                        .any(|req| req.group.as_ref() == Some(group))
+                    || !system::edits::records_of_groups(&config, std::slice::from_ref(group))?
+                        .is_empty() => {}
                 None => eyre::bail!(
                     "dotfile group {group:?} is not configured and has no recorded files"
                 ),
@@ -128,7 +140,12 @@ impl DotfilesUnapply {
                 self.targets.join(", ")
             );
         }
-        if files.is_empty() && edits.is_empty() && records.is_empty() {
+        if files.is_empty()
+            && edits.is_empty()
+            && group_merges.is_empty()
+            && released.is_empty()
+            && records.is_empty()
+        {
             super::warn_if_dotfiles_ignored(&config);
             info!("no dotfiles configured in [dotfiles]");
             return Ok(());
@@ -180,6 +197,10 @@ impl DotfilesUnapply {
         file_opts.yes = true;
         if !edits.is_empty() {
             system::edits::execute_unapply(&edit_plan, &edit_opts)?;
+        }
+        // merged keys stay in the file, and are no longer mise's
+        if !edits.is_empty() || !self.group.is_empty() {
+            system::edits::release_records(&released, self.dry_run)?;
         }
         if !files.is_empty() {
             system::files::execute_unapply(&config, &file_plan, &file_opts)?;
