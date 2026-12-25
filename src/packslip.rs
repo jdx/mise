@@ -23,7 +23,7 @@ use crate::backend::{Backend, MISE_BINS_DIR};
 use crate::cmd::CmdLineRunner;
 use crate::config::{Config, Settings};
 use crate::file;
-use crate::github;
+use crate::github::{self, ReleaseAssetLookup};
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
 use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
 use crate::tool_completions::Lookup;
@@ -224,15 +224,30 @@ impl Unreachable {
 /// installed: the signature, project identity, and digest checks all run
 /// afterwards over the bytes that arrive, so an asset that no longer matches
 /// what was signed is still refused.
-async fn retry_url(url: &str, reason: &Unreachable) -> Option<String> {
-    let api_url = github::release_asset_api_url(url, false).await?;
-    match reason {
+///
+/// When there is nothing to retry, the error says why. If GitHub was reached
+/// and its release does not carry the file, that is the reason, even where the
+/// browser URL failed with an error that would pass: the file is missing, and
+/// waiting does not bring it.
+async fn retry_url(url: &str, reason: Unreachable) -> Result<String> {
+    let api_url = match github::find_release_asset(url, false).await {
+        ReleaseAssetLookup::Found(api_url) => api_url,
+        ReleaseAssetLookup::Absent => {
+            let err = reason.into_error(url);
+            if crate::http::is_unavailable(&err) {
+                bail!("the GitHub release has no file at {url}");
+            }
+            return Err(err);
+        }
+        ReleaseAssetLookup::Unknown => return Err(reason.into_error(url)),
+    };
+    match &reason {
         Unreachable::Failed(err) => {
             debug!("{url} could not be fetched ({err}), retrying at {api_url}")
         }
         Unreachable::SignIn => debug!("{url} served a sign-in page, retrying at {api_url}"),
     }
-    Some(api_url)
+    Ok(api_url)
 }
 
 /// Whether GitHub served its sign-in page at a release URL rather than the file.
@@ -297,9 +312,7 @@ pub(crate) async fn download_file(
         Ok(_) => Unreachable::SignIn,
         Err(err) => Unreachable::Failed(err),
     };
-    let Some(api_url) = retry_url(url, &reason).await else {
-        return Err(reason.into_error(url));
-    };
+    let api_url = retry_url(url, reason).await?;
     HTTP.download_file_linked_with_options(
         &api_url,
         dest,
@@ -331,9 +344,7 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
         Ok(_) => Unreachable::SignIn,
         Err(err) => Unreachable::Failed(err),
     };
-    let Some(api_url) = retry_url(url, &reason).await else {
-        return Err(reason.into_error(url));
-    };
+    let api_url = retry_url(url, reason).await?;
     HTTP_FETCH
         .get_text_request(&api_url)
         .headers(&headers_for(&api_url)?)
@@ -494,6 +505,16 @@ async fn fetch_files_inner(
                     continue;
                 };
                 let dest = base.join("assets").join(name);
+                let expected = statement.digest_of(name);
+                // A run that stopped between downloading and checking leaves a
+                // file nothing has verified, so one that is already here is
+                // held to the signed digest too, and fetched again if it fails.
+                if dest.exists()
+                    && !packslip::digest_file(&dest)
+                        .is_ok_and(|(actual, _)| expected == Some(actual.as_str()))
+                {
+                    file::remove_all(&dest)?;
+                }
                 if !dest.exists() {
                     let Some(url) = &resource.url else {
                         warn!("{}: asset {name} has no download URL", tv.style());
@@ -504,9 +525,7 @@ async fn fetch_files_inner(
                     // The tool is installed by now and the asset is an extra:
                     // one that cannot be fetched is reported, not fatal. One
                     // that arrives with the wrong digest is another matter.
-                    let signed = statement
-                        .digest_of(name)
-                        .map(|sha256| format!("sha256:{sha256}"));
+                    let signed = expected.map(|sha256| format!("sha256:{sha256}"));
                     if let Err(err) =
                         download_file(url, &dest, signed.as_deref(), Some(pr), None).await
                     {
@@ -518,7 +537,6 @@ async fn fetch_files_inner(
                         continue;
                     }
                     let (actual, _) = packslip::digest_file(&dest)?;
-                    let expected = statement.digest_of(name);
                     if expected != Some(actual.as_str()) {
                         let _ = file::remove_all(&dest);
                         bail!(
@@ -2627,6 +2645,66 @@ mod tests {
             "expected a 404, got {err:#}"
         );
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_asset_the_release_does_not_carry_is_missing_not_unavailable() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(0);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://github.com".to_string() => server.url(),
+            "https://api.github.com".to_string() => format!("{}/api", server.url()),
+        });
+        Settings::reset(Some(settings));
+        for repo in ["listed", "down"] {
+            server
+                .mock(
+                    "GET",
+                    format!("/skill-owner/{repo}/releases/download/v1/guide.skill.tar.gz").as_str(),
+                )
+                .with_status(503)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+        }
+        server
+            .mock("GET", "/api/repos/skill-owner/listed/releases/tags/v1")
+            .with_body(
+                r#"{"tag_name":"v1","draft":false,"prerelease":false,"created_at":"2026-01-01T00:00:00Z","assets":[{"name":"tool.tar.gz","browser_download_url":"https://github.com/skill-owner/listed/releases/download/v1/tool.tar.gz","url":"https://api.github.com/repos/skill-owner/listed/releases/assets/1"}]}"#,
+            )
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/api/repos/skill-owner/down/releases/tags/v1")
+            .with_status(503)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = |repo: &str| {
+            let url = format!(
+                "https://github.com/skill-owner/{repo}/releases/download/v1/guide.skill.tar.gz"
+            );
+            let dest = dir.path().join(repo);
+            async move {
+                download_file(&url, &dest, None, None, None)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let missing = fetch("listed").await;
+        assert!(!crate::http::is_unavailable(&missing), "{missing:#}");
+        assert!(
+            missing.to_string().contains("has no file at"),
+            "{missing:#}"
+        );
+        let down = fetch("down").await;
+        assert!(crate::http::is_unavailable(&down), "{down:#}");
     }
 
     #[tokio::test]

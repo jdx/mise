@@ -2885,19 +2885,41 @@ fn replaced_asset_note(
 /// repository is most likely private, so mise-versions cannot hold the release
 /// and asking would only tell a public host the owner, repository, and tag.
 pub async fn release_asset_api_url(browser_url: &str, use_versions_host: bool) -> Option<String> {
-    let (repo, tag, asset_name) = release_asset_from_url(browser_url)?;
+    match find_release_asset(browser_url, use_versions_host).await {
+        ReleaseAssetLookup::Found(api_url) => Some(api_url),
+        ReleaseAssetLookup::Absent | ReleaseAssetLookup::Unknown => None,
+    }
+}
+
+/// What GitHub's release metadata says about the asset a browser-facing URL names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReleaseAssetLookup {
+    /// The API endpoint that serves the asset.
+    Found(String),
+    /// The release was read, and it carries no asset by that name.
+    Absent,
+    /// The URL is not a GitHub release download, or the release cannot be read.
+    Unknown,
+}
+
+/// [`release_asset_api_url`] for a caller that has to tell an asset the release
+/// does not carry from a release that could not be read.
+pub async fn find_release_asset(browser_url: &str, use_versions_host: bool) -> ReleaseAssetLookup {
+    let Some((repo, tag, asset_name)) = release_asset_from_url(browser_url) else {
+        return ReleaseAssetLookup::Unknown;
+    };
     let release = match get_release_with_versions_host(&repo, &tag, use_versions_host).await {
         Ok(release) => release,
         Err(err) => {
             debug!("failed to resolve GitHub release asset {repo}@{tag}/{asset_name}: {err:#}");
-            return None;
+            return ReleaseAssetLookup::Unknown;
         }
     };
     match release.assets.iter().find(|asset| asset.name == asset_name) {
-        Some(asset) => Some(asset.url.clone()),
+        Some(asset) => ReleaseAssetLookup::Found(asset.url.clone()),
         None => {
             debug!("GitHub release {repo}@{tag} did not include asset {asset_name}");
-            None
+            ReleaseAssetLookup::Absent
         }
     }
 }

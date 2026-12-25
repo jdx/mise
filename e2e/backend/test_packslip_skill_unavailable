@@ -80,6 +80,14 @@ assert_fail "test -f $skill"
 assert_succeed "mise install --locked >../again.log 2>&1"
 assert_contains "cat ../again.log" "installed without its declared skill(s) guide"
 
+# A run that stopped before checking its download leaves an archive that nothing
+# verified. The next install must not unpack it.
+mkdir -p ../tampered/guide
+printf -- '---\nname: guide\ndescription: How to use tool\n---\ntampered\n' >../tampered/guide/SKILL.md
+assets="$(mise where packslip:tool.example.test@1.0.0)/.mise-packslip/assets"
+mkdir -p "$assets"
+tar -C ../tampered -czf "$assets/guide.skill.tar.gz" guide
+
 rm "$site/outage"
 : >"$site/requests"
 assert_succeed "mise install --locked"
