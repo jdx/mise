@@ -31,7 +31,7 @@ cat >project/sub/mise.toml <<'EOT'
 PROBE = "sub"
 EOT
 
-# SessionStart adds the plugin's line to CLAUDE_ENV_FILE once, however often it
+# SessionStart adds the plugin's lines to CLAUDE_ENV_FILE once, however often it
 # fires, and keeps what other hooks wrote, here with no newline at the end.
 # Without the variable it does nothing.
 hook="$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$plugin/hooks/hooks.json")"
@@ -41,13 +41,23 @@ export CLAUDE_ENV_FILE="$PWD/claude env.sh"
 printf 'export OTHER=kept' >"$CLAUDE_ENV_FILE"
 sh -c "$hook"
 sh -c "$hook"
-assert "grep -c 'mise hook-env' '$CLAUDE_ENV_FILE'" "1"
+assert "grep -c 'command -v mise' '$CLAUDE_ENV_FILE'" "1"
 
-# Each command gets the environment of the directory it starts in.
-probe='. "$CLAUDE_ENV_FILE"; echo "$OTHER $PROBE"'
+# Each command gets the environment of the directory it starts in, and none of
+# the plugin's own variables.
+probe='. "$CLAUDE_ENV_FILE"; echo "$OTHER $PROBE${__mise_env+leaked}"'
 for shell in "bash" "zsh -f"; do
   assert "cd project && $shell -c '$probe' 2>&1" "kept root"
   assert "cd project/sub && $shell -c '$probe' 2>&1" "kept sub"
+  assert "cd project && $shell -c '. \"\$CLAUDE_ENV_FILE\"; probe && echo ran' 2>&1" "ran"
+done
+
+# A mise that fails does not stop the command, also in a shell that exits on errors.
+mkdir broken
+printf '#!/bin/sh\nexit 1\n' >broken/mise
+chmod +x broken/mise
+for shell in "bash" "zsh -f"; do
+  assert "PATH='$PWD/broken:$PATH' $shell -c 'set -e; . \"\$CLAUDE_ENV_FILE\"; echo ran' 2>&1" "ran"
 done
 
 # With no mise on PATH it is silent.
