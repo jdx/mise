@@ -4,10 +4,12 @@ pub use backend_arg::{
     same_backend_kind, split_bracketed_opts,
 };
 pub use env_var_arg::EnvVarArg;
+pub use project_tools::ProjectTools;
 pub use tool_arg::{ToolArg, ToolVersionType, split_tool_version};
 pub use truncate::TruncateOptions;
 
 mod backend_arg;
 mod env_var_arg;
+mod project_tools;
 mod tool_arg;
 mod truncate;

@@ -376,18 +376,20 @@ prompt that `--yes` answers. `mise bootstrap services apply` makes no file
 changes, so it has no new notifications to run.
 
 A reload or restart that a notification asked for stays pending until it is
-made. mise records it in its state directory before it writes the file. If a
-run does not make it, because the service's
+made. mise records it in its state directory before writing the file. If a run
+does not complete the notification (because the service's
 [`restart_when`](/bootstrap/services.html#restart-when) check timed out,
-applying it failed, or the run stopped, even right after the file was written,
-the next `mise bootstrap`, `mise bootstrap files apply`, or
-`mise bootstrap services apply` makes it, even though the file no longer
-changes, and without the separate prompt: the file change it belongs to was
-already confirmed. A run that stops before it writes the file can leave the
-reload recorded too; a later run then makes it with the file as it was, and the
-file notifies again when a run writes it. `mise bootstrap status` and
-`mise bootstrap plan` show the reloads and restarts that pending file changes,
-and pending notifications, would cause.
+applying it failed, or the run stopped even right after writing the file), the
+next `mise bootstrap`, `mise bootstrap files apply`, or
+`mise bootstrap services apply` completes it. That happens even though the file
+no longer changes, and without the separate prompt, because the file change it
+belongs to was already confirmed.
+
+A run that stops before writing the file can leave the reload recorded too; a
+later run then makes it with the file as it was, and the file notifies again
+when a run writes it. `mise bootstrap status` and `mise bootstrap plan` show
+the reloads and restarts that pending file changes and pending notifications
+would cause.
 
 ## Run a command after a change
 
@@ -410,17 +412,26 @@ running mise, with the same template variables. Add `sudo` to a command that
 needs root, even when the file itself is written with it. A config has to be
 [trusted](/cli/trust.html) for any of this to apply.
 
+### When `on_change` commands run
+
 The commands of each files phase run after all of that phase's files and
-directories are written. In `mise bootstrap`, the `pre-packages` ones run before
-packages are installed, and all of them run before the services step, so
-before the reloads and restarts that `notify` asks for. In
-`mise bootstrap files apply`, they run before those reloads and restarts too.
-Entries that list the same command run it once per phase, and once in
-`mise bootstrap files apply`, which applies both phases together. Where entries list
-several commands, the order within each list is kept, so `["a", "reload"]` and
-`["b", "reload"]` run `a`, `b`, then `reload`. Lists that put the same commands
-in opposite orders cannot both be kept, and each command still runs once. A command that removes a unit or
-rule can use the same key on a `state = "absent"` entry.
+directories are written:
+
+- In `mise bootstrap`, `pre-packages` commands run before packages are
+  installed, and all `on_change` commands run before the services step (so
+  before reloads and restarts that `notify` asks for).
+- In `mise bootstrap files apply`, both phases apply together, and `on_change`
+  commands run before `notify` reloads and restarts.
+- A command that removes a unit or rule can use `on_change` on a
+  `state = "absent"` entry.
+
+Entries that list the same command run it once per phase (and once in
+`mise bootstrap files apply`). When entries list several commands, the order
+within each list is preserved, so `["a", "reload"]` and `["b", "reload"]` run
+`a`, `b`, then `reload`. Lists that put the same commands in opposite orders
+cannot both be preserved, and each command still runs once.
+
+### Durability and retries
 
 A command stays pending until it succeeds. mise records the entry in its state
 directory before it changes the file, so if a command fails or the run stops,
@@ -504,7 +515,7 @@ mise bootstrap files apply --yes       # apply without prompting
 
 Status lists each path as `create`, `update`, `remove`, `unchanged`, or
 `unknown`, with its current and desired state and the config that declared it.
-A change that will run through `sudo` is marked, as `create (sudo)` in status
+A change that runs through `sudo` is marked, as `create (sudo)` in status
 and `mise bootstrap plan`, `"needs_sudo": true` in their JSON, and
 `(with sudo)` after the line in a dry run.
 `unknown` means mise cannot change the path safely: it has the wrong type, it
@@ -522,39 +533,50 @@ mise compares content, type, mode, owner, and group, and changes only what
 differs. A file is written to a temporary file in the target directory and then
 renamed over the target, so readers never see a partial file.
 
-Each change runs as you when it can, so paths you can write need no `sudo`.
-When the filesystem refuses a change with a permission error, mise retries it
-and the remaining changes in one batch through `sudo`; plans and dry runs mark
-those remaining changes too. A change inside a directory that mise creates as
-you earlier in the same run is judged with that directory in place, so a file
-you own in a new directory under `/var/tmp` needs no `sudo`. Some changes always use
-`sudo`: replacing a path of another type, recursive removal, and a declared
-`owner` or `group` that you cannot give the path yourself. A declared owner and
-group run as you when the owner is you, the group is one of yours, the mode
-sets no bit only root may set (the sticky bit on a file, or setgid without a
-`group` of yours), and the path, if it exists, and the nearest directory above
-it that exists are already yours. So an entry such as
-`[bootstrap.files."~/.local/bin/tool"]` with `owner = "<you>"` applies without
-`sudo`, even with no terminal to ask for a password, while a file in `/etc`
-still asks for it. mise asks for `sudo` only when at least one change needs it,
-and when a change is known to need it, mise checks that `sudo` can run before it
-changes anything as you.
-If you cannot read a target or search one of its parent
-directories, mise inspects it through `sudo` too. File content reaches the
-elevated helper on standard input, never on its command line. Set
+### When mise uses sudo
+
+Each change runs as you when it can, so paths you can write need no `sudo`. A
+change inside a directory that mise creates as you earlier in the same run is
+judged with that directory in place, so a file you own in a new directory under
+`/var/tmp` needs no `sudo`. When the filesystem refuses a change with a
+permission error, mise retries it and the remaining changes in one batch
+through `sudo`; plans and dry runs mark those remaining changes too.
+
+These operations always use `sudo`:
+
+- replacing a path of another type (`replace = true`)
+- recursive directory removal (`recursive = true`)
+- inspecting a target or parent directory you cannot read or search
+- setting an `owner`, `group`, or mode bit you cannot apply yourself
+
+A declared `owner` and `group` run without `sudo` when all of the following
+hold: the owner is you, the group is one of yours, the mode sets no root-only
+bit (the sticky bit on a file, or setgid without a `group` of yours), and the
+path (if it exists) plus the nearest existing parent directory are already
+yours. For example, `[bootstrap.files."~/.local/bin/tool"]` with
+`owner = "<you>"` applies without `sudo` even without a terminal, while a file
+in `/etc` asks for it.
+
+mise asks for `sudo` only when at least one change needs it. When a change is
+known to need `sudo`, mise checks that `sudo` can run before changing anything
+as you. File content reaches the elevated helper on standard input, never on
+its command line. Set
 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo)
 to forbid elevation; changes that need root then fail unless mise already runs
 as root.
 
+### Symlinks and type mismatches
+
 When a change runs as you, symlinked parent directories are followed like any
-other path, so `~/.ssh/config` works when `~/.ssh` is a symlink. When a change
-runs as root, mise resolves the parent directories one at a time. It follows a
-symlink only inside a directory that root owns and no other user can write, as
-`/etc` is on macOS. Any other symlinked parent is refused, because a user who
-controls it could redirect root's write to a file such as `/etc/shadow`.
-Status and dry run report such a target as `unknown` with the symlink it
-crosses, and apply fails. Declare the resolved path instead. When mise itself
-runs as root, every change is handled this way.
+other path, so `~/.ssh/config` works when `~/.ssh` is a symlink.
+
+When a change runs as root (or when mise itself runs as root), mise resolves
+parent directories one at a time. It follows a symlink only inside a directory
+that root owns and no other user can write, as `/etc` is on macOS. Any other
+symlinked parent is refused, because a user who controls it could redirect
+root's write to a file such as `/etc/shadow`. Status and dry run report such a
+target as `unknown` with the symlink it crosses, and apply fails; declare the
+resolved path instead.
 
 A target of the wrong type, such as a directory where a file is declared, is
 reported as `unknown`, and apply leaves it alone. Set `replace = true` to

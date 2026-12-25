@@ -944,13 +944,20 @@ fn load_tool(short: &str) -> Option<InstallStateTool> {
     tool
 }
 
+/// The backend of the tool that a plugin `short` of type `plugin_type` provides.
+fn plugin_tool_full(short: &str, plugin_type: PluginType) -> Option<String> {
+    match plugin_type {
+        PluginType::Asdf => Some(format!("asdf:{short}")),
+        PluginType::Vfox => Some(format!("vfox:{short}")),
+        PluginType::VfoxBackend => Some(short.to_string()),
+        PluginType::Package | PluginType::BootstrapSettings => None,
+    }
+}
+
 fn merge_plugin_tools(tools: &mut InstallStateTools, plugins: &InstallStatePlugins) {
     for (short, pt) in plugins {
-        let full = match pt {
-            PluginType::Asdf => format!("asdf:{short}"),
-            PluginType::Vfox => format!("vfox:{short}"),
-            PluginType::VfoxBackend => short.clone(),
-            PluginType::Package | PluginType::BootstrapSettings => continue,
+        let Some(full) = plugin_tool_full(short, *pt) else {
+            continue;
         };
         let tool = tools
             .entry(short.clone())
@@ -1024,6 +1031,15 @@ pub(crate) fn get_tool_full(short: &str) -> Option<String> {
     with_tool(short, |t| t.full.clone())
         .flatten()
         .map(|full| with_request_credentials(short, full))
+}
+
+/// [`get_tool_full`] as it is once [`add_plugin`] registered a plugin `short` of type
+/// `plugin_type`: installed versions keep the backend recorded for them.
+pub(crate) fn get_tool_full_with_plugin(short: &str, plugin_type: PluginType) -> Option<String> {
+    with_tool(short, |t| t.full.clone().filter(|_| !t.versions.is_empty()))
+        .flatten()
+        .map(|full| with_request_credentials(short, full))
+        .or_else(|| plugin_tool_full(short, plugin_type))
 }
 
 /// `full` as a request spelled `short` uses it. Install state and lockfiles

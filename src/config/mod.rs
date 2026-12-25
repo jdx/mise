@@ -93,11 +93,14 @@ pub use global_config::{
     safe_mode_ignores_bootstrap, write_reaches_global_config_through_link,
 };
 pub(crate) use monorepo::{ActingConfig, monorepo_lockfile_root_from_dir};
+pub use monorepo::{
+    BackendPreference, MonorepoUnion, SettleOptions, SharedPlace, monorepo_lockfile_dir,
+    warn_other_backend_used,
+};
 use monorepo::{
     MONOREPO_LOCKFILE_DIRS, resolve_monorepo_config_at_root,
     warn_if_monorepo_lockfile_default_changes,
 };
-pub use monorepo::{MonorepoUnion, monorepo_lockfile_dir};
 pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
     generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
@@ -908,8 +911,12 @@ impl Config {
     fn configured_requests<'a>(
         &self,
         trs: &'a ToolRequestSet,
-        backend_arg: &BackendArg,
+        backend_arg: &'a BackendArg,
     ) -> Option<&'a Vec<ToolRequest>> {
+        // The entries of this config are not those of another project.
+        if let Some(project) = backend_arg.project() {
+            return project.requests(&backend_arg.short);
+        }
         let find = |short: &str| {
             trs.iter()
                 .find(|tr| tr.0.short == short)
@@ -946,6 +953,9 @@ impl Config {
         if backend_arg.has_env_backend_override() {
             return None;
         }
+        if backend_arg.project().is_some() {
+            return backend_arg.backend_alias_opts();
+        }
         let short = backend::unalias_backend(&backend_arg.short);
         let short = short.as_ref();
         self.all_aliases
@@ -956,10 +966,7 @@ impl Config {
     }
 
     pub(crate) fn get_configured_plugin_type(&self, plugin_name: &str) -> Option<PluginType> {
-        self.repo_urls.keys().find_map(|key| {
-            let (plugin_type, name) = PluginType::from_plugin_config(key);
-            (key != name && name == plugin_name).then_some(plugin_type)
-        })
+        PluginType::configured(&self.repo_urls, plugin_name)
     }
 
     /// The source a `[plugins]` entry names for `plugin_name`, if any.

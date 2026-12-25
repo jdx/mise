@@ -9,6 +9,19 @@ socialDescription: "Apply your bootstrap configuration to other machines over SS
 stages mise on each one, and runs `mise bootstrap` there. Hosts come from an
 inventory in your configuration or from `--host` on the command line.
 
+| Topic                                                              | Section                                                                           |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| Hand off a fresh root-only server (`--initial-user`)               | [Hosts that start with only root](#hosts-that-start-with-only-root)               |
+| Declare hosts, tags, and per-host template values                  | [Inventory](#inventory-configuration) and [Per-host values](#per-host-values)     |
+| Run across fleets in parallel or in health-checked batches         | [Several hosts](#several-hosts) and [Rolling apply](#rolling-apply)               |
+| Forward sudo passwords safely across hosts                         | [Sudo](#sudo)                                                                     |
+| Run local commands before/after a run or host                      | [Run commands on this machine around a run](#controller-hooks)                    |
+| Install a config or setup repository on a host (`--adopt`)         | [Adopt a configuration repository on a host](#private-configuration-repositories) |
+| Check host reachability, mise version, and drift (`remote status`) | [Check hosts](#remote-status)                                                     |
+| Run an ad-hoc command across hosts (`remote exec`)                 | [Run a command on hosts](#remote-exec)                                            |
+| Let hosts pull signed commits on a timer                           | [Let hosts pull instead](#pull-mode)                                              |
+| Share local GitHub credentials during a run                        | [Borrow GitHub access](#borrow-github-access)                                     |
+
 ## Requirements
 
 - The machine you run from (Linux, macOS, or Windows) needs OpenSSH's `ssh` and
@@ -128,31 +141,33 @@ mise then hands the host over in steps, and stops at the first one that fails:
 If step 2 or 3 fails, nothing that could lock `root` out has run, and
 `root` can still log in: fix the configuration and run the command again.
 
-The grant lasts for one run only. mise removes it whenever the run stops
-after writing it: an error, a failed bootstrap in step 4, or an interrupt. If
-it cannot (the connection dropped, say), the run fails and says so, and the
-grant is removed at the end of the next `mise bootstrap` run on the host,
-which may need its sudo until then, or kept and then removed by the next
-`--initial-user` run;
-`mise bootstrap status` there reports it until then. mise recognizes the grant
-by its whole content, a marker comment and one rule, and reports but never
-removes any other file at that path. Hand a host over from one machine at a
-time: two `--initial-user` runs at once share the one grant, and the first to
-end removes it. After a step 4 that
-failed before the configuration's own sudo rule was written, `ops` can log in
-but not sudo, so the next `--initial-user` run hands over again.
+The grant lasts for one run only: mise removes it whenever the run stops after
+writing it, including after an error, a failed bootstrap in step 4, or an
+interrupt. If mise cannot remove it (for example after a dropped connection),
+the run fails and reports the leftover file; the next `mise bootstrap` on the
+host removes it at the end (after using it if needed), or the next
+`--initial-user` run keeps and then removes it. `mise bootstrap status` reports
+the grant until it is gone.
+
+mise recognizes the grant by its exact content (a marker comment and one rule)
+and reports, without removing, any other file at that path. Hand a host over
+from one machine at a time: two concurrent `--initial-user` runs share the
+grant, and the first to finish removes it. If step 4 fails before the
+configuration writes its own sudo rule, `ops` can log in but not sudo, so the
+next `--initial-user` run hands over again.
 
 The initial account must be root or have passwordless sudo, and the host's
-inventory entry (or `--host user@host`) must name the user to hand over to.
-Steps 1 and 3 log in with a key only, never a password; with someone at the
-terminal, ssh can still ask for the key's passphrase. A dry run shows step 2's
-plan and what would follow; the rest cannot be
-previewed until the account exists. `--initial-user` cannot be combined with
-`--adopt`, `--ask-sudo-password`, or `--sudo-askpass`, and `--only` or
-`--skip` must keep the `accounts` and `ssh` parts. mise picks the account for
-each step itself, so `ssh_options` and `--ssh-option` cannot set `User`. Step 2 always uploads
-mise for itself, whatever `remote_mise`, `bootstrap_command`, or
-`install_mise` say, since those would install it for `root`.
+inventory entry (or `--host user@host`) must name the target user. Steps 1 and
+3 log in with a key only, never a password (an interactive terminal can still
+prompt for a key passphrase). A dry run shows step 2's plan and what would
+follow; the rest cannot be previewed until the account exists.
+
+`--initial-user` cannot be combined with `--adopt`, `--ask-sudo-password`, or
+`--sudo-askpass`, and `--only` or `--skip` must keep `accounts` and `ssh`. mise
+picks the account for each step itself, so `ssh_options` and `--ssh-option`
+cannot set `User`. Step 2 always uploads mise for itself, ignoring
+`remote_mise`, `bootstrap_command`, and `install_mise`, since those would
+install it for `root`.
 
 ## Inventory {#inventory-configuration}
 
@@ -351,20 +366,21 @@ mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
 ```
 
 With more than one host, each line a host writes starts with its name, padded
-so the lines of every host line up (`mac-mini-1 | ...`), and mise prints a
-table when they are done with each host's result (`ok`, `failed`, `skipped`,
-or `unhealthy` after a [rolling apply](#rolling-apply)), how long it took, and a `Changes` column. `skipped` hosts were
-never started because `--max-failures` was reached. `Changes` is how many
-resources the run set out to create, update, or remove, as the host's
-last-applied record counts them, which `mise bootstrap status` reads. It
-counts the resources in the bootstrap plan, not dotfiles, tools, or the
-`bootstrap` task. It shows `-` for a failed host, a dry run, or a host whose
-mise keeps no such record.
+so the lines align (`mac-mini-1 | ...`). When they finish, mise prints a
+summary table showing each host's result (`ok`, `failed`, `skipped` when
+`--max-failures` prevented it from starting, or `unhealthy` after a
+[rolling apply](#rolling-apply)), duration, and `Changes`.
+
+`Changes` reports how many resources the run set out to create, update, or
+remove from the host's last-applied record (the same record
+`mise bootstrap status` reads). It counts resources in the bootstrap plan, not
+dotfiles, tools, or the `bootstrap` task, and shows `-` for a failed host, a
+dry run, or a host whose mise writes no such record.
 
 With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
 connections never ask for a key passphrase or a new host key on your terminal
 at once: use `ssh-agent`, and connect to each host once beforehand (a run
-without `--parallel` will do) so its host key is known.
+without `--parallel` works) so its host key is known.
 
 Prefixed output means the hosts do not get your terminal. That is the case
 whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
@@ -444,13 +460,15 @@ run.
 
 The trade-off: while the run lasts, any process running as that account on the
 host can read the password from the socket, not only sudo. A task command or a
-tool installed by the run could. A sudo prompt on a terminal is harder to read
-from another process, but code running as that account during the run can
-already run sudo through the same answers, and could also replace `sudo` on
-`PATH` for a later interactive login. So the extra exposure is the password
-itself, which matters when it is shared with other hosts or services. Use a
-password that only that host's account uses, or `NOPASSWD` rules for the
-commands the bootstrap runs, if that is not acceptable.
+tool installed by the run could.
+
+A sudo prompt on a terminal is harder to read from another process, but code
+running as that account during the run can already run sudo through the same
+answers, and could also replace `sudo` on `PATH` for a later interactive login.
+The extra exposure is therefore the password itself, which matters when it is
+shared with other hosts or services. Use a password unique to that host's
+account, or `NOPASSWD` rules for the commands the bootstrap runs, if that is
+not acceptable.
 
 `--sudo-askpass` adds the command's own exposure: its output is the password, so
 keep it in a password manager or a file only you can read, and never echo it.
@@ -618,20 +636,29 @@ hosts at once, and their output gets the host's prefix. While output is
 prefixed, a hook gets no terminal input. `--dry-run` prints each hook's
 commands instead of running them.
 
-Ctrl-C, or a SIGTERM or SIGHUP sent to mise, stops the run: no further host
-or `pre-*` hook starts. A hook that is running gets the signal and up to 10
-seconds to finish, with the commands it started, before mise kills it, so a
-cleanup hook does not overlap it. A hook with prefixed output runs in a process
-group of its own, as task commands do, so mise signals and waits for every
-command in it; when mise itself runs inside a mise task, the hook stays in that
-task's group, so stopping the task stops the hook too. A hook
-that has the terminal stays in the terminal's process group so it can read
-input: a Ctrl-C there reaches its commands, but a SIGTERM or SIGHUP sent only to
-mise is passed on to the hook's shell alone. Each hook gets one SIGINT per
-Ctrl-C, so a trap that cleans up is not cut short by a second one. Then the `post-host` hooks of hosts that had
-started and the `post-run` hook still run. Press Ctrl-C again to stop those
-too. A hook that is killed by one of those signals, or exits with 129,
-130, or 143, stops the run the same way.
+### Signals and interrupts
+
+Ctrl-C, SIGTERM, or SIGHUP stops the run so no further host or `pre-*` hook
+starts. A running hook receives the signal and gets up to 10 seconds (along
+with commands it started) to finish before mise kills it, preventing overlap
+with cleanup hooks.
+
+How the signal propagates depends on whether the hook owns the terminal:
+
+- A hook with prefixed output runs in its own process group (like tasks), so
+  mise signals and waits for every command in it. When mise itself runs inside
+  a mise task, the hook stays in that task's group so stopping the task stops
+  the hook too.
+- A hook that has the terminal stays in the terminal's process group to read
+  input: Ctrl-C reaches all of its commands, while a SIGTERM or SIGHUP sent
+  only to mise is forwarded to the hook's shell alone.
+- Each hook receives one SIGINT per Ctrl-C, so a cleanup trap is not cut short
+  by a second signal.
+
+After the running hook exits, `post-host` hooks for hosts that started and
+`post-run` still run; press Ctrl-C again to stop those too. A hook killed by
+one of those signals, or exiting with 129, 130, or 143, stops the run the same
+way.
 
 These are commands from your config that run on this machine, so they follow
 the same trust rules as tasks: mise reads `[bootstrap]` only from

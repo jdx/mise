@@ -32,6 +32,6 @@ case-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Optional /nix/store without relocation](/dev-tools/backends/nix.html#system-store).
 - [`mise nix store <SUBCOMMAND>`](/cli/nix/store.html).
 - [Global flags and argument syntax](/cli/#global-flags).

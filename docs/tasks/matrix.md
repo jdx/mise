@@ -9,8 +9,10 @@ A matrix runs a task once for each combination of tool versions, the way tox
 and nox test a Python package against several interpreters, but for any tool
 mise manages. Each combination is a _cell_.
 
-Matrix runs are experimental. Turn them on with `experimental = true` under
-`[settings]`, or with `MISE_EXPERIMENTAL=1`.
+::: warning Experimental
+Matrix runs require `experimental = true` under `[settings]`, or
+`MISE_EXPERIMENTAL=1`.
+:::
 
 ```mise-toml
 [settings]
@@ -44,36 +46,61 @@ matrix = { node = ["20", "22"], pnpm = ["9", "10"] }
 Cells run in the order the versions are written, with the first tool varying
 slowest. mise does not sort the versions.
 
+File tasks declare a matrix in `#MISE` headers using the same TOML syntax:
+
+```sh [mise-tasks/test]
+#!/usr/bin/env bash
+#MISE matrix={node=["20", "22", "24"]}
+npm test
+```
+
 ## How a cell runs
 
-- **Tools**: a cell runs with the task's usual tools, with the cell's versions
-  in place of those tools, as if the task's [`tools`](/tasks/task-configuration.html#tools)
-  listed them. A tool the task's `tools` already declares as a table keeps its
-  options. `mise run` installs each cell's missing versions before it starts, as
-  it does for any task's `tools`.
-- **Versions** are requests, as in `[tools]`: `"22"`, `"lts"`, and `"latest"`
-  each resolve as the tool's backend resolves them.
-- **Parallelism**: cells are separate tasks, so they run in parallel up to the
-  [`--jobs`](/cli/run.html) limit.
-- **Dependencies** run once, before any cell, with their own tools. A
-  dependency that has a `matrix` of its own runs as each of its cells, and the
-  task that depends on it waits for all of them. So does a task with a `matrix`
-  that a [`run`](/tasks/task-configuration.html#run) entry starts.
-- **Environment**: each cell sets `MISE_TASK_MATRIX` to its label, such as
-  `node@20` or `node@20 pnpm@9`. Cells share the task's working
-  directory, so a task that writes the same files from every cell should name
-  them per cell, or run with `--jobs 1`.
-- **Failures**: by default, the first failing cell stops the run, as any failing
-  task does. With `--continue-on-error`, every cell runs and the summary lists
-  each one that failed with its label. The
-  [`--report-file`](/cli/run.html) report gives each cell an
-  entry with a `matrix` object, such as `"matrix": { "node": "20" }`.
+Each cell runs with the task's usual tools, replacing the matrix tools with the
+cell's versions as if the task's
+[`tools`](/tasks/task-configuration.html#tools) declared them. A tool the task's
+`tools` already declares as a table keeps its options. Versions are requests, as
+in `[tools]` (`"22"`, `"lts"`, and `"latest"` resolve through the tool's
+backend), and `mise run` installs each cell's missing versions before it starts.
+
+Cells are separate tasks in the run graph, so they run in parallel up to the
+[`--jobs`](/cli/run.html) limit. Shared dependencies run once before any cell,
+with their own tools. A dependency that has a `matrix` of its own runs as each
+of its cells, and any task that depends on it, waits for it with `wait_for`, or
+starts it through a [`run`](/tasks/task-configuration.html#run) entry waits for
+all of them.
+
+By default, the first failing cell stops the run, as any failing task does. With
+`--continue-on-error`, every cell runs and the summary lists each failing cell
+with its label. The [`--report-file`](/cli/run.html) report gives each cell an
+entry with a `matrix` object, such as `"matrix": { "node": "20" }`.
+
+[Remote task execution](/tasks/remote-execution.html#requirements) (`mise run
+--on`) refuses tasks with a `matrix` or `--matrix` override, because the remote
+host would run every combination where your machine runs one.
+
+### Per-cell environment and output paths
+
+Each cell sets `MISE_TASK_MATRIX` to its label, such as `node@20` or
+`node@20 pnpm@9`. Because cells share the task's working directory and run in
+parallel, tasks that write files should put outputs in a per-cell path (or run
+with `--jobs 1`). Sanitize `MISE_TASK_MATRIX` before using it in a path so
+spaces, `/`, and `:` from multi-tool or backend-prefixed names stay safe:
+
+```mise-toml
+[tasks.test]
+matrix = { node = ["20", "22", "24"] }
+run = '''
+cell=$(printf '%s' "$MISE_TASK_MATRIX" | tr ' /:' '___')
+mkdir -p "reports/$cell"
+npm test -- --outputFile="reports/$cell/junit.xml"
+'''
+```
 
 ## Choose cells on the command line
 
-[`mise run --matrix`](/cli/run.html) sets the versions of
-one tool for the tasks you name. Repeat it for more tools, and put it before the
-task name:
+[`mise run --matrix`](/cli/run.html) sets the versions of one tool for the tasks
+you name. Repeat it for more tools, and put it before the task name:
 
 ```bash
 # rerun one cell
@@ -84,11 +111,15 @@ mise run --matrix node=22,24 test
 
 # run a task that has no matrix against two versions
 mise run --matrix node=20,22 lint
+
+# pass arguments to every cell (use -- to forward flags to the task)
+mise run --matrix node=20,22 test -- --reporter=verbose
 ```
 
 The flag replaces the versions the task's `matrix` lists for the same tool, and
 adds a tool the task does not list. It applies to the tasks you name, not to
-their dependencies.
+their dependencies. Task arguments after the task name or after `--` are
+forwarded to every cell.
 
 ## Caching
 
@@ -129,8 +160,8 @@ jobs:
     outputs:
       matrix: ${{ steps.cells.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: jdx/mise-action@v3
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
       - id: cells
         run: echo "matrix=$(mise run --matrix-json test)" >> "$GITHUB_OUTPUT"
   test:
@@ -140,8 +171,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.cells.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: jdx/mise-action@v3
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
       - run: mise run --matrix node=${{ matrix.node }} test
 ```
 

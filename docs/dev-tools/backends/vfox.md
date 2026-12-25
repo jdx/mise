@@ -52,9 +52,22 @@ To use a particular plugin, write its `vfox:` identifier, as in
 A `vfox:` identifier names a GitHub repository (`vfox:owner/repo`) or a full Git
 URL. You can also install a plugin under a name of your own, from Git, a zip
 archive or a local directory, and then use that name in `[tools]`, or
-`name:tool` for a backend plugin that manages several tools. See
-[Plugins](/plugins.html) to install, update and remove plugins. To write one,
-see [tool plugins](/tool-plugin-development.html).
+`name:tool` for a backend plugin that manages several tools. To pin a plugin's
+exact code across teammates and CI, declare it in `[plugins]` with a full
+40-character commit SHA after `#` (mise rejects abbreviated SHAs):
+
+```toml [mise.toml]
+[plugins]
+my-tool = "https://github.com/your-org/mise-my-tool#0123456789abcdef0123456789abcdef01234567"
+```
+
+If `my-tool` is already installed at another revision (for example, on a
+teammate's machine or in a CI cache), `mise install` warns about the mismatch
+and leaves the existing checkout in place. Run
+`mise plugins install --force my-tool` to replace it with the pinned commit.
+
+See [Plugins](/plugins.html) to install, update and remove plugins. To write
+one, see [tool plugins](/tool-plugin-development.html).
 
 ### From a signed packslip release {#install-from-a-signed-packslip}
 
@@ -121,5 +134,14 @@ mise installs it first and puts it on `PATH` for the plugin's install commands.
 or have it on `PATH` already. See
 [tool dependencies](/dev-tools/tool-options.html#tool-dependencies); plugin authors declare their
 own with [`PLUGIN.depends`](/tool-plugin-development.html#depends).
+
+## Troubleshooting
+
+| Symptom                                             | Cause and fix                                                                                                                                                                                                                                                           |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lua hook fails during version listing or install    | Run `MISE_DEBUG=1 mise install <tool>` to see Lua stack traces and command output. Verify that any external commands the plugin executes are installed or listed in [`depends`](#install-dependencies).                                                                 |
+| `403` or rate-limit errors while fetching a plugin  | Configure a [GitHub token](/dev-tools/github-tokens.html) so plugin API calls and GitHub clones do not hit anonymous rate limits, then verify with `mise token github`.                                                                                                 |
+| A registry short name uses a plugin instead of aqua | An installed plugin with the same name takes precedence over the registry entry (see [how mise picks a backend](/dev-tools/backends/#how-backend-selection-works)). Run `mise tool <name> --backend` to check, uninstall the plugin, or use an explicit backend prefix. |
+| Stale version lists or plugin cache data            | Run `mise cache clear` to clear cached remote version lists and the plugin's `RUNTIME.cacheDirPath` directory, then retry.                                                                                                                                              |
 
 Implementation: [`src/backend/vfox.rs`](https://github.com/jdx/mise/blob/main/src/backend/vfox.rs).

@@ -172,6 +172,7 @@ mod tests {
             assert!(paths.contains(expected), "no {expected}");
         }
         assert!(!paths.contains("README.md"));
+        assert!(!paths.contains("mise-en-place.md"));
 
         let mut problems = vec![];
         for page in &pages {
@@ -345,6 +346,7 @@ mod tests {
             pages.len() - 1
         );
         assert!(full.contains("Source: https://mise.jdx.dev/tasks/index.md\n\n# "));
+        assert!(!full.contains("mise-en-place.md"));
         assert!(!full.contains("](../"), "a relative link in llms-full.txt");
         // a link to a section of its own page names that page
         assert!(

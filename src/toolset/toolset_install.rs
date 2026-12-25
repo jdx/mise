@@ -10,6 +10,7 @@ use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::args::BackendArg;
 use crate::config::settings::Settings;
 use crate::config::{Config, SettingsExt};
 use crate::errors::Error;
@@ -346,6 +347,10 @@ impl Toolset {
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
+            // Read from its own project's config, whose options these are.
+            if tr.ba().project().is_some() {
+                continue;
+            }
             tr.reapply_alias_options();
             if let Some(tvl) = self.versions.get(tr.ba()) {
                 // Requests cloned from this toolset already carry their own
@@ -361,6 +366,8 @@ impl Toolset {
                 } else {
                     &tvl.requests
                 };
+                // Those of a project with another backend are for that backend.
+                let candidates = candidates.iter().filter(|r| r.ba().project().is_none());
                 // If selection is ambiguous, preserve options already on the request.
                 if let Some(config_options) =
                     super::tool_request_set::configured_options_for_runtime_request(candidates, tr)
@@ -426,10 +433,7 @@ impl Toolset {
         let mut install_progress = progress.or_else(|| {
             (!opts.raw && !opts.dry_run)
                 .then(|| {
-                    install_progress(
-                        &mpr,
-                        versions.iter().map(|tr| (tool_key(tr), tr.to_string())),
-                    )
+                    install_progress(&mpr, versions.iter().map(|tr| (tool_key(tr), tool_key(tr))))
                 })
                 .flatten()
         });
@@ -747,14 +751,15 @@ impl Toolset {
         opts: &InstallOptions,
     ) -> Vec<(ToolRequest, eyre::Error)> {
         let mut plugin_errors = Vec::new();
-        let mut checked_backends = HashSet::new();
+        let mut checked_backends: Vec<Arc<BackendArg>> = vec![];
 
         for tr in versions {
             let ba = tr.ba();
-            if checked_backends.contains(ba) {
+            let same_backend = |other: &BackendArg| other == &**ba && other.full() == ba.full();
+            if checked_backends.iter().any(|ba| same_backend(ba)) {
                 continue;
             }
-            checked_backends.insert(ba.clone());
+            checked_backends.push(ba.clone());
 
             if let Ok(backend) = tr.backend()
                 && let Some(plugin) = backend.plugin()
@@ -774,7 +779,7 @@ impl Toolset {
                 {
                     // Collect errors for all tools using this plugin
                     for tr2 in versions {
-                        if tr2.ba() == ba {
+                        if same_backend(tr2.ba()) {
                             plugin_errors.push((
                                 tr2.clone(),
                                 eyre::eyre!("Plugin '{}' installation failed: {}", ba.short, e),
@@ -1000,22 +1005,11 @@ impl Toolset {
         let mpr = MultiProgressReport::get();
         let pre_resolve_backend = tr.backend()?;
         backend::ensure_backend_enabled(&pre_resolve_backend.get_type())?;
-        let mut resolve_options = opts.resolve_options.clone();
-        if should_refresh_remote_versions(config, tr, &pre_resolve_backend, &resolve_options) {
-            resolve_options.refresh_remote_versions = true;
-        }
+        let resolve_options =
+            install_resolve_options(config, tr, &pre_resolve_backend, &opts.resolve_options);
         let resolved = crate::ui::resolve_progress::scope(
             tool_progress.map(|p| p.reporter()),
-            tr.resolve(config, &resolve_options),
-        )
-        .await;
-        let kept = installed_version_newer_than_cutoff(
-            config,
-            tr,
-            resolved.as_ref().ok(),
-            &pre_resolve_backend,
-            opts,
-            &resolve_options,
+            resolve_to_install(config, tr, opts, &resolve_options),
         )
         .await;
         // `latest` under the cutoff names an older release than one already
@@ -1024,22 +1018,14 @@ impl Toolset {
         // `latest` without asking the remote does, but only when that resolution
         // is itself installed: a graph-locked installation a fresh request cannot
         // reuse would otherwise be installed a second time.
-        let kept_tv = if kept.is_some() {
-            match tr
-                .resolve(
-                    config,
-                    &ResolveOptions {
-                        latest_versions: false,
-                        ..resolve_options.clone()
-                    },
-                )
-                .await
-            {
-                Ok(tv) if pre_resolve_backend.is_version_installed(config, &tv, true) => Some(tv),
-                _ => None,
-            }
-        } else {
+        let kept_tv = if opts.force || opts.install_dir.is_some() {
             None
+        } else {
+            let resolved = resolved.as_ref().ok();
+            let settled = opts.settled_versions.get(tr);
+            installed_version_to_keep(config, tr, resolved, &pre_resolve_backend, &resolve_options)
+                .await
+                .filter(|tv| settled.is_none_or(|settled| settled == tv.version))
         };
         let mut tv = if let Some(tv) = kept_tv {
             tv
@@ -1487,6 +1473,26 @@ fn ensure_safe_install_options(versions: &[ToolRequest]) -> Result<()> {
     Ok(())
 }
 
+/// `tr` at the version of [`installed_version_newer_than_cutoff`], when that is how it
+/// resolves without asking the remote.
+pub(crate) async fn installed_version_to_keep(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    resolved: Option<&ToolVersion>,
+    backend: &crate::backend::ABackend,
+    resolve_options: &ResolveOptions,
+) -> Option<ToolVersion> {
+    installed_version_newer_than_cutoff(config, tr, resolved, backend, resolve_options).await?;
+    let installed_only = ResolveOptions {
+        latest_versions: false,
+        ..resolve_options.clone()
+    };
+    let tv = tr.resolve(config, &installed_only).await.ok()?;
+    backend
+        .is_version_installed(config, &tv, true)
+        .then_some(tv)
+}
+
 /// The installed version to keep when a configured `latest` resolved under a
 /// release-age cutoff would install an older release (or none at all, when the
 /// cutoff hides every release) while an installed version is newer than the
@@ -1498,12 +1504,9 @@ async fn installed_version_newer_than_cutoff(
     tr: &ToolRequest,
     resolved: Option<&ToolVersion>,
     backend: &crate::backend::ABackend,
-    opts: &InstallOptions,
     resolve_options: &ResolveOptions,
 ) -> Option<String> {
-    if opts.force
-        || opts.install_dir.is_some()
-        || !resolve_options.latest_versions
+    if !resolve_options.latest_versions
         || matches!(tr.source(), ToolSource::Argument)
         || !matches!(tr, ToolRequest::Version { version, .. } if config.asks_for_latest(tr.ba(), version))
     {
@@ -1568,6 +1571,38 @@ fn should_refresh_remote_versions(
         }
         ToolRequest::Sub { orig_version, .. } => orig_version == "latest",
         ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => false,
+    }
+}
+
+/// `tr` at the version it had when backends were compared, if they were, else at the one
+/// it has now.
+async fn resolve_to_install(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    opts: &InstallOptions,
+    resolve_options: &ResolveOptions,
+) -> Result<ToolVersion> {
+    let tv = tr.resolve(config, resolve_options).await?;
+    let settled = opts.settled_versions.get(tr);
+    let Some(settled) = settled.filter(|version| *version != tv.version) else {
+        return Ok(tv);
+    };
+    debug!("installing {tr} as {settled}, not {}", tv.version);
+    // Not looked up again: `1` could be a release then and only a prefix now.
+    Ok(ToolVersion::new(tr.clone(), settled.to_string()).with_before_date(tv.before_date))
+}
+
+/// `opts` as installing `tr` resolves it, which can take fetching its version list again.
+pub(crate) fn install_resolve_options(
+    config: &Config,
+    tr: &ToolRequest,
+    backend: &crate::backend::ABackend,
+    opts: &ResolveOptions,
+) -> ResolveOptions {
+    let refresh = should_refresh_remote_versions(config, tr, backend, opts);
+    ResolveOptions {
+        refresh_remote_versions: opts.refresh_remote_versions || refresh,
+        ..opts.clone()
     }
 }
 

@@ -167,6 +167,59 @@ const guides: Record<string, [string, string]> = {
   ls: ["Development tools", "/dev-tools/"],
   "ls-remote": ["Version requests", "/dev-tools/versions.html"],
   mcp: ["AI assistants (MCP)", "/mcp.html"],
+  nix: ["Nix backend and flakes", "/dev-tools/backends/nix.html"],
+  "nix build": [
+    "Run standalone flake commands",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix dev": [
+    "Run standalone flake commands",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix eval": [
+    "Run standalone flake commands",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix lock": [
+    "Lock and update flake inputs",
+    "/dev-tools/backends/nix.html#flake-lock",
+  ],
+  "nix run": [
+    "Run standalone flake commands",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix update": [
+    "Lock and update flake inputs",
+    "/dev-tools/backends/nix.html#flake-lock",
+  ],
+  "nix store": [
+    "Store management",
+    "/dev-tools/backends/nix.html#store-management",
+  ],
+  "nix store forget-receipt": [
+    "Repair damaged objects and receipts",
+    "/dev-tools/backends/nix.html#repair",
+  ],
+  "nix store gc": [
+    "Remove tools and reclaim space",
+    "/dev-tools/backends/nix.html#cleanup",
+  ],
+  "nix store repair": [
+    "Repair damaged objects and receipts",
+    "/dev-tools/backends/nix.html#repair",
+  ],
+  "nix store setup": [
+    "Optional /nix/store without relocation",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
+  "nix store status": [
+    "Optional /nix/store without relocation",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
+  "nix store teardown": [
+    "Optional /nix/store without relocation",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
   oci: ["OCI images", "/dev-tools/mise-oci.html"],
   outdated: ["Upgrading tools", "/dev-tools/#upgrade-tools"],
   packslip: ["Signer verification", "/dev-tools/packslip-verification.html"],
@@ -227,7 +280,7 @@ const guides: Record<string, [string, string]> = {
 const categories = [
   [
     "Install and inspect tools",
-    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip",
+    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip nix",
   ],
   [
     "Shell and environment",

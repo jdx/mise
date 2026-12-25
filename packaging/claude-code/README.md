@@ -22,6 +22,10 @@ file. Change both files together; the e2e test fails when they differ.
   [plugin directory's checklist](https://claude.com/docs/plugins/pre-submission-checklist).
   A reviewer has to read any variable, command substitution or second file in
   the hook script, so keep it to what is there.
+- The directory notes that the hook is one line of text instead of `command` and
+  `args`. Leave it: with `args`, Claude Code starts `sh` without a shell, and a
+  default Git for Windows install has no `sh.exe` on `PATH`. Claude Code before
+  2.1.139 ignores `args` and would run `sh` alone.
 
 `mise run test:e2e cli/test_claude_code_plugin` runs the hook and the skill's
 command without Claude Code. To check the plugin itself:
