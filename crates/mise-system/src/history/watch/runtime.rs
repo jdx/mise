@@ -676,8 +676,8 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                 // the path unwatched and unsaved.
                 let found = if state.pending_moved() {
                     Some(Found::Check)
-                } else if !capture.lost_watches.is_empty() {
-                    Some(Found::Lost)
+                } else if retry_missing(&mut debouncer, &mut installed, &state.plan.anchors) {
+                    Some(Found::Missing)
                 } else {
                     None
                 };
@@ -1570,8 +1570,9 @@ enum Found {
     Replaced,
     /// The periodic check; the event was lost or has not arrived yet.
     Check,
-    /// The periodic check, while a watch that worked is still missing.
-    Lost,
+    /// The periodic check: a watch that could not be set up before works
+    /// now, or what it was for is gone.
+    Missing,
 }
 
 /// Moves the watches to where the tracked paths are now and saves what is
@@ -1609,15 +1610,12 @@ async fn follow_tracked_paths(
     }
     apply_intervals(capture, intervals, next_reconcile);
     refresh_sync_plan(capture, Instant::now());
-    let had: Vec<Anchor> = installed
-        .iter()
-        .cloned()
-        .chain(std::mem::take(&mut capture.lost_watches))
-        .collect();
     // The check cannot tell whether a watched directory was replaced while
     // its events were lost, so it does not keep any watch either.
     let outcome = match found {
-        Found::Event | Found::Lost => install(debouncer, installed, &state.plan.anchors, capture),
+        Found::Event | Found::Missing => {
+            install(debouncer, installed, &state.plan.anchors, capture)
+        }
         Found::Replaced | Found::Check => {
             reinstall(debouncer, installed, &state.plan.anchors, capture)
         }
@@ -1629,7 +1627,6 @@ async fn follow_tracked_paths(
             return Some(1);
         }
     };
-    capture.lost_watches = lost_watches(had, &state.plan.anchors, installed);
     // what the new set no longer covers (a link's old target, say) leaves
     // the schedule
     prune_schedule(capture, state);
@@ -1641,7 +1638,7 @@ async fn follow_tracked_paths(
     let what = match found {
         Found::Event | Found::Replaced => "a tracked path appeared",
         Found::Check => "a tracked path appeared without a filesystem event",
-        Found::Lost => "tried again to set up a missing watch",
+        Found::Missing => "a missing watch was tried again",
     };
     capture.out.emit(
         "replan",
@@ -1669,18 +1666,47 @@ fn reinstall(
     install(debouncer, &[], wanted, capture)
 }
 
-/// The watches that worked before (`had`), are still wanted, and could not
-/// be installed again. One that never worked is not among them: it was
-/// reported, and trying it every minute would only repeat that.
-fn lost_watches(had: Vec<Anchor>, wanted: &[Anchor], installed: &[Anchor]) -> Vec<Anchor> {
-    had.into_iter()
-        .filter(|anchor| wanted.contains(anchor) && !installed.contains(anchor))
-        .collect()
+/// Tries every wanted watch that is not installed again, whichever install
+/// it failed in, and adds the ones that work now to `installed`. Returns
+/// whether the watches have to be planned again: one works now, or the path
+/// of one is gone. A watch that fails again is not reported again: the
+/// install it failed in did that, and this runs every minute.
+fn retry_missing(
+    debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
+    installed: &mut Vec<Anchor>,
+    wanted: &[Anchor],
+) -> bool {
+    let mut changed = false;
+    for anchor in wanted {
+        if installed.contains(anchor) {
+            continue;
+        }
+        match debouncer.watch(&anchor.path, anchor.mode.into()) {
+            Ok(()) => {
+                installed.push(anchor.clone());
+                changed = true;
+            }
+            Err(err) => {
+                debug!("history watch: watch {}: {err}", anchor.path.display());
+                changed |= !anchor.path.exists();
+            }
+        }
+    }
+    changed
 }
 
 /// Opens the degraded-coverage message for a recursive watch that was
 /// installed for its root but missed paths below it.
 const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
+
+impl From<Mode> for RecursiveMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Recursive => Self::Recursive,
+            Mode::Flat => Self::NonRecursive,
+        }
+    }
+}
 
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
@@ -1714,11 +1740,7 @@ fn install(
         if current.contains(anchor) {
             continue;
         }
-        let mode = match anchor.mode {
-            Mode::Recursive => RecursiveMode::Recursive,
-            Mode::Flat => RecursiveMode::NonRecursive,
-        };
-        match debouncer.watch(&anchor.path, mode) {
+        match debouncer.watch(&anchor.path, anchor.mode.into()) {
             Ok(()) => current.push(anchor.clone()),
             Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
                 if current.is_empty() {
@@ -1799,9 +1821,6 @@ struct Capture {
     /// with the degraded message that produced; kept until that exact anchor
     /// is reinstalled or removed.
     partial_watch: Vec<(Anchor, String)>,
-    /// Watches that worked until they were made anew and could not be set up
-    /// again; the periodic check tries them again.
-    lost_watches: Vec<Anchor>,
 }
 
 impl Capture {
@@ -1845,7 +1864,6 @@ impl Capture {
             retry_kind: None,
             anchor_ids: Default::default(),
             partial_watch: Vec::new(),
-            lost_watches: Vec::new(),
             sync: SyncPlan::from_settings(&Settings::get(), Instant::now()),
             describe_next: std::collections::VecDeque::new(),
         }
@@ -2441,18 +2459,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_watch_that_worked_and_is_still_wanted_is_lost() {
-        let anchor = |path: &str| Anchor {
-            path: PathBuf::from(path),
+    fn a_missing_watch_is_tried_again_until_it_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = |name: &str| Anchor {
+            path: dir.path().join(name),
             mode: Mode::Recursive,
         };
-        let had = vec![anchor("/kept"), anchor("/failed"), anchor("/untracked")];
-        let wanted = [anchor("/kept"), anchor("/failed"), anchor("/never-worked")];
-        assert_eq!(
-            lost_watches(had.clone(), &wanted, &[anchor("/kept")]),
-            [anchor("/failed")]
+        std::fs::create_dir(dir.path().join("there")).unwrap();
+        let wanted = [anchor("there"), anchor("gone")];
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+            Config::default(),
+            |_: DebounceEventResult| {},
+            NoCache,
+        )
+        .unwrap();
+        let mut installed = vec![];
+        assert!(retry_missing(&mut debouncer, &mut installed, &wanted[..1]));
+        assert_eq!(installed, wanted[..1]);
+        assert!(
+            !retry_missing(&mut debouncer, &mut installed, &wanted[..1]),
+            "nothing is missing any more"
         );
-        assert!(lost_watches(had, &wanted, &[anchor("/kept"), anchor("/failed")]).is_empty());
+        // its path is gone, so the watch belongs on an ancestor now
+        assert!(retry_missing(&mut debouncer, &mut installed, &wanted));
+        assert_eq!(installed, wanted[..1]);
+        std::fs::create_dir(dir.path().join("gone")).unwrap();
+        assert!(retry_missing(&mut debouncer, &mut installed, &wanted));
+        assert_eq!(installed, wanted);
+        debouncer.stop();
     }
 
     #[test]
