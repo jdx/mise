@@ -9,11 +9,12 @@ use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 use eyre::Result;
 use itertools::Itertools;
+use regex::Regex;
 use semver::Version;
 
 use super::{ProjectLock, group::planning_env};
 use crate::audit::{self, Advisory, OsvPackage};
-use crate::backend::{go_private_modules, npm_package_is_public};
+use crate::backend::{go_private_modules, public_npm_names};
 use crate::cli::upgrade_pr::links::Source;
 use crate::cli::upgrade_pr::lock_changes::{all_packages, public_packages};
 use crate::config::Settings;
@@ -37,69 +38,143 @@ pub(in crate::cli) struct Fixed {
 type Locked = (OsvPackage, String);
 
 /// The versions the lockfile at `path` holds of packages from public
-/// registries, whose names OSV can be asked about.
-async fn locked(path: &Path, contents: &str) -> Result<BTreeSet<(String, String, &'static str)>> {
-    let packages = public_packages(path, contents)?;
+/// registries, whose names OSV can be asked about. Only the packages `wanted`
+/// names, if it names any.
+async fn locked(
+    path: &Path,
+    contents: &str,
+    wanted: Option<&BTreeSet<String>>,
+) -> Result<BTreeSet<(String, String, &'static str)>> {
+    let packages = public_packages(path, contents)?
+        .into_iter()
+        .filter(|(name, ..)| wanted.is_none_or(|wanted| wanted.contains(name)))
+        .collect_vec();
     let has = |wanted| packages.iter().any(|(_, _, source)| *source == wanted);
-    let env = match has(Source::Npm) || has(Source::Go) {
+    let (env, removed) = match has(Source::Npm) || has(Source::Go) {
         true => planning_env().await?,
         false => Default::default(),
     };
     // Without an answer from Go, any module could be private.
     let private = match has(Source::Go) {
-        true => go_private_modules(&env.0).await,
+        true => go_private_modules(&env, &removed).await,
         false => None,
     };
-    let is_private = |module: &str| {
-        let patterns = private.as_deref();
-        patterns.is_none_or(|patterns| is_private_module(module, patterns))
+    let private = private.and_then(|patterns| module_globs(&patterns));
+    let npm = packages
+        .iter()
+        .filter(|(.., source)| *source == Source::Npm);
+    let npm: BTreeSet<_> = npm.map(|(name, ..)| name.clone()).collect();
+    let npm = match npm.is_empty() {
+        true => npm,
+        false => {
+            let root = path.parent().unwrap_or(Path::new("."));
+            public_npm_names(&env, &removed, root, npm).await?
+        }
     };
-    let mut locked = BTreeSet::new();
-    for (name, version, source) in packages {
-        let ecosystem = match source {
-            Source::CratesIo => "crates.io",
-            Source::PyPi => "PyPI",
-            Source::RubyGems => "RubyGems",
-            Source::Go if !is_private(&name) => "Go",
-            Source::Npm => {
-                let root = path.parent().unwrap_or(Path::new("."));
-                if !npm_package_is_public(&env.0, &env.1, root, &name).await? {
-                    continue;
-                }
-                "npm"
-            }
-            Source::Go | Source::GitHub => continue,
-        };
-        locked.insert((name, version, ecosystem));
-    }
-    Ok(locked)
+    let ecosystem = |name: &str, source| match source {
+        Source::CratesIo => Some("crates.io"),
+        Source::PyPi => Some("PyPI"),
+        Source::RubyGems => Some("RubyGems"),
+        Source::Go => {
+            let is_private = |globs: &Vec<_>| is_private_module(name, globs);
+            private
+                .as_ref()
+                .is_some_and(|globs| !is_private(globs))
+                .then_some("Go")
+        }
+        Source::Npm => npm.contains(name).then_some("npm"),
+        Source::GitHub => None,
+    };
+    Ok(packages
+        .into_iter()
+        .filter_map(|(name, version, source)| {
+            let ecosystem = ecosystem(&name, source)?;
+            Some((name, version, ecosystem))
+        })
+        .collect())
 }
 
-/// Whether one of `patterns` matches `module`, as Go does it: each is a glob for
-/// the first elements of a module's path.
-fn is_private_module(module: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|pattern| {
+/// How many elements of a module's path a pattern is for, and what they match.
+type ModuleGlob = (usize, Regex);
+
+/// The patterns of private modules, or none when one is no glob and so could
+/// be for any module.
+fn module_globs(patterns: &[String]) -> Option<Vec<ModuleGlob>> {
+    let globs = patterns.iter().map(|pattern| {
         let elements = pattern.split('/').count();
-        let prefix = module.split('/').take(elements).join("/");
-        // One that is no glob could be anything, so it counts as private.
-        globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_or(true, |glob| glob.compile_matcher().is_match(prefix))
+        Some((elements, go_glob(pattern)?))
+    });
+    globs.collect()
+}
+
+/// Whether one of `globs` matches `module`, as Go does it: each is for the
+/// first elements of a module's path.
+fn is_private_module(module: &str, globs: &[ModuleGlob]) -> bool {
+    globs.iter().any(|(elements, glob)| {
+        let prefix = module.split('/').take(*elements).join("/");
+        glob.is_match(&prefix)
     })
 }
 
+/// What a pattern of Go's `path.Match` matches, which is not what a shell glob
+/// does: `[!a]` is a `!` or an `a`, and `{` and `**` mean nothing special.
+fn go_glob(pattern: &str) -> Option<Regex> {
+    let mut chars = pattern.chars().peekable();
+    let mut regex = String::from(r"\A(?s:");
+    let literal = |c: char| format!(r"\x{{{:x}}}", c as u32);
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => regex.push_str("[^/]*"),
+            '?' => regex.push_str("[^/]"),
+            '\\' => regex.push_str(&literal(chars.next()?)),
+            '[' => {
+                regex.push('[');
+                if chars.next_if_eq(&'^').is_some() {
+                    regex.push('^');
+                }
+                loop {
+                    regex.push_str(&literal(class_char(&mut chars)?));
+                    if chars.next_if_eq(&'-').is_some() {
+                        regex.push('-');
+                        regex.push_str(&literal(class_char(&mut chars)?));
+                    }
+                    if chars.next_if_eq(&']').is_some() {
+                        break;
+                    }
+                }
+                regex.push(']');
+            }
+            c => regex.push_str(&literal(c)),
+        }
+    }
+    regex.push_str(r")\z");
+    Regex::new(&regex).ok()
+}
+
+/// The next character of a class such as `[a-z]`, either end of a range.
+fn class_char(chars: &mut impl Iterator<Item = char>) -> Option<char> {
+    match chars.next()? {
+        '-' | ']' => None,
+        '\\' => chars.next(),
+        c => Some(c),
+    }
+}
+
+/// The packages as OSV names them and their versions.
 fn osv(packages: impl IntoIterator<Item = (String, String, &'static str)>) -> Vec<Locked> {
     let locked = packages.into_iter();
     locked
-        // Go modules have no `v` there.
         .map(|(name, version, ecosystem)| {
             let version = match ecosystem {
-                "Go" => version.trim_start_matches('v').to_string(),
-                _ => version,
+                // Go modules have no `v` there.
+                "Go" => version.trim_start_matches('v'),
+                // A gem's platform is no part of its version: `1.18.9-arm64-darwin`.
+                "RubyGems" => version.split('-').next().unwrap_or_default(),
+                _ => &version,
             };
-            (OsvPackage::new(ecosystem, name), version)
+            (OsvPackage::new(ecosystem, name), version.to_string())
         })
+        .unique()
         .collect()
 }
 
@@ -113,8 +188,13 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     if offline() {
         return Ok(vec![]);
     }
-    let old = locked(path, before).await?;
-    let new = locked(path, after).await?;
+    // The packages that stay as they are need no lookup.
+    let old: BTreeSet<_> = public_packages(path, before)?.into_iter().collect();
+    let new: BTreeSet<_> = public_packages(path, after)?.into_iter().collect();
+    let moved = old.symmetric_difference(&new);
+    let moved = moved.map(|(name, ..)| name.clone()).collect();
+    let old = locked(path, before, Some(&moved)).await?;
+    let new = locked(path, after, Some(&moved)).await?;
     // One that now comes from elsewhere is still there.
     let all = all_packages(path, after)?;
     let gone = old
@@ -197,21 +277,38 @@ impl ProjectLock {
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(&self.lockfile, &contents).await?);
+        let locked = osv(locked(&self.lockfile, &contents, None).await?);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
+        let found = locked.into_iter().zip(&ids);
+        let candidates = found.filter_map(|((package, version), ids)| {
+            let held = ids.iter().filter_map(|id| known.get(id).cloned()).collect();
+            Candidate::new(package, version, held)
+        });
+        let mut candidates = candidates.collect_vec();
         let mut fixes = Fixes::new();
-        for ((package, version), ids) in locked.iter().zip(&ids) {
-            let advisories = ids.iter().filter_map(|id| known.get(id)).collect_vec();
-            let fix_after = |version: &Version| {
-                let advisories = advisories.iter();
-                advisories
-                    .filter_map(|a| a.fix_after(package, version))
-                    .max()
-            };
-            if let Some(fix) = first_fix(version, fix_after) {
-                debug!("{} {fix} fixes an advisory for {version}", package.name);
-                fixes.entry(package.name.clone()).or_default().insert(fix);
+        for _ in 0..MAX_ROUNDS {
+            if candidates.is_empty() {
+                break;
+            }
+            let releases = candidates.iter();
+            let releases = releases
+                .map(|c| (c.package.clone(), c.fix.to_string()))
+                .collect_vec();
+            let ids = audit::advisory_ids(&releases).await?;
+            let known = details(&ids).await?;
+            let checked = std::mem::take(&mut candidates).into_iter().zip(&ids);
+            for (candidate, ids) in checked {
+                let name = candidate.package.name.clone();
+                let fix = candidate.fix.clone();
+                match candidate.check(ids.iter().filter_map(|id| known.get(id))) {
+                    Checked::Safe => {
+                        debug!("{name} {fix} fixes an advisory for a locked version");
+                        fixes.entry(name).or_default().insert(fix);
+                    }
+                    Checked::Later(candidate) => candidates.push(candidate),
+                    Checked::Unsafe(id) => debug!("{name} {fix} has {id}, so it waits"),
+                }
             }
         }
         let fixes = Arc::new(fixes);
@@ -236,6 +333,75 @@ impl ProjectLock {
         self.fixes.get(name).is_some_and(|fixes| {
             Version::parse(version).is_ok_and(|version| fixes.contains(&plain(version)))
         })
+    }
+}
+
+/// How many releases of a package are tried, each with an advisory of its own.
+const MAX_ROUNDS: usize = 5;
+
+/// A release that fixes what a locked version has an advisory for.
+struct Candidate {
+    package: OsvPackage,
+    /// The locked version.
+    version: String,
+    /// The advisories for the locked version.
+    held: Vec<Advisory>,
+    /// The ones for the releases tried since.
+    new: Vec<Advisory>,
+    fix: Version,
+}
+
+enum Checked {
+    Safe,
+    /// It has an advisory of its own, which a later release fixes.
+    Later(Candidate),
+    /// It has an advisory of its own, with this id, and nothing fixes it.
+    Unsafe(String),
+}
+
+impl Candidate {
+    fn new(package: OsvPackage, version: String, held: Vec<Advisory>) -> Option<Self> {
+        let candidate = Self {
+            fix: Version::new(0, 0, 0),
+            new: vec![],
+            package,
+            version,
+            held,
+        };
+        candidate.with_first_fix()
+    }
+
+    fn with_first_fix(mut self) -> Option<Self> {
+        let advisories = || self.held.iter().chain(&self.new);
+        let fix_after = |version: &Version| {
+            let fixes = advisories().filter_map(|a| a.fix_after(&self.package, version));
+            fixes.max()
+        };
+        self.fix = first_fix(&self.version, fix_after)?;
+        Some(self)
+    }
+
+    /// Whether the release may skip the release age, given its `advisories`.
+    /// The wait is what keeps a compromised release out, so one with an advisory
+    /// that the locked version does not have must not skip it. One that the
+    /// locked version has too is no reason to wait: updating makes it no worse.
+    fn check<'a>(mut self, advisories: impl Iterator<Item = &'a Advisory>) -> Checked {
+        let is_held = |advisory: &Advisory| self.held.iter().any(|held| held.is_same(advisory));
+        let new = advisories.filter(|a| !is_held(a)).cloned().collect_vec();
+        if new.is_empty() {
+            return Checked::Safe;
+        }
+        let has_no_fix = |a: &&Advisory| {
+            let next = a.fix_after(&self.package, &self.fix);
+            next.is_none_or(|next| next <= self.fix)
+        };
+        if let Some(advisory) = new.iter().find(has_no_fix) {
+            return Checked::Unsafe(advisory.id.clone());
+        }
+        let id = new[0].id.clone();
+        self.new.extend(new);
+        self.with_first_fix()
+            .map_or(Checked::Unsafe(id), Checked::Later)
     }
 }
 
@@ -294,11 +460,85 @@ mod tests {
     fn private_modules_are_told_as_go_does() {
         let private = |module: &str| {
             let patterns = ["github.com/acme", "*.corp.example"].map(str::to_string);
-            is_private_module(module, &patterns)
+            is_private_module(module, &module_globs(&patterns).unwrap())
         };
         assert!(private("github.com/acme/app"));
         assert!(private("git.corp.example/team/lib"));
         assert!(!private("github.com/acme-tools/app"));
         assert!(!private("corp.example/lib"));
+        // The syntax is that of Go's `path.Match`, not a shell's.
+        let matches = |pattern: &str| {
+            let globs = module_globs(&[pattern.to_string()]);
+            globs.map(|globs| is_private_module("github.com/acme/lib", &globs))
+        };
+        for pattern in [
+            "[!a]cme", "[ab]cme", "[a-c]cme", "[^b]cme", "?cme", r"\acme", "a*",
+        ] {
+            assert_eq!(
+                matches(&format!("github.com/{pattern}")),
+                Some(true),
+                "{pattern}"
+            );
+        }
+        for pattern in ["[^a]cme", "{acme,b}", "acm", "acme.", "**/lib"] {
+            assert_eq!(
+                matches(&format!("github.com/{pattern}")),
+                Some(false),
+                "{pattern}"
+            );
+        }
+        for pattern in ["[a", "[]a]", "[a-]", r"acme\"] {
+            assert_eq!(matches(&format!("github.com/{pattern}")), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn versions_are_named_as_osv_does() {
+        let osv = |version: &str, ecosystem| {
+            let packages = osv([("a".to_string(), version.to_string(), ecosystem)]);
+            packages[0].1.clone()
+        };
+        assert_eq!(osv("v1.2.3", "Go"), "1.2.3");
+        assert_eq!(osv("1.18.9-x86_64-linux-gnu", "RubyGems"), "1.18.9");
+        assert_eq!(osv("1.0.0-rc.1", "npm"), "1.0.0-rc.1");
+        // Each platform of a gem is locked on its own.
+        let gems = ["1.18.9", "1.18.9-arm64-darwin"].map(|v| ("a".into(), v.into(), "RubyGems"));
+        assert_eq!(super::osv(gems).len(), 1);
+    }
+
+    #[test]
+    fn a_fix_with_an_advisory_of_its_own_waits() {
+        // Each advisory affects the versions from one to another, which fixes it.
+        let advisory = |id: &str, from: &str, to: Option<&str>| -> Advisory {
+            let mut events = vec![serde_json::json!({ "introduced": from })];
+            events.extend(to.map(|to| serde_json::json!({ "fixed": to })));
+            let package = serde_json::json!({ "ecosystem": "npm", "name": "a" });
+            let ranges = serde_json::json!([{ "type": "SEMVER", "events": events }]);
+            let affected = serde_json::json!([{ "package": package, "ranges": ranges }]);
+            serde_json::from_value(serde_json::json!({ "id": id, "affected": affected })).unwrap()
+        };
+        let held = advisory("OSV-1", "1.0.0", Some("1.0.1"));
+        let unfixed = advisory("OSV-2", "1.0.0", None);
+        let candidate = || {
+            let package = OsvPackage::new("npm", "a");
+            let held = vec![held.clone(), unfixed.clone()];
+            Candidate::new(package, "1.0.0".into(), held).unwrap()
+        };
+        assert_eq!(candidate().fix, Version::new(1, 0, 1));
+        let check = |new: &[Advisory]| candidate().check(new.iter());
+        assert!(matches!(check(&[]), Checked::Safe));
+        // The locked version has this one too.
+        assert!(matches!(
+            check(std::slice::from_ref(&unfixed)),
+            Checked::Safe
+        ));
+        let compromised = advisory("MAL-1", "1.0.1", None);
+        assert!(matches!(check(&[compromised]), Checked::Unsafe(id) if id == "MAL-1"));
+        let regression = advisory("OSV-3", "1.0.1", Some("1.0.3"));
+        let Checked::Later(later) = check(&[regression]) else {
+            panic!("1.0.3 fixes both");
+        };
+        assert_eq!(later.fix, Version::new(1, 0, 3));
+        assert!(matches!(later.check([].iter()), Checked::Safe));
     }
 }

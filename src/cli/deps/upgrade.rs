@@ -458,11 +458,7 @@ impl ProjectLock {
         if self.provider == "npm" && self.cutoff.is_some() && !self.fixes.is_empty() {
             // The variable takes the place of the project's own exceptions,
             // which it can set too.
-            let set = env.get(AGE_EXCEPTIONS).cloned().or_else(|| {
-                let inherits = !remove.contains(AGE_EXCEPTIONS);
-                std::env::var(AGE_EXCEPTIONS).ok().filter(|_| inherits)
-            });
-            let own = match set.filter(|set| !set.trim().is_empty()) {
+            let own = match own_age_exceptions(env, remove) {
                 Some(set) => set,
                 None => {
                     let args = [
@@ -718,6 +714,22 @@ fn probe(
         .args(args)
         .output()
         .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))
+}
+
+/// The project's own exceptions to aube's release age, when a variable sets them.
+fn own_age_exceptions(env: &BTreeMap<String, String>, remove: &BTreeSet<String>) -> Option<String> {
+    // Match the alias priority of aube-settings in the child environment.
+    let names = [
+        AGE_EXCEPTIONS,
+        "NPM_CONFIG_MINIMUM_RELEASE_AGE_EXCLUDE",
+        "npm_config_minimum_release_age_exclude",
+    ];
+    names.iter().find_map(|&key| {
+        env.get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok().filter(|_| !remove.contains(key)))
+            .filter(|set| !set.trim().is_empty())
+    })
 }
 
 fn shared_workspace_lockfile(
@@ -1294,4 +1306,32 @@ fn valid_cargo_spec(spec: &str) -> bool {
         && package
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn age_exceptions_come_from_every_variable_aube_reads() {
+        let own = |vars: &[(&str, &str)]| {
+            let env = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            own_age_exceptions(&env.collect(), &BTreeSet::new())
+        };
+        let (upper, lower) = (
+            ("NPM_CONFIG_MINIMUM_RELEASE_AGE_EXCLUDE", "upper"),
+            ("npm_config_minimum_release_age_exclude", "lower"),
+        );
+        assert_eq!(own(&[lower]).as_deref(), Some("lower"));
+        assert_eq!(own(&[lower, upper]).as_deref(), Some("upper"));
+        assert_eq!(
+            own(&[(AGE_EXCEPTIONS, "aube"), lower, upper]).as_deref(),
+            Some("aube")
+        );
+        // An empty one sets nothing.
+        assert_eq!(
+            own(&[(AGE_EXCEPTIONS, " "), lower]).as_deref(),
+            Some("lower")
+        );
+    }
 }

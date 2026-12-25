@@ -45,10 +45,11 @@ static CONTEXTS: Lazy<Mutex<HashMap<String, Arc<RegistryContext>>>> = Lazy::new(
 pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, String)>> {
     let configured = config.env().await?;
     let removed = &config.env_results().await?.env_remove;
-    Ok(registry_env(configured, removed))
+    Ok(process_env_with(configured, removed))
 }
 
-fn registry_env(
+/// The process environment without `removed` and with `configured` on top.
+pub(super) fn process_env_with(
     configured: impl IntoIterator<Item = (String, String)>,
     removed: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
@@ -182,16 +183,60 @@ pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Ve
     Ok(versions(&fetch_packument(config, name).await?))
 }
 
-/// Whether the project at `root` gets the package `name` from the public
-/// registry. The name of any other package is nobody else's to know.
-pub async fn is_public(
+/// The packages among `names` that the project at `root` gets from the public
+/// registry and that anyone can see there. The name of any other package is
+/// nobody else's to know.
+pub async fn public_names(
     env: &BTreeMap<String, String>,
     removed: &BTreeSet<String>,
     root: &Path,
-    name: &str,
-) -> Result<bool> {
-    let context = context_in(registry_env(env.clone(), removed), root).await?;
-    Ok(context.config.is_public_npmjs(name))
+    names: BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let context = context_in(process_env_with(env.clone(), removed), root).await?;
+    let names = names
+        .into_iter()
+        .filter(|name| context.config.is_public_npmjs(name))
+        .collect();
+    Ok(visible_names(PUBLIC_REGISTRY, names).await)
+}
+
+const PUBLIC_REGISTRY: &str = "https://registry.npmjs.org";
+
+/// The packages among `names` that `registry` shows without a login. Only a
+/// package with a scope can be private there, so only those are asked about.
+async fn visible_names(registry: &'static str, names: BTreeSet<String>) -> BTreeSet<String> {
+    static SEEN: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
+    let (scoped, mut visible): (BTreeSet<_>, BTreeSet<_>) =
+        names.into_iter().partition(|name| name.starts_with('@'));
+    let (known, unknown): (Vec<_>, Vec<_>) = {
+        let seen = SEEN.lock().unwrap();
+        let answers = scoped
+            .into_iter()
+            .map(|name| (seen.get(&name).copied(), name));
+        answers.partition(|(answer, _)| answer.is_some())
+    };
+    let unknown = unknown.into_iter().map(|(_, name)| name).collect();
+    let asked = crate::parallel::parallel(unknown, move |name: String| async move {
+        let url = format!("{registry}/{}", name.replace('/', "%2f"));
+        let answer = crate::http::HTTP
+            .head_without_netrc_or_host_auth(url, &Default::default(), 1)
+            .await;
+        // One that could not be looked up may be private.
+        if let Err(err) = &answer {
+            debug!("not looking up advisories for {name}, which may be private: {err:#}");
+        }
+        Ok((Some(answer.is_ok()), name))
+    });
+    let asked = asked.await.unwrap_or_default();
+    let mut seen = SEEN.lock().unwrap();
+    for (answer, name) in known.into_iter().chain(asked) {
+        let is_visible = answer.unwrap_or(false);
+        seen.insert(name.clone(), is_visible);
+        if is_visible {
+            visible.insert(name);
+        }
+    }
+    visible
 }
 
 /// Look up project requirements with the same .npmrc as embedded aube.
@@ -202,7 +247,7 @@ pub async fn project_versions(
     root: &Path,
     name: &str,
 ) -> Result<Vec<VersionInfo>> {
-    let packument = context_in(registry_env(env.clone(), removed), root)
+    let packument = context_in(process_env_with(env.clone(), removed), root)
         .await?
         .client()?
         .fetch_packument_with_time_cached(name, &meta_dir())
@@ -365,7 +410,33 @@ pub(crate) async fn download_tarball(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_listed_registry, sort_versions};
+    use super::{is_listed_registry, sort_versions, visible_names};
+
+    #[tokio::test]
+    async fn a_package_with_a_scope_has_to_be_visible_to_anyone() {
+        let mut server = mockito::Server::new_async().await;
+        let public = server
+            .mock("HEAD", "/@visible%2fpublic")
+            .create_async()
+            .await;
+        let private = server
+            .mock("HEAD", "/@visible%2fprivate")
+            .with_status(404)
+            .create_async()
+            .await;
+        let names = ["@visible/public", "@visible/private", "visible"];
+        let registry: &'static str = Box::leak(server.url().into_boxed_str());
+        // An answer is kept, so the second time asks nothing.
+        for _ in 0..2 {
+            let visible = visible_names(registry, names.map(str::to_string).into()).await;
+            assert_eq!(
+                visible,
+                ["@visible/public", "visible"].map(str::to_string).into()
+            );
+        }
+        public.assert_async().await;
+        private.assert_async().await;
+    }
 
     #[test]
     fn a_listed_registry_matches_with_or_without_a_trailing_slash() {

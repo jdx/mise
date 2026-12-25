@@ -23,7 +23,7 @@ pub(in crate::cli) fn page(source: Source, name: &str, version: &str) -> Option<
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::cli) enum Source {
     CratesIo,
     Npm,

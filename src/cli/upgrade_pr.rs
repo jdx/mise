@@ -2226,10 +2226,15 @@ fn pr_body(
     command: &str,
     updates: &closed::Updates,
 ) -> String {
+    let end = format!(
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n{updates}{BODY_MARKER}\n"
+    );
+    // What the lists share: the end and the headings always fit.
+    let room = BODY_LIMIT.saturating_sub(end.len() + HEADINGS_LEN);
     let mut body = String::new();
     if !tools.is_empty() {
         body.push_str("| Tool | From | To | Release notes |\n| --- | --- | --- | --- |\n");
-        for tool in tools {
+        let rows = tools.iter().map(|tool| {
             let notes = tool
                 .to
                 .iter()
@@ -2239,15 +2244,15 @@ fn pr_body(
                         .map(|url| format!("[{}]({url})", cell(version)))
                 })
                 .join(", ");
-            let _ = writeln!(
-                body,
-                "| {} | {} | {} | {} |",
+            format!(
+                "| {} | {} | {} | {} |\n",
                 cell(&tool.name),
                 cell(&versions_text(&tool.from)),
                 cell(&versions_text(&tool.to)),
                 notes
-            );
-        }
+            )
+        });
+        push_rows(&mut body, &rows.collect_vec(), room / 2);
     }
     if !changes.is_empty() {
         if !tools.is_empty() {
@@ -2257,19 +2262,7 @@ fn pr_body(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
         let rows = dependency_rows(changes, lock_changes, lockfiles);
-        // Half the description at most, so the rest of it fits.
-        let limit = body.len() + BODY_LIMIT / 2;
-        let mut written = 0;
-        for row in &rows {
-            if body.len() + row.len() > limit {
-                break;
-            }
-            body.push_str(row);
-            written += 1;
-        }
-        if rows.len() > written {
-            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
-        }
+        push_rows(&mut body, &rows, room / 2);
     }
     // The lockfile section goes here, sized to what the rest leaves over.
     let lock_at = body.len();
@@ -2292,39 +2285,37 @@ fn pr_body(
             )
         });
         let rows = rows.unique().collect_vec();
-        let limit = body.len() + BODY_LIMIT / 4;
-        let mut written = 0;
-        for row in &rows {
-            if body.len() + row.len() > limit {
-                break;
-            }
-            body.push_str(row);
-            written += 1;
-        }
-        if rows.len() > written {
-            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
-        }
+        let limit = body.len() + room / 4;
+        push_rows(&mut body, &rows, limit);
     }
     body.push_str("\n### Files\n\n");
-    for file in files {
-        let _ = writeln!(body, "- `{}`", file.display());
-    }
-    let _ = write!(
-        body,
-        "\nOpened by {command}. A later run replaces this branch and description.\n\n"
-    );
-    // Without room for it, closing the pull request turns nothing down.
-    let updates = updates.to_string();
-    if body.len() + updates.len() + BODY_MARKER.len() < BODY_LIMIT {
-        body.push_str(&updates);
-    }
-    let _ = writeln!(body, "{BODY_MARKER}");
+    let files = files.iter().map(|file| format!("- `{}`\n", file.display()));
+    push_rows(&mut body, &files.collect_vec(), room);
+    body.push_str(&end);
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
         let gap = if lock_at == 0 { "" } else { "\n" };
         body.insert_str(lock_at, &format!("{gap}{locked}"));
     }
     body
+}
+
+/// More than the headings of a description and its "And N more." lines take.
+const HEADINGS_LEN: usize = 1024;
+
+/// Adds the `rows` that end before `limit` to `body`, and how many do not.
+fn push_rows(body: &mut String, rows: &[String], limit: usize) {
+    let mut written = 0;
+    for row in rows {
+        if body.len() + row.len() > limit {
+            break;
+        }
+        body.push_str(row);
+        written += 1;
+    }
+    if rows.len() > written {
+        let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
+    }
 }
 
 /// How many files a row of the dependency table names.
@@ -4536,6 +4527,47 @@ mod tests {
             body.contains(&format!("\nAnd {} more.\n", 150 - listed)),
             "{body}"
         );
+    }
+
+    #[test]
+    fn a_long_description_keeps_its_end() {
+        let many = |prefix: &str| {
+            let paths = (0..2000).map(|i| PathBuf::from(format!("{prefix}/{i}/Cargo.toml")));
+            paths.collect_vec()
+        };
+        let changes = (0..2000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let changes = changes.collect_vec();
+        let advisories = (0..500).map(|i| FixedAdvisory {
+            id: format!("GHSA-{i}"),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
+            summary: "s".repeat(100),
+            url: "https://osv.dev/x".into(),
+        });
+        let updates =
+            closed::Updates::new(Path::new("."), &[], &BTreeSet::new(), &[], &changes, &[]);
+        assert!(!updates.to_string().is_empty());
+        let body = pr_body(
+            &[],
+            &changes,
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &many("a/long/path/to/a/member/of/the/workspace"),
+            "`mise deps upgrade --pr`",
+            &updates,
+        );
+        assert!(body.len() < BODY_LIMIT, "{}", body.len());
+        for part in [
+            "| package-0 |",
+            "- [GHSA-0]",
+            "/workspace/0/Cargo.toml`",
+            "\nOpened by `mise deps upgrade --pr`.",
+        ] {
+            assert!(body.contains(part), "{part}");
+        }
+        assert_eq!(body.matches("\nAnd ").count(), 3);
+        assert!(body.ends_with(&format!("{updates}{BODY_MARKER}\n")));
     }
 
     #[test]

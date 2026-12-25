@@ -656,13 +656,26 @@ async fn query(package: &OsvPackage, version: &str) -> Result<Vec<OsvVuln>> {
 }
 
 /// An advisory, as a pull request that fixes it lists it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "OsvVuln")]
 pub struct Advisory {
     pub id: String,
     pub aliases: Vec<String>,
     pub summary: String,
     pub url: String,
     vuln: Arc<OsvVuln>,
+}
+
+impl From<OsvVuln> for Advisory {
+    fn from(vuln: OsvVuln) -> Self {
+        Self {
+            url: format!("https://osv.dev/vulnerability/{}", vuln.id),
+            summary: vuln.summary(),
+            aliases: vuln.aliases.clone(),
+            id: vuln.id.clone(),
+            vuln: Arc::new(vuln),
+        }
+    }
 }
 
 impl Advisory {
@@ -732,17 +745,8 @@ pub async fn advisories(ids: Vec<String>) -> Result<Vec<Advisory>> {
         url.path_segments_mut()
             .expect("an https URL has a path")
             .extend(["vulns", &id]);
-        let vuln: OsvVuln = crate::http::HTTP
-            .json(url)
-            .await
-            .wrap_err_with(|| format!("reading {id} on OSV.dev"))?;
-        Ok(Advisory {
-            url: format!("https://osv.dev/vulnerability/{}", vuln.id),
-            summary: vuln.summary(),
-            aliases: vuln.aliases.clone(),
-            id: vuln.id.clone(),
-            vuln: Arc::new(vuln),
-        })
+        let advisory = crate::http::HTTP.json(url).await;
+        advisory.wrap_err_with(|| format!("reading {id} on OSV.dev"))
     })
     .await
 }

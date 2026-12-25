@@ -50,7 +50,9 @@ generated workflow can change between releases.
   advisory for a version in `Cargo.lock` or a JavaScript lockfile, the release
   that fixes it is taken at any age. Later releases still wait. The description
   lists the advisories an update fixes. mise sends OSV.dev the names and versions
-  of the locked packages that come from public registries, and no others.
+  of the locked packages that come from public registries, and no others. An npm
+  package with a scope can be private, so mise first asks the npm registry,
+  without a token, whether anyone can see it.
 
 ## Quick start
 
