@@ -536,10 +536,19 @@ impl<'a> GitBackendOptions<'a> {
     /// for an array, or under this platform's key) is not a change.
     fn install_options(&self) -> BTreeMap<String, String> {
         let mut result = self.lockfile_options(&PlatformTarget::from_current());
-        // Only filters which versions are listed.
-        result.remove("version_regex");
         // Has a record of its own: `AdditionalAssetsInstallState`.
         result.remove("additional_asset_patterns");
+        // A `url` is downloaded whatever the options that pick an asset say, and an
+        // `asset_pattern` replaces autodetection and its options.
+        let direct_url = result.contains_key("url");
+        if direct_url {
+            result.remove("asset_pattern");
+        }
+        if direct_url || result.contains_key("asset_pattern") {
+            for key in ["matching", "matching_regex", "libc", "no_app"] {
+                result.remove(key);
+            }
+        }
         let literal = self.raw().literal();
         for key in ["strip_components", "format", "rename_exe"] {
             if let Some(value) = lookup_value_with_fallback(&literal, key) {
@@ -554,10 +563,20 @@ impl<'a> GitBackendOptions<'a> {
             result.insert("bin_path".to_string(), bin_path);
         }
         if let Some(bins) = self.filter_bins() {
-            result.insert("filter_bins".to_string(), bins.join(","));
+            // As JSON, since a name can hold a comma.
+            result.insert(
+                "filter_bins".to_string(),
+                serde_json::json!(bins).to_string(),
+            );
         }
-        // A `url` can hold a login, which is not to be written into the install.
-        crate::lockfile::strip_lock_options_credentials(result)
+        // A `url` can hold a login or a token, which is not to be written into the install.
+        result
+            .into_iter()
+            .map(|(key, value)| {
+                let value = mise_util::redactions::strip_credentials_in_value(&value).into_owned();
+                (key, value)
+            })
+            .collect()
     }
 }
 
@@ -2510,17 +2529,19 @@ impl UnifiedGitBackend {
         if crate::install_layout::resolver::is_complete(&install_path) {
             return true;
         }
-        let expected = self.options(&tv.request.options()).install_options();
         // `mise x tool@1.0` where no config sets options for the tool asks for the version,
         // not for an install without options.
-        if expected.is_empty()
-            && matches!(
-                tv.request.source(),
-                ToolSource::Argument | ToolSource::Environment(..)
-            )
+        if matches!(
+            tv.request.source(),
+            ToolSource::Argument | ToolSource::Environment(..)
+        ) && self
+            .options(&tv.request.chosen_options())
+            .install_options()
+            .is_empty()
         {
             return true;
         }
+        let expected = self.options(&tv.request.options()).install_options();
         file::read_to_string(&record_path)
             .ok()
             .and_then(|body| toml::from_str::<InstallOptionsRecord>(&body).ok())
@@ -7270,11 +7291,14 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             ("bin = 'tool'", "bin = 'other'"),
             ("rename_exe = 'tool'", "rename_exe = { 'a-*' = 'a' }"),
             ("filter_bins = ['a']", "filter_bins = ['a', 'b']"),
+            ("filter_bins = ['a,b']", "filter_bins = ['a', 'b']"),
             ("strip_components = 1", "strip_components = 0"),
             ("format = 'raw'", "format = 'zip'"),
             ("bin_path = 'bin'", "bin_path = 'sbin'"),
             ("asset_pattern = 'a-*'", "asset_pattern = 'b-*'"),
             ("matching = 'a'", "matching = 'b'"),
+            // Picks between the tags `1.0.0` and `v1.0.0` of one version.
+            ("version_regex = '^v'", "version_regex = '^[0-9]'"),
             ("libc = 'musl'", "libc = 'glibc'"),
         ] {
             backend.record_install_options(&config("")).unwrap();
@@ -7293,11 +7317,22 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             ("strip_components = 1", "strip_components = '1'"),
             ("libc = 'gnu'", "libc = 'glibc'"),
             ("bin = 'tool'", "bin = 'tool'\nprerelease = true"),
-            ("bin = 'tool'", "bin = 'tool'\nversion_regex = '^v'"),
+            // `asset_pattern` picks the asset without these.
+            (
+                "asset_pattern = 'a-*'",
+                "asset_pattern = 'a-*'\nmatching = 'a'\nmatching_regex = 'a'\nlibc = 'musl'\nno_app = true",
+            ),
         ] {
             backend.record_install_options(&config(one)).unwrap();
             assert!(matches(other), "{one} and {other} are the same install");
         }
+        // Nor is one that a `url` makes mise ignore.
+        let platform = PlatformTarget::from_current().to_key();
+        let url = format!("platforms.{platform}.url = 'https://example.com/tool.gz'");
+        backend.record_install_options(&config(&url)).unwrap();
+        assert!(matches(&format!(
+            "asset_pattern = 'a-*'\nmatching = 'a'\nlibc = 'musl'\n{url}"
+        )));
 
         file::write(tmp.path().join(INSTALL_OPTIONS_FILENAME), "not toml").unwrap();
         assert!(!matches(""));
@@ -7328,22 +7363,60 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
     }
 
     #[test]
-    fn test_install_options_record_holds_no_login() {
+    fn test_registry_defaults_do_not_make_a_bare_version_ask_for_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ba = Arc::new(BackendArg::from("rebar"));
+        let backend = UnifiedGitBackend::from_arg((*ba).clone());
+        let tv = |request: ToolRequest| {
+            let mut tv = ToolVersion::new(request, "3.27.1".to_string());
+            tv.install_path = Some(tmp.path().to_path_buf());
+            tv
+        };
+        let with_bin = |source: ToolSource, bin: &str| {
+            let mut options = ToolVersionOptions::default();
+            options.opts.insert("bin".into(), bin.into());
+            tv(ToolRequest::new_with_options(ba.clone(), "3.27.1", options, source).unwrap())
+        };
+        let config = with_bin(ToolSource::MiseToml("/tmp/mise.toml".into()), "rb");
+        let bare = tv(ToolRequest::new(ba.clone(), "3.27.1", ToolSource::Argument).unwrap());
+        assert_eq!(
+            bare.request
+                .options()
+                .get_string("asset_pattern")
+                .as_deref(),
+            Some("rebar3"),
+            "the registry entry this test relies on sets no option any more"
+        );
+
+        backend.record_install_options(&config).unwrap();
+        assert!(backend.recorded_install_options_match(&config));
+        assert!(backend.recorded_install_options_match(&bare));
+        assert!(!backend.recorded_install_options_match(&with_bin(ToolSource::Argument, "other")));
+    }
+
+    #[test]
+    fn test_install_options_record_holds_no_credentials() {
         let backend = create_test_backend();
         let tmp = tempfile::tempdir().unwrap();
         let platform = PlatformTarget::from_current().to_key();
-        let options =
-            format!("platforms.{platform}.url = 'https://user:hunter2@example.com/tool.tar.gz'");
-        let tv = install_options_tv(
-            tmp.path(),
-            ToolSource::MiseToml("/tmp/mise.toml".into()),
-            &options,
-        );
-        backend.record_install_options(&tv).unwrap();
+        let tv = |login: &str, id: &str, token: &str| {
+            let url = format!("https://{login}@example.com/tool.gz?id={id}&private_token={token}");
+            install_options_tv(
+                tmp.path(),
+                ToolSource::MiseToml("/tmp/mise.toml".into()),
+                &format!("platforms.{platform}.url = '{url}'"),
+            )
+        };
+        let installed = tv("user:hunter2", "1", "s3cret");
+        backend.record_install_options(&installed).unwrap();
         let body = file::read_to_string(tmp.path().join(INSTALL_OPTIONS_FILENAME)).unwrap();
-        assert!(body.contains("example.com/tool.tar.gz"), "{body}");
+        assert!(body.contains("example.com/tool.gz?id=1"), "{body}");
         assert!(!body.contains("hunter2"), "{body}");
-        assert!(backend.recorded_install_options_match(&tv));
+        assert!(!body.contains("s3cret"), "{body}");
+        assert!(backend.recorded_install_options_match(&installed));
+        // Another credential downloads the same file; another file does not match.
+        assert!(backend.recorded_install_options_match(&tv("user:new", "1", "rotated")));
+        assert!(!backend.recorded_install_options_match(&tv("user:hunter2", "2", "s3cret")));
     }
 
     #[test]

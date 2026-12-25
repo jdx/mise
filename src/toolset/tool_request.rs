@@ -587,6 +587,11 @@ impl ToolRequest {
         ])
     }
 
+    /// See [`ResolvedToolOptions::chosen_options`].
+    pub(crate) fn chosen_options(&self) -> ToolVersionOptions {
+        self.resolved_options().chosen_options()
+    }
+
     fn resolved_options(&self) -> &ResolvedToolOptions {
         match self {
             Self::Version { options: o, .. }
