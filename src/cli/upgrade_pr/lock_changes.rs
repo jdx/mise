@@ -10,6 +10,7 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 use serde::Deserialize;
 
+use super::deps_upgrade::group::go_unquote;
 use super::links::{self, Source};
 
 /// Rows beyond this are only counted.
@@ -175,6 +176,40 @@ fn shown(version: &str) -> String {
     }
 }
 
+/// The versions the lockfile at `path` holds of packages that came from a
+/// public registry, with that registry.
+pub(in crate::cli) fn public_packages(path: &Path, contents: &str) -> Result<Vec<PublicPackage>> {
+    if !is_supported(path) {
+        return Ok(vec![]);
+    }
+    let packages = packages(file_name(path), contents)?.into_iter();
+    Ok(packages
+        .flat_map(|(name, versions)| {
+            let versions = versions.into_iter();
+            versions.filter_map(move |(version, source)| Some((name.clone(), version, source?)))
+        })
+        .collect())
+}
+
+/// Every package the lockfile at `path` holds and each version of it, wherever
+/// it came from.
+pub(in crate::cli) fn all_packages(
+    path: &Path,
+    contents: &str,
+) -> Result<BTreeSet<(String, String)>> {
+    let packages = packages(file_name(path), contents)?.into_iter();
+    Ok(packages
+        .flat_map(|(name, versions)| {
+            versions
+                .into_keys()
+                .map(move |version| (name.clone(), version))
+        })
+        .collect())
+}
+
+/// A package's name, a version of it and the registry it came from.
+type PublicPackage = (String, String, Source);
+
 fn packages(file: &str, contents: &str) -> Result<Packages> {
     let locked = match file {
         "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
@@ -236,17 +271,21 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
 /// The `name (version)` lines of each `specs:` block. Deeper lines are a
 /// gem's requirements.
 fn gem_packages(contents: &str) -> Vec<Locked> {
-    let (mut revision, mut source) = (None, None);
+    let (mut revision, mut source, mut remotes) = (None, None, 0);
     contents
         .lines()
         .filter_map(|line| {
             // A section starts at the margin, and names its commit or registry.
             if !line.starts_with(' ') {
-                (revision, source) = (None, None);
+                (revision, source, remotes) = (None, None, 0);
             } else if let Some(commit) = line.strip_prefix("  revision: ") {
                 revision = Some(commit);
-            } else if line == "  remote: https://rubygems.org/" {
-                source = Some(Source::RubyGems);
+            } else if let Some(remote) = line.strip_prefix("  remote: ") {
+                // An older Bundler lists several remotes in one section, which
+                // does not say where each gem is from.
+                source =
+                    (remotes == 0 && remote == "https://rubygems.org/").then_some(Source::RubyGems);
+                remotes += 1;
             }
             let line = line.strip_prefix("    ").filter(|l| !l.starts_with(' '))?;
             let (name, version) = line.strip_suffix(')')?.split_once(" (")?;
@@ -265,36 +304,38 @@ fn gem_packages(contents: &str) -> Vec<Locked> {
 fn go_packages(contents: &str) -> Vec<Locked> {
     let mut required = false;
     let mut packages: Vec<Locked> = vec![];
-    let mut replaced = BTreeSet::new();
-    let locked = |name, version| (unquote(name), unquote(version), Some(Source::Go));
+    let mut replaced: Vec<(String, Option<String>)> = vec![];
+    // A word Go would not read as a module or version names nothing.
+    let read = |word: &str| go_unquote(word).filter(|w| !w.contains(char::is_whitespace));
+    let locked = |name, version| Some((read(name)?, read(version)?, Some(Source::Go)));
     for line in contents.lines() {
         let words = line.split("//").next().unwrap_or_default();
         let words = words.split_whitespace().collect_vec();
         match words.as_slice() {
-            // `replace` names the module on the line or opens a block of them.
-            ["replace", name, ..] if words.contains(&"=>") => {
-                replaced.insert(unquote(name));
+            // `replace` names the module on the line or opens a block of them,
+            // with the one version it is for, if any.
+            ["replace", name, "=>", ..] | [name, "=>", ..] => {
+                replaced.extend(read(name).map(|name| (name, None)));
             }
-            [name, ..] if words.contains(&"=>") => {
-                replaced.insert(unquote(name));
+            ["replace", name, version, "=>", ..] | [name, version, "=>", ..] => {
+                replaced.extend(read(name).zip(read(version).map(Some)));
             }
             ["require", "("] => required = true,
             [")"] => required = false,
-            ["require", name, version] => packages.push(locked(name, version)),
-            [name, version] if required => packages.push(locked(name, version)),
+            ["require", name, version] => packages.extend(locked(name, version)),
+            [name, version] if required => packages.extend(locked(name, version)),
             _ => {}
         }
     }
-    for (name, _, source) in &mut packages {
-        if replaced.contains(name) {
+    for (name, version, source) in &mut packages {
+        let replaces = |(module, only): &(String, Option<String>)| {
+            module == name && only.as_ref().is_none_or(|only| only == version)
+        };
+        if replaced.iter().any(replaces) {
             *source = None;
         }
     }
     packages
-}
-
-fn unquote(word: &str) -> String {
-    word.trim_matches('"').to_string()
 }
 
 /// The JavaScript formats, read by the parsers of the embedded aube.
@@ -531,6 +572,25 @@ mod tests {
         assert!(gems.contains("| `rack` | `3.0.0` | - |"));
         assert!(gems.contains("| `rake` | - | `13.0.0` |"));
         assert!(!gems.contains("webrick"));
+        // Which of several remotes a gem is from is not said.
+        for remotes in [
+            "https://gems.acme.dev/\n  remote: https://rubygems.org/",
+            "https://rubygems.org/\n  remote: https://gems.acme.dev/",
+        ] {
+            let lock = format!("GEM\n  remote: {remotes}\n  specs:\n    rake (13.0.0)\n");
+            assert!(
+                public_packages(Path::new("Gemfile.lock"), &lock)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.0.0)\n";
+        assert_eq!(
+            public_packages(Path::new("Gemfile.lock"), lock)
+                .unwrap()
+                .len(),
+            1
+        );
         let go = table(
             "go.mod",
             "module a\n\nrequire (\n\tx.dev/b v1.0.0 // indirect\n)\n",
@@ -548,6 +608,37 @@ mod tests {
                 |version: &str| format!("module a\n\nrequire x.dev/b {version}\n\n{replace}\n");
             let go = table("go.mod", &lock("v1.0.0"), &lock("v1.1.0"));
             assert!(go.contains("| `x.dev/b` | `v1.0.0` | `v1.1.0` |"), "{go}");
+        }
+        // One for another version leaves this one as it is.
+        let lock = |version: &str| {
+            format!("module a\n\nrequire x.dev/b {version}\n\nreplace x.dev/b v1.0.0 => ../b\n")
+        };
+        let go = table("go.mod", &lock("v1.0.0"), &lock("v1.1.0"));
+        assert!(
+            go.contains("| [`v1.1.0`](https://pkg.go.dev/x.dev/b@v1.1.0) |"),
+            "{go}"
+        );
+    }
+
+    #[test]
+    fn reads_quoted_modules_as_go_does() {
+        let names = |go_mod: &str| {
+            let packages = public_packages(Path::new("go.mod"), go_mod).unwrap();
+            packages.into_iter().map(|(name, ..)| name).collect_vec()
+        };
+        for module in [
+            r#""git.\x63orp.dev/b""#,
+            "`git.corp.dev/b`",
+            r#""git.corp.dev/b""#,
+        ] {
+            let required = format!("module a\n\nrequire {module} v1.0.0\n");
+            assert_eq!(names(&required), ["git.corp.dev/b"]);
+            let replaced = format!("{required}\nreplace git.corp.dev/b => ../b\n");
+            assert!(names(&replaced).is_empty());
+        }
+        // Go reads no module from these.
+        for module in [r#""git.\qcorp.dev/b""#, r#""git.corp.dev/b"#, r#""a\nb""#] {
+            assert!(names(&format!("module a\n\nrequire {module} v1.0.0\n")).is_empty());
         }
     }
 

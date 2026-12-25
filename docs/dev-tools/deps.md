@@ -532,6 +532,13 @@ To give new releases a week to settle, run `mise deps upgrade --minimum-release-
 The same flag works with `mise upgrade --deps`, including in PR mode. Without
 the flag, each package manager keeps its own defaults.
 
+A release that fixes a known vulnerability in a locked version does not wait,
+for Cargo and npm: mise looks up the locked packages from public registries on
+[OSV.dev](https://osv.dev), and lets exactly the release each advisory names
+through. A fix that has an advisory of its own, one the locked version does not
+have, waits too, unless a later release fixes both. If the lookup fails, mise
+warns and every release waits.
+
 - uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
   minimum release age in minutes, rounded up. Package manager exclusions
   still apply. Both resolvers may choose an older release if an existing

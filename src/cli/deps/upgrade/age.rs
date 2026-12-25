@@ -101,7 +101,7 @@ impl ProjectLock {
                 {
                     bail!("invalid crate name {:?}", pkg.name);
                 }
-                if self.age_exclude.contains(&pkg.name) {
+                if self.age_exclude.contains(&pkg.name) || self.is_fix(&pkg.name, &pkg.version) {
                     continue;
                 }
                 let releases = match cache.entry(pkg.name.clone()) {
@@ -118,16 +118,19 @@ impl ProjectLock {
                     .iter()
                     .filter(|p| p.name == pkg.name && p.source == pkg.source)
                     .map(|p| p.version.as_str());
-                let versions = match replacements(releases, &pkg.version, cutoff, locked)
+                let versions =
+                    match replacements(releases, &pkg.version, cutoff, locked, |version| {
+                        self.is_fix(&pkg.name, version)
+                    })
                     .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
-                {
-                    Ok(None) => continue,
-                    Ok(Some(versions)) => versions,
-                    Err(err) => {
-                        blocked = Some(err);
-                        continue;
-                    }
-                };
+                    {
+                        Ok(None) => continue,
+                        Ok(Some(versions)) => versions,
+                        Err(err) => {
+                            blocked = Some(err);
+                            continue;
+                        }
+                    };
                 // A young child can be pinned by another newly selected
                 // crate. Try the other candidates before giving up on it.
                 for version in versions {
@@ -216,6 +219,7 @@ fn replacements<'a>(
     selected: &str,
     cutoff: Timestamp,
     locked: impl IntoIterator<Item = &'a str>,
+    is_fix: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<String>>> {
     let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
     let date = releases
@@ -247,7 +251,7 @@ fn replacements<'a>(
     };
     let available = releases
         .iter()
-        .filter(|r| published(r).is_some_and(|date| date <= cutoff))
+        .filter(|r| published(r).is_some_and(|date| date <= cutoff) || is_fix(&r.version))
         .filter_map(|r| compatible_version(&r.version))
         .max();
     let choices: BTreeSet<_> = locked
@@ -273,6 +277,7 @@ mod tests {
             lockfile: dir.join("Cargo.lock"),
             provider: "cargo",
             age_exclude: BTreeSet::new(),
+            fixes: Default::default(),
             cutoff: None,
             command: DepsCommand {
                 inline: false,
@@ -447,36 +452,46 @@ mod tests {
             created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
             ..Default::default()
         });
-        assert_eq!(replacements(&versions, "0.2.0", cutoff, []).unwrap(), None);
         assert_eq!(
-            replacements(&versions, "0.2.1", cutoff, [])
+            replacements(&versions, "0.2.0", cutoff, [], |_| false).unwrap(),
+            None
+        );
+        assert_eq!(
+            replacements(&versions, "0.2.1", cutoff, [], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.0"]
         );
         assert_eq!(
-            replacements(&versions, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&versions, "0.2.2", cutoff, ["0.2.1"], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.1", "0.2.0"]
+        );
+        // A young release that fixes an advisory is one to go back to.
+        assert_eq!(
+            replacements(&versions, "0.2.2", cutoff, [], |v| v == "0.2.1")
+                .unwrap()
+                .unwrap(),
+            ["0.2.1"]
         );
         let filtered: Vec<_> = versions
             .into_iter()
             .filter(|r| r.version != "0.2.1")
             .collect();
         assert_eq!(
-            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.1", "0.2.0"]
         );
         assert_eq!(
-            replacements(&filtered, "0.2.2", cutoff, [])
+            replacements(&filtered, "0.2.2", cutoff, [], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.0"]
         );
-        assert!(replacements(&filtered, "0.3.0", cutoff, []).is_err());
-        assert!(replacements(&filtered, "1.0.0", cutoff, []).is_err());
+        assert!(replacements(&filtered, "0.3.0", cutoff, [], |_| false).is_err());
+        assert!(replacements(&filtered, "1.0.0", cutoff, [], |_| false).is_err());
     }
 }

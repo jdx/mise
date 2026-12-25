@@ -35,7 +35,7 @@ use super::deps::upgrade as deps_upgrade;
 
 mod closed;
 pub(super) mod links;
-mod lock_changes;
+pub(super) mod lock_changes;
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -220,6 +220,8 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
+    /// The lockfile that no longer has the version. `None` for a tool.
+    pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
 }
@@ -1365,7 +1367,9 @@ where
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
     }
-    let advisories = fixed_advisories(before, &after, &tools).await;
+    let mut advisories = fixed_advisories(before, &after, &tools).await;
+    let locks = &start.project.locks;
+    advisories.extend(fixed_package_advisories(git, &start.head.commit, &files, locks).await);
 
     let title = opts.title.clone().unwrap_or_else(|| {
         let locks = files
@@ -1653,7 +1657,7 @@ where
         && repo
             .open_pull(&target.branch, &target.base)
             .await?
-            .is_none()
+            .is_none_or(|now| now.number != open.number)
     {
         info!(
             "pull request #{} was closed during the run, so nothing was pushed to {}",
@@ -2150,6 +2154,7 @@ async fn fixed_advisories(
             id: f.id,
             tool: f.tool,
             version: f.version,
+            lockfile: None,
             summary: f.summary,
             url: f.url,
         })
@@ -2221,10 +2226,22 @@ fn pr_body(
     command: &str,
     updates: &closed::Updates,
 ) -> String {
+    let end = format!(
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n{updates}{BODY_MARKER}\n"
+    );
+    // What the lists share: the end and the headings always fit.
+    let room = BODY_LIMIT.saturating_sub(end.len() + HEADINGS_LEN);
+    // The two tables share half of it, so neither takes the other's place.
+    let table = room
+        / if tools.is_empty() || changes.is_empty() {
+            2
+        } else {
+            4
+        };
     let mut body = String::new();
     if !tools.is_empty() {
         body.push_str("| Tool | From | To | Release notes |\n| --- | --- | --- | --- |\n");
-        for tool in tools {
+        let rows = tools.iter().map(|tool| {
             let notes = tool
                 .to
                 .iter()
@@ -2234,15 +2251,15 @@ fn pr_body(
                         .map(|url| format!("[{}]({url})", cell(version)))
                 })
                 .join(", ");
-            let _ = writeln!(
-                body,
-                "| {} | {} | {} | {} |",
+            format!(
+                "| {} | {} | {} | {} |\n",
                 cell(&tool.name),
                 cell(&versions_text(&tool.from)),
                 cell(&versions_text(&tool.to)),
                 notes
-            );
-        }
+            )
+        });
+        push_rows(&mut body, &rows.collect_vec(), table);
     }
     if !changes.is_empty() {
         if !tools.is_empty() {
@@ -2252,57 +2269,61 @@ fn pr_body(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
         let rows = dependency_rows(changes, lock_changes, lockfiles);
-        // Half the description at most, so the rest of it fits.
-        let limit = body.len() + BODY_LIMIT / 2;
-        let mut written = 0;
-        for row in &rows {
-            if body.len() + row.len() > limit {
-                break;
-            }
-            body.push_str(row);
-            written += 1;
-        }
-        if rows.len() > written {
-            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
-        }
+        let limit = body.len() + table;
+        push_rows(&mut body, &rows, limit);
     }
     // The lockfile section goes here, sized to what the rest leaves over.
     let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
-        for a in advisories {
+        let rows = advisories.iter().map(|a| {
             let summary = if a.summary.is_empty() {
                 String::new()
             } else {
                 format!(": {}", a.summary.replace('\n', " "))
             };
-            let _ = writeln!(
-                body,
-                "- [{}]({}) in {}@{}{summary}",
+            // Another lockfile can keep the version, so say which one lost it.
+            let lockfile = match &a.lockfile {
+                Some(file) => format!(" (`{}`)", file.display()),
+                None => String::new(),
+            };
+            format!(
+                "- [{}]({}) in {}@{}{lockfile}{summary}\n",
                 a.id, a.url, a.tool, a.version
-            );
-        }
+            )
+        });
+        let rows = rows.unique().collect_vec();
+        let limit = body.len() + room / 4;
+        push_rows(&mut body, &rows, limit);
     }
     body.push_str("\n### Files\n\n");
-    for file in files {
-        let _ = writeln!(body, "- `{}`", file.display());
-    }
-    let _ = write!(
-        body,
-        "\nOpened by {command}. A later run replaces this branch and description.\n\n"
-    );
-    // Without room for it, closing the pull request turns nothing down.
-    let updates = updates.to_string();
-    if body.len() + updates.len() + BODY_MARKER.len() < BODY_LIMIT {
-        body.push_str(&updates);
-    }
-    let _ = writeln!(body, "{BODY_MARKER}");
+    let files = files.iter().map(|file| format!("- `{}`\n", file.display()));
+    push_rows(&mut body, &files.collect_vec(), room);
+    body.push_str(&end);
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
         let gap = if lock_at == 0 { "" } else { "\n" };
         body.insert_str(lock_at, &format!("{gap}{locked}"));
     }
     body
+}
+
+/// More than the headings of a description and its "And N more." lines take.
+const HEADINGS_LEN: usize = 1024;
+
+/// Adds the `rows` that end before `limit` to `body`, and how many do not.
+fn push_rows(body: &mut String, rows: &[String], limit: usize) {
+    let mut written = 0;
+    for row in rows {
+        if body.len() + row.len() > limit {
+            break;
+        }
+        body.push_str(row);
+        written += 1;
+    }
+    if rows.len() > written {
+        let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
+    }
 }
 
 /// How many files a row of the dependency table names.
@@ -2391,28 +2412,10 @@ fn lockfile_changes(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<lock_changes::LockChange> {
-    files
-        .iter()
-        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
-        .flat_map(|file| {
-            let read = || -> Result<_> {
-                // A path in a tree is written with `/` on every platform.
-                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
-                let blob = git
-                    .cmd()
-                    .args(["cat-file", "blob", &format!("{base}:{path}")])
-                    .output()?;
-                // A lockfile the update created has nothing to compare with.
-                if !blob.status.success() {
-                    return Ok(vec![]);
-                }
-                lock_changes::changes(
-                    file,
-                    std::str::from_utf8(&blob.stdout)?,
-                    &std::fs::read_to_string(git.root.join(file))?,
-                )
-            };
-            read().unwrap_or_else(|err| {
+    changed_lockfiles(git, base, files, locks)
+        .into_iter()
+        .flat_map(|(file, before, after)| {
+            lock_changes::changes(&file, &before, &after).unwrap_or_else(|err| {
                 warn!(
                     "could not list the versions changed in {}: {err:#}",
                     file.display()
@@ -2421,6 +2424,68 @@ fn lockfile_changes(
             })
         })
         .collect()
+}
+
+/// Each lockfile mise can read that changed since `base`, as it was and as it
+/// is. One the update created has nothing to compare with.
+fn changed_lockfiles(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, String, String)> {
+    files
+        .iter()
+        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .filter_map(|file| {
+            let read = || -> Result<Option<(String, String)>> {
+                // A path in a tree is written with `/` on every platform.
+                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+                let blob = git
+                    .cmd()
+                    .args(["cat-file", "blob", &format!("{base}:{path}")])
+                    .output()?;
+                if !blob.status.success() {
+                    return Ok(None);
+                }
+                let after = std::fs::read_to_string(git.root.join(file))?;
+                Ok(Some((String::from_utf8(blob.stdout)?, after)))
+            };
+            let (before, after) = read().unwrap_or_else(|err| {
+                warn!("could not read {}: {err:#}", file.display());
+                None
+            })?;
+            Some((file.clone(), before, after))
+        })
+        .collect()
+}
+
+/// The advisories for packages in the changed lockfiles that the update fixes.
+/// A failed lookup leaves them out rather than the pull request.
+async fn fixed_package_advisories(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<FixedAdvisory> {
+    let mut fixed = vec![];
+    for (file, before, after) in changed_lockfiles(git, base, files, locks) {
+        match deps_upgrade::advisories::fixed(&git.root.join(&file), &before, &after).await {
+            Ok(found) => fixed.extend(found.into_iter().map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                lockfile: Some(file.clone()),
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })),
+            Err(err) => warn!(
+                "could not look up advisories for {}: {err:#}",
+                file.display()
+            ),
+        }
+    }
+    fixed
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -4254,6 +4319,7 @@ mod tests {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
                 version: "20.1.0".into(),
+                lockfile: None,
                 summary: "bad".into(),
                 url: "https://osv.dev/GHSA-1".into(),
             }],
@@ -4441,6 +4507,94 @@ mod tests {
             shown: None,
             release: None,
         }
+    }
+
+    #[test]
+    fn many_advisories_leave_room_for_the_rest_of_the_body() {
+        let advisories = (0..300).map(|i| FixedAdvisory {
+            id: format!("GHSA-{}", i / 2),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
+            summary: "s".repeat(500),
+            url: "https://osv.dev/x".into(),
+        });
+        let body = pr_body(
+            &[],
+            &[],
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.len() < BODY_LIMIT / 3);
+        assert_eq!(body.matches("[GHSA-0]").count(), 1);
+        let listed = body.matches("- [GHSA-").count();
+        assert!(
+            body.contains(&format!("\nAnd {} more.\n", 150 - listed)),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_long_tool_table_leaves_room_for_the_dependencies() {
+        let tools = (0..3000).map(|i| change(&format!("tool-{i}"), &["1.0.0"], &["2.0.0"]));
+        let changes = (0..3000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let body = pr_body(
+            &tools.collect_vec(),
+            &changes.collect_vec(),
+            (&[], &BTreeSet::new()),
+            &[],
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.contains("| tool-0 |"), "{body}");
+        assert!(body.contains("package-0"), "{body}");
+        assert!(body.contains("- `Cargo.lock`"), "{body}");
+        assert!(body.len() <= BODY_LIMIT);
+    }
+
+    #[test]
+    fn a_long_description_keeps_its_end() {
+        let many = |prefix: &str| {
+            let paths = (0..2000).map(|i| PathBuf::from(format!("{prefix}/{i}/Cargo.toml")));
+            paths.collect_vec()
+        };
+        let changes = (0..2000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let changes = changes.collect_vec();
+        let advisories = (0..500).map(|i| FixedAdvisory {
+            id: format!("GHSA-{i}"),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
+            summary: "s".repeat(100),
+            url: "https://osv.dev/x".into(),
+        });
+        let updates =
+            closed::Updates::new(Path::new("."), &[], &BTreeSet::new(), &[], &changes, &[]);
+        assert!(!updates.to_string().is_empty());
+        let body = pr_body(
+            &[],
+            &changes,
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &many("a/long/path/to/a/member/of/the/workspace"),
+            "`mise deps upgrade --pr`",
+            &updates,
+        );
+        assert!(body.len() < BODY_LIMIT, "{}", body.len());
+        for part in [
+            "| package-0 |",
+            "- [GHSA-0]",
+            "/workspace/0/Cargo.toml`",
+            "\nOpened by `mise deps upgrade --pr`.",
+        ] {
+            assert!(body.contains(part), "{part}");
+        }
+        assert_eq!(body.matches("\nAnd ").count(), 3);
+        assert!(body.ends_with(&format!("{updates}{BODY_MARKER}\n")));
     }
 
     #[test]

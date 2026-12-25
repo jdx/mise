@@ -15,7 +15,7 @@ use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, eyre};
 use serde_json::Deserializer;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::Semaphore;
@@ -1745,6 +1745,34 @@ async fn effective_go_routing(
         answers.insert(key, answer.clone());
     }
     answer
+}
+
+/// The patterns of the modules that Go, run with `env` on top of the process
+/// environment without `removed`, does not ask the public proxy about. None when it cannot say, or uses another proxy, which can serve
+/// private modules that no pattern names.
+pub async fn private_modules(
+    env: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    // Go is asked in this environment alone, so what the shell sets has to be
+    // in it.
+    let env = crate::backend::npm_registry::process_env_with(env.clone(), removed)
+        .into_iter()
+        .collect();
+    let routing = effective_go_routing(OsStr::new("go"), &env, GO_ENV_DEADLINE).await?;
+    if routing.get("GOPROXY")? != DEFAULT_GOPROXY {
+        return None;
+    }
+    let patterns = ["GOPRIVATE", "GONOPROXY"]
+        .iter()
+        .filter_map(|key| routing.get(*key));
+    Some(
+        patterns
+            .flat_map(|patterns| patterns.split(','))
+            .map(|pattern| pattern.trim().trim_end_matches('/').to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect(),
+    )
 }
 
 /// The [`GO_ROUTING_SETTINGS`] from `go env -json` output, or `None` unless it

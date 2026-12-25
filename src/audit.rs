@@ -37,7 +37,7 @@ pub struct OsvPackage {
 }
 
 impl OsvPackage {
-    fn new(ecosystem: &str, name: impl Into<String>) -> Self {
+    pub fn new(ecosystem: &str, name: impl Into<String>) -> Self {
         Self {
             ecosystem: ecosystem.to_string(),
             name: name.into(),
@@ -655,6 +655,102 @@ async fn query(package: &OsvPackage, version: &str) -> Result<Vec<OsvVuln>> {
     }
 }
 
+/// An advisory, as a pull request that fixes it lists it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "OsvVuln")]
+pub struct Advisory {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub summary: String,
+    pub url: String,
+    vuln: Arc<OsvVuln>,
+}
+
+impl From<OsvVuln> for Advisory {
+    fn from(vuln: OsvVuln) -> Self {
+        Self {
+            url: format!("https://osv.dev/vulnerability/{}", vuln.id),
+            summary: vuln.summary(),
+            aliases: vuln.aliases.clone(),
+            id: vuln.id.clone(),
+            vuln: Arc::new(vuln),
+        }
+    }
+}
+
+impl Advisory {
+    /// The release that ends the range of affected versions `version` of
+    /// `package` is in. None when it is in none, or when the advisory names no
+    /// fix for that range.
+    pub fn fix_after(
+        &self,
+        package: &OsvPackage,
+        version: &semver::Version,
+    ) -> Option<semver::Version> {
+        self.vuln.fix_after(package, version)
+    }
+
+    /// Whether `other` is about the same vulnerability, under any id.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let names = |advisory: &Self| {
+            let aliases = advisory.aliases.iter().cloned();
+            aliases.chain([advisory.id.clone()]).collect::<HashSet<_>>()
+        };
+        !names(self).is_disjoint(&names(other))
+    }
+}
+
+/// The ids of the advisories for each version of a package in `packages`, in
+/// their order. Many versions take one request.
+pub async fn advisory_ids(packages: &[(OsvPackage, String)]) -> Result<Vec<Vec<String>>> {
+    let mut ids = vec![vec![]; packages.len()];
+    let mut pending = (0..packages.len()).map(|i| (i, None)).collect_vec();
+    while !pending.is_empty() {
+        let mut next = vec![];
+        for chunk in pending.chunks(OSV_BATCH_LIMIT) {
+            let queries = chunk
+                .iter()
+                .map(|(i, page_token): &(usize, Option<String>)| QueryRequest {
+                    package: &packages[*i].0,
+                    version: Some(&packages[*i].1),
+                    page_token: page_token.clone(),
+                })
+                .collect();
+            let res: BatchResponse = post("querybatch", &BatchRequest { queries })
+                .await
+                .wrap_err("looking up packages on OSV.dev")?;
+            ensure!(
+                res.results.len() == chunk.len(),
+                "OSV.dev answered {} of {} package lookups",
+                res.results.len(),
+                chunk.len()
+            );
+            for ((i, _), result) in chunk.iter().zip(res.results) {
+                let found = result.vulns.iter().filter_map(|v| v["id"].as_str());
+                ids[*i].extend(found.map(str::to_string));
+                if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
+                    next.push((*i, Some(token)));
+                }
+            }
+        }
+        pending = next;
+    }
+    Ok(ids)
+}
+
+/// The advisories with these ids.
+pub async fn advisories(ids: Vec<String>) -> Result<Vec<Advisory>> {
+    crate::parallel::parallel(ids, |id| async move {
+        let mut url = Url::parse(OSV_API)?;
+        url.path_segments_mut()
+            .expect("an https URL has a path")
+            .extend(["vulns", &id]);
+        let advisory = crate::http::HTTP.json(url).await;
+        advisory.wrap_err_with(|| format!("reading {id} on OSV.dev"))
+    })
+    .await
+}
+
 /// Which of `packages` OSV has any advisory for, in any version.
 async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>> {
     let mut known = HashSet::new();
@@ -698,7 +794,8 @@ async fn known_packages(packages: Vec<OsvPackage>) -> Result<HashSet<OsvPackage>
 }
 
 async fn post<T: DeserializeOwned, B: Serialize>(path: &str, body: &B) -> Result<T> {
-    let url = Url::parse(&format!("{OSV_API}/{path}"))?;
+    let mut url = Url::parse(&format!("{OSV_API}/{path}"))?;
+    crate::http::apply_url_replacements(&mut url);
     let client = crate::http::HTTP.reqwest()?;
     crate::http::retry_async("POST", &url, || async {
         Ok(client
@@ -751,7 +848,57 @@ struct OsvRange {
 
 #[derive(Debug, Deserialize)]
 struct OsvEvent {
+    introduced: Option<String>,
     fixed: Option<String>,
+    last_affected: Option<String>,
+}
+
+impl OsvRange {
+    /// See [`Advisory::fix_after`]. A range with a version that is not semver
+    /// names no fix.
+    fn fix_after(&self, version: &semver::Version) -> Option<semver::Version> {
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Event {
+            Introduced,
+            Fixed,
+            LastAffected,
+        }
+        let parse = |version: &str| match version {
+            "0" => Some(semver::Version::new(0, 0, 0)),
+            version => {
+                let mut version = semver::Version::parse(version).ok()?;
+                // Build metadata does not order releases.
+                version.build = semver::BuildMetadata::EMPTY;
+                Some(version)
+            }
+        };
+        let mut events = vec![];
+        for event in &self.events {
+            for (version, event) in [
+                (&event.introduced, Event::Introduced),
+                (&event.fixed, Event::Fixed),
+                (&event.last_affected, Event::LastAffected),
+            ] {
+                if let Some(version) = version {
+                    events.push((parse(version)?, event));
+                }
+            }
+        }
+        events.sort();
+        let mut affected = false;
+        for (at, event) in events {
+            match event {
+                Event::Introduced if at <= *version || at == semver::Version::new(0, 0, 0) => {
+                    affected = true;
+                }
+                Event::Fixed if at <= *version => affected = false,
+                Event::LastAffected if at < *version => affected = false,
+                Event::Fixed if affected => return Some(at),
+                _ => return None,
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -800,15 +947,29 @@ impl OsvVuln {
     /// The fixed versions the advisory lists for `package`. Fixes in a
     /// `GIT` range are commits, not versions, so those are left out.
     fn fixed_versions(&self, package: &OsvPackage) -> Vec<String> {
+        self.ranges(package)
+            .flat_map(|r| &r.events)
+            .filter_map(|e| e.fixed.clone())
+            .unique()
+            .collect()
+    }
+
+    /// The ranges of versions of `package` it affects.
+    fn ranges(&self, package: &OsvPackage) -> impl Iterator<Item = &OsvRange> {
         self.affected
             .iter()
             .filter(|a| a.package.as_ref().is_some_and(|p| same_package(p, package)))
             .flat_map(|a| &a.ranges)
             .filter(|r| r.r#type != "GIT")
-            .flat_map(|r| &r.events)
-            .filter_map(|e| e.fixed.clone())
-            .unique()
-            .collect()
+    }
+
+    fn fix_after(
+        &self,
+        package: &OsvPackage,
+        version: &semver::Version,
+    ) -> Option<semver::Version> {
+        let ranges = self.ranges(package);
+        ranges.filter_map(|range| range.fix_after(version)).max()
     }
 }
 
@@ -830,6 +991,39 @@ fn same_package(a: &OsvPackage, b: &OsvPackage) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_fix_ends_the_range_the_version_is_in() {
+        let package = OsvPackage::new("npm", "a");
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "X",
+            "affected": [{
+                "package": { "ecosystem": "npm", "name": "a" },
+                "ranges": [
+                    { "type": "GIT", "events": [{ "introduced": "0" }, { "fixed": "abc" }] },
+                    { "type": "SEMVER", "events": [
+                        { "introduced": "0" }, { "fixed": "1.2.4" },
+                        { "introduced": "2.0.0" }, { "fixed": "2.0.1" },
+                        { "introduced": "3.0.0" }, { "last_affected": "3.1.0" },
+                        { "introduced": "4.0.0" },
+                    ] },
+                ],
+            }],
+        }))
+        .unwrap();
+        let fix = |version: &str| {
+            let fix = vuln.fix_after(&package, &semver::Version::parse(version).unwrap());
+            fix.map(|fix| fix.to_string())
+        };
+        assert_eq!(fix("1.2.3").as_deref(), Some("1.2.4"));
+        assert_eq!(fix("2.0.0").as_deref(), Some("2.0.1"));
+        // In no range, or in one without a fix.
+        for version in [
+            "1.2.4", "1.9.0", "2.0.1", "3.0.5", "3.1.0", "3.2.0", "4.5.0",
+        ] {
+            assert_eq!(fix(version), None, "{version}");
+        }
+    }
 
     fn names(queries: &[AdvisoryQuery]) -> Vec<Vec<(String, String)>> {
         queries

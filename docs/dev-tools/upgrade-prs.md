@@ -71,10 +71,10 @@ A tools update on `mise/upgrade-tools` opens a pull request titled
 `chore(deps): upgrade 2 tools (node, ruff)` with a description like:
 
 ```md
-| Tool | From | To | Release notes |
-| --- | --- | --- | --- |
+| Tool | From    | To      | Release notes                                                   |
+| ---- | ------- | ------- | --------------------------------------------------------------- |
 | node | 24.10.0 | 24.11.0 | [24.11.0](https://github.com/nodejs/node/releases/tag/v24.11.0) |
-| ruff | 0.14.0 | 0.14.2 | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
+| ruff | 0.14.0  | 0.14.2  | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
 
 ### Files
 
@@ -521,6 +521,20 @@ Some package managers have constraints on release-age filtering:
 - `docker` checks Docker Hub tag push times and GitHub Container Registry
   package creation times; if a date cannot be verified, the update is deferred.
 
+### Security fixes do not wait {#security-fixes}
+
+When [OSV.dev](https://osv.dev) lists an advisory for a version in `Cargo.lock`
+or a JavaScript lockfile, the release that fixes it is taken at any age. Later
+releases still wait. A fix that has an advisory of its own, one the locked
+version does not have, waits too, unless a later release fixes both. If the
+lookup fails, mise warns and every release waits.
+
+mise sends OSV.dev the names and versions of the locked packages that come from
+public registries, and no others. An npm package with a scope can be private, so
+mise first asks the npm registry, without a token, whether anyone can see it.
+If [`url_replacements`](/configuration/settings.html#url_replacements) sends
+these lookups to a mirror, its answers decide which releases skip the wait.
+
 ## Pull request lifecycle {#pull-request-lifecycle}
 
 Each group runs from the checkout as it was, restores the working tree
@@ -536,6 +550,8 @@ them, the old and new versions:
 - Tools show a table of old and new versions, links to release notes when the
   backend provides them, and any advisories [`mise audit`](/cli/audit.html)
   reports for the old version but not the new one.
+- Packages in a lockfile list the advisories from [OSV.dev](https://osv.dev)
+  that affect only the old version.
 - Lockfile updates (`Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod`, and
   JavaScript lockfiles) include a table of packages whose versions moved, so an
   update touching only a lockfile still shows what changed.
@@ -829,6 +845,7 @@ To switch a repository from Renovate:
 | `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                            |
 | `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools`                     |
 | `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions, and images                                  |
+| `vulnerabilityAlerts`                    | On by default for Cargo and npm: [a fix skips the release age](#security-fixes), on the workflow's schedule                            |
 | `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                          |
 | `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                   |
 | Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                     |
