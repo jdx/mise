@@ -1474,6 +1474,23 @@ fn installed_from_pypi(package: &str, options: &BTreeMap<String, String>) -> boo
         Ok(None) => {}
         Err(_) => return false,
     }
+    // uv searches the named indexes before the registry, except those kept for
+    // the packages `sources` pins to them.
+    let Ok(indexes) = recorded.indexes() else {
+        return false;
+    };
+    let searched_first_are_public = indexes
+        .iter()
+        .filter(|index| index.get("explicit").and_then(toml::Value::as_bool) != Some(true))
+        .all(|index| {
+            index
+                .get("url")
+                .and_then(toml::Value::as_str)
+                .is_some_and(is_pypi_index)
+        });
+    if !searched_first_are_public {
+        return false;
+    }
     let mut registries = ["registry_url", PYPI_REGISTRY_IDENTITY_KEY]
         .into_iter()
         .filter_map(|key| options.get(key));
@@ -2816,6 +2833,9 @@ mod tests {
         let tv = ToolVersion::new(request, "1.0.0".to_string());
         let config = Config::get().await.unwrap();
         let named = r#"[{"name":"private","url":"https://pypi.example.com/simple"}]"#;
+        let explicit =
+            r#"[{"name":"private","url":"https://pypi.example.com/simple","explicit":true}]"#;
+        let pypi = r#"[{"name":"pypi","url":"https://pypi.org/simple"}]"#;
         let own_source = r#"{"Black":{"index":"private"}}"#;
         let dependency = r#"{"click":{"index":"private"}}"#;
         for (options, public) in [
@@ -2845,9 +2865,12 @@ mod tests {
                 ],
                 false,
             ),
-            // Only the index of the tool's own package matters.
             (vec![("indexes", named), ("sources", own_source)], false),
-            (vec![("indexes", named), ("sources", dependency)], true),
+            // uv searches a named index for every package unless it is explicit.
+            (vec![("indexes", named)], false),
+            (vec![("indexes", named), ("sources", dependency)], false),
+            (vec![("indexes", explicit), ("sources", dependency)], true),
+            (vec![("indexes", pypi)], true),
             (vec![("sources", own_source)], false),
         ] {
             let options = options

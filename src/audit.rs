@@ -21,6 +21,7 @@ use crate::args::BackendArg;
 use crate::backend::ABackend;
 use crate::backend::backend_type::BackendType;
 use crate::config::{Config, Settings};
+use crate::install_layout::catalog;
 use crate::toolset::{ToolSource, ToolVersion};
 
 pub mod sarif;
@@ -443,10 +444,11 @@ pub async fn advisory_queries(
     }
     // No config asks for this version, so only its install record can say which
     // registry it came from. The current config may name another one.
+    // One this user may not look for could name a private registry, so it counts.
     let recorded_dir = matches!(tv.request.source(), ToolSource::Unknown)
         .then_some(tv.install_path.as_deref())
         .flatten()
-        .filter(|dir| crate::install_layout::catalog::has_receipt(dir));
+        .filter(|dir| catalog::has_receipt(dir) || catalog::receipt_hidden(dir));
     let Some(dir) = recorded_dir else {
         return backend.advisory_queries(config, &release).await;
     };

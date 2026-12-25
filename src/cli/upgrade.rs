@@ -1490,7 +1490,9 @@ impl Upgrade {
                     && let Some(listed) = installed.iter().find(|(_, tv)| {
                         tv.request.source() == &ToolSource::Unknown
                             && tv.version == current
-                            && backend_args_match(tv.ba(), o.tool_version.ba())
+                            // Variants of one version can come from different
+                            // registries, so only the same installation counts.
+                            && tv.install_path() == o.tool_version.install_path()
                     })
                 {
                     return Some(listed.clone());
