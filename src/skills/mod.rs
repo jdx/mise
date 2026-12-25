@@ -947,7 +947,10 @@ async fn auto_sync_into(
             // among these, no later one takes its place.
             let mut first = BTreeMap::new();
             found.retain(|skill| {
-                let settled = skill.local && dirs.contains(&skill.path);
+                let settled = skill.local
+                    && dirs
+                        .iter()
+                        .any(|dir| declared::is_same_skill(dir, &skill.path));
                 *first.entry(skill.name.clone()).or_insert(settled) && settled
             });
         }

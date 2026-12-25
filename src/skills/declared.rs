@@ -20,6 +20,8 @@ mod group;
 mod node_modules;
 mod patch;
 
+pub(super) use node_modules::is_same_skill;
+
 pub use add::{AddRequest, add_declared};
 
 use super::{
