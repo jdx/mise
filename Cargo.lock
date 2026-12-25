@@ -2970,13 +2970,13 @@ dependencies = [
 
 [[package]]
 name = "demand"
-version = "2.4.3"
+version = "2.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9719e13e63cfe487858fa698c17e1b22057275567e198a315d460de1e2bd0f1f"
+checksum = "561b552c08533c24d066793febd8205c13cd4507818f55896c8fcac77b063ce6"
 dependencies = [
  "console",
  "fuzzy-matcher",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "signal-hook",
  "termcolor",
@@ -4599,7 +4599,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
