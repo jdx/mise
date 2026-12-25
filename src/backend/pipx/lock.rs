@@ -906,7 +906,7 @@ impl PIPXBackend {
         if let Some(value) = PipxOptions::new(&raw).dependency_prereleases()? {
             cmd = cmd.args(["--prerelease", value]);
         }
-        cmd.execute()?;
+        self.execute_uv_resolution(cmd)?;
         // `uv lock` resolves for every platform and interpreter, but the install
         // replays the graph with `--no-build` on this one, so a graph that cannot
         // be installed here must fail now instead of at the next `mise install`.
