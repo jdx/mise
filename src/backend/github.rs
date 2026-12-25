@@ -543,11 +543,17 @@ impl<'a> GitBackendOptions<'a> {
             ignored.extend(["matching", "matching_regex", "libc", "no_app"]);
         }
         // Additional assets still come from the release or workflow run beside a `url`.
-        if direct_url && self.additional_asset_patterns_for_target(target).is_empty() {
-            ignored.extend(["api_url", "version_prefix", "version_regex"]);
-            ignored.extend(WORKFLOW_OPTIONS);
-        } else if self.workflow().is_none() {
-            // These choose a run of the `workflow`.
+        let only_url = direct_url && self.additional_asset_patterns_for_target(target).is_empty();
+        let workflow = self.workflow().is_some();
+        if only_url {
+            ignored.push("api_url");
+        }
+        // These choose a release by its tag, and a workflow run has none.
+        if only_url || workflow {
+            ignored.extend(["version_prefix", "version_regex"]);
+        }
+        // These choose a run of the `workflow`.
+        if only_url || !workflow {
             ignored.extend(WORKFLOW_OPTIONS);
         }
         ignored
@@ -559,16 +565,22 @@ impl<'a> GitBackendOptions<'a> {
         let target = PlatformTarget::from_current();
         let ignored = effective.ignored_install_options(&target);
         let counts = |key: &str| !ignored.contains(&key);
-        // Set to its default, such as `no_app = false`, one of these is not in the record.
-        let set = |key: &str| {
+        let scoped = |key: &str| {
             self.values
                 .platform_value_for_target(key, &target)
                 .is_some()
         };
+        // Set to its default, such as `no_app = false`, one of these is not in the record.
+        let set_to_default = [
+            // Not read from a platform's table.
+            ("api_url", self.plain_str("api_url").is_some()),
+            ("filter_bins", scoped("filter_bins")),
+            ("no_app", scoped("no_app")),
+        ];
         self.install_options().keys().any(|key| counts(key))
-            || ["api_url", "filter_bins", "no_app"]
+            || set_to_default
                 .into_iter()
-                .any(|key| set(key) && counts(key))
+                .any(|(key, set)| set && counts(key))
     }
 
     /// The options that decide which files an install on this machine has and what they are
@@ -610,6 +622,8 @@ impl<'a> GitBackendOptions<'a> {
                 let value = mise_util::redactions::strip_credentials_in_value(&value).into_owned();
                 (key, value)
             })
+            // The default with a login is still the default.
+            .filter(|(key, value)| key != "api_url" || value != self.default_api_url)
             .collect()
     }
 }
@@ -7370,6 +7384,17 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             .record_install_options(&config("workflow = 'build.yml'\nbranch = 'main'"))
             .unwrap();
         assert!(!matches("workflow = 'build.yml'\nbranch = 'dev'"));
+        // A run has no tag for these to choose by.
+        assert!(matches(
+            "workflow = 'build.yml'\nbranch = 'main'\nversion_prefix = 'v'\nversion_regex = '^v'"
+        ));
+        // The default API with a login is the default API.
+        backend
+            .record_install_options(&config("api_url = 'https://user:hunter2@api.github.com'"))
+            .unwrap();
+        assert!(matches(""));
+        assert!(matches("api_url = 'https://api.github.com'"));
+        assert!(!matches("api_url = 'https://ghe.example/api/v3'"));
         // Nor is one that a `url` makes mise ignore.
         let platform = PlatformTarget::from_current().to_key();
         let url = format!("platforms.{platform}.url = 'https://example.com/tool.gz'");
@@ -7416,6 +7441,10 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         for (installed, default) in [
             ("no_app = true", "no_app = false"),
             ("filter_bins = ['a']", "filter_bins = []"),
+            (
+                "api_url = 'https://ghe.example/api/v3'",
+                "api_url = 'https://api.github.com'",
+            ),
         ] {
             backend
                 .record_install_options(&tv(config(), installed))
@@ -7424,6 +7453,10 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             let asked = tv(ToolSource::Argument, default);
             assert!(!backend.recorded_install_options_match(&asked), "{default}");
         }
+        // mise does not read an `api_url` for one platform.
+        let platform = PlatformTarget::from_current().to_key();
+        let unread = format!("platforms.{platform}.api_url = 'https://ghe.example/api/v3'");
+        assert!(backend.recorded_install_options_match(&tv(ToolSource::Argument, &unread)));
     }
 
     #[test]
