@@ -94,7 +94,7 @@ upstream, as long as the repository still serves the commit, and a checkout at a
 locks the new tag. To lock the same tag again, remove its entry from
 `mise.lock`, uninstall the plugin, and run `apply`.
 
-As with [`[skills]`](/dev-tools/packslip-resources.html#locking-declared-skills),
+As with [`[skills]`](/dev-tools/skills.html#locking-declared-skills),
 an existing lockfile is updated, `lockfile = true` creates a project's, and
 nothing is written under `--locked`. Branches and unpinned entries are not
 locked. An entry with a [`version`](#versioned-plugins) is.

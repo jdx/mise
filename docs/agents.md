@@ -257,7 +257,7 @@ mise skills sync --global
 
 This links the skill into `~/.agents/skills`, into `~/.claude/skills` when only
 that exists, or into the directories you
-[chose](/dev-tools/packslip-resources.html#choose-a-skill-directory). To put it
+[chose](/dev-tools/skills.html#choose-a-skill-directory). To put it
 in one project instead, name the directory: `mise skills sync --dir .agents/skills`.
 A plain `mise skills sync` links only the skills of the project's own tools, as
 it does for the skills of global tools. With
@@ -268,7 +268,7 @@ The link points at a directory mise rewrites in place, so it survives an
 upgrade of mise. mise brings the files up to date the next time it lists skills
 or installs a tool.
 
-A skill named `mise` that [`[skills]`](/dev-tools/packslip-resources.html#declared-skills)
+A skill named `mise` that [`[skills]`](/dev-tools/skills.html#declared-skills)
 declares or an active tool ships is used in place of the built-in one. Set
 [`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
 leave the built-in skill out.
@@ -290,7 +290,7 @@ That includes mise installing mise:
 Where that tool is active, `mise skills ls` lists one `mise` skill, the
 installed release's, under that tool. It describes that version, which need not
 be the mise you are running. `skills.builtin = false` does not leave it out,
-since it is the tool's. [`skills = false`](/dev-tools/packslip-resources.html#leave-out-a-tools-skills)
+since it is the tool's. [`skills = false`](/dev-tools/skills.html#leave-out-a-tools-skills)
 on the tool does, and the built-in skill is listed again. It is also what you
 get with a release that has no `mise.skill.tar.gz`.
 

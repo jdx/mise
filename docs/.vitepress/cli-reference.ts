@@ -232,10 +232,7 @@ const guides: Record<string, [string, string]> = {
   run: ["Running tasks", "/tasks/running-tasks.html"],
   search: ["Registry and explicit backends", "/registry.html"],
   "self-update": ["Updating mise", "/installing-mise.html#updating"],
-  skills: [
-    "Skills and other Packslip resources",
-    "/dev-tools/packslip-resources.html",
-  ],
+  skills: ["Agent skills", "/dev-tools/skills.html"],
   sponsors: ["Supporting mise", "/about.html#supporting-mise"],
   ssh: ["GitHub relay", "/bootstrap/github-relay.html"],
   sync: ["Development tools", "/dev-tools/"],
