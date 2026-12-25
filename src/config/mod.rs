@@ -911,11 +911,11 @@ impl Config {
     fn configured_requests<'a>(
         &self,
         trs: &'a ToolRequestSet,
-        backend_arg: &BackendArg,
+        backend_arg: &'a BackendArg,
     ) -> Option<&'a Vec<ToolRequest>> {
         // The entries of this config are not those of another project.
-        if backend_arg.project().is_some() {
-            return None;
+        if let Some(project) = backend_arg.project() {
+            return project.requests(&backend_arg.short);
         }
         let find = |short: &str| {
             trs.iter()
