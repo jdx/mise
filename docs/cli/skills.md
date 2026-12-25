@@ -41,6 +41,6 @@ See <https://mise.jdx.dev/dev-tools/skills.html>
 
 ## Related documentation
 
-- [Skills and other Packslip resources](/dev-tools/packslip-resources.html).
+- [Agent skills](/dev-tools/skills.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

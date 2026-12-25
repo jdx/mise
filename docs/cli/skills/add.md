@@ -82,6 +82,6 @@ mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo
 
 ## Related documentation
 
-- [Skills and other Packslip resources](/dev-tools/packslip-resources.html).
+- [Agent skills](/dev-tools/skills.html).
 - [`mise skills [SUBCOMMAND]`](/cli/skills.html).
 - [Global flags and argument syntax](/cli/#global-flags).

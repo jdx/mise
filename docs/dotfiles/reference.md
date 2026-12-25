@@ -292,7 +292,7 @@ any entry or edit is `missing`, `source missing`, `differs`, or
   ],
   "edits": [
     {
-      "path": "~/.zshrc",
+      "path": "~/.zprofile",
       "edit": "block:aliases",
       "origin": {
         "config": "/home/me/.config/mise/config.toml",

@@ -50,6 +50,6 @@ mise skills remove -g pdf
 
 ## Related documentation
 
-- [Skills and other Packslip resources](/dev-tools/packslip-resources.html).
+- [Agent skills](/dev-tools/skills.html).
 - [`mise skills [SUBCOMMAND]`](/cli/skills.html).
 - [Global flags and argument syntax](/cli/#global-flags).
