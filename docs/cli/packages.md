@@ -49,6 +49,6 @@ mise pkg upgrade openssl --dry-run
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Configuration reference](/configuration/reference.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

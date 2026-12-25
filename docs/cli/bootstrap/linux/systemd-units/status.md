@@ -16,6 +16,20 @@ Show the state of the configured systemd user units
 - **`--missing`** — Exit with status 1 if any unit differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured systemd user units
+
+```
+mise bootstrap linux systemd-units status
+```
+
+Exit with status 1 if any unit differs from the config
+
+```
+mise bootstrap linux systemd-units status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

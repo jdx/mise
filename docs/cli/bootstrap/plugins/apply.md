@@ -17,6 +17,20 @@ An installed git plugin whose URL, subdirectory, or ref no longer matches its en
 - **`-n --dry-run`** — Show which plugins would be installed or reinstalled without changing anything
 - **`-h --help`** — Print help
 
+## Examples
+
+Show which package manager plugins would be installed
+
+```
+mise bootstrap plugins apply --dry-run
+```
+
+Install or reconcile declared package manager plugins
+
+```
+mise bootstrap plugins apply
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

@@ -33,6 +33,16 @@ enum BootstrapReposCommands {
 
 /// Clone missing Git repositories and check out configured refs
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap repos apply --dry-run",
+        help = "Preview cloning and checkout commands"
+    ),
+    example(
+        "mise bootstrap repos apply --skip-dirty",
+        help = "Skip repositories with uncommitted changes"
+    )
+)]
 struct BootstrapReposApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -124,6 +134,16 @@ struct BootstrapReposExec {
 
 /// Show the state of Git repositories from `[bootstrap.repos]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap repos status",
+        help = "Show the state of configured Git repositories"
+    ),
+    example(
+        "mise bootstrap repos status --missing",
+        help = "Exit with status 1 if any repository differs"
+    )
+)]
 struct BootstrapReposStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]

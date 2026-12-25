@@ -67,6 +67,16 @@ enum BootstrapPluginsCommands {
 /// An installed git plugin whose URL, subdirectory, or ref no longer matches
 /// its entry is reinstalled from it. It does not ask for confirmation.
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap plugins apply --dry-run",
+        help = "Show which package manager plugins would be installed"
+    ),
+    example(
+        "mise bootstrap plugins apply",
+        help = "Install or reconcile declared package manager plugins"
+    )
+)]
 struct BootstrapPluginsApply {
     /// Show which plugins would be installed or reinstalled without changing anything
     #[usage(long, short = 'n')]
@@ -75,6 +85,16 @@ struct BootstrapPluginsApply {
 
 /// Show whether declared package manager plugins are installed and whether their git checkouts match the config
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap plugins status",
+        help = "Show the state of declared package manager plugins"
+    ),
+    example(
+        "mise bootstrap plugins status --missing",
+        help = "Exit with status 1 if any plugin is missing or differs"
+    )
+)]
 struct BootstrapPluginsStatus {
     /// Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config
     #[usage(long)]

@@ -17,6 +17,20 @@ Show the state of the configured system files and directories
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured system files and directories
+
+```
+mise bootstrap files status
+```
+
+Exit with status 1 if any file or directory differs
+
+```
+mise bootstrap files status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

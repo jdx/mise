@@ -16,6 +16,20 @@ Show whether the Xcode Command Line Tools are installed
 - **`--missing`** — Exit with status 1 if the tools are not installed
 - **`-h --help`** — Print help
 
+## Examples
+
+Show whether Xcode Command Line Tools are installed
+
+```
+mise bootstrap macos command-line-tools status
+```
+
+Exit with status 1 if the tools are not installed
+
+```
+mise bootstrap macos command-line-tools status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

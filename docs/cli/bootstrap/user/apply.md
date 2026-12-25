@@ -16,6 +16,20 @@ Set your login shell from `[bootstrap.user]`
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview login shell changes
+
+```
+mise bootstrap user apply --dry-run
+```
+
+Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)
+
+```
+mise bootstrap user apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

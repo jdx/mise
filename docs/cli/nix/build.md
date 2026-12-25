@@ -15,7 +15,10 @@ sandbox with no network, credentials or home directory: Bubblewrap on
 Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
-hashes. Use --no-build or nix.local_builds = false to only substitute.
+hashes. For those mise cannot download itself, such as npm dependencies,
+their own builder runs in the sandbox with network access, as in Nix, and
+its result is checked too. Use --no-build or nix.local_builds = false to only
+substitute.
 Offline, an earlier local build is verified and reused without building.
 
 Prints the absolute path of a private copy that remains available after

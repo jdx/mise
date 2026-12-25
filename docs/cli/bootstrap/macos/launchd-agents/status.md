@@ -16,6 +16,20 @@ Show the state of the configured LaunchAgents
 - **`--missing`** — Exit with status 1 if any LaunchAgent differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured LaunchAgents
+
+```
+mise bootstrap macos launchd-agents status
+```
+
+Exit with status 1 if any LaunchAgent differs
+
+```
+mise bootstrap macos launchd-agents status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

@@ -17,6 +17,20 @@ Clone missing Git repositories and check out configured refs
 - **`--skip-dirty`** — Skip repositories with local changes instead of failing
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview cloning and checkout commands
+
+```
+mise bootstrap repos apply --dry-run
+```
+
+Skip repositories with uncommitted changes
+
+```
+mise bootstrap repos apply --skip-dirty
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

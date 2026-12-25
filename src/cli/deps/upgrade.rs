@@ -1,3 +1,4 @@
+pub(in crate::cli) mod advisories;
 mod age;
 mod bump;
 mod cargo_lock;
@@ -341,9 +342,20 @@ pub(in crate::cli) struct ProjectLock {
     manifest: PathBuf,
     pub lockfile: PathBuf,
     age_exclude: BTreeSet<String>,
+    /// The releases that need not be older than `cutoff`.
+    fixes: std::sync::Arc<advisories::Fixes>,
     cutoff: Option<jiff::Timestamp>,
     command: DepsCommand,
 }
+
+/// The packages, or releases of them, that aube takes at any age.
+const AGE_EXCEPTIONS: &str = "AUBE_MINIMUM_RELEASE_AGE_EXCLUDE";
+/// The variables aube reads them from, the one that wins first.
+const AGE_EXCEPTION_VARS: [&str; 3] = [
+    AGE_EXCEPTIONS,
+    "NPM_CONFIG_MINIMUM_RELEASE_AGE_EXCLUDE",
+    "npm_config_minimum_release_age_exclude",
+];
 
 impl ProjectLock {
     /// Refresh only the parts that need to move to satisfy new requirements,
@@ -450,11 +462,11 @@ impl ProjectLock {
         let root = self.manifest.parent().expect("absolute manifest path");
         let mut cmd = self.command.clone();
         let query = |dir: &Path, args: &[&str]| -> Result<String> {
-            let output = probe(&cmd, env, remove, dir, args)?;
+            let output = probe(&self.command, env, remove, dir, args)?;
             if !output.status.success() {
                 bail!(
                     "{} {} failed: {}",
-                    cmd.program,
+                    self.command.program,
                     args.join(" "),
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
@@ -463,6 +475,24 @@ impl ProjectLock {
                 .trim_end_matches(['\r', '\n'])
                 .to_owned())
         };
+        if self.provider == "npm" && self.cutoff.is_some() && !self.fixes.is_empty() {
+            // The variable takes the place of the project's own exceptions,
+            // which it can set too.
+            let own = match own_age_exceptions(env, remove) {
+                Some(set) => set,
+                None => {
+                    let args = [
+                        aube::embed::CLI_TRAMPOLINE_ARG,
+                        "config",
+                        "get",
+                        "minimumReleaseAgeExclude",
+                    ];
+                    query(root, &args)?
+                }
+            };
+            let exceptions = self.aube_exceptions(own.trim());
+            cmd.env.insert(AGE_EXCEPTIONS.into(), exceptions);
+        }
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
             "cargo" => {
@@ -689,6 +719,15 @@ fn probe(
         .args(args)
         .output()
         .wrap_err_with(|| format!("running {} {}", cmd.program, args.join(" ")))
+}
+
+/// The project's own exceptions to aube's release age, when a variable sets them.
+fn own_age_exceptions(env: &BTreeMap<String, String>, remove: &BTreeSet<String>) -> Option<String> {
+    AGE_EXCEPTION_VARS.iter().find_map(|&key| {
+        env.get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok().filter(|_| !remove.contains(key)))
+    })
 }
 
 fn shared_workspace_lockfile(
@@ -991,6 +1030,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         };
         let mut lock = ProjectLock {
             age_exclude: BTreeSet::new(),
+            fixes: Default::default(),
             cutoff,
             provider,
             manifest,
@@ -1031,6 +1071,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
                     .iter()
                     .any(|provider| provider.owns_javascript_project(lock))
         });
+    }
+    if enforced.is_some() {
+        for lock in &mut locks {
+            lock.find_fixes().await;
+        }
     }
     let mut owned = BTreeSet::new();
     for path in locks
@@ -1259,4 +1304,31 @@ fn valid_cargo_spec(spec: &str) -> bool {
         && package
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn age_exceptions_come_from_every_variable_aube_reads() {
+        // Variables of the shell that runs the tests do not count.
+        let unset = AGE_EXCEPTION_VARS.map(str::to_string).into();
+        let own = |vars: &[(&str, &str)]| {
+            let env = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            own_age_exceptions(&env.collect(), &unset)
+        };
+        let (upper, lower) = (
+            ("NPM_CONFIG_MINIMUM_RELEASE_AGE_EXCLUDE", "upper"),
+            ("npm_config_minimum_release_age_exclude", "lower"),
+        );
+        assert_eq!(own(&[lower]).as_deref(), Some("lower"));
+        assert_eq!(own(&[lower, upper]).as_deref(), Some("upper"));
+        assert_eq!(
+            own(&[(AGE_EXCEPTIONS, "aube"), lower, upper]).as_deref(),
+            Some("aube")
+        );
+        // An empty one means no exceptions, also to aube.
+        assert_eq!(own(&[(AGE_EXCEPTIONS, ""), lower]).as_deref(), Some(""));
+    }
 }

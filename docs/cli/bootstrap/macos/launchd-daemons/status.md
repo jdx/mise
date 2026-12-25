@@ -16,10 +16,24 @@ Show the state of the configured LaunchDaemons
 - **`--missing`** — Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured LaunchDaemons
+
+```
+mise bootstrap macos launchd-daemons status
+```
+
+Exit with status 1 if any LaunchDaemon differs
+
+```
+mise bootstrap macos launchd-daemons status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation
 
-- [macOS defaults](/bootstrap/macos-defaults.html).
+- [LaunchDaemons](/bootstrap/launchd.html#launchdaemons).
 - [`mise bootstrap macos launchd-daemons <SUBCOMMAND>`](/cli/bootstrap/macos/launchd-daemons.html).
 - [Global flags and argument syntax](/cli/#global-flags).

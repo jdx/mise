@@ -420,6 +420,7 @@ impl ProjectLock {
                         self.cutoff.is_none_or(|cutoff| {
                             cutoff >= jiff::Timestamp::now()
                                 || self.age_exclude.contains(&name)
+                                || self.is_fix(&name, &v.version)
                                 || v.created_at
                                     .as_ref()
                                     .and_then(|d| d.parse::<jiff::Timestamp>().ok())
