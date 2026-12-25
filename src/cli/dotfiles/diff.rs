@@ -12,10 +12,14 @@ use crate::system;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot diff", help = "Show every pending change"),
-    example("mise dot diff ~/.zshrc", help = "Show the change for one target")
+    example("mise dot diff ~/.zshrc", help = "Show the change for one target"),
+    example(
+        "mise dot diff ~/.config/app",
+        help = "Show the changes in one directory, such as part of a group"
+    )
 )]
 pub(crate) struct DotfilesDiff {
-    /// Only show these targets
+    /// Only show these targets, or the files a group or directory entry deploys at or below a path
     #[usage(value_name = "TARGET")]
     targets: Vec<String>,
 

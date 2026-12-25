@@ -1197,7 +1197,11 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
             ..Default::default()
         });
         record.version = GROUP_RECORD_VERSION;
-        let roots = reqs.iter().map(|req| &req.target).collect::<HashSet<_>>();
+        // a narrowed entry says nothing about the paths it left out
+        let applied = |path: &RecordedPath| {
+            reqs.iter()
+                .any(|req| req.target == path.root && req.selects(&path.target))
+        };
         // a path reached through a linked directory is not one mise can
         // ever remove safely, so it is neither recorded nor kept
         let deployed = reqs
@@ -1210,7 +1214,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         record.paths.retain(|path| {
             !deployed.iter().any(|p| p.target == path.target)
                 && path.safe_to_remove()
-                && (!roots.contains(&path.root) || path.is_owned())
+                && (!applied(path) || path.is_owned())
         });
         record.paths.extend(deployed);
         save_record(&record);
