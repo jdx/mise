@@ -106,8 +106,8 @@ pub struct DeclaredSkills {
 pub struct UnknownSkills {
     /// The directory of a skill, or one that holds several.
     pub path: PathBuf,
-    /// Whether mise links copies, which it keeps in `<digest>/<name>` where the
-    /// skill itself would be.
+    /// Whether this is where the store has copies, which it keeps in
+    /// `<digest>/<name>` where the skill itself would be.
     pub copied: bool,
     /// The name of the one skill at `path`, or `None` where that holds several,
     /// each in the directory of its name.
@@ -183,8 +183,12 @@ impl DeclaredSkills {
 pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
 
 /// The file in a directory that a sync of it holds on Windows.
-#[cfg(windows)]
 const SYNC_LOCK: &str = ".mise-skills.lock";
+
+/// Whether a sync keeps a file of this name beside the links it makes.
+fn is_sync_file(name: &std::ffi::OsStr) -> bool {
+    name == SYNC_STATE || name == SYNC_LOCK
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SyncState {

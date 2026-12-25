@@ -1342,15 +1342,16 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                         }
                         let name =
                             (!declaration.is_package_group()).then(|| declaration.name.clone());
-                        let copied = declaration.decl.changes_files();
                         let paths = declaration.package_paths().into_iter();
-                        skills.unknown.extend(paths.map(|path| UnknownSkills {
-                            path,
-                            copied,
-                            name: name.clone(),
-                            dirs: dirs.clone(),
-                            outranked: outranked.clone(),
-                        }));
+                        skills
+                            .unknown
+                            .extend(paths.map(|(path, copied)| UnknownSkills {
+                                path,
+                                copied,
+                                name: name.clone(),
+                                dirs: dirs.clone(),
+                                outranked: outranked.clone(),
+                            }));
                     }
                     skills.missing.push(MissingSkill {
                         name: declaration.name,
