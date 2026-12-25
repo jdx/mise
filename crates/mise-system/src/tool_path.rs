@@ -6,7 +6,7 @@
 //! activated mise. Which versions the configuration selects is looked up only
 //! when such a command runs.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,7 +17,7 @@ use mise_util::tera::{TeraEngine, get_tera, tera_exec_scoped, tera1_exec};
 
 /// `tools`, then the directories of `path`, as one `PATH` value. A directory
 /// whose name `PATH` cannot hold is left out.
-fn prepend(tools: &[PathBuf], path: Option<&str>) -> OsString {
+fn prepend(tools: &[PathBuf], path: Option<&OsStr>) -> OsString {
     let dirs = tools
         .iter()
         .cloned()
@@ -30,7 +30,7 @@ fn prepend(tools: &[PathBuf], path: Option<&str>) -> OsString {
 /// started with, and `tools` first on its `PATH`.
 fn exec_env(tools: &[PathBuf]) -> EnvMap {
     let mut env = env::PRISTINE_ENV.clone();
-    let path = prepend(tools, env.get(&*PATH_KEY).map(String::as_str));
+    let path = prepend(tools, env.get(&*PATH_KEY).map(OsStr::new));
     env.insert(PATH_KEY.to_string(), path.to_string_lossy().into_owned());
     env
 }
@@ -117,13 +117,13 @@ fn without_shims(path: &[PathBuf]) -> Vec<PathBuf> {
 /// `command` with `tools` first on its `PATH`.
 fn with_tools(command: Command, tools: &[PathBuf]) -> Command {
     if !tools.is_empty() {
-        let live = env::var(&*PATH_KEY).ok();
+        let live = env::var_os(&*PATH_KEY);
         return with_path(command, tools, live.as_deref());
     }
     command
 }
 
-fn with_path(mut command: Command, first: &[PathBuf], rest: Option<&str>) -> Command {
+fn with_path(mut command: Command, first: &[PathBuf], rest: Option<&OsStr>) -> Command {
     command.env(&*PATH_KEY, prepend(first, rest));
     command
 }
@@ -135,11 +135,21 @@ mod tests {
     #[test]
     fn tools_come_before_the_inherited_path() {
         let inherited = env::join_paths(["/usr/bin", "/bin"]).unwrap();
-        let path = prepend(&[PathBuf::from("/tools/jq")], inherited.to_str());
+        let path = prepend(&[PathBuf::from("/tools/jq")], Some(&inherited));
         assert_eq!(
             env::split_paths(&path).collect::<Vec<_>>(),
             ["/tools/jq", "/usr/bin", "/bin"].map(PathBuf::from)
         );
         assert_eq!(prepend(&[PathBuf::from("/t")], None), OsString::from("/t"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_path_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let inherited = OsStr::from_bytes(b"/opt/\xff:/bin");
+        let path = prepend(&[PathBuf::from("/t")], Some(inherited));
+        assert_eq!(path.as_bytes(), b"/t:/opt/\xff:/bin");
     }
 }
