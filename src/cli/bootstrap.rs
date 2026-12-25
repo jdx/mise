@@ -1231,6 +1231,9 @@ impl Bootstrap {
             debug!("bootstrap: compose projects skipped");
         }
 
+        // a repository cloned into the account's copy of the checkout can hold
+        // mise configuration, which root does not see
+        let mut cloned_into_copy = false;
         if skip.contains(&BootstrapPart::Repos) {
             debug!("bootstrap: repos skipped");
         } else {
@@ -1239,6 +1242,9 @@ impl Bootstrap {
             let repos = system::repos_from_config(&config);
             if let Some(user) = as_user.as_ref().filter(|_| !repos.is_empty()) {
                 as_user::run_part(user, BootstrapPart::Repos, part_flags)?;
+                let checkout = std::env::current_dir()?;
+                cloned_into_copy =
+                    !self.dry_run && repos.iter().any(|repo| repo.path.starts_with(&checkout));
             } else if repos.is_empty() {
                 debug!("bootstrap: no [bootstrap.repos] configured, skipping");
             } else {
@@ -1274,7 +1280,7 @@ impl Bootstrap {
             )
             .early;
             // a prune removes the account's dotfiles that are no longer declared
-            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
+            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles && !cloned_into_copy {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
             } else {
                 account_waits = as_user::run_early_dotfiles(user, part_flags)?;
@@ -1529,6 +1535,18 @@ impl Bootstrap {
         // in an account's part, the root bootstrap starts another one for these
         // after the account's tools
         if !skip.contains(&BootstrapPart::Dotfiles) && (!in_user_part || as_user::after_tools()) {
+            if self.dry_run && in_user_part {
+                // the step before the tools was another process: start from the
+                // configuration that it would have written
+                let (files, edits) = system::files::split_by_tools(
+                    system::files::files_from_config(&config)?,
+                    system::edits::edits_from_config(&config)?,
+                )
+                .early;
+                let simulated =
+                    simulate_dotfiles_dry_run(&config, &files, &edits, &mut simulated_bodies)?;
+                config = checked(config.with_bootstrap_dry_run_config_files(simulated)?)?;
+            }
             let (files, edits) = system::files::split_by_tools(
                 system::files::files_from_config(&config)?,
                 system::edits::edits_from_config(&config)?,
@@ -1892,10 +1910,8 @@ impl Bootstrap {
         // releases that group's files in this run
         // (declining its prompt skips the prune, as in `mise dot apply`)
         // Once, in the last step: what waits for the tools can still write
-        // configuration that declares or releases a file. A dry run for an
-        // account cannot tell the step after the tools what this one writes,
-        // so it does not count on that step.
-        let last = after_tools || (self.dry_run && system::bootstrap_user::running_as_user()) || {
+        // configuration that declares or releases a file.
+        let last = after_tools || {
             let (files, edits) = system::files::split_by_tools(
                 system::files::files_from_config(&config)?,
                 system::edits::edits_from_config(&config)?,
@@ -1914,7 +1930,7 @@ impl Bootstrap {
             [config_pass_files, files].concat(),
             [config_edits, edits].concat(),
         );
-        if !after_tools && !self.dry_run {
+        if !after_tools {
             let (files, edits) = &entries;
             as_user::record_applied(
                 files

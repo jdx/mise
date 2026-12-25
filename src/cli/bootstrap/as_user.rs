@@ -287,7 +287,15 @@ impl BootstrapAsUser {
         let run_file = ceiling.join("run");
         // the digests of what root sent last, to tell what it has changed
         let sent_file = ceiling.join("sent.json");
-        let applied_file = ceiling.join("applied-dotfiles");
+        // a dry run only reads there whether entries wait
+        let dry_run_dir = tempfile::Builder::new()
+            .prefix(".dry-run-")
+            .tempdir_in(&ceiling)?;
+        let applied_file = if self.dry_run {
+            dry_run_dir.path().join("applied-dotfiles")
+        } else {
+            ceiling.join("applied-dotfiles")
+        };
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
         // A dry run previews from the staging copy: dotfiles linked into the
@@ -350,9 +358,7 @@ impl BootstrapAsUser {
         if self.after_tools {
             command.env(AFTER_TOOLS_ENV, "1");
         }
-        if !self.dry_run {
-            command.env(APPLIED_FILE_ENV, &applied_file);
-        }
+        command.env(APPLIED_FILE_ENV, &applied_file);
         let status = command
             .args(["bootstrap", "--yes", "--only", &self.part])
             .args(flags.args())
@@ -377,7 +383,6 @@ impl BootstrapAsUser {
         }
         if self.part == bootstrap_part_name(&BootstrapPart::Dotfiles)
             && !self.after_tools
-            && !self.dry_run
             && std::fs::read_to_string(&applied_file)
                 .is_ok_and(|applied| applied.lines().any(|line| line == WAITING))
         {
@@ -397,7 +402,7 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
 }
 
 /// Runs the first dotfiles part as `user`, and returns whether the account has
-/// entries that wait for the second one. A dry run does not tell.
+/// entries that wait for the second one.
 pub(super) fn run_early_dotfiles(user: &BootstrapUser, flags: PartFlags) -> Result<bool> {
     match run_part_status(user, BootstrapPart::Dotfiles, flags)? {
         0 => Ok(false),
