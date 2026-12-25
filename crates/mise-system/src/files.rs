@@ -3396,14 +3396,16 @@ fn check_rendered(req: &FileRequest, rendered: Option<&str>) -> Result<FileState
         return Ok(FileState::Applied);
     }
     // what is seen through the link is not this entry's file
-    if records_created_dirs(req)
+    if !(req.mode == FileMode::Copy && req.source.is_dir())
         && let Some(link) = outgrown_links(req)?.first()
     {
-        return Ok(if removes_target(req, rendered) {
-            FileState::Applied
-        } else {
-            FileState::Differs(outgrown_reason(link))
-        });
+        return Ok(
+            if req.mode == FileMode::Absent || removes_target(req, rendered) {
+                FileState::Applied
+            } else {
+                FileState::Differs(outgrown_reason(link))
+            },
+        );
     }
     match req.mode {
         FileMode::Track => Ok(FileState::Tracked),
@@ -5680,21 +5682,27 @@ pub fn link_holds(target: &Path, text: &Path) -> bool {
     std::fs::read_link(target).is_ok_and(|dest| dest == text)
 }
 
-/// Links an earlier apply of a group recreated where `req` now needs a
-/// directory: `req`'s own group, or another one whose place it took. A file
-/// placed below one would be written through it, into wherever it points, so
-/// apply puts a directory there first. Only a link a group's record names, and
-/// that still holds its text, is one of them: any other directory link is the
-/// user's, and files go through it.
+/// Links an earlier apply recreated where `req` now needs a directory, for
+/// `req` itself or for an entry or group whose place it took. A file placed
+/// below one would be written through it, into wherever it points, so apply
+/// puts a directory there first. Only a link that a group's record or
+/// [`crate::copied_links`] names, and that still holds its text, is one of
+/// them: any other directory link is the user's, and files go through it.
+///
+/// An `absent` entry needs no directory, but what is seen through the link is
+/// not its to remove. A `symlink-each` entry handles links beneath its target
+/// itself. `permissions` entries and edits still go through every link: unlike
+/// the others, they may lie beneath one that is still deployed.
 fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     let walks = req.mode == FileMode::Copy && req.source.is_dir();
-    // most entries for one file have no link above it, which is quick to see
+    let links_each = req.mode == FileMode::SymlinkEach && req.source.is_dir();
+    // most of these entries have no link above them, which is quick to see
     if !walks
-        && !(records_created_dirs(req)
+        && !((records_created_dirs(req) || links_each || req.mode == FileMode::Absent)
             && req
                 .target
                 .ancestors()
-                .skip(1)
+                .skip(usize::from(!links_each))
                 .any(file::is_symlink_or_junction))
     {
         return Ok(vec![]);
@@ -5702,6 +5710,7 @@ fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     let links = crate::dotfile_groups::load_records()
         .into_iter()
         .flat_map(|record| record.paths)
+        .chain(crate::copied_links::load()?)
         .filter(|path| path.link_text.is_some())
         .filter(|path| path.target.starts_with(&req.target) || req.target.starts_with(&path.target))
         .filter(|path| path.is_owned())
@@ -5724,7 +5733,7 @@ fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
         .filter(|link| {
             files
                 .iter()
-                .any(|target| target != link && target.starts_with(link))
+                .any(|target| (links_each || target != link) && target.starts_with(link))
         })
         .collect())
 }
@@ -6669,10 +6678,15 @@ fn execute_layer(
             current = Some((*req, written.len()));
             recheck_removal(req, rendered.as_deref(), opts.force)?;
             refuse_untrusted_parents(req)?;
+            // before anything changes, so a link that cannot be recorded is not made
+            crate::copied_links::record(req)?;
             // a link to a source directory unfolded into a real one is a directory mise made
             let unfolded = written.len();
             let unfold = match req.mode {
-                FileMode::SymlinkEach => unfold_source_links(req, written),
+                FileMode::SymlinkEach => outgrown_links(req)
+                    .and_then(|links| unfold_links(links, written))
+                    .and_then(|()| unfold_source_links(req, written)),
+                FileMode::Absent => Ok(()),
                 _ if removes_target(req, rendered.as_deref()) => Ok(()),
                 _ => outgrown_links(req).and_then(|links| unfold_links(links, written)),
             };
@@ -6689,7 +6703,7 @@ fn execute_layer(
             };
             recording(unfold)?;
             // the files beneath an unfolded link can be vetted themselves now
-            if !unfolded.is_empty() && req.mode != FileMode::SymlinkEach {
+            if !unfolded.is_empty() {
                 recording(refuse_untrusted_parents(req))?;
             }
             // the links the entry recorded as its own, which a failed apply may finish pruning
@@ -7510,6 +7524,7 @@ pub fn execute_unapply(
             remove_target_state(plan.req)?;
         }
         journal::commit_changes(pending);
+        crate::copied_links::forget(&plan.paths);
     }
     // once every target is gone, so siblings no longer hold their parents
     prune_created_dirs(&removals, &claimed, &dirs::TILDE_HOME, false);
@@ -8134,7 +8149,7 @@ fn print_diff(config: &Config, req: &FileRequest, rendered: Option<&str>) -> Res
         }
         return Ok(());
     }
-    if records_created_dirs(req)
+    if !(req.mode == FileMode::Copy && req.source.is_dir())
         && let Some(link) = outgrown_links(req)?.first()
     {
         miseprintln!("  file type differs: {}", outgrown_reason(link));

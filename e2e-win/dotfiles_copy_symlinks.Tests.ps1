@@ -97,6 +97,25 @@ Describe 'dotfiles-copy-symlinks' {
         Get-Content -LiteralPath "$live\real\S.md" | Should -Be 's'
     }
 
+    It 'puts a directory in place of a link an entry outside a group recreated' {
+        if (-not (New-Case 'ungrouped' 'true')) {
+            Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
+            return
+        }
+        cmd /c mklink /D source\link real 2>&1 | Out-Null
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'target\link').LinkType | Should -Be 'SymbolicLink'
+        cmd /c rmdir source\link 2>&1 | Out-Null
+        New-Item -ItemType Directory -Path 'source\link' | Out-Null
+        Set-Content -LiteralPath 'source\link\S.md' -Value 'other'
+        mise dot apply --yes
+        $LASTEXITCODE | Should -Be 0
+        (Get-Item -LiteralPath 'target\link').LinkType | Should -BeNullOrEmpty
+        Get-Content -LiteralPath 'target\link\S.md' | Should -Be 'other'
+        Get-Content -LiteralPath 'target\real\S.md' | Should -Be 's'
+    }
+
     It 'captures a changed file over a stale link without dotfiles.windows_symlinks' {
         if (-not (New-Case 'add' 'false')) {
             Set-ItResult -Skipped -Because 'this runner cannot create symbolic links'
