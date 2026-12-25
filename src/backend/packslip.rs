@@ -2497,7 +2497,9 @@ impl PackslipBackend {
         artifact: Option<&Artifact>,
     ) -> Result<()> {
         match crate::packslip::verify_required_skills(statement, tv, artifact) {
-            Ok(()) => crate::packslip::clear_skills_incomplete(&tv.install_path()),
+            Ok(true) => crate::packslip::clear_skills_incomplete(&tv.install_path()),
+            // Still marked incomplete, so the next install fetches them.
+            Ok(false) => Ok(()),
             Err(err) => {
                 crate::packslip::mark_skills_incomplete(&tv.install_path())?;
                 if let Some(skill) = crate::packslip::required_missing_skills(
@@ -4641,6 +4643,41 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         assert!(err.to_string().contains("signature failure"));
     }
 
+    /// The backend and version of the retry lifecycle tests, installing `statement`
+    /// under `dir`. Downloads are shared per URL within a process and mock servers
+    /// reuse ports, so each test serves the skill under its own path.
+    fn retry_lifecycle(
+        dir: &Path,
+        statement: Statement,
+    ) -> (
+        RetryLifecycleBackend,
+        ToolVersion,
+        RetryLifecycleCacheCleanup,
+    ) {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("test-packslip-retry-lifecycle-{suffix}");
+        let mut backend_arg = BackendArg::new_raw(
+            name.clone(),
+            Some("packslip:github.com/o/r".into()),
+            "github.com/o/r".into(),
+            None,
+            BackendResolution::new(true),
+        );
+        backend_arg.set_installs_path(dir.join("installs"));
+        backend_arg.set_downloads_path(dir.join("downloads"));
+        let ba = Arc::new(backend_arg);
+        let cache_cleanup = RetryLifecycleCacheCleanup(ba.cache_path().join("1.0.0"));
+        let backend = RetryLifecycleBackend::new(ba.clone(), statement);
+        let tv = ToolVersion::new(
+            ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap(),
+            "1.0.0".into(),
+        );
+        (backend, tv, cache_cleanup)
+    }
+
     #[tokio::test]
     async fn failed_skill_fetch_keeps_the_binary_and_plain_retry_repairs_it() {
         let config = Config::get().await.unwrap();
@@ -4656,28 +4693,9 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         let statement =
             retry_lifecycle_statement(&format!("{}/skill.zip", server.url()), &skill_digest);
         statement.validate().unwrap();
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let name = format!("test-packslip-retry-lifecycle-{suffix}");
         let temp_dir = tempfile::tempdir().unwrap();
-        let mut backend_arg = BackendArg::new_raw(
-            name.clone(),
-            Some("packslip:github.com/o/r".into()),
-            "github.com/o/r".into(),
-            None,
-            BackendResolution::new(true),
-        );
-        backend_arg.set_installs_path(temp_dir.path().join("installs"));
-        backend_arg.set_downloads_path(temp_dir.path().join("downloads"));
-        let ba = Arc::new(backend_arg);
-        let _cache_cleanup = RetryLifecycleCacheCleanup(ba.cache_path().join("1.0.0"));
-        let backend = RetryLifecycleBackend::new(ba.clone(), statement);
-        let tv = ToolVersion::new(
-            ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap(),
-            "1.0.0".into(),
-        );
+        let (backend, tv, _cache_cleanup) = retry_lifecycle(temp_dir.path(), statement);
+        let ba = tv.ba().clone();
         let install_path = tv.install_path();
 
         let error = backend
@@ -4743,6 +4761,102 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             .unwrap();
         assert_eq!(backend.payload_installs.load(Ordering::SeqCst), 1);
         assert_eq!(backend.repairs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_skill_leaves_the_tool_installed_and_the_next_install_fetches_it() {
+        let config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let outage = server
+            .mock("GET", "/unavailable/skill.zip")
+            .with_status(503)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let skill_archive = retry_lifecycle_skill_archive();
+        let skill_digest = hex::encode(Sha256::digest(&skill_archive));
+        let statement = retry_lifecycle_statement(
+            &format!("{}/unavailable/skill.zip", server.url()),
+            &skill_digest,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (backend, tv, _cache_cleanup) = retry_lifecycle(temp_dir.path(), statement);
+        let install_path = tv.install_path();
+        let marker = crate::packslip::skills_incomplete_path(&install_path);
+
+        // An outage that outlasts one repair too: each install succeeds, and
+        // the tool never passes for complete.
+        for repairs in [0, 1] {
+            backend
+                .install_version(retry_lifecycle_context(config.clone()), tv.clone())
+                .await
+                .unwrap();
+            assert!(install_path.join("binary").is_file());
+            assert!(marker.is_file());
+            assert!(backend.is_version_installed(&config, &tv, true));
+            assert!(
+                !backend
+                    .is_install_satisfied(&config, &tv, true)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(backend.payload_installs.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.repairs.load(Ordering::SeqCst), repairs);
+        }
+        outage.assert_async().await;
+
+        outage.remove_async().await;
+        let recovered = server
+            .mock("GET", "/unavailable/skill.zip")
+            .with_status(200)
+            .with_body(skill_archive)
+            .expect(1)
+            .create_async()
+            .await;
+        backend
+            .install_version(retry_lifecycle_context(config.clone()), tv.clone())
+            .await
+            .unwrap();
+        recovered.assert_async().await;
+        assert!(
+            install_path
+                .join(crate::packslip::RESOURCES_DIR)
+                .join("skills/retry/SKILL.md")
+                .is_file()
+        );
+        assert!(!marker.exists());
+        assert!(
+            backend
+                .is_install_satisfied(&config, &tv, true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.payload_installs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_skill_with_the_wrong_digest_still_fails_the_install() {
+        let config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _tampered = server
+            .mock("GET", "/tampered/skill.zip")
+            .with_status(200)
+            .with_body("not what was signed")
+            .create_async()
+            .await;
+        let skill_digest = hex::encode(Sha256::digest(retry_lifecycle_skill_archive()));
+        let statement = retry_lifecycle_statement(
+            &format!("{}/tampered/skill.zip", server.url()),
+            &skill_digest,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (backend, tv, _cache_cleanup) = retry_lifecycle(temp_dir.path(), statement);
+
+        let error = backend
+            .install_version(retry_lifecycle_context(config), tv)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("skill.zip: sha256 is"));
     }
 
     #[test]

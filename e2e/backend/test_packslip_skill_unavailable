@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+
+# A release's skill is served from a host that answers 503. The tool itself
+# downloaded, so it stays installed with a warning, tools that depend on it
+# install too, and the next `mise install` fetches the skill.
+
+packslip() {
+  mise x packslip@1.12.0 -- packslip "$@"
+}
+
+site="$PWD/site"
+mkdir -p "$site/v1.0.0" "$site/.well-known" tool shipped/guide dependent
+
+printf -- '---\nname: guide\ndescription: How to use tool\n---\nshipped by tool\n' >shipped/guide/SKILL.md
+tar -C shipped -czf "$site/v1.0.0/guide.skill.tar.gz" guide
+
+printf '#!/usr/bin/env sh\necho tool\n' >tool/tool
+printf '#!/usr/bin/env sh\necho dependent\n' >dependent/dependent
+chmod +x tool/tool dependent/dependent
+tar -C tool -czf "$site/v1.0.0/tool.tar.gz" tool
+tar -C dependent -czf "$site/dependent.tar.gz" dependent
+
+packslip keygen --out release.key
+packslip create \
+  --project tool.example.test \
+  --version 1.0.0 \
+  --bin tool \
+  --url-base https://tool.example.test/v1.0.0 \
+  --resource "skill/guide=asset:$site/v1.0.0/guide.skill.tar.gz" \
+  --key release.key \
+  --no-log \
+  --out "$site/v1.0.0" \
+  "$site/v1.0.0/tool.tar.gz:any"
+packslip releases \
+  --project tool.example.test \
+  --sequence 1 \
+  --latest 1.0.0 \
+  --release "https://tool.example.test/v1.0.0/packslip.sigstore.json=$site/v1.0.0/packslip.sigstore.json" \
+  --key release.key \
+  --no-log \
+  --out "$site/.well-known/packslip.json"
+
+touch "$site/outage"
+start_http_server --dir "$site" --handler - <<'PY'
+import os
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        with open("requests", "a") as log:
+            log.write(self.path + "\n")
+        if self.path.endswith(".skill.tar.gz") and os.path.exists("outage"):
+            self.send_error(503)
+            return
+        super().do_GET()
+PY
+
+mkdir project
+cat >project/mise.toml <<EOF
+[settings]
+http_retries = 0
+url_replacements = { "https://tool.example.test" = "http://127.0.0.1:$HTTP_PORT" }
+
+[tools]
+"packslip:tool.example.test" = { version = "1.0.0", pubkey = "$PWD/release.pub", allow_unlogged = true }
+"http:dependent" = { version = "1.0.0", url = "http://127.0.0.1:$HTTP_PORT/dependent.tar.gz", depends = ["packslip:tool.example.test"] }
+EOF
+cd project || exit 1
+touch mise.lock
+
+assert_succeed "mise install >../install.log 2>&1"
+assert_contains "cat ../install.log" "installed without its declared skill(s) guide"
+assert "mise x -- tool" "tool"
+assert "mise x -- dependent" "dependent"
+skill="$(mise where packslip:tool.example.test@1.0.0)/.mise-packslip/skills/guide/SKILL.md"
+assert_fail "test -f $skill"
+
+# Still down: an install that only has the skill to fetch says so and succeeds,
+# also with --locked, which mise-action passes in CI.
+assert_succeed "mise install --locked >../again.log 2>&1"
+assert_contains "cat ../again.log" "installed without its declared skill(s) guide"
+
+rm "$site/outage"
+: >"$site/requests"
+assert_succeed "mise install --locked"
+assert_contains "cat $skill" "shipped by tool"
+assert_contains "cat $site/requests" "/v1.0.0/guide.skill.tar.gz"
+# The tool itself was not downloaded again.
+assert_not_contains "cat $site/requests" "/v1.0.0/tool.tar.gz"
+
+# With nothing missing, there is nothing left to fetch.
+: >"$site/requests"
+mise install
+assert_not_contains "cat $site/requests" "guide.skill.tar.gz"

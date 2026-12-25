@@ -353,8 +353,9 @@ pub(crate) async fn fetch_files(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
-    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, false).await?;
-    mark_fallback(&tv.install_path(), from_first_sources)
+    let fetched = fetch_files_inner(tv, statement, artifact, pr, false).await?;
+    note_unavailable_skills(&tv.install_path(), &fetched.unavailable_skills)?;
+    mark_fallback(&tv.install_path(), fetched.from_first_sources)
 }
 
 /// For `install_tree_complete`: an install with a fallback skill is not a
@@ -386,8 +387,25 @@ pub(crate) async fn fetch_files_complete(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<bool> {
-    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, true).await?;
-    Ok(from_first_sources && fetched_resources_present(tv, statement, artifact))
+    let fetched = fetch_files_inner(tv, statement, artifact, pr, true).await?;
+    Ok(fetched.from_first_sources && fetched_resources_present(tv, statement, artifact))
+}
+
+/// What fetching the files of an install came to.
+struct Fetched {
+    /// Every skill came from the first of its sources that applies here.
+    from_first_sources: bool,
+    /// Skills still missing only because their sources could not be reached:
+    /// each source that was tried failed that way, so a later try can succeed.
+    unavailable_skills: std::collections::BTreeSet<String>,
+}
+
+/// One try at a skill's source.
+struct SkillAttempt {
+    index: usize,
+    /// The source could not be reached, as opposed to answering that the
+    /// skill is missing or serving the wrong thing.
+    unavailable: bool,
 }
 
 async fn fetch_files_inner(
@@ -396,7 +414,7 @@ async fn fetch_files_inner(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
     for_lock: bool,
-) -> Result<bool> {
+) -> Result<Fetched> {
     let base = tv.install_path().join(RESOURCES_DIR);
     let fetch_skills = Settings::get().skills.fetch;
     let mut resources = selected_resources(statement, artifact);
@@ -421,7 +439,8 @@ async fn fetch_files_inner(
         }
     }
     let mut from_first_sources = true;
-    let mut attempted: Option<usize> = None;
+    let mut attempted: Option<SkillAttempt> = None;
+    let mut failed: Vec<SkillAttempt> = vec![];
     for (index, resource) in resources.iter().copied().enumerate() {
         if let Some(done) = attempted.take() {
             note_skill_source(
@@ -430,6 +449,7 @@ async fn fetch_files_inner(
                 &first_of,
                 &tv.install_path(),
                 &mut from_first_sources,
+                &mut failed,
             );
         }
         // Sources are alternatives, not a set to collect: once a higher
@@ -458,7 +478,10 @@ async fn fetch_files_inner(
             continue;
         }
         if resource.kind == "skill" {
-            attempted = Some(index);
+            attempted = Some(SkillAttempt {
+                index,
+                unavailable: false,
+            });
         }
         match resource.source() {
             Some(ResourceSource::Asset) => {
@@ -488,6 +511,9 @@ async fn fetch_files_inner(
                         download_file(url, &dest, signed.as_deref(), Some(pr), None).await
                     {
                         let _ = file::remove_all(&dest);
+                        if let Some(attempt) = &mut attempted {
+                            attempt.unavailable = crate::http::is_unavailable(&err);
+                        }
                         warn!("{}: could not fetch {name}: {err}", tv.style());
                         continue;
                     }
@@ -556,6 +582,9 @@ async fn fetch_files_inner(
                     Err(err) => Err(err),
                 };
                 if let Err(err) = fetched {
+                    if let Some(attempt) = &mut attempted {
+                        attempt.unavailable = crate::http::is_unavailable(&err);
+                    }
                     warn!(
                         "{}: could not fetch skill {rel} from the source repository: {err}",
                         tv.style()
@@ -656,24 +685,67 @@ async fn fetch_files_inner(
             &first_of,
             &tv.install_path(),
             &mut from_first_sources,
+            &mut failed,
         );
     }
-    Ok(from_first_sources)
+    Ok(Fetched {
+        from_first_sources,
+        unavailable_skills: unavailable_skills(&resources, &failed, run_exec, &tv.install_path()),
+    })
+}
+
+/// The skills that are missing though none of their sources said no. A source
+/// that answered with an error, a missing file or the wrong bytes keeps its
+/// skill out of the list: waiting does not fix that one.
+fn unavailable_skills(
+    resources: &[&Resource],
+    failed: &[SkillAttempt],
+    run_exec: bool,
+    install_path: &Path,
+) -> std::collections::BTreeSet<String> {
+    let mut by_name = std::collections::BTreeMap::<&str, bool>::new();
+    for attempt in failed {
+        let resource = resources[attempt.index];
+        // The archive is not fetched here, and a disabled command was not run.
+        let tried = match resource.source() {
+            Some(ResourceSource::Archive) => false,
+            Some(ResourceSource::Exec) => run_exec,
+            _ => true,
+        };
+        if tried && let Some(name) = skill_name(resource) {
+            *by_name.entry(name).or_insert(true) &= attempt.unavailable;
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(name, unavailable)| {
+            *unavailable
+                && !resources.iter().any(|r| {
+                    r.kind == "skill"
+                        && skill_name(r) == Some(name)
+                        && resource_dir(install_path, r).is_some()
+                })
+        })
+        .map(|(name, _)| name.to_string())
+        .collect()
 }
 
 /// A skill source that was tried and left the skill in place supplied it:
-/// when it is not the skill's first source, the first one failed.
+/// when it is not the skill's first source, the first one failed. One that
+/// left nothing goes to `failed`.
 fn note_skill_source(
     resources: &[&Resource],
-    index: usize,
+    attempt: SkillAttempt,
     first_of: &std::collections::BTreeMap<&str, usize>,
     install_path: &Path,
     from_first_sources: &mut bool,
+    failed: &mut Vec<SkillAttempt>,
 ) {
-    let resource = resources[index];
-    if let Some(name) = skill_name(resource)
-        && first_of.get(name) != Some(&index)
-        && resource_dir(install_path, resource).is_some()
+    let resource = resources[attempt.index];
+    if resource_dir(install_path, resource).is_none() {
+        failed.push(attempt);
+    } else if let Some(name) = skill_name(resource)
+        && first_of.get(name) != Some(&attempt.index)
     {
         *from_first_sources = false;
     }
@@ -1101,8 +1173,13 @@ fn why_missing(group: &[&Resource]) -> String {
             .all(|r| matches!(r.source(), Some(ResourceSource::Exec)))
     {
         "it is generated by running the tool, and packslip.exec is off".to_string()
+    } else if group
+        .iter()
+        .all(|r| matches!(r.source(), Some(ResourceSource::Archive)))
+    {
+        "the install does not hold it; reinstall the tool with `mise install --force`".to_string()
     } else {
-        "the install does not hold it; reinstall the tool to fetch it".to_string()
+        "the install does not hold it; run `mise install` to fetch it".to_string()
     }
 }
 
@@ -1185,13 +1262,19 @@ fn required_missing_skills_with_settings(
 }
 
 /// Fail an install only when a declared skill that mise was allowed to fetch
-/// remains absent. Call this after all alternative sources have had a chance
-/// to provide each skill.
+/// remains absent, and not merely because its sources could not be reached.
+/// Call this after all alternative sources have had a chance to provide each
+/// skill.
+///
+/// The tool itself works without its skills, so an outage of the host that
+/// serves them only warns. The skills stay marked incomplete, which is what
+/// makes the next `mise install` fetch them. Returns whether every required
+/// skill is there.
 pub(crate) fn verify_required_skills(
     statement: &Statement,
     tv: &ToolVersion,
     artifact: Option<&Artifact>,
-) -> Result<()> {
+) -> Result<bool> {
     let missing = required_missing_skills(
         statement,
         &tv.install_path(),
@@ -1200,9 +1283,18 @@ pub(crate) fn verify_required_skills(
         artifact,
     );
     if missing.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let names = missing.iter().map(|skill| skill.name.as_str()).join(", ");
+    let unavailable = noted_unavailable_skills(&tv.install_path());
+    if missing.iter().all(|s| unavailable.contains(&s.name)) {
+        warn!(
+            "{}: installed without its declared skill(s) {names}, which could not be downloaded; run `mise install {}` to fetch them",
+            tv.style(),
+            tv.request
+        );
+        return Ok(false);
+    }
     bail!(
         "{}: declared skill(s) {names} are not installed; run `mise install {}` to retry",
         tv.style(),
@@ -1219,6 +1311,30 @@ pub(crate) fn skills_incomplete_path(install_path: &Path) -> PathBuf {
 pub(crate) fn mark_skills_incomplete(install_path: &Path) -> Result<()> {
     file::create_dir_all(install_path.join(RESOURCES_DIR))?;
     file::write(skills_incomplete_path(install_path), "")
+}
+
+/// Record which missing skills were only unavailable, one name per line in the
+/// incomplete marker: the check that reads them runs after the tool's
+/// postinstall hook. A marker that is already there stays, emptied when no
+/// skill is unavailable, until the repair has finished.
+fn note_unavailable_skills(
+    install_path: &Path,
+    skills: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let path = skills_incomplete_path(install_path);
+    if skills.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    file::create_dir_all(install_path.join(RESOURCES_DIR))?;
+    file::write(path, skills.iter().join("\n"))
+}
+
+fn noted_unavailable_skills(install_path: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(skills_incomplete_path(install_path))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 pub(crate) fn clear_skills_incomplete(install_path: &Path) -> Result<()> {
@@ -3878,6 +3994,7 @@ mod tests {
                 false,
             ))
             .unwrap()
+            .from_first_sources
         };
         let put = |root: &Path, dir: &str| {
             let dir = root.join(dir);
@@ -3916,6 +4033,58 @@ mod tests {
             root,
             &format!("{RESOURCES_DIR}/repo/skills/b")
         )));
+    }
+
+    #[test]
+    fn a_skill_is_only_unavailable_when_no_source_said_no() {
+        let root = tempfile::tempdir().unwrap();
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"down","archive":"skills/down"},
+            {"kind":"skill","name":"down","repo":"skills/down"},
+            {"kind":"skill","name":"down","exec":["t","skill"]},
+            {"kind":"skill","name":"wrong","repo":"skills/wrong"},
+            {"kind":"skill","name":"wrong","repo":"skills/other"},
+            {"kind":"skill","name":"arrived","repo":"skills/arrived"},
+            {"kind":"skill","name":"arrived","repo":"skills/fallback"}
+        ]"#,
+        );
+        let fallback = root.path().join(RESOURCES_DIR).join("repo/skills/fallback");
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(fallback.join("SKILL.md"), "#").unwrap();
+        let resources: Vec<&Resource> = s.predicate.resources.iter().collect();
+        let attempts = |unavailable: &[usize], refused: &[usize]| {
+            let attempt = |unavailable| move |&index| SkillAttempt { index, unavailable };
+            unavailable
+                .iter()
+                .map(attempt(true))
+                .chain(refused.iter().map(attempt(false)))
+                .collect::<Vec<_>>()
+        };
+        let failed = attempts(&[1, 3, 5], &[0, 2, 4]);
+        let names = |run_exec| unavailable_skills(&resources, &failed, run_exec, root.path());
+        // The archive is not a download, and a command that was not allowed to
+        // run did not fail.
+        assert_eq!(names(false).into_iter().collect_vec(), ["down"]);
+        assert!(names(true).is_empty(), "the command ran and failed");
+    }
+
+    #[test]
+    fn unavailable_skills_are_noted_in_the_incomplete_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = Default::default();
+        note_unavailable_skills(dir.path(), &none).unwrap();
+        assert!(!skills_incomplete_path(dir.path()).exists());
+
+        let skills = ["a".to_string(), "b".to_string()].into();
+        note_unavailable_skills(dir.path(), &skills).unwrap();
+        assert_eq!(noted_unavailable_skills(dir.path()), skills);
+
+        // The marker outlives the fetch that supplied them, so an interrupted
+        // repair is still picked up.
+        note_unavailable_skills(dir.path(), &none).unwrap();
+        assert!(skills_incomplete_path(dir.path()).is_file());
+        assert_eq!(noted_unavailable_skills(dir.path()), none);
     }
 
     #[test]

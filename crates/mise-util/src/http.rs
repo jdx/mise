@@ -4958,6 +4958,23 @@ pub fn is_transient(err: &Report) -> bool {
     {
         return false;
     }
+    is_temporary(err)
+}
+
+/// Whether `err` says the file could not be had right now, rather than that it
+/// is missing or wrong: trying again later can succeed. Unlike
+/// [`is_transient`], which decides whether to retry within this request, this
+/// includes a DNS failure and a server that asked for a long wait.
+pub fn is_unavailable(err: &Report) -> bool {
+    is_unreachable(err)
+        || is_temporary(err)
+        || err.chain().any(|e| {
+            e.downcast_ref::<crate::versions_host::GithubRetryFailed>()
+                .is_some_and(|failed| failed.unavailable())
+        })
+}
+
+fn is_temporary(err: &Report) -> bool {
     err.chain().any(|e| {
         if e.downcast_ref::<DownloadSizeMismatch>().is_some() {
             return true;
