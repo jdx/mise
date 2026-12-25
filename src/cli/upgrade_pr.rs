@@ -220,6 +220,8 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
+    /// The lockfile that no longer has the version. `None` for a tool.
+    pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
 }
@@ -1655,7 +1657,7 @@ where
         && repo
             .open_pull(&target.branch, &target.base)
             .await?
-            .is_none()
+            .is_none_or(|now| now.number != open.number)
     {
         info!(
             "pull request #{} was closed during the run, so nothing was pushed to {}",
@@ -2152,6 +2154,7 @@ async fn fixed_advisories(
             id: f.id,
             tool: f.tool,
             version: f.version,
+            lockfile: None,
             summary: f.summary,
             url: f.url,
         })
@@ -2272,15 +2275,19 @@ fn pr_body(
     let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
-        // One package can be in several lockfiles.
         let rows = advisories.iter().map(|a| {
             let summary = if a.summary.is_empty() {
                 String::new()
             } else {
                 format!(": {}", a.summary.replace('\n', " "))
             };
+            // Another lockfile can keep the version, so say which one lost it.
+            let lockfile = match &a.lockfile {
+                Some(file) => format!(" (`{}`)", file.display()),
+                None => String::new(),
+            };
             format!(
-                "- [{}]({}) in {}@{}{summary}\n",
+                "- [{}]({}) in {}@{}{lockfile}{summary}\n",
                 a.id, a.url, a.tool, a.version
             )
         });
@@ -2469,6 +2476,7 @@ async fn fixed_package_advisories(
                 id: found.advisory.id,
                 tool: found.package,
                 version: found.version,
+                lockfile: Some(file.clone()),
                 summary: found.advisory.summary,
                 url: found.advisory.url,
             })),
@@ -4312,6 +4320,7 @@ mod tests {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
                 version: "20.1.0".into(),
+                lockfile: None,
                 summary: "bad".into(),
                 url: "https://osv.dev/GHSA-1".into(),
             }],
@@ -4507,6 +4516,7 @@ mod tests {
             id: format!("GHSA-{}", i / 2),
             tool: "a".into(),
             version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
             summary: "s".repeat(500),
             url: "https://osv.dev/x".into(),
         });

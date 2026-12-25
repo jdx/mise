@@ -471,7 +471,7 @@ assert_contains "$crates" "changed nothing"
 touch "$API_LOG.advisory"
 assert_contains "$crates" "https://github.example/acme/app/pull/"
 assert_contains "git -C $REMOTE show mise/deps-cargo:crates/Cargo.lock" 'version = "1.0.1"'
-assert_contains "grep '\"POST\"' $API_LOG | tail -1" '[RUSTSEC-1](https://osv.dev/vulnerability/RUSTSEC-1) in demo-lib@1.0.0: It is bad'
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" '[RUSTSEC-1](https://osv.dev/vulnerability/RUSTSEC-1) in demo-lib@1.0.0 (`crates/Cargo.lock`): It is bad'
 
 # Only public packages are looked up, and Go says which modules are private, as
 # its saved settings count too. Without an answer, none is looked up.
