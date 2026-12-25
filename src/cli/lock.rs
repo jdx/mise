@@ -102,10 +102,13 @@ type ToolSelectors = (BTreeSet<String>, BTreeSet<String>);
 
 struct LockCollectionContext<'a> {
     config: &'a Arc<Config>,
+    /// The projects of the monorepo, when any of them gives a tool another backend.
+    projects: Option<&'a crate::config::MonorepoUnion>,
     toolset: &'a Toolset,
     config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
     resolve_options: &'a ResolveOptions,
+    after_install: bool,
 }
 
 /// Whether `resolved` is strictly older than `locked`. Only versions that both
@@ -258,6 +261,93 @@ async fn keep_locked_python_entries(
             }
             Ok(_) => debug!("{request} has no lockfile entry to keep"),
             Err(err) => debug!("keeping no lockfile entry for {request}: {err:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Lock one version of a tool from one backend. A lockfile has one entry for it, which
+/// would otherwise mix the artifacts of the backends that the projects sharing the
+/// lockfile choose. A tool that none of `platforms`, those being locked, wants gets no
+/// entry and so has no say. The platform mise runs on does not matter, or the lockfile
+/// would depend on who writes it.
+async fn settle_lock_backends(
+    config: &Config,
+    projects: &crate::config::MonorepoUnion,
+    lockfile: &Lockfile,
+    lockfile_path: &Path,
+    platforms: &[Platform],
+    tools: &mut Vec<LockTool>,
+) -> Result<()> {
+    use crate::config::{BackendPreference, SharedPlace, warn_other_backend_used};
+
+    let preference = BackendPreference::load(config).await?;
+    let settled = std::mem::take(tools);
+    let shared = SharedPlace::Lockfile(lockfile_path.to_path_buf());
+    let gets_entry = |request: &ToolRequest| {
+        (platforms.iter()).any(|platform| request.is_os_supported_on(platform))
+    };
+    let used: Vec<ToolRequest> = settled
+        .iter()
+        .map(|(ba, tv)| {
+            if !gets_entry(&tv.request) {
+                return tv.request.clone();
+            }
+            let locked = lockfile.locked_backend(&ba.short, Some(&tv.version));
+            settled
+                .iter()
+                .filter(|(other, other_tv)| {
+                    other == ba && other_tv.version == tv.version && gets_entry(&other_tv.request)
+                })
+                .min_by_key(|(other, _)| {
+                    let locked = locked.as_deref() == Some(other.stored_full().as_str());
+                    preference.rank(other, &tv.version, locked)
+                })
+                .map_or_else(
+                    || tv.request.clone(),
+                    |(_, other_tv)| other_tv.request.clone(),
+                )
+        })
+        .collect();
+    // Those that keep their backend come first: they have the artifacts locked for it.
+    let (kept, moved): (Vec<_>, Vec<_>) = settled
+        .into_iter()
+        .zip(used)
+        .partition(|((ba, _), used)| used.ba().full_without_opts() == ba.full_without_opts());
+    for (tool, _) in kept {
+        push_unique_lock_tool(tools, tool);
+    }
+    for ((_, tv), used) in moved {
+        warn_other_backend_used(
+            tv.request.ba(),
+            tv.request.source(),
+            &tv.version,
+            used.ba(),
+            &shared,
+        );
+        // What was resolved or locked for the other backend does not apply to this one. The
+        // options stay, since a run in the project looks its entry up with them.
+        let request = tv.request.with_recorded_backend(&used.ba().stored_full());
+        let tv = ToolVersion::new(request, tv.version);
+        push_unique_lock_tool(tools, (tv.ba().clone(), tv));
+    }
+    // A request that the lockfile already binds to another backend resolved to that one.
+    for request in projects.tool_request_set.tools.values().flatten() {
+        let wanted = request.ba();
+        let here = lockfile::lockfile_path_for_tool_source(config, request.source())
+            .is_some_and(|(path, _)| lockfile::same_file_path(&path, lockfile_path));
+        if !here {
+            continue;
+        }
+        let provides = |ba: &crate::args::BackendArg, tv: &ToolVersion| {
+            ba == wanted.as_ref() && tv.request.version() == request.version()
+        };
+        if let Some((used, tv)) = tools.iter().find(|(ba, tv)| provides(ba, tv))
+            && !tools.iter().any(|(ba, tv)| {
+                provides(ba, tv) && ba.full_without_opts() == wanted.full_without_opts()
+            })
+        {
+            warn_other_backend_used(wanted, request.source(), &tv.version, used, &shared);
         }
     }
     Ok(())
@@ -815,6 +905,8 @@ pub(super) fn snapshot_config_files(
 
 /// Inputs shared by every phase of a lock run.
 struct LockSetup<'a> {
+    /// See [`LockCollectionContext::projects`].
+    projects: Option<&'a crate::config::MonorepoUnion>,
     installed: Option<&'a [crate::toolset::ToolVersion]>,
     /// Leave alone the lockfiles of config roots that set `tool_config.locked`:
     /// an install must not update them, as in locked mode.
@@ -1063,6 +1155,14 @@ impl Lock {
         // Checking reads the lockfile alone, so it installs nothing either.
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
+            // So do those of the projects that share the lockfile. Without its plugin, a
+            // tool would be locked at the version as written, such as `1`.
+            if !self.global && config.monorepo_lockfile_root().is_some() {
+                let union = config.monorepo_lockfile_union().await?;
+                if (union.ensure_plugins_installed(&config, self.dry_run)).await? {
+                    config = Config::reset().await?;
+                }
+            }
         }
         self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, None)
             .await
@@ -1309,6 +1409,9 @@ impl Lock {
             None => None,
         };
         let setup = LockSetup {
+            projects: monorepo_union
+                .as_ref()
+                .filter(|union| union.has_other_backends()),
             not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
@@ -1563,10 +1666,12 @@ impl Lock {
         let installed = run.setup.installed;
         let collection_context = LockCollectionContext {
             config,
+            projects: run.setup.projects,
             toolset: run.toolset,
             config_files: run.setup.effective_config_files,
             tasks: run.setup.tasks,
             resolve_options: run.resolve_options,
+            after_install: installed.is_some(),
         };
         let mut prepared_targets = Vec::with_capacity(run.inputs.lockfile_targets.len());
         for (lockfile_path, config_paths) in &run.inputs.lockfile_targets {
@@ -1769,12 +1874,8 @@ impl Lock {
         }
         outcome.has_lock_targets = true;
 
-        let mut target_platforms = self.determine_target_platforms(&target.lockfile_path)?;
-        // An install records its own artifact, so a lockfile written elsewhere
-        // still gains an entry for this platform.
-        if run.setup.installed.is_some() && self.platform.is_empty() {
-            target_platforms = with_platform(target_platforms, Platform::current());
-        }
+        let target_platforms =
+            self.target_platforms(&target.lockfile_path, run.setup.installed.is_some())?;
         self.announce_target(&target, &target_platforms)?;
 
         if self.dry_run {
@@ -3794,6 +3895,17 @@ impl Lock {
         targets
     }
 
+    fn target_platforms(&self, lockfile_path: &Path, after_install: bool) -> Result<Vec<Platform>> {
+        let platforms = self.determine_target_platforms(lockfile_path)?;
+        // An install records its own artifact, so a lockfile written elsewhere
+        // still gains an entry for this platform.
+        Ok(if after_install && self.platform.is_empty() {
+            with_platform(platforms, Platform::current())
+        } else {
+            platforms
+        })
+    }
+
     fn determine_target_platforms(&self, lockfile_path: &Path) -> Result<Vec<Platform>> {
         if !self.platform.is_empty() {
             // User specified platforms explicitly
@@ -3881,7 +3993,11 @@ impl Lock {
             {
                 continue;
             }
-            let requests = match cf.to_tool_request_set() {
+            let requests = match context.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref()),
+                None => cf.to_tool_request_set(),
+            };
+            let requests = match requests {
                 Err(error) if Settings::get().generate_lockfiles() => return Err(error),
                 result => result,
             };
@@ -3900,6 +4016,10 @@ impl Lock {
                                 for tv in &resolved_tv.versions {
                                     if request_matches(&tv.request, request)
                                         && locks_here(tv.request.source())
+                                        // The lockfile, or this file's project, chose it.
+                                        && (context.projects.is_none()
+                                            || tv.resolved_from_lockfile()
+                                            || tv.ba().full() == ba.full())
                                         && tv.version != "latest"
                                         && !ba.backend().is_ok_and(|backend| {
                                             backend.is_rolling_channel(&tv.version)
@@ -3908,10 +4028,11 @@ impl Lock {
                                         matched_resolved = true;
                                         let mut tv = tv.clone();
                                         tv.request.set_source(source.clone());
-                                        push_unique_lock_tool(
-                                            &mut all_tools,
-                                            (ba.as_ref().clone(), tv),
-                                        );
+                                        let ba = match context.projects {
+                                            Some(_) => tv.ba().clone(),
+                                            None => ba.as_ref().clone(),
+                                        };
+                                        push_unique_lock_tool(&mut all_tools, (ba, tv));
                                     }
                                 }
                             }
@@ -4098,6 +4219,20 @@ impl Lock {
             )
             .await?;
 
+        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
+        // Version arguments change what a tool is locked at, so those settle below.
+        if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
+            settle_lock_backends(
+                config,
+                projects,
+                &target_lockfile,
+                target_lockfile_path,
+                &platforms,
+                &mut all_tools,
+            )
+            .await?;
+        }
+
         if self.tool.is_empty() {
             let requests = selected_python_requests(&all_tools)?;
             self.add_selected_python_locks(
@@ -4125,11 +4260,6 @@ impl Lock {
                     })
                     .map(|t| t.tvr.clone())
             };
-            let mut python_requests = selected_python_requests(
-                all_tools
-                    .iter()
-                    .filter(|(ba, _)| specified_request(ba).is_some()),
-            )?;
             // The Pythons that the tools, stubs and task tools this run does not
             // name select.
             let mut other_python_requests = selected_python_requests(
@@ -4139,30 +4269,11 @@ impl Lock {
             )?;
             other_python_requests.extend(stub_python_requests);
             other_python_requests.extend(task_python_requests);
-            // The python entries are rebuilt from the returned set, so once it
-            // holds any python, the Pythons that other tools select must be in
-            // it too. `mise lock python` locks them; otherwise they keep the
-            // entry they have, as the tools that select them are not locked.
-            let kept_python_requests = if python_named {
-                python_requests.append(&mut other_python_requests);
-                Vec::new()
-            } else if python_requests.is_empty() {
-                Vec::new()
-            } else {
-                other_python_requests
-            };
-            // Generate rebuilds every tool in the returned set from scratch, so a
-            // pipx tool's Python would replace the project's own Python entries.
-            let project_python: Vec<LockTool> =
-                if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
-                    all_tools
-                        .iter()
-                        .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let project_python: Vec<LockTool> = all_tools
+                .iter()
+                .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
+                .cloned()
+                .collect();
             // For `tool@latest`, we want upgrade semantics: resolve "latest" to an
             // installed concrete version and lock that. Writing the literal "latest"
             // string to the lockfile would be a bug. Use the backend's own resolver so
@@ -4253,8 +4364,42 @@ impl Lock {
             for tool in tools {
                 push_unique_lock_tool(&mut unique_tools, tool);
             }
-            for tool in project_python {
-                push_unique_lock_tool(&mut unique_tools, tool);
+            let settle = async |tools: &mut Vec<LockTool>| match context.projects {
+                Some(projects) => {
+                    settle_lock_backends(
+                        config,
+                        projects,
+                        &target_lockfile,
+                        target_lockfile_path,
+                        &platforms,
+                        tools,
+                    )
+                    .await
+                }
+                None => Ok(()),
+            };
+            settle(&mut unique_tools).await?;
+            // A tool that now comes from another backend selects no Python there.
+            let mut python_requests = selected_python_requests(&unique_tools)?;
+            // The python entries are rebuilt from the returned set, so once it
+            // holds any python, the Pythons that other tools select must be in
+            // it too. `mise lock python` locks them; otherwise they keep the
+            // entry they have, as the tools that select them are not locked.
+            let kept_python_requests = if python_named {
+                python_requests.append(&mut other_python_requests);
+                Vec::new()
+            } else if python_requests.is_empty() {
+                Vec::new()
+            } else {
+                other_python_requests
+            };
+            // Generate rebuilds every tool in the returned set from scratch, so a
+            // pipx tool's Python would replace the project's own Python entries.
+            if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
+                for tool in project_python {
+                    push_unique_lock_tool(&mut unique_tools, tool);
+                }
+                settle(&mut unique_tools).await?;
             }
             self.add_selected_python_locks(
                 config,
@@ -5102,6 +5247,31 @@ mod tests {
         assert_eq!(tools[3].1.request.version(), "1");
         assert_eq!(tools[3].1.version, "1.0.0");
         assert_ne!(tools[0].1.request.options(), tools[1].1.request.options());
+    }
+
+    #[test]
+    fn a_request_moved_to_another_backend_keeps_its_platforms() {
+        let request = |backend: &str, options: &[(&str, &str)]| {
+            let mut request = lock_tool_with_options("dummy", backend, "1.0.0", "1.0.0", None)
+                .1
+                .request;
+            let mut parsed = crate::toolset::ToolVersionOptions::default();
+            for (key, value) in options {
+                let value = toml::Value::String(value.to_string());
+                parsed.insert_option(key.to_string(), value).unwrap();
+            }
+            request.set_options(parsed);
+            request
+        };
+        let used = request("http:one", &[("os", "linux"), ("exe", "one")]);
+        for os in [Some("macos"), None] {
+            let options: Vec<_> = os.map(|os| ("os", os)).into_iter().collect();
+            let own = request("http:two", &options);
+            let moved = own.clone().provided_by(&used);
+            assert_eq!(moved.ba().full_without_opts(), "http:one");
+            assert_eq!(moved.os().as_deref(), own.os().as_deref());
+            assert!(moved.options().opts.contains_key("exe"));
+        }
     }
 
     #[test]

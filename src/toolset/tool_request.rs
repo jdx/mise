@@ -9,7 +9,7 @@ use std::{
 use eyre::{Result, bail, eyre};
 use xx::file;
 
-use crate::args::BackendArg;
+use crate::args::{BackendArg, ProjectTools};
 use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::config::config_file::config_root;
@@ -18,6 +18,7 @@ use crate::env;
 use crate::lockfile::LockfileTool;
 use crate::path::PathExt;
 use crate::runtime_symlinks::is_runtime_symlink;
+use crate::toolset::install_state;
 use crate::toolset::tool_version::ResolveOptions;
 use crate::toolset::{
     ResolvedToolOptions, ToolOptionSource, ToolSource, ToolVersion, ToolVersionOptions,
@@ -263,6 +264,16 @@ impl ToolRequest {
             | Self::System { backend, .. } => backend,
         }
     }
+    fn ba_mut(&mut self) -> &mut Arc<BackendArg> {
+        match self {
+            Self::Version { backend, .. }
+            | Self::Prefix { backend, .. }
+            | Self::Ref { backend, .. }
+            | Self::Path { backend, .. }
+            | Self::Sub { backend, .. }
+            | Self::System { backend, .. } => backend,
+        }
+    }
     pub fn backend(&self) -> Result<ABackend> {
         self.ba().backend()
     }
@@ -284,15 +295,71 @@ impl ToolRequest {
         self.resolved_options()
             .extend_without_registry(&mut options);
         *self.resolved_options_mut() = options;
-        match &mut self {
-            Self::Version { backend: b, .. }
-            | Self::Prefix { backend: b, .. }
-            | Self::Ref { backend: b, .. }
-            | Self::Sub { backend: b, .. }
-            | Self::Path { backend: b, .. }
-            | Self::System { backend: b, .. } => *b = Arc::new(backend),
-        }
+        *self.ba_mut() = Arc::new(backend);
         self
+    }
+
+    /// This request as `project` resolves its tool name. The options of the project's
+    /// `[tool_alias]` replace those of the alias it was read with.
+    pub(crate) fn in_project(mut self, project: &Arc<ProjectTools>) -> Self {
+        let backend = self.ba().in_project(project, &self.version());
+        if backend.project().is_none() {
+            return self;
+        }
+        let written = |source| self.resolved_options().options_from_sources(&[source]);
+        let options = backend.resolve_opts_with_config_and_request(
+            Some(written(ToolOptionSource::Config)),
+            Some(written(ToolOptionSource::Request)),
+        );
+        *self.resolved_options_mut() = options;
+        *self.ba_mut() = Arc::new(backend);
+        self
+    }
+
+    /// This request with the backend `full` of a lockfile entry. It keeps its own options,
+    /// which select the entry.
+    pub fn with_recorded_backend(self, full: &str) -> Self {
+        // A lock names a URL backend without its credentials. When it is
+        // the request's own backend, the request's spelling, credentials
+        // included, is what an install uses.
+        let backend = BackendArg::new(
+            self.ba().short.clone(),
+            Some(install_state::with_request_credentials(
+                &self.ba().full(),
+                full.to_string(),
+            )),
+        );
+        // The registry's options are for the backend it chose; the lock's
+        // backend would read them as its own settings and record them.
+        let mut request = if self.registry_options_are_not_for(full) {
+            self.without_registry_options()
+        } else {
+            self
+        };
+        *request.ba_mut() = Arc::new(backend);
+        request
+    }
+
+    /// This request provided by the install of `other`: its backend, with its options,
+    /// since those written for another backend say nothing about this one. This request
+    /// still decides on which platforms it wants the tool and whether it is lazy.
+    pub fn provided_by(mut self, other: &Self) -> Self {
+        let mut options = other.resolved_options().clone();
+        options.copy_eligibility(self.resolved_options());
+        *self.resolved_options_mut() = options;
+        *self.ba_mut() = Arc::clone(other.ba());
+        self
+    }
+
+    /// This request for exactly `version`.
+    pub(crate) fn at_version(self, version: &str) -> Self {
+        Self::Version {
+            version: version.to_string(),
+            options: self.resolved_options().clone(),
+            backend: Arc::clone(self.ba()),
+            source: self.source().clone(),
+            lockfile_scope: self.lockfile_scope().clone(),
+        }
     }
 
     pub fn source(&self) -> &ToolSource {
@@ -561,7 +628,7 @@ impl ToolRequest {
     ///
     /// Request provenance is retained internally, so an explicit value that
     /// equals a backend default still overrides configuration.
-    pub(super) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
+    pub(crate) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
         let request_options = self
             .resolved_options()
             .options_from_sources(&[ToolOptionSource::Request]);
@@ -719,9 +786,12 @@ impl ToolRequest {
         Ok(())
     }
 
-    pub async fn is_install_satisfied(&self, config: &Arc<Config>) -> bool {
+    /// Whether an installed version is what this asks for. With `settled`, it has to be
+    /// that version: see [`crate::toolset::SettledVersions`].
+    pub async fn is_install_satisfied(&self, config: &Arc<Config>, settled: Option<&str>) -> bool {
         if let Some(backend) = backend::get(self.ba()) {
             match self.resolve(config, &Default::default()).await {
+                Ok(tv) if settled.is_some_and(|version| version != tv.version) => false,
                 Ok(tv) if tv.uv_lock.is_some() || tv.aube_lock.is_some() => {
                     if self.tool_config_locked(config, true) {
                         return false;
@@ -869,7 +939,7 @@ impl ToolRequest {
         }
     }
 
-    pub(crate) fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
+    pub fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
         let (query, prefix_boundary) = self.lockfile_version_query();
         self.lockfile_resolve_with_prefix(config, &query, prefix_boundary, false)
     }

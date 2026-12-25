@@ -169,6 +169,11 @@ The next lock-aware command moves existing subproject lockfiles into the root
 lockfile. Root entries win on conflicts, entries found only in a subproject are
 kept, and the migrated subproject lockfiles and their sidecars are removed.
 
+A lockfile has one backend for each version of a tool. When projects that share a
+lockfile give the same tool name different backends with `[tool_alias]`, `mise lock`
+keeps one and warns about the others; see
+[Install tools for every project](/tasks/monorepo.html#tools).
+
 A checkout can leave some config roots out, for example with
 `git sparse-checkout`. mise cannot see what those projects request, so it
 removes nothing from the root lockfiles while a directory listed in

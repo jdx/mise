@@ -244,6 +244,10 @@ pub fn get(ba: &BackendArg) -> Option<ABackend> {
     if ba.has_registry_version() {
         return arg_to_backend(ba.clone());
     }
+    // The cached tool is the one the current directory's config chooses.
+    if ba.project().is_some() {
+        return arg_to_backend(ba.clone());
+    }
     // An explicit backend that does not resolve, such as an unknown or removed
     // prefix, has no backend. The cached tool with the same short name is a
     // different backend, and answering with it would install the wrong tool
