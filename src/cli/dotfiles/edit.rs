@@ -158,7 +158,7 @@ impl EditTarget {
 /// copy, opens the editor, and stores the change, so mise never sees the
 /// content.
 fn edit_with_fnox(target: &Path) -> Result<()> {
-    let Some(mut fnox) = system::tool_path::command("fnox", &crate::env::PATH) else {
+    let Some(mut fnox) = system::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox 1.44.0 or newer on PATH; install it with `mise use -g fnox`",
             target.display_user()

@@ -36,14 +36,21 @@ fn exec_env(tools: &[PathBuf]) -> EnvMap {
 }
 
 /// Names the installed tools for the cache of `exec()`, so output cached before
-/// a tool was installed or upgraded is not used after it.
+/// a tool was installed, upgraded or installed again is not used after it.
 fn cache_scope(tools: &[PathBuf]) -> String {
     tools
         .iter()
         .map(|dir| {
             // a directory can be a link, such as `latest`, to the version
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            format!("\0{}", dir.display())
+            // and one that was installed again has the same name
+            let modified = dir
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            format!("\0{}\0{modified}", dir.display())
         })
         .collect()
 }
@@ -75,17 +82,18 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
     tera
 }
 
-/// A command for `program` from the installed tools, or else from `path`, the
-/// `PATH` from before mise was activated. Safe mode leaves the tools out.
-pub fn command(program: &str, path: &[PathBuf]) -> Option<Command> {
+/// A command for `program` from the installed tools, or else from the `PATH`
+/// from before mise was activated. Safe mode leaves the tools out.
+pub fn command(program: &str) -> Option<Command> {
+    let path = path_before_mise();
     if mise_settings::Settings::get().safe {
-        let path = without_mise(path);
+        let path = without_mise(&path);
         let bin = file::which_spawnable_in(program, &path)?;
         return Some(with_path(Command::new(bin), &path, None));
     }
     let tools = crate::host::installed_tool_paths();
     let bin = file::which_spawnable_in(program, &tools)
-        .or_else(|| file::which_spawnable_in(program, path))?;
+        .or_else(|| file::which_spawnable_in(program, &path))?;
     Some(with_tools(Command::new(bin), &tools))
 }
 
@@ -95,8 +103,7 @@ pub fn command(program: &str, path: &[PathBuf]) -> Option<Command> {
 /// has on `PATH`, and is `None` when `program` is nowhere else.
 pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     let mut command = if mise_settings::Settings::get().safe {
-        let path: Vec<_> = env::PATH.iter().map(|entry| dir.join(entry)).collect();
-        let path = without_mise(&path);
+        let path = without_mise(&path_before_mise());
         // looked up here, as Windows goes on to the `PATH` of this process for
         // a name that is not on the one the command gets
         let bin = file::which_spawnable_in(program, &path)?;
@@ -110,13 +117,26 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     Some(command)
 }
 
+/// The `PATH` from before mise was activated.
+fn path_before_mise() -> Vec<PathBuf> {
+    match env::var_os(&*PATH_KEY) {
+        // `env::PATH` holds nothing of one that is not Unicode
+        Some(path) if path.to_str().is_none() => env::split_paths(&path)
+            .filter(|dir| !env::__MISE_DIFF.path.contains(dir))
+            .collect(),
+        _ => env::PATH.clone(),
+    }
+}
+
 /// `path` for a command that handles secrets in safe mode. A project can still
 /// select tools then, and it must not choose what handles the operator's
 /// secrets, so the shims and command wrappers that lead to its tools are not on
-/// it. `path` is the one from before mise was activated, which has no tools.
+/// it, and neither are entries relative to the directory the command runs in,
+/// which can be the project's. `path` is the one from before mise was activated,
+/// which has no tools.
 fn without_mise(path: &[PathBuf]) -> Vec<PathBuf> {
     path.iter()
-        .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
+        .filter(|dir| dir.is_absolute() && !file::is_mise_dispatch_dir_here(dir))
         .cloned()
         .collect()
 }
@@ -148,6 +168,32 @@ mod tests {
             ["/tools/jq", "/usr/bin", "/bin"].map(PathBuf::from)
         );
         assert_eq!(prepend(&[PathBuf::from("/t")], None), OsString::from("/t"));
+    }
+
+    #[test]
+    fn safe_mode_looks_in_no_relative_directory() {
+        let absolute = std::env::temp_dir();
+        let path = ["", ".", "bin"].map(PathBuf::from);
+        assert!(without_mise(&path).is_empty());
+        assert_eq!(
+            without_mise(&[path[1].clone(), absolute.clone()]),
+            [absolute]
+        );
+    }
+
+    #[test]
+    fn a_tool_that_is_installed_again_has_another_cache_scope() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = [dir.path().join("bin")];
+        std::fs::create_dir(&bin[0])?;
+        let before = cache_scope(&bin);
+        assert_eq!(cache_scope(&bin), before);
+        std::fs::remove_dir(&bin[0])?;
+        // file times can be coarse
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir(&bin[0])?;
+        assert_ne!(cache_scope(&bin), before);
+        Ok(())
     }
 
     #[cfg(unix)]
