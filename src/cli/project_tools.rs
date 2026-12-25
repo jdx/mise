@@ -34,7 +34,8 @@ pub(crate) struct ProjectTools {
     pub(crate) items: Vec<(ABackend, ToolVersion, Arc<Config>)>,
     /// Requests that resolved to no version.
     pub(crate) unresolved: Vec<(Arc<BackendArg>, ToolRequest)>,
-    /// The tools a version is asked of.
+    /// The tools a version is asked of, or that have one installed when
+    /// [`Self::add_installed`] ran.
     pub(crate) configured: HashSet<Arc<BackendArg>>,
     /// Tools left out because their `os` excludes this machine.
     pub(crate) other_os: IndexSet<String>,
@@ -44,6 +45,9 @@ impl ProjectTools {
     /// The tools of the current config, or with `monorepo` of every config
     /// root. Only `args` are looked at when there are any. `command` is the
     /// one to name in errors.
+    ///
+    /// Installed versions that no config asks for are left out; see
+    /// [`Self::add_installed`].
     pub(crate) async fn collect(
         args: &[ToolArg],
         monorepo: bool,
@@ -151,6 +155,29 @@ impl ProjectTools {
             configured,
             other_os,
         })
+    }
+
+    /// Adds the installed versions of `args`, or of every tool, that no config
+    /// looked at asks for.
+    pub(crate) async fn add_installed(&mut self, args: &[ToolArg]) -> Result<()> {
+        let tool_set = args.iter().map(|t| t.ba.clone()).collect::<HashSet<_>>();
+        // A version a config asks for is already there with its source.
+        let requested = self
+            .items
+            .iter()
+            .map(|(_, tv, _)| tv.install_path())
+            .collect::<HashSet<_>>();
+        let ts = ToolsetBuilder::new().build(&self.config).await?;
+        for (backend, tv) in ts.list_installed_versions(&self.config).await? {
+            if !tool_set.is_empty() && !tool_set.contains(tv.ba()) {
+                continue;
+            }
+            self.configured.insert(Arc::new(tv.ba().clone()));
+            if !requested.contains(&tv.install_path()) {
+                self.items.push((backend, tv, self.config.clone()));
+            }
+        }
+        Ok(())
     }
 }
 

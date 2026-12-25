@@ -40,6 +40,7 @@ EOF
 cat >fake-package-plugin/hooks/package_install.lua <<'EOF'
 function PLUGIN:PackageInstall(ctx)
   local cmd = require("cmd")
+  cmd.exec("echo install update=" .. tostring(ctx.update) .. " > " .. os.getenv("HOME") .. "/.fake-hook")
   if ctx.dry_run then return {} end
   cmd.exec("mkdir -p " .. os.getenv("HOME") .. "/.fake-packages")
   for _, package in ipairs(ctx.packages) do
@@ -85,6 +86,28 @@ EOF
 assert_contains "mise bootstrap packages status" "version mismatch"
 assert "mise bootstrap packages apply --yes" ""
 assert "cat $HOME/.fake-packages/extension" "2.0"
+
+# `apply` asks the plugin to refresh its metadata only with --update. `upgrade`
+# has no such flag and always asks, in either hook and also in a dry run.
+assert "cat $HOME/.fake-hook" "install update=false"
+rm "$HOME/.fake-packages/extension"
+assert "mise bootstrap packages apply --update --yes" ""
+assert "cat $HOME/.fake-hook" "install update=true"
+rm "$HOME/.fake-hook"
+assert "mise bootstrap packages upgrade --yes" ""
+assert "cat $HOME/.fake-hook" "install update=true"
+cat >fake-package-plugin/hooks/package_upgrade.lua <<'EOF'
+function PLUGIN:PackageUpgrade(ctx)
+  local line = "upgrade update=" .. tostring(ctx.update) .. " dry_run=" .. tostring(ctx.dry_run)
+  require("cmd").exec("echo " .. line .. " > " .. os.getenv("HOME") .. "/.fake-hook")
+  return {}
+end
+EOF
+assert "mise bootstrap packages upgrade --yes" ""
+assert "cat $HOME/.fake-hook" "upgrade update=true dry_run=false"
+assert "mise bootstrap packages upgrade --dry-run" ""
+assert "cat $HOME/.fake-hook" "upgrade update=true dry_run=true"
+rm fake-package-plugin/hooks/package_upgrade.lua
 
 # Packages already present before apply are not claimed by mise.
 printf 'manual' >"$HOME/.fake-packages/manual"

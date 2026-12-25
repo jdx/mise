@@ -107,6 +107,7 @@ queue_directories = ["~/Library/Queues/sync", "/var/spool/sync"]
 [bootstrap.macos.launchd.agents.watch]
 program = "/bin/echo"
 keep_alive_on_failure = true
+keep_alive_crashed = true
 keep_alive_path_state = { "~/.local/state/watch/active" = true, "/tmp/stop" = false }
 
 [bootstrap.macos.launchd.agents.proxy]

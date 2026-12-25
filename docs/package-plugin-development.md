@@ -215,23 +215,24 @@ missing packages.
 
 ### PackageInstall {#packageinstall}
 
-| `ctx` field | Value                                                                      |
-| ----------- | -------------------------------------------------------------------------- |
-| `packages`  | Requests that `PackageInstalled` reported missing or at another version    |
-| `dry_run`   | `true` for `--dry-run`: print what you would do and change nothing         |
-| `update`    | `true` for `--update`: refresh the manager's metadata first, if it has any |
+| `ctx` field | Value                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------ |
+| `packages`  | Requests that `PackageInstalled` reported missing or at another version                          |
+| `dry_run`   | `true` for `--dry-run`: print what you would do and change nothing                               |
+| `update`    | `true` for `--update` and for every upgrade: refresh the manager's metadata first, if it has any |
 
 Return nothing or a table. Install each request, at `version` when it is set.
 
 ### PackageUpgrade {#packageupgrade}
 
-`PackageUpgrade` receives the same `ctx` as `PackageInstall`. `ctx.packages`
-holds the requests that `PackageInstalled` reported installed, including ones
-that are already current, so the hook can skip them. Missing packages are left
-out; `mise bootstrap packages upgrade` tells the user to run `apply` for them.
-Upgrade only the packages in `ctx.packages`: `code --update-extensions`, for
+`PackageUpgrade` receives the same `ctx` as `PackageInstall`, with `ctx.update`
+always `true`: `mise bootstrap packages upgrade` refreshes metadata before it
+upgrades and has no `--update` flag. `ctx.packages` holds the requests that
+`PackageInstalled` reported installed, including ones that are already current,
+so the hook can skip them. Missing packages are left out;
+`mise bootstrap packages upgrade` tells the user to run `apply` for them. Upgrade only the packages in `ctx.packages`: `code --update-extensions`, for
 example, updates every extension. Without this hook, mise calls
-`PackageInstall`.
+`PackageInstall` with the same `ctx`.
 
 ### PackageUninstall {#packageuninstall}
 

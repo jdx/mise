@@ -588,6 +588,7 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.run_at_load": "true",
     "macos.launchd.agents.<key>.keep_alive": "true",
     "macos.launchd.agents.<key>.keep_alive_on_failure": "true",
+    "macos.launchd.agents.<key>.keep_alive_crashed": "true",
     "macos.launchd.agents.<key>.start_interval": "3600",
     "macos.launchd.agents.<key>.throttle_interval": "30",
     "macos.launchd.agents.<key>.nice": "10",

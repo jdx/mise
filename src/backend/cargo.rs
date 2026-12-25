@@ -39,6 +39,8 @@ pub(crate) struct CargoBackend {
 
 const CARGO_BINSTALL_NO_FALLBACK_EXIT_CODE: i32 = 94;
 const CARGO_BINSTALL_DEFAULT_DISABLED_STRATEGIES: &[&str] = &["compile"];
+/// The identity key for the registry a setting names.
+const CARGO_REGISTRY_IDENTITY_KEY: &str = "cargo.registry";
 const CARGO_INSTALL_STATE_FILENAME: &str = ".mise-cargo-install.toml";
 
 #[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -308,6 +310,24 @@ impl Backend for CargoBackend {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
+    async fn installed_advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+        options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        let registry = ["registry", CARGO_REGISTRY_IDENTITY_KEY]
+            .iter()
+            .filter_map(|key| options.get(*key))
+            .map(|name| name.trim())
+            // Installing takes a blank option as unset.
+            .find(|name| !name.is_empty());
+        if self.git_url().is_none() && registry.is_some_and(|name| name != registry::CRATES_IO) {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
     /// Another registry can hold different code under the same name and version.
     /// A `registry` option is already part of the identity.
     fn install_identity_options(&self, tv: &ToolVersion) -> BTreeMap<String, String> {
@@ -317,7 +337,7 @@ impl Backend for CargoBackend {
             .is_none()
             && let Some(registry) = &Settings::get().cargo.registry_name
         {
-            options.insert("cargo.registry".to_string(), registry.clone());
+            options.insert(CARGO_REGISTRY_IDENTITY_KEY.to_string(), registry.clone());
         }
         options
     }
@@ -781,6 +801,8 @@ pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::ABackend;
+    use crate::install_layout::record::{IdentityRecord, Receipt};
     use crate::platform::Platform;
     use crate::toolset::{ToolSource, parse_tool_options};
 
@@ -849,6 +871,71 @@ mod tests {
 
         assert!(private.is_empty(), "{private:?}");
         assert!(!from_git.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_advisory_queries_go_by_the_recorded_registry() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use crate::install_layout::{catalog, resolver};
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let store = tempfile::tempdir().unwrap();
+        let backend: ABackend = Arc::new(CargoBackend::from_arg("cargo:tool".into()));
+        let set_registry = |name: Option<&str>| {
+            let mut partial = SettingsPartial::empty();
+            partial.cargo.registry_name = name.map(str::to_string);
+            Settings::reset(Some(partial));
+        };
+        // Installs with one registry selected, as another project would.
+        let install = |dir: &str, registry: Option<&str>| {
+            set_registry(registry);
+            let path = store.path().join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            let tv = test_tool_version(&path, ToolVersionOptions::default());
+            let record = IdentityRecord::new(resolver::identity_of(&tv).unwrap(), dir.into());
+            let receipt = Receipt {
+                record,
+                requested_as: None,
+                mise_version: None,
+            };
+            catalog::write_receipt(&path, &receipt).unwrap();
+            tv
+        };
+        let private = install("private", Some("internal"));
+        let public = install("public", None);
+        let named = install("named", Some("crates-io"));
+        let unreadable = install("unreadable", Some("internal"));
+        std::fs::write(store.path().join(".mise-receipts/unreadable"), "not toml").unwrap();
+        // A blank `registry` option leaves the choice to the setting.
+        let blank = |registry: Option<&str>| {
+            let mut options = BTreeMap::from([("registry".to_string(), " ".to_string())]);
+            options.extend(registry.map(|r| ("cargo.registry".to_string(), r.to_string())));
+            options
+        };
+
+        let config = Config::get().await.unwrap();
+        set_registry(None);
+        let private = crate::audit::advisory_queries(&config, &backend, &private).await;
+        let unreadable = crate::audit::advisory_queries(&config, &backend, &unreadable).await;
+        set_registry(Some("internal"));
+        let public = crate::audit::advisory_queries(&config, &backend, &public).await;
+        let named_queries = crate::audit::advisory_queries(&config, &backend, &named).await;
+        let blank_public = backend
+            .installed_advisory_queries(&config, &named, &blank(None))
+            .await;
+        let blank_private = backend
+            .installed_advisory_queries(&config, &named, &blank(Some("internal")))
+            .await;
+        Settings::reset(None);
+
+        assert!(private.is_empty(), "{private:?}");
+        assert!(!public.is_empty());
+        assert!(!named_queries.is_empty());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert!(!blank_public.is_empty());
+        assert!(blank_private.is_empty(), "{blank_private:?}");
     }
 
     #[tokio::test]
