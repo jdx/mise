@@ -399,7 +399,45 @@ if [[ "$(id -u)" != 0 ]]; then
   assert_succeed "mise dotfiles unapply --yes"
   assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
 fi
-rm mise.toml
+
+# --- one of an entry that is not unapplied stays, with a warning
+rm -f ~/app/config.toml
+cat <<'TOML' >mise.toml
+[dotfile_groups.one]
+root = "pkg"
+target = "~/one"
+
+[dotfile_groups.one.entries]
+"~/app/config.toml/one" = { source = "../codex.toml", merge = true, prune = true }
+
+[dotfile_groups.two]
+root = "pkg"
+target = "~/two"
+
+[dotfile_groups.two.entries]
+"~/app/config.toml/two" = { source = "../two.toml", merge = true, prune = true }
+TOML
+printf 'k = 1\n' >~/.dotfiles/codex.toml
+printf 'j = 1\n' >~/.dotfiles/two.toml
+assert_succeed "mise dotfiles apply --yes"
+one=$(grep -l 'group = "one"' "$MISE_STATE_DIR"/dotfiles/merges/*.toml)
+two=$(grep -l 'group = "two"' "$MISE_STATE_DIR"/dotfiles/merges/*.toml)
+cp "$two" two.bak
+echo '!' >"$one"
+echo '!' >"$two"
+assert_contains "mise dotfiles unapply --group one --yes 2>&1" "$(basename "$two") cannot be read, so it stays"
+assert_fail "test -e $one"
+assert_succeed "test -e $two"
+# restored, it still prunes
+cp two.bak "$two"
+: >~/.dotfiles/two.toml
+assert_succeed "mise dotfiles apply --yes"
+assert "cat ~/app/config.toml" "k = 1"
+# without --group, the entries of every selected group go
+echo '!' >"$two"
+assert_succeed "mise dotfiles unapply --yes"
+assert "find $MISE_STATE_DIR/dotfiles/merges -name '*.toml' | wc -l | tr -d ' '" "0"
+rm mise.toml two.bak
 
 # --- a block that overrides a merge releases what the merge wrote
 rm ~/app/config.toml
