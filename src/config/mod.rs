@@ -49,6 +49,7 @@ pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
 mod remote_include;
+pub use remote_include::apply as apply_includes;
 pub mod schema;
 pub mod settings;
 mod tasks;
@@ -103,8 +104,8 @@ use monorepo::{
 };
 pub(crate) use rebuild::rebuild_links_and_shims;
 pub use rebuild::{
-    generate_lockfiles_after_changes, leave_inactive_env_lockfile, leave_other_backends_lockfile,
-    lock_command, rebuild_shims_and_runtime_symlinks,
+    LockedProjects, generate_lockfiles_after_changes, leave_inactive_env_lockfile,
+    leave_other_backends_lockfile, lock_command, rebuild_shims_and_runtime_symlinks,
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
     rebuild_shims_and_runtime_symlinks_targeting, saved_configs_elsewhere,
 };
@@ -147,11 +148,11 @@ use trust::{
 pub(crate) use trust::{
     is_safe_mode_global_tool, is_safe_mode_global_tool_url, is_safe_mode_project_tool,
     record_safe_mode_global_tool_urls, record_safe_mode_global_tools, record_safe_mode_tool,
-    safe_mode_withholds_credentials, skip_untrusted_path,
+    safe_mode_withholds_credentials, skip_untrusted_path, takes_other_project_options,
 };
 pub use trust::{
-    skip_untrusted_configs, skip_untrusted_configs_for_shim, skipped_untrusted_configs,
-    skipped_untrusted_configs_with_reasons,
+    record_other_project_options, skip_untrusted_configs, skip_untrusted_configs_for_shim,
+    skipped_untrusted_configs, skipped_untrusted_configs_with_reasons,
 };
 pub use warnings::warn_use_toml_disabled;
 use warnings::{warn_if_auto_env_files_exist, warn_if_use_toml_loads_home_tool_versions};
@@ -490,6 +491,32 @@ impl Config {
         let config = self.with_config_files(self.config_files.clone());
         config.tool_request_set.set(tool_request_set).unwrap();
         config
+    }
+
+    /// This config of another directory for a hook taken from its files: with its env resolved
+    /// again, to see what an earlier hook changed, and without the tools whose entries do not
+    /// render, which are not the hook's.
+    pub(crate) async fn for_hook(&self) -> Result<Arc<Self>> {
+        let config = self.with_config_files(self.config_files.clone());
+        // Not from the env cache, as in `view_from`.
+        match config.load_env(false).await {
+            Ok(env) => {
+                let _ = config.env.set(env);
+            }
+            // An earlier hook broke it, which must not fail the tool this hook is for.
+            Err(err) => {
+                debug!("keeping the env that resolved last: {err:#}");
+                if let Some(env) = self.env.get() {
+                    let _ = config.env.set(env.clone());
+                }
+            }
+        }
+        let requests = ToolRequestSetBuilder::new()
+            .skipping_unrenderable()
+            .build(&config)
+            .await?;
+        let _ = config.tool_request_set.set(requests);
+        Ok(config)
     }
 
     #[async_backtrace::framed]
@@ -1059,40 +1086,55 @@ impl Config {
 
     /// The config as mise sees it from `root`, loading `extra` too when the
     /// hierarchy of `root` does not include it. Vars and env that do not resolve
-    /// are left out. Fails when a TOML config there is not trusted.
+    /// are left out. Fails when a TOML config there is not trusted, except in safe mode.
     pub(crate) async fn seen_from_root(
         &self,
         root: &Path,
         extra: Option<&Path>,
     ) -> Result<Arc<Self>> {
-        let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
-        let extra = extra.filter(|extra| {
-            extra.is_file()
-                && !paths
-                    .iter()
-                    .any(|path| crate::lockfile::same_file_path(path, extra))
-        });
-        if let Some(extra) = extra {
-            paths.insert(0, extra.to_path_buf());
-        }
-        // Loading another project's files must not trust them on this command's behalf.
-        let mut trusted = vec![];
-        for path in paths {
-            // Some configs, such as one that only lists tools, load without trust.
-            if is_global_config(&path)
-                || config_file::is_path_trusted(&path)
-                || !config_file::config_requires_trust(&path)
-            {
-                trusted.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "toml") {
-                bail!("{} is not trusted", display_path(&path));
-            }
-            // Other untrusted files only pick versions, so they can be left out.
-        }
-        let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
         // Cleanup and lockfiles matter more than a complete env: what does not
         // resolve is left out.
-        self.seen_from(root, files, true).await
+        self.load_seen_from_root(root, extra, true).await
+    }
+
+    /// [`Self::seen_from_root`] for a caller that uses what the vars and env render to, so it
+    /// fails when they do not resolve, as loading the config in `root` does.
+    pub async fn seen_from_root_strict(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        self.load_seen_from_root(root, extra, false).await
+    }
+
+    async fn load_seen_from_root(
+        &self,
+        root: &Path,
+        extra: Option<&Path>,
+        best_effort: bool,
+    ) -> Result<Arc<Self>> {
+        let files = files_seen_from_root(root, extra).await?;
+        self.seen_from(root, files, best_effort).await
+    }
+
+    /// Whether the `[tool_alias]` that gives `short` its backend here also does in `root`, with
+    /// `extra` as a file of its own. The same text means the same credentials: templates in an
+    /// alias render with the env mise was started with, not with a project's `[env]` or `[vars]`.
+    pub async fn shares_tool_alias(
+        &self,
+        short: &str,
+        root: &Path,
+        extra: Option<&Path>,
+    ) -> Result<bool> {
+        // the closest config first
+        let alias_in = |files: &ConfigMap| {
+            files
+                .values()
+                .find_map(|cf| cf.backend_aliases().shift_remove(short))
+        };
+        let files = files_seen_from_root(root, extra).await?;
+        let alias = alias_in(&self.config_files);
+        Ok(alias.is_some() && alias == alias_in(&files))
     }
 
     /// Whether this is another directory's config, not the current one's.
@@ -1550,7 +1592,7 @@ async fn load_all_config_files(
     for (_, paths) in groups {
         let mut root_configs = ConfigMap::new();
         for f in paths {
-            let cf = match parse_config_file(f, idiomatic_filenames).await {
+            let cf = match parse_config_file(f, idiomatic_filenames, None).await {
                 Ok(cfg) => cfg,
                 // Declining the trust prompt records an ignore marker, which
                 // makes the config skipped on every later load. Skip it for
@@ -1609,6 +1651,15 @@ pub async fn load_config_files_from_paths(
     config_paths: &[PathBuf],
     idiomatic_filenames: &BTreeMap<String, Vec<String>>,
 ) -> Result<ConfigMap> {
+    load_config_files_for(config_paths, idiomatic_filenames, None).await
+}
+
+/// [`load_config_files_from_paths`] for the config of `cwd`, `None` for the current directory.
+async fn load_config_files_for(
+    config_paths: &[PathBuf],
+    idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+    cwd: Option<&Path>,
+) -> Result<ConfigMap> {
     backend::load_tools().await?;
     let mut config_map = ConfigMap::default();
 
@@ -1616,7 +1667,7 @@ pub async fn load_config_files_from_paths(
         if f.is_dir() {
             continue;
         }
-        let cf = match parse_config_file(f, idiomatic_filenames).await {
+        let cf = match parse_config_file(f, idiomatic_filenames, cwd).await {
             Ok(cfg) => cfg,
             Err(err) => {
                 return Err(err.wrap_err(format!(
@@ -1634,11 +1685,12 @@ pub async fn load_config_files_from_paths(
 async fn parse_config_file(
     f: &PathBuf,
     idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+    cwd: Option<&Path>,
 ) -> Result<Arc<dyn ConfigFile>> {
     warn_on_dotted_conf_d_file(f);
     let plugins = matching_idiomatic_tools(f, idiomatic_filenames);
     if plugins.is_empty() {
-        remote_include::apply(config_file::parse(f).await?).await
+        remote_include::apply(config_file::parse(f).await?, cwd).await
     } else {
         trace!("idiomatic version file: {}", display_path(f));
         // `config_file::parse` does this for every other kind of config file.
@@ -1665,6 +1717,38 @@ fn matching_idiomatic_tools(
         .unique()
         .cloned()
         .collect()
+}
+
+/// The config files that apply in `root`, a directory other than the current one, with `extra` as
+/// the closest of them. Fails when a TOML config among them is not trusted.
+async fn files_seen_from_root(root: &Path, extra: Option<&Path>) -> Result<ConfigMap> {
+    let (mut paths, idiomatic_filenames) = load_config_hierarchy_from_dir(root).await?;
+    let extra = extra.filter(|extra| {
+        extra.is_file()
+            && !paths
+                .iter()
+                .any(|path| crate::lockfile::same_file_path(path, extra))
+    });
+    if let Some(extra) = extra {
+        paths.insert(0, extra.to_path_buf());
+    }
+    // Loading another project's files must not trust them on this command's behalf.
+    let mut trusted = vec![];
+    for path in paths {
+        // Some configs, such as one that only lists tools, load without trust, and
+        // safe mode loads all of them, as nothing in them runs.
+        if Settings::safe_mode()
+            || is_global_config(&path)
+            || config_file::is_path_trusted(&path)
+            || !config_file::config_requires_trust(&path)
+        {
+            trusted.push(path);
+        } else if path.extension().is_some_and(|ext| ext == "toml") {
+            bail!("{} is not trusted", display_path(&path));
+        }
+        // Other untrusted files only pick versions, so they can be left out.
+    }
+    load_config_files_for(&trusted, &idiomatic_filenames, Some(root)).await
 }
 
 fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {

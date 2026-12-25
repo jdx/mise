@@ -38,7 +38,8 @@ pub struct Skill {
     pub version: String,
     pub path: PathBuf,
     /// Declared with a `path:` or `node_modules:` source, so `path` is wherever
-    /// that leads and not under one of [`link_roots`].
+    /// that leads and not under one of [`link_roots`], unless it is a copy with
+    /// other frontmatter.
     #[serde(skip)]
     pub local: bool,
     /// The directories `[skills]` limits the skill to, under the same root as
@@ -93,6 +94,9 @@ pub struct DeclaredSkills {
     /// The skills `[skills]` declares of which it cannot be told whether they
     /// are there.
     pub unknown: Vec<UnknownSkills>,
+    /// The skills of npm packages that are there but cannot be linked, such as
+    /// one whose frontmatter cannot be changed.
+    pub unusable: Vec<UnknownSkills>,
     /// Every directory a tool whose skills could not be read is installed in. A
     /// link into one may still be wanted.
     pub unread: Vec<PathBuf>,
@@ -105,6 +109,9 @@ pub struct DeclaredSkills {
 pub struct UnknownSkills {
     /// The directory of a skill, or one that holds several.
     pub path: PathBuf,
+    /// Whether this is where the store has copies, which it keeps in
+    /// `<digest>/<name>` where the skill itself would be.
+    pub copied: bool,
     /// The name of the one skill at `path`, or `None` where that holds several,
     /// each in the directory of its name.
     pub name: Option<String>,
@@ -117,7 +124,14 @@ pub struct UnknownSkills {
 impl UnknownSkills {
     /// Whether the link called `name`, made to `target`, may be to one of these.
     fn may_hold(&self, name: &str, target: &str) -> bool {
-        let target = Path::new(target);
+        let mut target = Path::new(target);
+        if self.copied {
+            let copies = target.parent().and_then(Path::parent);
+            let Some(copies) = copies.filter(|_| target.ends_with(name)) else {
+                return false;
+            };
+            target = copies;
+        }
         let would_link = match &self.name {
             Some(own) => own == name && target == self.path,
             None => target == self.path.join(name),
@@ -147,6 +161,7 @@ impl DeclaredSkills {
         self.missing.append(&mut other.missing);
         self.unread.append(&mut other.unread);
         self.unknown.append(&mut other.unknown);
+        self.unusable.append(&mut other.unusable);
     }
 
     /// Add mise's own skills, each unless something already has its name:
@@ -172,8 +187,12 @@ impl DeclaredSkills {
 pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
 
 /// The file in a directory that a sync of it holds on Windows.
-#[cfg(windows)]
 const SYNC_LOCK: &str = ".mise-skills.lock";
+
+/// Whether a sync keeps a file of this name beside the links it makes.
+fn is_sync_file(name: &std::ffi::OsStr) -> bool {
+    name == SYNC_STATE || name == SYNC_LOCK
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SyncState {
@@ -183,7 +202,7 @@ struct SyncState {
     #[serde(default)]
     links: BTreeMap<String, String>,
     /// The names in `links` made for a [local](Skill::local) skill, whose
-    /// targets are outside [`link_roots`].
+    /// targets may be outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
     /// When the last sync that wanted each of `links`, or had a reason to keep it,
@@ -232,11 +251,23 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
     file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
+/// What listing the declared skills does about a changed copy of an npm
+/// package's skill that is not in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copies {
+    /// Make it, to link it.
+    Make,
+    /// Say that it is missing, as listing the skills to show them writes none.
+    Find,
+    /// Take it to be where it will be, to see whether there is a skill to link.
+    Expect,
+}
+
 /// The skills of every tool active in the current directory, and mise's own.
-pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+pub async fn active_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
     // Declared skills come first: where a tool ships one of the same name,
     // the config is what keeps it.
-    let mut skills = declared::skills(config, SkillsScope::Active)?;
+    let mut skills = declared::skills(config, SkillsScope::Active, copies)?;
     let ts = config.get_toolset().await?;
     skills.append(skills_of_toolset(config, ts, |_| true)?);
     skills.append_builtin(builtin::skills());
@@ -248,8 +279,8 @@ pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// directory does not list them a second time. A tool a project file also
 /// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
 /// selects.
-pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Project)?;
+pub async fn project_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
+    let mut skills = declared::skills(config, SkillsScope::Project, copies)?;
     let local = ToolsetBuilder::new()
         .with_scope(ConfigScope::LocalOnly)
         .without_runtime_env()
@@ -267,7 +298,7 @@ pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// and mise's own, which no project selects. It is what belongs in the home
 /// directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Global)?;
+    let mut skills = declared::skills(config, SkillsScope::Global, Copies::Make)?;
     let ts = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
         .without_runtime_env()
@@ -499,11 +530,11 @@ pub fn global_syncs(config: &Config) -> Vec<PlannedSync> {
         .collect()
 }
 
-/// The skills `scope` links.
+/// The skills `scope` links, to link them.
 pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<DeclaredSkills> {
     match scope {
-        SkillsScope::Active => active_skills(config).await,
-        SkillsScope::Project => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Make).await,
+        SkillsScope::Project => project_skills(config, Copies::Make).await,
         SkillsScope::Global => global_skills(config).await,
     }
 }
@@ -920,7 +951,10 @@ async fn auto_sync_into(
             // among these, no later one takes its place.
             let mut first = BTreeMap::new();
             found.retain(|skill| {
-                let settled = skill.local && dirs.contains(&skill.path);
+                let settled = skill.local
+                    && dirs
+                        .iter()
+                        .any(|dir| declared::is_same_skill(dir, &skill.path));
                 *first.entry(skill.name.clone()).or_insert(settled) && settled
             });
         }
@@ -985,7 +1019,7 @@ async fn planned_skills(plan: &Plan, again: bool) -> Result<DeclaredSkills> {
         // Declared skills depend on no tool, and neither does mise's own, so
         // they are linked even when the tools' cannot be listed.
         Err(err) => {
-            let mut known = declared::skills(config, *scope)?;
+            let mut known = declared::skills(config, *scope, Copies::Make)?;
             if *scope != SkillsScope::Project {
                 known.append_builtin(builtin::skills());
             }
@@ -1016,8 +1050,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
         return;
     }
     let skills = match scope {
-        SkillsScope::Active => active_skills(config).await,
-        _ => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Expect).await,
+        _ => project_skills(config, Copies::Expect).await,
     };
     let Ok(skills) = skills else {
         return;
@@ -1546,6 +1580,47 @@ fn obstacle_after(path: &Path, links: u8) -> Option<Obstacle> {
     None
 }
 
+/// The links in `dir` that an earlier sync made for skills of `unusable`, which
+/// cannot be linked now. A sync leaves them, so agents go on using the skills as
+/// they were, until one prunes: those a prune would keep, as they are of `found`,
+/// `unknown` or `unread`, are not among these.
+pub fn left_links(
+    dir: &Path,
+    unusable: &[UnknownSkills],
+    found: &[Skill],
+    unknown: &[UnknownSkills],
+    unread: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(state) = read_sync_state(dir) else {
+        return vec![];
+    };
+    let is_unusable = |name: &str, target: &str| {
+        unusable.iter().any(|at| match &at.name {
+            // whatever the entry named before
+            Some(own) => own == name,
+            None => at.may_hold(name, target),
+        })
+    };
+    state
+        .links
+        .iter()
+        .filter(|(name, target)| {
+            is_unusable(name, target)
+                && !found.iter().any(|skill| skill.name == **name)
+                && !unknown.iter().any(|at| at.may_hold(name, target))
+        })
+        .map(|(name, target)| (dir.join(name), target))
+        .filter(|(link, target)| {
+            // one that leads nowhere is of no use to an agent
+            link.exists()
+                && file::is_symlink_or_junction(link)
+                && points_at(link, target)
+                && (unread.is_empty() || !leads_into(link, unread))
+        })
+        .map(|(link, _)| link)
+        .collect()
+}
+
 /// Whether the state beside `link` records it as one mise made. A state that
 /// cannot be read records nothing here; syncing that directory reports it.
 fn is_recorded(link: &Path) -> bool {
@@ -1583,6 +1658,56 @@ mod tests {
         super::sync_skills(dir, skills, unknown, &[], roots, prune, sync_start())
     }
 
+    #[test]
+    fn a_left_link_is_one_that_a_prune_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("node_modules/kit/skills");
+        let target = dir.path().join("target");
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            tool: "node_modules:kit".into(),
+            version: "1".into(),
+            path: skills.join(name),
+            local: true,
+            dirs: vec![],
+            excluded: vec![],
+        };
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+        }
+        sync_skills(&target, &[skill("a"), skill("b")], &[], false).unwrap();
+        let entry = |path: PathBuf, name: Option<&str>| UnknownSkills {
+            path,
+            copied: false,
+            name: name.map(String::from),
+            dirs: vec![],
+            outranked: Default::default(),
+        };
+        let one = [entry(skills.join("a"), Some("a"))];
+        let group = [entry(skills.clone(), None)];
+        let both = [target.join("a"), target.join("b")];
+
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), both[..1]);
+        // each skill of a group has a link of its own name
+        assert_eq!(left_links(&target, &group, &[], &[], &[]), both);
+        // another entry or a tool has the name now
+        assert_eq!(
+            left_links(&target, &group, &[skill("a")], &[], &[]),
+            both[1..]
+        );
+        // a prune keeps what may still be there
+        let none: [PathBuf; 0] = [];
+        assert_eq!(left_links(&target, &group, &[], &group, &[]), none);
+        let unread = [dir.path().join("node_modules")];
+        assert_eq!(left_links(&target, &group, &[], &[], &unread), none);
+        assert_eq!(left_links(&target, &[], &[], &[], &[]), none);
+
+        // a link that somebody changed is not mise's
+        file::remove_all(target.join("a")).unwrap();
+        file::make_symlink(&skills.join("b"), &target.join("a")).unwrap();
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), none);
+    }
+
     /// The names mise has a link of in `dir`.
     fn links_in(dir: &Path) -> Vec<String> {
         read_sync_state(dir).unwrap().links.into_keys().collect()
@@ -1615,6 +1740,7 @@ mod tests {
         let tools = [skill("web", &shipped, false)];
         let held = |outranked: &[&str]| UnknownSkills {
             path: unknown.clone(),
+            copied: false,
             name: None,
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
@@ -1690,6 +1816,7 @@ mod tests {
     fn only_what_an_unavailable_entry_would_link_may_be_there() {
         let at = |name: Option<&str>| UnknownSkills {
             path: PathBuf::from("/p/node_modules/kit"),
+            copied: false,
             name: name.map(str::to_string),
             dirs: vec![],
             outranked: BTreeSet::new(),
@@ -1702,6 +1829,17 @@ mod tests {
         assert!(one.may_hold("web", "/p/node_modules/kit"));
         assert!(!one.may_hold("other", "/p/node_modules/kit"));
         assert!(!one.may_hold("web", "/p/node_modules/kit/web"));
+        // a copy is in a directory of its own there
+        let copied = |at: UnknownSkills| UnknownSkills { copied: true, ..at };
+        let several = copied(several);
+        assert!(several.may_hold("web", "/p/node_modules/kit/web/1f/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!several.may_hold("other", "/p/node_modules/kit/web/1f/web"));
+        let one = copied(one);
+        assert!(one.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit/1f/other"));
     }
 
     #[test]
@@ -1727,12 +1865,14 @@ mod tests {
             }],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
     }
@@ -1869,6 +2009,7 @@ mod tests {
         // It cannot tell what install 1 ships, nor what is at `gone`.
         let unknown = [UnknownSkills {
             path: linked[2].path.clone(),
+            copied: false,
             name: Some("gone".into()),
             dirs: vec![],
             outranked: Default::default(),

@@ -77,6 +77,8 @@ pub struct MiseToml {
     template_view: std::sync::OnceLock<TemplateView>,
     /// See [`ConfigFile::set_template_env`].
     template_env: std::sync::OnceLock<EnvResults>,
+    /// See [`ConfigFile::set_loaded_with_includes`].
+    loaded_with_includes: std::sync::OnceLock<Arc<dyn ConfigFile>>,
     path: PathBuf,
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
@@ -342,12 +344,16 @@ impl ConfigFile for MiseToml {
         let _ = self.template_env.set(env.clone());
     }
 
+    fn set_loaded_with_includes(&self, loaded: Arc<dyn ConfigFile>) {
+        let _ = self.loaded_with_includes.set(loaded);
+    }
+
     fn loaded_hash(&self) -> Option<String> {
         (!self.loaded_hash.is_empty()).then(|| self.loaded_hash.clone())
     }
 
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
-        self.build_tool_request_set(false)
+        self.build_tool_request_set(|_, _| true)
     }
 
     fn declared_tool_names(&self) -> Vec<String> {
@@ -355,7 +361,20 @@ impl ConfigFile for MiseToml {
     }
 
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
-        self.build_tool_request_set(true)
+        self.build_tool_request_set(|_, tool| !tool_has_template(tool))
+    }
+
+    fn to_tool_request_set_of(&self, shorts: &[String]) -> eyre::Result<ToolRequestSet> {
+        self.build_tool_request_set(|ba, _| shorts.contains(&ba.short))
+    }
+
+    fn has_templates_of(&self, shorts: &[String]) -> bool {
+        self.tools
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ba, _)| shorts.contains(&ba.short))
+            .any(|(_, tvp)| tvp.0.iter().any(tool_has_template))
     }
 
     fn tool_option_templates(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {
@@ -534,10 +553,20 @@ impl ConfigFile for MiseToml {
         &self.tool_config
     }
 
-    fn remote_includes(&self) -> eyre::Result<Vec<String>> {
+    fn remote_includes(&self, cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
+        let context = match cwd {
+            // As when mise loads this file there: no vars are resolved yet, and those of
+            // the current directory are not this file's.
+            Some(cwd) => {
+                let mut context = self.context.clone();
+                context.insert("cwd", &cwd.to_string_lossy());
+                context
+            }
+            None => self.template_context(),
+        };
         self.include
             .iter()
-            .map(|include| self.parse_template(include))
+            .map(|include| self.parse_template_with_context(&context, include))
             .collect()
     }
 
@@ -846,6 +875,7 @@ impl Clone for MiseToml {
         Self {
             template_view: self.template_view.clone(),
             template_env: self.template_env.clone(),
+            loaded_with_includes: self.loaded_with_includes.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),
             context: self.context.clone(),

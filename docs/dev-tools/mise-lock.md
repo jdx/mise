@@ -875,8 +875,9 @@ its checked artifacts and removes the mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
 about the install at the top of its directory (`.mise-install.toml`,
-`.mise.published-at`, `.mise.checksum` and `.mise-additional-assets.toml`) are
-left out; any other file counts, whatever its name.
+`.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml` and
+`.mise-install-options.toml`) are left out; any other file counts, whatever its
+name.
 
 What an artifact unpacks to also depends on the tool's options, such as
 `bin_path`, `filter_bins` or `rename_exe`. For a tool that sets options, the

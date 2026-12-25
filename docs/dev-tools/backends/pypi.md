@@ -254,6 +254,16 @@ the graph. A version-only install from a tool's own
 [`registry_url`](#registry-url) exempts an undated release the same way, with uv
 0.9.25 or newer.
 
+An index set with the global [`pypi.registry_url`](/configuration/settings.html#pypi.registry_url)
+gets no exemption for a version-only install. uv then reports that there is no such
+version, and mise adds that the index gave no upload times. Set
+`minimum_release_age = "0s"` for the tool to install it without a release-age check:
+
+```toml [mise.toml]
+[tools]
+"pypi:my-tool" = { version = "latest", minimum_release_age = "0s" }
+```
+
 uv exempts a package whichever index it comes from. So when a tool is exempted,
 `mise lock` and a version-only install search its registry before the indexes in
 `UV_INDEX`, `UV_EXTRA_INDEX_URL` and, during installs, `uv.toml`. A package that

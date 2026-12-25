@@ -147,7 +147,7 @@ pub async fn prepare_layer(
         Target::DevShell,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
-        move |selection, _, project, snapshot, fetched, go| {
+        move |selection, _, project, snapshot, (fetched, cache), go| {
             let reads = match &selection {
                 Selection::Plain(_, reads) => reads.clone(),
                 // What it read is not known, so it is never taken as unchanged.
@@ -164,6 +164,7 @@ pub async fn prepare_layer(
                 libraries: None,
                 resolved: &resolved,
                 fetched,
+                cache,
                 go: go.as_ref(),
                 data: &crate::dirs::DATA,
                 project,

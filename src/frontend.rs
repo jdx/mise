@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use eyre::Result;
 
-use crate::config::Config;
+use crate::config::{Config, LockedProjects};
 use crate::lockfile::LockfileUpdateMode;
 use crate::toolset::ToolVersion;
 
@@ -16,10 +16,12 @@ type LockfilesAfterInstall = fn(
     Arc<Config>,
     Vec<ToolVersion>,
     LockfileUpdateMode,
+    LockedProjects,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 pub struct Frontend {
-    /// `mise lock` for the versions an install just added.
+    /// `mise lock` for the versions an install just added, and for which
+    /// projects of the monorepo.
     pub lockfiles_after_install: LockfilesAfterInstall,
     /// Every subcommand name and alias, for "did you mean" suggestions.
     pub subcommand_names: fn() -> Vec<String>,
@@ -41,8 +43,9 @@ pub(crate) async fn generate_lockfiles_after_install(
     config: Arc<Config>,
     installed: &[ToolVersion],
     mode: LockfileUpdateMode,
+    projects: LockedProjects,
 ) -> Result<()> {
-    (get().lockfiles_after_install)(config, installed.to_vec(), mode).await
+    (get().lockfiles_after_install)(config, installed.to_vec(), mode, projects).await
 }
 
 pub(crate) fn subcommand_names() -> Vec<String> {

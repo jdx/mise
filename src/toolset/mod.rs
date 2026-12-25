@@ -48,12 +48,12 @@ pub use tool_version::{ResolveOptions, ToolVersion};
 pub(crate) use tool_version::{lock_query, reset_install_path_cache};
 pub use tool_version::{names_a_release, resolve_sub_base};
 pub(crate) use tool_version_list::ToolVersionList;
-pub(crate) use tool_version_options::fill_registry_defaults;
 pub use tool_version_options::{
     CoreToolOptions, EPHEMERAL_OPT_KEYS, RawBackendOptions, ResolvedToolOptions, ToolOptionSource,
     ToolOptions, ToolVersionOptions, parse_toml_keeping_float_spelling, parse_tool_options,
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
+pub(crate) use tool_version_options::{fill_registry_defaults, without_credential_opts};
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
@@ -102,6 +102,9 @@ pub struct Toolset {
     pub source: Option<ToolSource>,
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
+    /// See [`Toolset::take_options_from`]. Behind a pointer because only `mise use --path` has
+    /// it, while a nested task run holds many toolsets on a stack that is nearly full.
+    unloaded: Option<Arc<UnloadedEntries>>,
     tera_ctx: OnceCell<tera::Context>,
     /// The selected flake development shell. Its position says which layers it
     /// is above.
@@ -120,6 +123,14 @@ impl Toolset {
     fn project_flake(&self) -> Option<&Arc<FlakeEnv>> {
         self.flake.as_ref().filter(|flake| !flake.is_explicit())
     }
+}
+
+/// Entries of a config file that is not loaded, whose options late requests take.
+struct UnloadedEntries {
+    requests: tool_request_set::RuntimeOptionCandidates,
+    /// The config of the project they belong to, when one has a `postinstall` hook.
+    /// See [`Toolset::hook_view`].
+    hook_view: Option<Arc<Config>>,
 }
 
 impl Debug for Toolset {
@@ -197,6 +208,31 @@ impl Toolset {
             .entry(tvr.ba().clone())
             .or_insert_with(|| ToolVersionList::new(ba.clone(), self.source.clone().unwrap()));
         tvl.requests.push(tvr);
+    }
+
+    /// Give late requests for the tools of `requests` the options of those entries rather
+    /// than the ones of this toolset. For `mise use --path`, which rewrites a file that may
+    /// not be loaded from the current directory. The active versions stay as they are.
+    /// `hook_view` is the config that `postinstall` hooks of those tools run with.
+    pub fn take_options_from(&mut self, requests: &ToolRequestSet, hook_view: Option<Arc<Config>>) {
+        self.unloaded = Some(Arc::new(UnloadedEntries {
+            requests: requests
+                .iter()
+                .map(|(ba, requests, _)| (ba.clone(), requests.clone()))
+                .collect(),
+            hook_view,
+        }));
+    }
+
+    /// The config the `postinstall` hook of `ba` runs with, when that is not the config of the
+    /// current directory: a hook from another project's file must not see the env and tools of
+    /// this one, nor miss its own.
+    pub(crate) fn hook_view(&self, ba: &BackendArg) -> Option<&Arc<Config>> {
+        let unloaded = self.unloaded.as_ref()?;
+        unloaded
+            .hook_view
+            .as_ref()
+            .filter(|_| unloaded.requests.contains_key(ba))
     }
 
     /// Keeps only the tools `keep` accepts, as if the others had never been requested.

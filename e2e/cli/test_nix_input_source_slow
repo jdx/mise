@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+
+# A package and a development shell that use a file of a flake input directly.
+# No binary cache has the input's tree, so it comes from the verified input.
+# https://github.com/jdx/mise/issues/17538
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cat >flake.nix <<NIX
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  inputs.data = { url = "github:example/data"; flake = false; };
+  outputs = { self, nixpkgs, data }:
+    let pkgs = nixpkgs.legacyPackages.$system;
+    in {
+      packages.$system.default = pkgs.runCommand "readme" { } "cp \${data}/README \$out";
+      devShells.$system.default = pkgs.mkShell { DATA = "\${data}/README"; };
+    };
+}
+NIX
+# Lock the input to a tree with one file, and put that in the input cache.
+python3 - <<'PY'
+import base64, hashlib, json, os
+from pathlib import Path
+
+def field(value):
+    data = value.encode()
+    return len(data).to_bytes(8, 'little') + data + bytes(-len(data) % 8)
+
+nar = b''.join(map(field, [
+    'nix-archive-1', '(', 'type', 'directory',
+    'entry', '(', 'name', 'README', 'node', '(', 'type', 'regular',
+    'contents', 'from the input\n', ')', ')', ')',
+]))
+digest = 'sha256-' + base64.b64encode(hashlib.sha256(nar).digest()).decode()
+original = dict(type='github', owner='example', repo='data')
+locked = dict(original, narHash=digest, rev='a' * 40, lastModified=1000000000)
+path = Path('flake.lock')
+lock = json.loads(path.read_text())
+lock['nodes']['data'] = dict(original=original, locked=locked, flake=False)
+lock['nodes']['root']['inputs']['data'] = 'data'
+path.write_text(json.dumps(lock))
+cache = Path(os.environ['MISE_CACHE_DIR']) / 'nix-inputs'
+cache.mkdir(mode=0o700, parents=True)
+(cache / hashlib.sha256(digest.encode()).hexdigest()).write_bytes(nar)
+PY
+git add .
+
+built=$(mise nix build)
+assert "cat '$built'" "from the input"
+assert "mise nix dev -- sh -c 'cat \$DATA'" "from the input"
+# Both are reused offline, with the evaluation saved or not.
+export MISE_OFFLINE=1
+assert "mise nix build" "$built"
+assert "mise nix dev -- sh -c 'cat \$DATA'" "from the input"
+rm -r "$MISE_CACHE_DIR/nix-evaluations"
+assert "mise nix dev -- sh -c 'cat \$DATA'" "from the input"

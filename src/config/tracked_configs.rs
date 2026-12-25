@@ -160,7 +160,7 @@ impl Config {
                     // Its `include`d fragments are part of the config, as they are wherever
                     // else the config loads (see `parse_config_file`): a tool only a
                     // fragment declares is still needed.
-                    Ok(cf) => match remote_include::apply(cf.clone()).await {
+                    Ok(cf) => match remote_include::apply(cf.clone(), None).await {
                         Ok(merged) => {
                             uncacheable = !merged.included_paths().is_empty();
                             Ok(merged)

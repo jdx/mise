@@ -136,12 +136,32 @@ but `~` in event properties is passed through unchanged.
 - `keep_alive = true` restarts the program after any exit.
 - `keep_alive_on_failure = true` restarts it only after it exits with an error.
   Set at most one of `keep_alive` and `keep_alive_on_failure`.
+- `keep_alive_crashed = true` restarts it only after it crashes. It cannot be
+  combined with `keep_alive`.
 - `keep_alive_path_state` keeps it running while a file exists (`true`) or
   while it does not (`false`). It cannot be combined with `keep_alive`.
 - `throttle_interval` is the minimum number of seconds between launches
   (launchd's default is 10).
 - `kickstart = true` runs `launchctl kickstart` after loading, which starts the
   program if it is not already running.
+
+### Restart only after a crash
+
+`keep_alive_crashed = true` writes launchd's `KeepAlive.Crashed`. launchd
+restarts the program when a signal associated with a crash, such as `SIGSEGV` or
+`SIGABRT`, ends it. An exit with an error code leaves it stopped, so a program
+that refuses to start because of a bad config file is not started over and over:
+
+```toml
+[bootstrap.macos.launchd.agents.redis]
+program = "/opt/homebrew/bin/redis-server"
+args = ["/opt/homebrew/etc/redis.conf"]
+run_at_load = true
+keep_alive_crashed = true
+```
+
+`keep_alive_on_failure = true` already covers crashes, so setting both restarts
+the program after any failure. `false` is the same as leaving the key out.
 
 ### Run while a file exists
 
@@ -164,9 +184,10 @@ stopped after it exits.
 launchd also starts any job with a `KeepAlive` condition once when it loads it,
 at apply and at login, whether or not the file exists. A program that should do
 nothing without its marker has to check for the file when it starts and exit if
-it is missing; launchd does not start it again until the file appears. With `keep_alive_on_failure = true` as well, the job is
-also restarted after a failure; launchd keeps it running while either condition
-holds. The paths are table keys, which mise does not render as templates,
+it is missing; launchd does not start it again until the file appears. With
+`keep_alive_on_failure = true` or `keep_alive_crashed = true` as well, the job is
+also restarted after a failure or a crash; launchd keeps it running while any
+one of the conditions holds. The paths are table keys, which mise does not render as templates,
 except in a copy made by a [`[bootstrap.repeat]`](/bootstrap/repeat.html) block,
 which renders every key.
 
@@ -311,6 +332,7 @@ Unloading stops the agent's running process.
 | `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                                                                                   |
 | `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                                                                              |
 | `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                                                                                      |
+| `keep_alive_crashed`      | `KeepAlive = { Crashed = true }`         | Restart after a crash; not with `keep_alive`                                                                                        |
 | `keep_alive_path_state`   | `KeepAlive = { PathState = { ... } }`    | Table of path to `true` (run while it exists) or `false`; not with `keep_alive`                                                     |
 | `start_interval`          | `StartInterval`                          | Seconds                                                                                                                             |
 | `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`                                                           |

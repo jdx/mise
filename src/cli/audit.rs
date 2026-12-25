@@ -37,6 +37,15 @@ use crate::{dirs, exit};
 /// gives a tool another backend has to be the same in all of these directories
 /// and in the current one, or the audit fails.
 ///
+/// `--inactive` also checks every installed version that the current config does
+/// not ask for, which are the rest of the versions `mise ls` lists. It finds
+/// what other projects left installed. `mise upgrade --vulnerable --inactive`
+/// upgrades the affected ones. A package from a private registry is not looked
+/// up, and for these versions the registry is the one recorded when they were
+/// installed. `npm:` installs, gems installed without a `source` option, and any
+/// install made without the identity install layout have no such record, so mise
+/// goes by the tool's options and the settings in effect now.
+///
 /// `--no-global` leaves out the tools that only global and system configs or
 /// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
 /// depends on the project alone.
@@ -45,17 +54,17 @@ use crate::{dirs, exit};
 /// has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 /// `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
 /// `version` and `source`. `source` says what asked for the version: its
-/// `type`, and the `path` of the file when it is one.
+/// `type`, and the `path` of the file when it is one. The `type` is `unknown`
+/// for an installed version that `--inactive` adds.
 ///
 /// `--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 /// accepts. Each result points at the line of the config file that asks for
 /// the tool, relative to the root of the git repository. For a tool a config
 /// gets from a local file in its `include`, that is the line of the included
-/// file. An advisory for a
-/// version that no file asks for, such as one named on the command line, has
-/// no location to report, so it is listed as a notification instead of a
-/// result. Nothing is printed when a version does not resolve, so a partial
-/// report cannot close alerts.
+/// file. An advisory for a version that no file asks for, such as one named on
+/// the command line or one that `--inactive` adds, has no location to report,
+/// so it is listed as a notification instead of a result. Nothing is printed
+/// when a version does not resolve, so a partial report cannot close alerts.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment,
     example(r###"mise audit
@@ -65,6 +74,8 @@ go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior
         help = "Check every tool in the current config"),
     example(r###"mise audit node python"###,
         help = "Check only some tools"),
+    example(r###"mise audit --inactive"###,
+        help = "Check every installed version, not only those the current config uses"),
     example(r###"mise audit --json"###,
         help = "Print the advisories as JSON"),
     example(r###"mise audit --monorepo --no-global"###,
@@ -77,6 +88,12 @@ pub(crate) struct Audit {
     /// Checks every tool in the current config when omitted.
     #[usage(value_name = "TOOL@VERSION")]
     tool: Vec<ToolArg>,
+
+    /// Also check installed versions that the current config does not ask for
+    ///
+    /// With a tool named, checks every installed version of that tool.
+    #[usage(long, verbatim_doc_comment, conflicts = ["no_global"])]
+    inactive: bool,
 
     /// Output in JSON format, the same as `--format json`
     #[usage(short = 'J', long, overrides = "format")]
@@ -124,13 +141,13 @@ impl Audit {
                 "TOOL@VERSION cannot be combined with --monorepo. Name the tool alone."
             );
         }
-        let ProjectTools {
-            configs,
-            items,
-            unresolved,
-            configured,
-            ..
-        } = ProjectTools::collect(
+        if self.inactive {
+            ensure!(
+                self.tool.iter().all(|t| t.tvr.is_none()),
+                "TOOL@VERSION cannot be combined with --inactive. Name the tool alone."
+            );
+        }
+        let mut tools = ProjectTools::collect(
             &self.tool,
             self.monorepo,
             self.no_global,
@@ -138,6 +155,16 @@ impl Audit {
             Resolution::Toolset,
         )
         .await?;
+        if self.inactive {
+            tools.add_installed(&self.tool).await?;
+        }
+        let ProjectTools {
+            configs,
+            items,
+            unresolved,
+            configured,
+            ..
+        } = tools;
         // The files each config includes, for SARIF to find a tool in.
         let mut includes = HashMap::new();
         for (path, cf) in configs.iter().flat_map(|c| &c.config_files) {
@@ -152,15 +179,16 @@ impl Audit {
             });
         }
         for t in &self.tool {
-            let hint = if self.monorepo {
+            let hint = if self.monorepo || self.inactive {
                 String::new()
             } else {
                 format!(" Pass {}@VERSION to check one.", t.ba)
             };
             ensure!(
                 configured.contains(&t.ba),
-                "no version of {} is configured.{hint}",
-                t.ba
+                "no version of {} is configured{}.{hint}",
+                t.ba,
+                if self.inactive { " or installed" } else { "" }
             );
         }
         let unresolved = unresolved
@@ -216,8 +244,16 @@ impl Audit {
         } else {
             let tools = report.findings.iter().map(|f| &f.tool).unique().count();
             let n = report.findings.len();
+            let mut upgrade = "mise upgrade --vulnerable".to_string();
+            if self.inactive {
+                // Without the names it would upgrade tools this audit left out.
+                upgrade += " --inactive";
+                for tool in &self.tool {
+                    upgrade += &format!(" {}", tool.short);
+                }
+            }
             info!(
-                "{n} known vulnerabilit{} in {tools} tool{}. Run `mise upgrade --vulnerable` to upgrade them.",
+                "{n} known vulnerabilit{} in {tools} tool{}. Run `{upgrade}` to upgrade them.",
                 if n == 1 { "y" } else { "ies" },
                 if tools == 1 { "" } else { "s" },
             );

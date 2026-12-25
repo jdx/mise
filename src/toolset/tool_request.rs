@@ -587,6 +587,11 @@ impl ToolRequest {
         ])
     }
 
+    /// See [`ResolvedToolOptions::chosen_options`].
+    pub(crate) fn chosen_options(&self) -> ToolVersionOptions {
+        self.resolved_options().chosen_options()
+    }
+
     fn resolved_options(&self) -> &ResolvedToolOptions {
         match self {
             Self::Version { options: o, .. }
@@ -942,6 +947,14 @@ impl ToolRequest {
     pub fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
         let (query, prefix_boundary) = self.lockfile_version_query();
         self.lockfile_resolve_with_prefix(config, &query, prefix_boundary, false)
+    }
+
+    /// The version that the lockfile pins this request at, or else the one it asks for.
+    pub fn pinned_version(&self, config: &Config) -> String {
+        match self.lockfile_resolve(config) {
+            Ok(Some(locked)) => locked.version,
+            _ => self.version(),
+        }
     }
 
     /// The string used to match this request against lockfile entries, plus

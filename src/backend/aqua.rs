@@ -33,7 +33,7 @@ use crate::{
     config::Config,
 };
 use crate::{file, github, minisign};
-use aqua_registry::AquaRegistryError;
+use aqua_registry::{AquaRegistryError, asset_template_ctx};
 use async_trait::async_trait;
 use eyre::{ContextCompat, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
@@ -2832,7 +2832,7 @@ impl AquaBackend {
             AquaMinisignType::GithubRelease => {
                 let asset = if let Some(ctx) = &template_ctx {
                     let mut overrides = ctx.clone();
-                    overrides.insert("Asset".to_string(), check.artifact_filename.to_string());
+                    overrides.extend(asset_template_ctx(check.artifact_filename));
                     check.pkg.parse_aqua_str(
                         check.config.asset.as_ref().unwrap(),
                         check.version,

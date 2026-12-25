@@ -11060,6 +11060,11 @@
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
                         "default": false
                       },
+                      "keep_alive_crashed": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive",
+                        "default": false
+                      },
                       "keep_alive_path_state": {
                         "type": "object",
                         "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
@@ -11226,6 +11231,17 @@
                           }
                         },
                         {
+                          "required": ["keep_alive", "keep_alive_crashed"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_crashed": {
+                              "const": true
+                            }
+                          }
+                        },
+                        {
                           "required": ["keep_alive", "keep_alive_path_state"],
                           "properties": {
                             "keep_alive": {
@@ -11315,6 +11331,11 @@
                       "keep_alive_on_failure": {
                         "type": "boolean",
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                        "default": false
+                      },
+                      "keep_alive_crashed": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive",
                         "default": false
                       },
                       "keep_alive_path_state": {
@@ -11478,6 +11499,17 @@
                               "const": true
                             },
                             "keep_alive_on_failure": {
+                              "const": true
+                            }
+                          }
+                        },
+                        {
+                          "required": ["keep_alive", "keep_alive_crashed"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_crashed": {
                               "const": true
                             }
                           }
@@ -13016,12 +13048,12 @@
           },
           "frontmatter": {
             "type": "object",
-            "description": "keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
+            "description": "keys to set in the YAML frontmatter of the SKILL.md mise links, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
             "additionalProperties": true
           },
           "frontmatter_remove": {
             "type": "array",
-            "description": "keys to remove from the YAML frontmatter of the fetched skill's SKILL.md",
+            "description": "keys to remove from the YAML frontmatter of the SKILL.md mise links",
             "items": {
               "type": "string",
               "minLength": 1
@@ -13061,14 +13093,6 @@
             "patches": {
               "type": "array",
               "maxItems": 0
-            },
-            "frontmatter": {
-              "type": "object",
-              "maxProperties": 0
-            },
-            "frontmatter_remove": {
-              "type": "array",
-              "maxItems": 0
             }
           }
         },
@@ -13082,6 +13106,50 @@
                 }
               }
             }
+          },
+          "frontmatter": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter": {
+                    "type": "object",
+                    "maxProperties": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "frontmatter_remove": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter_remove": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                }
+              }
+            ]
           },
           "patches": {
             "anyOf": [

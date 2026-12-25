@@ -187,6 +187,8 @@ repository published, such as the head of a pull request, so a project config
 needs trust when the version of such a tool is:
 
 - hexadecimal digits only, four or more, which can be a commit ID (`5a457dc`)
+- a name that ends in `-g` and a commit ID, as `git describe` prints
+  (`v1.0.0-3-g5a457dc`), which Git can read as that commit
 - a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
   `pull/1/head` or `merge-requests/1/head`
 - anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
@@ -806,9 +808,10 @@ mise sbom --no-global > mise.cdx.json
 
 It covers the same tools as [`mise audit`](/cli/audit.html), which checks them
 for known vulnerabilities, and takes the same `--monorepo` and `--no-global`
-flags. Without `--no-global` it also lists the tools of your global config. A
-tool whose [`os`](/dev-tools/#tool-options) excludes the machine you run
-it on is left out, with a warning.
+flags. Installed versions that no config asks for are left out; check those with
+`mise audit --inactive`. Without `--no-global` it also lists the tools of your
+global config. A tool whose [`os`](/dev-tools/#tool-options) excludes the
+machine you run it on is left out, with a warning.
 
 Each tool version is one component. The same version from two sources, such as
 two registries set with tool options, is two, and `mise:option:*` properties say

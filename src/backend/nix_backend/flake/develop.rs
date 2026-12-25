@@ -8,7 +8,8 @@ use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
 use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
-    BuildDirs, DevShellReceipt, LocalFlake, PlanOptions, ResolvedInstallable, check_sandbox,
+    BuildDirs, DevShellReceipt, FetchedSources, LocalFlake, PlanOptions, ResolvedInstallable,
+    check_sandbox,
 };
 use std::io::{self, Read};
 use std::path::Path;
@@ -107,7 +108,7 @@ pub async fn develop(
         // Check the approvals against the snapshot before any fetch or
         // evaluation, as builds do.
         move |root| go::Approvals::for_develop(root, &go),
-        move |selection, _, project, snapshot, fetched, go| {
+        move |selection, _, project, snapshot, (fetched, cache), go| {
             let resolved = selection.into_resolved();
             let cwd = if cfg!(target_os = "linux") || options.snapshot {
                 std::env::current_dir()?.canonicalize()?
@@ -137,6 +138,7 @@ pub async fn develop(
                 libraries: libraries.as_ref(),
                 resolved: &resolved,
                 fetched,
+                cache,
                 go: go.as_ref(),
                 data: &crate::dirs::DATA,
                 project,
@@ -190,6 +192,8 @@ struct Session<'a> {
     /// Trees the evaluated code fetched. Their store paths are planned
     /// from these NARs, not from the binary cache.
     fetched: &'a super::fetches::Fetches<'a>,
+    /// Where the locked inputs are, for a local build that uses one.
+    cache: &'a super::cache::Cache,
     /// The host's public Go module approvals for local builds.
     go: Option<&'a go::Approvals>,
     /// Where local shell pins live, normally the mise data directory.
@@ -460,8 +464,9 @@ impl Session<'_> {
         }
     }
 
-    /// Restore the pinned local build of this shell, if there is one,
-    /// without fetching or building anything.
+    /// Restore the pinned local build of this shell, if there is one, without
+    /// building anything. Only a locked input that is no longer cached is
+    /// fetched again.
     fn restore_local(&self, client: &Client) -> Result<Option<jdix_nix_build::DevShellPlan>> {
         let entry = super::generation::Entry::lock(
             self.data,
@@ -473,14 +478,14 @@ impl Session<'_> {
         let Some((receipt, store, builds)) = entry.existing()? else {
             return Ok(None);
         };
-        self.restore_receipt(&receipt, client, (&store, &builds))
+        self.restore_receipt(&receipt, client, (&store, &builds), false)
             .map(Some)
     }
 
     /// The planning options of this shell's local build: the evaluation's
-    /// locked fetches and, when approved, the public Go module proxy.
-    fn plan_options(&self) -> PlanOptions<'_> {
-        let options = runtime::plan_options(self.fetched);
+    /// locked fetches, `inputs` and, when approved, the public Go module proxy.
+    fn plan_options<'a>(&'a self, inputs: Option<&'a FetchedSources>) -> PlanOptions<'a> {
+        let options = runtime::plan_options(self.fetched, inputs);
         match self.go {
             Some(go) => options.with_public_go_proxy(&go.policy),
             None => options,
@@ -494,16 +499,21 @@ impl Session<'_> {
         receipt: &jdix_nix_build::LocalBuildReceipt,
         client: &Client,
         (store, builds): (&Path, &Path),
+        offline: bool,
     ) -> Result<jdix_nix_build::DevShellPlan> {
-        receipt
-            .restore_dev_shell(
-                self.snapshot,
-                &self.resolved.closure,
-                client,
-                BuildDirs::new(store, builds),
-                self.plan_options(),
-            )
-            .wrap_err("verifying the locally built development shell inputs")
+        let closure = &self.resolved.closure;
+        let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline);
+        super::inputs::restore(inputs, |inputs| {
+            receipt
+                .restore_dev_shell(
+                    self.snapshot,
+                    closure,
+                    client,
+                    BuildDirs::new(store, builds),
+                    self.plan_options(inputs),
+                )
+                .wrap_err("verifying the locally built development shell inputs")
+        })
     }
 
     /// Substitute what the signed cache has, then fetch and build the rest of
@@ -529,13 +539,14 @@ impl Session<'_> {
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {
-            return self.restore_receipt(&receipt, client, (&store, &builds));
+            return self.restore_receipt(&receipt, client, (&store, &builds), offline);
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
+        let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
         let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
@@ -543,7 +554,7 @@ impl Session<'_> {
                 closure,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(),
+                self.plan_options(inputs.as_ref()),
                 fetch,
             )
             .wrap_err("planning local builds for the development shell inputs")?;

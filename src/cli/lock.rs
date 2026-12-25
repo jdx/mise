@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mise_util::redactions::{redact_json, redact_output, redact_url_credentials_in_arg};
 
 use crate::config::config_file::trust_check;
-use crate::config::{Config, ConfigMap, SettingsExt};
+use crate::config::{Config, ConfigMap, LockedProjects, SettingsExt};
 use crate::file::display_path;
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::lockfile::generate::PlatformSelection;
@@ -589,6 +589,11 @@ pub(crate) struct Lock {
     /// entries they rewrote (`mise backends switch`).
     #[usage(skip)]
     pub lockfiles: Option<BTreeSet<PathBuf>>,
+
+    /// The projects of the monorepo to lock after an install, where each has a lockfile
+    /// of its own.
+    #[usage(skip)]
+    pub projects: LockedProjects,
 }
 
 /// A lockfile's sidecar directories, reported by `--sidecars`
@@ -1222,6 +1227,7 @@ impl Lock {
         config: Arc<Config>,
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
+        projects: LockedProjects,
     ) -> Result<()> {
         // The generation locks block their thread and are held across awaits.
         // Concurrent installs in this process can share a thread, or even a
@@ -1229,9 +1235,12 @@ impl Lock {
         // holds it, from ever releasing it. Serialize them here first, awaiting
         // instead of blocking.
         let _in_process_lock = GENERATE_LOCK.lock().await;
-        Self::after_install(None)
-            .run_with_installed(Some(installed), mode, config.clone(), None)
-            .await?;
+        Self {
+            projects,
+            ..Self::after_install(None)
+        }
+        .run_with_installed(Some(installed), mode, config.clone(), None)
+        .await?;
         // `mise use --path ../project/mise.toml` writes a config this directory
         // does not load, so its lockfile is generated as seen from its own.
         for path in crate::config::saved_configs_elsewhere(&config).await? {
@@ -1298,6 +1307,7 @@ impl Lock {
             check: false,
             verify: false,
             lockfiles,
+            projects: Default::default(),
         }
     }
 
@@ -1338,7 +1348,10 @@ impl Lock {
             warn_not_in_lockfile: false,
             ..Default::default()
         };
-        let monorepo_union = if !self.global && config.monorepo_lockfile_root().is_some() {
+        let monorepo_union = if !self.global
+            && (self.projects != LockedProjects::Current
+                || config.monorepo_lockfile_root().is_some())
+        {
             // The plain union lets a sibling's request shadow the monorepo
             // root's own request for the same short, so lock treated the
             // root's entry as stale: plain `mise lock` pruned its version and
@@ -1582,9 +1595,12 @@ impl Lock {
     ) -> Result<(LockInputs, Vec<fslock::LockFile>)> {
         let config = setup.config;
         let scoped_config_paths = match setup.installed {
-            Some(installed) => {
-                self.config_paths_after_install(config, setup.effective_config_files, installed)
-            }
+            Some(installed) => self.config_paths_after_install(
+                config,
+                setup.effective_config_files,
+                setup.tasks,
+                installed,
+            ),
             None => self.config_paths_in_lock_scope(config, setup.effective_config_files),
         };
         let mut lockfile_targets =
@@ -3780,14 +3796,17 @@ impl Lock {
     /// root plain `mise lock` locks, and those of any other lockfile that a tool
     /// the command installed or a config it edited writes to. A project install
     /// therefore leaves the global lockfile alone unless it installed a global
-    /// tool, and `mise use -g` or `mise unuse -g` still update it.
+    /// tool, and `mise use -g` or `mise unuse -g` still update it. An install for a
+    /// monorepo adds the lockfiles of `self.projects`.
     fn config_paths_after_install(
         &self,
         config: &Config,
         effective_config_files: &ConfigMap,
+        tasks: &BTreeMap<String, Task>,
         installed: &[crate::toolset::ToolVersion],
     ) -> BTreeSet<PathBuf> {
         let monorepo_root = config.monorepo_lockfile_root();
+        let in_projects = self.config_paths_in_projects(config, effective_config_files, tasks);
         let changed_lockfiles = installed
             .iter()
             .filter_map(|tv| lockfile::lockfile_path_for_tool_source(config, tv.request.source()))
@@ -3795,6 +3814,7 @@ impl Lock {
             .chain(
                 crate::config::config_file::saved_configs()
                     .iter()
+                    .chain(&in_projects)
                     .map(|path| {
                         lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0
                     }),
@@ -3814,6 +3834,43 @@ impl Lock {
                 .cloned(),
         );
         scoped
+    }
+
+    /// The configs of the monorepo projects that `self.projects` adds. A project uses a tool
+    /// that its config or one of its tasks asks for.
+    fn config_paths_in_projects(
+        &self,
+        config: &Config,
+        effective_config_files: &ConfigMap,
+        tasks: &BTreeMap<String, Task>,
+    ) -> Vec<PathBuf> {
+        let Some(root) = config
+            .monorepo_root()
+            .filter(|_| self.projects != LockedProjects::Current)
+        else {
+            return vec![];
+        };
+        let mut paths = (effective_config_files.keys())
+            .filter(|path| !crate::config::is_global_config(path) && path.starts_with(&root))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let LockedProjects::Using(tools) = &self.projects {
+            let used_by_tasks = (tasks.values())
+                .filter(|task| {
+                    (task.tool_args())
+                        .is_ok_and(|args| args.iter().any(|arg| tools.contains(&arg.ba.short)))
+                })
+                .filter_map(|task| {
+                    task.tool_lock_config_path(config, effective_config_files, &paths)
+                })
+                .collect::<BTreeSet<_>>();
+            paths.retain(|path| {
+                used_by_tasks.contains(path)
+                    || (effective_config_files[path].to_tool_request_set())
+                        .is_ok_and(|trs| trs.tools.keys().any(|ba| tools.contains(&ba.short)))
+            });
+        }
+        paths
     }
 
     fn target_lock_scope_root(config: &Config) -> Option<PathBuf> {
@@ -5079,6 +5136,7 @@ mod tests {
             check: false,
             verify: false,
             lockfiles: None,
+            projects: Default::default(),
             json: false,
         }
     }

@@ -127,6 +127,16 @@ fn remove_credential_opts(value: &mut toml::Value) {
     }
 }
 
+/// `opts` without its [`CREDENTIAL_OPT_KEYS`], or `None` when it has none.
+pub(crate) fn without_credential_opts(opts: &ToolVersionOptions) -> Option<ToolVersionOptions> {
+    let mut left = opts.clone();
+    left.opts.retain(|key, value| {
+        remove_credential_opts(value);
+        !is_credential_opt(key)
+    });
+    (left.opts != opts.opts).then_some(left)
+}
+
 /// Options as they may be stored in a file; see [`strip_option_credentials`].
 pub(crate) fn strip_options_credentials<'a>(
     opts: impl IntoIterator<Item = (&'a String, &'a toml::Value)>,
@@ -440,6 +450,19 @@ impl ResolvedToolOptions {
             }
         }
         Ok((!map.is_empty()).then_some(serde_json::Value::Object(map)))
+    }
+
+    /// The backend options someone set for the tool, in a config, an alias or the tool's name:
+    /// not the registry's defaults, nor what an earlier install on this machine was given.
+    pub(crate) fn chosen_options(&self) -> ToolVersionOptions {
+        let mut options = self.options.clone();
+        options.opts.retain(|key, _| {
+            !matches!(
+                self.source_for_key(key),
+                Some(ToolOptionSource::Registry | ToolOptionSource::InstallManifest)
+            )
+        });
+        options
     }
 
     pub(crate) fn effective_mut(&mut self) -> &mut ToolVersionOptions {

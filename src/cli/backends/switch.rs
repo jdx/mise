@@ -367,6 +367,7 @@ impl BackendsSwitch {
             check: false,
             verify: false,
             lockfiles: None,
+            projects: Default::default(),
         }
     }
 

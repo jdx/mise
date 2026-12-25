@@ -249,6 +249,14 @@ mise_features="$(
     jq -r '[.packages[] | select(.name == "mise") | .features | keys[] | "mise/" + .] | join(",")'
 )"
 cargo nextest run --profile "${NEXTEST_PROFILE:-ci}" --workspace --features "$mise_features" --ignore-rust-version --no-fail-fast
+# These tests are ignored by default: they need x86-64 Linux with a working
+# Bubblewrap, a static /usr/bin/busybox, and a C compiler with a static libc.
+# The same selection and features reuse the build above. They run whole builds,
+# so `ci-shared` only reports how long they take: `ci` stops a test after 1s.
+if [[ ${MISE_TEST_NIX_SANDBOX:-} == 1 ]]; then
+  cargo nextest run --profile ci-shared --workspace --features "$mise_features" --ignore-rust-version --no-fail-fast \
+    --run-ignored only -E 'package(mise) & test(/^backend::nix_backend::/)'
+fi
 cargo test --doc --workspace --features "$mise_features" --ignore-rust-version
 '''
 

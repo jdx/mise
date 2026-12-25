@@ -182,6 +182,7 @@ impl Fixture {
             data: self.data.path(),
             go,
             fetched: crate::backend::nix_backend::flake::fetches::none(),
+            cache: crate::backend::nix_backend::flake::cache::none(),
         }
     }
 
@@ -325,18 +326,26 @@ impl Fixture {
         let fresh = self.offline(local)?;
         assert_ne!(fresh, path);
         assert_eq!(fs::read_to_string(fresh)?, self.expected);
-        assert!(
+        // The retained build does not depend on the keys that signed its inputs.
+        // Restoring checks those signatures again, with the current keys.
+        let other_keys = Client::default();
+        let replay_with_other_keys = || {
             realize(
                 &self.pkg,
                 &self.name,
                 self.root.path(),
-                &Client::default(),
+                &other_keys,
                 true,
                 Some(local),
-                no_fetch
+                no_fetch,
             )
-            .is_err()
+        };
+        assert_eq!(
+            fs::read_to_string(replay_with_other_keys()?)?,
+            self.expected
         );
+        forget_retained_build(self.data.path())?;
+        assert!(replay_with_other_keys().is_err());
         let online = self.online(local, miss)?;
         assert_eq!(fs::read_to_string(online)?, self.expected);
         assert!(self.online(local, |_| Ok(io::empty())).is_err());
@@ -353,10 +362,11 @@ impl Fixture {
 
     fn check_pin(&self, local: Local<'_>) -> Result<()> {
         let replay = || self.offline(local);
+        // The pin of the receipt, not of the retained build beside it.
         let pin = fs::read_dir(self.data.path().join("nix-local-pins"))?
-            .next()
-            .unwrap()?
-            .path();
+            .map(|entry| Ok(entry?.path()))
+            .find(|path: &io::Result<_>| path.as_ref().is_ok_and(|path| path.extension().is_none()))
+            .unwrap()?;
         let bytes = fs::read(&pin)?;
         fs::remove_file(&pin)?;
         assert!(replay().is_err());
@@ -393,7 +403,8 @@ impl Fixture {
         fs::write(receipt.path(), "{}")?;
         assert!(replay().is_err());
         fs::write(receipt.path(), original)?;
-        // Damage the signed dependency store. A valid pin alone cannot authorize reuse.
+        // Damage the signed dependency store. The retained build does not read
+        // it, but a valid pin alone cannot authorize restoring from it.
         let store = receipt.path().parent().unwrap().join("store");
         let shell_file = walkdir::WalkDir::new(store)
             .into_iter()
@@ -402,6 +413,8 @@ impl Fixture {
             .unwrap();
         fs::set_permissions(shell_file.path(), fs::Permissions::from_mode(0o600))?;
         fs::write(shell_file.path(), "corrupted")?;
+        assert_eq!(fs::read_to_string(replay()?)?, self.expected);
+        forget_retained_build(self.data.path())?;
         assert!(replay().is_err());
         Ok(())
     }

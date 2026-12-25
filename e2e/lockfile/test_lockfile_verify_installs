@@ -139,8 +139,8 @@ assert "grep '^tree = \"v1-' mise.lock | sort -u | wc -l | tr -d ' '" "1"
 sed -i.bak '/^tree = /d;/^tree_source = /d' mise.lock
 MISE_VERSIONS_HOST_EXCLUDE=jdx/mise-test-fixtures mise lock
 assert "grep '^tree = \"v1-' mise.lock | sort -u | wc -l | tr -d ' '" "1"
-# The install still has the file changed above and the links `filter_bins`
-# made, so it is replaced, and then matches.
+# A changed file gets the install replaced, and then it matches.
+echo 'echo changed' >>"$bin"
 assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 

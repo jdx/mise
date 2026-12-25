@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# `mise use --path` can write a file that the current directory does not load.
+# The entry it rewrites there keeps its options and installs with them.
+# https://github.com/jdx/mise/issues/17539
+
+mkdir -p files proj cwd
+for v in 1 2 3 4; do
+  printf '#!/bin/sh\necho hi-%s\n' "$v" >"files/hi-$v"
+done
+FILES="file://$PWD/files"
+PROJ="$PWD/proj/mise.toml"
+CWD="$PWD/cwd"
+mise trust proj
+cd "$CWD" || exit 1
+
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+# a dry run needs the options as well, and leaves the file alone
+assert_contains "mise use -n --path $PROJ http:hi@2 2>&1" "http:hi@2"
+assert_contains "cat $PROJ" 'version = "1"'
+assert "mise use --path $PROJ http:hi@2"
+assert "cat $PROJ" "[tools]
+\"http:hi\" = { version = \"2\", url = \"$FILES/hi-{{ version }}\", bin = \"hi\" }"
+assert "mise -C ../proj x -- hi" "hi-2"
+
+# an option on the command line still wins
+assert "mise use --path $PROJ 'http:hi[bin=hey]@3'"
+assert "mise -C ../proj x -- hey" "hi-3"
+
+# the options of the current directory's entry are for its own tool
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+dummy = "1.0.0"
+TOML
+cat >mise.toml <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "file:///nonexistent/{{ version }}", bin = "other" }
+dummy = { version = "1.0.0", foo = "cwd" }
+TOML
+assert "mise use --path $PROJ http:hi@2 dummy@2.0.0"
+assert "cat $PROJ" "[tools]
+\"http:hi\" = { version = \"2\", url = \"$FILES/hi-{{ version }}\", bin = \"hi\" }
+dummy = \"2.0.0\""
+rm mise.toml
+
+# templates render with the vars and env of the file's project, and stay
+# templates when the entry is rewritten
+cat >"$PROJ" <<TOML
+[env]
+HI_BIN = "hi"
+
+[vars]
+files = "$FILES"
+
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.files }}/hi-{{ version }}", bin = "{{ env.HI_BIN }}" }
+TOML
+mise trust ../proj
+assert "mise use --path $PROJ http:hi@4"
+assert_contains "cat $PROJ" '"http:hi" = { version = "4", url = "{{ vars.files }}/hi-{{ version }}", bin = "{{ env.HI_BIN }}" }'
+assert "mise -C ../proj x -- hi" "hi-4"
+
+# also those of an entry for another platform, which has no options to give
+cat >"$PROJ" <<TOML
+[vars]
+files = "$FILES"
+
+[tools]
+"http:hi" = { version = "1", os = ["windows"], url = "{{ vars.files }}/hi-{{ version }}", bin = "win" }
+TOML
+assert "mise use --path $PROJ 'http:hi[url=$FILES/hi-1,bin=hi]@1'"
+assert "mise -C ../proj x -- hi" "hi-1"
+
+# env of the project that does not resolve is an error, as it is in the project:
+# the process env must not supply the value instead
+cat >"$PROJ" <<TOML
+[env]
+HI_FILES = "$FILES"
+BAD = "{{ vars.missing }}"
+
+[tools]
+"http:hi" = { version = "1", url = "{{ env.HI_FILES }}/hi-{{ version }}", bin = "hi" }
+TOML
+BEFORE="$(cat "$PROJ")"
+assert_fail "mise -C ../proj use http:hi@2" "vars.missing"
+assert_fail "HI_FILES=file:///nonexistent mise use --path $PROJ http:hi@2" "vars.missing"
+assert "cat $PROJ" "$BEFORE"
+
+# a postinstall hook of the project runs with the project's env and tools, not
+# with those of the current directory, which the project was never given
+HOOK="$PWD/../hook"
+touch mise.toml
+cp mise.toml mise.toml.orig
+cat >"$PROJ" <<TOML
+[env]
+WHO = "project"
+DUMMY = { value = "{{ tools.dummy.version }}", tools = true }
+
+[tools]
+dummy = "1.0.0"
+"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "echo who=\$WHO secret=\$CWD_SECRET root=\$MISE_PROJECT_ROOT tpl={{ env.WHO }} >>$HOOK" }
+TOML
+cat >mise.toml <<'TOML'
+[env]
+WHO = "cwd"
+CWD_SECRET = "s3cret"
+TOML
+assert "mise -C ../proj install dummy"
+assert "mise use -n --path $PROJ http:hi@5"
+assert_fail "test -e $HOOK"
+assert "mise use --path $PROJ http:hi@5"
+assert_contains "cat $HOOK" "who=project secret= "
+assert_contains "cat $HOOK" "tpl=project"
+OUTSIDE="$(cat "$HOOK")"
+assert "mise -C ../proj use http:hi@6"
+assert "tail -n1 $HOOK" "$OUTSIDE"
+
+# an activated shell has set the env of the current directory already
+assert 'eval "$(mise hook-env -s bash)" && echo "$CWD_SECRET"' "s3cret"
+assert 'eval "$(mise hook-env -s bash)" && mise use --path '"$PROJ"' http:hi@7'
+assert "tail -n1 $HOOK" "$OUTSIDE"
+
+# so does a hook that the command line gives a tool of the project, whose
+# templates render when it runs
+CLI_HOOK="echo cli=\$WHO\$CWD_SECRET tpl={{ env.WHO }} dummy={{ env.DUMMY }} >>$HOOK"
+assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@8"
+assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
+
+# a tool of the project that is not being changed and does not render does not
+# stop the hook, which still sees the other tools
+awk '{ print } /^dummy = / { print "tiny = \"{{ vars.missing }}\"" }' "$PROJ" >proj.new
+mv proj.new "$PROJ"
+assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@9"
+assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
+
+# the version that global config has for that tool does not take its place, while
+# other global tools are there, unless only project tools are asked for
+cp "$MISE_CONFIG_DIR/config.toml" global.orig 2>/dev/null || touch global.orig
+cat >"$MISE_CONFIG_DIR/config.toml" <<TOML
+[tools]
+tiny = "1.0.0"
+"http:shared" = { version = "1", url = "$FILES/hi-1", bin = "shared" }
+TOML
+assert "mise -C / install"
+SEES="echo tiny={% if tools.tiny is defined %}yes{% else %}no{% endif %} shared={% if tools[\"http:shared\"] is defined %}yes{% else %}no{% endif %} dummy={{ tools.dummy.version }} >>$HOOK"
+cp "$PROJ" proj.orig
+assert "mise use --path $PROJ --postinstall '$SEES' http:hi@11"
+assert "tail -n1 $HOOK" "tiny=no shared=yes dummy=1.0.0"
+mv proj.orig "$PROJ"
+assert "__MISE_PROJECT_TOOLS_ONLY=1 mise use --path $PROJ --postinstall '$SEES' http:hi@12"
+assert "tail -n1 $HOOK" "tiny=no shared=no dummy=1.0.0"
+mv global.orig "$MISE_CONFIG_DIR/config.toml"
+
+# nor does an env that a hook before it broke: it gets what resolved last
+echo old >../who
+cat >"$PROJ" <<TOML
+[env]
+WHO = "{{ read_file(path='$PWD/../who') | trim }}"
+
+[tools]
+"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "echo new >$PWD/../who" }
+"http:ho" = { version = "3", url = "$FILES/hi-1", bin = "ho", depends = ["http:hi"], postinstall = "echo then=\$WHO >>$HOOK; rm $PWD/../who" }
+"http:hu" = { version = "3", url = "$FILES/hi-1", bin = "hu", depends = ["http:ho"], postinstall = "echo after=\$WHO >>$HOOK" }
+TOML
+# (each also depends on the version of the one before that is being installed)
+assert "mise use --path $PROJ http:hi@10 http:ho@10 http:hu@10"
+assert_fail "test -e ../who"
+assert "tail -n2 $HOOK" "then=new
+after=new"
+mv mise.toml.orig mise.toml
+
+# the exec-env of an asdf plugin, which can derive values from the config's env,
+# reads the project's too
+PLUGIN="$MISE_DATA_DIR/plugins/derive/bin"
+mkdir -p "$PLUGIN"
+printf '#!/usr/bin/env bash\necho 1.0.0 2.0.0 3.0.0\n' >"$PLUGIN/list-all"
+printf '#!/usr/bin/env bash\nmkdir -p "$ASDF_INSTALL_PATH/bin"\n' >"$PLUGIN/install"
+printf '#!/usr/bin/env bash\nexport DERIVED="from-$WHO"\n' >"$PLUGIN/exec-env"
+chmod +x "$PLUGIN"/*
+cat >"$PROJ" <<TOML
+[env]
+WHO = "project"
+
+[tools]
+derive = { version = "1.0.0", postinstall = "echo derived=\$DERIVED >>$HOOK" }
+TOML
+assert "WHO=shell mise use --path $PROJ derive@2.0.0"
+assert "tail -n1 $HOOK" "derived=from-project"
+
+# a file the project includes is part of its config, so a tool declared only
+# there gives its options too, as it does inside the project
+cat >../proj/tools.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "included" }
+TOML
+cat >"$PROJ" <<'TOML'
+include = ["tools.toml"]
+TOML
+cp "$PROJ" "$PROJ.orig"
+assert "mise -C ../proj use http:hi@2"
+INSIDE="$(cat "$PROJ")"
+cp "$PROJ.orig" "$PROJ"
+assert "mise use --path $PROJ http:hi@2"
+assert "cat $PROJ" "$INSIDE"
+assert_contains "cat $PROJ" 'bin = "included"'
+
+# the path of an include renders as it does in the project: with its directory as
+# cwd, not the one the command runs in
+cat >tools.toml <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "file:///nonexistent", bin = "wrong" }
+TOML
+echo 'include = ["{{ cwd }}/tools.toml"]' >"$PROJ"
+assert "mise use --path $PROJ http:hi@2"
+assert_contains "cat $PROJ" 'bin = "included"'
+rm tools.toml
+
+# a template of another tool that does not render is not in the way
+cat >"$PROJ" <<TOML
+[tools]
+dummy = "{{ vars.missing }}"
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+assert "mise use --path $PROJ http:hi@2"
+assert_contains "cat $PROJ" '"http:hi" = { version = "2", '
+assert_contains "cat $PROJ" 'dummy = "{{ vars.missing }}"'
+
+# options that do not render stop the command: writing the entry without them,
+# or with those of the current directory, would lose what the file has
+cat >"$PROJ" <<TOML
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.missing }}/hi-{{ version }}", bin = "hi" }
+TOML
+cat >mise.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "cwd" }
+TOML
+BEFORE="$(cat "$PROJ")"
+assert_fail "mise use --path $PROJ http:hi@2" "failed to read the options of the tools to update"
+assert "cat $PROJ" "$BEFORE"
+
+# neither do the vars of the current directory stand in for those of a project
+# whose config does not load, here because a parent of it is not trusted
+mkdir -p ../parent/child
+CHILD="$(cd ../parent/child && pwd)/mise.toml"
+cat >../parent/mise.toml <<TOML
+[env]
+_.source = "env.sh"
+
+[vars]
+files = "$FILES"
+TOML
+touch ../parent/env.sh
+cat >"$CHILD" <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "{{ vars.files }}/hi-{{ version }}", bin = "child" }
+TOML
+cat >mise.toml <<'TOML'
+[vars]
+files = "file:///nonexistent"
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$PWD:${CHILD%/*}" MISE_YES=0
+BEFORE="$(cat "$CHILD")"
+assert_fail "mise use --path $CHILD http:hi@2" "parent/mise.toml is not trusted"
+assert "cat $CHILD" "$BEFORE"
+
+mise trust ../parent
+assert "mise use --path $CHILD http:hi@2"
+assert_contains "cat $CHILD" 'version = "2", url = "{{ vars.files }}/hi-{{ version }}"'
+
+# safe mode, which ignores the vars and env of a project, needs no trust
+mkdir -p ../untrusted/child
+cp ../parent/mise.toml ../untrusted/mise.toml
+cat >../untrusted/child/mise.toml <<TOML
+[tools]
+"http:hi" = { version = "1", url = "$FILES/hi-{{ version }}", bin = "hi" }
+TOML
+assert_fail "mise use -n --path ../untrusted/child/mise.toml http:hi@2" "not trusted"
+assert_contains "MISE_SAFE=1 mise use -n --path ../untrusted/child/mise.toml http:hi@2 2>&1" "http:hi@2"

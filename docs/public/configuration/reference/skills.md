@@ -14,6 +14,6 @@ agent skills from a git repository, an installed npm package or a local director
 - `skills.<key>.version` (`string`): a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool.
 - `skills.<key>.exclude` (`string[]`): globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out.
 - `skills.<key>.patches` (`string[]`): patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory.
-- `skills.<key>.frontmatter` (`table`): keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's.
-- `skills.<key>.frontmatter_remove` (`string[]`): keys to remove from the YAML frontmatter of the fetched skill's SKILL.md.
+- `skills.<key>.frontmatter` (`table`): keys to set in the YAML frontmatter of the SKILL.md mise links, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's.
+- `skills.<key>.frontmatter_remove` (`string[]`): keys to remove from the YAML frontmatter of the SKILL.md mise links.
 - `skills.<key>.dirs` (`string[]`): the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted.

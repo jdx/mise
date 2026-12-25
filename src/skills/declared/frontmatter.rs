@@ -1,5 +1,5 @@
 //! The `frontmatter` and `frontmatter_remove` of a `[skills]` entry, applied to
-//! the YAML at the top of a fetched skill's SKILL.md. The rest of the file, and
+//! the YAML at the top of a skill's SKILL.md. The rest of the file, and
 //! the keys the entry does not name, stay as upstream wrote them.
 
 use std::path::Path;
@@ -29,14 +29,15 @@ pub(super) fn apply(skill_dir: &Path, decl: &SkillDecl) -> Result<()> {
     }
     let path = skill_dir.join("SKILL.md");
     let text = file::read_to_string(&path)?;
-    let changed = change(&text, &decl.frontmatter, &decl.frontmatter_remove)?;
+    let changed = change(&text, decl)?;
     if changed != text {
         file::write(&path, changed)?;
     }
     Ok(())
 }
 
-fn change(text: &str, set: &toml::Table, remove: &[String]) -> Result<String> {
+fn change(text: &str, decl: &SkillDecl) -> Result<String> {
+    let (set, remove) = (&decl.frontmatter, &decl.frontmatter_remove);
     let (open, block, rest) = split(text)
         .ok_or_else(|| eyre!("its SKILL.md does not start with a `---` frontmatter block"))?;
     let crlf = open.ends_with("\r\n");
@@ -44,7 +45,12 @@ fn change(text: &str, set: &toml::Table, remove: &[String]) -> Result<String> {
     // agents forgive some YAML that cannot be edited safely, such as an
     // unquoted value holding `: `
     yaml::from_str::<yaml::Value>(&changed).map_err(|e| {
-        eyre!("the frontmatter of its SKILL.md is not valid YAML; change it with `patches` instead: {e}")
+        // only a fetched skill takes patches
+        let instead = match decl.is_local() {
+            true => "",
+            false => "; change it with `patches` instead",
+        };
+        eyre!("the frontmatter of its SKILL.md is not valid YAML{instead}: {e}")
     })?;
     if !set.is_empty() {
         let source = yaml::to_string(&to_yaml(&toml::Value::Table(set.clone())))?;
@@ -196,6 +202,22 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
+    fn change(text: &str, set: &toml::Table, remove: &[String]) -> Result<String> {
+        change_from("github:a/b", text, set, remove)
+    }
+
+    fn change_from(
+        source: &str,
+        text: &str,
+        set: &toml::Table,
+        remove: &[String],
+    ) -> Result<String> {
+        let mut decl = SkillDecl::new("a", source, "skills/a", None)?;
+        decl.frontmatter = set.clone();
+        decl.frontmatter_remove = remove.to_vec();
+        super::change(text, &decl)
+    }
+
     #[test]
     fn keys_are_set_and_removed_and_the_rest_is_kept() {
         let text = "---\nname: pdf\ndescription: >\n  Fill forms.\n  Merge files.\n# who\nmetadata:\n  author: them\nallowed-tools: Read\n---\n\n# PDF\n\n---\nbody\n";
@@ -231,6 +253,9 @@ mod tests {
         let text = "---\ndescription: Use when: asked\n---\n";
         let err = change(text, &table("a = 1"), &[]).unwrap_err();
         assert!(err.to_string().contains("`patches`"), "{err}");
+        // which the skill of an npm package does not take
+        let err = change_from("node_modules:a", text, &table("a = 1"), &[]).unwrap_err();
+        assert!(!err.to_string().contains("`patches`"), "{err}");
     }
 
     #[test]

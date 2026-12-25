@@ -20,10 +20,13 @@ mod group;
 mod node_modules;
 mod patch;
 
+pub(super) use node_modules::is_same_skill;
+
 pub use add::{AddRequest, add_declared};
 
 use super::{
-    DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills, source_obstacle,
+    Copies, DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, UnknownSkills,
+    source_obstacle,
 };
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
@@ -82,7 +85,9 @@ impl Origin {
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
 /// encoded as one directory. A skill with `exclude`, `patches` or `frontmatter`
 /// changes is kept as it is linked in
-/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
+/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too, and one of an npm
+/// package with `frontmatter` changes in
+/// `node_modules/<project>/<package>/<path>/<digest>/<name>`.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -279,13 +284,13 @@ impl Declaration {
 
     /// The directory to link for a skill that is not [remote](Self::is_remote),
     /// or why there is none.
-    fn local_skill(&self) -> std::result::Result<PathBuf, Unusable> {
+    fn local_skill(&self, copies: Copies) -> std::result::Result<PathBuf, Unusable> {
         let dir = match self.local_dir() {
             Some(dir) => dir,
             None => self.packaged_dir()?,
         };
         match local_problem(&dir) {
-            None => Ok(dir),
+            None => self.package_as_linked(dir, copies),
             Some(problem) => Err(problem),
         }
     }
@@ -1078,22 +1083,22 @@ fn tree_digest(dir: &Path) -> Result<String> {
 
 /// [`tree_digest`] of the files whose names `skip` does not accept.
 fn tree_digest_without(dir: &Path, skip: fn(&str) -> bool) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
     let mut files = vec![];
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            let name = entry
-                .path()
-                .strip_prefix(dir)?
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .join("/");
+            let name = slashed(entry.path().strip_prefix(dir)?);
             if !skip(&name) {
                 files.push((name, entry.into_path()));
             }
         }
     }
+    digest_files(files)
+}
+
+/// A digest of `files`, each the name to record and where its contents are.
+fn digest_files(mut files: Vec<(String, PathBuf)>) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
     // by the names as recorded, which are the same on every platform
     files.sort();
     for (name, path) in files {
@@ -1280,7 +1285,11 @@ fn every_declaration(
 
 /// The declared skills in `scope`: the fetched ones, and the ones still to be
 /// fetched.
-pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
+pub(super) fn skills(
+    config: &Config,
+    scope: SkillsScope,
+    copies: Copies,
+) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     let declarations = declarations(config, scope)?;
     // The names that come before any group's, and then those of the groups so
@@ -1322,7 +1331,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                 Some(_) => declaration.package_version(),
                 None => Some(LOCAL_VERSION.to_string()),
             };
-            match declaration.local_skill() {
+            match declaration.local_skill(copies) {
                 Ok(path) => skills.found.push(Skill {
                     name: declaration.name,
                     tool: declaration.decl.source,
@@ -1333,21 +1342,23 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     excluded: vec![],
                 }),
                 Err(problem) => {
-                    if problem.unknown {
-                        let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
-                        if first {
-                            outranked.remove(&declaration.name);
-                        }
-                        let name =
-                            (!declaration.is_package_group()).then(|| declaration.name.clone());
-                        let paths = declaration.package_paths().into_iter();
-                        skills.unknown.extend(paths.map(|path| UnknownSkills {
-                            path,
-                            name: name.clone(),
-                            dirs: dirs.clone(),
-                            outranked: outranked.clone(),
-                        }));
+                    let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
+                    if first {
+                        outranked.remove(&declaration.name);
                     }
+                    let name = (!declaration.is_package_group()).then(|| declaration.name.clone());
+                    let of_entry = match problem.unknown {
+                        true => &mut skills.unknown,
+                        false => &mut skills.unusable,
+                    };
+                    let paths = declaration.package_paths().into_iter();
+                    of_entry.extend(paths.map(|(path, copied)| UnknownSkills {
+                        path,
+                        copied,
+                        name: name.clone(),
+                        dirs: dirs.clone(),
+                        outranked: outranked.clone(),
+                    }));
                     skills.missing.push(MissingSkill {
                         name: declaration.name,
                         tool: declaration.decl.source,
@@ -1418,7 +1429,7 @@ impl DeclaredFetch {
             if declaration.is_remote() || declaration.package_members().is_some() {
                 continue;
             }
-            let why = match declaration.local_skill() {
+            let why = match declaration.local_skill(Copies::Make) {
                 Ok(dir) => {
                     usable.push(dir);
                     continue;
@@ -3706,14 +3717,18 @@ fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<()> {
         if exclude.is_excluded(&name) {
             continue;
         }
-        let dest = to.join(rel);
-        if let Some(parent) = dest.parent() {
-            file::create_dir_all(parent)?;
-        }
-        file::copy(entry.path(), &dest)?;
-        make_writable(&dest)?;
+        copy_file(entry.path(), &to.join(rel))?;
     }
     Ok(())
+}
+
+/// Copy one file of a skill, making its directory, so that it can be written.
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        file::create_dir_all(parent)?;
+    }
+    file::copy(from, to)?;
+    make_writable(to)
 }
 
 #[cfg(unix)]

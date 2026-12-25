@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+export MISE_LOCKFILE_MODE=generate
+# shellcheck source=e2e/cli/test_install_monorepo_lockfiles
+source "${TEST_ROOT}/cli/test_install_monorepo_lockfiles"
+
+echo "=== a named tool that only a task of one project needs ==="
+printf '[tasks.build]\ntools.kit = "1.0.0"\nrun = "kit"\n' >packages/b/mise.toml
+mkdir packages/c
+printf '[tasks.build]\ntools."one:other" = "prefix:9"\nrun = "other"\n' >packages/c/mise.toml
+reset
+assert_succeed "cd packages/b && mise install --include-task-tools kit"
+cp packages/b/mise.lock ../expected/packages/b/
+for args in kit "--verify kit"; do
+  remove_lockfiles
+  assert_succeed "mise install --monorepo $args"
+  assert_lockfiles packages/b
+  assert_succeed "test -e packages/a/mise.lock"
+  assert_fail "test -e packages/c/mise.lock"
+done
+# also when no project has it in [tools]
+cp packages/c/mise.toml packages/a/mise.toml
+for args in kit "--verify kit"; do
+  remove_lockfiles
+  assert_succeed "mise install --monorepo $args"
+  assert_lockfiles packages/b
+  assert_fail "test -e packages/a/mise.lock"
+done

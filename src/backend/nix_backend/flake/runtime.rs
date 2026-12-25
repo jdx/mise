@@ -66,17 +66,23 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
 }
 
 /// Planning options for the local builds of a project: `fetched` is what its
-/// evaluation fetched. What jdix cannot download itself, such as uncached npm,
-/// pnpm, Yarn 2+ and Composer dependencies, comes from the builder of the
-/// derivation, as in Nix. That builder has network access, so it can send its
-/// inputs anywhere. Only a trusted project may start one, which
-/// [super::evaluate_with_trees] ensures before it evaluates any flake.
+/// evaluation fetched, and `inputs` comes from [super::inputs::for_plan]. What
+/// jdix cannot download itself, such as uncached npm, pnpm, Yarn 2+ and
+/// Composer dependencies, comes from the builder of the derivation, as in Nix.
+/// That builder has network access, so it can send its inputs anywhere. Only a
+/// trusted project may start one, which [super::evaluate_with_trees] ensures
+/// before it evaluates any flake.
 pub(super) fn plan_options<'a>(
     fetched: &'a super::fetches::Fetches<'a>,
+    inputs: Option<&'a jdix_nix_build::FetchedSources>,
 ) -> jdix_nix_build::PlanOptions<'a> {
-    jdix_nix_build::PlanOptions::new()
+    let options = jdix_nix_build::PlanOptions::new()
         .with_fetches(fetched)
-        .with_fixed_builders()
+        .with_fixed_builders();
+    match inputs {
+        Some(inputs) => options.with_inputs(inputs),
+        None => options,
+    }
 }
 
 /// Say what a local plan downloads and builds before anything runs, so a
