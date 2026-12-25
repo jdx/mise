@@ -13,7 +13,7 @@ use crate::env_diff::EnvMap;
 use crate::errors::Error;
 use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::tool_request_set::{
-    configured_options_for_runtime_request, postinstall_tool_request,
+    RenderableTools, configured_options_for_runtime_request, postinstall_tool_request,
 };
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, Toolset, tool_from_env_var_name};
 use crate::{config, env};
@@ -62,6 +62,7 @@ pub struct ToolsetBuilder {
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
     daemons_config: Option<Arc<Config>>,
     left_out_daemons: BTreeSet<(PathBuf, String)>,
+    skip_unrenderable: bool,
 }
 
 impl ToolsetBuilder {
@@ -157,6 +158,12 @@ impl ToolsetBuilder {
 
     pub fn with_overridden_lockfile_warnings(mut self) -> Self {
         self.warn_overridden_lockfiles = true;
+        self
+    }
+
+    /// Leave out the tools whose entry in a config file does not render, instead of failing.
+    pub(crate) fn skipping_unrenderable(mut self) -> Self {
+        self.skip_unrenderable = true;
         self
     }
 
@@ -259,6 +266,7 @@ impl ToolsetBuilder {
         // highest priority first, so only the requests that take effect count
         let mut effective = EffectiveToolRequests::default();
         let mut per_file = Vec::with_capacity(config_files.len());
+        let mut renderable = self.skip_unrenderable.then(RenderableTools::default);
         for cf in config_files.values() {
             let is_global = config::is_global_config(cf.get_path());
             if ts.project_tools_only && is_global {
@@ -274,7 +282,10 @@ impl ToolsetBuilder {
                 effective.skip(cf.get_path());
                 continue;
             }
-            let mut cf_ts = cf.to_toolset()?;
+            let mut cf_ts = match &mut renderable {
+                Some(renderable) => renderable.requests_of(cf.as_ref()).into(),
+                None => cf.to_toolset()?,
+            };
             effective.add(cf.get_path(), &mut cf_ts.versions, |tvl| tvl.requests.len());
             per_file.push(cf_ts);
         }

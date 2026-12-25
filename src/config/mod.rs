@@ -505,7 +505,7 @@ impl Config {
             }
             // An earlier hook broke it, which must not fail the tool this hook is for.
             Err(err) => {
-                debug!("keeping the env resolved before the last hook: {err:#}");
+                debug!("keeping the env that resolved last: {err:#}");
                 if let Some(env) = self.env.get() {
                     let _ = config.env.set(env.clone());
                 }

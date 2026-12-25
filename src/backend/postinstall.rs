@@ -16,7 +16,7 @@ use crate::env;
 use crate::install_context::InstallContext;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, get_tera, render_str};
-use crate::toolset::{ResolveOptions, ToolVersion, Toolset, install_state};
+use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder, install_state};
 use eyre::{Result, eyre};
 use indexmap::IndexMap;
 
@@ -116,7 +116,12 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Ins
                 shared.config.clone()
             }
             _ => {
-                let config = view.for_hook().await?;
+                // From the config of the last hook, whose env stands if it no longer resolves.
+                let last = shared
+                    .as_ref()
+                    .filter(|shared| Arc::ptr_eq(&shared.view, view))
+                    .map_or(view, |shared| &shared.config);
+                let config = last.for_hook().await?;
                 *shared = Some(SharedHookProject {
                     generation,
                     view: view.clone(),
@@ -128,14 +133,14 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Ins
     };
     // Offline, as install dependencies resolve: a tool that is not installed has no path to
     // give the hook anyway.
-    let mut ts = Toolset::from(config.get_tool_request_set().await?.clone());
-    let offline = ResolveOptions {
-        offline: true,
-        ..Default::default()
-    };
-    if let Err(err) = ts.resolve_with_opts(&config, &offline).await {
-        debug!("postinstall: failed to resolve the tools of the hook's project: {err:#}");
-    }
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .skipping_unrenderable()
+        .build(&config)
+        .await?;
     Ok(InstallContext {
         config,
         ts: Arc::new(ts),

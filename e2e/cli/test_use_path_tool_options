@@ -135,19 +135,40 @@ sed -i '/^dummy = /a tiny = "{{ vars.missing }}"' "$PROJ"
 assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@9"
 assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
 
-# nor does an env that a hook before it broke
-echo project >../who
+# the version that global config has for that tool does not take its place, while
+# other global tools are there, unless only project tools are asked for
+cp "$MISE_CONFIG_DIR/config.toml" global.orig 2>/dev/null || touch global.orig
+cat >"$MISE_CONFIG_DIR/config.toml" <<TOML
+[tools]
+tiny = "1.0.0"
+"http:shared" = { version = "1", url = "$FILES/hi-1", bin = "shared" }
+TOML
+assert "mise -C / install"
+SEES="echo tiny={% if tools.tiny is defined %}yes{% else %}no{% endif %} shared={% if tools[\"http:shared\"] is defined %}yes{% else %}no{% endif %} dummy={{ tools.dummy.version }} >>$HOOK"
+cp "$PROJ" proj.orig
+assert "mise use --path $PROJ --postinstall '$SEES' http:hi@11"
+assert "tail -n1 $HOOK" "tiny=no shared=yes dummy=1.0.0"
+mv proj.orig "$PROJ"
+assert "__MISE_PROJECT_TOOLS_ONLY=1 mise use --path $PROJ --postinstall '$SEES' http:hi@12"
+assert "tail -n1 $HOOK" "tiny=no shared=no dummy=1.0.0"
+mv global.orig "$MISE_CONFIG_DIR/config.toml"
+
+# nor does an env that a hook before it broke: it gets what resolved last
+echo old >../who
 cat >"$PROJ" <<TOML
 [env]
 WHO = "{{ read_file(path='$PWD/../who') | trim }}"
 
 [tools]
-"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "rm $PWD/../who" }
-"http:ho" = { version = "3", url = "$FILES/hi-1", bin = "ho", depends = ["http:hi"], postinstall = "echo after=\$WHO >>$HOOK" }
+"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "echo new >$PWD/../who" }
+"http:ho" = { version = "3", url = "$FILES/hi-1", bin = "ho", depends = ["http:hi"], postinstall = "echo then=\$WHO >>$HOOK; rm $PWD/../who" }
+"http:hu" = { version = "3", url = "$FILES/hi-1", bin = "hu", depends = ["http:ho"], postinstall = "echo after=\$WHO >>$HOOK" }
 TOML
-assert "mise use --path $PROJ http:hi@10 http:ho@10"
+# (each also depends on the version of the one before that is being installed)
+assert "mise use --path $PROJ http:hi@10 http:ho@10 http:hu@10"
 assert_fail "test -e ../who"
-assert "tail -n1 $HOOK" "after=project"
+assert "tail -n2 $HOOK" "then=new
+after=new"
 mv mise.toml.orig mise.toml
 
 # the exec-env of an asdf plugin, which can derive values from the config's env,

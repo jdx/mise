@@ -19,7 +19,8 @@ use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
     ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource,
-    ToolVersion, ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
+    ToolVersion, ToolVersionOptions, ToolsetBuilder, apply_config_options_to_runtime_arg,
+    parse_toml_keeping_float_spelling,
 };
 use crate::ui::ctrlc;
 use crate::{config, env, exit, file};
@@ -358,9 +359,22 @@ impl Use {
             ts.take_options_from(&entries, hook_view);
             // Backends read the options that list a tool's versions from the config.
             let mut requests = config.get_tool_request_set().await?.clone();
-            for (ba, entries, source) in entries.into_tools() {
+            for (ba, declared, source) in entries.iter() {
+                // As in that project, a tool that depends on this one gets the version that
+                // the command line names, not the one it replaces.
+                let named = tool_args
+                    .iter()
+                    .filter(|arg| arg.ba == *ba)
+                    .filter_map(|arg| arg.tvr.clone())
+                    .map(|tvr| apply_config_options_to_runtime_arg(&entries, tvr))
+                    .collect::<Vec<_>>();
+                let (versions, source) = if named.is_empty() {
+                    (declared.clone(), source.clone())
+                } else {
+                    (named, ToolSource::Argument)
+                };
                 requests.sources.insert(ba.clone(), source);
-                requests.tools.insert(ba, entries);
+                requests.tools.insert(ba.clone(), versions);
             }
             config = config.with_tool_request_set(requests);
         }

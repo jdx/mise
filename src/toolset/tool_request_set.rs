@@ -154,6 +154,41 @@ impl FromIterator<(Arc<BackendArg>, Vec<ToolRequest>, ToolSource)> for ToolReque
 /// Configured candidates retained independently of the active runtime versions.
 pub(super) type RuntimeOptionCandidates = BTreeMap<Arc<BackendArg>, Vec<ToolRequest>>;
 
+/// Reads the tools of config files, the closest file first, without those whose entry does not
+/// render. Such a tool is left out altogether: a declaration further away is not what the
+/// project uses.
+#[derive(Debug, Default)]
+pub(super) struct RenderableTools {
+    left_out: BTreeSet<String>,
+}
+
+impl RenderableTools {
+    pub(super) fn requests_of(&mut self, cf: &dyn ConfigFile) -> ToolRequestSet {
+        let mut broken = vec![];
+        let mut trs = cf.to_tool_request_set().unwrap_or_else(|_| {
+            let mut trs = ToolRequestSet::default();
+            for short in cf.declared_tool_names() {
+                match cf.to_tool_request_set_of(std::slice::from_ref(&short)) {
+                    Ok(tool) => trs = merge(trs, tool),
+                    Err(err) => {
+                        debug!(
+                            "leaving out {short} of {}: {err:#}",
+                            display_path(cf.get_path())
+                        );
+                        broken.push(short);
+                    }
+                }
+            }
+            trs
+        });
+        trs.tools.retain(|ba, _| !self.left_out.contains(&ba.short));
+        trs.sources
+            .retain(|ba, _| !self.left_out.contains(&ba.short));
+        self.left_out.extend(broken);
+        trs
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ToolRequestSetBuilder {
     /// cli tool args
@@ -229,25 +264,6 @@ impl ToolRequestSetBuilder {
     pub(crate) fn skipping_unrenderable(mut self) -> Self {
         self.skip_unrenderable = true;
         self
-    }
-
-    fn config_file_requests(&self, cf: &dyn ConfigFile) -> eyre::Result<ToolRequestSet> {
-        match cf.to_tool_request_set() {
-            Err(err) if self.skip_unrenderable => {
-                debug!(
-                    "leaving out tools of {}: {err:#}",
-                    display_path(cf.get_path())
-                );
-                let mut trs = ToolRequestSet::default();
-                for short in cf.declared_tool_names() {
-                    if let Ok(tool) = cf.to_tool_request_set_of(&[short]) {
-                        trs = merge(trs, tool);
-                    }
-                }
-                Ok(trs)
-            }
-            requests => requests,
-        }
     }
 
     pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
@@ -327,12 +343,16 @@ impl ToolRequestSetBuilder {
         // highest priority first, so only the requests that take effect count
         let mut effective = EffectiveToolRequests::default();
         let mut per_file = Vec::with_capacity(config_files.len());
+        let mut renderable = self.skip_unrenderable.then(RenderableTools::default);
         for cf in config_files.values() {
             if effective.is_full() {
                 effective.skip(cf.get_path());
                 continue;
             }
-            let mut cf_trs = self.config_file_requests(cf.as_ref())?;
+            let mut cf_trs = match &mut renderable {
+                Some(renderable) => renderable.requests_of(cf.as_ref()),
+                None => cf.to_tool_request_set()?,
+            };
             effective.add(cf.get_path(), &mut cf_trs.tools, Vec::len);
             cf_trs.sources.retain(|ba, _| cf_trs.tools.contains_key(ba));
             per_file.push(cf_trs);
