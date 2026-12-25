@@ -133,7 +133,7 @@ before the first change.
 `mise bootstrap` then runs these steps in order. The part name in the second
 column works with `--only` and `--skip`, and a part's hooks run only when the
 part runs. The older names in parentheses still work but print a deprecation
-warning. They will be removed in mise 2027.10.4.
+warning. They are scheduled for removal in mise 2027.10.4.
 
 | Step | Part (`--only`, `--skip`)          | Applies                                                                                                                                                                                         | Hooks                           |
 | ---- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
@@ -145,7 +145,7 @@ warning. They will be removed in mise 2027.10.4.
 | 6    | `files`                            | The remaining [`[bootstrap.files]` and `[bootstrap.directories]`](/bootstrap/files.html)                                                                                                        |                                 |
 | 7    | `ssh`                              | [`[bootstrap.ssh]`](/bootstrap/ssh.html) authorized keys and `~/.ssh/config` Host entries                                                                                                       |                                 |
 | 8    | `services`                         | [`[bootstrap.services]`](/bootstrap/services.html), except user services with `requires_tools = true`                                                                                           |                                 |
-| 9    | `firewall`                         | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                                                                                                                                        |                                 |
+| 9    | `firewall`                         | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html) and [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos)                                                                     |                                 |
 | 10   | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                                                                                                                                                |                                 |
 | 11   | `repos`                            | [`[bootstrap.repos]`](/bootstrap/repos.html)                                                                                                                                                    | `pre-repos`, `post-repos`       |
 | 12   | `dotfiles`                         | [`[dotfiles]`](/dotfiles.html)                                                                                                                                                                  | `pre-dotfiles`, `post-dotfiles` |
@@ -360,13 +360,15 @@ The record holds the mise version, the time, the user who applied it, the
 selected config environments, a hash of the config files as they are at the
 end of the run (including any the dotfiles step wrote), the parts
 named by `--only` or `--skip`, and resource counts per kind (changed,
-unchanged, and unknown) from the plan taken just before the run. Taking that
-plan renders templates, so a run has no counts when it skips `files`, when a
-config file calls `exec()`, or when a `[bootstrap.files]` entry is a template:
-a command a template runs must not run a second time.
-A remote run adds the source's Git commit, whether a local checkout was dirty,
-and the `user@host` that started it. It never holds secrets or file contents. A dry
-run, a failed run, or a run where a confirmation was declined writes nothing.
+unchanged, and unknown) from the plan taken right before the run. A remote run
+adds the source's Git commit, whether a local checkout was dirty, and the
+`user@host` that started it.
+
+Taking that plan renders templates, so a run has no resource counts when it
+skips `files`, when a config file calls `exec()`, or when a `[bootstrap.files]`
+entry is a template: a command a template runs must not run a second time. The
+record never holds secrets or file contents. A dry run, a failed run, or a run
+where a confirmation was declined writes nothing.
 
 mise writes it to a root-owned file when it can do so without a password
 prompt, that is when it runs as root or `sudo -n` works (for example right
@@ -465,12 +467,14 @@ Each command runs with the shell from
 as inline tasks do. A failing hook stops the run, and a dry run prints each
 command instead of running it. A dry run never calls `exec()`, so it prints a
 hook whose template calls `exec()`, or reads a var computed with it, as written,
-with a note that gives the render error. Hooks run in mise's own environment, not
-a task environment, so a command that needs tools from `[tools]` should go through
-`mise exec --`, as above, or move to the [`bootstrap` task](#the-bootstrap-task).
-For the same reason, `[env]` values are not set in a hook. A `mise` that a hook
-starts does use the environments selected with `-E` or `MISE_ENV`, and
-`MISE_ENV` in the hook lists the active ones.
+along with the render error.
+
+Hooks run in mise's own environment, not a task environment, so a command that
+needs tools from `[tools]` should go through `mise exec --`, as above, or move
+to the [`bootstrap` task](#the-bootstrap-task). For the same reason, `[env]`
+values are not set in a hook. A `mise` that a hook starts does use the
+environments selected with `-E` or `MISE_ENV`, and `MISE_ENV` in the hook lists
+the active ones.
 
 Hook commands are [Tera templates](/templates.html) rendered with the declaring
 config's context, such as <code v-pre>{{ config_root }}</code>,
@@ -509,11 +513,12 @@ A project file with only `[tasks]` loads without trust, and its tasks can
 replace yours by name. mise therefore runs the `bootstrap` task only when it and
 every task it reaches (its `depends`, and tasks its `run` entries name) come
 from the global config or a trusted project. Other project tasks do not matter.
+
 A task file is judged by where mise found it: a project file that is a symlink
-into `~/.config/mise/tasks` is a task of that project, not a global one.
-Otherwise the run stops at this step with an error that names the untrusted
-file. Trust the project, run `mise bootstrap` from another directory, or pass
-`--skip task`.
+into `~/.config/mise/tasks` is a task of that project, not a global one. If the
+task or a dependency is untrusted, the run stops at this step with an error that
+names the untrusted file. Trust the project, run `mise bootstrap` from another
+directory, or pass `--skip task`.
 
 ## Templates
 
@@ -542,6 +547,7 @@ config's root: the project directory, or `MISE_GLOBAL_CONFIG_ROOT` (default
 `$HOME`) for the global config. In `[bootstrap.files]` content templates it is
 the directory that contains the declaring file; see
 [render content as a template](/bootstrap/files.html#render-content-as-a-template).
+
 A managed file's content template also gets <code v-pre>{{ target }}</code>.
 Every bootstrap template gets <code v-pre>{{ bootstrap.host }}</code>, the
 machine being set up, with the inventory values and `vars` of a
