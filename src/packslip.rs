@@ -376,21 +376,28 @@ pub(crate) async fn fetch_files(
     let fetched = fetch_files_inner(tv, statement, signed, artifact, pr, false).await?;
     let install_path = tv.install_path();
     note_unavailable_skills(&install_path, &fetched.unavailable_skills)?;
+    // Kept until every skill it lists files for is there, whatever a retry came
+    // to: one without it would take the skill unchecked.
     let kept = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
     match signed {
-        Some(signed) if !fetched.unavailable_skills.is_empty() => file::write(kept, signed)?,
+        Some(signed) if fetched.listed_skill_missing => {
+            if Settings::get().skills.fetch && !kept.exists() {
+                file::create_dir_all(install_path.join(RESOURCES_DIR))?;
+                file::write(kept, signed)?;
+            }
+        }
         _ if kept.exists() => file::remove_file(kept)?,
         _ => {}
     }
     mark_fallback(&tv.install_path(), fetched.from_first_sources)
 }
 
-/// The payload of the packslip, kept in [`RESOURCES_DIR`] while a skill is
-/// still to be fetched after an outage: the install's own statement does not
-/// hold the digests that skill must match.
+/// The payload of the packslip, kept in [`RESOURCES_DIR`] while a skill whose
+/// files it lists is still to be fetched, as after an outage: the install's own
+/// statement does not hold the digests that skill must match.
 const SIGNED_PAYLOAD_FILE: &str = "signed-statement.json";
 
-/// The payload an install with an unavailable skill kept, for [`fetch_files`].
+/// The payload an install with a missing skill kept, for [`fetch_files`].
 pub(crate) fn kept_payload(install_path: &Path) -> Result<Option<Vec<u8>>> {
     let path = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
     match std::fs::read(&path) {
@@ -441,6 +448,8 @@ struct Fetched {
     /// Skills still missing only because their sources could not be reached:
     /// each source that was tried failed that way, so a later try can succeed.
     unavailable_skills: std::collections::BTreeSet<String>,
+    /// A skill whose files the packslip lists came from no source.
+    listed_skill_missing: bool,
 }
 
 /// One try at a skill's source.
@@ -614,9 +623,15 @@ async fn fetch_files_inner(
                 };
                 let dest = base.join("repo").join(rel);
                 // A finished skill holds SKILL.md; a bare directory may be
-                // no more than a parent that fetching a file created.
+                // no more than a parent that fetching a file created. One whose
+                // files the packslip lists is held to them here too, since a
+                // resource of its own can be a file in this directory.
+                let listed = signed_files.of(statement, resource);
                 if dest.join("SKILL.md").is_file() {
-                    continue;
+                    if listed.is_none_or(|files| check_skill_files(&dest, files).is_ok()) {
+                        continue;
+                    }
+                    file::remove_all(&dest)?;
                 }
                 let Some(repo) = github_repo(statement) else {
                     warn!(
@@ -632,7 +647,7 @@ async fn fetch_files_inner(
                         let built =
                             fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
                                 .await
-                                .and_then(|()| match signed_files.of(statement, resource) {
+                                .and_then(|()| match listed {
                                     Some(files) => check_skill_files(&staging, files),
                                     None => Ok(()),
                                 });
@@ -757,6 +772,16 @@ async fn fetch_files_inner(
     Ok(Fetched {
         from_first_sources,
         unavailable_skills: unavailable_skills(&resources, &failed, run_exec, &tv.install_path()),
+        listed_skill_missing: resources
+            .iter()
+            .filter(|r| signed_files.of(statement, r).is_some())
+            .any(|listed| {
+                !resources.iter().any(|r| {
+                    r.kind == "skill"
+                        && skill_name(r) == skill_name(listed)
+                        && resource_dir(&tv.install_path(), r).is_some()
+                })
+            }),
     })
 }
 
@@ -2996,18 +3021,21 @@ mod tests {
             }
             serde_json::to_vec(&payload).unwrap()
         };
-        let install = async |signed: &[u8]| {
-            let root = tempfile::tempdir().unwrap();
+        let install_at = async |root: &Path, signed: &[u8]| {
             let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
-            tv.install_path = Some(root.path().to_path_buf());
-            let fetched = fetch_files(
+            tv.install_path = Some(root.to_path_buf());
+            fetch_files(
                 &tv,
                 &statement,
                 Some(signed),
                 None,
                 &crate::ui::progress_report::QuietReport::new(),
             )
-            .await;
+            .await
+        };
+        let install = async |signed: &[u8]| {
+            let root = tempfile::tempdir().unwrap();
+            let fetched = install_at(root.path(), signed).await;
             let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
             (root, skill, fetched)
         };
@@ -3026,11 +3054,24 @@ mod tests {
         assert!(err.contains("refs/notes.md: sha256 is"), "{err}");
         assert!(!skill.exists());
 
-        // One the repository does not have leaves the skill missing.
+        // One the repository does not have leaves the skill missing, and the
+        // list stays through a retry that comes to the same.
         let more = signed(&[("SKILL.md", "skill"), ("gone.md", "")]);
-        let (_root, skill, fetched) = install(&more).await;
+        let (root, skill, fetched) = install(&more).await;
         fetched.unwrap();
         assert!(!skill.exists());
+        install_at(root.path(), &more).await.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(more));
+        // Nor does a file that is there already pass for a checked one.
+        file::create_dir_all(&skill).unwrap();
+        file::write(skill.join("SKILL.md"), "not the skill").unwrap();
+        // Once the skill is there, the list is no longer kept.
+        install_at(root.path(), &listed).await.unwrap();
+        assert_eq!(
+            file::read_to_string(skill.join("SKILL.md")).unwrap(),
+            "skill"
+        );
+        assert_eq!(kept_payload(root.path()).unwrap(), None);
 
         // A packslip without the list is taken as before.
         let (_root, skill, fetched) = install(&signed(&[])).await;
