@@ -910,9 +910,11 @@ When a `symlink-each` or `copy` directory entry removes its files, empty
 subdirectories under its target that mise created go too, while directories you
 made stay. For a target deployed by an older mise, directory tracking begins on
 the first `mise dot apply` that applies an entry at that target (even with
-nothing to change): until then, any directory a removal empties goes, and once
-tracked, any directory that already held something mise deployed counts as
-mise's (see [Groups](/dotfiles/groups.html) for group directory cleanup).
+nothing to change): until then, any directory a removal empties goes; once
+tracked, directories already holding `symlink-each` links or group-recorded
+files count as mise's, whereas pre-existing directories of an ordinary `copy`
+directory entry outside a group stay unowned and are left behind on unapply (see
+[Groups](/dotfiles/groups.html) for group directory cleanup).
 
 When a `symlink`, `copy`, `template`, or inline `content` target is removed,
 the parent directories that mise created for it go too, once they are empty.
