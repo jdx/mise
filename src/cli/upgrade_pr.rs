@@ -2231,6 +2231,13 @@ fn pr_body(
     );
     // What the lists share: the end and the headings always fit.
     let room = BODY_LIMIT.saturating_sub(end.len() + HEADINGS_LEN);
+    // The two tables share half of it, so neither takes the other's place.
+    let table = room
+        / if tools.is_empty() || changes.is_empty() {
+            2
+        } else {
+            4
+        };
     let mut body = String::new();
     if !tools.is_empty() {
         body.push_str("| Tool | From | To | Release notes |\n| --- | --- | --- | --- |\n");
@@ -2252,7 +2259,7 @@ fn pr_body(
                 notes
             )
         });
-        push_rows(&mut body, &rows.collect_vec(), room / 2);
+        push_rows(&mut body, &rows.collect_vec(), table);
     }
     if !changes.is_empty() {
         if !tools.is_empty() {
@@ -2262,7 +2269,8 @@ fn pr_body(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
         let rows = dependency_rows(changes, lock_changes, lockfiles);
-        push_rows(&mut body, &rows, room / 2);
+        let limit = body.len() + table;
+        push_rows(&mut body, &rows, limit);
     }
     // The lockfile section goes here, sized to what the rest leaves over.
     let lock_at = body.len();
@@ -4527,6 +4535,25 @@ mod tests {
             body.contains(&format!("\nAnd {} more.\n", 150 - listed)),
             "{body}"
         );
+    }
+
+    #[test]
+    fn a_long_tool_table_leaves_room_for_the_dependencies() {
+        let tools = (0..3000).map(|i| change(&format!("tool-{i}"), &["1.0.0"], &["2.0.0"]));
+        let changes = (0..3000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let body = pr_body(
+            &tools.collect_vec(),
+            &changes.collect_vec(),
+            (&[], &BTreeSet::new()),
+            &[],
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.contains("| tool-0 |"), "{body}");
+        assert!(body.contains("package-0"), "{body}");
+        assert!(body.contains("- `Cargo.lock`"), "{body}");
+        assert!(body.len() <= BODY_LIMIT);
     }
 
     #[test]

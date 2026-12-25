@@ -20,6 +20,8 @@ use aube_registry::NetworkMode;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use eyre::Result;
+use itertools::Itertools;
+use url::Url;
 
 use crate::backend::VersionInfo;
 use crate::backend::npm::is_semver_prerelease;
@@ -218,19 +220,43 @@ async fn visible_names(registry: &'static str, names: BTreeSet<String>) -> BTree
     let unknown = unknown.into_iter().map(|(_, name)| name).collect();
     let asked = crate::parallel::parallel(unknown, move |name: String| async move {
         let url = format!("{registry}/{}", name.replace('/', "%2f"));
+        // A mirror can show what the public registry does not.
+        let asked = Url::parse(&url)?;
+        let mut replaced = asked.clone();
+        crate::http::apply_url_replacements(&mut replaced);
+        if replaced != asked {
+            debug!("not looking up advisories for {name}: url_replacements sends it to a mirror");
+            return Ok((Some(false), name));
+        }
         let answer = crate::http::HTTP
             .head_without_netrc_or_host_auth(url, &Default::default(), 1)
             .await;
-        // One that could not be looked up may be private.
-        if let Err(err) = &answer {
-            debug!("not looking up advisories for {name}, which may be private: {err:#}");
-        }
-        Ok((Some(answer.is_ok()), name))
+        let is_visible = match answer {
+            Ok(_) => Some(true),
+            Err(err) if matches!(crate::http::error_code(&err), Some(401 | 403 | 404)) => {
+                debug!("not looking up advisories for {name}, which is private: {err:#}");
+                Some(false)
+            }
+            // It may be private. A later lookup asks again.
+            Err(err) => {
+                debug!("could not check whether {name} is public: {err:#}");
+                None
+            }
+        };
+        Ok((is_visible, name))
     });
     let asked = asked.await.unwrap_or_default();
+    let unsure = asked.iter().filter(|(answer, _)| answer.is_none());
+    let unsure = unsure.map(|(_, name)| name.as_str()).collect_vec();
+    if !unsure.is_empty() {
+        warn!(
+            "could not check whether these packages are public, so their advisories are not looked up: {}",
+            unsure.join(", ")
+        );
+    }
     let mut seen = SEEN.lock().unwrap();
     for (answer, name) in known.into_iter().chain(asked) {
-        let is_visible = answer.unwrap_or(false);
+        let Some(is_visible) = answer else { continue };
         seen.insert(name.clone(), is_visible);
         if is_visible {
             visible.insert(name);
@@ -436,6 +462,25 @@ mod tests {
         }
         public.assert_async().await;
         private.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_visibility_lookup_is_asked_again() {
+        let mut server = mockito::Server::new_async().await;
+        let registry: &'static str = Box::leak(server.url().into_boxed_str());
+        let names = || ["@flaky/package".to_string()].into();
+        let failing = server
+            .mock("HEAD", "/@flaky%2fpackage")
+            .with_status(501)
+            .create_async()
+            .await;
+        assert!(visible_names(registry, names()).await.is_empty());
+        failing.remove_async().await;
+        server
+            .mock("HEAD", "/@flaky%2fpackage")
+            .create_async()
+            .await;
+        assert_eq!(visible_names(registry, names()).await, names());
     }
 
     #[test]

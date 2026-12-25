@@ -323,7 +323,7 @@ impl ProjectLock {
             let versions = versions.iter().join(" || ");
             format!("{name}@{versions}")
         });
-        let own = Some(own.to_string()).filter(|own| !matches!(own.as_str(), "" | "undefined"));
+        let own = Some(own.to_string()).filter(|own| !matches!(own.trim(), "" | "undefined"));
         own.into_iter().chain(fixes).join(",")
     }
 

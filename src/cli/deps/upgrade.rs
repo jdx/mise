@@ -728,7 +728,6 @@ fn own_age_exceptions(env: &BTreeMap<String, String>, remove: &BTreeSet<String>)
         env.get(key)
             .cloned()
             .or_else(|| std::env::var(key).ok().filter(|_| !remove.contains(key)))
-            .filter(|set| !set.trim().is_empty())
     })
 }
 
@@ -1328,10 +1327,7 @@ mod tests {
             own(&[(AGE_EXCEPTIONS, "aube"), lower, upper]).as_deref(),
             Some("aube")
         );
-        // An empty one sets nothing.
-        assert_eq!(
-            own(&[(AGE_EXCEPTIONS, " "), lower]).as_deref(),
-            Some("lower")
-        );
+        // An empty one means no exceptions, also to aube.
+        assert_eq!(own(&[(AGE_EXCEPTIONS, ""), lower]).as_deref(), Some(""));
     }
 }
