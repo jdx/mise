@@ -317,7 +317,9 @@ impl PackagePluginManager {
         let ctx = PackageActionContext {
             packages: Self::requests(pkgs),
             dry_run: opts.dry_run,
-            update: opts.update,
+            // `upgrade` promises fresh metadata and has no `--update` flag: built-in
+            // managers refresh on their own, and a plugin only learns it from `ctx`
+            update: opts.update || upgrade,
         };
         if upgrade
             && self
