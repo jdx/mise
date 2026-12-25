@@ -847,6 +847,7 @@ impl PlannedAdd {
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
             origin: crate::system::resources::ResourceOrigin {
                 config: config_path.to_path_buf(),
                 config_root: crate::config::config_file::config_root::config_root(config_path),

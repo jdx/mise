@@ -19,7 +19,7 @@ Files a dotfile group deployed that no active entry deploys now are listed as `o
 Template entries are rendered to compare their output, so trusted template functions may run. `--json` prints `files`, `edits`, and `history`, with each entry's origin and a state of `applied`, `missing`, `differs`, `source_missing`, or `tracked`. Orphaned files appear in a separate `orphaned` array with the state `orphaned`, or `orphaned_changed` when the file was modified after it was deployed. See <https://mise.jdx.dev/dotfiles/reference.html#status-states> for every state.
 
 ## Arguments
-- **`[TARGET]…`** — Only show these targets
+- **`[TARGET]…`** — Only show these targets, or the files a group or directory entry deploys at or below a path
 
 ## Flags
 - **`--truncate`** — Truncate long terminal output to fit the available width
@@ -51,6 +51,12 @@ Show one target
 
 ```
 mise dot status ~/.zshrc
+```
+
+Show one directory, such as part of a group
+
+```
+mise dot status ~/.config/app
 ```
 
 Print the state as JSON

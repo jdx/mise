@@ -4,17 +4,56 @@
 use super::super::roots;
 use super::{LocalFlake, ResolvedInstallable, dirs};
 use eyre::{Result, ensure};
-use jdix_nix_build::activation::ActivationCache;
+use jdix_nix_build::activation::{ActivationCache, Lookup};
 use jdix_nix_build::{Installable, TracedResolution};
+use jdix_store::source::SourceReads;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
-/// What the saved result means. Change it when the grants below do.
-const SALT: &str = "mise flake evaluation 1";
+/// What the saved result means. Change it when the grants below or [Reads] do.
+const SALT: &str = "mise flake evaluation 2";
+
+/// What an evaluation read from the source, as paths relative to its root,
+/// where the root itself is empty. Saved with the evaluation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Reads {
+    /// Paths whose type or contents it looked at.
+    pub(super) entries: BTreeSet<String>,
+    /// Directories it listed.
+    pub(super) listings: BTreeSet<String>,
+    /// Whether the result also depends on more: whole directories, the Git
+    /// revision or the hash of the source.
+    pub(super) more: bool,
+}
+
+impl Reads {
+    pub(super) fn new(reads: &SourceReads) -> Self {
+        let mut more = reads.identity || reads.metadata || !reads.subtrees.is_empty();
+        let mut paths = |paths: &BTreeSet<Vec<u8>>| -> BTreeSet<String> {
+            paths
+                .iter()
+                .filter_map(|path| {
+                    let path = std::str::from_utf8(path).ok().map(str::to_string);
+                    more |= path.is_none();
+                    path
+                })
+                .collect()
+        };
+        let (entries, listings) = (paths(&reads.entries), paths(&reads.listings));
+        Self {
+            entries,
+            listings,
+            more,
+        }
+    }
+}
 
 /// Return the saved evaluation of `selection`, or call `evaluate` and save
-/// its result. `evaluate` is the only step that reads the locked inputs.
-/// Generated imports and sources that the evaluated code fetches are never
-/// saved. `downloads` is the one grant evaluation gets besides trust.
+/// its result, with what the evaluation read. `evaluate` is the only step that
+/// reads the locked inputs. Generated imports and sources that the evaluated
+/// code fetches are never saved. `downloads` is the one grant evaluation gets
+/// besides trust.
 ///
 /// The cache only saves time: if it cannot be used, evaluate.
 pub(super) fn resolve(
@@ -23,24 +62,37 @@ pub(super) fn resolve(
     (system, selection): (&str, Installable<'_>),
     downloads: bool,
     evaluate: impl FnOnce() -> Result<TracedResolution>,
-) -> Result<ResolvedInstallable> {
+) -> Result<(ResolvedInstallable, Reads)> {
     let dir = dirs::CACHE.join("nix-evaluations");
     let cache = match open(project, &dir) {
         Ok(cache) => cache,
         Err(err) => {
             debug!("not saving flake evaluations in {}: {err:#}", dir.display());
-            return Ok(evaluate()?.into_resolved());
+            let traced = evaluate()?;
+            let reads = Reads::new(traced.reads());
+            return Ok((traced.into_resolved(), reads));
         }
     };
     let salt = format!("{SALT} downloads={downloads}");
     let key = snapshot.activation_key(project, system, selection, salt.as_bytes());
-    let found = cache.resolve(&key, snapshot, evaluate)?;
+    let miss = match cache.lookup_snapshot(&key, snapshot) {
+        Lookup::Hit(hit) => match (hit.resolved(), serde_json::from_slice(hit.payload())) {
+            (Ok(resolved), Ok(reads)) => {
+                debug!("flake evaluation of {}: saved", project.display());
+                return Ok((resolved, reads));
+            }
+            _ => "unreadable".to_string(),
+        },
+        Lookup::Miss(miss) => format!("{miss:?}"),
+    };
+    let traced = evaluate()?;
+    let reads = Reads::new(traced.reads());
+    let stored = cache.store(&key, snapshot, &traced, &serde_json::to_vec(&reads)?);
     debug!(
-        "flake evaluation of {}: {:?}",
-        project.display(),
-        found.reuse
+        "flake evaluation of {}: fresh ({miss}), stored: {stored:?}",
+        project.display()
     );
-    Ok(found.resolved)
+    Ok((traced.into_resolved(), reads))
 }
 
 fn open(project: &Path, dir: &Path) -> Result<ActivationCache> {

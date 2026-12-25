@@ -47,26 +47,20 @@ fn select_requests(
 )> {
     let all_files = crate::system::files::files_from_config(config)?;
     crate::system::files::validate_composed_file_footprints(&all_files)?;
-    let files = all_files
-        .iter()
-        .filter(|req| crate::system::files::matches_target(&req.target, &req.target_raw, targets))
-        .cloned()
-        .collect::<Vec<_>>();
     let all_edits = crate::system::edits::edits_from_config(config)?;
-    let edits = all_edits
-        .iter()
-        .filter(|req| crate::system::edits::matches_target(req, targets))
-        .cloned()
-        .collect::<Vec<_>>();
-    if files.is_empty()
-        && edits.is_empty()
-        && strict
-        && !targets.is_empty()
-        && (!all_files.is_empty() || !all_edits.is_empty())
+    let selected = crate::system::target_filter::select(&all_files, &all_edits, targets)?;
+    if strict && !selected.unmatched.is_empty() && (!all_files.is_empty() || !all_edits.is_empty())
     {
-        eyre::bail!("no dotfiles matched target filter: {}", targets.join(", "));
+        return Err(crate::system::target_filter::no_match(
+            &all_files,
+            &selected.unmatched,
+        ));
     }
-    Ok((files, edits))
+    if let Some(err) = crate::system::target_filter::missing_source(&all_files, &selected.unmatched)
+    {
+        return Err(err);
+    }
+    Ok((selected.files, selected.edits))
 }
 
 /// Deploy, track, and sync dotfiles

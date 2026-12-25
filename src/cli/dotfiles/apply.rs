@@ -37,6 +37,10 @@ use crate::system;
     example("mise dot apply", help = "Deploy every entry that is out of date"),
     example("mise dot apply --dry-run", help = "Print what would change"),
     example(
+        "mise dot apply ~/.config/app",
+        help = "Apply only what deploys into one directory, such as part of a group"
+    ),
+    example(
         "mise dot apply --prune",
         help = "Also remove files left by dotfile groups"
     ),
@@ -46,7 +50,7 @@ use crate::system;
     )
 )]
 pub(crate) struct DotfilesApply {
-    /// Only apply these targets
+    /// Only apply these targets, or the files a group or directory entry deploys at or below a path
     #[usage(value_name = "TARGET")]
     targets: Vec<String>,
 

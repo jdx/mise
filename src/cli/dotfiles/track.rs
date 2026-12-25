@@ -1572,6 +1572,7 @@ mod declaration_tests {
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
         };
         // this file wrote both fields: they stay written at their values
         let previous = ["mode", "autosave", "encrypt"].map(String::from);

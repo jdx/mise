@@ -815,11 +815,14 @@ impl TaskExecutor {
                     // its recorded source state.
                     let mut dependency_keys = dependency_state.cache_keys.clone();
                     dependency_keys.extend(unkeyed_inputs.iter().flatten().cloned());
+                    let host_flake =
+                        Box::pin(self.context_builder.has_host_shell(config, task)).await?;
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
                             config,
                             toolset: &ts,
+                            host_flake,
                             resolved_env: &env,
                             declared_env: &task_env,
                             dependency_keys: &dependency_keys,

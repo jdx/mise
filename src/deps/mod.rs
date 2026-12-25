@@ -393,6 +393,19 @@ pub(crate) fn source_fingerprint<'a>(
     hash_to_str(&stamps)
 }
 
+/// A digest of the [`FileStamp`]s of `paths` themselves. A path that appears or
+/// disappears changes it, and so does an entry added to a directory.
+pub(crate) fn stamp_fingerprint<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> String {
+    let stamps: Vec<(&PathBuf, Option<FileStamp>)> = paths
+        .into_iter()
+        .map(|path| {
+            let stamp = path.metadata().ok().map(|m| FileStamp::new(path, &m));
+            (path, stamp)
+        })
+        .collect();
+    hash_to_str(&stamps)
+}
+
 /// What the file system says about a source file without reading it: its size
 /// and mtime, and its identity, the inode and ctime on unix or the volume and
 /// file index on Windows. Like `fs::metadata`, all of it follows a symlink to

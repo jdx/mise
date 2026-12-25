@@ -880,6 +880,20 @@ pub(crate) struct FileTomlTable {
 }
 
 impl FileRequest {
+    /// Whether a target path is one this request acts on: any, unless the
+    /// request was narrowed to some paths of its tree.
+    pub(crate) fn selects(&self, target: &Path) -> bool {
+        self.only.is_empty() || self.only.iter().any(|path| target.starts_with(path))
+    }
+
+    /// The request as declared, for the whole tree.
+    fn whole(&self) -> Self {
+        Self {
+            only: vec![],
+            ..self.clone()
+        }
+    }
+
     /// Takes from `later`, a repeat of this declaration from a later layer
     /// or file, only what it wrote explicitly (`enabled`, the policies, the
     /// variants); what it left unsaid stays inherited.
@@ -996,6 +1010,10 @@ pub struct FileRequest {
     /// `mise bootstrap` applies the entry after it installs `[tools]`, with
     /// every entry that depends on it (see [`split_by_tools`])
     pub requires_tools: bool,
+    /// directory-walking modes only: the paths beneath `target` a command was
+    /// narrowed to (see [`crate::target_filter`]). Empty means the whole tree;
+    /// configuration never sets it
+    pub only: Vec<PathBuf>,
 }
 
 const SYMLINK_EACH_STATE_VERSION: u8 = 1;
@@ -1016,6 +1034,11 @@ struct SymlinkEachState {
     /// links stay until pruned, so reconciliation leaves them alone
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// directory links an apply set out to replace with directories of links
+    /// and did not finish: until one does, applying a path beneath one takes
+    /// in all of it, as it would have while the link was there
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacing: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -2483,6 +2506,7 @@ fn merge_file_entry(
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
         };
         // a later file of the same directory (`config.local.toml` after
         // `config.toml`) repeating a track declaration overrides only what
@@ -2634,6 +2658,7 @@ fn merge_file_entry(
                 group: group.clone(),
                 depends: depends.clone(),
                 requires_tools,
+                only: vec![],
             },
         );
         return;
@@ -2795,6 +2820,7 @@ fn merge_file_entry(
                 group: group.clone(),
                 depends: depends.clone(),
                 requires_tools,
+                only: vec![],
             },
         );
         return;
@@ -2831,6 +2857,7 @@ fn merge_file_entry(
                 group: group.clone(),
                 depends: depends.clone(),
                 requires_tools,
+                only: vec![],
             },
         );
         return;
@@ -2860,6 +2887,7 @@ fn merge_file_entry(
                 group: group.clone(),
                 depends: depends.clone(),
                 requires_tools,
+                only: vec![],
             },
         );
         return;
@@ -2934,6 +2962,7 @@ fn merge_file_entry(
         group,
         depends,
         requires_tools,
+        only: vec![],
     }) {
         // after expansion, so each match maps on its own
         let mapped = if main_checkout == Some(true) {
@@ -3181,6 +3210,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             group,
             depends,
             requires_tools,
+            only: vec![],
         }];
     }
 
@@ -3243,6 +3273,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             relative,
             depends,
             requires_tools,
+            only: vec![],
             group,
         }];
     }
@@ -3289,6 +3320,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
                 group: group.clone(),
                 depends: depends.clone(),
                 requires_tools,
+                only: vec![],
             })
         })
         .collect()
@@ -3764,7 +3796,7 @@ fn points_at_same_file(target: &Path, source: &Path) -> bool {
 /// place in the tree, which apply replaces with a real directory of links
 /// (as Stow unfolds). Writing a link through one would replace the source
 /// file it reaches with a link to itself.
-fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, bool)>> {
+pub(crate) fn folded_source_links(req: &FileRequest) -> Result<Vec<(PathBuf, bool)>> {
     let Ok(source_root) = dunce::canonicalize(&req.source) else {
         return Ok(vec![]);
     };
@@ -3978,7 +4010,7 @@ pub(crate) fn render_template(
         .render_dotfile(config, &raw, &req.base, &req.origin.config)
         .map_err(|err| {
             eyre::eyre!(
-                "[dotfiles].\"{}\": failed to render template {}: {err}",
+                "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                 req.target_raw,
                 req.source.display_user()
             )
@@ -3992,7 +4024,7 @@ pub fn render_template_for_oci(config: &Config, req: &FileRequest) -> Result<Str
         SecretValues::render_dotfile_for_oci(config, &raw, &req.base, &req.origin.config).map_err(
             |err| {
                 eyre::eyre!(
-                    "[dotfiles].\"{}\": failed to render template {}: {err}",
+                    "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                     req.target_raw,
                     req.source.display_user()
                 )
@@ -4189,6 +4221,9 @@ fn respell_symlink_each_state(mut state: SymlinkEachState, req: &FileRequest) ->
         link.source = respell(&link.source, &state.source, &source);
         link.target = respell(&link.target, &state.target, &target);
     }
+    for dir in &mut state.replacing {
+        *dir = respell(dir, &state.target, &target);
+    }
     state.source = source;
     state.target = target;
     state
@@ -4207,7 +4242,122 @@ fn desired_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
             })
             .collect(),
         group: req.group.clone(),
+        replacing: vec![],
     })
+}
+
+/// The record a successful apply of `req` leaves. A narrowed apply keeps what
+/// was recorded for the paths it did not touch.
+fn applied_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
+    let mut state = desired_symlink_each_state(req)?;
+    if !req.only.is_empty() {
+        let prior = prior_symlink_each_links(req)?;
+        state
+            .links
+            .extend(prior.iter().filter(|l| !req.selects(&l.target)).cloned());
+        state.replacing = unfinished_dirs(req);
+        state.replacing.retain(|dir| !req.selects(dir));
+        // the same links in another order are the same record
+        if state.links.len() == prior.len() && prior.iter().all(|l| state.links.contains(l)) {
+            state.links = prior;
+        }
+    }
+    Ok(state)
+}
+
+/// The links `req`'s record names. Without a usable record, the caller is
+/// about to write a partial one, which would end the search for links from
+/// before records existed (see [`legacy_stale_links`]): those links are found
+/// here instead. A group postdates the record, so it has none.
+fn prior_symlink_each_links(req: &FileRequest) -> Result<Vec<ManagedLink>> {
+    if let LoadedSymlinkEachState::Present(state) = load_symlink_each_state(req) {
+        return Ok(state.links);
+    }
+    if req.group.is_some() {
+        return Ok(vec![]);
+    }
+    let whole = req.whole();
+    let mut links = desired_symlink_each_state(&whole)?.links;
+    links.retain(|link| link_points_to(&link.source, &link.target));
+    for target in legacy_stale_links(&whole)? {
+        if let Ok(rel) = target.strip_prefix(&whole.target)
+            && let Ok(dest) = std::fs::read_link(&target)
+            && let Some(source_rel) = linked_source_rel(&whole, &target, rel, &dest)
+        {
+            links.push(ManagedLink {
+                source: lexical_normalize(&whole.source.join(source_rel)),
+                target,
+            });
+        }
+    }
+    Ok(links)
+}
+
+/// Directories `req`'s record says an apply did not finish making out of a
+/// link (see [`SymlinkEachState::replacing`]).
+pub(crate) fn unfinished_dirs(req: &FileRequest) -> Vec<PathBuf> {
+    match load_symlink_each_state(req) {
+        LoadedSymlinkEachState::Present(state) => state.replacing,
+        LoadedSymlinkEachState::Missing | LoadedSymlinkEachState::Invalid => vec![],
+    }
+}
+
+/// Record the directory links this apply of `req` is about to replace, before
+/// the first one goes. The record a finished apply writes drops them. Without
+/// it, a retry could not tell what a failed apply left out, so a record that
+/// cannot be written is an error.
+fn record_replaced_links(req: &FileRequest) -> Result<()> {
+    if cfg!(windows) && !windows_symlinks() {
+        return Ok(());
+    }
+    let mut replacing = folded_source_links(req)?
+        .into_iter()
+        .map(|(link, _)| link)
+        .collect::<Vec<_>>();
+    replacing.extend(
+        needed_dirs(req)?
+            .into_iter()
+            .filter(|dir| blocking_dir_link(req, dir) && dir.is_dir()),
+    );
+    if replacing.is_empty() {
+        return Ok(());
+    }
+    for dir in unfinished_dirs(req) {
+        if !replacing.contains(&dir) {
+            replacing.push(dir);
+        }
+    }
+    let state = SymlinkEachState {
+        version: SYMLINK_EACH_STATE_VERSION,
+        source: lexical_normalize(&req.source),
+        target: lexical_normalize(&req.target),
+        links: prior_symlink_each_links(req)?,
+        group: req.group.clone(),
+        replacing,
+    };
+    let pending = journal::begin_changes(
+        DOTFILES_PART,
+        &req.target_raw,
+        [symlink_each_state_path(req)],
+    )?;
+    let saved = write_symlink_each_state(req, &state);
+    // a write that failed left the record as it was, which settles the change too
+    journal::commit_changes(pending);
+    if !saved {
+        bail!(
+            "{} stays a link: replacing it needs a record in {}, which cannot be written",
+            state.replacing[0].display_user(),
+            symlink_each_state_path(req).display_user()
+        );
+    }
+    Ok(())
+}
+
+/// Whether applying `req` removes a link recorded for another source of the
+/// same target, which no entry of `active` deploys now.
+pub(crate) fn has_reconciled_links(req: &FileRequest, active: &[FileRequest]) -> Result<bool> {
+    let plan = plan_symlink_each_reconciliation(active, std::slice::from_ref(req))?;
+    Ok(!plan.stale_links.is_empty())
 }
 
 fn active_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
@@ -4220,6 +4370,7 @@ fn active_symlink_each_state(req: &FileRequest) -> Result<SymlinkEachState> {
             target: lexical_normalize(&req.target),
             links: vec![],
             group: req.group.clone(),
+            replacing: vec![],
         })
     }
 }
@@ -4314,6 +4465,15 @@ fn plan_symlink_each_reconciliation(
                     .group
                     .as_deref()
                     .is_none_or(|group| active_groups.contains(group))
+            })
+            // a narrowed apply reconciles only the paths it was given
+            .map(|mut state| {
+                state.links.retain(|link| {
+                    selected_requests.iter().any(|req| {
+                        lexical_normalize(&req.target) == state.target && req.selects(&link.target)
+                    })
+                });
+                state
             })
             .collect()
     } else {
@@ -4447,17 +4607,16 @@ fn save_partial_symlink_each_state(req: &FileRequest) -> bool {
         state
             .links
             .retain(|link| link_points_to(&link.source, &link.target));
-        if let LoadedSymlinkEachState::Present(prior) = load_symlink_each_state(req) {
-            for link in prior.links {
-                if !state.links.contains(&link) {
-                    state.links.push(link);
-                }
+        for link in prior_symlink_each_links(req)? {
+            if !state.links.contains(&link) {
+                state.links.push(link);
             }
         }
+        state.replacing = unfinished_dirs(req);
         Ok(state)
     })();
     match state {
-        Ok(state) if state.links.is_empty() => true,
+        Ok(state) if state.links.is_empty() && state.replacing.is_empty() => true,
         Ok(state) => write_symlink_each_state(req, &state),
         Err(err) => {
             warn!(
@@ -4473,7 +4632,7 @@ fn save_symlink_each_state(req: &FileRequest) {
     if cfg!(windows) && !windows_symlinks() {
         return;
     }
-    match desired_symlink_each_state(req) {
+    match applied_symlink_each_state(req) {
         Ok(state) => {
             write_symlink_each_state(req, &state);
         }
@@ -5312,7 +5471,7 @@ fn legacy_stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
 ///
 /// A link beneath a directory link of the user's is not one: removing it would reach into
 /// wherever that link points.
-fn stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
+pub(crate) fn stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     let stale = match load_symlink_each_state(req) {
         LoadedSymlinkEachState::Present(state) => {
             tracked_stale_links(&state, &desired_symlink_each_state(req)?)
@@ -5323,7 +5482,7 @@ fn stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
     };
     Ok(stale
         .into_iter()
-        .filter(|path| !beneath_dir_link(path, &req.target))
+        .filter(|path| req.selects(path) && !beneath_dir_link(path, &req.target))
         .collect())
 }
 
@@ -5340,7 +5499,7 @@ fn symlink_each_state_needs_update(req: &FileRequest) -> Result<bool> {
     if cfg!(windows) && !windows_symlinks() {
         return Ok(false);
     }
-    let desired = desired_symlink_each_state(req)?;
+    let desired = applied_symlink_each_state(req)?;
     Ok(!matches!(
         load_symlink_each_state(req),
         LoadedSymlinkEachState::Present(state) if state == desired
@@ -5477,10 +5636,11 @@ pub(crate) fn is_selected(rel: &Path, patterns: &[glob::Pattern]) -> bool {
 /// every (source file, target path) pair of a directory-walking entry —
 /// `symlink-each`, and `copy` with a directory source
 fn walk_source_files(req: &FileRequest) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let files = walk_source_files_unchecked(req)?;
+    let mut files = walk_source_files_unchecked(req)?;
     if req.dot_prefix {
         check_dot_prefix_collisions(req, &files)?;
     }
+    files.retain(|(_, target)| req.selects(target));
     Ok(files)
 }
 
@@ -6791,7 +6951,7 @@ fn execute_layer(
             // a link to a source directory unfolded into a real one is a directory mise made
             let unfolded = written.len();
             let unfold = if req.mode == FileMode::SymlinkEach {
-                unfold_source_links(req, written)
+                record_replaced_links(req).and_then(|()| unfold_source_links(req, written))
             } else {
                 Ok(())
             };
@@ -7993,11 +8153,23 @@ fn find_conflicts(req: &FileRequest) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// What a narrowed directory entry is limited to, for the lines that name the
+/// whole tree.
+fn narrowed_note(req: &FileRequest) -> String {
+    if req.only.is_empty() {
+        String::new()
+    } else {
+        let only = req.only.iter().map(|path| path.display_user()).join(", ");
+        format!(" (only {only})")
+    }
+}
+
 fn describe(req: &FileRequest) -> Result<String> {
     let src = req.source.display_user();
     let tgt = req.target.display_user();
     // `ln -r` (GNU) is the familiar spelling of a relative link
     let ln = if req.relative { "ln -sfr" } else { "ln -sf" };
+    let only = narrowed_note(req);
     Ok(match req.mode {
         FileMode::Track => format!("track {tgt} in place"),
         FileMode::Absent => format!("rm {tgt}"),
@@ -8016,14 +8188,18 @@ fn describe(req: &FileRequest) -> Result<String> {
             let files = walk_source_files(req)?;
             let copies = windows_each_copies(&files);
             match (copies, files.len() - copies) {
-                (0, links) => format!("{ln} {src}/* into {tgt}/ ({links} files){removals}"),
-                (copies, 0) => format!("cp {src}/* into {tgt}/ ({copies} files){removals}"),
+                (0, links) => {
+                    format!("{ln} {src}/* into {tgt}/ ({links} files){removals}{only}")
+                }
+                (copies, 0) => {
+                    format!("cp {src}/* into {tgt}/ ({copies} files){removals}{only}")
+                }
                 (copies, links) => {
-                    format!("cp {copies} and {ln} {links} of {src}/* into {tgt}/{removals}")
+                    format!("cp {copies} and {ln} {links} of {src}/* into {tgt}/{removals}{only}")
                 }
             }
         }
-        FileMode::Copy if req.source.is_dir() => format!("cp -r {src} {tgt}"),
+        FileMode::Copy if req.source.is_dir() => format!("cp -r {src} {tgt}{only}"),
         FileMode::Copy => format!("cp {src} {tgt}"),
         FileMode::Template => format!("render {src} -> {tgt}"),
         FileMode::Content => format!("write inline content to {tgt}"),
@@ -8101,7 +8277,7 @@ fn printable(text: &str) -> String {
 
 fn describe_applied(req: &FileRequest) -> Result<String> {
     let src = req.source.display_user();
-    let tgt = req.target.display_user();
+    let tgt = format!("{}{}", req.target.display_user(), narrowed_note(req));
     Ok(match req.mode {
         FileMode::Track => format!("tracked {tgt} in place"),
         FileMode::Absent => format!("removed {tgt}"),
@@ -9320,7 +9496,8 @@ fn prune_stale_links(req: &FileRequest, written: &mut Vec<PathBuf>) -> Result<()
         file::remove_symlink_or_junction(path)?;
         written.push(path.clone());
     }
-    let needed: HashSet<PathBuf> = needed_dirs(req)?.into_iter().collect();
+    // a directory a narrowed apply empties may still be needed by the rest of the tree
+    let needed: HashSet<PathBuf> = needed_dirs(&req.whole())?.into_iter().collect();
     let created = crate::created_dirs::CreatedDirs::load();
     let removed = remove_empty_dirs_upward(stale.iter().filter_map(|p| p.parent()), |dir| {
         dir != req.target
@@ -10139,6 +10316,7 @@ variants = [{{ {field} = "linux" }}]"#
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
         }
     }
 
@@ -11171,6 +11349,7 @@ source = "oldrc""#,
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
         };
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec!["cache"], true));
@@ -11325,6 +11504,7 @@ source = "oldrc""#,
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
         }
     }
 
@@ -11712,6 +11892,7 @@ source = "oldrc""#,
                 target: target.join(leaf),
             }],
             group: None,
+            replacing: vec![],
         };
         let home = state("/repo/home", ".zshrc");
         let work = state("/repo/work", ".gitconfig");
@@ -11736,6 +11917,7 @@ source = "oldrc""#,
                 target: target.join(".zshrc"),
             }],
             group: None,
+            replacing: vec![],
         };
         let active = SymlinkEachState {
             links: vec![],
@@ -11771,6 +11953,7 @@ source = "oldrc""#,
                 target: target.join("sub/a"),
             }],
             group: None,
+            replacing: vec![],
         };
         let active = SymlinkEachState {
             source: dir.path().join("other-src"),
@@ -11812,6 +11995,7 @@ source = "oldrc""#,
                 target: PathBuf::from("/home/example/./.zshrc"),
             }],
             group: None,
+            replacing: vec![],
         };
 
         assert_eq!(
@@ -11825,6 +12009,7 @@ source = "oldrc""#,
                     target: PathBuf::from("/home/example/.zshrc"),
                 }],
                 group: None,
+                replacing: vec![],
             }
         );
     }

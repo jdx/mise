@@ -19,11 +19,13 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod layer;
+mod prepared;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
 pub(crate) mod slots;
 
-pub use layer::{FlakeLayer, prepare_layer};
+pub use layer::{FlakeLayer, Prepare, last_layer, prepare_layer};
+pub(crate) use prepared::{activate, watched_by};
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]

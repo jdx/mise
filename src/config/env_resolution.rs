@@ -155,6 +155,7 @@ impl Config {
                 caller_env_keys: cached.caller_env_keys.clone(),
                 rendered_defaults: Default::default(),
                 tool_add_paths: Vec::new(),
+                tool_add_paths_below: Vec::new(),
                 watch_files: cached.watch_files.clone(),
                 has_uncacheable: false,
             };

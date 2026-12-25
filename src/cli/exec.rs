@@ -263,11 +263,19 @@ impl Exec {
         // The sandbox does not grant the flake shell's inputs yet. Refused
         // before the flake asks for trust or approval, or stages anything.
         eyre::ensure!(
-            self.flake.selected().is_none() || !self.sandbox_config().is_active(),
-            "--flake cannot be combined with sandbox restrictions yet"
+            !(self.sandbox_config().is_active() && self.flake.explicit(&config)),
+            "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
-        // An explicit flake shell is the top layer of the environment.
-        let layer = self.flake.prepare(&config).await?;
+        if self.sandbox_config().is_active() && !self.flake.no_flake {
+            if crate::flake::selection(&config).is_some() {
+                crate::flake::left_out_of_sandbox("the command");
+            }
+            self.flake.no_flake = true;
+        }
+        // An explicit flake shell is the top layer of the environment, and the
+        // project's is below its tools.
+        let may_prepare = crate::flake::may_prepare(Settings::get().exec_auto_install);
+        let layer = Box::pin(self.flake.prepare(&config, may_prepare)).await?;
         if let Some(layer) = &layer {
             flake_args::apply(layer, &mut ts);
         }
@@ -551,8 +559,9 @@ impl Exec {
         }
         // An explicit flake shell is the top layer, above the package
         // discovery paths composed just now too.
-        if let Some(layer) = &ts.flake {
+        if let Some(layer) = ts.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_remove)?;
+            layer.mark(&mut env, &mut env_remove);
         }
 
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
@@ -587,7 +596,7 @@ impl Exec {
         super::shim::replay::note_child_env(&env, &env_remove);
         // A nested mise cannot compose an explicit flake shell again, so it
         // inherits the shell's values rather than undoing them.
-        let pristine = match &ts.flake {
+        let pristine = match ts.explicit_flake() {
             Some(layer) => std::borrow::Cow::Owned(layer.over(&env::PRISTINE_ENV)?),
             None => std::borrow::Cow::Borrowed(&*env::PRISTINE_ENV),
         };
@@ -605,7 +614,7 @@ impl Exec {
         // The sandbox does not grant the flake shell's inputs yet.
         eyre::ensure!(
             layer.is_none() || !sandbox.is_active(),
-            "--flake cannot be combined with sandbox restrictions yet"
+            "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
         let project_roots: Vec<&std::path::Path> =
             config.project_root.as_deref().into_iter().collect();
@@ -783,10 +792,12 @@ impl Exec {
             layer.share_with_children()?;
         }
         time!("exec");
-        let flake_paths = layer
-            .as_ref()
-            .map(|layer| flake_args::env(layer).path())
-            .unwrap_or_default();
+        // The project's shell is one of the layers mise composed, and the
+        // command keeps its lock when mise becomes the command. One that
+        // closes the lock still has the record that keeps the inputs. mise
+        // does not wait for it instead: it would be between every command of
+        // the project and the signals sent to it.
+        let flake_paths = ts.explicit_flake().map(|flake| flake.path());
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.
@@ -801,8 +812,8 @@ impl Exec {
                 scrub_on_failure: &scrub_on_failure,
                 configured_paths: &configured_paths,
                 skip_wrapper_dirs,
-                supervise: layer.is_some(),
-                flake_paths: &flake_paths,
+                supervise: flake_paths.is_some(),
+                flake_paths: flake_paths.as_deref().unwrap_or_default(),
             },
         )
         .await

@@ -2089,6 +2089,7 @@ mod tests {
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
             dot_prefix: false,
         };
         // every path in the layer build_dotfiles_layer produces, so the
@@ -2176,6 +2177,7 @@ mod tests {
             group: None,
             depends: vec![],
             requires_tools: false,
+            only: vec![],
             dot_prefix: true,
         })
     }
