@@ -67,7 +67,10 @@ mise devbox: using mise 2026.12.8 linux-x64 (2026-12-10)
 If the project selects its [flake's development shell](/dev-tools/backends/nix.html#project-flake)
 with `[flake]`, the host prepares that shell too, from the files it gets. Add
 `flake.nix`, `flake.lock` and the files they read to the `sources` of a task that
-needs the shell. Pass `--no-flake` to run without it.
+needs the shell. Pass `--no-flake` to run without it. Your machine does not
+prepare the shell for such a run: `skip_if`, `confirm` and `cache.command_inputs`
+run without its tools, and a result that your machine stored in the
+[artifact cache](#freshness-and-the-artifact-cache) is not used.
 
 mise also refuses, before it connects:
 

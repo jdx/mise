@@ -6,7 +6,7 @@
 //! Users hold the lock shared for as long as their command runs, and their
 //! commands inherit it. A slot is only emptied and filled again under the
 //! exclusive lock, so never while a command may use it. Beyond [KEEP]
-//! filled slots, idle ones are emptied, least recently filled first, so that
+//! filled slots, idle ones are emptied, those filled or replaced longest ago first, so that
 //! a burst of concurrent shells does not keep its trees. A slot that a prepared
 //! shell's record names (see super::prepared) does not count among those: the
 //! user's shells use it without a lock.
@@ -75,6 +75,24 @@ fn digest(identity: &str) -> String {
 pub(super) fn is_filled(root: &Path, n: usize, identity: &str) -> bool {
     let slot = Slot::new(&root.join(SLOTS), n);
     slot.id().as_deref() == Some(digest(identity).as_str()) && slot.inputs.is_dir()
+}
+
+/// Count slot `n` of `identity` as filled now: its record names another slot
+/// from here on, but open terminals use these inputs until their next prompt.
+pub(super) fn note_replaced(runtime: &Path, n: usize, identity: &str) {
+    let Some(root) = runtime.parent() else {
+        return;
+    };
+    if is_filled(root, n, identity) {
+        let id = Slot::new(&root.join(SLOTS), n).id;
+        let touched = File::options()
+            .write(true)
+            .open(id)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        if let Err(err) = touched {
+            debug!("could not note that flake shell inputs {n:02} were replaced: {err}");
+        }
+    }
 }
 
 /// Hold slot `n` as [acquire] left it for `identity`, unless it has other
@@ -376,6 +394,25 @@ mod tests {
         let (_, e) = acquire(root.path(), "e", shell("e"))?;
         assert_eq!(e, used[0]);
         assert_eq!(slots(&root.path().join(SLOTS))?.len(), KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_whose_record_was_replaced_counts_as_filled_then() -> eyre::Result<()> {
+        let root = root();
+        let mut used = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let (hold, inputs) = acquire(root.path(), name, shell(name))?;
+            used.push((hold.slot(), inputs));
+        }
+        let runtime = root.path().join("runtime");
+        note_replaced(&runtime, used[0].0, "a");
+        // Filled for another shell since.
+        note_replaced(&runtime, used[1].0, "a");
+        for (name, slot) in [("e", 1), ("f", 2), ("g", 3), ("h", 0)] {
+            let (_, inputs) = acquire(root.path(), name, shell(name))?;
+            assert_eq!(inputs, used[slot].1);
+        }
         Ok(())
     }
 

@@ -117,6 +117,8 @@ pub struct TaskContextBuilder {
     pub flake: Option<Arc<crate::toolset::FlakeEnv>>,
     /// Without one, the shells that the tasks' projects select with `[flake]`.
     pub project_shells: Option<Arc<crate::flake::ProjectShells>>,
+    /// The same for tasks that `mise run --on` sends to a host, which prepares them.
+    pub host_shells: Option<Arc<crate::flake::ProjectShells>>,
 }
 
 impl Clone for TaskContextBuilder {
@@ -132,6 +134,7 @@ impl Clone for TaskContextBuilder {
             backend_aliases_cache: RwLock::new(self.backend_aliases_cache.read().unwrap().clone()),
             flake: self.flake.clone(),
             project_shells: self.project_shells.clone(),
+            host_shells: self.host_shells.clone(),
         }
     }
 }
@@ -146,6 +149,7 @@ impl TaskContextBuilder {
             backend_aliases_cache: RwLock::new(IndexMap::new()),
             flake: None,
             project_shells: None,
+            host_shells: None,
         }
     }
 
@@ -646,6 +650,28 @@ impl TaskContextBuilder {
         let Some(shells) = &self.project_shells else {
             return Ok(None);
         };
+        let selection = self.shell_selection(shells, config, task, task_cf).await?;
+        Ok(selection.map(|selection| (&**shells, selection)))
+    }
+
+    /// Whether the host that runs `task` adds a flake shell that its project
+    /// selects.
+    pub(crate) async fn has_host_shell(&self, config: &Arc<Config>, task: &Task) -> Result<bool> {
+        let Some(shells) = &self.host_shells else {
+            return Ok(false);
+        };
+        let task_cf = task.cf(config).filter(|_| !task.is_remote());
+        let selection = self.shell_selection(shells, config, task, task_cf).await?;
+        Ok(selection.is_some())
+    }
+
+    async fn shell_selection(
+        &self,
+        shells: &crate::flake::ProjectShells,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+    ) -> Result<Option<crate::flake::Selection>> {
         let dir = Box::pin(Self::source_env_dir(config, task, task_cf)).await?;
         let files = || async {
             Ok(match self.task_config_files(config, task, task_cf).await? {
@@ -654,8 +680,7 @@ impl TaskContextBuilder {
             })
         };
         let hierarchy = (dir, task.mise_env().map(String::from));
-        let selection = shells.selection(hierarchy, files).await?;
-        Ok(selection.map(|selection| (&**shells, selection)))
+        shells.selection(hierarchy, files).await
     }
 
     /// The toolsets the secrets source of a monorepo task, or one with `mise_env`, is set up with: every tool in reach, to

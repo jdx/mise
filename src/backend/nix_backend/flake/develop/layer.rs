@@ -237,7 +237,7 @@ pub async fn prepare_layer(
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
                 )
-                .save(&shell.record(root.path()))
+                .save(&shell.record(root.path()), &shell)
                 .wrap_err("recording the flake development shell")?;
             }
             let position = prepared::position(&dir, &selected);

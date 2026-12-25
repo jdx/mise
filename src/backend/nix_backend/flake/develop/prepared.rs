@@ -352,9 +352,12 @@ impl Prepared {
         }
     }
 
-    /// Save the record. The caller still holds the slot, so no other shell
-    /// can take it before the record keeps it.
-    pub(super) fn save(&self, path: &Path) -> Result<()> {
+    /// Save the record of `shell`. The caller still holds the slot, so no other
+    /// shell can take it before the record keeps it.
+    ///
+    /// A preparation that took long does not replace a record that was made
+    /// meanwhile from the files as they are now, unless it is as current.
+    pub(super) fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
         let dir = path.parent().unwrap();
         super::super::runtime::private_dir(dir)?;
         // Created readable by the user alone: variables may be private.
@@ -364,7 +367,22 @@ impl Prepared {
         writer.flush()?;
         drop(writer);
         let _lock = lock(dir)?;
+        let last = Self::load(path);
+        if let Some(last) = &last
+            && last.root == shell.root
+            && last.is_unchanged(shell)
+            && !self.is_unchanged(shell)
+        {
+            debug!("keeping the newer record of {shell}");
+            return Ok(());
+        }
         temp.persist(path).map_err(|err| err.error)?;
+        // Open terminals use the last inputs until their next prompt.
+        if let Some(last) = last.filter(|last| last.drv != self.drv)
+            && let Some(runtime) = dir.parent()
+        {
+            super::slots::note_replaced(runtime, last.slot, &last.drv);
+        }
         Ok(())
     }
 
@@ -766,6 +784,33 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_preparation_does_not_replace_a_newer_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().canonicalize().unwrap().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let dir = runtime.with_file_name("p");
+        fs::create_dir(&dir).unwrap();
+        let shell = shell(&dir, false, "");
+        let path = shell.record(tmp.path());
+        let prepare = |text: &str, drv: &str| {
+            write(&dir.join("flake.nix"), text);
+            let mut prepared = prepared(&dir, reads(&[], &[]));
+            prepared.drv = drv.into();
+            prepared
+        };
+        let last = || Prepared::load(&path).unwrap().drv;
+        let slow = prepare("{ }", "old.drv");
+        let new = prepare("{ outputs = 1; }", "new.drv");
+        new.save(&path, &shell).unwrap();
+        slow.save(&path, &shell).unwrap();
+        assert_eq!(last(), "new.drv");
+        // With neither current, the last one to finish stays.
+        write(&dir.join("flake.nix"), "{ outputs = 2; }");
+        slow.save(&path, &shell).unwrap();
+        assert_eq!(last(), "old.drv");
+    }
+
+    #[test]
     fn a_record_keeps_its_slot_while_it_is_used_and_its_flake_exists() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = tmp.path().canonicalize().unwrap().join("runtime");
@@ -776,13 +821,17 @@ mod tests {
         let shell = shell(&project, false, "");
         let path = shell.record(tmp.path());
         assert_eq!(kept_slots(&runtime).len(), 0);
-        prepared(&project, reads(&[], &[])).save(&path).unwrap();
+        prepared(&project, reads(&[], &[]))
+            .save(&path, &shell)
+            .unwrap();
         let kept = |drv: &str| kept_slots(&runtime).contains(&(3, drv.to_string()));
         assert!(kept("a.drv"));
         // Another shell's record can name the slot it had before.
         let mut other = prepared(&project, reads(&[], &[]));
         other.drv = "b.drv".into();
-        other.save(&path.with_file_name("other.json")).unwrap();
+        other
+            .save(&path.with_file_name("other.json"), &shell)
+            .unwrap();
         assert!(kept("a.drv") && kept("b.drv"));
         fs::remove_file(path.with_file_name("other.json")).unwrap();
         assert!(

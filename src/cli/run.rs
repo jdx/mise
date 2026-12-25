@@ -1976,6 +1976,10 @@ impl Run {
                 self.context_builder.project_shells =
                     crate::flake::ProjectShells::new(may_prepare).map(Arc::new);
             }
+            if on_host.is_some() && !self.flake.no_flake && !crate::flake::turned_off() {
+                self.context_builder.host_shells =
+                    Some(Arc::new(crate::flake::ProjectShells::on_host()));
+            }
             None
         };
         if let Some(layer) = &_flake {

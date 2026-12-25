@@ -373,6 +373,7 @@ pub type Hierarchy = (Option<PathBuf>, Option<String>);
 /// ends.
 pub struct ProjectShells {
     may_prepare: bool,
+    on_host: bool,
     selections: tokio::sync::Mutex<HashMap<Hierarchy, Option<Selection>>>,
     layers: tokio::sync::Mutex<HashMap<Selection, Option<FlakeLayer>>>,
 }
@@ -385,9 +386,22 @@ impl ProjectShells {
             && Settings::get().experimental_enabled(&mise_config::experimental::NIX);
         enabled.then(|| Self {
             may_prepare,
+            on_host: false,
             selections: Default::default(),
             layers: Default::default(),
         })
+    }
+
+    /// The selections of tasks that another machine runs, which prepares the
+    /// shells. Its settings decide whether it does, so these are what the
+    /// projects declare.
+    pub fn on_host() -> Self {
+        Self {
+            may_prepare: false,
+            on_host: true,
+            selections: Default::default(),
+            layers: Default::default(),
+        }
     }
 
     /// What is selected in `hierarchy`, which `files` loads. Prepares nothing.
@@ -403,7 +417,17 @@ impl ProjectShells {
         if let Some(selection) = selections.get(&hierarchy) {
             return Ok(selection.clone());
         }
-        let selection = selection_in(&files().await?);
+        let files = files().await?;
+        let selection = if self.on_host {
+            declared(&files).and_then(|(root, shell)| {
+                Some(Selection {
+                    reference: reference(&root, &shell)?,
+                    project: Some(root),
+                })
+            })
+        } else {
+            selection_in(&files)
+        };
         selections.insert(hierarchy, selection.clone());
         Ok(selection)
     }

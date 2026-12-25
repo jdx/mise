@@ -295,6 +295,19 @@ assert_empty "cat $ssh_log"
 rm -rf out
 assert_contains "MODE=fast-mode mise run --on box cached 2>&1" "restored outputs from cache"
 assert_empty "cat $ssh_log"
+# but not for a project whose flake shell the host adds: this machine made it without
+cat >mise.local.toml <<'TOML'
+[flake]
+shell = "default"
+TOML
+rm -rf out
+: >"$ssh_log"
+# (the host then refuses, as the task sends no flake.nix)
+assert_not_contains "MODE=fast-mode mise run --on box cached 2>&1 || true" "restored outputs from cache"
+assert_not_empty "cat $ssh_log"
+rm -rf out
+assert_contains "MODE=fast-mode mise run --on box --no-flake cached 2>&1" "restored outputs from cache"
+rm mise.local.toml
 # The variable is unset on the host when it is unset here.
 assert_contains "mise run --on box cached 2>&1" "mode unset"
 
