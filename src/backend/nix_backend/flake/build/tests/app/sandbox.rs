@@ -29,6 +29,7 @@ fn sandbox_validates_before_cache_and_never_builds_on_transport_or_integrity_err
         go: None,
         trees: None,
         fetched: crate::backend::nix_backend::flake::fetches::none(),
+        cache: crate::backend::nix_backend::flake::cache::none(),
     };
     let app = AppProgram::new(&resolved)?;
     let nar = nar_from_files([("bin/demo", b"never executed".as_slice(), true)])?;
@@ -151,6 +152,7 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
         go: None,
         trees: None,
         fetched: crate::backend::nix_backend::flake::fetches::none(),
+        cache: crate::backend::nix_backend::flake::cache::none(),
     };
     let target = jdix_lib::narinfo_path(app.store_path()).unwrap();
     let prepare = |offline| {

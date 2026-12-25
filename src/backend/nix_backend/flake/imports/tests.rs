@@ -59,7 +59,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
                     project.path(),
                     &snapshot,
                     (data.path(), root.path()),
-                    (&client, super::super::fetches::none()),
+                    (&client, super::super::fetches::none(), &inputs),
                     offline,
                     |key| {
                         assert!(!offline, "unexpected offline fetch of {key}");
@@ -108,6 +108,7 @@ pub(in super::super) fn git_generator(
 ) -> Result<(String, SourceSnapshot), BuildError> {
     let (client, files) = super::super::builder_fixture::inputs(producer)
         .map_err(|err| BuildError::Invalid(format!("{err:#}")))?;
+    let inputs = snapshot.fetch(|_| -> io::Result<io::Empty> { panic!("unlocked input") })?;
     let load = |sources| -> Result<_> {
         let approved = Generator::approve(producer, approvals, sources)?;
         let key = jdix_lib::narinfo_path(approved.logical).unwrap();
@@ -115,7 +116,7 @@ pub(in super::super) fn git_generator(
             project,
             snapshot,
             paths,
-            (&client, super::super::fetches::none()),
+            (&client, super::super::fetches::none(), &inputs),
             offline,
             |k| {
                 assert!(!offline, "unexpected generator download of {k}");

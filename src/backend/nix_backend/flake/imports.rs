@@ -8,8 +8,8 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
-    BuildDirs, BuildError, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan, SandboxCheck,
-    ShallowGitSources, check_sandbox,
+    BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan,
+    SandboxCheck, ShallowGitSources, check_sandbox,
 };
 use jdix_store::source::SourceSnapshot;
 use sha2::{Digest, Sha256};
@@ -21,7 +21,11 @@ pub(super) fn realize(
     snapshot: &LocalFlake,
     approvals: &[String],
     producer: &FlakeClosure,
-    (trees, fetched): (Option<&ShallowGitSources<'_>>, &Fetches<'_>),
+    (trees, fetched, inputs): (
+        Option<&ShallowGitSources<'_>>,
+        &Fetches<'_>,
+        &FetchedSources,
+    ),
 ) -> Result<(String, SourceSnapshot), BuildError> {
     let offline = Settings::get().offline();
     let prepare = || -> Result<_> {
@@ -31,7 +35,7 @@ pub(super) fn realize(
             project,
             snapshot,
             (&dirs::DATA, root.path()),
-            (&Client::default(), fetched),
+            (&Client::default(), fetched, inputs),
             offline,
             runtime::transport(),
         )
@@ -79,7 +83,7 @@ impl<'a> Generator<'a> {
         project: &Path,
         snapshot: &LocalFlake,
         (data, path): (&Path, &Path),
-        (client, fetched): (&Client, &Fetches<'_>),
+        (client, fetched, inputs): (&Client, &Fetches<'_>, &FetchedSources),
         offline: bool,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(String, SourceSnapshot)> {
@@ -120,7 +124,7 @@ impl<'a> Generator<'a> {
                 producer,
                 client,
                 BuildDirs::new(&store, &builds),
-                plan_options(trees, fetched),
+                plan_options(trees, fetched, inputs),
             )?;
             return Ok((logical.to_owned(), source));
         }
@@ -141,7 +145,7 @@ impl<'a> Generator<'a> {
             producer,
             client,
             BuildDirs::new(&store, &builds),
-            plan_options(trees, fetched),
+            plan_options(trees, fetched, inputs),
             cache,
         )?;
         let plan = recorded.plan();
@@ -177,13 +181,14 @@ impl<'a> Generator<'a> {
     }
 }
 
-/// Planning options for a generator: the flake's locked fetches and the
-/// shallow Git trees it reads.
+/// Planning options for a generator: the flake's locked inputs and fetches, and
+/// the shallow Git trees it reads.
 fn plan_options<'a>(
     trees: Option<&'a ShallowGitSources<'a>>,
     fetched: &'a Fetches<'a>,
+    inputs: &'a FetchedSources,
 ) -> PlanOptions<'a> {
-    let options = PlanOptions::new().with_fetches(fetched);
+    let options = PlanOptions::new().with_inputs(inputs).with_fetches(fetched);
     match trees {
         Some(trees) => options.with_shallow_git(trees),
         None => options,

@@ -5,7 +5,8 @@ use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
-    BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
+    BuildDirs, FetchedSources, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
+    check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -20,10 +21,10 @@ pub(super) struct Prepared<'a> {
 
 impl Local<'_> {
     /// The planning options this build was approved with: the flake's
-    /// locked fetches, plus Go module approvals or, without them, shallow
-    /// Git trees.
-    fn plan_options(&self) -> PlanOptions<'_> {
-        let options = super::super::runtime::plan_options(self.fetched);
+    /// locked fetches and `inputs`, plus Go module approvals or, without them,
+    /// shallow Git trees.
+    fn plan_options<'a>(&'a self, inputs: Option<&'a FetchedSources>) -> PlanOptions<'a> {
+        let options = super::super::runtime::plan_options(self.fetched, inputs);
         match (self.go, self.trees) {
             (Some(go), _) => options.with_public_go_proxy(&go.policy),
             (None, Some(trees)) => options.with_shallow_git(trees),
@@ -244,11 +245,20 @@ impl Local<'_> {
             resolved,
             name,
             #[cfg(target_os = "linux")]
-            mut vendor,
+            vendor,
         } = selection;
         let closure = &resolved.closure;
 
-        if let Some((receipt, store, builds)) = entry.existing()? {
+        let existing = entry.existing()?;
+        ensure!(existing.is_some() || !offline, OFFLINE_MISS);
+        let inputs = super::super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
+        #[cfg(target_os = "linux")]
+        let mut vendor = vendor.map(|vendor| match &inputs {
+            Some(inputs) => vendor.with_inputs(inputs),
+            None => vendor,
+        });
+
+        if let Some((receipt, store, builds)) = existing {
             #[cfg(target_os = "linux")]
             if let Some(v) = &vendor {
                 let dirs = (store.as_path(), builds.as_path());
@@ -260,11 +270,10 @@ impl Local<'_> {
                 name,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(),
+                self.plan_options(inputs.as_ref()),
             )?;
             return select(&entry, package);
         }
-        ensure!(!offline, OFFLINE_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
@@ -289,7 +298,7 @@ impl Local<'_> {
                 name,
                 client,
                 BuildDirs::new(&store, &builds),
-                self.plan_options(),
+                self.plan_options(inputs.as_ref()),
                 cache,
             )
         };

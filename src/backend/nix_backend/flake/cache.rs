@@ -20,13 +20,6 @@ impl Cache {
         Ok(Self(root))
     }
 
-    /// A cache that holds nothing and is never created, for tests.
-    // Only the build and import tests use it, which run on x86_64 Linux.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    pub(super) fn missing() -> Self {
-        Self(PathBuf::from("/nonexistent/mise-test-nix-inputs"))
-    }
-
     fn path(&self, hash: &str) -> PathBuf {
         // SRI contains slashes and is never a path component.
         self.0.join(hex::encode(Sha256::digest(hash.as_bytes())))
@@ -53,6 +46,15 @@ impl Cache {
         }
         Ok(Some(file))
     }
+}
+
+/// A cache that holds nothing and is never created, for tests. Leaked so it can
+/// outlive any fixture.
+// Only the build and import tests use it, which run on x86_64 Linux.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn none() -> &'static Cache {
+    let root = PathBuf::from("/nonexistent/mise-test-nix-inputs");
+    Box::leak(Box::new(Cache(root)))
 }
 
 /// A record holds a NAR hash and a time, far below this.

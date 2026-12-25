@@ -56,6 +56,7 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
         go: None,
         trees: None,
         fetched: crate::backend::nix_backend::flake::fetches::none(),
+        cache: crate::backend::nix_backend::flake::cache::none(),
     };
     let path = jdix_lib::narinfo_path(app.store_path()).unwrap();
     let fetch = |key: &str| {

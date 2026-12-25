@@ -179,6 +179,7 @@ fn reject_mismatched_vendor_tool_or_modules_before_cache_access() -> Result<()> 
             data: project.path(),
             go: approvals.as_ref(),
             fetched: crate::backend::nix_backend::flake::fetches::none(),
+            cache: crate::backend::nix_backend::flake::cache::none(),
         };
         assert!(
             realize(
@@ -265,6 +266,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
         data: data.path(),
         go: Some(&approvals),
         fetched: crate::backend::nix_backend::flake::fetches::none(),
+        cache: crate::backend::nix_backend::flake::cache::none(),
     };
     let key = jdix_lib::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(
