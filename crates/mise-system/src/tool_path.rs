@@ -8,6 +8,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use mise_util::env::{self, PATH_KEY};
 use mise_util::env_diff::EnvMap;
@@ -74,35 +75,41 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
     tera
 }
 
-/// A command for `program` from the installed tools, or else from
-/// `fallback`. The command gets the tools on its `PATH` too.
-///
-/// In safe mode the tools are left out. A project can still select those, and
-/// it must not choose what handles the operator's secrets.
-pub fn command(program: &str, fallback: &[PathBuf]) -> Option<std::process::Command> {
-    let tools = if mise_settings::Settings::get().safe {
+/// A command for `program` from the installed tools, or else from `path`.
+pub fn command(program: &str, path: &[PathBuf]) -> Option<Command> {
+    let tools = tools_for_secrets();
+    let bin = file::which_spawnable_in(program, &tools)
+        .or_else(|| file::which_spawnable_in(program, path))?;
+    Some(with_tools(Command::new(bin), &tools))
+}
+
+/// A command for `program` from the installed tools, or else one that the
+/// system looks up by name when it starts, on the current `PATH` and from the
+/// directory the command runs in.
+pub(crate) fn command_by_name(program: &str) -> Command {
+    let tools = tools_for_secrets();
+    let bin = file::which_spawnable_in(program, &tools).unwrap_or_else(|| program.into());
+    with_tools(Command::new(bin), &tools)
+}
+
+/// The installed tools for a command that handles secrets. In safe mode there
+/// are none: a project can still select tools then, and it must not choose
+/// what handles the operator's secrets.
+fn tools_for_secrets() -> Vec<PathBuf> {
+    if mise_settings::Settings::get().safe {
         vec![]
     } else {
         crate::host::installed_tool_paths()
-    };
-    let bin = file::which_spawnable_in(program, &tools)
-        .or_else(|| file::which_spawnable_in(program, fallback))?;
-    let mut command = std::process::Command::new(bin);
-    let live = env::var(&*PATH_KEY).ok();
-    command.env(&*PATH_KEY, prepend(&tools, live.as_deref()));
-    Some(command)
+    }
 }
 
-/// The directories of the current `PATH` for a command that will run in `dir`,
-/// where a relative one starts.
-pub(crate) fn live_path(dir: &Path) -> Vec<PathBuf> {
-    env::var(&*PATH_KEY)
-        .ok()
-        .as_deref()
-        .into_iter()
-        .flat_map(env::split_paths)
-        .map(|entry| dir.join(entry))
-        .collect()
+/// `command` with `tools` first on its `PATH`.
+fn with_tools(mut command: Command, tools: &[PathBuf]) -> Command {
+    if !tools.is_empty() {
+        let live = env::var(&*PATH_KEY).ok();
+        command.env(&*PATH_KEY, prepend(tools, live.as_deref()));
+    }
+    command
 }
 
 #[cfg(test)]

@@ -192,8 +192,8 @@ struct FoundTools {
 }
 
 /// The `PATH` directories of the installed tools the loaded config selects, looked up once per
-/// loaded config until a tool is installed. A tool that is not installed is left out, and nothing is fetched to find out what
-/// a selector like `latest` means now.
+/// loaded config until a tool is installed. A tool that is not installed is left out, and nothing
+/// is fetched to find out what a selector like `latest` means now.
 fn installed_tool_paths() -> Vec<PathBuf> {
     static FOUND: Mutex<Option<FoundTools>> = Mutex::new(None);
     let Some(config) = Config::maybe_get() else {
