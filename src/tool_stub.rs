@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::backend::static_helpers::{
-    list_available_platforms_with_key, lookup_platform_key, platform_bin, platform_download,
+    list_available_platforms_with_key, lookup_platform_key, platform_bin, platform_download_on,
 };
 use crate::config::env_directive::EnvValue;
 use crate::file;
@@ -182,14 +182,12 @@ impl ToolStubFile {
     }
 
     /// The `bin` a run of the stub on this machine looks for, from the platform the install
-    /// chose.
+    /// chose: the configured one (`MISE_OS`, `MISE_ARCH`).
     ///
     /// An `http:`, `s3:`, `github:`, `gitlab:` or `forgejo:` stub's install names the binary
-    /// after the `bin` [`platform_download`] reads for this machine's platform whatever
-    /// `MISE_OS` or `MISE_ARCH` say: the one set with the `url` it downloads, so the two agree
-    /// even when another spelling of the platform, or a flat `platforms_<os>_<arch>_bin` key,
-    /// names another `bin`. Any other backend installs for the configured platform
-    /// (`MISE_OS`, `MISE_ARCH`), so the `bin` is that platform's.
+    /// after the `bin` [`platform_download_on`] reads for that platform: the one set with the
+    /// `url` it downloads, so the two agree even when another spelling of the platform, or a
+    /// flat `platforms_<os>_<arch>_bin` key, names another `bin`.
     pub fn bin_for_this_platform(&self) -> Option<String> {
         let settings = crate::config::Settings::get();
         self.bin_for_configured_platform(settings.os(), settings.arch())
@@ -199,7 +197,7 @@ impl ToolStubFile {
     fn bin_for_configured_platform(&self, os: &str, arch: &str) -> Option<String> {
         use crate::backend::backend_type::BackendType;
         let opts = self.tool_options();
-        // These backends name the binary in `install_artifact`, from `platform_download`.
+        // These backends name the binary in `install_artifact`, from the platform's download.
         if matches!(
             crate::args::BackendArg::from(&self.tool_name).backend_type(),
             BackendType::Http
@@ -208,7 +206,7 @@ impl ToolStubFile {
                 | BackendType::Gitlab
                 | BackendType::Forgejo
         ) {
-            platform_download(&opts).bin
+            platform_download_on(&opts, os, arch).bin
         } else {
             platform_bin(&opts, &format!("{os}-{arch}"))
         }
@@ -300,6 +298,7 @@ impl ToolStubFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::static_helpers::platform_download;
 
     fn stub(content: &str) -> ToolStubFile {
         ToolStubFile::from_content(Path::new("/bin/stub"), content.to_string()).unwrap()
@@ -340,9 +339,9 @@ bin = "t"
     }
 
     #[test]
-    fn test_bin_of_a_backend_other_than_http_is_the_configured_platforms() {
-        // aqua and the other backends install for `MISE_OS`/`MISE_ARCH`, so a run looks for
-        // the bin of that platform, not this machine's
+    fn test_bin_is_the_configured_platforms() {
+        // installs are for `MISE_OS`/`MISE_ARCH`, so a run looks for the bin of that
+        // platform, not this machine's
         let content = "tool = \"aqua:o/t\"\nbin = \"top\"\n[platforms.windows-arm64]\nbin = \"w\"\n[platforms.darwin-x64]\nbin = \"m\"\n";
         let aqua = stub(content);
         assert_eq!(
@@ -361,26 +360,21 @@ bin = "t"
             Some("top")
         );
 
-        // an http stub downloads for this machine, whatever platform is configured
-        let aliases = crate::backend::static_helpers::platform_aliases();
-        let host = aliases[0].clone();
-        // a configured platform other than this machine's, so the two tables differ
-        let on_windows_arm64 = aliases
-            .iter()
-            .any(|(os, arch)| os == "windows" && arch == "arm64");
-        let (os, arch) = if on_windows_arm64 {
-            ("linux", "x64")
-        } else {
-            ("windows", "arm64")
-        };
-        let http = stub(&format!(
-            "tool = \"http:t\"\n[platforms.{}-{}]\nurl = \"https://example.com/t.tar.gz\"\nbin = \"host\"\n[platforms.{os}-{arch}]\nbin = \"other\"\n",
-            host.0, host.1
-        ));
-        assert_eq!(
-            http.bin_for_configured_platform(os, arch).as_deref(),
-            Some("host")
+        // an http stub's is the one set with the url downloaded for that platform
+        let http = stub(
+            "tool = \"http:t\"\nbin = \"top\"\n[platforms.linux-x64]\nurl = \"https://example.com/x64\"\nbin = \"l64\"\n[platforms.linux-aarch64]\nurl = \"https://example.com/arm64\"\nbin = \"larm\"\n[platforms.linux-arm64]\nbin = \"unused\"\n",
         );
+        for (os, arch, bin) in [
+            ("linux", "x64", "l64"),
+            ("linux", "arm64", "larm"),
+            ("macos", "arm64", "top"),
+        ] {
+            assert_eq!(
+                http.bin_for_configured_platform(os, arch).as_deref(),
+                Some(bin),
+                "{os}-{arch}"
+            );
+        }
     }
 
     #[test]

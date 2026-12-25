@@ -126,10 +126,12 @@ impl MiseToml {
         // target platform (host at install, any target during `mise
         // lock`), so only those two options defer os()/arch() instead of
         // resolving them now. Every other option (here and for other
-        // backends) is consumed verbatim, so it keeps host resolution at
-        // config load — deferring it would leak raw `{{ os() }}`
+        // backends) is resolved at config load, for the platform installs
+        // download for (`MISE_OS`, `MISE_ARCH`). Most are consumed
+        // verbatim, so deferring them would leak raw `{{ os() }}`
         // fragments into consumers that never render again (e.g.
-        // checksum_expr).
+        // checksum_expr). `headers` are rendered again, but a deferred
+        // `os()` can't be filtered or compared, which headers may do.
         let defer_os_arch = matches!(
             ba.backend_type(),
             crate::backend::backend_type::BackendType::Http
@@ -146,7 +148,7 @@ impl MiseToml {
         install_env_context.insert("version", "{{version}}");
         for value in options.core.install_env.values_mut() {
             if let EnvValue::String(s) = value {
-                *s = self.parse_template_with_context(&install_env_context, s)?;
+                *s = self.parse_tool_option_template(&install_env_context, s, false)?;
             }
         }
         for (k, v) in options.opts.iter_mut() {
@@ -332,20 +334,28 @@ impl MiseToml {
         }
     }
 
-    /// Render a tool-option template at config-load time, resolving env/vars but
-    /// deferring `os()`/`arch()` (re-emitted as `{{ os() }}`/`{{ arch() }}`) so
-    /// backends can render them for the host at install time or for an arbitrary
-    /// target during cross-platform `mise lock`.
+    /// Render a tool-option template at config-load time. `os()`/`arch()` are those of the
+    /// platform installs download for (`MISE_OS`, `MISE_ARCH`), as they are where a backend
+    /// renders an option, so a `bin_path` names the directory of the build its `url` does.
+    ///
+    /// With `defer_os_arch`, env/vars are resolved but `os()`/`arch()` are deferred
+    /// (re-emitted as `{{ os() }}`/`{{ arch() }}`) so backends can render them at install
+    /// time or for an arbitrary target during cross-platform `mise lock`.
     fn parse_tool_option_template(
         &self,
         context: &TeraContext,
         input: &str,
+        defer_os_arch: bool,
     ) -> eyre::Result<String> {
         if !contains_template_syntax(input) {
             return Ok(input.to_string());
         }
         let dir = self.path.parent();
-        let mut tera = crate::tera::get_tera_preserving_os_arch(dir);
+        let mut tera = if defer_os_arch {
+            crate::tera::get_tera_preserving_os_arch(dir)
+        } else {
+            crate::backend::static_helpers::install_tera(dir)
+        };
         let output =
             render_config_str(&mut tera, input, context, &self.path).wrap_err_with(|| {
                 let p = display_path(&self.path);
@@ -365,11 +375,7 @@ impl MiseToml {
             toml::Value::String(s) => {
                 let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
                 *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
-                    if preserve_os_arch {
-                        self.parse_tool_option_template(context, shielded)
-                    } else {
-                        self.parse_template_with_context(context, shielded)
-                    }
+                    self.parse_tool_option_template(context, shielded, preserve_os_arch)
                 })
                 .wrap_err_with(|| format!("in tool option {}", key.unwrap_or("value")))?;
             }

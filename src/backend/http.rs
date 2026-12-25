@@ -7,7 +7,7 @@ use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     apply_rename_exe, bin_name_for_download, clean_binary_name, ensure_plain_bin_name,
     ensure_safe_relative_bin_path, eval_checksum_expr, fetch_checksum_from_file_with_headers,
-    fetch_checksum_from_shasums_with_headers, for_target, get_filename_from_url,
+    fetch_checksum_from_shasums_with_headers, for_target, get_filename_from_url, install_target,
     lookup_value_with_fallback, pinned_checksum, platform_download, rename_binary_name,
     render_bin_path, resolve_lock_url, shasums_has_entries, template_string,
     template_string_for_target, template_string_strict, try_template_string_for_target,
@@ -325,6 +325,7 @@ impl<'a> HttpOptions<'a> {
             lookup_value_with_fallback(self.raw(), "headers"),
             lookup_value_with_fallback(&self.literal, "headers_forward"),
             version,
+            &install_target(),
         )
     }
 
@@ -339,6 +340,7 @@ impl<'a> HttpOptions<'a> {
             self.plain()
                 .platform_value_for_target("headers_forward", target),
             version,
+            target,
         )
     }
 
@@ -379,6 +381,7 @@ fn header_map(
     value: Option<&toml::Value>,
     forward: Option<&toml::Value>,
     version: Option<&str>,
+    target: &PlatformTarget,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     let Some(value) = value else {
@@ -397,7 +400,7 @@ fn header_map(
         let Some(value) = value.as_str() else {
             bail!("header `{name}` must be a string");
         };
-        let rendered = template_string_strict(value, version)
+        let rendered = template_string_strict(value, version, target)
             .wrap_err_with(|| format!("failed to render header `{name}`"))?;
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .wrap_err_with(|| format!("invalid header name `{name}`"))?;
@@ -2048,8 +2051,10 @@ impl Backend for HttpBackend {
         // A published checksum (`checksum_url`) is the expected digest when nothing else
         // pins the download. Without this, an install with no `mise.lock` entry would
         // record the download's own digest and never compare it to the published one.
-        let target = crate::platform::Platform::parse(&platform_key)
-            .map(crate::backend::PlatformTarget::new)?;
+        //
+        // Rendered for the platform the `url` and its headers are, not the one the lockfile
+        // key names: that leaves out `baseline` where no URL calls `avx2()`, and a header may.
+        let target = install_target();
         if pinned.is_none()
             && !has_lockfile_checksum
             && opts.checksum_url_for_target(&target).is_some()
@@ -2804,6 +2809,25 @@ mod tests {
             template_string_for_target(template, &tv, &win),
             "sentinel_0.40.0_windows_amd64.zip"
         );
+    }
+
+    /// Header templates that reach the backend unrendered, as a registry entry's do, are
+    /// rendered for the platform `mise lock` resolves. Config load renders those of a mise.toml.
+    #[test]
+    fn headers_for_target_render_target_os_arch() {
+        let raw: ToolVersionOptions = toml::from_str(
+            r#"
+            [headers]
+            X-Build = "{{ version }}-{{ os() }}-{{ arch() }}"
+            "#,
+        )
+        .unwrap();
+        let opts = HttpOptions::new(&raw);
+        for key in ["linux-x64", "linux-arm64", "windows-x64"] {
+            let target = PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+            let headers = opts.headers_for_target(Some("1.0"), &target).unwrap();
+            assert_eq!(headers["x-build"], format!("1.0-{key}"));
+        }
     }
 
     #[test]

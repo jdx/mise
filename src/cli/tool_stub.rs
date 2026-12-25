@@ -59,6 +59,11 @@ impl BinPathCache {
         hasher.update([0]);
         hasher.update(content);
         // The platform `bin_for_this_platform` looks the stub's `bin` up for.
+        // The tag names the rule that chose it: before `platform:settings`, some backends
+        // installed for the platform mise was built for, and a path cached then can be of
+        // the wrong build. Change the tag when the rule changes.
+        hasher.update([0]);
+        hasher.update("platform:settings");
         hasher.update([0]);
         hasher.update(settings.os());
         hasher.update([0]);

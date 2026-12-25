@@ -9,13 +9,14 @@ use tokio::sync::Mutex as TokioMutex;
 
 use super::Backend;
 use super::path_entries::retain_path_entries;
+use super::static_helpers::install_tera;
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::config_root;
 use crate::config::{Config, Settings, SettingsExt, global_config_path};
 use crate::env;
 use crate::install_context::InstallContext;
 use crate::path_env::PathEnv;
-use crate::tera::{contains_template_syntax, get_tera, render_str};
+use crate::tera::{contains_template_syntax, render_str};
 use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder, install_state};
 use eyre::{Result, eyre};
 use indexmap::IndexMap;
@@ -297,7 +298,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     let rendered_script = if contains_template_syntax(script) {
         let tera_ctx = ctx.ts.tera_ctx(&ctx.config).await?;
         let dir = tv.request.source().path().and_then(|p| p.parent());
-        let mut tera = get_tera(dir);
+        let mut tera = install_tera(dir);
         render_str(&mut tera, script, tera_ctx)?
     } else {
         script.to_string()
