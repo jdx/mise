@@ -384,6 +384,54 @@ The experimental [`mise oci build`](/dev-tools/mise-oci.html#bootstrap-and-dotfi
 renders templates with a restricted context; see that page for what it
 rejects.
 
+### Share template parts between files {#template-includes}
+
+A dotfile template can include another file, which is rendered in its place with
+the same variables and functions. Here two targets share one block:
+
+```toml
+[dotfiles]
+"~/.claude/CLAUDE.md" = { source = "claude.tera", mode = "template" }
+"~/.codex/AGENTS.md" = { source = "codex.tera", mode = "template" }
+
+[vars]
+who = "Ada"
+```
+
+`claude.tera` has its own heading, then the shared part:
+
+<div v-pre>
+
+```jinja
+# Claude Code
+{% include "shared.tera" %}
+```
+
+</div>
+
+`shared.tera` is itself a template:
+
+<div v-pre>
+
+```jinja
+Rules for {{ vars.who }}.
+{% if os() == "macos" %}Install packages with brew.{% endif %}
+```
+
+</div>
+
+A relative path starts from the directory of the config file that declares the
+entry, as for [`read_file()`](/templates.html#exec), in an included file too.
+The name must be a literal string. An included file can include others, but not
+one that includes it. A missing file is an error.
+
+[Components](/templates.html#parameterized-snippets-with-components) that an
+included file defines can be called from the template that includes it.
+
+`include` also works in [blocks and merge sources](/dotfiles/edits.html) with
+`template = "tera"`. It does not work in the values of `mise.toml`, and
+[safe mode](/security.html#safe-mode) refuses it.
+
 ### Remove the target when a template renders empty {#remove-empty}
 
 A template normally writes its output even when that output is empty. With
