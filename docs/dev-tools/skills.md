@@ -783,9 +783,9 @@ source = "node_modules:@acme/foo"
 frontmatter.description = "Use when running foo or changing its config."
 ```
 
-mise leaves `node_modules` alone. `mise skills sync` copies the skill into mise's
-data directory, changes the copy, and links that. Entries without these keys keep
-the direct link.
+mise leaves `node_modules` alone. `mise install` and `mise skills sync` copy the
+skill into mise's data directory and change the copy, and the sync links that.
+Entries without these keys keep the direct link.
 
 - `mise skills ls` makes no copy. It warns when a sync has yet to make one.
 - The copy does not follow the package by itself. Run `mise skills sync` after

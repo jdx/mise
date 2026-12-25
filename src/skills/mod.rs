@@ -255,6 +255,8 @@ pub enum Copies {
     Make,
     /// Say that it is missing, as listing the skills to show them writes none.
     Find,
+    /// Take it to be where it will be, to see whether there is a skill to link.
+    Expect,
 }
 
 /// The skills of every tool active in the current directory, and mise's own.
@@ -1041,8 +1043,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
         return;
     }
     let skills = match scope {
-        SkillsScope::Active => active_skills(config, Copies::Find).await,
-        _ => project_skills(config, Copies::Find).await,
+        SkillsScope::Active => active_skills(config, Copies::Expect).await,
+        _ => project_skills(config, Copies::Expect).await,
     };
     let Ok(skills) = skills else {
         return;
