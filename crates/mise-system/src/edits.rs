@@ -94,6 +94,9 @@ pub(crate) struct EditTomlTable {
     /// an existing target keeps the mode it has
     #[serde(default)]
     pub permissions: Option<String>,
+    /// `mise bootstrap` applies this edit after it installs `[tools]`
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 pub use mise_config::dotfiles::MergeSetting;
@@ -207,6 +210,8 @@ pub struct EditRequest {
     /// the `[dotfile_groups]` table that declared this edit; it applies only
     /// while that group is selected
     pub group: Option<String>,
+    /// `mise bootstrap` applies the edit after it installs `[tools]`
+    pub requires_tools: bool,
 }
 
 impl EditRequest {
@@ -549,6 +554,7 @@ fn resolve_entry(
             merge: None,
             format: None,
             permissions: None,
+            requires_tools: false,
         },
         EditTomlEntry::Table(table) => table,
     };
@@ -571,6 +577,7 @@ fn resolve_entry(
             config_path: config_path.to_path_buf(),
             origin,
             group: None,
+            requires_tools: entry.requires_tools,
         });
     }
     if entry.format.is_some() {
@@ -661,6 +668,7 @@ fn resolve_entry(
         config_path: config_path.to_path_buf(),
         origin,
         group: None,
+        requires_tools: entry.requires_tools,
     })
 }
 
@@ -2411,6 +2419,7 @@ mod tests {
                 source: None,
             },
             group: None,
+            requires_tools: false,
         };
 
         // a writable file is recorded and edited
@@ -2463,6 +2472,7 @@ mod tests {
                 source: Some(source.clone()),
             },
             group: None,
+            requires_tools: false,
         };
         let mut written = vec![];
         let err = apply_one(&req, Some("[app]\nk = 1\n"), None, &mut written).unwrap_err();

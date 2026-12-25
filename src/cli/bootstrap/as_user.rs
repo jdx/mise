@@ -16,6 +16,15 @@ use crate::system::bootstrap_user::{self, BootstrapUser};
 /// `EX_TEMPFAIL`: run it again once they are fixed.
 pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 
+/// Set for the second dotfiles part of a root run, which applies what waits
+/// for the account's tools (`requires_tools`). The first one leaves it out.
+const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
+
+/// Whether this mise applies the dotfiles that waited for the tools.
+pub(super) fn after_tools() -> bool {
+    std::env::var_os(AFTER_TOOLS_ENV).is_some_and(|value| !value.is_empty())
+}
+
 /// Apply one bootstrap part as this account, from a configuration on stdin
 ///
 /// A root bootstrap acting for an account (see `mise bootstrap pull install
@@ -51,6 +60,10 @@ pub(super) struct BootstrapAsUser {
     #[usage(long)]
     prune_dotfiles: bool,
 
+    /// Apply the dotfiles that wait for the tools, and no others
+    #[usage(long)]
+    after_tools: bool,
+
     /// The root run this part belongs to; its first part replaces the copy
     #[usage(long, value_name = "ID")]
     run: String,
@@ -64,6 +77,8 @@ pub(super) struct PartFlags {
     pub upgrade: bool,
     pub skip_dirty: bool,
     pub prune_dotfiles: bool,
+    /// for the dotfiles part: only the entries that wait for the tools
+    pub after_tools: bool,
 }
 
 /// Moves every entry of `src` into `dest`, replacing what `dest` has at the
@@ -103,6 +118,7 @@ impl PartFlags {
             (self.upgrade, "--upgrade"),
             (self.skip_dirty, "--skip-dirty"),
             (self.prune_dotfiles, "--prune-dotfiles"),
+            (self.after_tools, "--after-tools"),
         ]
         .into_iter()
         .filter_map(|(set, flag)| set.then_some(flag))
@@ -177,8 +193,14 @@ impl BootstrapAsUser {
             upgrade: self.upgrade,
             skip_dirty: self.skip_dirty,
             prune_dotfiles: self.prune_dotfiles,
+            // not a flag of `mise bootstrap`, which reads the variable below
+            after_tools: false,
         };
-        let status = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        if self.after_tools {
+            command.env(AFTER_TOOLS_ENV, "1");
+        }
+        let status = command
             .args(["bootstrap", "--yes", "--only", &self.part])
             .args(flags.args())
             .current_dir(&workdir)

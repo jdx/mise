@@ -211,6 +211,30 @@ pub fn resolve(config: &Config, prompt: bool) -> Result<SecretValues> {
 }
 
 impl SecretValues {
+    /// These secrets, with the values `earlier` already read or prompted for,
+    /// so a later step of one run does not ask for them again.
+    pub fn reusing(self, earlier: &SecretValues) -> Result<Self> {
+        if !Arc::ptr_eq(&self.resolution, &earlier.resolution) {
+            let earlier = earlier
+                .resolution
+                .lock()
+                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            let mut resolution = self
+                .resolution
+                .lock()
+                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?;
+            for (name, value) in &earlier.values {
+                let declaration = earlier.declarations.get(name);
+                if declaration.is_some() && resolution.declarations.get(name) == declaration {
+                    // redacted under the configuration this belongs to as well
+                    resolution.redaction_env.insert(name.clone(), value.clone());
+                    resolution.values.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        Ok(self)
+    }
+
     pub fn used_statuses(&self) -> Result<Vec<SecretStatus>> {
         let resolution = self
             .resolution

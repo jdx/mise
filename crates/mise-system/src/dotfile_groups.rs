@@ -71,6 +71,9 @@ struct GroupToml {
     /// groups and whole-file entries written before this group is read
     #[serde(default)]
     depends: Vec<String>,
+    /// `mise bootstrap` applies the group and its entries after it installs `[tools]`
+    #[serde(default)]
+    requires_tools: bool,
     /// whole-file entries keyed by target, cut out of the tree's walk
     #[serde(default)]
     entries: IndexMap<String, toml::Value>,
@@ -433,6 +436,10 @@ fn expand_group(
             }
             table.insert("depends".into(), toml::Value::Array(depends));
         }
+        // and it needs the tools for each of them
+        if group.requires_tools {
+            table.insert("requires_tools".into(), toml::Value::Boolean(true));
+        }
         files::merge_group_toml_entry(
             entry.key,
             toml::Value::Table(table),
@@ -562,6 +569,7 @@ fn expand_group(
             main_checkout: None,
             group: Some(name.to_string()),
             depends: (!group.depends.is_empty()).then(|| group.depends.clone()),
+            requires_tools: Some(group.requires_tools),
         })),
         base,
         origin,
@@ -570,7 +578,13 @@ fn expand_group(
     merged.extend(entry_requests);
     Ok((
         merged.into_values().collect(),
-        edits.into_iter().map(|edit| edit.request).collect(),
+        edits
+            .into_iter()
+            .map(|edit| EditRequest {
+                requires_tools: edit.request.requires_tools || group.requires_tools,
+                ..edit.request
+            })
+            .collect(),
     ))
 }
 

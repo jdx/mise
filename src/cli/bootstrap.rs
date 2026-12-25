@@ -91,7 +91,8 @@ use status::BootstrapStatus;
 ///    `macos-launchd-daemons`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
 /// 7. `tools`, then `[bootstrap.tools]` for other accounts
-/// 8. Plugin `packages`, then user `services` with `requires_tools = true`
+/// 8. `dotfiles` with `requires_tools = true`, plugin `packages`, then user
+///    `services` with `requires_tools = true`
 /// 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 ///
 /// Hooks run before and after packages, repos, dotfiles, macOS defaults, the
@@ -763,6 +764,7 @@ impl Bootstrap {
             upgrade: self.upgrade,
             skip_dirty: self.skip_dirty,
             prune_dotfiles: self.prune_dotfiles,
+            after_tools: false,
         };
         let accounts_enabled = !skip.contains(&BootstrapPart::Accounts);
         let files_enabled = !skip.contains(&BootstrapPart::Files);
@@ -789,7 +791,10 @@ impl Bootstrap {
             Some(system::host_settings::from_config(&config)?).filter(|host| !host.is_empty())
         };
         if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
-            let files = system::files::files_from_config(&config)?;
+            // what waits for the tools is checked once they are installed
+            let (files, _) =
+                system::files::split_by_tools(system::files::files_from_config(&config)?, vec![])
+                    .early;
             // dotfiles are rendered after the host step, so check them with the name it sets
             match host_settings
                 .as_ref()
@@ -1223,8 +1228,11 @@ impl Bootstrap {
         } else if let Some(user) = &as_user {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles)
                 .await?;
-            let files = system::files::files_from_config(&config)?;
-            let edits = system::edits::edits_from_config(&config)?;
+            let (files, edits) = system::files::split_by_tools(
+                system::files::files_from_config(&config)?,
+                system::edits::edits_from_config(&config)?,
+            )
+            .early;
             // a prune removes the account's dotfiles that are no longer declared
             if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
@@ -1238,13 +1246,19 @@ impl Bootstrap {
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
                 .await?;
+        } else if in_user_part && as_user::after_tools() {
+            debug!("bootstrap: only the dotfiles that wait for tools");
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles)
                 .await?;
-            let files = system::files::files_from_config(&config)?;
-            // loaded before any file is written: this also refuses an edit on
-            // a file an absent entry removes
-            let edits = system::edits::edits_from_config(&config)?;
+            // edits are loaded before any file is written: this also refuses
+            // an edit on a file an absent entry removes. What waits for the
+            // tools is applied after they are installed
+            let (files, edits) = system::files::split_by_tools(
+                system::files::files_from_config(&config)?,
+                system::edits::edits_from_config(&config)?,
+            )
+            .early;
             if files.is_empty() {
                 debug!("bootstrap: no whole-file [dotfiles] entries configured, skipping");
             }
@@ -1316,8 +1330,11 @@ impl Bootstrap {
                 } else {
                     checked(Config::reset().await?)?
                 };
-                files = system::files::files_from_config(&apply_config)?;
-                edits = system::edits::edits_from_config(&apply_config)?;
+                (files, edits) = system::files::split_by_tools(
+                    system::files::files_from_config(&apply_config)?,
+                    system::edits::edits_from_config(&apply_config)?,
+                )
+                .early;
                 // a file the first pass wrote is not written again: a config
                 // edit that pass made would otherwise be copied back over.
                 // A dry run wrote nothing, so a planned file that a remaining
@@ -1593,6 +1610,48 @@ impl Bootstrap {
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostTools)
                 .await?;
+        }
+
+        // in an account's part, the root bootstrap starts another one for these
+        // after the account's tools
+        if !skip.contains(&BootstrapPart::Dotfiles) && (!in_user_part || as_user::after_tools()) {
+            let (files, edits) = system::files::split_by_tools(
+                system::files::files_from_config(&config)?,
+                system::edits::edits_from_config(&config)?,
+            )
+            .late;
+            if files.is_empty() && edits.is_empty() {
+                debug!("bootstrap: no [dotfiles] entries wait for tools");
+            } else {
+                if skip.contains(&BootstrapPart::Tools) && !in_user_part {
+                    info!("bootstrap: tools skipped; dotfiles with requires_tools still apply");
+                }
+                if let Some(user) = &as_user {
+                    let flags = as_user::PartFlags {
+                        prune_dotfiles: false,
+                        after_tools: true,
+                        ..part_flags
+                    };
+                    as_user::run_part(user, BootstrapPart::Dotfiles, flags)?;
+                } else {
+                    let reload = system::history::config::reload_commands()?;
+                    system::secrets::redact_forwarded(&config, &self.forwarded_env);
+                    let secrets = system::secrets::resolve(&config, self.prompt_secrets)?
+                        .reusing(&secrets)?;
+                    if !self.dry_run {
+                        system::files::preflight_templates(&config, &files, &secrets)?;
+                    }
+                    if !write_and_reload_with(&reload, self.dry_run, |written| {
+                        self.apply_dotfiles(&config, &files, &edits, &secrets, written)
+                    })? {
+                        return Ok(declined());
+                    }
+                }
+                if !self.dry_run {
+                    config = checked(Config::reset().await?)?;
+                    hooks = system::hooks_from_config(&config);
+                }
+            }
         }
 
         if !skip.contains(&BootstrapPart::Packages) && !in_user_part {

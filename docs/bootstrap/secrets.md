@@ -122,7 +122,10 @@ resolves the secret. A full `mise bootstrap`
 renders most templates before it changes anything, so install fnox before you
 run it. The exception is a `merge = "missing"` template, whose secrets mise
 resolves when it applies that entry, so an earlier bootstrap phase can install
-fnox.
+fnox. A dotfile with
+[`requires_tools = true`](/dotfiles/managed.html#requires-tools) is not rendered
+until `[tools]` are installed, so its secrets can come from an fnox that the
+same run installs.
 
 Two [config roots](/bootstrap.html) that declare the same fnox input conflict,
 even with identical settings, because each would read its own `fnox.toml`.

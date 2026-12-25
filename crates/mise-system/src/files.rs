@@ -818,6 +818,9 @@ pub(crate) struct FileTomlTable {
     /// writes them before it renders or reads this entry
     #[serde(default)]
     pub(crate) depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs `[tools]`
+    #[serde(default)]
+    pub(crate) requires_tools: Option<bool>,
 }
 
 impl FileRequest {
@@ -930,6 +933,9 @@ pub struct FileRequest {
     /// entry waits for: a dependency is written before this entry is
     /// rendered or read, so the entry can use files the dependency creates
     pub depends: Vec<String>,
+    /// `mise bootstrap` applies the entry after it installs `[tools]`, with
+    /// every entry that depends on it (see [`split_by_tools`])
+    pub requires_tools: bool,
 }
 
 const SYMLINK_EACH_STATE_VERSION: u8 = 1;
@@ -1325,6 +1331,7 @@ fn file_requests_match(config: &Config, first: &FileRequest, second: &FileReques
         // two groups deploying one tree are two declarations, not a repeat
         && first.group == second.group
         && first.depends == second.depends
+        && first.requires_tools == second.requires_tools
         && first.source == second.source
         && first.content == second.content
         && first.mode == second.mode
@@ -1434,6 +1441,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                             | "main_checkout"
                             | "group"
                             | "depends"
+                            | "requires_tools"
                     ) {
                         bail!(
                             "unknown dotfile key {key:?} for {target} in {}",
@@ -1464,6 +1472,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                     main_checkout,
                     group,
                     depends,
+                    requires_tools,
                     merge,
                     ..
                 } = *table;
@@ -1474,6 +1483,11 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 }
                 if depends.is_some() && matches!(mode.as_deref(), Some("track" | TRACK_LOCAL)) {
                     bail!("dotfile {target}: mode = \"track\" takes no depends");
+                }
+                if requires_tools == Some(true)
+                    && matches!(mode.as_deref(), Some("track" | TRACK_LOCAL))
+                {
+                    bail!("dotfile {target}: mode = \"track\" takes no requires_tools");
                 }
                 if group.is_some() {
                     bail!("dotfile {target}: {GROUP_KEY_IN_DOTFILES}");
@@ -1980,7 +1994,8 @@ fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileToml
                     || table.contains_key("main_checkout")
                     || table.contains_key("dot_prefix")
                     || table.contains_key("group")
-                    || table.contains_key("depends"))
+                    || table.contains_key("depends")
+                    || table.contains_key("requires_tools"))
                     && !table.contains_key("block")
                     && !table.contains_key("line")
                     && !table.contains_key("template")
@@ -2119,10 +2134,12 @@ fn merge_file_entry(
         main_checkout,
         group,
         depends,
+        requires_tools,
         merge,
     ) = match entry {
         FileTomlEntry::Source(source) => (
             Some(source),
+            None,
             None,
             None,
             None,
@@ -2164,6 +2181,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                requires_tools,
                 merge,
             } = *table;
             (
@@ -2186,6 +2204,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                requires_tools,
                 merge,
             )
         }
@@ -2223,6 +2242,7 @@ fn merge_file_entry(
     let remove_empty = remove_empty.unwrap_or(false);
     let create_if_missing = create_if_missing.unwrap_or(false);
     let depends = depends.unwrap_or_default();
+    let requires_tools = requires_tools.unwrap_or(false);
     let dot_prefix = dot_prefix.unwrap_or(false);
     if let Some(group) = &group
         && let Err(err) = crate::dotfile_groups::validate_group_name(group)
@@ -2317,11 +2337,12 @@ fn merge_file_entry(
             || dot_prefix
             || group.is_some()
             || !depends.is_empty()
+            || requires_tools
         {
             record_invalid(
                 &target_raw,
                 &origin.config,
-                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, main_checkout, dot_prefix, group, or depends",
+                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, main_checkout, dot_prefix, group, depends, or requires_tools",
                 local,
             );
             return;
@@ -2401,6 +2422,7 @@ fn merge_file_entry(
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
         };
         // a later file of the same directory (`config.local.toml` after
         // `config.toml`) repeating a track declaration overrides only what
@@ -2551,6 +2573,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
             },
         );
         return;
@@ -2711,6 +2734,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
             },
         );
         return;
@@ -2746,6 +2770,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
             },
         );
         return;
@@ -2774,6 +2799,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
             },
         );
         return;
@@ -2847,6 +2873,7 @@ fn merge_file_entry(
         relative: relative_symlinks(mode, relative),
         group,
         depends,
+        requires_tools,
     }) {
         // after expansion, so each match maps on its own
         let mapped = if main_checkout == Some(true) {
@@ -3068,6 +3095,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
         relative,
         group,
         depends,
+        requires_tools,
         ..
     } = req;
     if !is_glob_pattern(&source) {
@@ -3092,6 +3120,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             relative,
             group,
             depends,
+            requires_tools,
         }];
     }
 
@@ -3153,6 +3182,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             dot_prefix,
             relative,
             depends,
+            requires_tools,
             group,
         }];
     }
@@ -3198,6 +3228,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
                 relative,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
             })
         })
         .collect()
@@ -5825,6 +5856,63 @@ pub fn with_dependencies(
         .filter(|(_, keep)| *keep)
         .map(|(req, _)| req.clone())
         .collect()
+}
+
+/// The whole-file entries and edits of each side of [`split_by_tools`].
+pub struct SplitByTools {
+    pub early: (Vec<FileRequest>, Vec<crate::edits::EditRequest>),
+    pub late: (Vec<FileRequest>, Vec<crate::edits::EditRequest>),
+}
+
+/// Splits what `mise bootstrap` applies before it installs `[tools]` from what
+/// waits for them: the entries with `requires_tools`, what depends on one of
+/// those, and the edits of a file that such an entry writes.
+pub fn split_by_tools(
+    files: Vec<FileRequest>,
+    edits: Vec<crate::edits::EditRequest>,
+) -> SplitByTools {
+    let mut waits = files
+        .iter()
+        .map(|req| req.requires_tools)
+        .collect::<Vec<_>>();
+    // until no dependent is added: each round can make another entry wait
+    loop {
+        let added = (0..files.len())
+            .filter(|&i| !waits[i])
+            .filter(|&i| {
+                files[i]
+                    .depends
+                    .iter()
+                    .flat_map(|dep| dependency_matches(dep, &files))
+                    .any(|dep| waits[dep])
+            })
+            .collect::<Vec<_>>();
+        if added.is_empty() {
+            break;
+        }
+        for i in added {
+            waits[i] = true;
+        }
+    }
+    let (late, early): (Vec<_>, Vec<_>) =
+        files.into_iter().zip(waits).partition(|(_, waits)| *waits);
+    let [early, late] = [early, late].map(|part| {
+        part.into_iter()
+            .map(|(req, _)| req)
+            .collect::<Vec<FileRequest>>()
+    });
+    let written_late = |edit: &crate::edits::EditRequest| {
+        late.iter().any(|req| {
+            edit.path == req.target || walks_source_dir(req) && edit.path.starts_with(&req.target)
+        })
+    };
+    let (late_edits, early_edits) = edits
+        .into_iter()
+        .partition(|edit| edit.requires_tools || written_late(edit));
+    SplitByTools {
+        early: (early, early_edits),
+        late: (late, late_edits),
+    }
 }
 
 /// [`dependency_layers`] given every entry of the config (`known`), which
@@ -9745,6 +9833,7 @@ variants = [{{ {field} = "linux" }}]"#
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
         }
     }
 
@@ -9943,6 +10032,28 @@ variants = [{{ {field} = "linux" }}]"#
             .map(|req| req.target_raw.as_str())
             .collect::<Vec<_>>();
         assert_eq!(targets, ["/h/.config/mise/conf.d/x.toml", "/h/.ssh/key"]);
+    }
+
+    #[test]
+    fn dependents_of_an_entry_that_needs_tools_wait_with_it() {
+        let files = vec![
+            dependent("/h/early", None, &[]),
+            dependent("/h/last", None, &["/h/next"]),
+            dependent("/h/next", None, &["secrets"]),
+            FileRequest {
+                requires_tools: true,
+                ..dependent("/h/key", Some("secrets"), &["/h/early"])
+            },
+        ];
+        let split = split_by_tools(files, vec![]);
+        let targets = |files: &[FileRequest]| {
+            files
+                .iter()
+                .map(|req| req.target_raw.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&split.early.0), ["/h/early"]);
+        assert_eq!(targets(&split.late.0), ["/h/last", "/h/next", "/h/key"]);
     }
 
     fn validate_incoming_body(body: &str) -> Result<()> {
@@ -10271,6 +10382,7 @@ source = "oldrc""#,
             config_path: PathBuf::from("/mise.toml"),
             origin: origin.clone(),
             group: None,
+            requires_tools: false,
         };
         let err =
             validate_absent_edit_targets(&[absent_req(&target)], &[edit(&target)]).unwrap_err();
@@ -10490,6 +10602,7 @@ source = "oldrc""#,
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
         };
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec!["cache"], true));
@@ -10633,6 +10746,7 @@ source = "oldrc""#,
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
         }
     }
 

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# `requires_tools = true` on a dotfile entry, a group, or an edit makes
+# `mise bootstrap` apply it after it installs [tools], with those tools on PATH.
+# `mise dot apply` treats it like any other entry.
+
+mkdir -p dist tree
+cat >dist/fnox <<'SH'
+#!/bin/sh
+echo "stored for $3"
+SH
+start_http_server --dir "$PWD/dist"
+echo tree-file >tree/.tree-file
+cat >late.tera <<'TERA'
+late={{ exec(command="fnox get --file x") }}
+TERA
+
+cat >mise.toml <<TOML
+[tools]
+"http:fnox" = { version = "1.0.0", url = "http://127.0.0.1:$HTTP_PORT/fnox", bin = "fnox" }
+
+[bootstrap.hooks.pre-tools]
+run = "ls -A ~ >$PWD/before-tools"
+
+[bootstrap.hooks.post-tools]
+run = "ls -A ~ >$PWD/after-tools"
+
+[dotfiles]
+"~/.early" = { content = "early\n" }
+"~/.npmrc" = { mode = "fnox", requires_tools = true }
+"~/.late" = { source = "late.tera", mode = "template", requires_tools = true }
+"~/.dependent" = { content = "dependent\n", depends = ["~/.late"] }
+"~/.npmrc/extra" = { line = "extra=1" }
+"~/.edited/block" = { block = '{{ exec(command="fnox get --file y") }}', template = "tera", requires_tools = true }
+
+[dotfile_groups.tree]
+root = "$PWD/tree"
+mode = "copy"
+requires_tools = true
+TOML
+
+# a dry run lists the late entries and writes nothing
+assert_contains "mise bootstrap --only dotfiles,tools --dry-run" ".npmrc"
+assert_fail "test -e ~/.early"
+
+# one run installs the tool and then writes what needs it
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/.npmrc" "stored for $HOME/.npmrc
+extra=1"
+assert "cat ~/.late" "late=stored for x"
+assert "cat ~/.dependent" "dependent"
+assert_contains "cat ~/.edited" "stored for y"
+assert "cat ~/.tree-file" "tree-file"
+
+# only the entry without requires_tools was there before the tools
+assert_contains "cat before-tools" ".early"
+for late in .npmrc .late .dependent .edited .tree-file; do
+  assert_not_contains "cat before-tools" "$late"
+  assert_not_contains "cat after-tools" "$late"
+done
+
+# --skip tools still applies them, and mise dot apply treats them alike
+rm ~/.npmrc ~/.early
+assert_contains "mise bootstrap --only dotfiles --yes 2>&1" "dotfiles with requires_tools still apply"
+assert_contains "cat ~/.npmrc" "stored for"
+rm ~/.npmrc ~/.early
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/.npmrc" "stored for"
+assert "cat ~/.early" "early"
+
+# a tracked file is never written, so it has nothing to wait for
+rm mise.toml
+mkdir -p ~/.config/mise
+# schema: invalid
+cat >~/.config/mise/config.toml <<'TOML'
+[dotfiles]
+"~/.early" = { mode = "track", requires_tools = true }
+TOML
+assert_contains "mise dot status 2>&1" "requires_tools"

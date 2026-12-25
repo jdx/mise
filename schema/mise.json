@@ -8201,6 +8201,11 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "requires_tools": {
+                "type": "boolean",
+                "description": "`mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes",
+                "default": false
               }
             },
             "allOf": [
@@ -8651,6 +8656,23 @@
               {
                 "if": {
                   "properties": {
+                    "mode": {
+                      "enum": ["track", "track-local"]
+                    }
+                  },
+                  "required": ["mode"]
+                },
+                "then": {
+                  "properties": {
+                    "requires_tools": {
+                      "const": false
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
                     "merge": {
                       "const": "union"
                     }
@@ -8719,6 +8741,11 @@
             "items": {
               "type": "string"
             }
+          },
+          "requires_tools": {
+            "type": "boolean",
+            "description": "`mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too",
+            "default": false
           },
           "mode": {
             "type": "string",
@@ -8902,6 +8929,11 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "requires_tools": {
+                      "type": "boolean",
+                      "description": "`mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Always true in a group that sets it",
+                      "default": false
                     },
                     "block": {
                       "type": "string",
@@ -9408,6 +9440,23 @@
                           }
                         }
                       ]
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "mode": {
+                            "enum": ["track", "track-local"]
+                          }
+                        },
+                        "required": ["mode"]
+                      },
+                      "then": {
+                        "properties": {
+                          "requires_tools": {
+                            "const": false
+                          }
+                        }
+                      }
                     }
                   ],
                   "anyOf": [

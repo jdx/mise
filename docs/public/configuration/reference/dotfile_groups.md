@@ -11,6 +11,7 @@ named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise b
 - `dotfile_groups.<name>.root` (`string`): the directory tree the group deploys, by default the directory named after the group; a relative path resolves against dotfiles.root.
 - `dotfile_groups.<name>.target` (`string`): target directory, absolute or starting with ~/; a Tera template with the context variant targets get, such as "{{ env.HOME }}". Default: `"~"`.
 - `dotfile_groups.<name>.depends` (`string[]`): dotfile groups (by name) and whole-file entries (by target path) mise writes before it deploys this group and its entries.
+- `dotfile_groups.<name>.requires_tools` (`boolean`): `mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Default: `false`.
 - `dotfile_groups.<name>.mode` (`string`): how the tree is deployed. Choices: `"symlink-each"`, `"copy"`, `"symlink"`. Default: `"symlink-each"`.
 - `dotfile_groups.<name>.exclude` (`string[]`): glob patterns of source paths to skip, as for [dotfiles] exclude.
 - `dotfile_groups.<name>.dot_prefix` (`boolean`): deploy each source path component named `"dot-<name>"` as `".<name>"`, like GNU Stow's --dotfiles. Default: `false`.
@@ -36,6 +37,7 @@ named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise b
 - `dotfile_groups.<name>.entries.<key>.enabled` (`boolean`): false turns off an entry inherited from another config file.
 - `dotfile_groups.<name>.entries.<key>.variants` (`table[]`): OS/profile variants: history streams for track mode, or optional destinations for deployment modes. Same keys as `dotfiles.<target>.variants`, in [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md).
 - `dotfile_groups.<name>.entries.<key>.depends` (`string[]`): dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, in addition to the group's own. Not for edits or track modes.
+- `dotfile_groups.<name>.entries.<key>.requires_tools` (`boolean`): `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Always true in a group that sets it. Default: `false`.
 - `dotfile_groups.<name>.entries.<key>.block` (`string`): edit entry: block content, maintained between marker comments.
 - `dotfile_groups.<name>.entries.<key>.template` (`string`): template engine to render block content with; currently only "tera". Choices: `"tera"`.
 - `dotfile_groups.<name>.entries.<key>.line` (`string`): edit entry: exact line to ensure exists.

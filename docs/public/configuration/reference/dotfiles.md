@@ -38,6 +38,7 @@ dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target
 - `dotfiles.<target>.variants[].machine` (`boolean`): track mode only: a separate stream on every machine, never applied on another machine; must be the only variant and cannot be combined with encrypt.
 - `dotfiles.<target>.variants[].target` (`string`): deployment destination override; requires either an explicit source or a safe relative entry key when every variant has a target, and is not supported in track mode.
 - `dotfiles.<target>.depends` (`string[]`): dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, so a template, a fnox file or a copy can use files they create. A dependency that fails stops this entry and everything after it; a cycle or a name that is neither is an error. Not for edits or track modes.
+- `dotfiles.<target>.requires_tools` (`boolean`): `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes. Default: `false`.
 
 ## Examples
 

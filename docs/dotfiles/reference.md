@@ -34,6 +34,7 @@ A whole-file entry is keyed by its target path, absolute or starting with
 | `create_if_missing` | boolean         | Write the target only when nothing exists there; an existing file is left untouched. See [Create a file only if it is missing](/dotfiles/managed.html#create-if-missing).                                                         |
 | `variants`          | list of tables  | Per-machine selection: a target per machine for deployed entries, separate contents for tracked ones. See [Variant selectors](#variant-selectors).                                                                                |
 | `depends`           | list of strings | Groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry. See [Wait for other entries](/dotfiles/managed.html#depends). Not for edits or track modes.                           |
+| `requires_tools`    | boolean         | `mise bootstrap` applies this entry after it installs `[tools]`. Also for edits, not for track modes. See [Wait for your tools in a bootstrap](/dotfiles/managed.html#requires-tools).                                            |
 | `enabled`           | boolean         | `false` turns off an entry inherited from another config file.                                                                                                                                                                    |
 | `include`           | list of globs   | Track only: the files a tracked directory saves. See [Select files in a directory](/dotfiles/history.html#choose-which-files-a-directory-saves).                                                                                  |
 | `autosave`          | boolean         | Track only: `false` saves the path only on `mise dot save <path>`. See [Save some files only on request](/dotfiles/history.html#save-on-request).                                                                                 |
@@ -75,7 +76,7 @@ with `content` is an inline-content entry, and one with only `permissions`
 (no `source`, `content`, or `mode`) is a permissions-only entry. Every
 whole-file entry also accepts `enabled`; block, line, and merge edits do not,
 and mise warns and ignores an edit that sets it. Every kind except `track` and
-`track-local` accepts `depends`.
+`track-local` accepts `depends` or `requires_tools`.
 
 | Entry            | Accepts                                                                                                                                                             | Accepted, no effect              |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
