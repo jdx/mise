@@ -348,8 +348,9 @@ checked against their pinned hash. For these builders:
   Containers often lack both: start Docker or Podman with
   `--device /dev/net/tun` and install the package `iproute2` (`iproute` on
   Fedora).
-- Proxy variables such as `https_proxy` are used, but a proxy on this machine
-  (`localhost`) cannot be reached, so mise refuses to start the builder.
+- They use a proxy only if it is set in a variable such as `https_proxy`, not
+  the proxy from the macOS system settings. They cannot reach a proxy on this
+  machine (`localhost`), so mise refuses to start the builder with one.
 - mise refuses to start a builder that may run Go if your Go settings name
   private modules, for example with `GOPRIVATE`, because it could send their
   names to public servers.
