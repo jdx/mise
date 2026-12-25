@@ -537,12 +537,21 @@ impl<'a> GitBackendOptions<'a> {
     fn install_options(&self) -> BTreeMap<String, String> {
         let mut result = self.lockfile_options(&PlatformTarget::from_current());
         // Has a record of its own: `AdditionalAssetsInstallState`.
-        result.remove("additional_asset_patterns");
+        let additional_assets = result.remove("additional_asset_patterns").is_some();
         // A `url` is downloaded whatever the options that pick an asset say, and an
         // `asset_pattern` replaces autodetection and its options.
         let direct_url = result.contains_key("url");
         if direct_url {
             result.remove("asset_pattern");
+        }
+        // Additional assets still come from the release or workflow run beside a `url`.
+        if direct_url && !additional_assets {
+            for key in ["api_url", "version_prefix", "version_regex"]
+                .iter()
+                .chain(&WORKFLOW_OPTIONS)
+            {
+                result.remove(*key);
+            }
         }
         if direct_url || result.contains_key("asset_pattern") {
             for key in ["matching", "matching_regex", "libc", "no_app"] {
@@ -2529,19 +2538,21 @@ impl UnifiedGitBackend {
         if crate::install_layout::resolver::is_complete(&install_path) {
             return true;
         }
+        let expected = self.options(&tv.request.options()).install_options();
         // `mise x tool@1.0` where no config sets options for the tool asks for the version,
-        // not for an install without options.
+        // not for an install without options. An option that the registry's defaults make mise
+        // ignore, and so is not in `expected`, does not count as one.
         if matches!(
             tv.request.source(),
             ToolSource::Argument | ToolSource::Environment(..)
         ) && self
             .options(&tv.request.chosen_options())
             .install_options()
-            .is_empty()
+            .keys()
+            .all(|key| !expected.contains_key(key))
         {
             return true;
         }
-        let expected = self.options(&tv.request.options()).install_options();
         file::read_to_string(&record_path)
             .ok()
             .and_then(|body| toml::from_str::<InstallOptionsRecord>(&body).ok())
@@ -7333,6 +7344,13 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         assert!(matches(&format!(
             "asset_pattern = 'a-*'\nmatching = 'a'\nlibc = 'musl'\n{url}"
         )));
+        let release = "version_regex = '^v'\nversion_prefix = 'v'\nworkflow = 'build.yml'";
+        assert!(matches(&format!("{release}\n{url}")));
+        // Additional assets are picked from the release, whatever the `url`.
+        let url = format!("additional_asset_patterns = ['b-*']\n{url}");
+        backend.record_install_options(&config(&url)).unwrap();
+        assert!(matches(&url));
+        assert!(!matches(&format!("{release}\n{url}")));
 
         file::write(tmp.path().join(INSTALL_OPTIONS_FILENAME), "not toml").unwrap();
         assert!(!matches(""));
@@ -7372,11 +7390,12 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             tv.install_path = Some(tmp.path().to_path_buf());
             tv
         };
-        let with_bin = |source: ToolSource, bin: &str| {
+        let with_option = |source: ToolSource, key: &str, value: &str| {
             let mut options = ToolVersionOptions::default();
-            options.opts.insert("bin".into(), bin.into());
+            options.opts.insert(key.into(), value.into());
             tv(ToolRequest::new_with_options(ba.clone(), "3.27.1", options, source).unwrap())
         };
+        let with_bin = |source: ToolSource, bin: &str| with_option(source, "bin", bin);
         let config = with_bin(ToolSource::MiseToml("/tmp/mise.toml".into()), "rb");
         let bare = tv(ToolRequest::new(ba.clone(), "3.27.1", ToolSource::Argument).unwrap());
         assert_eq!(
@@ -7392,6 +7411,9 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         assert!(backend.recorded_install_options_match(&config));
         assert!(backend.recorded_install_options_match(&bare));
         assert!(!backend.recorded_install_options_match(&with_bin(ToolSource::Argument, "other")));
+        // The registry's `asset_pattern` makes mise ignore `matching`.
+        let ignored = with_option(ToolSource::Argument, "matching", "rebar");
+        assert!(backend.recorded_install_options_match(&ignored));
     }
 
     #[test]

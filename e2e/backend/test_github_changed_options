@@ -49,6 +49,26 @@ configure ""
 mise install
 assert "ls '$bin_dir'" "tiny"
 
+# One of two options removed, for each way to name the tool.
+removed() {
+  local dir="$MISE_DATA_DIR/installs/$2/2.0.0"
+  tool="$1"
+  configure ', rename_exe = "my-tiny", filter_bins = "my-tiny"'
+  mise install
+  assert "ls '$dir/.mise-bins'" "my-tiny"
+  configure ', rename_exe = "my-tiny"'
+  mise install
+  assert "ls '$dir/bin'" "my-tiny"
+  assert_fail "test -e '$dir/.mise-bins'"
+}
+removed github:jdx/tiny github-jdx-tiny
+cat <<'TOML' >"$MISE_CONFIG_DIR/config.toml"
+[tool_alias]
+aliased = "github:jdx/tiny"
+TOML
+removed aliased aliased
+tool="github:jdx/tiny"
+
 # A tool stub names its own bin, and must not replace the install a config made,
 # nor have it replaced.
 cat <<'STUB' >"$HOME/tiny"
