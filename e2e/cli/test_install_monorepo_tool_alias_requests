@@ -100,3 +100,17 @@ for layout in identity legacy; do
     done
   done
 done
+# a version on the command line is looked up with the options of each project
+export MISE_INSTALL_LAYOUT=identity
+cat >../two/hooks/backend_list_versions.lua <<'LUA'
+function PLUGIN:BackendListVersions(ctx)
+  return { versions = ctx.options.channel == "beta" and { "1.0.0", "3.0.0" } or { "1.0.0" } }
+end
+LUA
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = { version = "1.0.0", channel = "beta" }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  assert_contains "cd $dir && mise install --monorepo --dry-run kit@latest 2>&1" "kit@3.0.0"
+  assert_contains "cd $dir && mise install --monorepo --dry-run kit@latest 2>&1" "kit@2.0.0"
+done
