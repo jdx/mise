@@ -325,20 +325,26 @@ impl Fixture {
         let fresh = self.offline(local)?;
         assert_ne!(fresh, path);
         assert_eq!(fs::read_to_string(fresh)?, self.expected);
-        // Restoring checks the inputs' signatures again, with the current keys.
-        forget_retained_build(self.data.path())?;
-        assert!(
+        // The retained build does not depend on the keys that signed its inputs.
+        // Restoring checks those signatures again, with the current keys.
+        let other_keys = Client::default();
+        let replay_with_other_keys = || {
             realize(
                 &self.pkg,
                 &self.name,
                 self.root.path(),
-                &Client::default(),
+                &other_keys,
                 true,
                 Some(local),
-                no_fetch
+                no_fetch,
             )
-            .is_err()
+        };
+        assert_eq!(
+            fs::read_to_string(replay_with_other_keys()?)?,
+            self.expected
         );
+        forget_retained_build(self.data.path())?;
+        assert!(replay_with_other_keys().is_err());
         let online = self.online(local, miss)?;
         assert_eq!(fs::read_to_string(online)?, self.expected);
         assert!(self.online(local, |_| Ok(io::empty())).is_err());
