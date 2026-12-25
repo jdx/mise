@@ -703,8 +703,7 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         .fnox
         .as_ref()
         .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let mut cmd = crate::tool_path::command("fnox", &crate::tool_path::live_path(&fnox.dir))
-        .ok_or_else(|| eyre::eyre!("fnox is not installed or not on PATH"))?;
+    let mut cmd = crate::tool_path::command_by_name("fnox");
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {
         cmd.arg("--profile").arg(profile);
@@ -717,9 +716,13 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         "bootstrap secret '{}': running fnox get {}",
         declaration.name, fnox.key
     );
-    let output = cmd
-        .output()
-        .map_err(|err| eyre::eyre!("failed to run fnox: {err}"))?;
+    let output = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            eyre::eyre!("fnox is not installed or not on PATH")
+        } else {
+            eyre::eyre!("failed to run fnox: {err}")
+        }
+    })?;
     if !output.status.success() {
         bail!("`fnox get {}` failed with {}", fnox.key, output.status);
     }
