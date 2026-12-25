@@ -16,6 +16,20 @@ Write mise activation into the configured shell startup files
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview changes to shell startup files
+
+```
+mise bootstrap mise-shell-activate apply --dry-run
+```
+
+Write activation blocks without prompting
+
+```
+mise bootstrap mise-shell-activate apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

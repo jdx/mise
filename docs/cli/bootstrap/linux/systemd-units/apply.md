@@ -17,6 +17,20 @@ Install and start the configured systemd user units
 - **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview systemd user unit changes
+
+```
+mise bootstrap linux systemd-units apply --dry-run
+```
+
+Install and start units without prompting
+
+```
+mise bootstrap linux systemd-units apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

@@ -16,6 +16,20 @@ Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewa
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview firewall policy and rule changes
+
+```
+mise bootstrap firewall apply --dry-run
+```
+
+Apply the configured firewall rules (prompts when stderr is a terminal)
+
+```
+mise bootstrap firewall apply
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

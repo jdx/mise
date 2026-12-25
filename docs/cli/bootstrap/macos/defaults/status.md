@@ -16,6 +16,20 @@ Show the state of the configured macOS preferences
 - **`--missing`** — Exit with status 1 if any preference differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured macOS preferences
+
+```
+mise bootstrap macos defaults status
+```
+
+Exit with status 1 if any preference differs
+
+```
+mise bootstrap macos defaults status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

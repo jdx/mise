@@ -85,6 +85,16 @@ pub(super) enum BootstrapMacosDefaultsCommands {
 
 /// Write the configured macOS preferences
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos defaults apply --dry-run",
+        help = "Preview macOS preference changes"
+    ),
+    example(
+        "mise bootstrap macos defaults apply --yes",
+        help = "Write macOS preferences without prompting"
+    )
+)]
 pub(super) struct BootstrapMacosDefaultsApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -97,6 +107,16 @@ pub(super) struct BootstrapMacosDefaultsApply {
 
 /// Show the state of the configured macOS preferences
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos defaults status",
+        help = "Show the state of configured macOS preferences"
+    ),
+    example(
+        "mise bootstrap macos defaults status --missing",
+        help = "Exit with status 1 if any preference differs"
+    )
+)]
 pub(super) struct BootstrapMacosDefaultsStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -147,6 +167,16 @@ pub(super) struct BootstrapCommandLineToolsApply {
 
 /// Show whether the Xcode Command Line Tools are installed
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos command-line-tools status",
+        help = "Show whether Xcode Command Line Tools are installed"
+    ),
+    example(
+        "mise bootstrap macos command-line-tools status --missing",
+        help = "Exit with status 1 if the tools are not installed"
+    )
+)]
 pub(super) struct BootstrapCommandLineToolsStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -198,6 +228,16 @@ enum BootstrapLaunchdCommands {
 
 /// Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos launchd-agents apply --dry-run",
+        help = "Preview LaunchAgent changes"
+    ),
+    example(
+        "mise bootstrap macos launchd-agents apply --yes",
+        help = "Install and load LaunchAgents without prompting"
+    )
+)]
 struct BootstrapLaunchdApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -214,6 +254,16 @@ struct BootstrapLaunchdApply {
 
 /// Show the state of the configured LaunchAgents
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos launchd-agents status",
+        help = "Show the state of configured LaunchAgents"
+    ),
+    example(
+        "mise bootstrap macos launchd-agents status --missing",
+        help = "Exit with status 1 if any LaunchAgent differs"
+    )
+)]
 struct BootstrapLaunchdStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -246,6 +296,16 @@ pub(super) enum BootstrapLaunchdDaemonsCommands {
 
 /// Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos launchd-daemons apply --dry-run",
+        help = "Preview LaunchDaemon changes"
+    ),
+    example(
+        "mise bootstrap macos launchd-daemons apply --yes",
+        help = "Install and load LaunchDaemons without prompting"
+    )
+)]
 pub(super) struct BootstrapLaunchdDaemonsApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -262,6 +322,16 @@ pub(super) struct BootstrapLaunchdDaemonsApply {
 
 /// Show the state of the configured LaunchDaemons
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos launchd-daemons status",
+        help = "Show the state of configured LaunchDaemons"
+    ),
+    example(
+        "mise bootstrap macos launchd-daemons status --missing",
+        help = "Exit with status 1 if any LaunchDaemon differs"
+    )
+)]
 pub(super) struct BootstrapLaunchdDaemonsStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]

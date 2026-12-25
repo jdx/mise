@@ -34,6 +34,16 @@ enum BootstrapShellCommands {
 
 /// Write mise activation into the configured shell startup files
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap mise-shell-activate apply --dry-run",
+        help = "Preview changes to shell startup files"
+    ),
+    example(
+        "mise bootstrap mise-shell-activate apply --yes",
+        help = "Write activation blocks without prompting"
+    )
+)]
 struct BootstrapShellApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -46,6 +56,16 @@ struct BootstrapShellApply {
 
 /// Show the state of the configured shell activation
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap mise-shell-activate status",
+        help = "Show the state of configured shell activations"
+    ),
+    example(
+        "mise bootstrap mise-shell-activate status --missing",
+        help = "Exit with status 1 if any activation differs"
+    )
+)]
 struct BootstrapShellStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -75,6 +95,16 @@ enum BootstrapUserCommands {
 
 /// Set your login shell from `[bootstrap.user]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap user apply --dry-run",
+        help = "Preview login shell changes"
+    ),
+    example(
+        "mise bootstrap user apply --yes",
+        help = "Skip the mise confirmation prompt (chsh or sudo may still ask for authentication)"
+    )
+)]
 struct BootstrapUserApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -87,6 +117,16 @@ struct BootstrapUserApply {
 
 /// Show whether your login shell matches `[bootstrap.user]`
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap user status",
+        help = "Show whether your login shell matches the config"
+    ),
+    example(
+        "mise bootstrap user status --missing",
+        help = "Exit with status 1 if your login shell differs"
+    )
+)]
 struct BootstrapUserStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]

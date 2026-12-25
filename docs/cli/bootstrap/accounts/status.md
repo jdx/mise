@@ -16,6 +16,20 @@ Show the state of the configured Linux and macOS users and groups
 - **`--missing`** — Exit with status 1 if any account differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured users and groups
+
+```
+mise bootstrap accounts status
+```
+
+Exit with status 1 if any account differs from the config
+
+```
+mise bootstrap accounts status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

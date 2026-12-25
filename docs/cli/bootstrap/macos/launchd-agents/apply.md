@@ -17,6 +17,20 @@ Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`
 - **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview LaunchAgent changes
+
+```
+mise bootstrap macos launchd-agents apply --dry-run
+```
+
+Install and load LaunchAgents without prompting
+
+```
+mise bootstrap macos launchd-agents apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

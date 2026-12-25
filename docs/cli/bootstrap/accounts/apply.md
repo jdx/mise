@@ -17,6 +17,20 @@ Create, update, or remove the configured Linux and macOS users and groups
 - **`--except-user <USER>`** — Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview user and group changes
+
+```
+mise bootstrap accounts apply --dry-run
+```
+
+Apply user and group changes without prompting
+
+```
+mise bootstrap accounts apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation
