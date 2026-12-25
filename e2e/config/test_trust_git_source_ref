@@ -54,7 +54,7 @@ for name in "$tool" mytool; do
   mise install
   assert "gitpkg" "published"
 
-  for version in "$commit" "tag:$commit" "commit=$commit" "tag:commit=$commit" refs/pull/1/head pull/1/head; do
+  for version in "$commit" "tag:$commit" "commit=$commit" "tag:commit=$commit" refs/pull/1/head pull/1/head "v1-1-g$commit"; do
     printf '[tools]\n"%s" = "%s"\n' "$name" "$version" >project/mise.toml
     assert_fail_contains "cd project && gitpkg 2>&1 </dev/null" "not trusted"
     rm project/mise.toml
@@ -77,6 +77,14 @@ done
 printf '[tools]\nmytool = "%s"\n' "$commit" >project/mise.toml
 (cd project && mise trust)
 assert_contains "cd project && gitpkg 2>/dev/null </dev/null" "UNPUBLISHED"
+
+# npm hands a ref that is no branch or tag to `git checkout`, which reads the commit out of a
+# name like the one `git describe` prints
+if ! command -v npm >/dev/null 2>&1; then
+  mise use -g node@24
+fi
+printf '[tools]\nmytool = "v1-1-g%s"\n' "$commit" >project/mise.toml
+assert_contains "cd project && MISE_NPM_PACKAGE_MANAGER=npm gitpkg 2>/dev/null </dev/null" "UNPUBLISHED"
 
 # a backend the user's environment selects hides the alias and the install from git
 mkdir override

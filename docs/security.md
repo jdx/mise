@@ -187,6 +187,8 @@ repository published, such as the head of a pull request, so a project config
 needs trust when the version of such a tool is:
 
 - hexadecimal digits only, four or more, which can be a commit ID (`5a457dc`)
+- a name that ends in `-g` and a commit ID, as `git describe` prints
+  (`v1.0.0-3-g5a457dc`), which Git can read as that commit
 - a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
   `pull/1/head` or `merge-requests/1/head`
 - anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
