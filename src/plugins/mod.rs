@@ -14,7 +14,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use heck::ToKebabCase;
 use regex::Regex;
 pub(crate) use script_manager::{Script, ScriptManager};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
@@ -265,6 +265,15 @@ impl PluginType {
             Self::Vfox
         } else {
             Self::Asdf
+        })
+    }
+
+    /// The type that a prefixed key of the `[plugins]` table `entries` gives the plugin
+    /// `plugin_name`.
+    pub(crate) fn configured(entries: &HashMap<String, String>, plugin_name: &str) -> Option<Self> {
+        entries.keys().find_map(|key| {
+            let (plugin_type, name) = Self::from_plugin_config(key);
+            (key != name && name == plugin_name).then_some(plugin_type)
         })
     }
 
@@ -1015,7 +1024,7 @@ fn is_cloned_from(git: &Git, installed_url: &str, url: &str) -> bool {
 
 /// Strips credentials from a git URL before it is shown to the user, since
 /// drift warnings end up in install logs and shared `mise doctor` reports.
-fn display_git_url(url: &str) -> String {
+pub(crate) fn display_git_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         // scp-style `user@host:path` can't carry a password.
         return url.to_string();

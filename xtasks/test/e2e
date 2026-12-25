@@ -4,7 +4,7 @@
 #MISE description="Run end-to-end tests"
 # What the tests read, so `mise run --on <host> test:e2e` can send it. With
 # `outputs = []`, freshness checks never skip the tests.
-#MISE sources=["e2e/**", "test/**", "scripts/**", ".release-skip-e2e", "Cargo.toml", "crates/**", "schema/**", "registry/**", "vendor/aqua-registry/**"]
+#MISE sources=["e2e/**", "packaging/claude-code/**", "docs/public/claude-code/**", ".claude-plugin/**", "test/**", "scripts/**", ".release-skip-e2e", "Cargo.toml", "crates/**", "schema/**", "registry/**", "vendor/aqua-registry/**"]
 #MISE outputs=[]
 set -euo pipefail
 

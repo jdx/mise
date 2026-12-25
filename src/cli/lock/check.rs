@@ -46,6 +46,16 @@ fn provenance(entry: Option<&PlatformInfo>) -> String {
     }
 }
 
+/// `request` with the backend of its lockfile entry, which `mise lock` keeps for it even
+/// where the project's own config chooses another.
+fn with_locked_backend(config: &Config, request: ToolRequest) -> Result<ToolRequest> {
+    let locked = (request.lockfile_resolve(config)?).and_then(|entry| entry.backend);
+    Ok(match locked {
+        Some(locked) => request.with_recorded_backend(&locked),
+        None => request,
+    })
+}
+
 /// What checking one lockfile found.
 struct LockfileCheck {
     path: PathBuf,
@@ -284,6 +294,11 @@ impl Lock {
                 requests.push(request);
             }
         };
+        // A pipx tool can select a Python, so it matters whose backend a tool gets.
+        let as_locked = |request: ToolRequest| match setup.projects {
+            Some(_) => with_locked_backend(config, request),
+            None => Ok(request),
+        };
         for (path, cf) in setup.effective_config_files.iter() {
             let source = cf.source();
             let idiomatic_here = source.is_idiomatic_version_file()
@@ -295,12 +310,16 @@ impl Lock {
             if !(config_paths.contains(path) || idiomatic_here) {
                 continue;
             }
-            for (ba, tool_requests, _) in cf.to_tool_request_set()?.iter() {
-                for request in tool_requests {
-                    select_python(ba, request)?;
-                }
-                if named(ba) {
-                    tool_requests.iter().cloned().for_each(&mut push);
+            let declared = match setup.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref())?,
+                None => cf.to_tool_request_set()?,
+            };
+            for request in declared.tools.into_values().flatten() {
+                let ba = request.ba().clone();
+                let request = as_locked(request)?;
+                select_python(&ba, &request)?;
+                if named(&ba) {
+                    push(request);
                 }
             }
         }
@@ -324,12 +343,12 @@ impl Lock {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
-                let request = ToolRequest::new_with_options(
+                let request = as_locked(ToolRequest::new_with_options(
                     tool.ba.clone(),
                     &request.version(),
                     request.options(),
                     ToolSource::MiseToml(config_path.clone()),
-                )?;
+                )?)?;
                 select_python(&tool.ba, &request)?;
                 if named(&tool.ba) {
                     push(request);

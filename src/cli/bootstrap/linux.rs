@@ -68,6 +68,16 @@ enum BootstrapSystemdCommands {
 
 /// Install and start the configured systemd user units
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap linux systemd-units apply --dry-run",
+        help = "Preview systemd user unit changes"
+    ),
+    example(
+        "mise bootstrap linux systemd-units apply --yes",
+        help = "Install and start units without prompting"
+    )
+)]
 struct BootstrapSystemdApply {
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
@@ -84,6 +94,16 @@ struct BootstrapSystemdApply {
 
 /// Show the state of the configured systemd user units
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap linux systemd-units status",
+        help = "Show the state of configured systemd user units"
+    ),
+    example(
+        "mise bootstrap linux systemd-units status --missing",
+        help = "Exit with status 1 if any unit differs from the config"
+    )
+)]
 struct BootstrapSystemdStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]

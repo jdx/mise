@@ -16,6 +16,20 @@ Show whether your login shell matches `[bootstrap.user]`
 - **`--missing`** — Exit with status 1 if your login shell differs from the config
 - **`-h --help`** — Print help
 
+## Examples
+
+Show whether your login shell matches the config
+
+```
+mise bootstrap user status
+```
+
+Exit with status 1 if your login shell differs
+
+```
+mise bootstrap user status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

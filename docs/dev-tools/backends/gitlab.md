@@ -7,8 +7,8 @@ description: "Install prebuilt tools from GitLab release links on gitlab.com or 
 The `gitlab` backend installs a tool from the files linked in a GitLab project's
 releases, on gitlab.com or a self-managed instance. It shares its implementation
 with the [github backend](/dev-tools/backends/github.html) and accepts the same
-[tool options](/dev-tools/backends/github.html#tool-options); this page covers
-what is different.
+[tool options](/dev-tools/backends/github.html#tool-options), except the
+GitHub-only attestation and SLSA options.
 
 ## Usage
 
@@ -57,18 +57,33 @@ add a `platforms` entry.
 
 ### Link names
 
-Because mise matches release links by display name, write `asset_pattern` and
-`matching` against the names shown on the Releases page. The download itself is
-saved under the file name in the link's URL, the same name `mise.lock` and a
-later locked install use. A link named `for Linux x86_64` that points at
-`tool-linux.tar.gz` is downloaded as `tool-linux.tar.gz` and extracted. When
-that URL name has no archive extension, set
-[`format`](/dev-tools/backends/github.html#format) for an archive; otherwise
-mise copies it as a raw executable. A raw binary installs under that name with
-platform suffixes removed, so `app_linux_amd64` becomes `app`; set
-[`bin`](/dev-tools/backends/github.html#bin), as in the example above, or
-[`rename_exe`](/dev-tools/backends/github.html#rename-exe) to choose another
-command name.
+mise matches release links by their display name on the Releases page, so write
+`asset_pattern` and `matching` against those labels rather than the target file
+name.
+
+The download itself is saved under the file name in the link's direct asset URL
+(`direct_asset_url` in the GitLab API), which is also the name `mise.lock` and
+locked installs use. GitLab derives `direct_asset_url` from
+`direct_asset_path`, so that file name can differ from the file name in the
+link's `url`:
+
+- If a link labeled `for Linux x86_64` points to `tool-linux.tar.gz`, match the
+  label and mise extracts the archive automatically:
+
+  ```toml
+  [tools."gitlab:myorg/mytool"]
+  version = "1.0.0"
+  asset_pattern = "for Linux x86_64"
+  ```
+
+- If the URL has no archive extension, set
+  [`format`](/dev-tools/backends/github.html#format) for an archive; otherwise
+  mise copies it as a raw executable.
+- A raw binary installs under the URL file name with platform suffixes removed
+  (for example, `app_linux_amd64` becomes `app`). Set
+  [`bin`](/dev-tools/backends/github.html#bin), as in the GitLab Runner example
+  above, or [`rename_exe`](/dev-tools/backends/github.html#rename-exe) to choose
+  another command name.
 
 ### Version listing
 
@@ -125,3 +140,12 @@ backend``.
 The [`gitlab` settings](/configuration/settings.html#gitlab) choose the token
 mise sends; see
 [GitHub, GitLab, and Forgejo tokens](/dev-tools/github-tokens.html).
+
+## Troubleshooting
+
+| Symptom                                         | Cause and fix                                                                                                                                                                                                         |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Project lives inside nested subgroups           | Write the full path in the tool identifier, such as `gitlab:group/subgroup/project`; mise URL-encodes the path for the GitLab API automatically.                                                                      |
+| `401` or `403` in GitLab CI with `CI_JOB_TOKEN` | mise sends GitLab tokens in an `Authorization: Bearer` header rather than `JOB-TOKEN` or `PRIVATE-TOKEN`. Use a personal, project, or group access token in `MISE_GITLAB_TOKEN` and check `mise token gitlab <host>`. |
+| Older release is missing from `mise ls-remote`  | mise fetches only the newest 100 releases by default. Set `MISE_LIST_ALL_VERSIONS=1` to paginate all releases, or pin the exact version directly (such as `@16.8.0`).                                                 |
+| No matching asset found for a release           | mise matches `asset_pattern` and `matching` against the link's display name on the Releases page, not the URL file name, and ignores GitLab's auto-generated source archives.                                         |

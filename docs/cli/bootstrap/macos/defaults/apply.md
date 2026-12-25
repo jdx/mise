@@ -16,6 +16,20 @@ Write the configured macOS preferences
 - **`-y --yes`** — Skip the confirmation prompt
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview macOS preference changes
+
+```
+mise bootstrap macos defaults apply --dry-run
+```
+
+Write macOS preferences without prompting
+
+```
+mise bootstrap macos defaults apply --yes
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

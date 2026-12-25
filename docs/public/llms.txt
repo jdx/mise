@@ -37,11 +37,11 @@ pages for the version that is installed, as a skill for coding agents:
 - [gitlab](https://mise.jdx.dev/dev-tools/backends/gitlab.md): Install prebuilt tools from GitLab release links on gitlab.com or a self-managed instance.
 - [go](https://mise.jdx.dev/dev-tools/backends/go.md): Build and install Go command-line packages with go install, using the Go version configured in mise.
 - [http](https://mise.jdx.dev/dev-tools/backends/http.md): Install a binary, script or archive from a URL, with URL templates, version lists and checksums.
-- [nix (experimental)](https://mise.jdx.dev/dev-tools/backends/nix.md): Install tools from nixpkgs, and build, run or develop local Nix flakes, without installing Nix.
+- [nix (experimental)](https://mise.jdx.dev/dev-tools/backends/nix.md): Install nixpkgs tools and build, run, or develop local Nix flakes with mise, powered by jdix, without installing Nix.
 - [npm](https://mise.jdx.dev/dev-tools/backends/npm.md): Install npm command-line packages, each in its own directory, with the embedded aube installer.
 - [packslip](https://mise.jdx.dev/dev-tools/backends/packslip.md): Install tools from signed packslip releases, with publisher verification, checksum checks, and version-matched completions and skills.
 - [Verification and policy](https://mise.jdx.dev/dev-tools/packslip-verification.md): Understand how mise finds packslip releases, verifies their publishers, enforces trust policies, and picks a build for your platform.
-- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use the man pages, shell completions, and agent skills a packslip release declares, matched to the tool version active in each project.
+- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use man pages, shell completions, and agent skills from packslip releases, plus declare completions for tools from other backends.
 - [pypi](https://mise.jdx.dev/dev-tools/backends/pypi.md): Install Python command-line applications from PyPI or Git into isolated environments.
 - [s3](https://mise.jdx.dev/dev-tools/backends/s3.md): Install tools from Amazon S3 or S3-compatible storage such as MinIO, using your AWS credentials.
 - [spinel (experimental)](https://mise.jdx.dev/dev-tools/backends/spinel.md): Compile a Ruby command-line tool from GitHub into a native executable with Spinel.
@@ -50,6 +50,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Shims](https://mise.jdx.dev/dev-tools/shims.md): Choose between shell activation, shims and mise exec, and run the right tool version from editors and scripts.
 - [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.md): Use [tool_alias] to point a tool name at a different backend or give a version request a stable name.
 - [Tool stubs](https://mise.jdx.dev/dev-tools/tool-stubs.md): Commit an executable file that names one tool and version, so ./bin/tool installs and runs it through mise.
+- [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
 - [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
 - [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
 - [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
@@ -105,7 +106,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Remote cache protocol](https://mise.jdx.dev/tasks/remote-cache-protocol.md): Implement a server or client for version 1 of the protocol behind mise's remote task cache.
 - [Remote task execution](https://mise.jdx.dev/tasks/remote-execution.md): Run a task's commands on another machine over SSH with mise run --on, and get its output and declared outputs back.
 - [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.md): Run tasks across the projects in one repository with //path:task names, per-project tools and environment, and shared root configuration.
-- [Workspace project graph (experimental)](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
+- [Workspace project graph](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
 - [Project dependencies (experimental)](https://mise.jdx.dev/dev-tools/deps.md): Run your project's package installers, such as npm install or uv sync, when their lockfiles change or their outputs go missing.
 - [OpenTelemetry (experimental)](https://mise.jdx.dev/tasks/opentelemetry.md): Export OpenTelemetry traces and task output logs from mise run to Jaeger, Grafana Tempo, or any OTLP backend.
 - [Task configuration reference](https://mise.jdx.dev/tasks/task-configuration.md): Look up every task property, task_config option, task environment variable, and setting that controls mise tasks.
@@ -130,7 +131,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.md): Lend a remote host read-only access to private GitHub repositories for one SSH session, without copying your token to it.
 - [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and applies only commits signed by allowed SSH keys.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/index.md): Declare machine-wide packages in mise.toml and install them with apt, Homebrew, WinGet, and other package managers.
-- [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install Alpine Linux packages with apk from mise.toml, including version pins.
+- [apk](https://mise.jdx.dev/bootstrap/packages/apk.md): Install and upgrade Alpine Linux packages with apk from mise.toml, including version pins and rootless elevation behavior.
 - [apt](https://mise.jdx.dev/bootstrap/packages/apt.md): Install and remove Debian and Ubuntu packages and apt sources with apt-get from mise.toml, including version pins.
 - [aur](https://mise.jdx.dev/bootstrap/packages/aur.md): Install Arch User Repository packages from mise.toml with the yay or paru AUR helper.
 - [brew](https://mise.jdx.dev/bootstrap/packages/brew.md): Install Homebrew formulae into the standard Homebrew prefix, with or without Homebrew installed.
@@ -208,7 +209,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Backend plugins](https://mise.jdx.dev/backend-plugin-development.md): Write a Lua plugin that installs a family of tools under its own prefix, such as acme:deploy.
 - [Environment plugins](https://mise.jdx.dev/env-plugin-development.md): Write a Lua plugin that sets environment variables and PATH entries from an [env] directive.
 - [Package manager plugins](https://mise.jdx.dev/package-plugin-development.md): Write a Lua plugin that adds a package manager, such as VS Code extensions, to bootstrap packages.
-- [Settings plugins](https://mise.jdx.dev/settings-plugin-development.md): [experimental] Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop.
+- [Settings plugins (experimental)](https://mise.jdx.dev/settings-plugin-development.md): Write an experimental Lua plugin that reads and writes bootstrap settings from mise.toml, such as desktop or app preferences.
 - [Plugin Lua reference](https://mise.jdx.dev/plugin-lua-modules.md): Look up the globals, metadata fields, hook files and Lua modules that mise provides to plugin hooks.
 - [Publishing plugins](https://mise.jdx.dev/plugin-publishing.md): Release a mise plugin from Git or as a signed archive, test the published revision, and show users how to pin it.
 - [asdf plugins (legacy)](https://mise.jdx.dev/asdf-legacy-plugins.md): Use, maintain and test shell-script asdf plugins with mise, and port them to Lua tool plugins.
@@ -239,7 +240,6 @@ pages for the version that is installed, as a skill for coding agents:
 - [Releases](https://mise.jdx.dev/releases.md): Browse every mise release with its number of changes and the issues resolved since September 2026, and learn how version numbers work.
 - [Contact](https://mise.jdx.dev/contact.md): Find where to ask questions, report bugs and security issues, suggest features, and reach the mise maintainer.
 - [Demo](https://mise.jdx.dev/demo.md): Watch mise run one-off commands with mise exec, install global tools, and switch Node.js versions between a global default and a project.
-- [mise run: the song](https://mise.jdx.dev/mise-en-place.md): Watch the mise run music video, the mise theme song, and read the lyrics. Download the video in 1080p or 4K, or the MP3.
 - [External resources](https://mise.jdx.dev/external-resources.md): Find community articles, podcasts, and videos about mise, and other tools from its author that work alongside it.
 
 ## Contributing
@@ -251,4 +251,4 @@ pages for the version that is installed, as a skill for coding agents:
 
 ## CLI reference
 
-- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 290 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
+- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 292 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).

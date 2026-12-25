@@ -43,9 +43,10 @@ pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
     let docs = root.join("docs");
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (path, file) in walk(&docs, "")? {
-        // The home page is a layout of components, and the README is for
-        // people who edit the docs.
-        if path == "index.md" || path == "README.md" {
+        // The home page is a layout of components, the README is for people who
+        // edit the docs, and mise-en-place.md is the theme song page (matched
+        // by excludedFromLlms in docs/.vitepress/llms.ts).
+        if path == "index.md" || path == "README.md" || path == "mise-en-place.md" {
             continue;
         }
         if path.ends_with(".md") {

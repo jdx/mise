@@ -493,6 +493,26 @@ curl -sf -X PATCH -d "$body" "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/
 # ...and when they reopen it.
 python3 ../close.py open
 assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+# One that someone closes while the run verifies its update gets no new commit
+# and no pull request in its place.
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tasks.close]
+run = "python3 \"$PWD/../close.py\""
+EOF
+pushed=$(git -C "$REMOTE" rev-parse mise/upgrade)
+posts_before=$(grep -c '"POST"' "$API_LOG")
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-verify close 2>&1" "pull request #1 was closed during the run"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$pushed"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+rm "$MISE_CONFIG_DIR/config.toml"
+# Nor does one that someone closes as the push lands.
+python3 ../close.py open
+printf '#!/bin/sh\npython3 "%s/../close.py"\n' "$PWD" >"$REMOTE/hooks/post-receive"
+chmod +x "$REMOTE/hooks/post-receive"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr 2>&1" "pull request #1 was closed while mise/upgrade was pushed"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+rm "$REMOTE/hooks/post-receive"
+python3 ../close.py open
 
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main
@@ -918,3 +938,86 @@ done
 for dep in nested resolution pnpm portal catalog; do
   assert_fail_contains "mise --cd overrides upgrade --deps --pr" "overrides/$dep/package.json"
 done
+
+# A project with [skills] and no tools gets a pull request for them, of its own.
+cat >"$HOME/fake-ssh" <<'SSH'
+#!/usr/bin/env bash
+# the last argument is the command for the server
+eval "${!#}"
+SSH
+chmod +x "$HOME/fake-ssh"
+export GIT_SSH_COMMAND="$HOME/fake-ssh" GIT_SSH_VARIANT=simple MISE_EXPERIMENTAL=1
+skills="$HOME/skills-work"
+git init -q -b main "$skills"
+skill() {
+  mkdir -p "$skills/skills/pdf"
+  printf -- '---\nname: pdf\n---\n%s\n' "$1" >"$skills/skills/pdf/SKILL.md"
+  git -C "$skills" add -A
+  GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+    git -C "$skills" -c user.name=t -c user.email=t@example.com commit -qm "$1"
+}
+skill one
+git clone -q --bare "$skills" "$HOME/skills.git"
+mkdir ../with-skills
+cd ../with-skills || exit 1
+git init -q -b with-skills
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$ORIGIN"
+printf '%s\n' '[skills.pdf]' "source = \"git::ssh://git@git.example.com$HOME/skills.git\"" 'ref = "main"' >mise.toml
+printf '.agents\n.claude\n' >.gitignore
+assert_succeed "mise lock"
+git add -A
+git commit -qm init
+git push -q origin with-skills
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .tools, .skills]'" '["mise/upgrade-tools",[],true]'
+assert_contains "mise upgrade --pr --dry-run" "  skills"
+# With groups in several directories, one of them takes the project's skills.
+cp mise.toml ../skills.toml
+mkdir a b
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.a]
+dir = "a"
+tools = ["*"]
+
+[upgrade_prs.groups.b]
+dir = "b"
+tools = ["*"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",null]'
+# One in a directory whose own config declares skills moves only those.
+sed 's/skills.pdf/skills.own/' ../skills.toml >b/mise.toml
+mise trust -q b/mise.toml
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",true]
+["mise/upgrade-b",true]'
+# The first directory leaves them to it, also when it sees them.
+mkdir a/c
+mv b/mise.toml a/mise.toml
+mise trust -q a/mise.toml
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.a]
+dir = "a/c"
+tools = ["*"]
+
+[upgrade_prs.groups.b]
+dir = "a"
+tools = ["*"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",null]
+["mise/upgrade-b",true]'
+# A fragment's skills are its directory's too.
+mkdir -p a/mise/conf.d/skills
+mv a/mise.toml a/mise/conf.d/skills/mise.toml
+mise trust -q a/mise/conf.d/skills/mise.toml
+assert "mise upgrade --pr --dry-run --json | jq -c '.[] | [.branch, .skills]'" '["mise/upgrade-a",null]
+["mise/upgrade-b",true]'
+rm -r a b
+mv ../skills.toml mise.toml
+skill two
+git -C "$skills" push -q "$HOME/skills.git" main
+: >"$API_LOG"
+assert_contains "mise upgrade --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/upgrade-tools:mise.lock" "$(git -C "$skills" rev-parse HEAD)"
+assert "jq -r 'select(.method == \"POST\") | .body.title' <$API_LOG" "chore(deps): upgrade skills"

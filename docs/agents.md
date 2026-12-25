@@ -23,6 +23,59 @@ works without a prompt. Running it before each command gives the agent the same
 
 ## Claude Code {#claude-code}
 
+### Install the plugin {#claude-code-plugin}
+
+The `mise` plugin sets up Claude Code for every project on the machine. In a
+Claude Code session, add mise's marketplace and install the plugin from it:
+
+```text
+/plugin marketplace add https://mise.jdx.dev/claude-code/marketplace.json
+/plugin install mise@mise
+```
+
+In a terminal, run `claude plugin` with the same arguments. Start a new session
+afterwards, because the hook runs when a session starts.
+
+The plugin has two parts, and both use the mise you have installed:
+
+- The hook from [the next section](#claude-code-hook), for bash and zsh. It does
+  nothing when `mise` is not on the `PATH` of Claude's shell. In that case add
+  mise's directory to `PATH`, or set up the hook by hand with an absolute path.
+- A short skill that sends Claude to [the skill inside mise](#mise-skill), so
+  the instructions match your version. If your global config puts another skill
+  named `mise` in its place, Claude reads that one. You do not need
+  `mise skills sync` for Claude Code as well.
+
+The plugin does not install mise or a project's tools, and does not trust
+config. Remove the hook from your `settings.json` if you added it by hand. On
+Windows, the hook needs Git Bash.
+
+Claude Code does not update plugins from this marketplace by itself unless you
+turn on auto-update for it in `/plugin`. `claude plugin update mise@mise`
+updates it by hand.
+
+### Use the plugin in cloud sessions {#claude-code-cloud}
+
+[Cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web) load
+plugins from your claude.ai account, not from your machine or from a
+marketplace in the repository's `.claude/settings.json`:
+
+1. On [claude.ai](https://claude.ai/customize/plugins), add `jdx/mise` as a
+   marketplace, then add the `mise` plugin from it. The address above does not
+   work here: claude.ai takes a repository, and `mise.jdx.dev` is not one of the
+   domains a cloud environment allows by default.
+2. In the cloud environment's setup script, install mise:
+
+   ```sh
+   npm install -g mise
+   ```
+
+3. Start a new session, and ask Claude to run `mise trust` if the project's
+   config [needs trust](/security.html#configuration-trust). Until then,
+   commands such as `node` can fail with a trust error.
+
+### Set up the hook by hand {#claude-code-hook}
+
 Claude Code sources the file named by `$CLAUDE_ENV_FILE` before each Bash
 command it runs. Only `SessionStart`, `Setup`, `CwdChanged` and `FileChanged`
 hooks can write to it. Add this to
@@ -204,7 +257,7 @@ mise skills sync --global
 
 This links the skill into `~/.agents/skills`, into `~/.claude/skills` when only
 that exists, or into the directories you
-[chose](/dev-tools/packslip-resources.html#choose-a-skill-directory). To put it
+[chose](/dev-tools/skills.html#choose-a-skill-directory). To put it
 in one project instead, name the directory: `mise skills sync --dir .agents/skills`.
 A plain `mise skills sync` links only the skills of the project's own tools, as
 it does for the skills of global tools. With
@@ -215,7 +268,7 @@ The link points at a directory mise rewrites in place, so it survives an
 upgrade of mise. mise brings the files up to date the next time it lists skills
 or installs a tool.
 
-A skill named `mise` that [`[skills]`](/dev-tools/packslip-resources.html#declared-skills)
+A skill named `mise` that [`[skills]`](/dev-tools/skills.html#declared-skills)
 declares or an active tool ships is used in place of the built-in one. Set
 [`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
 leave the built-in skill out.
@@ -237,7 +290,7 @@ That includes mise installing mise:
 Where that tool is active, `mise skills ls` lists one `mise` skill, the
 installed release's, under that tool. It describes that version, which need not
 be the mise you are running. `skills.builtin = false` does not leave it out,
-since it is the tool's. [`skills = false`](/dev-tools/packslip-resources.html#leave-out-a-tools-skills)
+since it is the tool's. [`skills = false`](/dev-tools/skills.html#leave-out-a-tools-skills)
 on the tool does, and the built-in skill is listed again. It is also what you
 get with a release that has no `mise.skill.tar.gz`.
 

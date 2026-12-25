@@ -16,6 +16,20 @@ Show the state of services from `[bootstrap.services]`
 - **`--missing`** — Exit with status 1 if any service differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of every declared service
+
+```
+mise bootstrap services status
+```
+
+Exit with status 1 if any service differs from the config
+
+```
+mise bootstrap services status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

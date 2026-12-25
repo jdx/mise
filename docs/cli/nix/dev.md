@@ -126,6 +126,6 @@ mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go bu
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Run standalone flake commands](/dev-tools/backends/nix.html#mise-nix-commands).
 - [`mise nix <SUBCOMMAND>`](/cli/nix.html).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -15,6 +15,20 @@ Show whether declared package manager plugins are installed and whether their gi
 - **`--missing`** — Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of declared package manager plugins
+
+```
+mise bootstrap plugins status
+```
+
+Exit with status 1 if any plugin is missing or differs
+
+```
+mise bootstrap plugins status --missing
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

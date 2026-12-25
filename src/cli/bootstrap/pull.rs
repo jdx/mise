@@ -198,7 +198,17 @@ struct BootstrapPullInstall {
 /// tried at once. Exits with status 1 when the run fetched nothing, refused
 /// the commit, or failed to apply it.
 #[derive(Debug, usage_rs::Args)]
-#[usage(verbatim_doc_comment)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "sudo mise bootstrap pull run",
+        help = "Fetch, verify, and apply the pinned repository once"
+    ),
+    example(
+        "sudo mise bootstrap pull run --force",
+        help = "Re-apply the verified commit even if already applied"
+    )
+)]
 struct BootstrapPullRun {
     /// Directory pull mode uses (see `install --dir`)
     #[usage(long, value_name = "DIR")]
@@ -243,7 +253,17 @@ struct BootstrapPullStatus {
 /// directory stays unless `--purge` is given. What the bootstrap applied
 /// stays on the host either way.
 #[derive(Debug, usage_rs::Args)]
-#[usage(verbatim_doc_comment)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "sudo mise bootstrap pull uninstall",
+        help = "Stop and remove the pull service while keeping the pull directory"
+    ),
+    example(
+        "sudo mise bootstrap pull uninstall --purge",
+        help = "Remove the pull service and delete the pull directory"
+    )
+)]
 struct BootstrapPullUninstall {
     /// Directory pull mode uses (see `install --dir`)
     #[usage(long, value_name = "DIR")]

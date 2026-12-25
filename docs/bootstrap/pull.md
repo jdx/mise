@@ -125,29 +125,32 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   - [dotfiles](/dotfiles.html), [shell activation](/bootstrap/shell.html), and
     [repositories](/bootstrap/repos.html)
   - [tools](/dev-tools/index.html), installed in the account's mise directories
-
-  Root starts a mise as the account for each of these parts and sends it a
-  copy of the checkout, without `.git`, on stdin. That mise unpacks the copy
-  into `bootstrap-user/config` in its own
-  [state directory](/directories.html), normally
-  `~/.local/state/mise/bootstrap-user/config`, which only the account can
-  read, and applies the part from there, without hooks. Dotfiles linked from
-  the repository link into that copy. The first such part of each run
-  replaces it, and each later part refreshes the files root's checkout has,
-  so a relative [repository](/bootstrap/repos.html) cloned into it stays for
-  the rest of the run and is cloned again on the next. A dry run previews
-  from a separate copy, so it leaves the links alone but lists every linked
-  dotfile as changed. The account never
-  reads root's checkout, and root never writes into
-  a directory the account owns, so root never works in a Homebrew prefix or
-  home directory that the account could redirect. The account's own global
-  config is not loaded: only the verified checkout applies. Secret inputs
-  that only root can read are not available to these parts.
-
 - The [host checks](/bootstrap/macos-host.html) run as root but treat the
   account as the user running bootstrap: `auto_login = true` expects it, and
   `screen_lock` reads the account's screen lock, in its login session
   (`launchctl asuser`).
+
+### How per-user parts run
+
+For each per-user part, root starts a `mise` process as the account and sends
+it a copy of the checkout (without `.git`) on stdin. That process unpacks the
+copy into `bootstrap-user/config` inside its own
+[state directory](/directories.html), normally
+`~/.local/state/mise/bootstrap-user/config`, which only the account can read,
+and applies the part from there without hooks.
+
+The first per-user part of a run replaces that directory, and each later part
+refreshes the files from root's checkout, so a relative
+[repository](/bootstrap/repos.html) cloned into it stays for the rest of the
+run and is cloned again on the next run. Dotfiles linked from the repository
+link into that copy. A dry run previews from a separate copy, so it leaves
+existing links alone but lists every linked dotfile as changed.
+
+The account never reads root's checkout, and root never writes into a directory
+the account owns, so root never works inside a Homebrew prefix or home
+directory that the account could redirect. The account's own global config is
+not loaded (only the verified checkout applies), and secret inputs that only
+root can read are not available to these parts.
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Linux systemd user units are skipped, as they
@@ -175,16 +178,17 @@ installs the newest eligible mise release (one at least
 `self_update.minimum_release_age` old) over the pinned executable, after checking
 the release's signature, and then applies the commit with the new version.
 
-A run with no new commit to apply checks for a new release too, once a day
-by default. When it installs one, it applies the current commit again with
-the new mise, so configuration that needs a newer mise takes effect without
-anyone pushing a commit. When there is no new release, it changes nothing.
+A run with no new commit to apply checks for a new release too, once a day by
+default. When it installs one, it applies the current commit again with the new
+mise, so configuration that needs a newer mise takes effect without anyone
+pushing a commit. When there is no new release, it changes nothing.
+
 The check runs from the applied commit, verified again, with the pinned
 environments, so the repository's settings, such as
-`self_update.minimum_release_age`, apply to it as they do to an apply.
-Choose how often with `--self-update-interval`, or pass `0` to update mise
-only with an apply, of a new commit or with `run --force`. Installing again keeps
-the interval, and `--no-self-update` removes it:
+`self_update.minimum_release_age`, apply to it as they do to an apply. Choose
+how often with `--self-update-interval`, or pass `0` to update mise only with
+an apply (of a new commit or with `run --force`). Installing again keeps the
+interval, and `--no-self-update` removes it:
 
 ```sh
 sudo mise bootstrap pull install --repo ... --allowed-signers ... \
@@ -406,68 +410,76 @@ and failures cannot run code on the host:
   `mise.toml`
 - a user on the host who is not root
 
-The design follows from that:
+### Security controls
 
-- **Pinned trust.** The URL, the ref, and the allowed signers come only from
-  `pull.toml` and the signers file it names in the pull directory, which only root can
-  write. Nothing in the repository can change them: a commit cannot add
-  signers, and pull mode never follows a changed URL. Every fetch names the
-  pinned URL itself, and a checkout whose `origin` was changed is refused.
-- **Signed commits only.** Unsigned commits, commits signed by a key that is
-  not an allowed signer, and signatures that do not verify are refused. Git
-  must verify the signature and report the key as fully trusted for the
-  signing principal. GPG and X.509 signatures, and commits with more than
-  one signature header, are refused before Git checks them, even when root's
-  keyring would trust them.
-- **No rollback.** A commit must descend from the last good commit. A ref
-  moved back to an older signed commit is refused, because the older commit
-  may have a known flaw. So is a rewritten history. To go back, sign a new
-  commit that reverts the change.
-- **Root-owned inputs.** When `run` runs as root, it refuses a pull directory,
-  pin, or signers file that belongs to another user or that another user can
-  write, including any directory above them. A symbolic link on the way, such
-  as `/var` on macOS, is followed only when root owns it, and every directory
-  its target passes through is checked the same way. The pin and
-  signers file cannot be links themselves. The same applies to the mise
-  executable at `install`, and to a local repository and its Git config at
-  each run. On macOS, each of these paths, and each directory and link on
-  the way to them, is also refused when an access control list entry lets a
-  user other than root change it, for example one added with
-  `chmod +a "staff allow add_file,delete_child"`: such an entry grants what
-  the mode bits deny. Remove it with `chmod -N`.
-- **Root-owned tools.** As root, `git`, `ssh-keygen`, and the `ssh` that Git
-  starts come only from `PATH` directories that root alone can change. A
-  user-owned `/opt/homebrew/bin` is skipped, so nobody can plant a `git` that
-  runs before the signature is checked. The bootstrap itself still gets the
-  full `PATH`, because it runs package managers such as Homebrew.
-- **The bootstrap user's parts run as that user.** With `--user`, root starts
-  a mise as the account for the account's parts and only waits for it. The
-  account gets a copy of the checkout and no way to ask root for anything,
-  so the account can change only what it could change anyway. Root keeps
-  refusing to write into a Homebrew prefix that another account owns.
-- **Fails closed.** A failed fetch or verification changes nothing on the
-  host. Git hooks, submodules, and HTTP redirects are off during the fetch.
-  Only HTTPS, SSH, and local repositories are accepted, and Git remote helpers
-  are not.
+#### Pinned trust
 
-Pull mode does not protect against:
+The URL, the ref, and the allowed signers come only from `pull.toml` and the
+signers file it names in the pull directory, which only root can write. Nothing
+in the repository can change them: a commit cannot add signers, and pull mode
+never follows a changed URL. Every fetch names the pinned URL itself, and a
+checkout whose `origin` was changed is refused.
 
-- **A stolen signing key.** Anyone who holds an allowed key can run code as
-  root on every host that trusts it. Keep signing keys off shared machines,
-  prefer hardware-backed keys (`sk-ssh-ed25519`), and remove a key from the
-  allowed signers on every host as soon as it is lost. A
-  `valid-before` option in the allowed signers file limits a key's lifetime.
-- **What a signed commit does.** A signature says who approved a commit, not
-  that the commit is safe. Review what you sign.
-- **Withheld updates.** Someone who controls the repository's hosting can stop
-  serving new commits, which leaves hosts on their last good commit. Watch
-  `applied_at` in `status` or `last-applied.json` for hosts that fall behind.
-- **Root on the host.** Root can change everything pull mode relies on.
-- **Programs the bootstrap user owns.** Hooks and tasks run as root with the
-  full `PATH`, which on a Homebrew host includes a `/opt/homebrew/bin` that
-  the [bootstrap user](#user), or whoever owns the prefix, can change. Name
-  programs by absolute path in hooks and tasks that must not run what that
-  account put there.
+#### Signed commits only
+
+Unsigned commits, commits signed by a key that is not an allowed signer, and
+signatures that do not verify are refused. Git must verify the signature and
+report the key as fully trusted for the signing principal. GPG and X.509
+signatures, and commits with more than one signature header, are refused before
+Git checks them, even when root's keyring would trust them.
+
+#### No rollback
+
+A commit must descend from the last good commit. A ref moved back to an older
+signed commit is refused, because the older commit may have a known flaw. So is
+a rewritten history. To go back, sign a new commit that reverts the change.
+
+#### Root-owned inputs
+
+When `run` runs as root, it refuses a pull directory, pin, or signers file that
+belongs to another user or that another user can write, including any directory
+above them. A symbolic link on the way, such as `/var` on macOS, is followed
+only when root owns it, and every directory its target passes through is
+checked the same way. The pin and signers file cannot be links themselves. The
+same checks apply to the mise executable at `install`, and to a local
+repository and its Git config at each run.
+
+On macOS, each of these paths, and each directory and link on the way to them,
+is also refused when an access control list entry lets a user other than root
+change it, for example one added with
+`chmod +a "staff allow add_file,delete_child"`: such an entry grants what the
+mode bits deny. Remove it with `chmod -N`.
+
+#### Root-owned tools
+
+As root, `git`, `ssh-keygen`, and the `ssh` that Git starts come only from
+`PATH` directories that root alone can change. A user-owned `/opt/homebrew/bin`
+is skipped, so nobody can plant a `git` that runs before the signature is
+checked. The bootstrap itself still gets the full `PATH`, because it runs
+package managers such as Homebrew.
+
+#### Isolated per-user execution
+
+With `--user`, root starts a mise as the account for the account's parts and
+only waits for it. The account gets a copy of the checkout and no way to ask
+root for anything, so the account can change only what it could change anyway.
+Root keeps refusing to write into a Homebrew prefix that another account owns.
+
+#### Fails closed
+
+A failed fetch or verification changes nothing on the host. Git hooks,
+submodules, and HTTP redirects are off during the fetch. Only HTTPS, SSH, and
+local repositories are accepted, and Git remote helpers are not.
+
+### What pull mode does not protect against
+
+| Risk                             | Mitigation                                                                                                                                                                                                                               |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A stolen signing key             | Anyone who holds an allowed key can run code as root on every host that trusts it. Keep signing keys off shared machines, prefer hardware-backed keys (`sk-ssh-ed25519`), remove lost keys everywhere, and use `valid-before` lifetimes. |
+| What a signed commit does        | A signature says who approved a commit, not that the commit is safe. Review what you sign.                                                                                                                                               |
+| Withheld updates                 | Someone who controls the repository's hosting can stop serving new commits, leaving hosts on their last good commit. Watch `applied_at` in `status` or `last-applied.json` for hosts that fall behind.                                   |
+| Root on the host                 | Root can change everything pull mode relies on.                                                                                                                                                                                          |
+| Programs the bootstrap user owns | Hooks and tasks run as root with the full `PATH`, which on a Homebrew host includes a `/opt/homebrew/bin` the [bootstrap user](#user) (or prefix owner) can change. Name programs by absolute path when you must not run that copy.      |
 
 ## Compared with other ways to bootstrap
 

@@ -20,6 +20,20 @@ It does not ask for confirmation.
 - **`-n --dry-run`** — Show which settings would change without changing them
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview settings that would change
+
+```
+mise bootstrap settings apply --dry-run
+```
+
+Apply only the [bootstrap.settings.git] section
+
+```
+mise bootstrap settings apply git
+```
+
 <!-- generated reference navigation -->
 
 ## Related documentation

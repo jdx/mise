@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+
+# What each project and task keeps to itself when `mise install --monorepo` uses one
+# backend for all of them, as one install directory for a version makes it do.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+export MISE_INSTALL_LAYOUT=legacy
+
+# a project that gives way still wants the tool on its own platforms
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = false/' mise.toml
+printf '[tools]\nkit = { version = "1.0.0", os = ["linux", "macos"] }\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "--force" "kit" "kit@1.0.0"; do
+  reset_installs
+  rm -f packages/*/mise.lock
+  assert_contains "mise install --monorepo $args 2>&1" "comes from one:kit for every project"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+  # a version on the command line locks nothing
+  if [[ $args != *@* ]]; then
+    assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
+    assert_contains "cat packages/b/mise.lock" 'backend = "one:kit"'
+  fi
+done
+rm -f packages/*/mise.lock
+cp ../root.toml mise.toml
+# and decides itself whether the tool is lazy
+lazy='{ version = "1.0.0", lazy = true, lazy_bins = ["kit"] }'
+for order in "a b" "b a"; do
+  read -r other needs <<<"$order"
+  printf '[tools]\nkit = %s\n' "$lazy" >"packages/$other/mise.toml"
+  printf '[tools]\nkit = "1.0.0"\n' >"packages/$needs/mise.toml"
+  printf '[tool_alias]\nkit = "two:kit"\n' >>packages/b/mise.toml
+  for args in "" "--include-lazy" "kit" "kit@1.0.0"; do
+    reset_installs
+    assert_contains "mise install --monorepo $args 2>&1" "comes from one:kit for every project"
+    assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+  done
+done
+printf '[tools]\nkit = %s\n' "$lazy" >packages/a/mise.toml
+printf '[tools]\nkit = %s\n[tool_alias]\nkit = "two:kit"\n' "$lazy" >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/kit/1.0.0"
+# a task's tool shares the directory too
+cp ../root.toml mise.toml
+printf '\n[tasks.kit]\nrun = "kit"\ntools = { kit = "1.0.0" }\n' >>mise.toml
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "kit" "kit@1.0.0"; do
+  reset_installs
+  assert_contains "mise install --monorepo --include-task-tools $args 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+done
+# with a version named on the command line that no config asks for
+sed -i.bak 's/1\.0\.0/2.0.0/' packages/b/mise.toml
+reset_installs
+assert_contains "mise install --monorepo --include-task-tools kit@1.0.0 2>&1" "kit@1.0.0 comes from one:kit for every project"
+assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+cp ../root.toml mise.toml
+# an installed version that a release-age cutoff hides is the one to keep
+list=../two/hooks/backend_list_versions.lua
+cp "$list" "$list.bak"
+cat >"$list" <<LUA
+function PLUGIN:BackendListVersions(ctx)
+  return { versions = { { version = "1.0.0", created_at = "2020-01-01T00:00:00Z" }, { version = "2.0.0", created_at = "$(date -u +%Y-%m-%dT%H:%M:%SZ)" } } }
+end
+LUA
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "latest"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=0s mise install --monorepo kit"
+assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "two 2.0.0"
+for args in "" "kit"; do
+  assert_succeed "MISE_MINIMUM_RELEASE_AGE=7d mise install --monorepo $args"
+  assert_directory_not_exists "$MISE_DATA_DIR/installs/kit/1.0.0"
+done
+mv "$list.bak" "$list"
+# but a task's tool keeps its own backend when the projects install another version
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n[tasks.kit]\nrun = "kit"\ntools = { kit = "1.0.0" }\n' >packages/b/mise.toml
+reset_installs
+assert_contains "cd packages/b && mise install --monorepo --include-task-tools kit@2.0.0 2>&1" "kit@2.0.0 comes from one:kit for every project"
+assert_contains "cat $MISE_DATA_DIR/installs/kit/2.0.0/bin/kit" "one 2.0.0"
+assert_contains "cat $MISE_DATA_DIR/installs/kit/1.0.0/bin/kit" "two 1.0.0"
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+# a directory named on the command line has one place for a version in every layout
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+export MISE_SYSTEM_DATA_DIR="$HOME/system"
+for layout in identity legacy; do
+  for args in "" "kit" "kit@1.0.0"; do
+    for dest in "--shared $MISE_SYSTEM_DATA_DIR/installs" "--system"; do
+      rm -rf "$MISE_SYSTEM_DATA_DIR"
+      reset_installs
+      assert_succeed "MISE_INSTALL_LAYOUT=$layout mise install --monorepo $dest $args 2>../out"
+      assert_contains "cat ../out" "kit@1.0.0 comes from one:kit for every project"
+      assert_not_contains "cat ../out" "install_layout"
+      assert_contains "cat $MISE_SYSTEM_DATA_DIR/installs/kit/1.0.0/bin/kit" "one 1.0.0"
+    done
+  done
+done
+# a version on the command line is looked up with the options of each project
+export MISE_INSTALL_LAYOUT=identity
+cat >../two/hooks/backend_list_versions.lua <<'LUA'
+function PLUGIN:BackendListVersions(ctx)
+  return { versions = ctx.options.channel == "beta" and { "1.0.0", "3.0.0" } or { "1.0.0" } }
+end
+LUA
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = { version = "1.0.0", channel = "beta" }\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  assert_contains "cd $dir && mise install --monorepo --dry-run kit@latest 2>&1" "kit@3.0.0"
+  assert_contains "cd $dir && mise install --monorepo --dry-run kit@latest 2>&1" "kit@2.0.0"
+done

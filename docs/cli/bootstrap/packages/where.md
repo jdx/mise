@@ -40,6 +40,6 @@ fi
 
 ## Related documentation
 
-- [Bootstrap packages](/bootstrap/packages/).
+- [Locate an installed formula](/bootstrap/packages/brew.html#locate-an-installed-formula).
 - [`mise bootstrap packages <SUBCOMMAND>`](/cli/bootstrap/packages.html).
 - [Global flags and argument syntax](/cli/#global-flags).

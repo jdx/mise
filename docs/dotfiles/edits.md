@@ -118,50 +118,43 @@ applying sets `model` and `tui.theme` and leaves the rest of
 `~/.codex/config.toml` as it is, including `[plugins.*]` tables and comments
 the application wrote. A missing target is created from the source.
 
-- A table or object that exists on both sides merges recursively. Any other
-  value, including an array, is replaced by the source's value.
-- Keys that only the target has are never changed, and keys you remove from
-  the source are not removed from the target.
-- `mise dot status` and `mise dot diff` look only at the keys in the source, so
-  keys the application adds never show up as drift.
-- TOML and YAML are edited in place, so comments, key order, and the
-  formatting of untouched keys stay. JSON has no comments; mise keeps its key
-  order and indentation, and rewrites the file only when an owned key differs.
-  A target that is not valid JSON, TOML, YAML, or INI, including JSON with
-  comments, is reported and never overwritten.
-- JSONC is JSON with comments and trailing commas, as VS Code's
-  `settings.json` is. It is edited in place like TOML and YAML: comments,
-  indentation, trailing commas, and the text of untouched keys stay. The
-  `format = "jsonc"` setting (or a `.jsonc` extension) applies to the source
-  too, so it may also hold comments. Other JSON5 syntax, such as single-quoted
-  strings or unquoted keys, is rejected.
-- INI, with `format = "ini"` or an `.ini` extension, follows the files Python's
-  `configparser` reads. `[name]` starts a section, and keys before the first
-  section belong to none. `key = value` and `key: value` both set a key, a
-  line with neither is a key with no value, and a line indented further than
-  its key continues the value, blank lines in between included. Only lines
-  that start with `#` or `;` are comments, so `a = b ; c` sets `a` to
-  `b ; c`. Values are strings and sections don't nest, so a source section
-  merges key by key. Keys and section names are compared as written, case
-  included. A repeated key or section has its last value, and that's the one
-  mise sets. Lines of keys the source doesn't set are never rewritten.
-- `template = "tera"` renders the source first, as for blocks.
-- Like a `symlink` entry, a merge entry without `source` uses the target's path
-  under [`dotfiles.root`](/configuration/settings.html#dotfiles.root), so
-  `"~/.codex/config.toml/shared" = { merge = true }` reads
-  `<dotfiles.root>/.codex/config.toml`.
-- To switch an entry from `symlink` to `merge`, point the merge at the same
-  source. If the target is a link to that source, `mise dot apply` replaces the
-  link with a regular copy before merging, so the application's keys survive
-  when you later trim the source down to the keys you own. A target that links
-  anywhere else is refused.
+### How keys merge
 
-Two merge entries that set the same key of one file to different values are
-refused instead of fighting over it. An entry with `template = "tera"` is
-rendered only when it is applied, so mise finds a conflict with it when both
-entries are applied in the same run, not when one is applied alone through a
-target filter. mise does not compare a merge with a block or line edit of the
-same file, so do not let both own one key.
+- Tables and objects that exist on both sides merge recursively; all other
+  values, including arrays, are replaced by the source's value.
+- Keys that exist only in the target stay untouched, and removing a key from
+  the source does not remove it from the target.
+- `mise dot status` and `mise dot diff` inspect only keys present in the source,
+  so keys added by the application never show as drift.
+- `template = "tera"` renders the source before merging, as for blocks.
+- Omitting `source` reads the target's path under
+  [`dotfiles.root`](/configuration/settings.html#dotfiles.root) (for example,
+  `"~/.codex/config.toml/shared" = { merge = true }` reads
+  `<dotfiles.root>/.codex/config.toml`).
+- Two merge entries that set the same key in one file to different values are
+  refused. For a `template = "tera"` entry, conflict checking happens when both
+  entries apply in the same run (not when filtering to one target). mise does
+  not compare a merge entry against block or line edits on the same file, so do
+  not let both own the same key.
+
+### Supported formats
+
+| Format     | Extension / `format`         | Behavior                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| TOML, YAML | `.toml`, `.yaml`, `.yml`     | Edited in place: comments, key order, and formatting of untouched keys stay intact.                                                                                                                                                                                                                                                                                                        |
+| JSON       | `.json`                      | Preserves key order and indentation and rewrites only when an owned key differs. Rejects comments (use `jsonc` instead).                                                                                                                                                                                                                                                                   |
+| JSONC      | `.jsonc`, `format = "jsonc"` | Edited in place like TOML and YAML, keeping comments, indentation, trailing commas, and untouched keys (applies to the source too). Other JSON5 syntax, such as single-quoted strings or unquoted keys, is rejected.                                                                                                                                                                       |
+| INI        | `.ini`, `format = "ini"`     | Follows Python `configparser` rules: `[name]` sections (top-level keys belong to none), `key = value` or `key: value` (or valueless keys), indented continuation lines (including blank lines), `#` or `;` full-line comments only (`a = b ; c` keeps `; c` in the value), flat case-sensitive sections and keys, last value wins for duplicates, and untouched lines are never rewritten. |
+
+Any target that fails to parse in its configured format is reported and never
+overwritten.
+
+### Switch from symlink to merge
+
+Point the merge entry at the same source as the old `symlink` entry. If the
+target is a link to that source, `mise dot apply` replaces the link with a
+regular copy before merging so the application's keys survive when you later
+trim the source down to owned keys. A target linking anywhere else is refused.
 
 ### Defaults the application may change {#merge-missing}
 
@@ -234,22 +227,14 @@ With `mise dot apply --prompt-secrets`, a new machine is prompted for both
 tokens and the file is created. Later, add `PYPI_TOKEN` to the source and apply
 again: mise prompts only for that token and leaves the other two as they are.
 
-- `mise dot status` and `mise dot diff` never read or prompt for a secret. They
-  report a key whose secret is not yet filled in as missing, and a diff shows
-  <code v-pre>‹secret:name›</code> in place of the value.
-- A secret that is not declared in `[bootstrap.secrets]` is an error, even when
-  the key it belongs to is already set.
-- Each `secret()` has to be inserted as it is. A filter such as `| upper` that
-  changes or drops it is an error, because mise could not tell which secret
-  the result stands for.
-- A `mise bootstrap` run cannot check these secrets up front, since which keys
-  need one depends on the file at that point. An unavailable secret stops the
-  run at that entry.
-- The value is inserted as it is, as in other templates, so a value with
-  quotes or newlines may need escaping for the format. If the file no longer
-  parses once the secrets are in, mise reports that without printing the text.
-- An enforced `merge = true` entry cannot use `secret()`: it would overwrite a
-  value you have since changed.
+| Aspect               | Behavior                                                                                                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `status` and `diff`  | Never read or prompt for a secret; missing keys show as missing, and diffs display <code v-pre>‹secret:name›</code>.                                                                 |
+| `mise bootstrap`     | Cannot preflight these secrets up front because needed keys depend on the file at apply time; an unavailable secret stops the run at that entry.                                     |
+| Declarations         | Every `secret()` must be declared in `[bootstrap.secrets]`, even if its target key already exists.                                                                                   |
+| Template expressions | Insert each `secret()` directly without filters (such as `\| upper`) that alter or drop the placeholder.                                                                             |
+| Escaping             | Values are inserted verbatim, so quotes or newlines may need escaping for the target format; if the merged file fails to parse, mise reports the error without printing secret text. |
+| `merge = true`       | Cannot use `secret()`, because an enforced merge would overwrite values you changed later.                                                                                           |
 
 ## Conflicts and removal {#conflicts}
 

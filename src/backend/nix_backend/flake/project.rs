@@ -17,6 +17,8 @@ pub(super) struct Project {
     pub(super) root: PathBuf,
     /// Directory containing flake.nix, relative to the source root.
     pub(super) flake_dir: PathBuf,
+    /// Selected with `path:`, so Git does not decide what is in the source.
+    pub(super) explicit_path: bool,
     tracked: Option<BTreeSet<PathBuf>>,
     gitlinks: BTreeSet<PathBuf>,
     replaced_gitlink: bool,
@@ -48,7 +50,7 @@ impl Project {
                 start.display()
             );
             authorize(&start, &start)?;
-            return Ok(Self::path(start));
+            return Ok(Self::path(start, true));
         }
 
         // Find the closest flake, but keep looking for its worktree root.
@@ -70,7 +72,7 @@ impl Project {
         }
         let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
         authorize(root, root)?;
-        Ok(Self::path(root.to_owned()))
+        Ok(Self::path(root.to_owned(), false))
     }
 
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
@@ -98,10 +100,11 @@ impl Project {
         }
     }
 
-    fn path(root: PathBuf) -> Self {
+    fn path(root: PathBuf, explicit_path: bool) -> Self {
         Self {
             root,
             flake_dir: PathBuf::new(),
+            explicit_path,
             tracked: None,
             gitlinks: BTreeSet::new(),
             replaced_gitlink: false,
@@ -157,11 +160,28 @@ impl Project {
         Ok(Self {
             root: root.to_owned(),
             flake_dir,
+            explicit_path: false,
             tracked: Some(tracked),
             gitlinks,
             replaced_gitlink,
             repository: Some(repo),
         })
+    }
+
+    /// Whether a flake in Git leaves out the source-relative file `path`,
+    /// because the index does not have it. Reads the index again.
+    pub(super) fn is_untracked(&self, path: &Path) -> Result<bool> {
+        let Some(repo) = &self.repository else {
+            return Ok(false);
+        };
+        let index = repo
+            .index_or_empty()
+            .map_err(|error| eyre!("reading Git index at {}: {error}", self.root.display()))?;
+        let path = path.as_os_str().as_bytes();
+        Ok(!index.entries().iter().any(|entry| {
+            let tracked: &[u8] = entry.path(&index).as_ref();
+            tracked == path
+        }))
     }
 
     /// Query a source-relative entry during a walk that does not follow symlinks.

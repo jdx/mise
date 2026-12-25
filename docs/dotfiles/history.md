@@ -137,54 +137,6 @@ Commands that change tracked files, such as `mise bootstrap`, `mise dot apply`,
 and `mise dot rollback`, save their own checkpoints before and after their
 work; see [operation checkpoints](/dotfiles/reference.html#operation-checkpoints).
 
-### After your home directory moves {#rehome}
-
-History saves files under `~` relative to your home directory, so a history
-can follow you to a machine whose home is elsewhere. On one machine, `~` can
-move when you set or change
-[`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home).
-The files saved from the old home are not in the new one yet, and saving them
-from there would record them as deleted. So after a move, history refuses to
-save while it has files saved under the old `~`: `mise dot save`, the watcher,
-and the checkpoints that `mise dot rollback` and `mise dot pull` take first
-fail with a message that names the files and both homes.
-
-`mise dot status` shows the same message and suggests `--rehome`. Copy the
-files into the new home, then save once with `--rehome` to capture every file
-under `~` from there:
-
-```sh
-mise dot save --rehome
-```
-
-`--rehome` refuses when a file saved from the old home is not in the new home,
-since saving would record it as deleted; copy it over and run it again.
-It also refuses when it cannot read every file under `~` in the new home: an
-unreadable file, a tracked directory whose scan stopped after 100,000 files
-or 1 GiB, or a saved file it now cannot save (over 16 MiB, or no longer a
-regular file), which would keep the version saved from the old home. Make the
-file readable or saveable, or exclude what should not be saved, and run it
-again.
-
-Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
-saving from the old home.
-
-`--rehome` captures the files of the profiles selected when it runs. A
-profile that was not selected keeps what was saved from the old home. Saves
-without it go ahead, but a save with it selected is refused until you run
-`--rehome` with it selected, for example `mise -E work dot save --rehome`.
-
-The watcher reads `MISE_TILDE_HOME` when it starts, and a service does not get
-your shell's variables. Set the same value in the service's `environment` and
-run `mise bootstrap services apply`, which restarts the watcher with it; a
-watcher you run in the foreground needs a restart from a shell that has it:
-
-```toml
-[bootstrap.services.mise-history]
-builtin = "history-watch"
-environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
-```
-
 ## Save automatically {#automatic-saves}
 
 The watcher is a background service that saves changes to tracked files,
@@ -210,17 +162,14 @@ if it fails to start. Without a service, `mise dot watch` runs the watcher in
 the foreground, and `mise dot watch --once` runs one scan, for example from a
 timer or cron job.
 
-The watcher saves an ordinary edit once the file has been quiet for
-[`history.watch.debounce`](/configuration/settings.html#history.watch.debounce).
-A file that keeps changing is saved less often, so it can have unsaved edits
-while other files are already saved; `mise dot paths --noisy` lists those
-files. Files changed together, such as several files one command rewrote,
-are saved in one checkpoint. While the newest checkpoint is an automatic save
-that has not been synced yet and is less than five minutes old, another save of
-only the files it changed replaces it, so a run of edits to one file leaves one
-checkpoint. Explicit `save` commands still save immediately. The
-[watcher reference](/dotfiles/reference.html#adaptive-scheduling) describes the
-schedule.
+The watcher saves an ordinary edit after
+[`history.watch.debounce`](/configuration/settings.html#history.watch.debounce)
+of quiet time, batches simultaneous edits, coalesces rapid automatic saves to
+the same files, and stretches the interval for constantly changing files
+(`mise dot paths --noisy` lists them). Explicit `mise dot save` commands always
+save immediately; see
+[Adaptive scheduling](/dotfiles/reference.html#adaptive-scheduling) for the
+exact timing rules.
 
 ### Save some files only on request {#save-on-request}
 
@@ -467,6 +416,49 @@ setup steps such as installing shell plugins or fixing permissions in the
 [`bootstrap` task](/bootstrap.html#the-bootstrap-task), which runs on adoption
 and on each `mise bootstrap` after a shared update.
 
+## After your home directory moves {#rehome}
+
+History saves files under `~` relative to your home directory, so a history
+can follow you to a machine whose home is elsewhere. On one machine, `~` can
+move when you set or change
+[`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home).
+Because files saved from the old home are not in the new one yet, saving from
+there would record them as deleted. After a move, history refuses to save while
+it has files saved under the old `~`: `mise dot save`, the watcher, and the
+checkpoints that `mise dot rollback` and `mise dot pull` take first fail with a
+message naming the files and both homes.
+
+`mise dot status` shows the same message and suggests `--rehome`. Copy the
+files into the new home, then save once with `--rehome` to capture every file
+under `~` from there (or set `MISE_TILDE_HOME` back to resume saving from the
+old home):
+
+```sh
+mise dot save --rehome
+```
+
+`--rehome` checks before updating the home root:
+
+- It refuses if any file saved from the old home is missing from the new home,
+  or if it cannot read every file under `~` in the new home (an unreadable
+  file, a tracked directory whose scan stopped at 100,000 files or 1 GiB, or a
+  saved file over 16 MiB or no longer a regular file). Fix or exclude the path
+  and run `--rehome` again.
+- It captures only the profiles selected when it runs. Unselected profiles keep
+  their old-home saves: saves without them proceed, while a save with an
+  unconfirmed profile selected is refused until you run `--rehome` with it
+  selected (for example, `mise -E work dot save --rehome`).
+- Because a background service does not inherit your shell's variables, set the
+  same `MISE_TILDE_HOME` in the watcher service's `environment` and run
+  `mise bootstrap services apply` (or restart a foreground watcher from a shell
+  that sets it):
+
+```toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
+```
+
 ## Capture an external command {#capturing-an-external-command}
 
 To see what an update did to your tracked files, wrap it with
@@ -623,23 +615,18 @@ That entry selects only this file. To save real credentials, encrypt them:
 ```
 
 Configure [encryption recipients](/dotfiles/encryption.html#choose-recipients)
-first. Changing `include` does not turn off encryption or rewrite existing
-history. If you remove encryption and save plaintext at a path that was
-encrypted before, the [publication check](/dotfiles/encryption.html#allow-plaintext-history)
-still covers that path throughout the history.
+first; changing `include` does not turn off encryption or rewrite history (see
+[Encrypted files](/dotfiles/encryption.html#allow-plaintext-history)).
 
-Include lists apply only to tracked directories. For a single file, track it
-directly, or track its parent and select the file by relative path. Invalid
-include or exclude globs make a tracked entry invalid; fix the entry before
-you track it again. Include lists are shared with your other machines and
-recorded in checkpoints, so rollback knows which files were outside them; see
+Include lists apply only to tracked directories (for a single file, track it
+directly or select it from its parent). Invalid globs make a tracked entry
+invalid. Include lists are shared with other machines and recorded in
+checkpoints so rollback knows which files were outside them; see
 [mixed mise versions](/dotfiles/sync.html#mixed-mise-versions).
 
-::: tip `mise dot include` edits a different list
-`mise dot include <glob>` removes a rule from the global `[history] exclude`
-list. It does not change a directory's `include` field; edit the `[dotfiles]`
-entry for that.
-:::
+[`mise dot include <glob>`](/cli/dotfiles/include.html) edits a different list:
+it removes a rule from the global `[history] exclude` list rather than changing
+a directory entry's `include` field.
 
 ### Exclude files from one directory {#exclude-files-from-one-directory}
 

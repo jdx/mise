@@ -21,12 +21,13 @@ With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. With --task, it keeps one pull request open
-with the newest versions of the tools instead, and of the dependencies with
---deps, which the task must pass before it is opened or updated.
+groups on the other days too. With --task, for a mise.toml without groups,
+it keeps one pull request open with the newest versions of the tools
+instead, and of the dependencies with --deps, which the task must pass
+before it is opened or updated.
 It also runs when someone ticks the rebase box mise comments on one of the
 pull requests, and redoes that pull request from the latest base branch. See
-<https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests>
+<https://mise.jdx.dev/dev-tools/upgrade-prs.html>
 
 ## Flags
 - **`-t --task <TASK>`** — The task to run when the workflow is triggered [default: ci]

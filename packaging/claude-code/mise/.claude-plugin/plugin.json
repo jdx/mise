@@ -1,0 +1,10 @@
+{
+  "name": "mise",
+  "version": "1.0.1",
+  "description": "Gives Claude Code's Bash commands a project's mise tools and environment variables, and points Claude at the skill in the installed mise",
+  "author": { "name": "jdx", "url": "https://github.com/jdx" },
+  "homepage": "https://mise.jdx.dev/agents.html",
+  "repository": "https://github.com/jdx/mise",
+  "license": "MIT",
+  "keywords": ["mise", "tools", "environment", "tasks"]
+}

@@ -55,21 +55,6 @@ commits. Use a private repository, and set up
 needs it. To keep a file out of the shared history, do not track it;
 untracking or excluding a file later keeps its earlier versions in history.
 
-Git cannot synchronize repositories with different
-[object formats](https://git-scm.com/docs/hash-function-transition) (SHA-1 and
-SHA-256). A new local history uses the format Git gives any new repository,
-which `init.defaultObjectFormat` in your Git config can choose. When you connect
-an origin of the other format, mise converts the local history to it, keeping
-every checkpoint and its number, and keeps the original repository beside it in
-`$MISE_STATE_DIR/history/` as `repo-<format>-<time>.git`, which you may delete.
-Conflict decisions not yet applied are asked again after a conversion; they
-come back if the history returns to the format they were made in, as when a new
-origin is refused. A conversion waits for a running history operation, such as
-`mise dot capture`, to finish. To tell
-the format of an empty origin, mise needs Git 2.41 or later; with older Git,
-publishing to an empty origin of the other format fails, and the watcher stops
-synchronizing until you connect another origin or restart it.
-
 ## Connect an origin {#sharing-across-machines}
 
 Create an empty private repository, replace `you/setup` with its name, and
@@ -460,18 +445,11 @@ To switch a file from a link to tracking:
 3. Run `mise dot paths` to check which config file each entry comes from, then
    `mise dot save`.
 
-To keep using the same remote, publish the local history to its own branch so
-the default branch is untouched. First find the history repository with
-`mise dot status`, then:
-
-```sh
-git --git-dir <local-history> push <url> refs/heads/main:refs/heads/mise-history
-mise dot origin set <url> --branch mise-history
-```
-
-A separate, empty private repository is simpler if you do not need the two in
-one place. See [resolve unrelated histories](#resolve-unrelated-histories) for
-the other ways to connect an origin that already has commits.
+To keep using the same remote instead of a separate empty private repository,
+publish your local history to its own branch so the default branch stays
+untouched; see [Keep your local checkpoints](#keep-local-checkpoints). See
+[resolve unrelated histories](#resolve-unrelated-histories) for the other ways
+to connect an origin that already has commits.
 
 ## Resolve unrelated histories {#resolve-unrelated-histories}
 
@@ -491,12 +469,13 @@ Connect an empty repository:
 mise dot origin set <empty-repository-url>
 ```
 
-To use the existing repository instead, first push your local history to a
-new branch there with Git (`mise dot status` lists its path as Local history),
-then connect that branch:
+To use an existing repository instead, find your local history path under
+Repository (`Local history`) in `mise dot status`, push it to a new branch
+there, and connect that branch:
 
 ```sh
-mise dot origin set <url> --branch <name>
+git --git-dir <local-history> push <url> refs/heads/main:refs/heads/mise-history
+mise dot origin set <url> --branch mise-history
 ```
 
 The branch must already exist; `origin set` creates a branch only when the
@@ -544,6 +523,25 @@ When you adopt the repository on a new machine, mise restores the shared
 configuration and tracked files and then runs bootstrap; later pulls restore
 files without running setup. See
 [Bootstrap from a repository](/bootstrap/from-repository.html#shared-dotfile-history).
+
+### Git object format (SHA-1 and SHA-256) {#git-object-format}
+
+Git cannot synchronize repositories with different
+[object formats](https://git-scm.com/docs/hash-function-transition) (SHA-1 and
+SHA-256). A new local history uses the format Git gives any new repository (as
+configured by `init.defaultObjectFormat`). When you connect an origin of the
+other format:
+
+- mise converts the local history to match, keeping every checkpoint and its
+  number, and leaves a backup in `$MISE_STATE_DIR/history/` as
+  `repo-<format>-<time>.git` (which you may delete). A conversion waits for any
+  running history operation, such as `mise dot capture`, to finish.
+- Unapplied conflict decisions are asked again after a conversion, and return
+  if the history switches back to their original format (for example, when a
+  new origin is refused).
+- Detecting the format of an empty origin requires Git 2.41 or later. With
+  older Git, publishing to an empty origin of the other format fails and the
+  watcher stops synchronizing until you connect another origin or restart it.
 
 ### Mixed mise versions {#mixed-mise-versions}
 
