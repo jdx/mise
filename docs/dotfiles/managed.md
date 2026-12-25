@@ -590,13 +590,14 @@ remove it yourself. The one exception is a parent directory that mise created
 when an earlier entry wrote this target: once the file is gone and the
 directory is empty, it goes too, as [for templates](#remove-empty).
 
-An `absent` entry accepts only `enabled`, `depends`, and `variants` (see
-[Modes and keys](/dotfiles/reference.html#modes-and-keys)); mise warns and
-ignores an entry that sets other keys. No other entry can place a file beneath
-an `absent` target, and an edit entry cannot change the file it removes. The
-target names one path and cannot contain `*`, `?`, or `[`; to remove a file
-whose name contains those characters, declare `state = "absent"` under
-[`[bootstrap.files]`](/bootstrap/files.html#removing-resources).
+An `absent` entry accepts `enabled`, `depends`, and `variants`, plus `autosave`
+(no effect) and explicit `false` values for `encrypt`, `relative`, and
+`main_checkout` (see [Modes and keys](/dotfiles/reference.html#modes-and-keys));
+mise warns and ignores an entry that sets other keys. No other entry can place a
+file beneath an `absent` target, and an edit entry cannot change the file it
+removes. The target names one path and cannot contain `*`, `?`, or `[`; to
+remove a file whose name contains those characters, declare `state = "absent"`
+under [`[bootstrap.files]`](/bootstrap/files.html#removing-resources).
 
 When the removed path is [tracked](/dotfiles/history.html), the removal is
 recorded like any other apply, so `mise dot undo` restores the file.
@@ -907,9 +908,11 @@ mise recorded about earlier applies to decide what each entry owns:
 
 When a `symlink-each` or `copy` directory entry removes its files, empty
 subdirectories under its target that mise created go too, while directories you
-made stay. For targets deployed by an older mise, directory tracking begins on
-the first `mise dot apply` after upgrading (see [Groups](/dotfiles/groups.html)
-for group directory cleanup).
+made stay. For a target deployed by an older mise, directory tracking begins on
+the first `mise dot apply` that applies an entry at that target (even with
+nothing to change): until then, any directory a removal empties goes, and once
+tracked, any directory that already held something mise deployed counts as
+mise's (see [Groups](/dotfiles/groups.html) for group directory cleanup).
 
 When a `symlink`, `copy`, `template`, or inline `content` target is removed,
 the parent directories that mise created for it go too, once they are empty.

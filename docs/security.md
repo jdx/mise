@@ -630,12 +630,13 @@ These are skipped without an error, so resolution commands keep working:
   for their commands and does not install them on first use.
 - Project `[settings]`, so a repository cannot turn off verification or redirect
   a backend. The exception is
-  [`minimum_release_age`](#minimum-release-age): a project value applies when it
-  holds releases back at least as long as global or system config (or
-  `MISE_MINIMUM_RELEASE_AGE`, or the 24-hour default). A shorter project value
-  or tool option is ignored unless global or system config declares the tool and
-  no project requests it; use `--minimum-release-age` to shorten the wait for
-  one command.
+  [`minimum_release_age`](#minimum-release-age): a project setting applies when
+  it holds releases back at least as long as global or system config (or
+  `MISE_MINIMUM_RELEASE_AGE`, or the 24-hour default). A shorter project setting
+  is ignored.
+- A `minimum_release_age` tool option that would shorten that wait, unless
+  global or system config declares the tool and no project requests it. To
+  shorten the wait for one command, use `--minimum-release-age`.
 - The `packslip:` backend's
   [`trust = "vendor"`](/dev-tools/backends/packslip.html#trust) option, unless a
   `[tools]` entry of global or system config sets it for the same tool, so a

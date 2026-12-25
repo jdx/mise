@@ -95,8 +95,9 @@ When child projects inherit a namespace from a parent config:
   in your shell rather than relying on pitchfork's shell hook alone.
 - pitchfork 2.39.0 and older cannot move an already-registered namespace to
   another directory. An existing registration keeps working where it is while
-  mise warns that a newer pitchfork is needed for other projects in the
-  namespace; stop its running daemons and start again to move the registration.
+  mise warns that a newer pitchfork is needed before other projects in the
+  namespace can start; after upgrading pitchfork, stop any running daemons in
+  that project and start again to move the registration.
 
 ### Namespaces in Git worktrees
 

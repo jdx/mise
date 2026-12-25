@@ -445,8 +445,9 @@ mise dot save --rehome
   saved file over 16 MiB or no longer a regular file). Fix or exclude the path
   and run `--rehome` again.
 - It captures only the profiles selected when it runs. Unselected profiles keep
-  their old-home saves until you run `--rehome` with them selected (for example,
-  `mise -E work dot save --rehome`).
+  their old-home saves: saves without them proceed, while a save with an
+  unconfirmed profile selected is refused until you run `--rehome` with it
+  selected (for example, `mise -E work dot save --rehome`).
 - Because a background service does not inherit your shell's variables, set the
   same `MISE_TILDE_HOME` in the watcher service's `environment` and run
   `mise bootstrap services apply` (or restart a foreground watcher from a shell

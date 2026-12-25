@@ -310,7 +310,8 @@ named after them. For shared server providers, prune keeps:
 - databases with an explicit `resource` (which other checkouts may share), and
   databases of checkouts that still exist
 - NATS accounts
-- databases an older mise created before this version recorded them
+- databases an older mise created for a checkout deleted before this version
+  recorded them
 
 Provider-specific cleanup rules:
 
