@@ -796,4 +796,6 @@ async fn test_buffer_body_is_bounded_by_http_download_timeout() {
         err.to_string().contains("HTTP response body timed out"),
         "{err}"
     );
+    assert!(is_unavailable(&err));
+    assert!(!is_transient(&err));
 }

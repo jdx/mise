@@ -236,6 +236,10 @@ next `mise install` fetches the missing skill without reinstalling the tool. A
 skill that is not found, or whose contents do not match the release's digest,
 still fails the install.
 
+If the tool comes from a shared install directory, that next `mise install` may
+install a copy of its own instead. To complete the shared one, its owner runs
+`mise install`.
+
 ## Skills from a repository or a directory {#declared-skills}
 
 `[skills]` declares skills that no tool ships: a directory holding `SKILL.md` in
