@@ -33,14 +33,6 @@ impl Picked {
     }
 }
 
-/// An argument that is not the target of an entry, and whether anything
-/// deploys at the path it names.
-struct NamedPath<'a> {
-    filter: &'a str,
-    path: PathBuf,
-    found: bool,
-}
-
 struct Selection<'a> {
     files: &'a [FileRequest],
     edits: &'a [EditRequest],
@@ -52,7 +44,8 @@ struct Selection<'a> {
 pub struct Selected {
     pub files: Vec<FileRequest>,
     pub edits: Vec<EditRequest>,
-    /// the arguments that name nothing
+    /// the arguments that name nothing, or a path nobody can look up (see
+    /// [`missing_source_above`]); [`no_match`] is the error for them
     pub unmatched: Vec<String>,
 }
 
@@ -77,7 +70,6 @@ pub fn select(
         picked: vec![Picked::No; all_files.len()],
         picked_edits: vec![false; all_edits.len()],
     };
-    let mut paths = vec![];
     let mut unmatched = vec![];
     for filter in filters {
         // an entry's key as written comes first, whatever it would resolve to
@@ -89,24 +81,13 @@ pub fn select(
             continue;
         }
         let path = files::resolve_target_arg(&from_cwd);
-        if path.is_absolute() {
-            let found = selection.pick_path(&path)?;
-            paths.push(NamedPath {
-                filter,
-                path,
-                found,
-            });
-        } else {
+        if !path.is_absolute()
+            || !selection.pick_path(&path)?
+            || missing_source_above(all_files, &path).is_some()
+        {
             unmatched.push(filter.clone());
         }
     }
-    selection.pick_unwritten_sources(&mut paths)?;
-    unmatched.extend(
-        paths
-            .iter()
-            .filter(|named| !named.found)
-            .map(|named| named.filter.to_string()),
-    );
     let (files, edits) = selection.finish();
     Ok(Selected {
         files,
@@ -168,68 +149,6 @@ impl Selection<'_> {
         Ok(found)
     }
 
-    /// Pick the trees whose source directory is not there yet, so nobody can
-    /// tell what they hold at a path. One is picked when an entry that is
-    /// picked writes its source, as a full apply would then deploy it, and
-    /// when nothing else is at the path, so the error names the source.
-    fn pick_unwritten_sources(&mut self, paths: &mut [NamedPath]) -> Result<()> {
-        let mut found = vec![];
-        for (index, req) in self.files.iter().enumerate() {
-            if !matches!(req.mode, FileMode::Copy | FileMode::SymlinkEach) || req.source.exists() {
-                continue;
-            }
-            let inside = paths
-                .iter()
-                .enumerate()
-                .filter(|(_, named)| beneath(&named.path, &req.target))
-                .collect::<Vec<_>>();
-            if inside.is_empty() {
-                continue;
-            }
-            let written = self.writes(&req.source)?;
-            for (named_index, named) in inside {
-                if named.found && !written {
-                    continue;
-                }
-                found.push(named_index);
-                self.picked[index].add(&named.path);
-                for link in replaced_links(req, &named.path)? {
-                    self.picked[index].add(&link);
-                }
-            }
-        }
-        for index in found {
-            paths[index].found = true;
-        }
-        Ok(())
-    }
-
-    /// Whether a picked entry creates `source`, or something beneath it.
-    fn writes(&self, source: &Path) -> Result<bool> {
-        let source = files::lexical_normalize(source);
-        for (req, pick) in self.files.iter().zip(&self.picked) {
-            if *pick == Picked::No
-                || matches!(
-                    req.mode,
-                    FileMode::Track | FileMode::Permissions | FileMode::Absent
-                )
-            {
-                continue;
-            }
-            if req.target.starts_with(&source) {
-                return Ok(true);
-            }
-            if req.source.is_dir()
-                && files::directory_source_files(&narrow(req, pick))?
-                    .iter()
-                    .any(|(_, target)| target.starts_with(&source))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn finish(self) -> (Vec<FileRequest>, Vec<EditRequest>) {
         let files = self
             .files
@@ -265,7 +184,17 @@ pub fn names_path(path: &Path, filters: &[String]) -> bool {
             .any(|named| path.starts_with(named))
 }
 
-/// The error for `filters` that name nothing.
+/// The tree `path` lies in whose source does not exist, so what it deploys
+/// there is unknown. An entry it depends on may be what creates the source.
+fn missing_source_above<'a>(files: &'a [FileRequest], path: &Path) -> Option<&'a FileRequest> {
+    files.iter().find(|req| {
+        matches!(req.mode, FileMode::Copy | FileMode::SymlinkEach)
+            && beneath(path, &req.target)
+            && !req.source.exists()
+    })
+}
+
+/// The error for the `filters` [`select`] could not match.
 pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
     for filter in filters {
         let Some(path) = named_path(filter) else {
@@ -278,6 +207,13 @@ pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
             let target = req.target.display_user();
             return eyre::eyre!(
                 "{filter} is inside {target}, which mode = \"symlink\" deploys as one link to {}; use {target} instead",
+                req.source.display_user(),
+            );
+        }
+        if let Some(req) = missing_source_above(all_files, &path) {
+            let target = req.target.display_user();
+            return eyre::eyre!(
+                "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
                 req.source.display_user(),
             );
         }
@@ -341,20 +277,6 @@ fn replaced_links(req: &FileRequest, path: &Path) -> Result<Vec<PathBuf>> {
             .filter(|dir| path != dir && path.starts_with(dir) && dir.starts_with(&req.target)),
     );
     Ok(links)
-}
-
-/// Whether an entry narrowed to some paths has nothing to do at any of them,
-/// and neither has another entry of `active`. Paths are checked when they are
-/// selected, except in a source that an earlier entry had yet to write.
-pub(crate) fn names_nothing(req: &FileRequest, active: &[FileRequest]) -> Result<bool> {
-    for path in &req.only {
-        for other in std::iter::once(req).chain(active) {
-            if other.target.starts_with(path) || deploys_under(other, path, active)? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(!req.only.is_empty())
 }
 
 /// `req` as it was picked, named by its paths when it is not picked whole.

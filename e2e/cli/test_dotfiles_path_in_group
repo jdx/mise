@@ -170,6 +170,12 @@ if [ "$(id -u)" != 0 ]; then
   mkdir -p links/dot-a "$HOME/.a"
   echo z >links/dot-a/z
   chmod 555 "$HOME/.a"
+  # it depends on the record of what is replaced: without it the link stays
+  chmod 555 "$MISE_STATE_DIR/dotfiles"
+  assert_fail "mise dot apply --yes '~/.config/app/a.conf'" "~/.config/app stays a link"
+  chmod 755 "$MISE_STATE_DIR/dotfiles"
+  assert "readlink ~/.config/app" "$PWD/links/dot-config/app"
+  assert "mise dot history --pending --json | jq length" "0"
   assert_fail "mise dot apply --yes '~/.a/z' '~/.config/app/a.conf'"
   assert_fail "test -L ~/.config/app"
   assert_fail "test -e ~/.config/app/b.conf"
@@ -234,33 +240,30 @@ assert_contains "cd ~/.config && mise dot status app" "orphaned"
 mv keep.toml mise.toml
 unset MISE_GLOBAL_CONFIG_FILE
 
-# --- a source that an earlier entry of the same apply writes ---
+# --- a source that does not exist yet ---
 
 mkdir -p first
 echo 1 >first/f
 echo 2 >first/g
-write_pending() {
+for mode in symlink-each copy; do
   cat <<EOF >mise.toml
 [dotfiles]
 "~/stage" = { source = "first", mode = "copy" }
-"~/late" = { source = "$HOME/stage", mode = "$1", depends = ["~/stage"] }
+"~/late" = { source = "$HOME/stage", mode = "$mode", depends = ["~/stage"] }
 EOF
-}
-for mode in symlink-each copy; do
-  write_pending "$mode"
   rm -rf "$HOME/stage" "$HOME/late"
-  assert_contains "mise dot apply --dry-run '~/stage' '~/late/f'" "(only ~/late/f)"
-  assert_succeed "mise dot apply --yes '~/stage' '~/late/f'"
+  # what it holds is unknown, so nothing is written, its source included
+  for command in "apply --yes" "apply --dry-run" diff status; do
+    assert_fail "mise dot $command '~/stage' '~/late/f'" "~/late/f is inside ~/late, whose source ~/stage does not exist; apply ~/late or the whole config first"
+  done
+  assert_fail "test -e ~/stage"
+  # the entry itself waits for its source, and then has parts
+  assert_succeed "mise dot apply --yes '~/stage' '~/late'"
+  assert "cat ~/late/g" "2"
+  rm "$HOME/late/f" "$HOME/late/g"
+  assert_succeed "mise dot apply --yes '~/late/f'"
   assert "cat ~/late/f" "1"
   assert_fail "test -e ~/late/g"
-  # on its own, the missing source is the error, as for the whole entry
-  rm -rf "$HOME/stage" "$HOME/late"
-  assert_fail "mise dot apply --yes '~/late'" "sources do not exist"
-  assert_fail "mise dot apply --yes '~/late/f'" "sources do not exist"
-  assert_contains "mise dot status '~/late/f'" "source missing"
-  # what the source turns out not to hold is still an error
-  assert_fail "mise dot apply --yes '~/stage' '~/late/nope'" "holds nothing that deploys there"
-  assert_fail "test -e ~/late"
 done
 
 # --- a plain directory entry, moved to another source ---

@@ -4212,7 +4212,9 @@ pub(crate) fn unfinished_dirs(req: &FileRequest) -> Vec<PathBuf> {
 }
 
 /// Record the directory links this apply of `req` is about to replace, before
-/// the first one goes. The record a finished apply writes drops them.
+/// the first one goes. The record a finished apply writes drops them. Without
+/// it, a retry could not tell what a failed apply left out, so a record that
+/// cannot be written is an error.
 fn record_replaced_links(req: &FileRequest) -> Result<()> {
     if cfg!(windows) && !windows_symlinks() {
         return Ok(());
@@ -4247,8 +4249,16 @@ fn record_replaced_links(req: &FileRequest) -> Result<()> {
         &req.target_raw,
         [symlink_each_state_path(req)],
     )?;
-    write_symlink_each_state(req, &state);
+    let saved = write_symlink_each_state(req, &state);
+    // a write that failed left the record as it was, which settles the change too
     journal::commit_changes(pending);
+    if !saved {
+        bail!(
+            "{} stays a link: replacing it needs a record in {}, which cannot be written",
+            state.replacing[0].display_user(),
+            symlink_each_state_path(req).display_user()
+        );
+    }
     Ok(())
 }
 
@@ -6783,25 +6793,6 @@ fn plan_apply_after<'a>(
             ));
             continue;
         }
-        // the named paths may lie in a tree an earlier round has written only
-        // now; one that turns out not to hold them deploys nothing
-        if !req.only.is_empty() {
-            match crate::target_filter::names_nothing(req, active_requests) {
-                Ok(false) => {}
-                Ok(true) => {
-                    broken.push(format!(
-                        "  [dotfiles].\"{}\": {} holds nothing that deploys there",
-                        req.target_raw,
-                        req.source.display_user()
-                    ));
-                    continue;
-                }
-                Err(err) => {
-                    broken.push(format!("  [dotfiles].\"{}\": {err}", req.target_raw));
-                    continue;
-                }
-            }
-        }
         // a permissions-only entry never creates its target and never
         // follows a link there: nothing to do is not an error. A missing
         // directory another entry of this apply creates is decided once
@@ -7792,7 +7783,7 @@ fn describe(req: &FileRequest) -> Result<String> {
         FileMode::Symlink => format!("{ln} {src} {tgt}"),
         // a directory an earlier round has yet to write has nothing to walk
         FileMode::SymlinkEach if !req.source.exists() => {
-            format!("{ln} {src}/* into {tgt}/ (once {src} is written){only}")
+            format!("{ln} {src}/* into {tgt}/ (once {src} is written)")
         }
         FileMode::SymlinkEach => {
             let stale = stale_links(req)?.len();
@@ -7816,7 +7807,7 @@ fn describe(req: &FileRequest) -> Result<String> {
             }
         }
         FileMode::Copy if req.source.is_dir() => format!("cp -r {src} {tgt}{only}"),
-        FileMode::Copy => format!("cp {src} {tgt}{only}"),
+        FileMode::Copy => format!("cp {src} {tgt}"),
         FileMode::Template => format!("render {src} -> {tgt}"),
         FileMode::Content => format!("write inline content to {tgt}"),
         FileMode::Fnox => format!("write the file fnox stores for {tgt}"),

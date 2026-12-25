@@ -273,8 +273,11 @@ directory. A directory link that leads anywhere else is a conflict, and
 `--force` replaces it the same way.
 
 A path that the group excludes or does not hold is an error, also when another
-argument matches, and then nothing is applied. `unapply` takes
-only the targets of entries, or a whole group with `--group`.
+argument matches, and then nothing is applied. So is a path inside an entry
+whose source does not exist yet, such as one that another entry creates: apply
+both entries, or the whole config, first.
+
+`unapply` takes only the targets of entries, or a whole group with `--group`.
 
 ## Deselect and remove groups {#deselecting-and-removing-groups}
 
