@@ -2885,13 +2885,24 @@ fn replaced_asset_note(
 /// repository is most likely private, so mise-versions cannot hold the release
 /// and asking would only tell a public host the owner, repository, and tag.
 pub async fn release_asset_api_url(browser_url: &str, use_versions_host: bool) -> Option<String> {
-    match find_release_asset(browser_url, use_versions_host).await {
-        ReleaseAssetLookup::Found(api_url) => Some(api_url),
-        ReleaseAssetLookup::Absent | ReleaseAssetLookup::Unknown => None,
+    let (repo, tag, asset_name) = release_asset_from_url(browser_url)?;
+    let release = match get_release_with_versions_host(&repo, &tag, use_versions_host).await {
+        Ok(release) => release,
+        Err(err) => {
+            debug!("failed to resolve GitHub release asset {repo}@{tag}/{asset_name}: {err:#}");
+            return None;
+        }
+    };
+    match release.assets.iter().find(|asset| asset.name == asset_name) {
+        Some(asset) => Some(asset.url.clone()),
+        None => {
+            debug!("GitHub release {repo}@{tag} did not include asset {asset_name}");
+            None
+        }
     }
 }
 
-/// What GitHub's release metadata says about the asset a browser-facing URL names.
+/// What GitHub itself says now about the asset a browser-facing URL names.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReleaseAssetLookup {
     /// The API endpoint that serves the asset.
@@ -2902,24 +2913,26 @@ pub enum ReleaseAssetLookup {
     Unknown,
 }
 
-/// [`release_asset_api_url`] for a caller that has to tell an asset the release
-/// does not carry from a release that could not be read.
-pub async fn find_release_asset(browser_url: &str, use_versions_host: bool) -> ReleaseAssetLookup {
+/// Ask GitHub, and not mise's cache, whether a release carries an asset.
+///
+/// [`release_asset_api_url`] may answer from a release cached before the asset
+/// was uploaded, or from an expired one while GitHub's API is down, so its
+/// `None` does not show that the asset is missing. This does.
+pub async fn recheck_release_asset(browser_url: &str) -> ReleaseAssetLookup {
     let Some((repo, tag, asset_name)) = release_asset_from_url(browser_url) else {
         return ReleaseAssetLookup::Unknown;
     };
-    let release = match get_release_with_versions_host(&repo, &tag, use_versions_host).await {
-        Ok(release) => release,
+    match get_release_from_api(API_URL, &repo, &tag).await {
+        Ok(release) => release
+            .assets
+            .into_iter()
+            .find(|asset| asset.name == asset_name)
+            .map_or(ReleaseAssetLookup::Absent, |asset| {
+                ReleaseAssetLookup::Found(asset.url)
+            }),
         Err(err) => {
-            debug!("failed to resolve GitHub release asset {repo}@{tag}/{asset_name}: {err:#}");
-            return ReleaseAssetLookup::Unknown;
-        }
-    };
-    match release.assets.iter().find(|asset| asset.name == asset_name) {
-        Some(asset) => ReleaseAssetLookup::Found(asset.url.clone()),
-        None => {
-            debug!("GitHub release {repo}@{tag} did not include asset {asset_name}");
-            ReleaseAssetLookup::Absent
+            debug!("failed to read GitHub release {repo}@{tag} for {asset_name}: {err:#}");
+            ReleaseAssetLookup::Unknown
         }
     }
 }

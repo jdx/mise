@@ -226,21 +226,26 @@ impl Unreachable {
 /// afterwards over the bytes that arrive, so an asset that no longer matches
 /// what was signed is still refused.
 ///
-/// When there is nothing to retry, the error says why. If GitHub was reached
-/// and its release does not carry the file, that is the reason, even where the
-/// browser URL failed with an error that would pass: the file is missing, and
+/// When there is nothing to retry, the error says why. Where the browser URL
+/// failed with an error that would pass, GitHub is asked again without mise's
+/// cache: if its release does not carry the file, the file is missing, and
 /// waiting does not bring it.
 async fn retry_url(url: &str, reason: Unreachable) -> Result<String> {
-    let api_url = match github::find_release_asset(url, false).await {
-        ReleaseAssetLookup::Found(api_url) => api_url,
-        ReleaseAssetLookup::Absent => {
-            let err = reason.into_error(url);
-            if crate::http::is_unavailable(&err) {
-                bail!("the GitHub release has no file at {url}");
+    let api_url = match github::release_asset_api_url(url, false).await {
+        Some(api_url) => api_url,
+        None => {
+            let lookup = match &reason {
+                Unreachable::Failed(err) if crate::http::is_unavailable(err) => {
+                    github::recheck_release_asset(url).await
+                }
+                _ => ReleaseAssetLookup::Unknown,
+            };
+            match lookup {
+                ReleaseAssetLookup::Found(api_url) => api_url,
+                ReleaseAssetLookup::Absent => bail!("the GitHub release has no file at {url}"),
+                ReleaseAssetLookup::Unknown => return Err(reason.into_error(url)),
             }
-            return Err(err);
         }
-        ReleaseAssetLookup::Unknown => return Err(reason.into_error(url)),
     };
     match &reason {
         Unreachable::Failed(err) => {
@@ -2744,7 +2749,7 @@ mod tests {
             "https://api.github.com".to_string() => format!("{}/api", server.url()),
         });
         Settings::reset(Some(settings));
-        for repo in ["listed", "down"] {
+        for repo in ["listed", "down", "late"] {
             server
                 .mock(
                     "GET",
@@ -2779,6 +2784,48 @@ mod tests {
                     .unwrap_err()
             }
         };
+        // A release mise read before the file was uploaded is not the last word.
+        let release = |assets: &str| {
+            format!(
+                r#"{{"tag_name":"v1","draft":false,"prerelease":false,"created_at":"2026-01-01T00:00:00Z","assets":[{assets}]}}"#
+            )
+        };
+        let asset = |name: &str, id: u8| {
+            format!(
+                r#"{{"name":"{name}","browser_download_url":"https://github.com/skill-owner/late/releases/download/v1/{name}","url":"https://api.github.com/repos/skill-owner/late/releases/assets/{id}"}}"#
+            )
+        };
+        let early = server
+            .mock("GET", "/api/repos/skill-owner/late/releases/tags/v1")
+            .with_body(release(&asset("tool.tar.gz", 1)))
+            .create_async()
+            .await;
+        crate::github::get_release_with_versions_host("skill-owner/late", "v1", false)
+            .await
+            .unwrap();
+        early.remove_async().await;
+        server
+            .mock("GET", "/api/repos/skill-owner/late/releases/tags/v1")
+            .with_body(release(&asset("guide.skill.tar.gz", 2)))
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/api/repos/skill-owner/late/releases/assets/2")
+            .with_body("guide")
+            .create_async()
+            .await;
+        let late = dir.path().join("late");
+        download_file(
+            "https://github.com/skill-owner/late/releases/download/v1/guide.skill.tar.gz",
+            &late,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "guide");
+
         let missing = fetch("listed").await;
         assert!(!crate::http::is_unavailable(&missing), "{missing:#}");
         assert!(
