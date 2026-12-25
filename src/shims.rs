@@ -983,6 +983,21 @@ pub fn is_shim_file(path: &Path) -> bool {
         && !is_task_stub_launcher(path)
 }
 
+/// Whether starting `path`, a program other than mise, starts one of mise's shims: it is one, or
+/// leads to one or to mise through links.
+pub fn leads_to_shim(path: &Path) -> bool {
+    if is_shim_file(path) {
+        return true;
+    }
+    let resolved = file::canonicalize_or_self(path);
+    is_shim_file(&resolved)
+        || resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_mise_dispatcher_name)
+        || same_file::is_same_file(&resolved, &*env::MISE_BIN).unwrap_or(false)
+}
+
 /// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
 /// copy of `mise-shim.exe`, which tells its two jobs apart by the stub beside it, named as the
 /// launcher is without its extension. This reads the same file, and only for an `.exe`: no other
