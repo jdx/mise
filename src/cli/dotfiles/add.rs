@@ -13,7 +13,7 @@ use crate::config::{
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
-use crate::system::files::{FileManifest, FileMode, FileRequest};
+use crate::system::files::{CopyKind, FileManifest, FileMode, FileRequest};
 use crate::system::history::OperationScope;
 use crate::system::history::journal;
 use crate::ui::prompt;
@@ -402,13 +402,26 @@ impl DotfilesAdd {
                         mode.name()
                     );
                 }
+                let source = req.source.join(system::dotfile_groups::source_rel_for(
+                    &req.source,
+                    rel,
+                    req.dot_prefix,
+                ));
+                // capturing the link the group made would put what it leads
+                // to in place of the source's own link
+                if req.mode == FileMode::Copy
+                    && let CopyKind::Link(text) = system::files::copy_kind(req, &source)?
+                    && system::files::link_holds(&target, &text)
+                {
+                    info!(
+                        "dotfiles: {target_raw} is the symlink group {} deploys, nothing to capture",
+                        req.group.as_deref().unwrap_or_default()
+                    );
+                    continue;
+                }
                 let item = PlannedAdd {
                     target_raw: normalized_target_raw(&target),
-                    source: req.source.join(system::dotfile_groups::source_rel_for(
-                        &req.source,
-                        rel,
-                        req.dot_prefix,
-                    )),
+                    source,
                     source_spelling: None,
                     target,
                     mode: req.mode,

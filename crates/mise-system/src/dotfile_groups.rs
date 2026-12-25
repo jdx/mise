@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::created_dirs::CreatedDirs;
 use crate::edits::{self, EditRequest};
-use crate::files::{self, FileMode, FileRequest, FileTomlEntry, FileTomlTable};
+use crate::files::{self, CopyKind, FileMode, FileRequest, FileTomlEntry, FileTomlTable};
 use crate::history::journal;
 use crate::host::ConfigMap;
 use crate::resources::ResourceOrigin;
@@ -1020,6 +1020,9 @@ pub struct RecordedPath {
     /// for a link: the source it points at
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<PathBuf>,
+    /// for a symlink a `copy` group recreated: the text it holds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<PathBuf>,
     /// for a file: the sha256 of what mise wrote
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
@@ -1033,6 +1036,8 @@ impl RecordedPath {
         }
         if let Some(source) = &self.link {
             files::link_points_to(source, &self.target)
+        } else if let Some(text) = &self.link_text {
+            files::link_holds(&self.target, text)
         } else if let Some(digest) = &self.digest {
             !self.target.is_symlink()
                 && self.target.is_file()
@@ -1146,6 +1151,7 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
             target,
             root: req.target.clone(),
             link: Some(source),
+            link_text: None,
             digest: None,
         })
     };
@@ -1157,6 +1163,7 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
                 target,
                 root: req.target.clone(),
                 link: None,
+                link_text: None,
                 digest: Some(digest),
             })
     };
@@ -1171,7 +1178,20 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
             .collect(),
         FileMode::Copy if req.source.is_dir() => walked()
             .into_iter()
-            .filter_map(|(_, target)| written(target))
+            .filter_map(
+                |(source, target)| match files::copy_kind(req, &source).ok()? {
+                    CopyKind::Content => written(target),
+                    CopyKind::Link(text) => {
+                        files::link_holds(&target, &text).then(|| RecordedPath {
+                            target,
+                            root: req.target.clone(),
+                            link: None,
+                            link_text: Some(text),
+                            digest: None,
+                        })
+                    }
+                },
+            )
             .collect(),
         FileMode::Copy | FileMode::Template | FileMode::Content | FileMode::Fnox => {
             written(req.target.clone()).into_iter().collect()

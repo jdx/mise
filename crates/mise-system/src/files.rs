@@ -3726,7 +3726,15 @@ fn unfold_source_links(req: &FileRequest, written: &mut Vec<PathBuf>) -> Result<
     {
         ensure_windows_link_possible(&source, &req.target)?;
     }
-    for (link, _) in folded {
+    unfold_links(folded.into_iter().map(|(link, _)| link), written)
+}
+
+/// Replace each of `links` with an empty directory, one journaled step each.
+fn unfold_links(
+    links: impl IntoIterator<Item = PathBuf>,
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for link in links {
         let item = link.display_user().to_string();
         let pending =
             journal::begin_changes_with(DOTFILES_PART, &item, vec![(link.clone(), Capture::Full)])?;
@@ -3840,8 +3848,20 @@ fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
     if !req.target.is_dir() {
         return Ok(FileState::Differs("exists but is not a directory".into()));
     }
+    if let Some(link) = outgrown_links(req)?.first() {
+        return Ok(FileState::Differs(format!(
+            "{} is a symlink where the source has a directory",
+            link.strip_prefix(&req.target).unwrap_or(link).display()
+        )));
+    }
     for (source, target) in walk_source_files(req)? {
         let rel = target.strip_prefix(&req.target).unwrap_or(&target);
+        if let CopyKind::Link(text) = copy_kind(req, &source)? {
+            if link_holds(&target, &text) {
+                continue;
+            }
+            return Ok(FileState::Differs(format!("{} differs", rel.display())));
+        }
         // an unreadable target differs; `print_diff` reports it by name
         match check_content(&target, &file::read(&source)?) {
             Ok(FileState::Applied) => {}
@@ -5519,6 +5539,112 @@ fn walk_source_files_unchecked(req: &FileRequest) -> Result<Vec<(PathBuf, PathBu
     Ok(out)
 }
 
+/// What a directory `copy` puts at the target for one path of its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyKind {
+    /// a regular file with the source's content and mode
+    Content,
+    /// a symlink holding this text
+    Link(PathBuf),
+}
+
+/// How the directory copy `req` deploys `source`, a path from its walk. A
+/// symlink is recreated with the same text, as `cp -P` does, whether or not
+/// it leads anywhere. A relative link that leaves the source directory for a
+/// regular file is copied as that file, because the same text leads somewhere
+/// else from the target.
+pub fn copy_kind(req: &FileRequest, source: &Path) -> Result<CopyKind> {
+    if !source.is_symlink() {
+        return Ok(CopyKind::Content);
+    }
+    let text = std::fs::read_link(source)?;
+    let leaves_source = leaves_source(req, source, &text);
+    let is_file = source.is_file();
+    if leaves_source && is_file {
+        return Ok(CopyKind::Content);
+    }
+    // Windows refuses links by default, so they are opt-in there
+    if cfg!(windows) && !windows_symlinks() {
+        if !is_file {
+            bail!(
+                "{} is a symlink to {}, which is not a file mise can copy; set dotfiles.windows_symlinks = true to recreate the link, or exclude it",
+                source.display_user(),
+                text.display_user()
+            );
+        }
+        return Ok(CopyKind::Content);
+    }
+    // the names a link inside the source goes through are deployed under
+    // other names by `dot_prefix`
+    Ok(CopyKind::Link(if text.is_relative() && !leaves_source {
+        target_rel(req, &text)
+    } else {
+        text
+    }))
+}
+
+/// Whether `text`, the relative link at `source`, steps out of the entry's
+/// source directory, going by the text alone.
+fn leaves_source(req: &FileRequest, source: &Path, text: &Path) -> bool {
+    if !text.is_relative() {
+        return false;
+    }
+    let mut depth = source
+        .parent()
+        .and_then(|dir| dir.strip_prefix(&req.source).ok())
+        .map_or(0, |dir| dir.components().count());
+    for component in text.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return true,
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `target` is a symlink holding exactly `text`, the way a directory
+/// copy recreates one.
+pub fn link_holds(target: &Path, text: &Path) -> bool {
+    std::fs::read_link(target).is_ok_and(|dest| dest == text)
+}
+
+/// Links an earlier apply of `req`'s group recreated where the source now has
+/// a directory. A file copied below one would be written through it, into
+/// wherever it points, so apply puts a directory there first. Only a link the group's
+/// record names, and that still holds its text, is one of them: any other
+/// directory link is the user's, and files go through it.
+fn outgrown_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
+    let Some(record) = req
+        .group
+        .as_deref()
+        .and_then(crate::dotfile_groups::load_record)
+    else {
+        return Ok(vec![]);
+    };
+    let links = record
+        .paths
+        .into_iter()
+        .filter(|path| path.link_text.is_some() && path.root == req.target && path.is_owned())
+        .map(|path| path.target)
+        .collect::<Vec<_>>();
+    if links.is_empty() {
+        return Ok(vec![]);
+    }
+    let files = walk_source_files(req)?;
+    Ok(links
+        .into_iter()
+        .filter(|link| {
+            files
+                .iter()
+                .any(|(_, target)| target != link && target.starts_with(link))
+        })
+        .collect())
+}
+
 struct GitTrackedPath {
     path: PathBuf,
     is_gitlink: bool,
@@ -6048,7 +6174,17 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
             return Ok(vec![format!("conflict ({err}): {}", root.display_user())]);
         }
     }
+    let outgrown = outgrown_links(req)?;
+    lines.extend(
+        outgrown
+            .iter()
+            .map(|link| format!("replace symlink {} with a directory", link.display_user())),
+    );
     for (src, tgt) in walk_source_files(req)? {
+        if outgrown.iter().any(|link| tgt.starts_with(link)) {
+            lines.push(format!("create {}", tgt.display_user()));
+            continue;
+        }
         // a file where a parent directory belongs blocks everything below it
         let blocker = tgt
             .ancestors()
@@ -6062,13 +6198,18 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
             }
             continue;
         }
+        let link_text = match copy_kind(req, &src)? {
+            CopyKind::Link(text) if link_holds(&tgt, &text) => continue,
+            CopyKind::Link(text) => Some(text),
+            CopyKind::Content => None,
+        };
         let verb = match std::fs::symlink_metadata(&tgt) {
             Err(_) => "create",
             Ok(meta) if meta.file_type().is_symlink() => "replace symlink",
             Ok(meta) if meta.is_file() => {
                 // apply rewrites every existing file with the source's content
                 // and mode, so only a file that already matches both is skipped
-                if file_matches(&src, &tgt, &meta) {
+                if link_text.is_none() && file_matches(&src, &tgt, &meta) {
                     continue;
                 }
                 "overwrite"
@@ -6081,7 +6222,10 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         } else {
             ""
         };
-        lines.push(format!("{verb} {}{note}", tgt.display_user()));
+        let link = link_text.map_or_else(String::new, |text| {
+            format!(" -> {}", printable(&text.display_user()))
+        });
+        lines.push(format!("{verb} {}{link}{note}", tgt.display_user()));
     }
     lines.extend(backup_lines(req, rendered));
     Ok(lines)
@@ -6135,7 +6279,17 @@ fn unrecoverable_overwrites(config: &Config, plan: &ApplyPlan<'_>) -> Result<Vec
                 out.push(req.target.display_user().to_string());
             }
             // an unreadable source stops the apply before anything is written
-            pairs.extend(walk_source_files(req)?);
+            let outgrown = outgrown_links(req)?;
+            for (src, tgt) in walk_source_files(req)? {
+                // a link that already holds the text is left alone, and what
+                // is seen through a link apply unfolds stays put
+                if outgrown.iter().any(|link| tgt.starts_with(link))
+                    || matches!(copy_kind(req, &src)?, CopyKind::Link(text) if link_holds(&tgt, &text))
+                {
+                    continue;
+                }
+                pairs.push((src, tgt));
+            }
         } else {
             pairs.push((req.source.clone(), req.target.clone()));
         }
@@ -6398,10 +6552,12 @@ fn execute_layer(
             refuse_untrusted_parents(req)?;
             // a link to a source directory unfolded into a real one is a directory mise made
             let unfolded = written.len();
-            let unfold = if req.mode == FileMode::SymlinkEach {
-                unfold_source_links(req, written)
-            } else {
-                Ok(())
+            let unfold = match req.mode {
+                FileMode::SymlinkEach => unfold_source_links(req, written),
+                FileMode::Copy if req.source.is_dir() => {
+                    outgrown_links(req).and_then(|links| unfold_links(links, written))
+                }
+                _ => Ok(()),
             };
             let unfolded = written[unfolded..].to_vec();
             // what was unfolded stays unfolded when a later step fails, so it is recorded then too
@@ -7287,7 +7443,12 @@ fn plan_unapply_one<'a>(
                 }
             } else if req.target.is_dir() {
                 for (source, target) in walk_source_files(req)? {
-                    plan_regular_file(&source, &target, opts.force, &mut paths)?;
+                    match copy_kind(req, &source)? {
+                        CopyKind::Link(text) if req.mode == FileMode::Copy => {
+                            plan_copied_link(&text, &target, opts.force, &mut paths)?;
+                        }
+                        _ => plan_regular_file(&source, &target, opts.force, &mut paths)?,
+                    }
                 }
                 cleanup_empty_dirs = true;
             }
@@ -7421,6 +7582,33 @@ fn plan_regular_file(
         bail!(
             "cannot verify {}; use --force to remove it",
             target.display_user()
+        )
+    }
+}
+
+/// Plan the removal of a symlink a directory copy recreated with `text`.
+fn plan_copied_link(
+    text: &Path,
+    target: &Path,
+    force: bool,
+    paths: &mut IndexMap<PathBuf, ()>,
+) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return Ok(());
+    };
+    if link_holds(target, text) || force && !meta.is_dir() {
+        paths.insert(target.to_path_buf(), ());
+        Ok(())
+    } else if meta.is_dir() {
+        bail!(
+            "{} is a directory, not the managed symlink; remove it yourself",
+            target.display_user()
+        )
+    } else {
+        bail!(
+            "{} is not the managed symlink to {}; use --force to remove it",
+            target.display_user(),
+            text.display_user()
         )
     }
 }
@@ -7964,8 +8152,25 @@ fn print_file_diff(
 /// Per-file changes of a directory copy: each file whose target is missing,
 /// replaced by another type, or different gets its own hunks.
 fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
+    let outgrown = outgrown_links(req)?;
+    for link in &outgrown {
+        miseprintln!(
+            "  file type differs: {} is a symlink where the source has a directory",
+            link.display_user()
+        );
+    }
     for (source, target) in walk_source_files(req)? {
-        let desired = file::read(&source)?;
+        if outgrown.iter().any(|link| target.starts_with(link)) {
+            miseprintln!("  missing: {}", target.display_user());
+            continue;
+        }
+        let desired = match copy_kind(req, &source)? {
+            CopyKind::Link(text) => {
+                print_copied_link_diff(&text, &target)?;
+                continue;
+            }
+            CopyKind::Content => file::read(&source)?,
+        };
         if target.is_symlink() {
             miseprintln!(
                 "  file type differs: {} is a symlink",
@@ -8002,6 +8207,43 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
                 Err(err) => return Err(err),
             }
         }
+    }
+    Ok(())
+}
+
+/// How `target` differs from the symlink to `text` a directory copy puts there.
+fn print_copied_link_diff(text: &Path, target: &Path) -> Result<()> {
+    if link_holds(target, text) {
+        return Ok(());
+    }
+    let text = printable(&text.display_user());
+    let target_name = target.display_user();
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let current = std::fs::read_link(target)?;
+            miseprintln!(
+                "  link differs: {target_name}: {} (current) -> {text} (desired)",
+                printable(&current.display_user())
+            );
+        }
+        Ok(meta) => {
+            let what = if meta.is_dir() { "directory" } else { "file" };
+            miseprintln!(
+                "  file type differs: {target_name} is a {what}, the source is a symlink to {text}"
+            );
+        }
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                miseprintln!("  missing: {target_name} (symlink to {text})")
+            }
+            std::io::ErrorKind::NotADirectory => {
+                miseprintln!("  file type differs: a parent of {target_name} is a file")
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                miseprintln!("  current: {target_name} is not accessible")
+            }
+            _ => return Err(err.into()),
+        },
     }
     Ok(())
 }
@@ -8646,9 +8888,15 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 file::create_dir_all(&req.target)?;
                 // per-file instead of a directory copy so a symlink at a
                 // destination is replaced, not written through
+                let mut links = vec![];
                 for (source, target) in walk_source_files(req)? {
                     if let Some(parent) = target.parent() {
                         file::create_dir_all(parent)?;
+                    }
+                    if let CopyKind::Link(text) = copy_kind(req, &source)? {
+                        place_copied_link(&text, &target, written)?;
+                        links.push(target);
+                        continue;
                     }
                     if target.is_symlink() {
                         // a link is replaced: recorded once it is gone. The
@@ -8690,6 +8938,11 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                             Err(err) => return Err(err.into()),
                         }
                     }
+                }
+                // Windows links are typed, and one made before the directory
+                // it points at was taken for a link to a file
+                for link in &links {
+                    file::retype_symlink(link)?;
                 }
             } else {
                 move_aside_directory(&req.target, written)?;
@@ -8749,6 +9002,37 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
     }
     record_created_dirs(req, &created_dirs);
     Ok(())
+}
+
+/// Put the symlink a directory copy recreates at `target`, in place of the
+/// file or link there. A directory is never cleared for it.
+fn place_copied_link(text: &Path, target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+    if link_holds(target, text) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(target) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_recorded(target, written, || file::restore_symlink(text, target))
+        }
+        Err(err) => Err(err.into()),
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            // made beside the target and renamed over it, so a link that
+            // cannot be created leaves what was there
+            file::replace_symlink(text, target)?;
+            written.push(target.to_path_buf());
+            Ok(())
+        }
+        Ok(meta) => bail!(
+            "{} is {} where a symlink to {} belongs; remove it first",
+            target.display_user(),
+            if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            },
+            text.display_user()
+        ),
+    }
 }
 
 /// Move the real file or directory at `target`, which a link is about to
@@ -10636,6 +10920,49 @@ source = "oldrc""#,
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn copy_kind_recreates_links_and_copies_files_from_outside_the_source() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("home");
+        file::create_dir_all(source.join("dot-a/b"))?;
+        file::write(source.join("file"), "x")?;
+        file::write(dir.path().join("outside"), "x")?;
+        let mut req = link_req(&source, &dir.path().join("target"), FileMode::Copy);
+        let outside = dir.path().join("outside");
+        let link = |text: &str| CopyKind::Link(PathBuf::from(text));
+        for (at, text, expected) in [
+            ("to-file", "file", link("file")),
+            ("to-dir", "dot-a", link("dot-a")),
+            ("dangling", "missing", link("missing")),
+            ("dot-a/b/up", "../../file", link("../../file")),
+            // leaves the source, and leads to a file
+            ("out", "../outside", CopyKind::Content),
+            ("dot-a/b/out", "../../../outside", CopyKind::Content),
+            ("out-and-back", "../home/file", CopyKind::Content),
+            // leaves the source for no file that could be copied
+            ("out-dir", "../home/dot-a", link("../home/dot-a")),
+            ("out-dangling", "../missing", link("../missing")),
+            (
+                "absolute",
+                outside.to_str().unwrap(),
+                CopyKind::Link(outside.clone()),
+            ),
+        ] {
+            symlink(text, source.join(at))?;
+            assert_eq!(copy_kind(&req, &source.join(at))?, expected, "{at}");
+        }
+        assert_eq!(copy_kind(&req, &source.join("file"))?, CopyKind::Content);
+        req.dot_prefix = true;
+        assert_eq!(copy_kind(&req, &source.join("to-dir"))?, link(".a"));
+        assert_eq!(
+            copy_kind(&req, &source.join("out-dir"))?,
+            link("../home/dot-a")
+        );
+        Ok(())
+    }
+
     fn symlink_req(source: &Path, target: &Path) -> FileRequest {
         link_req(source, target, FileMode::Symlink)
     }
@@ -10804,9 +11131,9 @@ source = "oldrc""#,
     fn directory_copy_leaves_an_existing_file_alone_when_the_source_is_not_a_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
-        file::create_dir_all(source.join("real"))?;
-        // a link to a directory walks as a file-like entry but is not one
-        std::os::unix::fs::symlink(source.join("real"), source.join("entry"))?;
+        file::create_dir_all(&source)?;
+        // a socket walks as a file-like entry but cannot be opened as one
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("entry"))?;
         let target = dir.path().join("target");
         file::create_dir_all(&target)?;
         file::write(target.join("entry"), "keep me")?;
@@ -10830,8 +11157,8 @@ source = "oldrc""#,
     fn directory_copy_leaves_an_existing_link_alone_when_the_source_is_not_a_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
-        file::create_dir_all(source.join("real"))?;
-        std::os::unix::fs::symlink(source.join("real"), source.join("entry"))?;
+        file::create_dir_all(&source)?;
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("entry"))?;
         let elsewhere = dir.path().join("elsewhere");
         file::write(&elsewhere, "keep me")?;
         let target = dir.path().join("target");

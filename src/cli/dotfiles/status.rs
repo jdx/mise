@@ -229,7 +229,7 @@ impl DotfilesStatus {
                 } else {
                     file_rows.push(vec![
                         path.target.display_user(),
-                        if path.link.is_some() {
+                        if path.link.is_some() || path.link_text.is_some() {
                             "symlink"
                         } else {
                             "copy"
@@ -237,6 +237,7 @@ impl DotfilesStatus {
                         .to_string(),
                         path.link
                             .as_ref()
+                            .or(path.link_text.as_ref())
                             .map(|link| link.display_user())
                             .unwrap_or_else(|| "-".to_string()),
                         format!("group {}", record.group),
