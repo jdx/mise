@@ -5994,8 +5994,7 @@ pub fn split_by_tools(
         .iter()
         .map(|edit| {
             edit.requires_tools
-                || (0..files.len())
-                    .any(|i| waits[i] && writers.writes(i, &edit.path, &mut HashSet::new()))
+                || (0..files.len()).any(|i| waits[i] && writers.writes(i, &edit.path))
         })
         .collect::<Vec<_>>();
     // the edits of one file depend on each other: defaults are merged last, the
@@ -6050,9 +6049,22 @@ impl<'a> Writers<'a> {
 
     /// Whether applying entry `index` writes `path`. A source that is not there
     /// yet, as an earlier entry may create it, counts as a directory that holds
-    /// it, and so does one that another entry adds the file to. `seen` holds
-    /// what was already asked.
-    fn writes(&self, index: usize, path: &Path, seen: &mut HashSet<(usize, PathBuf)>) -> bool {
+    /// it, and so does one that another entry adds the file to.
+    fn writes(&self, index: usize, path: &Path) -> bool {
+        self.asked(index, path, &mut vec![], &mut HashSet::new())
+    }
+
+    /// [`Self::writes`], where `chain` holds the entries this question comes
+    /// from. An entry is not in it twice: one that deploys into a directory
+    /// above its own source would lead to an ever longer path. `seen` holds what
+    /// was already asked.
+    fn asked(
+        &self,
+        index: usize,
+        path: &Path,
+        chain: &mut Vec<usize>,
+        seen: &mut HashSet<(usize, PathBuf)>,
+    ) -> bool {
         let req = &self.files[index];
         if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
             return false;
@@ -6081,11 +6093,15 @@ impl<'a> Writers<'a> {
         };
         let rel = crate::dotfile_groups::source_rel_for(&req.source, &rel, req.dot_prefix);
         let source = lexical_normalize(&req.source.join(rel));
-        (0..self.files.len()).any(|other| {
+        chain.push(index);
+        let written = (0..self.files.len()).any(|other| {
             self.files[other].mode != FileMode::Absent
+                && !chain.contains(&other)
                 && seen.insert((other, source.clone()))
-                && self.writes(other, &source, seen)
-        })
+                && self.asked(other, &source, chain, seen)
+        });
+        chain.pop();
+        written
     }
 }
 
@@ -10265,6 +10281,26 @@ variants = [{{ {field} = "linux" }}]"#
         };
         assert_eq!(targets(&split.early.0), ["/h/early"]);
         assert_eq!(targets(&split.late.0), ["/h/last", "/h/next", "/h/key"]);
+    }
+
+    #[test]
+    fn a_tree_deployed_above_its_own_source_is_searched_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let source = home.join("dotfiles");
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join("rc"), "x")?;
+        let tree = FileRequest {
+            mode: FileMode::Copy,
+            requires_tools: true,
+            source,
+            ..dependent(&home.to_string_lossy(), None, &[])
+        };
+        let files = [tree];
+        let writers = Writers::new(&files);
+        assert!(writers.writes(0, &home.join("rc")));
+        assert!(!writers.writes(0, &home.join("notes")));
+        Ok(())
     }
 
     #[test]
