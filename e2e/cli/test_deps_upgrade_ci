@@ -143,7 +143,25 @@ done
 mv bin/arbitre bin/jactionlint
 assert_contains "PATH=$TMPDIR/only WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json 2>&1" "jactionlint was renamed to arbitre"
 rm bin/jactionlint
-assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" "mise use arbitre"
+cat >>mise.toml <<'TOML'
+
+[tool_alias]
+arbitre = "http:arbitre[url=http://127.0.0.1:1/arbitre,version_list_url=http://127.0.0.1:1/versions.txt]"
+TOML
+assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" 'could not install arbitre; add it with `mise use arbitre`'
+# One the project names is installed and found in the same run, though the
+# environment from before the install was cached.
+mkdir "$TMPDIR/server"
+cat >"$TMPDIR/server/arbitre" <<'SH'
+#!/bin/sh
+echo '[]'
+SH
+start_http_server --dir "$TMPDIR/server"
+sed -i.bak "s#^arbitre = .*#arbitre = \"http:arbitre[url=http://127.0.0.1:$HTTP_PORT/arbitre]\"#" mise.toml
+rm mise.toml.bak
+printf '\n[tools]\narbitre = "1.0.0"\n' >>mise.toml
+cached='MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY="dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="'
+assert "$cached PATH=$TMPDIR/only $upgrade --dry-run --json" "[]"
 
 ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored

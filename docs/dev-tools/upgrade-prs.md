@@ -36,7 +36,7 @@ one pull request for each of these that the project has:
 | `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                  |
 | `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions` | Actions in workflows, when the project has [arbitre](/dev-tools/deps.html#github-actions): `mise use arbitre`      |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
 | `mise/upgrade-docker`         | Images in Dockerfiles and workflows, by digest or numeric tag                                                      |
 
 With these built-in groups:
@@ -134,44 +134,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # A rebase starts from the base branch of an upgrade pull request from
-      # this repository, which the comment event does not name. Whoever opens a
-      # pull request picks its base, whose mise.toml runs here with the
-      # publishing token, so only the default branch is accepted.
-      - id: rebase
-        if: github.event_name == 'issue_comment'
-        run: |
-          set -o pipefail
-          base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith(env.BRANCH)) and
-              .base.ref == .base.repo.default_branch) | .base.ref') || {
-            echo "::error::#$NUMBER is not an upgrade pull request from this repository to its default branch, so it was not rebased"
-            exit 1
-          }
-          echo "base=$base" >>"$GITHUB_OUTPUT"
-        env:
-          TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number }}
-          BRANCH: 'mise/upgrade-'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.rebase.outputs.base }}
-          persist-credentials: false
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
-      - run: |
-          if [ -n "$REBASE" ]; then
-            set -- --pr-rebase "$REBASE"
-          fi
-          exec mise upgrade --pr "$@"
-        env:
-          MISE_EXPERIMENTAL: 1
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBASE: ${{ github.event.issue.number }}
+      # Checks out the repository, installs mise and runs `mise upgrade --pr`.
+      # Later releases of the action come with v5, without generating this again.
+      - uses: jdx/mise-action/upgrade@v5
 ```
+
+[`jdx/mise-action/upgrade`](https://github.com/jdx/mise-action#readme) does the
+work, so fixes to it reach the workflow without generating it again. The action
+does not run on GitHub Enterprise Server: there, run `mise upgrade --pr` in a
+workflow of your own.
 
 Pass `--daily-group` (repeatable, or comma-separated) to run selected groups on
 the other days of the week as well, and `--name` to pick a different workflow
-filename:
+filename. A glob with a comma in it, such as `cargo-{a,b}`, does not work here:
+name each group instead.
 
 ```sh
 mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
@@ -200,7 +176,9 @@ GitHub does not start workflows for pushes or pull requests created with the
 workflow's built-in `GITHUB_TOKEN`, and `GITHUB_TOKEN` cannot push changes to
 `.github/workflows/`. To have CI run on update pull requests (or to update
 GitHub Actions workflows), publish with a fine-grained personal access token or
-a GitHub App.
+a GitHub App. With the workflow's own token, the built-in groups leave GitHub
+Actions out, and images in workflows too, with a warning, and a custom group
+that updates them fails.
 
 Grant the publishing token (the token passed to mise as `GITHUB_TOKEN`) these
 permissions:
@@ -215,44 +193,34 @@ permissions:
 
 ### Fine-grained personal access token
 
-Store the token as a repository secret and pass its name with `--token-secret`:
+1. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new?name=mise-upgrade&contents=write&pull_requests=write&workflows=write)
+   for the repository, with read and write access to Contents, Pull requests,
+   and Workflows.
+2. Store it as a repository secret: `gh secret set UPGRADE_TOKEN`.
+3. Generate the workflow with the secret's name:
 
-```sh
-mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
-```
+   ```sh
+   mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+   ```
 
-The generated workflow passes that secret to mise as `GITHUB_TOKEN` and checks
-out with `persist-credentials: false`, so git pushes with the secret instead of
-the workflow's own token.
+The workflow then publishes with that secret, and its own token can only read.
 
 ### GitHub App
 
 A GitHub App installation token expires after an hour, so it cannot be stored
-as a static secret. Mint one on each run with
-[`actions/create-github-app-token`](https://github.com/actions/create-github-app-token),
-keep `persist-credentials: false` on `actions/checkout`, and pass the token to
-`mise upgrade --pr`:
+as a static secret. The action creates one on each run. In the generated
+workflow, change the job's `permissions` to `read` and give the action the app:
 
 ```yaml
-- id: app
-  uses: actions/create-github-app-token@v3
+- uses: jdx/mise-action/upgrade@v5
   with:
-    client-id: ${{ vars.UPGRADE_APP_CLIENT_ID }}
-    private-key: ${{ secrets.UPGRADE_APP_PRIVATE_KEY }}
-    permission-contents: write
-    permission-pull-requests: write
-    # Add permission-workflows: write if any group updates .github/workflows/.
-    # Add permission-packages: read if a Docker group checks ghcr.io release ages.
-- run: |
-    if [ -n "$REBASE" ]; then
-      set -- --pr-rebase "$REBASE"
-    fi
-    exec mise upgrade --pr "$@"
-  env:
-    MISE_EXPERIMENTAL: 1
-    GITHUB_TOKEN: ${{ steps.app.outputs.token }}
-    REBASE: ${{ github.event.issue.number }}
+    app_client_id: ${{ vars.UPGRADE_APP_CLIENT_ID }}
+    app_private_key: ${{ secrets.UPGRADE_APP_PRIVATE_KEY }}
+    # Only if a group updates .github/workflows/. The app needs the permission.
+    update_workflows: true
 ```
+
+Keep any other inputs the generator wrote, such as `daily_groups`.
 
 ### Local runs, GitHub Enterprise Server, and read-only tokens
 
@@ -269,9 +237,11 @@ managers and verification tasks (tool-only single-PR runs with `--pr-verify`
 keep the environment's tokens). Child tools that still need read-only GitHub
 access during planning or updating need a separate read-only credential:
 
-- If your repository tracks `.github/workflows/actions.lock`, sign `gh` in with
-  the workflow's read-only <code v-pre>${{ github.token }}</code> before running
-  `mise upgrade --pr` so `gh-actions-lock` can read action metadata.
+- arbitre and `gh-actions-lock` ask GitHub about action releases, through `gh`'s
+  login when it has one. In a workflow of your own, sign `gh` in with the
+  workflow's read-only <code v-pre>${{ github.token }}</code> before running
+  `mise upgrade --pr`. `jdx/mise-action/upgrade` does that when you publish with
+  an app or a token of your own.
 - For private package registries, supply a separate read-only credential that
   is not one of the stripped GitHub token variables.
 
@@ -331,8 +301,8 @@ version comments and Docker images to digests, just as
 `mise deps upgrade github-actions` and `mise deps upgrade docker` do. The
 `actions` group uses [arbitre](/dev-tools/deps.html#github-actions), and
 relocks `.github/workflows/actions.lock` with `gh-actions-lock` when the
-repository tracks one. Add them to the project's tools so the workflow has
-them: `mise use arbitre gh-actions-lock`.
+repository tracks one. mise installs the latest release of both when the project
+has neither; `mise use arbitre gh-actions-lock` picks the versions.
 
 Run specific groups by glob, or preview all groups:
 
@@ -724,17 +694,15 @@ mise comments on each pull request `mise upgrade --pr` opens with a checkbox:
 Ticking the box edits the comment, which triggers the generated workflow within
 seconds, even while the pull request has merge conflicts. The workflow runs
 only when a non-bot user ticks the box in a comment by the pull request's
-author (which only that author and people with write access can edit). It
+author (which only that author and people with write access can edit). The action
 checks out the pull request's base branch, never the pull request itself, and
 runs `mise upgrade --pr --pr-rebase <number>`.
 
 The pull request must target the repository's default branch. Because the job
 installs tools from the base branch's `mise.toml` while holding the publishing
-token, the workflow rejects any other base branch. The default generated
-workflow also checks that the head branch starts with `mise/upgrade-` (or your
-configured `branch_prefix`), so a single-PR pull request on `mise/upgrade`
-requires the `--task` workflow (which matches `mise/upgrade` exactly) or a
-local rerun with the original flags. To rebase locally, keep those flags and add
+token, the action rejects any other base branch, and any head branch that does
+not start with `mise/upgrade` (or your configured `branch_prefix`). To rebase
+locally, keep the flags the pull request was made with and add
 `--pr-rebase <number>`, for example `mise upgrade --bump --pr --pr-rebase 123`.
 
 Before planning anything, mise verifies that the pull request is open, on a
@@ -796,7 +764,8 @@ Key flags in single-PR mode:
 
 Passing `--task <task>` to `mise generate github-action --upgrade-pr` generates
 a single-PR workflow running `mise upgrade --bump --pr --pr-verify <task>` (add
-`--deps` to include lockfile refreshes). If you later replace a single-PR
+`--deps` to include lockfile refreshes). The task's name cannot have whitespace
+in it; one that does needs an alias. If you later replace a single-PR
 workflow with the default grouped workflow, its pull request on `mise/upgrade`
 stays open and nothing updates it anymore; keep any commits you need and close
 it.
@@ -822,9 +791,8 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 - When updating project dependencies, mise disables Git hooks while publishing.
 - Check out with `persist-credentials: false` in GitHub Actions so resolvers
   and verification tasks cannot read a persisted checkout credential. The
-  generated workflow sets this automatically except for tool-only `--task`
-  workflows without `--deps` or `--token-secret`; add it yourself there,
-  including when publishing with a GitHub App token.
+  action in the generated workflow does; set it yourself in a workflow of your
+  own.
 - If a resolver modifies a tracked file outside the proposed commit, mise
   refuses to run verification on that checkout. If a task moves Git `HEAD`,
   mise stops and leaves the checkout for inspection.

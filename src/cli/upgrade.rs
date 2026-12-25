@@ -253,7 +253,7 @@ pub(crate) struct Upgrade {
     ///
     /// On its own, `--pr` covers the whole project without any config: one pull
     /// request for the tools, one for each package manager with a lockfile, and
-    /// one each for GitHub Actions (with arbitre) and Docker images. It moves
+    /// one each for GitHub Actions and Docker images. It moves
     /// past the configured ranges, and gives each breaking package update a
     /// pull request of its own. Releases have to be 7 days old, or as old as
     /// `minimum_release_age` says when it is set, except for Go modules, a

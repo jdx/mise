@@ -6,7 +6,7 @@
 # providers, and one each for GitHub Actions and Docker images.
 export MISE_EXPERIMENTAL=1
 git init -q
-mkdir -p bin .github/workflows
+mkdir -p bin
 cat >mise.toml <<'TOML'
 [env]
 _.path = ["./bin"]
@@ -64,23 +64,15 @@ TOML
 echo '{"name":"demo"}' >package.json
 printf 'module example.com/demo\n\ngo 1.24\n\nrequire example.com/dep v1.0.0\n' >go.mod
 touch go.sum
-cat >.github/workflows/ci.yml <<'YAML'
-jobs:
-  test:
-    steps:
-      - uses: actions/checkout@v5
-      - uses: owner/test@v1.2
-YAML
 
 plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.tools + (.packages | map(.name + (if .to then \"@\" + .to else \"\" end))) | join(\",\"))'"
-# Breaking updates get pull requests of their own. Actions need arbitre.
+# Breaking updates get pull requests of their own.
 assert "$plan" "mise/upgrade-tools dummy
 mise/upgrade-cargo serde
 mise/upgrade-cargo--cargo/itoa itoa@1
 mise/upgrade-go *
 mise/upgrade-mix *"
 assert_contains "mise upgrade --pr --dry-run 2>&1" "rename [deps.tools]"
-assert_contains "mise upgrade --pr --dry-run 2>&1" 'run `mise use arbitre`'
 assert_contains "mise upgrade --pr --dry-run" "mise/upgrade-cargo (group cargo, in .)"
 
 # Cargo before 1.97 cannot hold a release back, so its group does not wait.
@@ -89,6 +81,9 @@ cargo="${plan/--pr/--pr --group cargo}"
 assert "$cargo" "mise/upgrade-cargo serde
 mise/upgrade-cargo--cargo/itoa itoa@1"
 assert_contains "mise upgrade --pr --dry-run --group cargo 2>&1" "cargo 1.90.0 cannot hold back new releases"
+assert_contains "mise upgrade --pr --dry-run --group 'go,carg*' 2>&1" "cargo 1.90.0 cannot hold back new releases"
+# Another group does not run it.
+assert_not_contains "mise upgrade --pr --dry-run --group tools 2>&1" "cannot hold back new releases"
 # A wait someone asked for is not dropped.
 assert_fail_contains "MISE_MINIMUM_RELEASE_AGE=3d mise upgrade --pr --dry-run --group cargo 2>&1" "requires Cargo 1.97"
 sed -i.bak 's/cargo 1.90.0/cargo 1.97.0/' bin/cargo
@@ -157,28 +152,74 @@ assert_fail_contains "CRATES=Cargo.lock mise upgrade --pr --dry-run --group carg
 mv mise.toml.bak mise.toml
 
 # Nor does a workflow mise cannot read stop the others.
-cp .github/workflows/ci.yml ci.yml.bak
+mkdir -p .github/workflows
 printf 'jobs:\n  test:\n    container: [\n' >.github/workflows/ci.yml
 assert "${plan/--pr/--pr --group tools,go}" "mise/upgrade-tools dummy
 mise/upgrade-go *"
-mv ci.yml.bak .github/workflows/ci.yml
 
-# It waits 7 days, and an action that names a tag stays on a tag.
-cat >bin/arbitre <<'SH'
+# Actions wait 7 days too, and one that names a tag stays on a tag. mise
+# installs arbitre itself, since the project has none, and nothing else.
+cat >.github/workflows/ci.yml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+mkdir ../served
+arbitre() {
+  cat <<SH
 #!/bin/sh
-case "$*" in
+[ -z "\$GITHUB_TOKEN" ] || exit 4
+case "\$*" in
   *--freeze*) exit 2 ;;
-  *--min-age=7*) ;;
+  *--min-age=$1*) ;;
   *) exit 3 ;;
 esac
-sed 's/@v5$/@v6/; s/@v1.2$/@v1.3/' .github/workflows/ci.yml >tmp
+sed 's/@v5\$/@v6/; s/@v1.2\$/@$2/' .github/workflows/ci.yml >tmp
 mv tmp .github/workflows/ci.yml
 echo '[]'
 SH
-chmod +x bin/arbitre
+}
+arbitre 7 v1.3 >../served/arbitre-3.0.0
+arbitre 7 v1.2.9 >../served/arbitre-2.0.0
+printf '2.0.0\n3.0.0\n' >../served/versions.txt
+start_http_server --dir "$PWD/../served"
+cp mise.toml mise.toml.bak
+cat >>mise.toml <<TOML
+
+[tool_alias]
+arbitre = "http:arbitre[url=http://127.0.0.1:$HTTP_PORT/arbitre-{{ version }},version_list_url=http://127.0.0.1:$HTTP_PORT/versions.txt,bin=arbitre]"
+
+[hooks]
+preinstall = "touch ../hook-ran"
+postinstall = "touch ../hook-ran"
+TOML
 actions="${plan/--pr/--pr --group github-actions}"
 assert "$actions" "mise/upgrade-github-actions owner/test@v1.3
 mise/upgrade-github-actions--github-actions/actions-checkout-$(printf 'actions/checkout' | sha256sum | cut -c1-8) actions/checkout@v6"
+assert_fail "test -e ../hook-ran"
+assert_fail "test -e $MISE_DATA_DIR/installs/dummy"
+# One the project names comes in its version, also when it is lazy.
+sed -i.tmp 's/^dummy = .*/&\narbitre = { version = "2.0.0", lazy = true }/' mise.toml
+echo '# mine' >mise.lock
+assert_contains "MISE_LOCKFILE=1 $actions" "mise/upgrade-github-actions owner/test@v1.2.9"
+assert "cat mise.lock" "# mine"
+rm mise.lock
+# Nor do the lockfiles move that a monorepo's directories still have.
+mise uninstall --all arbitre
+mkdir packages
+sed -i.tmp '1i monorepo_root = true\n[monorepo]\nlockfile = true\nconfig_roots = ["packages"]' mise.toml
+echo '[tools]' >packages/mise.toml
+mise trust -q packages/mise.toml
+printf 'lockfile_version = 3\n\n[[tools."http:mine"]]\nversion = "1.0.0"\nbackend = "http:mine"\n' >packages/mise.lock
+assert_contains "MISE_LOCKFILE=1 $actions" "mise/upgrade-github-actions owner/test@v1.2.9"
+assert_contains "cat packages/mise.lock" "http:mine"
+assert_fail "test -e mise.lock"
+rm -r packages
+mv mise.toml.bak mise.toml
+arbitre 7 v1.3 >bin/arbitre
+chmod +x bin/arbitre
 
 # From a subdirectory, it is still the project's groups that run.
 mkdir sub

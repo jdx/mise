@@ -4,14 +4,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
+use itertools::Itertools;
 use regex::Regex;
 use serde::Deserialize;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
-use crate::cli::upgrade_pr::links;
+use crate::args::ToolArg;
+use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
-use crate::toolset::ToolsetBuilder;
+use crate::toolset::env_cache::CachedEnv;
+use crate::toolset::{Toolset, ToolsetBuilder};
 
 const LOCK: &str = ".github/workflows/actions.lock";
 
@@ -125,15 +128,109 @@ fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
     project
 }
 
-/// Whether the project or PATH has arbitre, under its new name or its old one.
-pub(super) async fn has_arbitre() -> Result<bool> {
-    let config = Config::get().await?;
-    let tools = ToolsetBuilder::new().build(&config).await?;
-    let (_, _, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+/// The project's tools, with the ones the update runs. One that neither the
+/// project nor PATH has comes from the registry: mise installs its latest
+/// release, for this run and without adding it to the project's config.
+async fn toolset(config: &mut Arc<Config>, lock: bool) -> Result<Toolset> {
+    let tools = ToolsetBuilder::new().build(config).await?;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
     let paths = tool_paths(paths);
-    Ok(["arbitre", "jactionlint"]
+    let missing = |names: &[&'static str]| {
+        let found = |name: &&str| crate::file::which_spawnable_in(name, &paths).is_some();
+        (!names.iter().any(found)).then(|| {
+            // One the project names but has not installed, such as a lazy one,
+            // comes in the version it names.
+            let named = tools.versions.keys().find(|tool| {
+                let name = tool.short.rsplit(['/', ':']).next().unwrap_or_default();
+                names.contains(&name)
+            });
+            match named {
+                Some(tool) => (names[0], tool.short.clone(), false),
+                None => (names[0], format!("{}@latest", names[0]), true),
+            }
+        })
+    };
+    // jactionlint is arbitre under its old name.
+    let missing = [
+        missing(&["arbitre", "jactionlint"]),
+        missing(&["gh-actions-lock"]).filter(|_| lock),
+    ];
+    let missing = missing.into_iter().flatten().collect_vec();
+    if missing.is_empty() {
+        return Ok(tools);
+    }
+    info!(
+        "installing {} to update GitHub Actions",
+        missing.iter().map(|(_, tool, _)| tool).join(" and ")
+    );
+    install(config, missing.iter().map(|(_, tool, _)| tool.as_str()))?;
+    // A cached environment does not tell a tool that was missing from one that
+    // is installed.
+    CachedEnv::clear()?;
+    *config = Config::reset().await?;
+    let latest = missing.iter().filter(|(_, _, latest)| *latest);
+    let latest = latest
+        .map(|(_, tool, _)| tool.parse())
+        .collect::<Result<Vec<ToolArg>>>()?;
+    let tools = ToolsetBuilder::new()
+        .with_args(&latest)
+        .build(config)
+        .await?;
+    let (_, _, paths) = tools.env_with_path_removals_and_paths(config).await?;
+    let paths = tool_paths(paths);
+    let absent = missing
         .iter()
-        .any(|name| crate::file::which_spawnable_in(name, &paths).is_some()))
+        .map(|(name, _, _)| *name)
+        // The project can still have it under its old name.
+        .filter(|name| {
+            let old = if *name == "arbitre" {
+                "jactionlint"
+            } else {
+                name
+            };
+            [*name, old]
+                .iter()
+                .all(|name| crate::file::which_spawnable_in(name, &paths).is_none())
+        })
+        .join(" ");
+    if !absent.is_empty() {
+        bail!("could not install {absent}; add it with `mise use {absent}`");
+    }
+    Ok(tools)
+}
+
+/// Installs `tools` and nothing else, in a process that has no GitHub token to
+/// give to what an install runs. This can be for a preview, so it runs none of
+/// the project's hooks and leaves its lockfiles and linked skills as they are.
+fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<()> {
+    let monorepo_root = config.monorepo_lockfile_root();
+    let lockfiles = config.config_files.keys();
+    let lockfiles = lockfiles
+        .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+        // An install moves these into the monorepo's lockfile.
+        .chain(
+            crate::lockfile::monorepo_lockfile_migration_paths(config)
+                .into_iter()
+                .flat_map(|(from, to)| [from, to]),
+        )
+        .collect();
+    let sidecars = sidecar_dirs(&lockfiles);
+    let saved = SavedFiles::read(lockfiles, sidecars)?;
+    let mut cmd = Command::new(&*crate::env::MISE_BIN);
+    cmd.args(["--no-hooks", "install"])
+        .args(tools)
+        .envs(crate::env::mise_env_for_child())
+        .env("MISE_SKILLS_AUTO_SYNC", "0")
+        .stdout(Stdio::null());
+    for key in super::super::github_token_vars() {
+        cmd.env_remove(key);
+    }
+    // One that fails is reported there, and is missing afterwards.
+    let status = cmd.status().wrap_err("running mise install");
+    // The lockfile chooses the version, and the install can add to it.
+    saved.restore()?;
+    debug!("mise install: {}", status?);
+    Ok(())
 }
 
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -141,8 +238,12 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
         bail!("expected a regular actions.lock without symlinks");
     }
-    let config = Config::get().await?;
-    let tools = ToolsetBuilder::new().build(&config).await?;
+    if !used(root)? {
+        return Ok(Plan::default());
+    }
+    let mut config = Config::get().await?;
+    // Only an update runs gh-actions-lock, so a preview does not install it.
+    let tools = toolset(&mut config, lock.exists() && !opts.dry_run).await?;
     let (env, removed, paths) = tools.env_with_path_removals_and_paths(&config).await?;
     let paths = tool_paths(paths);
     let temp = super::super::private_tempdir()?;
@@ -253,9 +354,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    let output = update.output().wrap_err_with(|| {
-        format!("running {tool} update (install arbitre with mise use arbitre)")
-    })?;
+    let output = update
+        .output()
+        .wrap_err_with(|| format!("running {tool} update"))?;
     if !output.status.success() {
         bail!("{tool} update failed with {}", output.status);
     }
@@ -314,7 +415,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 .args(args)
                 .stdout(Stdio::inherit())
                 .status()
-                .wrap_err("updating actions.lock (install gh-actions-lock)")?;
+                .wrap_err("updating actions.lock")?;
             if !status.success() {
                 bail!("gh-actions-lock failed with {status}");
             }

@@ -318,7 +318,7 @@ struct Candidates {
 /// The dependency graph sidecar directories of the lockfiles among `paths`.
 /// One reached through a symlink, which can lead out of the checkout, is left
 /// out: mise writes no graphs there, so there is nothing to commit or restore.
-fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+pub(super) fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
         .filter(|p| {
@@ -778,6 +778,31 @@ impl RebaseRequest {
         })
     }
 
+    /// Whether the pull request changes a file under `.github/workflows`.
+    pub(super) async fn changes_workflows(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct File {
+            filename: String,
+        }
+        for page in 1.. {
+            let mut url = self.repo.url(&format!("pulls/{}/files", self.number))?;
+            url.query_pairs_mut()
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let files: Vec<File> = self.repo.request(Method::GET, url, None).await?;
+            if files
+                .iter()
+                .any(|file| file.filename.starts_with(".github/workflows/"))
+            {
+                return Ok(true);
+            }
+            if files.len() < 100 {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     /// Unticks the box once the run is over, so ticking it again retries. A
     /// run that published unticked it already; looking again could untick a
     /// request made since. So could a run whose box changed meanwhile, so it
@@ -959,17 +984,15 @@ impl UntrackedFiles {
     }
 }
 
-/// Creates the symlink `link` to `target` as it was. Links are only saved on
-/// Unix.
+/// Creates the symlink `link` to the file `target` as it was.
 fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (target, link);
-        Err(std::io::Error::other("links are not restored here"))
+        std::os::windows::fs::symlink_file(target, link)
     }
 }
 
@@ -1766,12 +1789,12 @@ struct Target {
 /// The files under a directory and their bytes.
 type DirFiles = BTreeMap<PathBuf, Vec<u8>>;
 
-/// A file as it was: its bytes, if it was there, and whether its path was a
-/// symlink, which is written through rather than replaced.
+/// A file as it was: its bytes, if it was there, and the target of its path if
+/// that was a symlink, which is written through rather than replaced.
 struct SavedFile {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
-    link: bool,
+    link: Option<PathBuf>,
 }
 
 /// The files under `dir`, without reading them.
@@ -1809,7 +1832,7 @@ fn read_dir_links(entries: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, PathB
 }
 
 /// Files and directories as they were, to compare with and put back afterwards.
-struct SavedFiles {
+pub(super) struct SavedFiles {
     files: Vec<SavedFile>,
     /// Each directory's files, or none when the directory was not there.
     dirs: Vec<(PathBuf, Option<SavedDir>)>,
@@ -1855,7 +1878,7 @@ fn read_dir_files(dir: &Path) -> Result<Option<DirFiles>> {
 }
 
 impl SavedFiles {
-    fn read(
+    pub(super) fn read(
         files: impl IntoIterator<Item = PathBuf>,
         dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
@@ -1866,7 +1889,11 @@ impl SavedFiles {
             if path.is_dir() {
                 continue;
             }
-            let link = path.is_symlink();
+            let link = path
+                .is_symlink()
+                .then(|| std::fs::read_link(&path))
+                .transpose()
+                .wrap_err_with(|| format!("reading {}", display_path(&path)))?;
             saved.push(SavedFile {
                 bytes: read_file(&path)?,
                 path,
@@ -1931,7 +1958,7 @@ impl SavedFiles {
         let mut changed = vec![];
         for saved in &self.files {
             if read_file(&saved.path).ok().as_ref() != Some(&saved.bytes)
-                || (saved.path.is_symlink() && !saved.link)
+                || std::fs::read_link(&saved.path).ok() != saved.link
             {
                 changed.push(saved.path.clone());
             }
@@ -1969,31 +1996,50 @@ impl SavedFiles {
     }
 
     /// Puts every file back, and returns what could not be.
-    fn restore(&self) -> Result<()> {
+    pub(super) fn restore(&self) -> Result<()> {
         let mut failures = vec![];
-        // `link` says whether the path was a symlink. One that has become a
-        // symlink is removed rather than written through, so its target is
-        // left alone.
-        let put_back =
-            |path: &Path, saved: Option<&Vec<u8>>, link: bool, failures: &mut Vec<String>| {
-                let replaced = path.is_symlink() && !link;
-                let result = match (read_file(path), saved) {
-                    (Ok(now), saved) if now.as_ref() == saved && !replaced => Ok(()),
-                    (_, Some(bytes)) => (if replaced {
-                        std::fs::remove_file(path)
-                    } else {
-                        Ok(())
-                    })
-                    .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
-                    .and_then(|()| std::fs::write(path, bytes)),
-                    (_, None) => std::fs::remove_file(path),
-                };
-                if let Err(err) = result {
-                    failures.push(format!("{}: {err}", display_path(path)));
+        // `link` is what the path pointed to if it was a symlink. One that no
+        // longer is, or points elsewhere, is linked again before its target is
+        // written; one that has become a symlink is removed rather than
+        // written through, so its target is left alone.
+        let put_back = |path: &Path,
+                        saved: Option<&Vec<u8>>,
+                        link: Option<&Path>,
+                        failures: &mut Vec<String>| {
+            let result = (|| {
+                if std::fs::read_link(path).ok().as_deref() != link {
+                    if std::fs::symlink_metadata(path).is_ok() {
+                        std::fs::remove_file(path)?;
+                    }
+                    if let Some(target) = link {
+                        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        file_symlink(target, path)?;
+                    }
                 }
-            };
+                match (read_file(path), saved) {
+                    (Ok(now), saved) if now.as_ref() == saved => Ok(()),
+                    (_, Some(bytes)) => {
+                        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        std::fs::write(path, bytes)
+                    }
+                    // A link to nothing keeps pointing there.
+                    (_, None) if link.is_some() => {
+                        std::fs::remove_file(std::fs::canonicalize(path)?)
+                    }
+                    (_, None) => std::fs::remove_file(path),
+                }
+            })();
+            if let Err(err) = result {
+                failures.push(format!("{}: {err}", display_path(path)));
+            }
+        };
         for saved in &self.files {
-            put_back(&saved.path, saved.bytes.as_ref(), saved.link, &mut failures);
+            put_back(
+                &saved.path,
+                saved.bytes.as_ref(),
+                saved.link.as_deref(),
+                &mut failures,
+            );
         }
         for (dir, saved) in &self.dirs {
             match saved {
@@ -2004,13 +2050,13 @@ impl SavedFiles {
                     match list_dir_files(dir) {
                         Ok(now) => {
                             for path in now.iter().filter(|p| !saved.entries.contains(*p)) {
-                                put_back(path, None, false, &mut failures);
+                                put_back(path, None, None, &mut failures);
                             }
                         }
                         Err(err) => failures.push(format!("{}: {err}", display_path(dir))),
                     }
                     for (path, bytes) in &saved.files {
-                        put_back(path, Some(bytes), false, &mut failures);
+                        put_back(path, Some(bytes), None, &mut failures);
                     }
                     // A link that was removed, retargeted or replaced is made
                     // again as it was.
@@ -2627,6 +2673,27 @@ struct PullCommitTree {
 struct OwnCommit {
     commit: String,
     fixups: Vec<String>,
+}
+
+/// Whether the token mise would push with is the one GitHub Actions gives a
+/// workflow, not one of a user or an App. False when that cannot be told.
+pub(super) async fn uses_workflow_token() -> bool {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return false;
+    }
+    let ask = async || -> Result<bool> {
+        let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
+        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        let bot = User {
+            login: "github-actions[bot]".into(),
+            kind: "Bot".into(),
+        };
+        repo.comments_as(Some(&bot)).await
+    };
+    ask().await.unwrap_or_else(|err| {
+        warn!("could not tell whether this is the workflow's own token: {err:#}");
+        false
+    })
 }
 
 /// Whether a commit with `message` by `author` (an email) is a fixup for
@@ -4166,6 +4233,43 @@ mod tests {
         saved.restore().unwrap();
         let mode = std::fs::metadata(&script).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_put_back_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, path(name)).unwrap();
+        std::fs::write(path("shared"), "mine").unwrap();
+        std::fs::write(path("other"), "other").unwrap();
+        for name in ["same", "replaced", "removed", "moved"] {
+            link("shared", name);
+        }
+        link("missing", "dangling");
+        let names = ["same", "replaced", "removed", "moved", "dangling"];
+        let saved = SavedFiles::read(names.map(path), []).unwrap();
+        assert!(saved.changed().is_empty());
+
+        // The first has the same bytes, so only the link is gone.
+        for name in ["same", "replaced", "removed", "moved"] {
+            std::fs::remove_file(path(name)).unwrap();
+        }
+        std::fs::write(path("same"), "mine").unwrap();
+        std::fs::write(path("replaced"), "new").unwrap();
+        link("other", "moved");
+        std::fs::write(path("dangling"), "new").unwrap();
+        assert_eq!(saved.changed(), names.map(path));
+
+        saved.restore().unwrap();
+        assert!(saved.changed().is_empty());
+        for name in ["same", "replaced", "removed", "moved"] {
+            assert_eq!(std::fs::read_link(path(name)).unwrap(), Path::new("shared"));
+        }
+        assert!(path("dangling").is_symlink());
+        assert!(!path("missing").exists());
+        assert_eq!(std::fs::read_to_string(path("shared")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(path("other")).unwrap(), "other");
     }
 
     #[cfg(unix)]
