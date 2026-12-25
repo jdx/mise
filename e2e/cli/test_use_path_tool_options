@@ -131,7 +131,8 @@ assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
 
 # a tool of the project that is not being changed and does not render does not
 # stop the hook, which still sees the other tools
-sed -i '/^dummy = /a tiny = "{{ vars.missing }}"' "$PROJ"
+awk '{ print } /^dummy = / { print "tiny = \"{{ vars.missing }}\"" }' "$PROJ" >proj.new
+mv proj.new "$PROJ"
 assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@9"
 assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
 
