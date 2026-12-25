@@ -14,7 +14,9 @@ use itertools::Itertools;
 
 // Cache Toolset::list_paths results across identical toolsets within a process.
 // Keyed by project_root plus sorted list of backend@requested=version pairs currently installed.
-pub(super) static LIST_PATHS_CACHE: Lazy<DashMap<String, Vec<PathBuf>>> = Lazy::new(DashMap::new);
+// The number is how many of the paths go above the tools below the project's flake shell.
+pub(super) static LIST_PATHS_CACHE: Lazy<DashMap<String, (Vec<PathBuf>, usize)>> =
+    Lazy::new(DashMap::new);
 
 impl Toolset {
     /// Enumerate install dependency paths without swallowing backend errors.
@@ -50,6 +52,12 @@ impl Toolset {
     }
 
     pub async fn list_paths(&self, config: &Arc<Config>) -> Vec<PathBuf> {
+        self.list_layered_paths(config).await.0
+    }
+
+    /// [Self::list_paths], and how many of them come before those of the tools
+    /// below the project's flake shell.
+    async fn list_layered_paths(&self, config: &Arc<Config>) -> (Vec<PathBuf>, usize) {
         // Build a stable cache key based on project_root and current installed versions
         let mut key_parts = vec![];
         if let Some(root) = &config.project_root {
@@ -115,15 +123,14 @@ impl Toolset {
         }
         if let Some((ours, _)) = flake {
             paths.extend(ours);
-            paths.extend(below);
         }
+        paths.retain(|p| p.parent().is_some()); // TODO: why?
+        let above = paths.len();
+        paths.extend(below.into_iter().filter(|p| p.parent().is_some()));
         if !had_error {
-            LIST_PATHS_CACHE.insert(cache_key, paths.clone());
+            LIST_PATHS_CACHE.insert(cache_key, (paths.clone(), above));
         }
-        paths
-            .into_iter()
-            .filter(|p| p.parent().is_some()) // TODO: why?
-            .collect()
+        (paths, above)
     }
 
     /// [Self::list_paths] with the directories that the tools below the
@@ -133,14 +140,8 @@ impl Toolset {
         config: &Arc<Config>,
         below: &[PathBuf],
     ) -> Vec<PathBuf> {
-        let mut paths = self.list_paths(config).await;
-        if !below.is_empty() {
-            let ours = self.project_flake().map(|flake| flake.path());
-            let ours = ours.unwrap_or_default();
-            let last = paths.iter().rposition(|path| ours.contains(path));
-            let at = last.map_or(0, |last| last + 1);
-            paths.splice(at..at, below.iter().cloned());
-        }
+        let (mut paths, above) = self.list_layered_paths(config).await;
+        paths.splice(above..above, below.iter().cloned());
         paths
     }
 

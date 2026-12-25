@@ -51,7 +51,8 @@ reads = [
 record = dict(
     format=1, mise=version, drv=drv, attribute=f'devShells.{name or "default"}',
     dir=project, root=project, slot=number, reads=reads, more=False, index=None,
-    variables=dict(PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
+    variables=dict(NO_PATH='1') if os.environ.get('NO_PATH') else dict(
+        PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
                    PAGER='flake-pager', BASH_ENV='/flake-bash-env'))
 key = digest(project.encode() + b'\0\0' + name.encode())[:32]
 shells = root / 'runtime/shells'
@@ -276,6 +277,23 @@ cp mise.toml ../mise.toml.bak
 printf '\n[tools]\nnode = "path:%s"\n' "$project/../own" >>mise.toml
 prepare ci ci
 in_shells
+# A directory that a global tool adds goes below the shell and the project's
+# tools, and above that tool's own, also for a shell that sets no PATH.
+plugin=$MISE_DATA_DIR/plugins/adder
+mkdir -p "$plugin/bin" "$MISE_DATA_DIR/installs/adder/1/bin"
+printf '#!/usr/bin/env bash\necho 1\n' >"$plugin/bin/list-all"
+printf '#!/usr/bin/env bash\nexport MISE_ADD_PATH=/added\n' >"$plugin/bin/exec-env"
+chmod +x "$plugin"/bin/*
+printf '[tools]\nadder = "1"\n' >"$MISE_CONFIG_DIR/config.toml"
+cat >../order.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../task-state"
+mise x -- sh -c 'echo "$PATH"' | tr : '\n' | sed -n -e "s|^$inputs\$|shell|p" -e 's|.*/own/bin$|project|p' \
+  -e 's|^/added$|added|p' -e 's|.*/adder/1/bin$|global|p' | paste -sd' ' -
+SH
+assert "bash ../order.sh" "project shell added global"
+NO_PATH=1 prepare ci
+assert "bash ../order.sh" "project added global"
+rm "$MISE_CONFIG_DIR/config.toml"
 mv ../mise.toml.bak mise.toml
 
 # A record of another source root, which another trust decision was for, is not

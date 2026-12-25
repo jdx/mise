@@ -64,6 +64,11 @@ mise devbox: using mise 2026.12.8 linux-x64 (2026-12-10)
   task test cannot run with --on: it declares no `sources`, so mise cannot tell which files to send; declare the files it reads
   ```
 
+If the project selects its [flake's development shell](/dev-tools/backends/nix.html#project-flake)
+with `[flake]`, the host prepares that shell too, from the files it gets. Add
+`flake.nix`, `flake.lock` and the files they read to the `sources` of a task that
+needs the shell. Pass `--no-flake` to run without it.
+
 mise also refuses, before it connects:
 
 - a task with `raw = true` or `interactive = true`, and `--raw`: a task on a
@@ -83,7 +88,8 @@ mise also refuses, before it connects:
 - a dependency that the task depending on it gives environment variables
   (`depends = ["MODE=release build"]`): the host loads `build` by its name and
   would not see them;
-- the `--allow-*` and `--deny-*` sandbox flags, `--shell`, and `--tool`.
+- the `--allow-*` and `--deny-*` sandbox flags, `--shell`, `--tool`, and a flake
+  shell selected with `--flake` or `MISE_FLAKE`.
 
 `--dry-run` prints the tasks as it does without `--on` and connects to nothing.
 
