@@ -634,7 +634,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
             directory_permissions.push((dest, fs::symlink_metadata(entry.path())?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
-            make_symlink(&fs::read_link(entry.path())?, &dest)?;
+            copy_link(entry.path(), &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
             if dest_is_link {
@@ -652,6 +652,61 @@ fn copy_dir_all_preserve_symlinks_skipping(
         fs::set_permissions(path, permissions)?;
     }
     Ok(())
+}
+
+/// Copies one link of a tree copy. Where Windows does not permit symlinks, a junction is made.
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    let link = SavedLink::read(from)?;
+    if link.write(to).is_err() {
+        make_symlink(&link.text, to)?;
+    }
+    Ok(())
+}
+
+/// A link that is to be made again as it was. [`restore_symlink`] knows only its text, and takes
+/// the kind of a Windows link from what is there now, which is wrong for a link that leads nowhere.
+#[derive(Debug)]
+pub struct SavedLink {
+    text: PathBuf,
+    #[cfg(windows)]
+    is_dir: bool,
+    #[cfg(windows)]
+    is_junction: bool,
+}
+
+impl SavedLink {
+    pub fn read(link: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTypeExt;
+
+        Ok(Self {
+            text: fs::read_link(link)?,
+            #[cfg(windows)]
+            is_dir: fs::symlink_metadata(link)?.file_type().is_symlink_dir(),
+            #[cfg(windows)]
+            is_junction: junction::get_target(link).is_ok(),
+        })
+    }
+
+    /// Puts the link at `link`, replacing a link there.
+    #[cfg(unix)]
+    pub fn write(&self, link: &Path) -> Result<()> {
+        make_symlink(&self.text, link)?;
+        Ok(())
+    }
+
+    /// Puts the link at `link`, replacing a link there.
+    #[cfg(windows)]
+    pub fn write(&self, link: &Path) -> Result<()> {
+        if is_symlink_or_junction(link) {
+            remove_symlink_or_junction(link)?;
+        }
+        if self.is_junction {
+            make_symlink(&self.text, link)?;
+            return Ok(());
+        }
+        restore_symlink_as(&self.text, link, self.is_dir)
+    }
 }
 
 /// Copies one file of a tree copy. On macOS `fs::copy` runs `fcopyfile(COPYFILE_ALL)`, which
@@ -1676,12 +1731,20 @@ pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
 /// link. A caller that may write the target afterwards calls [`retype_symlink`] once it has.
 #[cfg(windows)]
 pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    // Windows does not resolve a relative link target written with `/`
+    let native = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let is_dir = resolve_relative_link_target(link, native).is_dir();
+    restore_symlink_as(target, link, is_dir)
+}
+
+/// [`restore_symlink`], as a directory link or a file link.
+#[cfg(windows)]
+fn restore_symlink_as(target: &Path, link: &Path, is_dir: bool) -> Result<()> {
     use std::os::windows::fs::{symlink_dir, symlink_file};
     use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 
     // Windows does not resolve a relative link target written with `/`
     let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
-    let is_dir = resolve_relative_link_target(link, target.clone()).is_dir();
     let result = if is_dir {
         symlink_dir(&target, link)
     } else {

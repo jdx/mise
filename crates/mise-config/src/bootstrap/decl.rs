@@ -170,14 +170,21 @@ pub struct BootstrapAptSources(pub BTreeMap<String, AptSourceDecl>);
 /// apt source: a Launchpad PPA, or repository URIs with the key that signs them
 // A PPA stands alone; any other source names its URIs and the key that signs them. An absent
 // source needs neither: mise only removes the file it wrote, and ignores the other fields.
+// Each branch says it is open: tombi's strict mode reads a branch as a table of its own and
+// reports every key the branch does not name.
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
-    "if" = {"required": ["state"], "properties": {"state": {"const": "absent"}}},
+    "if" = {
+        "required": ["state"],
+        "properties": {"state": {"const": "absent"}},
+        "additionalProperties": true
+    },
     "else" = {"oneOf": [
         {
             "required": ["ppa"],
             "properties": {"fingerprint": {"type": "string"}},
+            "additionalProperties": true,
             "not": {"anyOf": [
                 {"required": ["uris"]},
                 {"required": ["suites"]},
@@ -186,7 +193,11 @@ pub struct BootstrapAptSources(pub BTreeMap<String, AptSourceDecl>);
                 {"required": ["key"]}
             ]}
         },
-        {"required": ["uris", "key", "fingerprint"], "not": {"required": ["ppa"]}}
+        {
+            "required": ["uris", "key", "fingerprint"],
+            "additionalProperties": true,
+            "not": {"required": ["ppa"]}
+        }
     ]}
 ))]
 pub struct AptSourceDecl {

@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+
+# A file that belongs beneath a symlink an earlier directory copy recreated is
+# not written through that link: apply puts a directory in its place first.
+
+assert_link() {
+  assert "readlink '$1'" "$2"
+}
+
+# a group that takes over from another puts its directory in place of the link
+# the other one made, rather than writing into what that leads to
+mkdir -p takeover/first/real takeover/second/link
+cd takeover || exit 1
+echo first >first/real/S.md
+ln -s real first/link
+echo second >second/link/S.md
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.first]
+root = "first"
+target = "~/takeover"
+mode = "copy"
+EOF2
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/takeover/link" real
+sed -i.bak 's/first/second/' mise.toml
+assert_contains "mise dot apply --dry-run 2>&1" "takeover"
+assert_contains "mise dot diff" "link is a symlink where a directory belongs"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/takeover/link"
+assert "cat ~/takeover/link/S.md" "second"
+assert "cat ~/takeover/real/S.md" "first"
+assert_not_contains "mise dot status" "takeover/link"
+assert_succeed "mise dot apply --prune --yes"
+assert "cat ~/takeover/link/S.md" "second"
+assert_fail "test -e ~/takeover/real"
+cd ..
+
+# an entry for one file beneath a link a group made earlier gets a directory in
+# place of the link too; a link the user made is still written through
+mkdir -p single/home shared
+cd single || exit 1
+for name in copy template content symlink seeded removed absent each deep users; do
+  mkdir -p "$PWD/../shared/$name"
+  echo shared >"$PWD/../shared/$name/f"
+  [[ $name == users ]] || ln -s "$PWD/../shared/$name" "home/$name"
+done
+echo source >source.txt
+echo 'sum {{ 1 + 1 }}' >sum.tmpl
+echo '{# nothing #}' >empty.tmpl
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.home]
+target = "~/single"
+mode = "copy"
+EOF2
+echo keep >home/keep
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/single/copy" "$PWD/../shared/copy"
+ln -s "$PWD/../shared/users" "$HOME/single/users"
+rm home/copy home/template home/content home/symlink home/seeded home/removed home/absent home/each home/deep
+mkdir each
+echo each >each/e
+cat <<EOF2 >>mise.toml
+
+[dotfiles]
+"~/single/copy/f" = { source = "source.txt", mode = "copy" }
+"~/single/template/f" = { source = "sum.tmpl", mode = "template" }
+"~/single/content/f" = { content = "inline" }
+"~/single/symlink/f" = { source = "source.txt", mode = "symlink" }
+"~/single/seeded/f" = { source = "source.txt", mode = "copy", create_if_missing = true }
+"~/single/removed/f" = { source = "empty.tmpl", mode = "template", remove_empty = true }
+"~/single/absent/f" = { mode = "absent" }
+"~/single/each" = { source = "each", mode = "symlink-each" }
+"~/single/deep/er" = { source = "each", mode = "symlink-each" }
+"~/single/users/f" = { source = "source.txt", mode = "copy" }
+EOF2
+assert_contains "mise dot status" "~/single/copy is a symlink where a directory belongs"
+assert_contains "mise dot diff" "missing: ~/single/content/f"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/single/template with a directory"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/single/each with a directory"
+assert_not_contains "mise dot apply --dry-run" "single/absent"
+assert_not_contains "mise dot apply --dry-run" "replace symlink ~/single/users"
+# nothing of the user's is overwritten or in the way, except behind their link
+assert_fail_contains "MISE_YES=0 mise dot apply 2>&1" "would overwrite ~/single/users/f and"
+assert_succeed "mise dot apply --yes"
+for name in copy template content symlink seeded each deep; do
+  assert_fail "test -L ~/single/$name"
+  assert "cat ../shared/$name/f" "shared"
+done
+assert_link "$HOME/single/each/e" "$PWD/each/e"
+assert_link "$HOME/single/deep/er/e" "$PWD/each/e"
+assert_fail "test -e ../shared/each/e"
+assert_fail "test -e ../shared/deep/er"
+assert "cat ~/single/copy/f" "source"
+assert "cat ~/single/template/f" "sum 2"
+assert "cat ~/single/content/f" "inline"
+assert_link "$HOME/single/symlink/f" "$PWD/source.txt"
+assert "cat ~/single/seeded/f" "source"
+# removing a file needs no directory, and the one behind the link is not mise's
+assert "cat ../shared/removed/f" "shared"
+assert "cat ../shared/absent/f" "shared"
+assert_link "$HOME/single/users" "$PWD/../shared/users"
+assert "cat ../shared/users/f" "source"
+assert_not_contains "mise dot status" "belongs"
+# the directories mise put there go away with the files
+assert_succeed "mise dot unapply --yes ~/single/copy/f"
+assert_fail "test -e ~/single/copy"
+cd ..
+
+# a copy outside a group does not write through a link it made either
+mkdir -p ungrouped/tree/real outside/own outside/made "$HOME/ungrouped"
+cd ungrouped || exit 1
+links="$MISE_STATE_DIR/dotfiles/copied_links.toml"
+echo one >tree/real/S.md
+echo outside | tee ../outside/own/S.md >../outside/made/S.md
+ln -s real tree/link
+ln -s "$PWD/../outside/made" tree/made
+ln -s real tree/taken
+ln -s "$PWD/../outside/own" "$HOME/ungrouped/own"
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/ungrouped" = { source = "tree", mode = "copy" }
+EOF2
+# a link that cannot be recorded is not made
+[[ ! -e $links ]] || mv "$links" links.saved
+mkdir -p "$links"
+assert_fail "mise dot apply --yes"
+assert_fail "test -L ~/ungrouped/link"
+rmdir "$links"
+[[ ! -e links.saved ]] || mv links.saved "$links"
+# a dry run records nothing
+assert_succeed "mise dot apply --dry-run"
+assert_fail "grep -q ungrouped/link '$links'"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/ungrouped/link" real
+assert_link "$HOME/ungrouped/made" "$PWD/../outside/made"
+rm tree/link tree/made
+mkdir tree/link tree/made tree/own
+for dir in link made own; do echo "$dir" >"tree/$dir/S.md"; done
+assert_contains "mise dot status" "~/ungrouped/link is a symlink where a directory belongs"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/ungrouped/link with a directory"
+assert_contains "mise dot apply --dry-run" "replace symlink ~/ungrouped/made with a directory"
+assert_not_contains "mise dot apply --dry-run" "replace symlink ~/ungrouped/own"
+assert_link "$HOME/ungrouped/link" real
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/ungrouped/link"
+assert_fail "test -L ~/ungrouped/made"
+assert "cat ~/ungrouped/link/S.md" "link"
+assert "cat ~/ungrouped/real/S.md" "one"
+assert "cat ../outside/made/S.md" "outside"
+# the user made this one, so it stays and the file goes through it
+assert_link "$HOME/ungrouped/own" "$PWD/../outside/own"
+assert "cat ../outside/own/S.md" "own"
+# an entry for one file beneath such a link is no different
+rm tree/taken
+cat <<EOF2 >>mise.toml
+"~/ungrouped/taken/f" = { content = "f" }
+EOF2
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/ungrouped/taken"
+assert "cat ~/ungrouped/taken/f" "f"
+assert_fail "test -e ~/ungrouped/real/f"
+# the record makes nothing an orphan, and --prune takes nothing because of it
+ln -s real tree/left
+assert_succeed "mise dot apply --yes"
+rm tree/left
+assert_not_contains "mise dot status | grep orphaned || true" "~/ungrouped/"
+assert_succeed "mise dot apply --prune --yes"
+assert_link "$HOME/ungrouped/left" real
+assert "cat ~/ungrouped/link/S.md" "link"
+assert_succeed "mise dot unapply --yes ~/ungrouped"
+assert_fail "test -e ~/ungrouped/link/S.md"
+# a group whose own record cannot be written still knows its links
+mkdir -p tree2/real "$MISE_STATE_DIR/dotfiles/groups/unsaved.toml"
+ln -s "$PWD/../outside/made" tree2/link
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.unsaved]
+root = "tree2"
+target = "~/unsaved"
+mode = "copy"
+EOF2
+assert "mise dot apply --yes 2>/dev/null"
+assert_link "$HOME/unsaved/link" "$PWD/../outside/made"
+rm tree2/link
+mkdir tree2/link
+echo new >tree2/link/S.md
+assert "mise dot apply --yes 2>/dev/null"
+assert_fail "test -L ~/unsaved/link"
+assert "cat ~/unsaved/link/S.md" "new"
+assert "cat ../outside/made/S.md" "outside"
+rmdir "$MISE_STATE_DIR/dotfiles/groups/unsaved.toml"
+cd ..
+
+# undo and rollback bring back what a recreated link took the place of
+if command -v git >/dev/null; then
+  export MISE_HISTORY_NOTIFY=false
+  mkdir -p history/home/real "$HOME/history"
+  cd history || exit 1
+  echo one >home/real/S.md
+  echo target >home/conf.real
+  echo local >"$HOME/history/conf"
+  cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.home]
+target = "~/history"
+mode = "copy"
+EOF2
+  assert_succeed "mise dot track ~/history"
+  # a link where nothing was, and one in place of a file
+  ln -s real home/link
+  ln -s missing home/dangling
+  ln -s conf.real home/conf
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/history/link" real
+  assert_link "$HOME/history/conf" conf.real
+  assert_succeed "mise dot undo --yes"
+  assert_fail "test -L ~/history/link"
+  assert_fail "test -L ~/history/dangling"
+  assert_fail "test -L ~/history/conf"
+  assert "cat ~/history/conf" "local"
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/history/conf" conf.real
+  assert_fail_contains "mise dot rollback ~/history/link ~/history/conf --yes 2>&1" "a file became a symlink"
+  assert_succeed "mise dot rollback ~/history/link ~/history/conf --yes --force"
+  assert_fail "test -L ~/history/link"
+  assert_fail "test -L ~/history/conf"
+  assert "cat ~/history/conf" "local"
+  assert "cat ~/history/conf.real" "target"
+  assert_succeed "mise dot undo --yes"
+  assert_link "$HOME/history/link" real
+  assert_link "$HOME/history/conf" conf.real
+
+  # a directory in place of a link; the link that comes back is still mise's,
+  # so the next apply replaces it again instead of writing through it
+  rm home/link
+  mkdir home/link
+  echo two >home/link/S.md
+  echo new >home/link/new
+  for restore in "undo --yes" "rollback $HOME/history/link --yes --force"; do
+    assert_succeed "mise dot apply --yes"
+    assert_fail "test -L ~/history/link"
+    assert "cat ~/history/link/S.md" "two"
+    assert_succeed "mise dot $restore"
+    assert_link "$HOME/history/link" real
+    assert "cat ~/history/link/S.md" "one"
+    assert_contains "mise dot status" "~/history/link is a symlink where a directory belongs"
+  done
+  assert_succeed "mise dot apply --yes"
+  assert "cat ~/history/link/S.md" "two"
+  assert "cat ~/history/real/S.md" "one"
+  assert_fail "test -e ~/history/real/new"
+  # the record of the old link neither lists nor removes the directory
+  assert_not_contains "mise dot status | grep orphaned || true" "~/history/"
+  assert_succeed "mise dot apply --prune --yes"
+  assert "cat ~/history/link/new" "new"
+
+  # and the same outside a group
+  mkdir "$HOME/plain"
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/plain" = { source = "home", mode = "copy" }
+EOF2
+  rm -r home/link
+  ln -s real home/link
+  assert_succeed "mise dot track ~/plain"
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/plain/link" real
+  rm home/link
+  mkdir home/link
+  echo two >home/link/S.md
+  assert_succeed "mise dot apply --yes"
+  assert "cat ~/plain/link/S.md" "two"
+  assert_succeed "mise dot undo --yes"
+  assert_link "$HOME/plain/link" real
+  assert_contains "mise dot apply --dry-run" "replace symlink ~/plain/link with a directory"
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/plain/link"
+  assert "cat ~/plain/link/S.md" "two"
+  assert "cat ~/plain/real/S.md" "one"
+  # also for a link that undo brings back after an unapply removed it
+  rm -r home/link "$HOME/plain/link"
+  ln -s real home/link
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/plain/link" real
+  assert_succeed "mise dot unapply --yes ~/plain"
+  assert_fail "test -L ~/plain/link"
+  assert_succeed "mise dot undo --yes"
+  assert_link "$HOME/plain/link" real
+  rm home/link
+  mkdir home/link
+  echo three >home/link/S.md
+  assert_succeed "mise dot apply --yes"
+  assert_fail "test -L ~/plain/link"
+  assert "cat ~/plain/link/S.md" "three"
+  assert "cat ~/plain/real/S.md" "one"
+fi
+
+# a path beneath an old link: the directory that replaces it gets its other files too
+if [[ "$(uname)" == "Linux" || "$(uname)" == "Darwin" ]]; then
+  rm -rf home/link "$HOME/plain"
+  mkdir -p home/real
+  ln -s real home/link
+  assert_succeed "mise dot apply --yes"
+  assert_link "$HOME/plain/link" real
+  rm home/link
+  mkdir home/link
+  echo a >home/link/a.md
+  echo b >home/link/b.md
+  assert_succeed "mise dot apply --yes ~/plain/link/a.md"
+  assert_fail "test -L ~/plain/link"
+  assert "cat ~/plain/link/a.md" "a"
+  assert "cat ~/plain/link/b.md" "b"
+  assert_fail "test -e ~/plain/real/a.md"
+fi

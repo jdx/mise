@@ -60,13 +60,15 @@ An edit entry is keyed by the target path followed by `/<id>`, such as
 | `position`    | `"append"` or `"prepend"`                           | Where a missing `line` goes. Defaults to `"append"`.                                                                                                                                                                                |
 | `merge`       | `true` or `"missing"`                               | Set the keys in `source` on a `.json`, `.jsonc`, `.toml`, `.yaml`, `.yml`, or `.ini` target. `"missing"` sets only keys the target has no value for; see [Defaults the application may change](/dotfiles/edits.html#merge-missing). |
 | `format`      | `"json"`, `"jsonc"`, `"toml"`, `"yaml"`, or `"ini"` | With `merge`, the format when the target's extension doesn't name it, such as `"jsonc"` for VS Code's `settings.json`.                                                                                                              |
+| `prune`       | boolean                                             | `merge = true` only: remove a key from the target when it leaves the source, if it still holds the value mise last wrote. See [Remove keys that leave the source](/dotfiles/edits.html#merge-prune).                                |
 | `permissions` | octal string                                        | `merge` only: the mode of the target when apply creates it; an existing file keeps its mode. See [Set permissions when mise creates the file](/dotfiles/edits.html#merge-permissions).                                              |
 
-`block` and `source` are mutually exclusive, and neither combines with
-`line`. `position` applies only to `line`, and `format` and `permissions`
-only to `merge`. A `merge` entry without `source` reads the target's path
-under [`dotfiles.root`](/configuration/settings.html#dotfiles.root), and takes
-no `block`, `line`, `position`, or `comment`. Edits are never encrypted.
+`block` and `source` are mutually exclusive, and neither combines with `line`.
+`position` applies only to `line`, `format` and `permissions` only to `merge`,
+and `prune` only to `merge = true`. A `merge` entry without `source` reads the
+target's path under
+[`dotfiles.root`](/configuration/settings.html#dotfiles.root), and takes no
+`block`, `line`, `position`, or `comment`. Edits are never encrypted.
 
 ## Modes and keys {#modes-and-keys}
 
@@ -358,7 +360,9 @@ what it wrote.
 | `$MISE_STATE_DIR/dotfiles/`                    | The links each `symlink-each` entry created                                                                                                                                                                                              |
 | `$MISE_STATE_DIR/dotfiles/targets/`            | For each target, a digest of what mise last wrote there and the parent directories it created                                                                                                                                            |
 | `$MISE_STATE_DIR/dotfiles/created_dirs.toml`   | The directories mise created under the target of each `symlink-each` or `copy` directory entry                                                                                                                                           |
+| `$MISE_STATE_DIR/dotfiles/copied_links.toml`   | The symlinks each `copy` directory entry recreated                                                                                                                                                                                       |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | What each [group](/dotfiles/groups.html) deployed, so its files can be found after the group stops deploying them                                                                                                                        |
+| `$MISE_STATE_DIR/dotfiles/merges/`             | For each merge entry with `prune = true`, the keys it last wrote and a digest of each value                                                                                                                                              |
 | `$MISE_STATE_DIR/history/repo.git`             | The history: a bare Git repository of checkpoints                                                                                                                                                                                        |
 | `$MISE_STATE_DIR/history/`                     | The checkpoint index, which mise can rebuild from Git, operation journals and recovery copies, `health.json`, `watch-schedule.json`, and `machine`, the name generated for [`machine` variants](/dotfiles/history.html#machine-variants) |
 | `$MISE_STATE_DIR/history-local/`               | The separate store for [local-only history](/dotfiles/history.html#local-only)                                                                                                                                                           |

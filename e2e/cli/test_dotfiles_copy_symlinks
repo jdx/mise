@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+
+# A directory copy recreates the symlinks of its source instead of following
+# them, so a link to a directory or to nothing does not stop the apply.
+
+assert_link() {
+  assert "readlink '$1'" "$2"
+}
+
+mkdir -p repo/home/bin repo/home/skills/real repo/shared
+cd repo || exit 1
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.home]
+root = "home"
+mode = "copy"
+EOF2
+
+# 1. a link to a file
+echo hi >home/bin/tool
+ln -s tool home/bin/alias
+echo s >home/skills/real/S.md
+assert_contains "mise dot apply --dry-run 2>&1" "home"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/bin/alias" tool
+assert "cat ~/bin/alias" "hi"
+
+# 2. a link to a directory
+ln -s real home/skills/link
+assert_contains "mise dot diff" "missing: ~/skills/link (symlink to real)"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/skills/link" real
+assert "cat ~/skills/link/S.md" "s"
+
+# 3. a dangling link, and one that leaves the source for nothing yet
+ln -s not-there-yet home/dangling
+ln -s ../.cache/later home/later
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/dangling" not-there-yet
+assert_link "$HOME/later" ../.cache/later
+
+# applying again has nothing to do
+assert_contains "mise dot apply --yes 2>&1" "applied"
+assert_succeed "mise dot status --missing"
+assert_not_contains "mise dot status" "differs"
+assert_not_contains "mise dot diff" "differs"
+
+# a relative link out of the source to a file is copied as that file
+echo shared >shared/rc
+ln -s ../shared/rc home/rc
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/rc"
+assert "cat ~/rc" "shared"
+assert_succeed "mise dot status --missing"
+# also when it leaves through another link, which leads elsewhere from the target
+ln -s ../shared home/outward
+ln -s outward/rc home/through
+ln -s rc home/direct
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/outward" ../shared
+assert_fail "test -L ~/through"
+assert "cat ~/through" "shared"
+assert_link "$HOME/direct" rc
+assert "cat ~/direct" "shared"
+assert_succeed "mise dot status --missing"
+
+# a changed link is repointed, a link the user changed is put back, and
+# neither is written through
+ln -sfn tool2 home/bin/alias
+echo two >home/bin/tool2
+rm "$HOME/skills/link"
+ln -s "$HOME/elsewhere" "$HOME/skills/link"
+assert_contains "mise dot diff" "link differs: ~/bin/alias: tool (current) -> tool2 (desired)"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/bin/alias" tool2
+assert_link "$HOME/skills/link" real
+assert "cat ~/bin/tool" "hi"
+assert_fail "test -e '$HOME/elsewhere'"
+
+# a file at the target is replaced by the link, which needs --yes without a
+# terminal when its content would be lost
+rm "$HOME/bin/alias"
+echo mine >"$HOME/bin/alias"
+assert_fail_contains "MISE_YES=0 mise dot apply" "--yes"
+assert "cat ~/bin/alias" "mine"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/bin/alias" tool2
+
+# a directory there is never removed for a link
+rm "$HOME/skills/link"
+mkdir "$HOME/skills/link"
+echo keep >"$HOME/skills/link/mine"
+assert_fail_contains "mise dot apply --yes" "is a directory where a symlink to real belongs"
+assert_fail "mise dot apply --yes --force"
+assert "cat ~/skills/link/mine" "keep"
+rm -r "$HOME/skills/link"
+assert_succeed "mise dot apply --yes"
+
+# capturing the deployed link leaves the source's link alone
+assert_contains "mise dot add ~/skills/link 2>&1" "nothing to capture"
+assert_link home/skills/link real
+
+# so does capturing the regular file an older mise copied from the link
+rm "$HOME/bin/alias"
+echo two >"$HOME/bin/alias"
+assert_contains "mise dot add ~/bin/alias 2>&1" "nothing to capture"
+assert_link home/bin/alias tool2
+# an edit of that copy, or a link leading elsewhere, never replaces the link
+echo edited >"$HOME/bin/alias"
+assert_fail_contains "mise dot add --yes ~/bin/alias" "pass --force to replace the symlink"
+rm "$HOME/bin/alias"
+ln -s tool "$HOME/bin/alias"
+assert_fail_contains "mise dot add --force ~/bin/alias" "change the symlink in the source instead"
+assert_link home/bin/alias tool2
+assert "cat home/bin/tool2" "two"
+# nor is a file made where a dangling link leads
+rm "$HOME/dangling"
+assert_contains "mise dot add ~/dangling 2>&1" "nothing to capture"
+assert_link home/dangling not-there-yet
+assert_fail "test -e home/not-there-yet"
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/bin/alias" tool2
+# --force captures an edited file over the link, also one that leads nowhere
+ln -s nowhere home/bin/stale
+echo kept >"$HOME/bin/stale"
+assert_fail_contains "mise dot add ~/bin/stale" "pass --force to replace the symlink"
+assert_succeed "mise dot add --force ~/bin/stale"
+assert_fail "test -L home/bin/stale"
+assert "cat home/bin/stale" "kept"
+assert_fail "test -e home/bin/nowhere"
+rm home/bin/stale
+
+# a link the source replaced with a directory is not written through
+rm home/skills/link
+mkdir home/skills/link
+echo other >home/skills/link/S.md
+assert_contains "mise dot diff" "link is a symlink where a directory belongs"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/skills/link"
+assert "cat ~/skills/link/S.md" "other"
+assert "cat ~/skills/real/S.md" "s"
+assert_succeed "mise dot status --missing"
+
+# a copy never creates the source's empty directories, so a link replaced with
+# one is left over like any deleted source file: status names it, prune takes it
+ln -s real home/skills/other
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/skills/other" real
+rm home/skills/other
+mkdir home/skills/other home/skills/empty
+assert_contains "mise dot status" "orphaned"
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -L ~/skills/other"
+assert_fail "test -e ~/skills/empty"
+assert "cat ~/skills/real/S.md" "s"
+
+# prune removes recreated links that left the source, dangling ones included
+rm home/dangling home/bin/alias
+assert_contains "mise dot status" "orphaned"
+assert_succeed "mise dot apply --prune --yes"
+assert_fail "test -L ~/dangling"
+assert_fail "test -L ~/bin/alias"
+assert "cat ~/bin/tool" "hi"
+
+# unapply removes them too, by group
+assert_succeed "mise dot unapply --group home --yes"
+assert_fail "test -L ~/later"
+assert_fail "test -e '$HOME/skills'"
+cd ..
+
+# an ungrouped directory entry, with dot_prefix: the names a link goes
+# through are deployed under other names, so its text follows them
+mkdir -p entry/tree/dot-agents entry/tree/dot-claude/skills
+echo s >entry/tree/dot-claude/skills/S.md
+ln -s ../dot-claude/skills entry/tree/dot-agents/skills
+cat <<EOF2 >entry/mise.toml
+[dotfiles]
+"~/tree" = { source = "tree", mode = "copy", dot_prefix = true }
+EOF2
+cd entry || exit 1
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/tree/.agents/skills" ../.claude/skills
+assert "cat ~/tree/.agents/skills/S.md" "s"
+assert_succeed "mise dot status --missing"
+# unapply keeps a link someone changed unless forced
+ln -sfn elsewhere "$HOME/tree/.agents/skills"
+assert_fail_contains "mise dot unapply --yes" "not the managed symlink"
+assert_succeed "mise dot apply --yes"
+assert_succeed "mise dot unapply --yes"
+assert_fail "test -e '$HOME/tree'"
+cd ..
+
+# manifest = "git" walks the index instead of the directory
+mkdir -p gitrepo/tree/real
+cd gitrepo || exit 1
+echo s >tree/real/S.md
+ln -s real tree/link
+ln -s missing tree/dangling
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/gittree" = { source = "tree", mode = "copy", manifest = "git" }
+EOF2
+git init -q .
+git add tree
+assert_succeed "mise dot apply --yes"
+assert_link "$HOME/gittree/link" real
+assert_link "$HOME/gittree/dangling" missing
+assert_succeed "mise dot status --missing"
+cd ..
+
+# capturing a whole directory keeps the source's links where the target still
+# holds the files an older mise copied from them
+mkdir -p whole/tree
+cd whole || exit 1
+echo hi >tree/tool
+ln -s tool tree/alias
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/whole" = { source = "tree", mode = "copy" }
+EOF2
+mkdir "$HOME/whole"
+echo edited >"$HOME/whole/alias"
+echo new >"$HOME/whole/tool"
+assert_fail_contains "mise dot add ~/whole" "pass --force to replace the symlink"
+assert "cat tree/tool" "hi"
+assert_link tree/alias tool
+echo hi >"$HOME/whole/alias"
+echo more >"$HOME/whole/extra"
+assert_succeed "mise dot add ~/whole"
+assert "cat tree/tool" "new"
+assert "cat tree/extra" "more"
+assert_link tree/alias tool
+assert_link "$HOME/whole/alias" tool
+assert_succeed "mise dot status --missing"
+# a directory where the link belongs does not replace the link either
+rm "$HOME/whole/alias"
+mkdir "$HOME/whole/alias"
+echo in >"$HOME/whole/alias/file"
+assert_fail_contains "mise dot add ~/whole" "pass --force to replace the symlink"
+assert_link tree/alias tool
+assert_succeed "mise dot add --force --no-apply ~/whole"
+assert "cat tree/alias/file" "in"
+cd ..
+
+# nor does capturing one directory of a group lose the links inside it, or trip
+# over the ones outside it
+mkdir -p part/home/sub "$HOME/part/sub"
+cd part || exit 1
+echo hi >home/sub/tool
+ln -s tool home/sub/alias
+ln -s sub/tool home/other
+cat <<EOF2 >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.home]
+target = "~/part"
+mode = "copy"
+EOF2
+echo hi >"$HOME/part/sub/tool"
+echo edited >"$HOME/part/sub/alias"
+echo edited >"$HOME/part/other"
+assert_fail_contains "mise dot add ~/part/sub" "pass --force to replace the symlink"
+assert_link home/sub/alias tool
+echo hi >"$HOME/part/sub/alias"
+echo more >"$HOME/part/sub/extra"
+assert_succeed "mise dot add --no-apply ~/part/sub"
+assert_link home/sub/alias tool
+assert_link home/other sub/tool
+assert "cat home/sub/extra" "more"
+# a link changed at the target is captured as that link
+rm "$HOME/part/sub/alias"
+ln -s extra "$HOME/part/sub/alias"
+assert_succeed "mise dot add --no-apply ~/part/sub"
+assert_link home/sub/alias extra
+assert "cat home/sub/tool" "hi"
