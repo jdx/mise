@@ -123,6 +123,30 @@ such as `postinstall` and `os`, are described in
 | [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                                 |
 | [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                   |
 
+### Changing options of an installed version {#changing-options}
+
+mise records the options that decide which files a version is installed with:
+those that choose the download, such as `asset_pattern`, `matching` and `libc`,
+and those that unpack and name it, such as `strip_components`, `bin`,
+`rename_exe` and `filter_bins`. After you add, change or remove one,
+`mise install` installs the version again:
+
+```sh
+mise use github:docker/compose@2.29.1
+# set bin = "dc" for the tool in mise.toml, then:
+mise install # replaces the docker-compose executable with dc
+```
+
+A version holds one set of options at a time, so two projects that set different
+options for the same version replace each other's install. The
+[identity install layout](/dev-tools/install-layout.html) keeps both. A bare
+version on the command line, such as `mise x github:docker/compose@2.29.1` where
+no config sets options for the tool, uses the install as it is, and so does a
+[tool stub](/dev-tools/tool-stubs.html).
+
+A version installed by mise 2026.12.18 or older has no such record. Run
+`mise install --force` once to apply changed options to it.
+
 ### Selecting assets
 
 #### `asset_pattern` {#asset-pattern}
@@ -207,7 +231,6 @@ settings, or a `linux-*-musl` lockfile platform. It has no effect when
 `asset_pattern` or `url` is set.
 
 The value is recorded in the lockfile, so changing it resolves the tool again.
-Run `mise install --force` to switch a version that is already installed.
 
 #### `additional_asset_patterns` {#additional-asset-patterns}
 

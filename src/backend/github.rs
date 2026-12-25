@@ -7,8 +7,9 @@ use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     ArchiveLayout, VerifiableError, ensure_plain_asset_name, forget_locked_login,
     get_filename_from_url, install_artifact, is_weak_checksum, lock_url, lookup_platform_key,
-    lookup_with_fallback, pin_download_with_login, pinned_checksum, render_bin_path,
-    tag_candidates, template_string, try_allowed_release_tags, verify_artifact, with_login_of,
+    lookup_value_with_fallback, lookup_with_fallback, pin_download_with_login, pinned_checksum,
+    platform_download, render_bin_path, tag_candidates, template_string, try_allowed_release_tags,
+    verify_artifact, with_login_of,
 };
 use crate::backend::{MISE_BINS_DIR, SecurityFeature, runtime_path_for_install_path};
 use crate::config::{Config, Settings, SettingsExt};
@@ -16,8 +17,9 @@ use crate::file;
 use crate::http::HTTP;
 use crate::install_context::InstallContext;
 use crate::lockfile::{ArtifactInfo, ChecksumSource, PlatformInfo, ProvenanceType};
-use crate::toolset::ToolVersionOptions;
-use crate::toolset::{ToolRequest, ToolVersion};
+use crate::toolset::{
+    ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, scalar_value_to_string,
+};
 use crate::{backend::Backend, forgejo, github, gitlab};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
@@ -126,6 +128,16 @@ pub(crate) const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-asse
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AdditionalAssetsInstallState {
     patterns: Vec<String>,
+}
+
+pub(crate) const INSTALL_OPTIONS_FILENAME: &str = ".mise-install-options.toml";
+
+/// The options an install was made with (see [`GitBackendOptions::install_options`]), so that
+/// changing one of them installs the version again. An install without this record, from an
+/// older mise or a tool stub, is used whatever its options were.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct InstallOptionsRecord {
+    options: BTreeMap<String, String>,
 }
 
 const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
@@ -516,6 +528,103 @@ impl<'a> GitBackendOptions<'a> {
             result.insert("libc".to_string(), libc.to_string());
         }
         result
+    }
+
+    /// The options that mise does not read when it installs for `target`, because of the others.
+    fn ignored_install_options(&self, target: &PlatformTarget) -> Vec<&'static str> {
+        let direct_url = self.direct_url_for_target(target).is_some();
+        let mut ignored = vec![];
+        // A `url` is downloaded whatever the options that pick an asset say, and an
+        // `asset_pattern` replaces autodetection and its options.
+        if direct_url {
+            ignored.push("asset_pattern");
+        }
+        if direct_url || self.asset_pattern_for_target(target).is_some() {
+            ignored.extend(["matching", "matching_regex", "libc", "no_app"]);
+        }
+        // Additional assets still come from the release or workflow run beside a `url`.
+        let only_url = direct_url && self.additional_asset_patterns_for_target(target).is_empty();
+        let workflow = self.workflow().is_some();
+        if only_url {
+            ignored.push("api_url");
+        }
+        // These choose a release by its tag, and a workflow run has none.
+        if only_url || workflow {
+            ignored.extend(["version_prefix", "version_regex"]);
+        }
+        // These choose a run of the `workflow`.
+        if only_url || !workflow {
+            ignored.extend(WORKFLOW_OPTIONS);
+        }
+        ignored
+    }
+
+    /// Whether these options, the part of `effective` that someone chose, ask for an install of
+    /// their own. One that `effective` makes mise ignore does not.
+    fn ask_for_install(&self, effective: &GitBackendOptions<'_>) -> bool {
+        let target = PlatformTarget::from_current();
+        let ignored = effective.ignored_install_options(&target);
+        let counts = |key: &str| !ignored.contains(&key);
+        let scoped = |key: &str| {
+            self.values
+                .platform_value_for_target(key, &target)
+                .is_some()
+        };
+        // Set to its default, such as `no_app = false`, one of these is not in the record.
+        let set_to_default = [
+            // Not read from a platform's table.
+            ("api_url", self.plain_str("api_url").is_some()),
+            ("filter_bins", scoped("filter_bins")),
+            ("no_app", scoped("no_app")),
+        ];
+        self.install_options().keys().any(|key| counts(key))
+            || set_to_default
+                .into_iter()
+                .any(|(key, set)| set && counts(key))
+    }
+
+    /// The options that decide which files an install on this machine has and what they are
+    /// called: those that pick the download, and those [`install_artifact`] and `filter_bins`
+    /// lay it out by. Each has one spelling here, so writing an option another way (a string
+    /// for an array, or under this platform's key) is not a change.
+    fn install_options(&self) -> BTreeMap<String, String> {
+        let target = PlatformTarget::from_current();
+        let mut result = self.lockfile_options(&target);
+        // Has a record of its own: `AdditionalAssetsInstallState`.
+        result.remove("additional_asset_patterns");
+        for key in self.ignored_install_options(&target) {
+            result.remove(key);
+        }
+        let literal = self.raw().literal();
+        for key in ["strip_components", "format", "rename_exe"] {
+            if let Some(value) = lookup_value_with_fallback(&literal, key) {
+                let value = scalar_value_to_string(value).unwrap_or_else(|| value.to_string());
+                result.insert(key.to_string(), value);
+            }
+        }
+        if let Some(bin) = platform_download(&literal).bin {
+            result.insert("bin".to_string(), bin);
+        }
+        if let Some(bin_path) = self.bin_path() {
+            result.insert("bin_path".to_string(), bin_path);
+        }
+        if let Some(bins) = self.filter_bins() {
+            // As JSON, since a name can hold a comma.
+            result.insert(
+                "filter_bins".to_string(),
+                serde_json::json!(bins).to_string(),
+            );
+        }
+        // A `url` can hold a login or a token, which is not to be written into the install.
+        result
+            .into_iter()
+            .map(|(key, value)| {
+                let value = mise_util::redactions::strip_credentials_in_value(&value).into_owned();
+                (key, value)
+            })
+            // The default with a login is still the default.
+            .filter(|(key, value)| key != "api_url" || value != self.default_api_url)
+            .collect()
     }
 }
 
@@ -1508,7 +1617,8 @@ impl Backend for UnifiedGitBackend {
         let patterns = self
             .options(&raw_opts)
             .additional_asset_patterns_for_target(&PlatformTarget::from_current());
-        Ok(self.additional_assets_install_state_matches(tv, &patterns))
+        Ok(self.additional_assets_install_state_matches(tv, &patterns)
+            && self.recorded_install_options_match(tv))
     }
 
     async fn install_operation_count(&self, tv: &ToolVersion, _ctx: &InstallContext) -> usize {
@@ -1991,6 +2101,7 @@ impl Backend for UnifiedGitBackend {
                 .truncate(additional_assets.len());
         }
         self.write_additional_assets_install_state(&tv, &additional_patterns)?;
+        self.record_install_options(&tv)?;
 
         Ok(tv)
     }
@@ -2448,6 +2559,57 @@ impl UnifiedGitBackend {
             patterns: patterns.to_vec(),
         };
         file::write(state_path, toml::to_string(&state)?)
+    }
+
+    /// Whether the install at `tv`'s path was made with the options `tv` asks for, as far as
+    /// is known.
+    fn recorded_install_options_match(&self, tv: &ToolVersion) -> bool {
+        let install_path = tv.install_path();
+        let record_path = install_path.join(INSTALL_OPTIONS_FILENAME);
+        if !record_path.exists() {
+            return true;
+        }
+        // Several stubs can run binaries of one install, each with its own `bin`.
+        if matches!(tv.request.source(), ToolSource::ToolStub(_)) {
+            return true;
+        }
+        // The identity layout already chose the directory by its options.
+        if crate::install_layout::resolver::is_complete(&install_path) {
+            return true;
+        }
+        let options = tv.request.options();
+        let options = self.options(&options);
+        // `mise x tool@1.0` where no config sets options for the tool asks for the version,
+        // not for an install without options.
+        if matches!(
+            tv.request.source(),
+            ToolSource::Argument | ToolSource::Environment(..)
+        ) && !self
+            .options(&tv.request.chosen_options())
+            .ask_for_install(&options)
+        {
+            return true;
+        }
+        let expected = options.install_options();
+        file::read_to_string(&record_path)
+            .ok()
+            .and_then(|body| toml::from_str::<InstallOptionsRecord>(&body).ok())
+            .is_some_and(|record| record.options == expected)
+    }
+
+    fn record_install_options(&self, tv: &ToolVersion) -> Result<()> {
+        // A stub's options are not compared, and must not make a config that names the same
+        // version replace the install the stub runs.
+        if matches!(tv.request.source(), ToolSource::ToolStub(_)) {
+            return Ok(());
+        }
+        let record = InstallOptionsRecord {
+            options: self.options(&tv.request.options()).install_options(),
+        };
+        file::write(
+            tv.install_path().join(INSTALL_OPTIONS_FILENAME),
+            toml::to_string(&record)?,
+        )
     }
 
     async fn get_github_release_for_url(
@@ -7134,6 +7296,230 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             .write_additional_assets_install_state(&tv, &[])
             .unwrap();
         assert!(backend.additional_assets_install_state_matches(&tv, &[]));
+    }
+
+    fn install_options_tv(dir: &Path, source: ToolSource, options: &str) -> ToolVersion {
+        let request = ToolRequest::new_with_options(
+            Arc::new(BackendArg::new(
+                "github:test/repo".to_string(),
+                Some("github:test/repo".to_string()),
+            )),
+            "1.0.0",
+            ToolVersionOptions {
+                opts: toml::from_str::<indexmap::IndexMap<String, toml::Value>>(options)
+                    .unwrap()
+                    .into(),
+                ..Default::default()
+            },
+            source,
+        )
+        .unwrap();
+        let mut tv = ToolVersion::new(request, "1.0.0".to_string());
+        tv.install_path = Some(dir.to_path_buf());
+        tv
+    }
+
+    #[test]
+    fn test_changed_install_options_do_not_match_the_install() {
+        let backend = create_test_backend();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = |options: &str| {
+            install_options_tv(
+                tmp.path(),
+                ToolSource::MiseToml("/tmp/mise.toml".into()),
+                options,
+            )
+        };
+        let matches = |options: &str| backend.recorded_install_options_match(&config(options));
+
+        // An install an older mise made has no record.
+        assert!(matches("bin = 'tool'"));
+
+        // Adding, changing and removing each option is noticed.
+        for (one, other) in [
+            ("bin = 'tool'", "bin = 'other'"),
+            ("rename_exe = 'tool'", "rename_exe = { 'a-*' = 'a' }"),
+            ("filter_bins = ['a']", "filter_bins = ['a', 'b']"),
+            ("filter_bins = ['a,b']", "filter_bins = ['a', 'b']"),
+            ("strip_components = 1", "strip_components = 0"),
+            ("format = 'raw'", "format = 'zip'"),
+            ("bin_path = 'bin'", "bin_path = 'sbin'"),
+            ("asset_pattern = 'a-*'", "asset_pattern = 'b-*'"),
+            ("matching = 'a'", "matching = 'b'"),
+            // Picks between the tags `1.0.0` and `v1.0.0` of one version.
+            ("version_regex = '^v'", "version_regex = '^[0-9]'"),
+            ("libc = 'musl'", "libc = 'glibc'"),
+        ] {
+            backend.record_install_options(&config("")).unwrap();
+            assert!(matches(""));
+            assert!(!matches(one), "{one} was added");
+            backend.record_install_options(&config(one)).unwrap();
+            assert!(matches(one), "{one} did not change");
+            assert!(!matches(other), "{one} became {other}");
+            assert!(!matches(""), "{one} was removed");
+        }
+
+        // Another spelling of a value is not a change, nor is an option that
+        // leaves the installed files alone.
+        for (one, other) in [
+            ("filter_bins = ['a', 'b']", "filter_bins = 'a, b'"),
+            ("strip_components = 1", "strip_components = '1'"),
+            ("libc = 'gnu'", "libc = 'glibc'"),
+            ("bin = 'tool'", "bin = 'tool'\nprerelease = true"),
+            // These choose a run of a `workflow`, and there is none.
+            (
+                "asset_pattern = 'a-*'",
+                "asset_pattern = 'a-*'\nbranch = 'main'\nartifact_version_regex = 'a'",
+            ),
+            // `asset_pattern` picks the asset without these.
+            (
+                "asset_pattern = 'a-*'",
+                "asset_pattern = 'a-*'\nmatching = 'a'\nmatching_regex = 'a'\nlibc = 'musl'\nno_app = true",
+            ),
+        ] {
+            backend.record_install_options(&config(one)).unwrap();
+            assert!(matches(other), "{one} and {other} are the same install");
+        }
+        backend
+            .record_install_options(&config("workflow = 'build.yml'\nbranch = 'main'"))
+            .unwrap();
+        assert!(!matches("workflow = 'build.yml'\nbranch = 'dev'"));
+        // A run has no tag for these to choose by.
+        assert!(matches(
+            "workflow = 'build.yml'\nbranch = 'main'\nversion_prefix = 'v'\nversion_regex = '^v'"
+        ));
+        // The default API with a login is the default API.
+        backend
+            .record_install_options(&config("api_url = 'https://user:hunter2@api.github.com'"))
+            .unwrap();
+        assert!(matches(""));
+        assert!(matches("api_url = 'https://api.github.com'"));
+        assert!(!matches("api_url = 'https://ghe.example/api/v3'"));
+        // Nor is one that a `url` makes mise ignore.
+        let platform = PlatformTarget::from_current().to_key();
+        let url = format!("platforms.{platform}.url = 'https://example.com/tool.gz'");
+        backend.record_install_options(&config(&url)).unwrap();
+        assert!(matches(&format!(
+            "asset_pattern = 'a-*'\nmatching = 'a'\nlibc = 'musl'\n{url}"
+        )));
+        let release = "version_regex = '^v'\nversion_prefix = 'v'\nworkflow = 'build.yml'";
+        assert!(matches(&format!("{release}\n{url}")));
+        // Additional assets are picked from the release, whatever the `url`.
+        let url = format!("additional_asset_patterns = ['b-*']\n{url}");
+        backend.record_install_options(&config(&url)).unwrap();
+        assert!(matches(&url));
+        assert!(!matches(&format!("{release}\n{url}")));
+
+        file::write(tmp.path().join(INSTALL_OPTIONS_FILENAME), "not toml").unwrap();
+        assert!(!matches(""));
+    }
+
+    #[test]
+    fn test_install_options_of_stubs_and_bare_versions_are_not_compared() {
+        let backend = create_test_backend();
+        let tmp = tempfile::tempdir().unwrap();
+        let tv =
+            |source: ToolSource, options: &str| install_options_tv(tmp.path(), source, options);
+        let stub = || ToolSource::ToolStub("/tmp/stub".into());
+        let config = || ToolSource::MiseToml("/tmp/mise.toml".into());
+
+        backend
+            .record_install_options(&tv(stub(), "bin = 'stub'"))
+            .unwrap();
+        assert!(backend.recorded_install_options_match(&tv(config(), "bin = 'tool'")));
+
+        backend
+            .record_install_options(&tv(config(), "bin = 'tool'"))
+            .unwrap();
+        assert!(backend.recorded_install_options_match(&tv(stub(), "bin = 'stub'")));
+        assert!(backend.recorded_install_options_match(&tv(ToolSource::Argument, "")));
+        assert!(
+            !backend.recorded_install_options_match(&tv(ToolSource::Argument, "bin = 'other'"))
+        );
+
+        // An option set to its default on the command line still asks for it.
+        for (installed, default) in [
+            ("no_app = true", "no_app = false"),
+            ("filter_bins = ['a']", "filter_bins = []"),
+            (
+                "api_url = 'https://ghe.example/api/v3'",
+                "api_url = 'https://api.github.com'",
+            ),
+        ] {
+            backend
+                .record_install_options(&tv(config(), installed))
+                .unwrap();
+            assert!(backend.recorded_install_options_match(&tv(ToolSource::Argument, "")));
+            let asked = tv(ToolSource::Argument, default);
+            assert!(!backend.recorded_install_options_match(&asked), "{default}");
+        }
+        // mise does not read an `api_url` for one platform.
+        let platform = PlatformTarget::from_current().to_key();
+        let unread = format!("platforms.{platform}.api_url = 'https://ghe.example/api/v3'");
+        assert!(backend.recorded_install_options_match(&tv(ToolSource::Argument, &unread)));
+    }
+
+    #[test]
+    fn test_registry_defaults_do_not_make_a_bare_version_ask_for_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ba = Arc::new(BackendArg::from("rebar"));
+        let backend = UnifiedGitBackend::from_arg((*ba).clone());
+        let tv = |request: ToolRequest| {
+            let mut tv = ToolVersion::new(request, "3.27.1".to_string());
+            tv.install_path = Some(tmp.path().to_path_buf());
+            tv
+        };
+        let with_option = |source: ToolSource, key: &str, value: &str| {
+            let mut options = ToolVersionOptions::default();
+            options.opts.insert(key.into(), value.into());
+            tv(ToolRequest::new_with_options(ba.clone(), "3.27.1", options, source).unwrap())
+        };
+        let with_bin = |source: ToolSource, bin: &str| with_option(source, "bin", bin);
+        let config = with_bin(ToolSource::MiseToml("/tmp/mise.toml".into()), "rb");
+        let bare = tv(ToolRequest::new(ba.clone(), "3.27.1", ToolSource::Argument).unwrap());
+        assert_eq!(
+            bare.request
+                .options()
+                .get_string("asset_pattern")
+                .as_deref(),
+            Some("rebar3"),
+            "the registry entry this test relies on sets no option any more"
+        );
+
+        backend.record_install_options(&config).unwrap();
+        assert!(backend.recorded_install_options_match(&config));
+        assert!(backend.recorded_install_options_match(&bare));
+        assert!(!backend.recorded_install_options_match(&with_bin(ToolSource::Argument, "other")));
+        // The registry's `asset_pattern` makes mise ignore `matching`.
+        let ignored = with_option(ToolSource::Argument, "matching", "rebar");
+        assert!(backend.recorded_install_options_match(&ignored));
+        let ignored = with_option(ToolSource::Argument, "no_app", "false");
+        assert!(backend.recorded_install_options_match(&ignored));
+    }
+
+    #[test]
+    fn test_install_options_record_holds_no_credentials() {
+        let backend = create_test_backend();
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = PlatformTarget::from_current().to_key();
+        let tv = |login: &str, id: &str, token: &str| {
+            let url = format!("https://{login}@example.com/tool.gz?id={id}&private_token={token}");
+            install_options_tv(
+                tmp.path(),
+                ToolSource::MiseToml("/tmp/mise.toml".into()),
+                &format!("platforms.{platform}.url = '{url}'"),
+            )
+        };
+        let installed = tv("user:hunter2", "1", "s3cret");
+        backend.record_install_options(&installed).unwrap();
+        let body = file::read_to_string(tmp.path().join(INSTALL_OPTIONS_FILENAME)).unwrap();
+        assert!(body.contains("example.com/tool.gz?id=1"), "{body}");
+        assert!(!body.contains("hunter2"), "{body}");
+        assert!(!body.contains("s3cret"), "{body}");
+        assert!(backend.recorded_install_options_match(&installed));
+        // Another credential downloads the same file; another file does not match.
+        assert!(backend.recorded_install_options_match(&tv("user:new", "1", "rotated")));
+        assert!(!backend.recorded_install_options_match(&tv("user:hunter2", "2", "s3cret")));
     }
 
     #[test]

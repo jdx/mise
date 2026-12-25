@@ -619,11 +619,12 @@ pub(crate) const GENERATED_BINS_TOKEN: &str = "mise: .mise-bins made for the ide
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 5] = [
+const MISE_RECORDS: [&str; 6] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
+    crate::backend::github::INSTALL_OPTIONS_FILENAME,
     crate::plugins::core::go::ARCHIVE_FILES,
 ];
 
