@@ -106,6 +106,39 @@ for late in .from-source .copied .private .added; do
 done
 rm ~/.config/mise/conf.d/added.toml
 
+# --prune-dotfiles removes what a config written after the tools releases, and
+# defaults still fill in what a later merge of the same file makes room for
+mkdir -p extra ~/other-source ~/other-late
+echo hello >extra/.greeting
+echo 'a = 1' >~/merged.toml
+printf '[a]\nb = 2\n' >defaults.toml
+printf '[a]\nc = 3\n' >late.toml
+rm mise.toml
+cat >~/.config/mise/conf.d/release.toml <<TOML
+[dotfile_groups.extra]
+root = "$PWD/extra"
+target = "~"
+mode = "copy"
+TOML
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.greeting" "hello"
+cat >mise.toml <<'TOML'
+[dotfiles]
+"~/merged.toml/defaults" = { merge = "missing", source = "defaults.toml" }
+"~/merged.toml/late" = { merge = true, source = "late.toml", requires_tools = true }
+"~/other-source/new" = { content = "new\n" }
+"~/other-late" = { source = "~/other-source", mode = "copy", requires_tools = true }
+"~/other-late/new/extra" = { line = "extra=1" }
+"~/.config/mise/conf.d/release.toml" = { content = "# released\n", requires_tools = true }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --prune-dotfiles --yes"
+assert_contains "cat ~/merged.toml" "b = 2"
+assert_contains "cat ~/merged.toml" "c = 3"
+assert "cat ~/other-late/new" "new
+extra=1"
+assert_fail "test -e ~/.greeting"
+rm ~/.config/mise/conf.d/release.toml
+
 # another config root that repeats an entry to turn it off need not repeat
 # requires_tools
 mkdir -p other

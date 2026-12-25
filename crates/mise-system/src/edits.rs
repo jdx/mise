@@ -150,7 +150,7 @@ impl EditOp {
     }
 
     /// a merge that only fills in keys the target lacks
-    fn fills_missing_only(&self) -> bool {
+    pub(crate) fn fills_missing_only(&self) -> bool {
         matches!(
             self,
             Self::Merge {
@@ -158,6 +158,10 @@ impl EditOp {
                 ..
             }
         )
+    }
+
+    pub(crate) fn is_merge(&self) -> bool {
+        matches!(self, Self::Merge { .. })
     }
 
     /// whether rendering the edit's content runs the template engine
@@ -1281,7 +1285,7 @@ fn block_state(req: &EditRequest, desired: Option<&str>) -> Result<FileState> {
 /// not guessed at: whether the directory ignores case can't be learned without
 /// writing to it. Once the first of two such entries has created the file, the
 /// pair is compared by identity and a conflict between them is refused.
-fn same_target(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_target(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

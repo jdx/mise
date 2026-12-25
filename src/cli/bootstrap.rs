@@ -1512,7 +1512,6 @@ impl Bootstrap {
                 }
                 if let Some(user) = &as_user {
                     let flags = as_user::PartFlags {
-                        prune_dotfiles: false,
                         after_tools: true,
                         ..part_flags
                     };
@@ -1755,7 +1754,8 @@ impl Bootstrap {
         } else {
             config_edits.clone()
         };
-        if !config_pass_files.is_empty() || !config_edits.is_empty() {
+        let writes_config = !config_pass_files.is_empty() || !config_edits.is_empty();
+        if writes_config {
             let pass = ConfigPass {
                 reload: &reload,
                 earlier: &before.0,
@@ -1848,7 +1848,9 @@ impl Bootstrap {
         // after the reload, so a configuration entry that deselects a group
         // releases that group's files in this run
         // (declining its prompt skips the prune, as in `mise dot apply`)
-        if self.prune_dotfiles && step == DotfilesStep::BeforeTools {
+        // The step after the tools has something new to release only when it
+        // writes configuration itself.
+        if self.prune_dotfiles && (step == DotfilesStep::BeforeTools || writes_config) {
             write_and_reload_with(&reload, self.dry_run, |written| {
                 info!("bootstrap: pruning dotfiles");
                 prune_orphans(&config, self.dry_run, false, self.yes, written)?;
