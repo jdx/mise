@@ -99,7 +99,8 @@ pub fn last_layer(
     let notices = record
         .changed()
         .map(|changed| prepared::out_of_date(&shell, changed));
-    let (exact, unchanged) = (record.is_exact(&shell), notices.is_none());
+    let unchanged = record.is_unchanged(&shell);
+    let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
     let notices = notices

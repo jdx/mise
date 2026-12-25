@@ -25,7 +25,7 @@ echo '{ "nodes": { "root": {} }, "root": "root", "version": 7 }' >flake.lock
 
 # prepare [NAME] [VALUE]: the record of a prepared shell of this project.
 prepare() {
-  python3 - "$MISE_NIX_ROOT" "$project" "${1:-}" "${2:-flake}" "$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')" <<'PY'
+  python3 - "$MISE_NIX_ROOT" "$project" "${1:-}" "${2:-flake}" "${PREPARED_BY:-$(mise version --json | jq -r '.version | split("[ -]"; "")[0]')}" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 root, project, name, value, version = sys.argv[1:]
@@ -213,6 +213,15 @@ for order in "show ::: show-ci ::: show-qa ::: //none:show" "//none:show ::: sho
 done
 rm -r none mise.ci.toml mise.qa.toml
 printf '[flake]\nshell = "ci"\n\n[env]\nMIXED = "mise"\n' >mise.toml
+
+# `mise install` has nothing to do for a current shell, and has to prepare one
+# that another mise version prepared.
+prepare ci ci
+assert_succeed "mise install --dry-run-code"
+PREPARED_BY=2026.1.0 prepare ci ci
+assert_contains "mise install --dry-run 2>&1" "Would prepare flake shell"
+assert_fail "mise install --dry-run-code"
+prepare ci ci
 
 # MISE_FLAKE goes on top, and turns the project's shell off.
 assert_contains "MISE_FLAKE=$project mise hook-env -s bash" "MIXED=flake"

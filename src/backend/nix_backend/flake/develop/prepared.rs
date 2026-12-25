@@ -351,16 +351,21 @@ impl Prepared {
             })
     }
 
-    /// Whether evaluating again would certainly give this same shell. It is
-    /// not certain with a listed directory: [listing] skips some names.
-    pub(super) fn is_exact(&self, shell: &Shell) -> bool {
-        let listed = |read: &Read| matches!(read.state, State::Listing(_));
-        !self.more
-            && self.mise == env!("CARGO_PKG_VERSION")
+    /// Whether nothing is known to have changed since, in the source or in
+    /// mise.
+    pub(super) fn is_unchanged(&self, shell: &Shell) -> bool {
+        self.mise == env!("CARGO_PKG_VERSION")
             && self.root == shell.root
-            && !self.reads.iter().any(listed)
             && self.changed().is_none()
             && self.has_index_of(shell)
+    }
+
+    /// Whether an [unchanged](Self::is_unchanged) shell can still differ from
+    /// what evaluating again gives. One with a listed directory can:
+    /// [listing] skips some names.
+    pub(super) fn needs_evaluation(&self) -> bool {
+        let listed = |read: &Read| matches!(read.state, State::Listing(_));
+        self.more || self.reads.iter().any(listed)
     }
 
     /// Whether Git includes the same files: `git add` and `git rm --cached`
@@ -562,7 +567,11 @@ mod tests {
         write(&dir.join("shell.nix"), "{ }");
         write(&dir.join("notes"), "a");
         let record = prepared(dir, reads(&["", "shell.nix", "absent.nix"], &[]));
-        assert!(record.is_exact(&shell(dir, false, "")));
+        assert!(record.is_unchanged(&shell(dir, false, "")) && !record.needs_evaluation());
+
+        let mut older = prepared(dir, reads(&[], &[]));
+        older.mise = "2026.1.0".into();
+        assert!(!older.is_unchanged(&shell(dir, false, "")));
 
         // Not read, and read but touched only.
         write(&dir.join("notes"), "b");
@@ -591,7 +600,7 @@ mod tests {
         write(&dir.join("shells/.ci.nix.swp"), "");
         assert_eq!(record.changed(), None);
         // The digest skips names, so commands check with an evaluation.
-        assert!(!record.is_exact(&shell(dir, false, "")));
+        assert!(record.is_unchanged(&shell(dir, false, "")) && record.needs_evaluation());
         write(&dir.join("shells/ci.nix"), "");
         assert_eq!(record.changed(), Some("shells"));
         fs::remove_file(dir.join("shells/ci.nix")).unwrap();
@@ -636,12 +645,12 @@ mod tests {
             ("a.drv", "default", 3),
             &BTreeMap::new(),
         );
-        assert!(record.is_exact(&shell));
+        assert!(record.is_unchanged(&shell));
         track(&["flake.nix", "label", "unrelated"]);
-        assert!(record.is_exact(&shell));
+        assert!(record.is_unchanged(&shell));
         track(&["flake.nix"]);
         assert_eq!(record.changed(), None);
-        assert!(!record.is_exact(&shell));
+        assert!(!record.is_unchanged(&shell));
     }
 
     #[test]

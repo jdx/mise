@@ -133,6 +133,7 @@ done
 
 # A file that Git no longer tracks is not in the flake, though it is still there.
 git rm -q --cached label
+assert_fail "mise install --dry-run-code"
 assert_fail_contains "mise x -- true" "label"
 git add label
 assert "mise x -- printenv FLAKE_ONLY" "one"
