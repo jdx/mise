@@ -379,7 +379,8 @@ enum Checked {
     Safe,
     /// It has an advisory of its own, which a later release fixes.
     Later(Candidate),
-    /// It has an advisory of its own, with this id, and nothing fixes it.
+    /// It has an advisory, with this id, that nothing fixes or that it was meant
+    /// to fix.
     Unsafe(String),
 }
 
@@ -415,18 +416,22 @@ impl Candidate {
     /// The wait is what keeps a compromised release out, so one with an advisory
     /// that the locked version does not have must not skip it. One that the
     /// locked version has too is no reason to wait: updating makes it no worse.
-    /// That goes for each older version in the lockfile, which can move too.
+    /// That goes for each version in the lockfile that can move to the release: an
+    /// older one, or a newer one that is itself too young and moves back. One that
+    /// still has every advisory of the locked version fixes nothing, so it waits.
     fn check<'a>(mut self, advisories: impl Iterator<Item = &'a Advisory>) -> Checked {
+        let advisories = advisories.cloned().collect_vec();
         let has = |held: &[Advisory], new: &Advisory| held.iter().any(|held| held.is_same(new));
-        let older = self
-            .locked
-            .iter()
-            .filter(|(version, _)| *version < self.fix);
-        let older = older.map(|(_, held)| held).collect_vec();
+        if self.held.iter().all(|held| has(&advisories, held)) {
+            return Checked::Unsafe(self.held[0].id.clone());
+        }
+        let can_move = |version: &Version| *version < self.fix || same_line(version, &self.fix);
+        let locked = self.locked.iter().filter(|(version, _)| can_move(version));
+        let others = locked.map(|(_, held)| held).collect_vec();
         let is_held = |advisory: &Advisory| {
-            has(&self.held, advisory) && older.iter().all(|held| has(held, advisory))
+            has(&self.held, advisory) && others.iter().all(|held| has(held, advisory))
         };
-        let new = advisories.filter(|a| !is_held(a)).cloned().collect_vec();
+        let new = advisories.into_iter().filter(|a| !is_held(a)).collect_vec();
         if new.is_empty() {
             return Checked::Safe;
         }
@@ -453,6 +458,12 @@ fn first_fix(version: &str, fix_after: impl Fn(&Version) -> Option<Version>) -> 
         fix = next;
     }
     (fix != version).then_some(fix)
+}
+
+/// Whether a requirement for one of two versions usually accepts the other: they
+/// have the same major version, or the same minor version before 1.0.
+fn same_line(a: &Version, b: &Version) -> bool {
+    a.major == b.major && (a.major > 0 || a.minor == b.minor)
 }
 
 /// `version` without its build metadata, which advisories leave out.
@@ -572,6 +583,9 @@ mod tests {
             check(std::slice::from_ref(&unfixed)),
             Checked::Safe
         ));
+        // It fixes nothing if it still has them all.
+        let still = check(&[held.clone(), unfixed.clone()]);
+        assert!(matches!(still, Checked::Unsafe(id) if id == "OSV-1"));
         // An older version in the lockfile does not, and could move there too.
         let check_with = |version: Version| {
             let locked = candidate_with(vec![(version, vec![])]);
@@ -579,6 +593,10 @@ mod tests {
         };
         let older = check_with(Version::new(0, 9, 0));
         assert!(matches!(older, Checked::Unsafe(id) if id == "OSV-2"));
+        // Nor does a newer one that the same requirement accepts, but one that
+        // stays on its own major version doesn't count.
+        let newer = check_with(Version::new(1, 2, 0));
+        assert!(matches!(newer, Checked::Unsafe(id) if id == "OSV-2"));
         assert!(matches!(check_with(Version::new(2, 0, 0)), Checked::Safe));
         let compromised = advisory("MAL-1", "1.0.1", None);
         assert!(matches!(check(&[compromised]), Checked::Unsafe(id) if id == "MAL-1"));
