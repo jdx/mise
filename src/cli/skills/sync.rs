@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills, left_link};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills, left_links};
 
 /// Link skills where an agent looks for them
 ///
@@ -157,20 +157,18 @@ impl SkillsSync {
             }
             // `--dir` names the directory outright, so it takes every skill
             let all = skills.found.len();
-            let (found, unknown) = match self.dir {
-                Some(_) => (skills.found, skills.unknown),
+            let (found, unknown, unusable) = match self.dir {
+                Some(_) => (skills.found, skills.unknown, skills.unusable),
                 None => (
                     crate::skills::skills_for(&sync.target, skills.found),
                     crate::skills::unknown_for(&sync.target, skills.unknown),
+                    crate::skills::unknown_for(&sync.target, skills.unusable),
                 ),
             };
             left_out |= found.len() < all;
             if !prune {
-                for link in skills
-                    .missing
-                    .iter()
-                    .filter_map(|missing| left_link(&sync.target.dir, missing, &unknown))
-                {
+                let dir = &sync.target.dir;
+                for link in left_links(dir, &unusable, &found, &unknown, &skills.unread) {
                     warn!(
                         "agents still use {}, which an earlier sync linked; `mise skills sync --prune` removes it",
                         display_path(link)

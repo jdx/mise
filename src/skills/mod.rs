@@ -94,6 +94,9 @@ pub struct DeclaredSkills {
     /// The skills `[skills]` declares of which it cannot be told whether they
     /// are there.
     pub unknown: Vec<UnknownSkills>,
+    /// The skills of npm packages that are there but cannot be linked, such as
+    /// one whose frontmatter cannot be changed.
+    pub unusable: Vec<UnknownSkills>,
     /// Every directory a tool whose skills could not be read is installed in. A
     /// link into one may still be wanted.
     pub unread: Vec<PathBuf>,
@@ -158,6 +161,7 @@ impl DeclaredSkills {
         self.missing.append(&mut other.missing);
         self.unread.append(&mut other.unread);
         self.unknown.append(&mut other.unknown);
+        self.unusable.append(&mut other.unusable);
     }
 
     /// Add mise's own skills, each unless something already has its name:
@@ -1576,19 +1580,45 @@ fn obstacle_after(path: &Path, links: u8) -> Option<Obstacle> {
     None
 }
 
-/// The link in `dir` that an earlier sync made for a skill of an npm package that
-/// `missing` says cannot be linked now. A sync leaves it, so agents go on using
-/// the skill without the changes its entry asks for, until one prunes. `None`
-/// where a prune keeps it too.
-pub fn left_link(dir: &Path, missing: &MissingSkill, unknown: &[UnknownSkills]) -> Option<PathBuf> {
-    if !missing.from_config || !missing.tool.starts_with("node_modules:") {
-        return None;
-    }
-    let link = dir.join(&missing.name);
-    let state = read_sync_state(dir).ok()?;
-    let target = state.links.get(&missing.name)?;
-    let kept = unknown.iter().any(|at| at.may_hold(&missing.name, target));
-    (!kept && file::is_symlink_or_junction(&link) && points_at(&link, target)).then_some(link)
+/// The links in `dir` that an earlier sync made for skills of `unusable`, which
+/// cannot be linked now. A sync leaves them, so agents go on using the skills as
+/// they were, until one prunes: those a prune would keep, as they are of `found`,
+/// `unknown` or `unread`, are not among these.
+pub fn left_links(
+    dir: &Path,
+    unusable: &[UnknownSkills],
+    found: &[Skill],
+    unknown: &[UnknownSkills],
+    unread: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(state) = read_sync_state(dir) else {
+        return vec![];
+    };
+    let is_unusable = |name: &str, target: &str| {
+        unusable.iter().any(|at| match &at.name {
+            // whatever the entry named before
+            Some(own) => own == name,
+            None => at.may_hold(name, target),
+        })
+    };
+    state
+        .links
+        .iter()
+        .filter(|(name, target)| {
+            is_unusable(name, target)
+                && !found.iter().any(|skill| skill.name == **name)
+                && !unknown.iter().any(|at| at.may_hold(name, target))
+        })
+        .map(|(name, target)| (dir.join(name), target))
+        .filter(|(link, target)| {
+            // one that leads nowhere is of no use to an agent
+            link.exists()
+                && file::is_symlink_or_junction(link)
+                && points_at(link, target)
+                && (unread.is_empty() || !leads_into(link, unread))
+        })
+        .map(|(link, _)| link)
+        .collect()
 }
 
 /// Whether the state beside `link` records it as one mise made. A state that
@@ -1626,6 +1656,56 @@ mod tests {
         prune: bool,
     ) -> Result<SyncReport> {
         super::sync_skills(dir, skills, unknown, &[], roots, prune, sync_start())
+    }
+
+    #[test]
+    fn a_left_link_is_one_that_a_prune_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("node_modules/kit/skills");
+        let target = dir.path().join("target");
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            tool: "node_modules:kit".into(),
+            version: "1".into(),
+            path: skills.join(name),
+            local: true,
+            dirs: vec![],
+            excluded: vec![],
+        };
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+        }
+        sync_skills(&target, &[skill("a"), skill("b")], &[], false).unwrap();
+        let entry = |path: PathBuf, name: Option<&str>| UnknownSkills {
+            path,
+            copied: false,
+            name: name.map(String::from),
+            dirs: vec![],
+            outranked: Default::default(),
+        };
+        let one = [entry(skills.join("a"), Some("a"))];
+        let group = [entry(skills.clone(), None)];
+        let both = [target.join("a"), target.join("b")];
+
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), both[..1]);
+        // each skill of a group has a link of its own name
+        assert_eq!(left_links(&target, &group, &[], &[], &[]), both);
+        // another entry or a tool has the name now
+        assert_eq!(
+            left_links(&target, &group, &[skill("a")], &[], &[]),
+            both[1..]
+        );
+        // a prune keeps what may still be there
+        let none: [PathBuf; 0] = [];
+        assert_eq!(left_links(&target, &group, &[], &group, &[]), none);
+        let unread = [dir.path().join("node_modules")];
+        assert_eq!(left_links(&target, &group, &[], &[], &unread), none);
+        assert_eq!(left_links(&target, &[], &[], &[], &[]), none);
+
+        // a link that somebody changed is not mise's
+        file::remove_all(target.join("a")).unwrap();
+        file::make_symlink(&skills.join("b"), &target.join("a")).unwrap();
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), none);
     }
 
     /// The names mise has a link of in `dir`.
@@ -1785,12 +1865,14 @@ mod tests {
             }],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
     }

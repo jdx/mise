@@ -1342,24 +1342,23 @@ pub(super) fn skills(
                     excluded: vec![],
                 }),
                 Err(problem) => {
-                    if problem.unknown {
-                        let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
-                        if first {
-                            outranked.remove(&declaration.name);
-                        }
-                        let name =
-                            (!declaration.is_package_group()).then(|| declaration.name.clone());
-                        let paths = declaration.package_paths().into_iter();
-                        skills
-                            .unknown
-                            .extend(paths.map(|(path, copied)| UnknownSkills {
-                                path,
-                                copied,
-                                name: name.clone(),
-                                dirs: dirs.clone(),
-                                outranked: outranked.clone(),
-                            }));
+                    let mut outranked: BTreeSet<String> = names.keys().cloned().collect();
+                    if first {
+                        outranked.remove(&declaration.name);
                     }
+                    let name = (!declaration.is_package_group()).then(|| declaration.name.clone());
+                    let of_entry = match problem.unknown {
+                        true => &mut skills.unknown,
+                        false => &mut skills.unusable,
+                    };
+                    let paths = declaration.package_paths().into_iter();
+                    of_entry.extend(paths.map(|(path, copied)| UnknownSkills {
+                        path,
+                        copied,
+                        name: name.clone(),
+                        dirs: dirs.clone(),
+                        outranked: outranked.clone(),
+                    }));
                     skills.missing.push(MissingSkill {
                         name: declaration.name,
                         tool: declaration.decl.source,
