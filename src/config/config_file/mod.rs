@@ -270,6 +270,10 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// The resolved `[env]` that the tool templates of a file given
     /// [`Self::set_template_view`] render with. Only the first call takes effect.
     fn set_template_env(&self, _env: &EnvResults) {}
+    /// `loaded` is this file as read earlier with its includes merged in. A file read to be
+    /// written has none merged, so options that came from an include find their templates
+    /// there. Only the first call takes effect.
+    fn set_loaded_with_includes(&self, _loaded: Arc<dyn ConfigFile>) {}
     fn provenance(&self) -> ConfigProvenance {
         ConfigProvenance::from_path(self.get_path())
     }
@@ -442,8 +446,9 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(self.task_config().includes.clone())
     }
 
-    /// The remote config fragments this file's `include` names.
-    fn remote_includes(&self) -> eyre::Result<Vec<String>> {
+    /// The remote config fragments this file's `include` names. `cwd` is the directory whose
+    /// config this file is loaded for, `None` for the current one.
+    fn remote_includes(&self, _cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
         Ok(vec![])
     }
 

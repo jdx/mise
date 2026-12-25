@@ -132,6 +132,17 @@ assert "mise use --path $PROJ http:hi@2"
 assert "cat $PROJ" "$INSIDE"
 assert_contains "cat $PROJ" 'bin = "included"'
 
+# the path of an include renders as it does in the project: with its directory as
+# cwd, not the one the command runs in
+cat >tools.toml <<'TOML'
+[tools]
+"http:hi" = { version = "1", url = "file:///nonexistent", bin = "wrong" }
+TOML
+echo 'include = ["{{ cwd }}/tools.toml"]' >"$PROJ"
+assert "mise use --path $PROJ http:hi@2"
+assert_contains "cat $PROJ" 'bin = "included"'
+rm tools.toml
+
 # a template of another tool that does not render is not in the way
 cat >"$PROJ" <<TOML
 [tools]

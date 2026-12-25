@@ -318,7 +318,8 @@ impl Use {
             config_file::symlink_check_before_write(cf.get_path())?;
         }
         let mut target_view = None;
-        if let Some(target) = self.unloaded_target(&config, &cf).await? {
+        let unloaded_target = self.unloaded_target(&config, &cf).await?;
+        if let Some(target) = &unloaded_target {
             target_view = self.target_view(&config, target.as_ref()).await?;
             if let Some(view) = &target_view {
                 render_as_seen_from(target.as_ref(), view).await?;
@@ -432,6 +433,9 @@ impl Use {
             // The templates the file has are written back only if they render as they did above.
             if let Some(view) = &target_view {
                 render_as_seen_from(cf.as_ref(), view).await?;
+            }
+            if let Some(target) = unloaded_target {
+                cf.set_loaded_with_includes(target);
             }
             Some(lock)
         };
@@ -569,7 +573,7 @@ impl Use {
         if added.iter().all(|short| declared.contains(short)) {
             return Ok((!added.is_empty()).then(|| cf.clone()));
         }
-        let target = config::apply_includes(cf.clone()).await?;
+        let target = config::apply_includes(cf.clone(), Some(&cf.config_root())).await?;
         let declared = target.tool_backends();
         Ok(added
             .iter()

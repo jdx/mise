@@ -161,20 +161,25 @@ impl MiseToml {
     /// way here: one that depends on its own file, such as `{{ config_root }}/bin`, means another
     /// path in this file, so its value is written rendered, keeping what it pointed to.
     ///
+    /// This file was read without its includes, so the copy of it that has them merged lends the
+    /// templates of the options they declare.
+    ///
     /// Safe mode loads project config without trust, so there only global and system config
     /// lend their templates. Copied into another file, a project's template would render again
     /// in a later run without safe mode, which trusts that file.
     pub(super) fn templates_for_rewrite(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         let mut templates = self.tool_option_templates(ba);
-        let Some(config) = Config::maybe_get() else {
-            return templates;
-        };
+        let config = Config::maybe_get();
         let safe_mode = Settings::safe_mode();
+        let loaded = config
+            .iter()
+            .flat_map(|config| config.config_files.values())
+            .filter(|cf| match cf.get_path() == self.path {
+                true => !cf.included_paths().is_empty(),
+                false => !safe_mode || is_global_config(cf.get_path()),
+            });
         let mut context = None;
-        for cf in config.config_files.values() {
-            if cf.get_path() == self.path || (safe_mode && !is_global_config(cf.get_path())) {
-                continue;
-            }
+        for cf in self.loaded_with_includes.get().into_iter().chain(loaded) {
             for mut template in cf.tool_option_templates(ba) {
                 let context = context.get_or_insert_with(|| self.tool_template_context());
                 let mut here = template.written.clone();

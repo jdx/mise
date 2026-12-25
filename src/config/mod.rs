@@ -1113,7 +1113,7 @@ impl Config {
             }
             // Other untrusted files only pick versions, so they can be left out.
         }
-        let files = load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
+        let files = load_config_files_for(&trusted, &idiomatic_filenames, Some(root)).await?;
         self.seen_from(root, files, best_effort).await
     }
 
@@ -1572,7 +1572,7 @@ async fn load_all_config_files(
     for (_, paths) in groups {
         let mut root_configs = ConfigMap::new();
         for f in paths {
-            let cf = match parse_config_file(f, idiomatic_filenames).await {
+            let cf = match parse_config_file(f, idiomatic_filenames, None).await {
                 Ok(cfg) => cfg,
                 // Declining the trust prompt records an ignore marker, which
                 // makes the config skipped on every later load. Skip it for
@@ -1631,6 +1631,15 @@ pub async fn load_config_files_from_paths(
     config_paths: &[PathBuf],
     idiomatic_filenames: &BTreeMap<String, Vec<String>>,
 ) -> Result<ConfigMap> {
+    load_config_files_for(config_paths, idiomatic_filenames, None).await
+}
+
+/// [`load_config_files_from_paths`] for the config of `cwd`, `None` for the current directory.
+async fn load_config_files_for(
+    config_paths: &[PathBuf],
+    idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+    cwd: Option<&Path>,
+) -> Result<ConfigMap> {
     backend::load_tools().await?;
     let mut config_map = ConfigMap::default();
 
@@ -1638,7 +1647,7 @@ pub async fn load_config_files_from_paths(
         if f.is_dir() {
             continue;
         }
-        let cf = match parse_config_file(f, idiomatic_filenames).await {
+        let cf = match parse_config_file(f, idiomatic_filenames, cwd).await {
             Ok(cfg) => cfg,
             Err(err) => {
                 return Err(err.wrap_err(format!(
@@ -1656,11 +1665,12 @@ pub async fn load_config_files_from_paths(
 async fn parse_config_file(
     f: &PathBuf,
     idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+    cwd: Option<&Path>,
 ) -> Result<Arc<dyn ConfigFile>> {
     warn_on_dotted_conf_d_file(f);
     let plugins = matching_idiomatic_tools(f, idiomatic_filenames);
     if plugins.is_empty() {
-        remote_include::apply(config_file::parse(f).await?).await
+        remote_include::apply(config_file::parse(f).await?, cwd).await
     } else {
         trace!("idiomatic version file: {}", display_path(f));
         // `config_file::parse` does this for every other kind of config file.
