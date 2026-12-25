@@ -114279,6 +114279,21 @@ packages:
           - linux
           - darwin
   - type: github_release
+    repo_owner: whereisdw
+    repo_name: ward
+    description: See what your AI coding agents (Claude Code, Codex) already did on your Mac — secret files, leaked keys, rm -rf, network calls. Read-only, single Rust binary
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: ward-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - darwin/arm64
+  - type: github_release
     repo_owner: whisper-sec
     repo_name: whisper-cli
     description: Official CLI to give your agent a real, routable Whisper IPv6 identity
