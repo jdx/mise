@@ -3969,7 +3969,7 @@ fn computed_content(config: &Config, req: &FileRequest, secrets: &SecretValues) 
 /// and errors go straight to the terminal.
 fn read_fnox_file(req: &FileRequest) -> Result<String> {
     let context = || format!("[dotfiles].\"{}\"", req.target_raw);
-    let Some(mut fnox) = crate::tool_path::command("fnox", &mise_util::env::PATH) else {
+    let Some(mut fnox) = crate::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox {FNOX_FILES_MIN_VERSION} or newer on PATH; install it with `mise use -g fnox`",
             context()
