@@ -109,8 +109,8 @@ for late in .from-source .copied .private .added; do
 done
 rm ~/.config/mise/conf.d/added.toml
 
-# --prune-dotfiles removes what a config written after the tools releases, and
-# defaults still fill in what a later merge of the same file makes room for
+# --prune-dotfiles runs after a config that is written after the tools, and the
+# edits of one file stay together
 mkdir -p extra ~/other-source ~/other-late
 echo hello >extra/.greeting
 echo 'a = 1' >~/merged.toml

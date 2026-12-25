@@ -469,6 +469,8 @@ struct AppliedDotfiles {
     config: Arc<Config>,
     /// the files a dry run simulates it from
     dry_run_config_files: Option<config::ConfigMap>,
+    /// the secrets read for a configuration that the step wrote
+    secrets: Option<system::secrets::SecretValues>,
 }
 
 impl Bootstrap {
@@ -1240,6 +1242,7 @@ impl Bootstrap {
                 .await?;
         }
 
+        let mut dotfile_secrets = None;
         if skip.contains(&BootstrapPart::Dotfiles) {
             debug!("bootstrap: dotfiles skipped");
             if !self.dry_run {
@@ -1283,6 +1286,7 @@ impl Bootstrap {
                 return Ok(declined());
             };
             config = applied.config;
+            dotfile_secrets = applied.secrets;
             hooks = system::hooks_from_config(&config);
             dry_run_config_files = applied.dry_run_config_files;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
@@ -1521,8 +1525,11 @@ impl Bootstrap {
                     }
                 } else {
                     system::secrets::redact_forwarded(&config, &self.forwarded_env);
-                    let secrets = system::secrets::resolve(&config, self.prompt_secrets)?
+                    let mut secrets = system::secrets::resolve(&config, self.prompt_secrets)?
                         .reusing(&secrets)?;
+                    if let Some(earlier) = &dotfile_secrets {
+                        secrets = secrets.reusing(earlier)?;
+                    }
                     if !self.dry_run {
                         system::files::preflight_templates(&config, &files, &secrets)?;
                     }
@@ -1686,7 +1693,7 @@ impl Bootstrap {
     ) -> Result<Option<AppliedDotfiles>> {
         // what the step before the tools has applied: a config that this
         // step writes can add entries which that one did not know
-        let before = match step {
+        let (before, before_edits) = match step {
             DotfilesStep::BeforeTools => Default::default(),
             DotfilesStep::AfterTools => {
                 let split = system::files::split_by_tools(
@@ -1697,15 +1704,14 @@ impl Bootstrap {
                 if self.dry_run {
                     split.early
                 } else {
-                    split.applied_early()
+                    (split.applied_early(), vec![])
                 }
             }
         };
         let known = before
-            .0
             .iter()
             .map(|req| format!("{req:?}"))
-            .chain(before.1.iter().map(|req| format!("{req:?}")))
+            .chain(before_edits.iter().map(|req| format!("{req:?}")))
             .collect::<HashSet<_>>();
         // edits are loaded before any file is written: this also refuses
         // an edit on a file an absent entry removes
@@ -1762,11 +1768,11 @@ impl Bootstrap {
         } else {
             config_edits.clone()
         };
-        let writes_config = !config_pass_files.is_empty() || !config_edits.is_empty();
-        if writes_config {
+        let mut new_secrets = None;
+        if !config_pass_files.is_empty() || !config_edits.is_empty() {
             let pass = ConfigPass {
                 reload: &reload,
-                earlier: &before.0,
+                earlier: &before,
                 dry_run: self.dry_run,
                 files: system::files::ApplyOpts {
                     dry_run: self.dry_run,
@@ -1825,14 +1831,15 @@ impl Bootstrap {
                     system::files::preflight_templates(apply_config, &files, &secrets)?;
                 }
                 if !write_and_reload_with(&reload, self.dry_run, |written| {
-                    self.apply_dotfiles(apply_config, &files, &edits, &before.0, &secrets, written)
+                    self.apply_dotfiles(apply_config, &files, &edits, &before, &secrets, written)
                 })? {
                     return Ok(None);
                 }
+                new_secrets = Some(secrets);
             }
         } else if (!files.is_empty() || !edits.is_empty())
             && !write_and_reload_with(&reload, self.dry_run, |written| {
-                self.apply_dotfiles(config, &files, &edits, &before.0, secrets, written)
+                self.apply_dotfiles(config, &files, &edits, &before, secrets, written)
             })?
         {
             return Ok(None);
@@ -1856,9 +1863,21 @@ impl Bootstrap {
         // after the reload, so a configuration entry that deselects a group
         // releases that group's files in this run
         // (declining its prompt skips the prune, as in `mise dot apply`)
-        // The step after the tools has something new to release only when it
-        // writes configuration itself.
-        if self.prune_dotfiles && (step == DotfilesStep::BeforeTools || writes_config) {
+        // Once, in the last step: what waits for the tools can still write
+        // configuration that declares or releases a file. A dry run for an
+        // account cannot tell the step after the tools what this one writes,
+        // so it does not count on that step.
+        let last = step == DotfilesStep::AfterTools
+            || (self.dry_run && system::bootstrap_user::running_as_user())
+            || {
+                let (files, edits) = system::files::split_by_tools(
+                    system::files::files_from_config(&config)?,
+                    system::edits::edits_from_config(&config)?,
+                )
+                .late;
+                files.is_empty() && edits.is_empty()
+            };
+        if self.prune_dotfiles && last {
             write_and_reload_with(&reload, self.dry_run, |written| {
                 info!("bootstrap: pruning dotfiles");
                 prune_orphans(&config, self.dry_run, false, self.yes, written)?;
@@ -1868,6 +1887,7 @@ impl Bootstrap {
         Ok(Some(AppliedDotfiles {
             config,
             dry_run_config_files,
+            secrets: new_secrets,
         }))
     }
 

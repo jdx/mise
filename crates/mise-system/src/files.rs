@@ -5830,6 +5830,20 @@ fn add_created(pending: &mut Vec<(PathBuf, bool)>, requests: &[FileRequest]) {
                 && pending_directory(&req.source, pending);
         pending.push((req.target.clone(), walks));
     }
+    // the requests may be listed before the ones that create their source
+    loop {
+        let found = requests
+            .iter()
+            .filter(|req| matches!(req.mode, FileMode::Copy | FileMode::Symlink))
+            .filter(|req| pending_directory(&req.source, pending))
+            .find_map(|req| {
+                pending
+                    .iter()
+                    .position(|(target, walks)| !walks && *target == req.target)
+            });
+        let Some(index) = found else { break };
+        pending[index].1 = true;
+    }
 }
 
 /// Group `requests` into layers of indices: every request comes after the
@@ -5878,28 +5892,22 @@ pub struct SplitByTools {
 }
 
 impl SplitByTools {
-    /// The entries that the step before the tools has surely applied, asked
-    /// once that step has run. Whether an edit beneath a late directory entry
-    /// or the permissions of what a late entry creates had to wait depends on
-    /// what was on disk then, so those are left out. Applying one of them a
-    /// second time changes nothing.
-    pub fn applied_early(self) -> (Vec<FileRequest>, Vec<crate::edits::EditRequest>) {
-        let (mut files, mut edits) = self.early;
-        let late = self.late.0;
-        files.retain(|req| {
-            req.mode != FileMode::Permissions
-                || !late.iter().any(|late| creates_for_permissions(late, req))
-        });
-        edits.retain(|edit| !late.iter().any(|late| edit.path.starts_with(&late.target)));
-        (files, edits)
+    /// The whole-file entries that the step before the tools has surely
+    /// applied, asked once that step has run. It leaves out permissions-only
+    /// entries: whether one had to wait depends on what was on disk then. So it
+    /// does for edits, which is why none are listed. Applying either a second
+    /// time changes nothing.
+    pub fn applied_early(self) -> Vec<FileRequest> {
+        let mut files = self.early.0;
+        files.retain(|req| req.mode != FileMode::Permissions);
+        files
     }
 }
 
 /// Splits what `mise bootstrap` applies before it installs `[tools]` from what
 /// waits for them: the entries with `requires_tools`, what depends on one of
 /// those, the permissions of what only they create, the edits of a file that
-/// such an entry writes, and the merges that fill in what another merge of the
-/// same file, which waits, leaves out.
+/// such an entry writes, and all edits of a file that has one that waits.
 pub fn split_by_tools(
     files: Vec<FileRequest>,
     edits: Vec<crate::edits::EditRequest>,
@@ -5955,24 +5963,27 @@ pub fn split_by_tools(
             waits[i] = true;
         }
     }
+    let writers = Writers::new(&files);
     let mut edit_waits = edits
         .iter()
         .map(|edit| {
             edit.requires_tools
                 || (0..files.len())
-                    .any(|i| waits[i] && writes_path(i, &edit.path, &files, &mut vec![]))
+                    .any(|i| waits[i] && writers.writes(i, &edit.path, &mut HashSet::new()))
         })
         .collect::<Vec<_>>();
-    // such a merge goes last among the merges of its file
-    let merged_late = edits
+    // the edits of one file depend on each other: defaults are merged last, the
+    // permissions of a merge are set after them all, and an edit may need the
+    // file that another one creates
+    let edited_late = edits
         .iter()
         .zip(&edit_waits)
-        .filter(|(edit, waits)| **waits && edit.op.is_merge())
+        .filter(|(_, waits)| **waits)
         .map(|(edit, _)| edit.path.clone())
         .collect::<Vec<_>>();
     for (edit, waits) in edits.iter().zip(&mut edit_waits) {
-        *waits |= edit.op.fills_missing_only()
-            && merged_late
+        *waits = *waits
+            || edited_late
                 .iter()
                 .any(|path| crate::edits::same_target(path, &edit.path));
     }
@@ -5995,32 +6006,80 @@ pub fn split_by_tools(
     }
 }
 
-/// Whether applying `files[index]` writes `path`. A source that is not there
-/// yet, as an earlier entry may create it, counts as a directory that holds it,
-/// and so does one that another entry adds the file to. `seen` holds the
-/// entries already followed.
-fn writes_path(index: usize, path: &Path, files: &[FileRequest], seen: &mut Vec<usize>) -> bool {
-    let req = &files[index];
-    if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
-        return false;
+/// Tells which entries write a path, however it is spelled.
+struct Writers<'a> {
+    files: &'a [FileRequest],
+    /// what each directory entry deploys, or `None` for one whose source is
+    /// not there yet
+    walks: Vec<std::cell::OnceCell<Option<Vec<PathBuf>>>>,
+}
+
+impl<'a> Writers<'a> {
+    fn new(files: &'a [FileRequest]) -> Self {
+        Self {
+            files,
+            walks: files.iter().map(|_| Default::default()).collect(),
+        }
     }
-    let Ok(rel) = path.strip_prefix(&req.target) else {
-        return false;
+
+    /// Whether applying entry `index` writes `path`. A source that is not there
+    /// yet, as an earlier entry may create it, counts as a directory that holds
+    /// it, and so does one that another entry adds the file to. `seen` holds
+    /// what was already asked.
+    fn writes(&self, index: usize, path: &Path, seen: &mut HashSet<(usize, PathBuf)>) -> bool {
+        let req = &self.files[index];
+        if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
+            return false;
+        }
+        if crate::edits::same_target(path, &req.target) {
+            return true;
+        }
+        let rel = beneath(path, &req.target);
+        if !walks_source_dir(req) {
+            return rel.is_some();
+        }
+        let walk = self.walks[index].get_or_init(|| {
+            let files = walk_source_files(req).ok()?;
+            Some(files.into_iter().map(|(_, target)| target).collect())
+        });
+        let Some(targets) = walk else {
+            return rel.is_some();
+        };
+        if targets.iter().any(|target| {
+            target.file_name() == path.file_name() && crate::edits::same_target(path, target)
+        }) {
+            return true;
+        }
+        let Some(rel) = rel else {
+            return false;
+        };
+        let rel = crate::dotfile_groups::source_rel_for(&req.source, &rel, req.dot_prefix);
+        let source = lexical_normalize(&req.source.join(rel));
+        (0..self.files.len()).any(|other| {
+            self.files[other].mode != FileMode::Absent
+                && seen.insert((other, source.clone()))
+                && self.writes(other, &source, seen)
+        })
+    }
+}
+
+/// `path` relative to `dir`, when it lies beneath it as written or once the
+/// links in both are followed.
+fn beneath(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let resolved = |path: &Path| {
+        let (existing, tail) = crate::edits::split_existing(path);
+        let mut resolved = existing.canonicalize().unwrap_or(existing);
+        resolved.extend(tail);
+        resolved
     };
-    if path == req.target || !walks_source_dir(req) {
-        return true;
-    }
-    if walk_source_files(req).map_or(true, |files| files.iter().any(|(_, target)| target == path)) {
-        return true;
-    }
-    seen.push(index);
-    let rel = crate::dotfile_groups::source_rel_for(&req.source, rel, req.dot_prefix);
-    let source = lexical_normalize(&req.source.join(rel));
-    (0..files.len()).any(|other| {
-        !seen.contains(&other)
-            && files[other].mode != FileMode::Absent
-            && writes_path(other, &source, files, seen)
-    })
+    path.strip_prefix(dir)
+        .map(Path::to_path_buf)
+        .or_else(|_| {
+            resolved(path)
+                .strip_prefix(resolved(dir))
+                .map(Path::to_path_buf)
+        })
+        .ok()
 }
 
 /// Whether a permissions-only entry leaves its owner able to write.
@@ -10281,25 +10340,72 @@ variants = [{{ {field} = "linux" }}]"#
             ..link_req(&source, &other.join("b"), FileMode::Copy)
         });
         assert!(waits(&files));
-        // the step after the tools cannot tell what was there before it
-        let after = |requires_tools: bool| {
-            files[0].requires_tools = requires_tools;
-            split_by_tools(files.clone(), vec![edit("/h/c"), edit("/other")])
-                .applied_early()
-                .1
-                .into_iter()
-                .map(|edit| edit.path_raw)
-                .collect::<Vec<_>>()
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_wait_for_a_late_entry_that_names_their_file_another_way() -> Result<()> {
+        use crate::edits::{EditOp, EditRequest, LinePosition};
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(home.join("real"))?;
+        std::fs::create_dir_all(source.join("link"))?;
+        std::fs::write(source.join("link/conf"), "")?;
+        std::os::unix::fs::symlink(home.join("real"), home.join("link"))?;
+        let waits = |target: &Path, path: &str, mode: FileMode| {
+            let edit = EditRequest {
+                path_raw: path.into(),
+                path: home.join(path),
+                id: "x".into(),
+                op: EditOp::Line {
+                    line: "x".into(),
+                    position: LinePosition::Append,
+                },
+                base: PathBuf::from("/"),
+                config_path: PathBuf::from("/mise.toml"),
+                origin: absent_req(Path::new("/h")).origin,
+                group: None,
+                requires_tools: false,
+            };
+            let late = FileRequest {
+                requires_tools: true,
+                ..link_req(&source, target, mode)
+            };
+            !split_by_tools(vec![late], vec![edit]).late.1.is_empty()
         };
-        assert_eq!(
-            [true, false].map(after),
-            [vec!["/other"], vec!["/h/c", "/other"]]
-        );
+        let file = home.join("link/conf");
+        assert!(waits(&file, "real/conf", FileMode::Content));
+        assert!(!waits(&file, "real/other", FileMode::Content));
+        assert!(waits(&home, "real/conf", FileMode::Copy));
+        assert!(!waits(&home, "real/other", FileMode::Copy));
         Ok(())
     }
 
     #[test]
-    fn a_merge_of_defaults_waits_for_a_late_merge_of_the_same_file() {
+    fn a_dry_run_finds_directories_that_are_listed_before_their_source() {
+        let copy = |source: &str, target: &str| {
+            link_req(Path::new(source), Path::new(target), FileMode::Copy)
+        };
+        let mut pending = vec![];
+        add_created(
+            &mut pending,
+            &[
+                copy("/none/b", "/none/c"),
+                copy("/none/a", "/none/b"),
+                FileRequest {
+                    mode: FileMode::Content,
+                    ..copy("/none", "/none/a/file")
+                },
+            ],
+        );
+        let walks = pending.iter().map(|(_, walks)| *walks).collect::<Vec<_>>();
+        assert_eq!(walks, [true, true, false]);
+    }
+
+    #[test]
+    fn edits_of_one_file_wait_together() {
         use crate::edits::{BlockSource, EditOp, EditRequest};
         let merge = |id: &str, path: &str, missing_only: bool, requires_tools: bool| EditRequest {
             path_raw: path.into(),
@@ -10328,8 +10434,8 @@ variants = [{{ {field} = "linux" }}]"#
             ],
         );
         let ids = |edits: &[EditRequest]| edits.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(&split.early.1), ["early", "elsewhere"]);
-        assert_eq!(ids(&split.late.1), ["defaults", "late"]);
+        assert_eq!(ids(&split.early.1), ["elsewhere"]);
+        assert_eq!(ids(&split.late.1), ["defaults", "early", "late"]);
     }
 
     fn validate_incoming_body(body: &str) -> Result<()> {

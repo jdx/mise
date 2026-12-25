@@ -545,12 +545,12 @@ requires_tools = true
 `mise bootstrap` then applies the entry after the tools and the `post-tools`
 hook. A group's key covers its tree and all of its entries, and a block, line,
 or merge edit accepts the key too. Whatever depends on a waiting entry waits
-with it, and so does an edit of a file that such an entry writes. A
-`merge = "missing"` edit also waits when another merge of the same file does. A
-mise configuration that a waiting entry writes applies in the same run, and
-`--prune-dotfiles` then removes what it releases. With `--skip tools`, these
-entries still apply. `mise dot apply` installs no tools and treats the entry
-like any other. `mode = "track"` entries do not take `requires_tools`.
+with it, and so does an edit of a file that such an entry writes. When one edit
+of a file waits, the other edits of that file wait too. A mise configuration
+that a waiting entry writes applies in the same run, and `--prune-dotfiles` runs
+after it. With `--skip tools`, these entries still apply. `mise dot apply`
+installs no tools and treats the entry like any other. `mode = "track"` entries
+do not take `requires_tools`.
 
 `mise dot status` reads each entry as it is on disk, so before the first apply it
 reports a template that reads a file which does not exist yet.

@@ -150,7 +150,7 @@ impl EditOp {
     }
 
     /// a merge that only fills in keys the target lacks
-    pub(crate) fn fills_missing_only(&self) -> bool {
+    fn fills_missing_only(&self) -> bool {
         matches!(
             self,
             Self::Merge {
@@ -158,10 +158,6 @@ impl EditOp {
                 ..
             }
         )
-    }
-
-    pub(crate) fn is_merge(&self) -> bool {
-        matches!(self, Self::Merge { .. })
     }
 
     /// whether rendering the edit's content runs the template engine
@@ -1316,7 +1312,7 @@ fn same_identity(a: &Path, b: &Path) -> Option<bool> {
 
 /// The nearest existing ancestor of `path` (or `path` itself) and the
 /// components below it.
-fn split_existing(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+pub(crate) fn split_existing(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
     let mut existing = path;
     let mut tail = vec![];
     while !existing.exists() {
