@@ -97,6 +97,17 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
     Ok(())
 }
 
+/// Make the next replay restore the build from its receipt and store. Until
+/// then, it reuses the output in the Nix root, checked by its pinned digest.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn forget_retained_build(data: &Path) -> Result<()> {
+    let pins = data.join("nix-local-pins").read_dir()?;
+    let pins = pins.collect::<io::Result<Vec<_>>>()?;
+    let retained = |pin: &&fs::DirEntry| pin.path().extension().is_some_and(|ext| ext == "build");
+    let pin = pins.iter().find(retained).expect("no retained build");
+    Ok(fs::remove_file(pin.path())?)
+}
+
 // The relocated store path must fit the placeholder in the synthetic
 // binary. A deep TMPDIR is fine for the project and receipts.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
