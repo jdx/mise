@@ -64,17 +64,26 @@ fn config_entries(_: &mut SchemaGenerator) -> Schema {
 
 /// `bare = true` makes a repository with no working tree, so `ref` and `submodules` cannot go
 /// with it; mise rejects the entry.
+// Each branch says it is open: tombi's strict mode reads a branch as a table of its own and
+// reports every key the branch does not name.
 fn bare_has_no_checkout(schema: &mut Schema) {
     schema.insert(
         "if".into(),
-        serde_json::json!({"properties": {"bare": {"const": true}}, "required": ["bare"]}),
+        serde_json::json!({
+            "properties": {"bare": {"const": true}},
+            "required": ["bare"],
+            "additionalProperties": true
+        }),
     );
     schema.insert(
         "then".into(),
-        serde_json::json!({"not": {"anyOf": [
-            {"required": ["ref"]},
-            {"properties": {"submodules": {"const": true}}, "required": ["submodules"]}
-        ]}}),
+        serde_json::json!({
+            "not": {"anyOf": [
+                {"required": ["ref"]},
+                {"properties": {"submodules": {"const": true}}, "required": ["submodules"]}
+            ]},
+            "additionalProperties": true
+        }),
     );
 }
 
