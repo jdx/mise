@@ -67,6 +67,64 @@ assert_succeed "mise dot apply --yes"
 assert_contains "cat ~/.npmrc" "stored for"
 assert "cat ~/.early" "early"
 
+# in one run, a late entry can read what an early one creates, also in a dry
+# run; what belongs to a late entry waits with it; and a mise config that a late
+# entry writes applies
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-dotfiles]
+run = "ls -A ~ >after-early"
+
+[dotfiles]
+"~/.source" = { content = "from early\n" }
+"~/.from-source" = { source = "~/.source", mode = "copy", requires_tools = true }
+"~/tree-source/file" = { content = "file\n" }
+"~/.tree" = { source = "~/tree-source", mode = "copy", requires_tools = true }
+"~/.tree/file/extra" = { line = "extra=1" }
+"~/.private" = { permissions = "0700" }
+"~/.private/key" = { content = "key\n", requires_tools = true }
+"~/.config/mise/conf.d/added.toml" = { content = """
+[dotfiles]
+"~/.added" = { content = "added\\n" }
+"~/.added-late" = { content = "added late\\n", requires_tools = true }
+""", requires_tools = true }
+TOML
+mise bootstrap --only dotfiles --dry-run >dry-run 2>&1
+for target in .from-source .tree .private .added .added-late; do
+  assert_contains "cat dry-run" "$target"
+done
+assert_fail "test -e ~/.source"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.from-source" "from early"
+assert "cat ~/.tree/file" "file
+extra=1"
+assert "ls -ld ~/.private | cut -c1-10" "drwx------"
+assert "cat ~/.added" "added"
+assert "cat ~/.added-late" "added late"
+assert_contains "cat after-early" ".source"
+for late in .from-source .tree .private .added; do
+  assert_not_contains "cat after-early" "$late"
+done
+rm ~/.config/mise/conf.d/added.toml
+
+# another config root that repeats an entry to turn it off need not repeat
+# requires_tools
+mkdir -p other
+cat >mise.toml <<'TOML'
+[bootstrap]
+config_roots = ["other"]
+
+[dotfiles]
+"~/.disabled" = { content = "x", requires_tools = true }
+"~/.enabled" = { content = "x", requires_tools = true }
+TOML
+cat >other/mise.toml <<'TOML'
+[dotfiles]
+"~/.disabled" = { content = "x", enabled = false }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.enabled" "x"
+assert_fail "test -e ~/.disabled"
+
 # a tracked file is never written, so it has nothing to wait for
 rm mise.toml
 mkdir -p ~/.config/mise

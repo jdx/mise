@@ -135,6 +135,7 @@ impl DotfilesApply {
         let secrets = system::secrets::resolve(config, self.prompt_secrets)?;
         let pass = ConfigPass {
             reload,
+            earlier: &[],
             dry_run: self.dry_run,
             files: self.file_opts(),
             edits: self.edit_opts(),
@@ -304,6 +305,8 @@ pub(crate) fn prune_orphans(
 /// What [`apply_config_entries`] needs besides the requests.
 pub(crate) struct ConfigPass<'a> {
     pub(crate) reload: &'a IndexMap<String, String>,
+    /// what an earlier step of the run applied (see `files::apply_layers`)
+    pub(crate) earlier: &'a [system::files::FileRequest],
     pub(crate) dry_run: bool,
     pub(crate) files: system::files::ApplyOpts,
     pub(crate) edits: system::edits::ApplyOpts,
@@ -335,6 +338,7 @@ pub(crate) fn apply_config_entries(
             let applied = system::files::apply_layers(
                 config,
                 files,
+                pass.earlier,
                 &pass.files,
                 pass.secrets,
                 written,

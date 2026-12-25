@@ -544,7 +544,8 @@ requires_tools = true
 `mise bootstrap` then applies the entry after the tools and the `post-tools`
 hook. A group's key covers its tree and all of its entries, and a block, line,
 or merge edit accepts the key too. Whatever depends on a waiting entry waits
-with it, and so does an edit of a file that such an entry writes. With
+with it, and so does an edit of a file that such an entry writes. A mise
+configuration that a waiting entry writes applies in the same run. With
 `--skip tools`, these entries still apply. `mise dot apply` installs no tools
 and treats the entry like any other. `mode = "track"` entries do not take
 `requires_tools`.

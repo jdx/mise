@@ -270,8 +270,10 @@ pub fn edits_from_config(config: &Config) -> Result<Vec<EditRequest>> {
             })
         {
             let key = format!("{}\u{0}{}", request.path.display(), request.id);
-            if let Some(existing) = composed.get(&key) {
+            if let Some(existing) = composed.get_mut(&key) {
                 if edit_requests_match(config, existing, &request) {
+                    // either declaration can say that the edit needs the tools
+                    existing.requires_tools |= request.requires_tools;
                     continue;
                 }
                 bail!(

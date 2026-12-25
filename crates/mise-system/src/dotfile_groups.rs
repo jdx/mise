@@ -569,7 +569,7 @@ fn expand_group(
             main_checkout: None,
             group: Some(name.to_string()),
             depends: (!group.depends.is_empty()).then(|| group.depends.clone()),
-            requires_tools: Some(group.requires_tools),
+            requires_tools: group.requires_tools.then_some(true),
         })),
         base,
         origin,

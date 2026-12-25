@@ -211,6 +211,8 @@ pub struct ExplicitFields {
     pub enabled: bool,
     pub exclude: bool,
     pub include: bool,
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 impl FilePolicy {
@@ -858,6 +860,9 @@ impl FileRequest {
         if explicit.include {
             self.include = later.include;
         }
+        if explicit.requires_tools {
+            self.requires_tools = later.requires_tools;
+        }
         // the later file is the effective declaration
         self.origin = later.origin;
         let mine = self.policy.explicit;
@@ -870,6 +875,7 @@ impl FileRequest {
             enabled: mine.enabled || explicit.enabled,
             exclude: mine.exclude || explicit.exclude,
             include: mine.include || explicit.include,
+            requires_tools: mine.requires_tools || explicit.requires_tools,
         };
     }
 }
@@ -1331,7 +1337,6 @@ fn file_requests_match(config: &Config, first: &FileRequest, second: &FileReques
         // two groups deploying one tree are two declarations, not a repeat
         && first.group == second.group
         && first.depends == second.depends
-        && first.requires_tools == second.requires_tools
         && first.source == second.source
         && first.content == second.content
         && first.mode == second.mode
@@ -2278,6 +2283,7 @@ fn merge_file_entry(
         enabled: enabled.is_some(),
         exclude: exclude.is_some(),
         include: include.is_some(),
+        requires_tools: requires_tools.is_some(),
     };
     let enabled = enabled.unwrap_or(true);
     let variants = variants.unwrap_or_default();
@@ -5720,24 +5726,30 @@ pub fn apply(
     secrets: &SecretValues,
     written: &mut Vec<PathBuf>,
 ) -> Result<bool> {
-    apply_layers(config, requests, opts, secrets, written, |_| true)
+    apply_layers(config, requests, &[], opts, secrets, written, |_| true)
 }
 
 /// [`apply`], showing each planned layer to `before`, which returns whether
 /// to execute it: `false` skips a layer that has nothing to do, and refuses
 /// one that does, which stops the apply. A config without `depends` is one
-/// layer.
+/// layer. `earlier` are the entries a previous step of the same run applied:
+/// a dry run did not write them, so a source they create is not missing.
 pub fn apply_layers(
     config: &Config,
     requests: &[FileRequest],
+    earlier: &[FileRequest],
     opts: &ApplyOpts,
     secrets: &SecretValues,
     written: &mut Vec<PathBuf>,
     mut before: impl FnMut(&ApplyPlan<'_>) -> bool,
 ) -> Result<bool> {
+    // what earlier rounds create, for a dry run that has not written it
+    let mut pending: Vec<(PathBuf, bool)> = vec![];
+    add_created(&mut pending, earlier);
     let layers = dependency_layers(config, requests)?;
     if layers.len() <= 1 {
-        let plan = plan_apply(config, requests, opts, secrets)?;
+        let active = files_from_config(config)?;
+        let plan = plan_apply_after(config, requests, &active, opts, secrets, &pending)?;
         return if before(&plan) {
             execute_apply(config, plan, opts, written)
         } else {
@@ -5753,8 +5765,6 @@ pub fn apply_layers(
         track_walking_targets(config, requests)?;
     }
     let mut worked = false;
-    // what earlier rounds create, for a dry run that has not written it
-    let mut pending: Vec<(PathBuf, bool)> = vec![];
     // a layer is planned only after the ones it depends on are written, so a
     // template or fnox entry reads the files its dependencies created
     for (i, layer) in layers.iter().enumerate() {
@@ -5797,26 +5807,29 @@ pub fn apply_layers(
                 return Err(err);
             }
         }
-        let created = layer_requests
-            .iter()
-            .filter(|req| {
-                !matches!(
-                    req.mode,
-                    FileMode::Absent | FileMode::Permissions | FileMode::Track
-                ) && !req.remove_empty
-            })
-            .map(|req| {
-                // a directory an earlier round creates is not on disk yet in
-                // a dry run, so copying or linking it still deploys a tree
-                let walks = walks_directory(req)
-                    || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
-                        && pending_directory(&req.source, &pending);
-                (req.target.clone(), walks)
-            })
-            .collect::<Vec<_>>();
-        pending.extend(created);
+        add_created(&mut pending, &layer_requests);
     }
     Ok(true)
+}
+
+/// Adds the targets `requests` create to `pending`, each with whether it is a
+/// directory with files beneath it.
+fn add_created(pending: &mut Vec<(PathBuf, bool)>, requests: &[FileRequest]) {
+    for req in requests {
+        if matches!(
+            req.mode,
+            FileMode::Absent | FileMode::Permissions | FileMode::Track
+        ) || req.remove_empty
+        {
+            continue;
+        }
+        // a directory an earlier round creates is not on disk yet in
+        // a dry run, so copying or linking it still deploys a tree
+        let walks = walks_directory(req)
+            || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
+                && pending_directory(&req.source, pending);
+        pending.push((req.target.clone(), walks));
+    }
 }
 
 /// Group `requests` into layers of indices: every request comes after the
@@ -5866,7 +5879,8 @@ pub struct SplitByTools {
 
 /// Splits what `mise bootstrap` applies before it installs `[tools]` from what
 /// waits for them: the entries with `requires_tools`, what depends on one of
-/// those, and the edits of a file that such an entry writes.
+/// those, the permissions of what only they create, and the edits of a file
+/// that such an entry writes.
 pub fn split_by_tools(
     files: Vec<FileRequest>,
     edits: Vec<crate::edits::EditRequest>,
@@ -5875,16 +5889,44 @@ pub fn split_by_tools(
         .iter()
         .map(|req| req.requires_tools)
         .collect::<Vec<_>>();
+    let edges = files
+        .iter()
+        .map(|req| {
+            req.depends
+                .iter()
+                .flat_map(|dep| dependency_matches(dep, &files))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // a permissions-only entry whose target is missing, and who creates it
+    let creators = (0..files.len())
+        .map(|i| {
+            if !waits_for_creators(&files[i]) {
+                return vec![];
+            }
+            (0..files.len())
+                .filter(|&other| {
+                    other != i
+                        && creates_for_permissions(&files[other], &files[i])
+                        && !waits_for(other, i, &edges)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     // until no dependent is added: each round can make another entry wait
     loop {
         let added = (0..files.len())
             .filter(|&i| !waits[i])
             .filter(|&i| {
-                files[i]
-                    .depends
-                    .iter()
-                    .flat_map(|dep| dependency_matches(dep, &files))
-                    .any(|dep| waits[dep])
+                // an early creator is enough for the permissions to be set
+                // early, unless they would lock out the later one
+                let creators = &creators[i];
+                let created_late = if makes_writable(&files[i]) {
+                    !creators.is_empty() && creators.iter().all(|&other| waits[other])
+                } else {
+                    creators.iter().any(|&other| waits[other])
+                };
+                created_late || edges[i].iter().any(|&dep| waits[dep])
             })
             .collect::<Vec<_>>();
         if added.is_empty() {
@@ -5901,11 +5943,8 @@ pub fn split_by_tools(
             .map(|(req, _)| req)
             .collect::<Vec<FileRequest>>()
     });
-    let written_late = |edit: &crate::edits::EditRequest| {
-        late.iter().any(|req| {
-            edit.path == req.target || walks_source_dir(req) && edit.path.starts_with(&req.target)
-        })
-    };
+    let written_late =
+        |edit: &crate::edits::EditRequest| late.iter().any(|req| writes_path(req, &edit.path));
     let (late_edits, early_edits) = edits
         .into_iter()
         .partition(|edit| edit.requires_tools || written_late(edit));
@@ -5913,6 +5952,46 @@ pub fn split_by_tools(
         early: (early, early_edits),
         late: (late, late_edits),
     }
+}
+
+/// Whether applying `req` writes `path`. A source that is not there yet, as
+/// an earlier entry may create it, counts as a directory that holds it.
+fn writes_path(req: &FileRequest, path: &Path) -> bool {
+    if matches!(req.mode, FileMode::Permissions | FileMode::Track) || !path.starts_with(&req.target)
+    {
+        return false;
+    }
+    if path == req.target || !walks_source_dir(req) {
+        return true;
+    }
+    walk_source_files(req).map_or(true, |files| files.iter().any(|(_, target)| target == path))
+}
+
+/// Whether a permissions-only entry leaves its owner able to write.
+fn makes_writable(req: &FileRequest) -> bool {
+    req.permissions.is_none_or(|mode| mode & 0o200 != 0)
+}
+
+/// Whether `req` sets permissions on something that other entries have to
+/// write first. A directory that is already there may need its mode fixed
+/// before anything can be written inside it, so it keeps its place, unless
+/// the mode it gets takes the owner's write access away.
+fn waits_for_creators(req: &FileRequest) -> bool {
+    req.mode == FileMode::Permissions
+        && !(makes_writable(req) && std::fs::symlink_metadata(&req.target).is_ok())
+}
+
+/// Whether `other` creates the target of the permissions-only entry `req`, or
+/// what lies beneath it.
+fn creates_for_permissions(other: &FileRequest, req: &FileRequest) -> bool {
+    !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
+        && (other.target.starts_with(&req.target)
+            // only a directory has anything beneath it, also one whose source
+            // an earlier entry has yet to create
+            || matches!(
+                other.mode,
+                FileMode::SymlinkEach | FileMode::Copy | FileMode::Symlink
+            ) && req.target.starts_with(&other.target))
 }
 
 /// [`dependency_layers`] given every entry of the config (`known`), which
@@ -5941,20 +6020,12 @@ fn layering(requests: &[FileRequest], known: &[FileRequest]) -> Result<Vec<Vec<u
     // it, unless one of those waits for it, however indirectly. Its dependents
     // then wait for it in turn.
     for (index, req) in requests.iter().enumerate() {
-        // a directory that is already there may need its mode fixed before
-        // anything can be written inside it, so it keeps its place, unless
-        // the mode it gets takes the owner's write access away
-        let makes_writable = req.permissions.is_none_or(|mode| mode & 0o200 != 0);
-        if req.mode != FileMode::Permissions
-            || makes_writable && std::fs::symlink_metadata(&req.target).is_ok()
-        {
+        if !waits_for_creators(req) {
             continue;
         }
         for (creator, other) in requests.iter().enumerate() {
             if creator != index
-                && !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
-                && (other.target.starts_with(&req.target)
-                    || walks_directory(other) && req.target.starts_with(&other.target))
+                && creates_for_permissions(other, req)
                 && !waits_for(creator, index, &edges)
             {
                 edges[index].push(creator);
@@ -10056,6 +10127,78 @@ variants = [{{ {field} = "linux" }}]"#
         assert_eq!(targets(&split.late.0), ["/h/last", "/h/next", "/h/key"]);
     }
 
+    #[test]
+    fn permissions_wait_for_the_tools_only_when_a_late_entry_creates_the_target() {
+        let permissions = |mode: u32, depends: &[&str]| FileRequest {
+            mode: FileMode::Permissions,
+            permissions: Some(mode),
+            ..dependent("/h/dir", None, depends)
+        };
+        let content = |target: &str, requires_tools: bool, depends: &[&str]| FileRequest {
+            mode: FileMode::Content,
+            requires_tools,
+            ..dependent(target, None, depends)
+        };
+        let is_late = |files: Vec<FileRequest>| {
+            let split = split_by_tools(files, vec![]);
+            split.late.0.iter().any(|req| req.target_raw == "/h/dir")
+        };
+        let late = || content("/h/dir/late", true, &[]);
+        let early = || content("/h/dir/early", false, &[]);
+        assert!(is_late(vec![permissions(0o700, &[]), late()]));
+        assert!(!is_late(vec![permissions(0o700, &[]), early()]));
+        // the early entry creates the directory, which must not stay open
+        // until the tools are installed
+        assert!(!is_late(vec![permissions(0o700, &[]), early(), late()]));
+        // but read-only permissions would stop the late entry
+        assert!(is_late(vec![permissions(0o500, &[]), early(), late()]));
+        // an entry that waits for the permissions cannot hold them up
+        assert!(!is_late(vec![
+            permissions(0o700, &[]),
+            content("/h/dir/late", true, &["/h/dir"]),
+        ]));
+    }
+
+    #[test]
+    fn edits_wait_for_the_late_entry_that_writes_their_file() -> Result<()> {
+        use crate::edits::{EditOp, EditRequest, LinePosition};
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let edit = |path: &str| EditRequest {
+            path_raw: path.into(),
+            path: path.into(),
+            id: "x".into(),
+            op: EditOp::Line {
+                line: "x".into(),
+                position: LinePosition::Append,
+            },
+            base: PathBuf::from("/"),
+            config_path: PathBuf::from("/mise.toml"),
+            origin: absent_req(Path::new("/h")).origin,
+            group: None,
+            requires_tools: false,
+        };
+        let late = || {
+            let tree = FileRequest {
+                requires_tools: true,
+                ..link_req(&source, Path::new("/h"), FileMode::Copy)
+            };
+            let split = split_by_tools(vec![tree], vec![edit("/h/a"), edit("/h/b")]);
+            split
+                .late
+                .1
+                .into_iter()
+                .map(|edit| edit.path_raw)
+                .collect::<Vec<_>>()
+        };
+        // an earlier entry may still create the source, with anything in it
+        assert_eq!(late(), ["/h/a", "/h/b"]);
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join("a"), "")?;
+        assert_eq!(late(), ["/h/a"]);
+        Ok(())
+    }
+
     fn validate_incoming_body(body: &str) -> Result<()> {
         let path = dirs::HOME.join(".config/mise/config.toml");
         let mut configs = ConfigMap::new();
@@ -10611,6 +10754,16 @@ source = "oldrc""#,
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec![], false));
         assert_eq!(first.exclude[0].as_str(), "sessions");
+
+        // a repeat that leaves `requires_tools` out keeps it
+        let mut first = request(vec![], false);
+        first.requires_tools = true;
+        first.override_from(request(vec![], false));
+        assert!(first.requires_tools);
+        let mut later = request(vec![], false);
+        later.policy.explicit.requires_tools = true;
+        first.override_from(later);
+        assert!(!first.requires_tools);
     }
 
     #[test]

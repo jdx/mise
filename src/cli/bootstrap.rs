@@ -455,6 +455,22 @@ fn checked(config: Arc<Config>) -> Result<Arc<Config>> {
     Ok(config)
 }
 
+/// Which `[dotfiles]` entries a dotfiles step applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotfilesStep {
+    /// all but the ones that wait for `[tools]`
+    BeforeTools,
+    /// the ones with `requires_tools`, and what waits with them
+    AfterTools,
+}
+
+/// The configuration after a dotfiles step.
+struct AppliedDotfiles {
+    config: Arc<Config>,
+    /// the files a dry run simulates it from
+    dry_run_config_files: Option<config::ConfigMap>,
+}
+
 impl Bootstrap {
     /// `mise bootstrap dotfiles watch`, the watcher under its other name.
     ///
@@ -790,7 +806,11 @@ impl Bootstrap {
         } else {
             Some(system::host_settings::from_config(&config)?).filter(|host| !host.is_empty())
         };
-        if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
+        // an account's part after the tools checks only its own entries, there
+        if !self.dry_run
+            && !skip.contains(&BootstrapPart::Dotfiles)
+            && !(in_user_part && as_user::after_tools())
+        {
             // what waits for the tools is checked once they are installed
             let (files, _) =
                 system::files::split_by_tools(system::files::files_from_config(&config)?, vec![])
@@ -938,6 +958,7 @@ impl Bootstrap {
         let mut host_check_error = None;
         let mut notified_services = system::services::ServiceNotifications::default();
         let mut dry_run_config_files = None;
+        let mut simulated_bodies = DryRunTexts::default();
         let mut post_packages_ran = false;
 
         // first of the changes, after every check above, so the rest of the run, its logs, and the
@@ -1251,156 +1272,19 @@ impl Bootstrap {
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles)
                 .await?;
-            // edits are loaded before any file is written: this also refuses
-            // an edit on a file an absent entry removes. What waits for the
-            // tools is applied after they are installed
-            let (files, edits) = system::files::split_by_tools(
-                system::files::files_from_config(&config)?,
-                system::edits::edits_from_config(&config)?,
-            )
-            .early;
-            if files.is_empty() {
-                debug!("bootstrap: no whole-file [dotfiles] entries configured, skipping");
-            }
-            if edits.is_empty() {
-                debug!("bootstrap: no edit [dotfiles] entries configured, skipping");
-            }
-            // the same [history.reload] commands `mise dot apply` runs, for
-            // the targets this phase writes. Resolved once, before anything
-            // is written, so neither the apply nor the prune can change
-            // which commands run
-            let reload = system::history::config::reload_commands()?;
-            // mise's own configuration is written first and read again, so a
-            // rule it adds applies in this run instead of the next one, as in
-            // `mise dot apply`. A dry run previews that write, then plans the
-            // rest against the sources it would write.
-            // the config a dry run simulates after the first pass; the second
-            // pass is simulated on top of it, in the order a real run writes
-            let mut dry_run_base = None;
-            let mut simulated_bodies = DryRunTexts::default();
-            let mut files = files;
-            let mut edits = edits;
-            let config_pass_files = system::files::with_dependencies(&files, |req| {
-                is_config_target(&config, &req.target)
-            });
-            let config_edits = edits
-                .iter()
-                .filter(|req| is_config_target(&config, &req.path))
-                .cloned()
-                .collect::<Vec<_>>();
-            // a dry run reads the live file to check an edit, which the copy
-            // about to replace it may have changed; the edits the new config
-            // keeps are previewed against the simulated one instead
-            let config_pass_edits = if self.dry_run {
-                vec![]
-            } else {
-                config_edits.clone()
-            };
-            if !config_pass_files.is_empty() || !config_edits.is_empty() {
-                let pass = ConfigPass {
-                    reload: &reload,
-                    dry_run: self.dry_run,
-                    files: system::files::ApplyOpts {
-                        dry_run: self.dry_run,
-                        verbose: false,
-                        force: self.force_dotfiles,
-                        force_hint: "use --force-dotfiles or run `mise dot apply --force`",
-                        yes: self.yes,
-                    },
-                    edits: system::edits::ApplyOpts {
-                        part: "dotfiles",
-                        dry_run: self.dry_run,
-                        verbose: false,
-                        yes: self.yes,
-                    },
-                    secrets: &secrets,
-                };
-                let Some(done) =
-                    apply_config_entries(&config, &config_pass_files, &config_pass_edits, &pass)?
-                else {
-                    return Ok(declined());
-                };
-                let apply_config = if self.dry_run {
-                    let simulated =
-                        simulate_dotfiles_dry_run(&config, &files, &edits, &mut simulated_bodies)?;
-                    let simulated =
-                        checked(config.with_bootstrap_dry_run_config_files(simulated)?)?;
-                    dry_run_base = Some(simulated.clone());
-                    simulated
-                } else {
-                    checked(Config::reset().await?)?
-                };
-                (files, edits) = system::files::split_by_tools(
-                    system::files::files_from_config(&apply_config)?,
-                    system::edits::edits_from_config(&apply_config)?,
-                )
-                .early;
-                // a file the first pass wrote is not written again: a config
-                // edit that pass made would otherwise be copied back over.
-                // A dry run wrote nothing, so a planned file that a remaining
-                // entry depends on stays in the plan
-                if self.dry_run {
-                    let pending = files
-                        .iter()
-                        .map(|req| format!("{req:?}"))
-                        .filter(|req| !done.contains(req))
-                        .collect::<HashSet<_>>();
-                    files = system::files::with_dependencies(&files, |req| {
-                        pending.contains(&format!("{req:?}"))
-                    });
-                } else {
-                    files.retain(|req| !done.contains(&format!("{req:?}")));
-                }
-                if !files.is_empty() || !edits.is_empty() {
-                    let apply_config = &apply_config;
-                    // the new config may declare secrets and templates that the
-                    // first one did not
-                    system::secrets::redact_forwarded(apply_config, &self.forwarded_env);
-                    let secrets = system::secrets::resolve(apply_config, self.prompt_secrets)?;
-                    if !self.dry_run {
-                        system::files::preflight_templates(apply_config, &files, &secrets)?;
-                    }
-                    if !write_and_reload_with(&reload, self.dry_run, |written| {
-                        self.apply_dotfiles(apply_config, &files, &edits, &secrets, written)
-                    })? {
-                        return Ok(declined());
-                    }
-                }
-            } else if (!files.is_empty() || !edits.is_empty())
-                && !write_and_reload_with(&reload, self.dry_run, |written| {
-                    self.apply_dotfiles(&config, &files, &edits, &secrets, written)
-                })?
-            {
+            let Some(applied) = Box::pin(self.dotfiles_step(
+                &config,
+                &secrets,
+                &mut simulated_bodies,
+                DotfilesStep::BeforeTools,
+            ))
+            .await?
+            else {
                 return Ok(declined());
-            }
-            if self.dry_run {
-                // on top of the first pass's simulation, so what it would write
-                // counts even when the new config no longer lists it, and an
-                // edit it applied is not replayed over a later copy
-                let config_files = simulate_dotfiles_dry_run(
-                    dry_run_base.as_ref().unwrap_or(&config),
-                    &files,
-                    &edits,
-                    &mut simulated_bodies,
-                )?;
-                config =
-                    checked(config.with_bootstrap_dry_run_config_files(config_files.clone())?)?;
-                hooks = system::hooks_from_config(&config);
-                dry_run_config_files = Some(config_files);
-            } else {
-                config = checked(Config::reset().await?)?;
-                hooks = system::hooks_from_config(&config);
-            }
-            // after the reload, so a configuration entry that deselects a group
-            // releases that group's files in this run
-            // (declining its prompt skips the prune, as in `mise dot apply`)
-            if self.prune_dotfiles {
-                write_and_reload_with(&reload, self.dry_run, |written| {
-                    info!("bootstrap: pruning dotfiles");
-                    prune_orphans(&config, self.dry_run, false, self.yes, written)?;
-                    Ok(true)
-                })?;
-            }
+            };
+            config = applied.config;
+            hooks = system::hooks_from_config(&config);
+            dry_run_config_files = applied.dry_run_config_files;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
                 .await?;
         }
@@ -1633,24 +1517,29 @@ impl Bootstrap {
                         ..part_flags
                     };
                     as_user::run_part(user, BootstrapPart::Dotfiles, flags)?;
+                    if !self.dry_run {
+                        config = checked(Config::reset().await?)?;
+                    }
                 } else {
-                    let reload = system::history::config::reload_commands()?;
                     system::secrets::redact_forwarded(&config, &self.forwarded_env);
                     let secrets = system::secrets::resolve(&config, self.prompt_secrets)?
                         .reusing(&secrets)?;
                     if !self.dry_run {
                         system::files::preflight_templates(&config, &files, &secrets)?;
                     }
-                    if !write_and_reload_with(&reload, self.dry_run, |written| {
-                        self.apply_dotfiles(&config, &files, &edits, &secrets, written)
-                    })? {
+                    let Some(applied) = Box::pin(self.dotfiles_step(
+                        &config,
+                        &secrets,
+                        &mut simulated_bodies,
+                        DotfilesStep::AfterTools,
+                    ))
+                    .await?
+                    else {
                         return Ok(declined());
-                    }
+                    };
+                    config = applied.config;
                 }
-                if !self.dry_run {
-                    config = checked(Config::reset().await?)?;
-                    hooks = system::hooks_from_config(&config);
-                }
+                hooks = system::hooks_from_config(&config);
             }
         }
 
@@ -1787,11 +1676,198 @@ impl Bootstrap {
     /// The dotfiles phase's whole-file entries, then its edits, appending
     /// each written target to `written`. Returns `false` when a prompt was
     /// declined.
+    /// Applies the `[dotfiles]` entries of one `step`, and those that a mise
+    /// configuration it writes adds. `None` when a prompt was declined.
+    async fn dotfiles_step(
+        &self,
+        config: &Arc<Config>,
+        secrets: &system::secrets::SecretValues,
+        simulated_bodies: &mut DryRunTexts,
+        step: DotfilesStep,
+    ) -> Result<Option<AppliedDotfiles>> {
+        // what the step before the tools has applied: a config that this
+        // step writes can add entries which that one did not know
+        let before = match step {
+            DotfilesStep::BeforeTools => Default::default(),
+            DotfilesStep::AfterTools => {
+                system::files::split_by_tools(
+                    system::files::files_from_config(config)?,
+                    system::edits::edits_from_config(config)?,
+                )
+                .early
+            }
+        };
+        let known = before
+            .0
+            .iter()
+            .map(|req| format!("{req:?}"))
+            .chain(before.1.iter().map(|req| format!("{req:?}")))
+            .collect::<HashSet<_>>();
+        // edits are loaded before any file is written: this also refuses
+        // an edit on a file an absent entry removes
+        let select = |config: &Config| -> Result<_> {
+            let split = system::files::split_by_tools(
+                system::files::files_from_config(config)?,
+                system::edits::edits_from_config(config)?,
+            );
+            let (mut files, mut edits) = split.early;
+            if step == DotfilesStep::AfterTools {
+                files.retain(|req| !known.contains(&format!("{req:?}")));
+                edits.retain(|req| !known.contains(&format!("{req:?}")));
+                files.extend(split.late.0);
+                edits.extend(split.late.1);
+            }
+            Ok((files, edits))
+        };
+        let (files, edits) = select(config)?;
+        if files.is_empty() {
+            debug!("bootstrap: no whole-file [dotfiles] entries configured, skipping");
+        }
+        if edits.is_empty() {
+            debug!("bootstrap: no edit [dotfiles] entries configured, skipping");
+        }
+        // the same [history.reload] commands `mise dot apply` runs, for
+        // the targets this phase writes. Resolved once, before anything
+        // is written, so neither the apply nor the prune can change
+        // which commands run
+        let reload = system::history::config::reload_commands()?;
+        // mise's own configuration is written first and read again, so a
+        // rule it adds applies in this run instead of the next one, as in
+        // `mise dot apply`. A dry run previews that write, then plans the
+        // rest against the sources it would write.
+        // the config a dry run simulates after the first pass; the second
+        // pass is simulated on top of it, in the order a real run writes
+        let mut dry_run_base = None;
+        let mut files = files;
+        let mut edits = edits;
+        let config_pass_files =
+            system::files::with_dependencies(&files, |req| is_config_target(config, &req.target));
+        let config_edits = edits
+            .iter()
+            .filter(|req| is_config_target(config, &req.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        // a dry run reads the live file to check an edit, which the copy
+        // about to replace it may have changed; the edits the new config
+        // keeps are previewed against the simulated one instead
+        let config_pass_edits = if self.dry_run {
+            vec![]
+        } else {
+            config_edits.clone()
+        };
+        if !config_pass_files.is_empty() || !config_edits.is_empty() {
+            let pass = ConfigPass {
+                reload: &reload,
+                earlier: &before.0,
+                dry_run: self.dry_run,
+                files: system::files::ApplyOpts {
+                    dry_run: self.dry_run,
+                    verbose: false,
+                    force: self.force_dotfiles,
+                    force_hint: "use --force-dotfiles or run `mise dot apply --force`",
+                    yes: self.yes,
+                },
+                edits: system::edits::ApplyOpts {
+                    part: "dotfiles",
+                    dry_run: self.dry_run,
+                    verbose: false,
+                    yes: self.yes,
+                },
+                secrets,
+            };
+            let Some(done) =
+                apply_config_entries(config, &config_pass_files, &config_pass_edits, &pass)?
+            else {
+                return Ok(None);
+            };
+            let apply_config = if self.dry_run {
+                let simulated =
+                    simulate_dotfiles_dry_run(config, &files, &edits, simulated_bodies)?;
+                let simulated = checked(config.with_bootstrap_dry_run_config_files(simulated)?)?;
+                dry_run_base = Some(simulated.clone());
+                simulated
+            } else {
+                checked(Config::reset().await?)?
+            };
+            (files, edits) = select(&apply_config)?;
+            // a file the first pass wrote is not written again: a config
+            // edit that pass made would otherwise be copied back over.
+            // A dry run wrote nothing, so a planned file that a remaining
+            // entry depends on stays in the plan
+            if self.dry_run {
+                let pending = files
+                    .iter()
+                    .map(|req| format!("{req:?}"))
+                    .filter(|req| !done.contains(req))
+                    .collect::<HashSet<_>>();
+                files = system::files::with_dependencies(&files, |req| {
+                    pending.contains(&format!("{req:?}"))
+                });
+            } else {
+                files.retain(|req| !done.contains(&format!("{req:?}")));
+            }
+            if !files.is_empty() || !edits.is_empty() {
+                let apply_config = &apply_config;
+                // the new config may declare secrets and templates that the
+                // first one did not
+                system::secrets::redact_forwarded(apply_config, &self.forwarded_env);
+                let secrets = system::secrets::resolve(apply_config, self.prompt_secrets)?
+                    .reusing(secrets)?;
+                if !self.dry_run {
+                    system::files::preflight_templates(apply_config, &files, &secrets)?;
+                }
+                if !write_and_reload_with(&reload, self.dry_run, |written| {
+                    self.apply_dotfiles(apply_config, &files, &edits, &before.0, &secrets, written)
+                })? {
+                    return Ok(None);
+                }
+            }
+        } else if (!files.is_empty() || !edits.is_empty())
+            && !write_and_reload_with(&reload, self.dry_run, |written| {
+                self.apply_dotfiles(config, &files, &edits, &before.0, secrets, written)
+            })?
+        {
+            return Ok(None);
+        }
+        let mut dry_run_config_files = None;
+        let config = if self.dry_run {
+            // on top of the first pass's simulation, so what it would write
+            // counts even when the new config no longer lists it, and an
+            // edit it applied is not replayed over a later copy
+            let config_files = simulate_dotfiles_dry_run(
+                dry_run_base.as_ref().unwrap_or(config),
+                &files,
+                &edits,
+                simulated_bodies,
+            )?;
+            dry_run_config_files = Some(config_files.clone());
+            checked(config.with_bootstrap_dry_run_config_files(config_files)?)?
+        } else {
+            checked(Config::reset().await?)?
+        };
+        // after the reload, so a configuration entry that deselects a group
+        // releases that group's files in this run
+        // (declining its prompt skips the prune, as in `mise dot apply`)
+        if self.prune_dotfiles && step == DotfilesStep::BeforeTools {
+            write_and_reload_with(&reload, self.dry_run, |written| {
+                info!("bootstrap: pruning dotfiles");
+                prune_orphans(&config, self.dry_run, false, self.yes, written)?;
+                Ok(true)
+            })?;
+        }
+        Ok(Some(AppliedDotfiles {
+            config,
+            dry_run_config_files,
+        }))
+    }
+
+    /// `earlier` are the entries a previous step of this run applied.
     fn apply_dotfiles(
         &self,
         config: &Config,
         files: &[system::files::FileRequest],
         edits: &[system::edits::EditRequest],
+        earlier: &[system::files::FileRequest],
         secrets: &system::secrets::SecretValues,
         written: &mut Vec<PathBuf>,
     ) -> Result<bool> {
@@ -1804,7 +1880,15 @@ impl Bootstrap {
                 force_hint: "use --force-dotfiles or run `mise dot apply --force`",
                 yes: self.yes,
             };
-            if !system::files::apply(config, files, &opts, secrets, written)? {
+            if !system::files::apply_layers(
+                config,
+                files,
+                earlier,
+                &opts,
+                secrets,
+                written,
+                |_| true,
+            )? {
                 return Ok(false);
             }
         }
