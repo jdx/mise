@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+
+# `mise dot apply`, `diff` and `status` take a file or directory that a group
+# deploys and act only on it (https://github.com/jdx/mise/discussions/17562).
+
+mkdir -p home/.config/app/sub home/.config/other
+echo a1 >home/.config/app/a.conf
+echo b1 >home/.config/app/sub/b.conf
+echo skip >home/.config/app/skip.md
+echo o1 >home/.config/other/o.conf
+echo t1 >home/top.conf
+
+write_config() {
+  cat <<EOF >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.home]
+root = "home"
+mode = "$1"
+exclude = ["*.md"]
+EOF
+}
+
+RECORD="$MISE_STATE_DIR/dotfiles/groups/home.toml"
+
+# --- copy ---
+
+write_config copy
+
+# only the named file is shown and written, whatever else is out of date
+assert_contains "mise dot status '~/.config/app/a.conf'" "~/.config/app/a.conf"
+assert_fail "mise dot status --missing '~/.config/app/a.conf'"
+mkdir -p "$HOME/.config/app"
+echo old >"$HOME/.config/app/a.conf"
+echo old >"$HOME/top.conf"
+assert_contains "mise dot diff '~/.config/app/a.conf'" "+a1"
+assert_not_contains "mise dot diff '~/.config/app/a.conf'" "+t1"
+assert_contains "mise dot apply --dry-run '~/.config/app/a.conf'" "(only ~/.config/app/a.conf)"
+assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+assert "cat ~/.config/app/a.conf" "a1"
+assert "cat ~/top.conf" "old"
+assert_fail "test -e ~/.config/app/sub"
+assert_succeed "mise dot status --missing '~/.config/app/a.conf'"
+assert_fail "mise dot status --missing"
+
+# a directory, spelled as an absolute path with a trailing slash
+assert_succeed "mise dot apply --yes $HOME/.config/app/"
+assert "cat ~/.config/app/sub/b.conf" "b1"
+assert "cat ~/top.conf" "old"
+assert_fail "test -e ~/.config/other"
+
+# paths combine
+rm "$HOME/.config/app/sub/b.conf"
+assert_succeed "mise dot apply --yes '~/.config/app/sub' '~/top.conf'"
+assert "cat ~/.config/app/sub/b.conf" "b1"
+assert "cat ~/top.conf" "t1"
+assert_fail "test -e ~/.config/other"
+
+# nothing deployable: excluded, not in the tree, and outside of it
+assert_fail "mise dot apply --yes '~/.config/app/skip.md'" "no dotfiles matched target filter: ~/.config/app/skip.md"
+echo mine >"$HOME/.config/app/mine.conf"
+assert_fail "mise dot diff '~/.config/app/mine.conf'" "no dotfiles matched target filter"
+assert_fail "mise dot status '~/.config/ap'" "no dotfiles matched target filter"
+assert_fail "mise dot apply --prune --yes '~/.config/app'" "cannot be combined with target arguments"
+
+# a narrowed apply keeps the group's record of the rest, an edited sibling included
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.config/other/o.conf" "o1"
+echo edited >"$HOME/.config/other/o.conf"
+echo a2 >home/.config/app/a.conf
+assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+assert "cat ~/.config/app/a.conf" "a2"
+assert "cat ~/.config/other/o.conf" "edited"
+assert_contains "cat '$RECORD'" ".config/other/o.conf"
+assert_contains "cat '$RECORD'" "top.conf"
+
+# so a later prune still finds what the group stopped deploying
+rm home/top.conf
+assert_succeed "mise dot apply --yes '~/.config/app'"
+assert "cat ~/top.conf" "t1"
+assert_contains "mise dot status '~/top.conf'" "orphaned"
+assert_succeed "mise dot apply --yes --prune"
+assert_fail "test -e ~/top.conf"
+assert "cat ~/.config/other/o.conf" "o1"
+assert "cat ~/.config/app/mine.conf" "mine"
+assert_succeed "mise dot unapply --yes --group home"
+assert_fail "test -e ~/.config/app/a.conf"
+assert_fail "test -e ~/.config/other"
+assert "cat ~/.config/app/mine.conf" "mine"
+
+# --- symlink-each with dot_prefix ---
+
+rm -rf "$HOME/.config/app"
+mkdir -p links/dot-config/app links/dot-config/other
+echo a >links/dot-config/app/a.conf
+echo b >links/dot-config/app/b.conf
+echo o >links/dot-config/other/o.conf
+echo x >links/dot-config/other/x.conf
+cat <<EOF >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.links]
+root = "links"
+dot_prefix = true
+exclude = ["x.conf"]
+
+[dotfile_groups.links.entries]
+"~/.config/app/entry.conf" = { content = "entry" }
+
+[dotfiles]
+"~/.config/app/edited.conf/line" = { line = "on = true" }
+EOF
+
+assert_contains "mise dot diff '~/.config/app/a.conf'" "~/.config/app/a.conf"
+assert_fail "mise dot apply --yes '~/.config/dot-app/a.conf'" "no dotfiles matched target filter"
+assert_fail "mise dot apply --yes '~/.config/other/x.conf'" "no dotfiles matched target filter"
+assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+assert "readlink ~/.config/app/a.conf" "$PWD/links/dot-config/app/a.conf"
+assert_fail "test -e ~/.config/app/b.conf"
+assert_fail "test -e ~/.config/app/entry.conf"
+
+# a directory also covers the entries and edits inside it
+assert_succeed "mise dot apply --yes '~/.config/app'"
+assert "readlink ~/.config/app/b.conf" "$PWD/links/dot-config/app/b.conf"
+assert "cat ~/.config/app/entry.conf" "entry"
+assert "cat ~/.config/app/edited.conf" "on = true"
+assert_fail "test -e ~/.config/other"
+assert_succeed "mise dot apply --yes"
+assert_succeed "test -L ~/.config/other/o.conf"
+
+# a stale link goes only when its path is named, and is not forgotten before
+rm links/dot-config/app/b.conf links/dot-config/other/o.conf
+assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+assert_succeed "test -L ~/.config/app/b.conf"
+assert_succeed "mise dot apply --yes '~/.config/app/b.conf'"
+assert_fail "test -L ~/.config/app/b.conf"
+assert_succeed "test -L ~/.config/other/o.conf"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/.config/other/o.conf"
+assert_succeed "mise dot status --missing"
+
+# a directory that is one link into the root is replaced with all of its files
+rm -rf "$HOME/.config/app" links/dot-config/app/entry.conf
+echo b >links/dot-config/app/b.conf
+ln -s "$PWD/links/dot-config/app" "$HOME/.config/app"
+assert_succeed "mise dot apply --yes '~/.config/app/a.conf'"
+assert_fail "test -L ~/.config/app"
+assert_succeed "test -L ~/.config/app/a.conf"
+assert_succeed "test -L ~/.config/app/b.conf"
+assert "cat links/dot-config/app/a.conf" "a"
+
+# --- a plain directory entry, moved to another source ---
+
+mkdir -p one/sub two/sub
+echo 1 >one/x
+echo 1 >one/sub/y
+echo 2 >two/x
+echo 2 >two/sub/z
+echo '[dotfiles]
+"~/tree" = { source = "one", mode = "symlink-each" }' >mise.toml
+assert_succeed "mise dot apply --yes"
+echo '[dotfiles]
+"~/tree" = { source = "two", mode = "symlink-each" }' >mise.toml
+assert_succeed "mise dot apply --yes '~/tree/x'"
+assert "cat ~/tree/x" "2"
+assert "readlink ~/tree/sub/y" "$PWD/one/sub/y"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/tree/sub/y"
+assert "cat ~/tree/sub/z" "2"
+
+# --- one link has no parts ---
+
+cat <<EOF >mise.toml
+[settings]
+dotfiles.root = "{{ config_root }}"
+
+[dotfile_groups.one]
+root = "one"
+target = "~/linked"
+mode = "symlink"
+EOF
+assert_succeed "mise dot apply --yes"
+assert_fail "mise dot apply --yes '~/linked/x'" 'is inside ~/linked, which mode = "symlink" deploys as one link'
+assert_fail "mise dot status '~/linked/x'" "use ~/linked instead"

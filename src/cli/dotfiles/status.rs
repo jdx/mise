@@ -34,6 +34,10 @@ use crate::ui::table::MiseTable;
     example("mise dot status", help = "Show what needs attention"),
     example("mise dot status --verbose", help = "List every entry"),
     example("mise dot status ~/.zshrc", help = "Show one target"),
+    example(
+        "mise dot status ~/.config/app",
+        help = "Show one directory, such as part of a group"
+    ),
     example("mise dot status --json", help = "Print the state as JSON"),
     example(
         "mise dot status --missing",
@@ -44,7 +48,7 @@ pub(crate) struct DotfilesStatus {
     #[usage(flatten)]
     truncate: TruncateOptions,
 
-    /// Only show these targets
+    /// Only show these targets, or the files a group or directory entry deploys at or below a path
     #[usage(value_name = "TARGET")]
     targets: Vec<String>,
 
@@ -79,13 +83,8 @@ impl DotfilesStatus {
 
         let all_files = system::files::files_from_config(&config)?;
         system::files::validate_composed_file_footprints(&all_files)?;
-        let files = all_files
-            .iter()
-            .filter(|req| {
-                system::files::matches_target(&req.target, &req.target_raw, &self.targets)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let all_edits = system::edits::edits_from_config(&config)?;
+        let (files, edits) = system::target_filter::select(&all_files, &all_edits, &self.targets)?;
         // the history walk decides what a tracked entry really saves, so a
         // tracked row can say how many of its files every save leaves out
         let history = super::history_status::report().await?;
@@ -211,11 +210,7 @@ impl DotfilesStatus {
         for record in system::dotfile_groups::orphaned(&all_files) {
             for path in &record.paths {
                 if path.target.symlink_metadata().is_err()
-                    || !system::files::matches_target(
-                        &path.target,
-                        &path.target.display_user(),
-                        &self.targets,
-                    )
+                    || !system::target_filter::names_path(&path.target, &self.targets)
                 {
                     continue;
                 }
@@ -250,12 +245,6 @@ impl DotfilesStatus {
             }
         }
 
-        let all_edits = system::edits::edits_from_config(&config)?;
-        let edits = all_edits
-            .iter()
-            .filter(|req| system::edits::matches_target(req, &self.targets))
-            .cloned()
-            .collect::<Vec<_>>();
         if files.is_empty()
             && edits.is_empty()
             && json_orphans.is_empty()
@@ -263,10 +252,7 @@ impl DotfilesStatus {
             && !self.targets.is_empty()
             && (!all_files.is_empty() || !all_edits.is_empty())
         {
-            eyre::bail!(
-                "no dotfiles matched target filter: {}",
-                self.targets.join(", ")
-            );
+            return Err(system::target_filter::no_match(&all_files, &self.targets));
         }
         let mut edit_rows: Vec<Vec<String>> = vec![];
         let mut json_edits = vec![];
