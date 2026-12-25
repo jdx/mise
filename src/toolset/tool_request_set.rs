@@ -7,10 +7,11 @@ use std::{
 
 use crate::args::{BackendArg, ProjectTools, ToolArg};
 use crate::backend::backend_type::BackendType;
-use crate::config::config_file::EffectiveToolRequests;
+use crate::config::config_file::{ConfigFile, EffectiveToolRequests};
 use crate::config::{Config, ConfigMap, Settings};
 use crate::env;
 use crate::env_diff::EnvMap;
+use crate::file::display_path;
 use crate::registry::REGISTRY;
 use crate::toolset::{ToolRequest, ToolSource, Toolset, tool_enabled_for_backend};
 use heck::{ToKebabCase, ToShoutySnakeCase};
@@ -167,6 +168,7 @@ pub struct ToolRequestSetBuilder {
     skip_runtime_args: bool,
     skip_runtime_env: bool,
     project: Option<Arc<ProjectTools>>,
+    skip_unrenderable: bool,
 }
 
 impl ToolRequestSetBuilder {
@@ -221,6 +223,31 @@ impl ToolRequestSetBuilder {
     pub(crate) fn for_project(mut self, project: Arc<ProjectTools>) -> Self {
         self.project = Some(project);
         self
+    }
+
+    /// Leave out the tools whose entry in a config file does not render, instead of failing.
+    pub(crate) fn skipping_unrenderable(mut self) -> Self {
+        self.skip_unrenderable = true;
+        self
+    }
+
+    fn config_file_requests(&self, cf: &dyn ConfigFile) -> eyre::Result<ToolRequestSet> {
+        match cf.to_tool_request_set() {
+            Err(err) if self.skip_unrenderable => {
+                debug!(
+                    "leaving out tools of {}: {err:#}",
+                    display_path(cf.get_path())
+                );
+                let mut trs = ToolRequestSet::default();
+                for short in cf.declared_tool_names() {
+                    if let Ok(tool) = cf.to_tool_request_set_of(&[short]) {
+                        trs = merge(trs, tool);
+                    }
+                }
+                Ok(trs)
+            }
+            requests => requests,
+        }
     }
 
     pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
@@ -305,7 +332,7 @@ impl ToolRequestSetBuilder {
                 effective.skip(cf.get_path());
                 continue;
             }
-            let mut cf_trs = cf.to_tool_request_set()?;
+            let mut cf_trs = self.config_file_requests(cf.as_ref())?;
             effective.add(cf.get_path(), &mut cf_trs.tools, Vec::len);
             cf_trs.sources.retain(|ba, _| cf_trs.tools.contains_key(ba));
             per_file.push(cf_trs);

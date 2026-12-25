@@ -128,6 +128,26 @@ assert "tail -n1 $HOOK" "$OUTSIDE"
 CLI_HOOK="echo cli=\$WHO\$CWD_SECRET tpl={{ env.WHO }} dummy={{ env.DUMMY }} >>$HOOK"
 assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@8"
 assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
+
+# a tool of the project that is not being changed and does not render does not
+# stop the hook, which still sees the other tools
+sed -i '/^dummy = /a tiny = "{{ vars.missing }}"' "$PROJ"
+assert "mise use --path $PROJ --postinstall '$CLI_HOOK' http:hi@9"
+assert "tail -n1 $HOOK" "cli=project tpl=project dummy=1.0.0"
+
+# nor does an env that a hook before it broke
+echo project >../who
+cat >"$PROJ" <<TOML
+[env]
+WHO = "{{ read_file(path='$PWD/../who') | trim }}"
+
+[tools]
+"http:hi" = { version = "3", url = "$FILES/hi-1", bin = "hi", postinstall = "rm $PWD/../who" }
+"http:ho" = { version = "3", url = "$FILES/hi-1", bin = "ho", depends = ["http:hi"], postinstall = "echo after=\$WHO >>$HOOK" }
+TOML
+assert "mise use --path $PROJ http:hi@10 http:ho@10"
+assert_fail "test -e ../who"
+assert "tail -n1 $HOOK" "after=project"
 mv mise.toml.orig mise.toml
 
 # the exec-env of an asdf plugin, which can derive values from the config's env,

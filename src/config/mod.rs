@@ -493,13 +493,29 @@ impl Config {
         config
     }
 
-    /// This config of another directory with its env resolved again, for a caller that must see
-    /// what changed since: the env of a config is otherwise resolved once.
-    pub(crate) async fn with_env_resolved_again(&self) -> Result<Arc<Self>> {
+    /// This config of another directory for a hook taken from its files: with its env resolved
+    /// again, to see what an earlier hook changed, and without the tools whose entries do not
+    /// render, which are not the hook's.
+    pub(crate) async fn for_hook(&self) -> Result<Arc<Self>> {
         let config = self.with_config_files(self.config_files.clone());
         // Not from the env cache, as in `view_from`.
-        let env = config.load_env(false).await?;
-        let _ = config.env.set(env);
+        match config.load_env(false).await {
+            Ok(env) => {
+                let _ = config.env.set(env);
+            }
+            // An earlier hook broke it, which must not fail the tool this hook is for.
+            Err(err) => {
+                debug!("keeping the env resolved before the last hook: {err:#}");
+                if let Some(env) = self.env.get() {
+                    let _ = config.env.set(env.clone());
+                }
+            }
+        }
+        let requests = ToolRequestSetBuilder::new()
+            .skipping_unrenderable()
+            .build(&config)
+            .await?;
+        let _ = config.tool_request_set.set(requests);
         Ok(config)
     }
 
