@@ -85,7 +85,7 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
 /// A command for `program` from the installed tools, or else from the `PATH`
 /// from before mise was activated. Safe mode leaves the tools out.
 pub fn command(program: &str) -> Option<Command> {
-    let path = path_before_mise();
+    let path = env::path_before_activation();
     if mise_settings::Settings::get().safe {
         let path = without_mise(&path);
         let bin = file::which_spawnable_in(program, &path)?;
@@ -103,7 +103,7 @@ pub fn command(program: &str) -> Option<Command> {
 /// has on `PATH`, and is `None` when `program` is nowhere else.
 pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     let mut command = if mise_settings::Settings::get().safe {
-        let path = without_mise(&path_before_mise());
+        let path = without_mise(&env::path_before_activation());
         // looked up here, as Windows goes on to the `PATH` of this process for
         // a name that is not on the one the command gets
         let bin = file::which_spawnable_in(program, &path)?;
@@ -115,17 +115,6 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
     };
     command.current_dir(dir);
     Some(command)
-}
-
-/// The `PATH` from before mise was activated.
-fn path_before_mise() -> Vec<PathBuf> {
-    match env::var_os(&*PATH_KEY) {
-        // `env::PATH` holds nothing of one that is not Unicode
-        Some(path) if path.to_str().is_none() => env::split_paths(&path)
-            .filter(|dir| !env::__MISE_DIFF.path.contains(dir))
-            .collect(),
-        _ => env::PATH.clone(),
-    }
 }
 
 /// `path` for a command that handles secrets in safe mode. A project can still

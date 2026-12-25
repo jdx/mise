@@ -1355,22 +1355,7 @@ fn get_pristine_env(mise_diff: &EnvDiff, orig_env: EnvMap) -> EnvMap {
         Some(path) => split_paths(path).collect(),
         None => vec![],
     };
-    // get the paths that were removed by mise as a hashset
-    let mut to_remove = mise_diff.path.iter().collect::<HashSet<_>>();
-
-    // remove those paths that were added by mise, but only once (the first time).
-    // A directory that was already on PATH before activation appears twice unless the
-    // shell deduplicates PATH (e.g. zsh `typeset -U path`); with a single occurrence it
-    // is the pre-activation entry, so keep it.
-    let counts = path.iter().counts();
-    let path = path
-        .iter()
-        .filter(|p| {
-            let single_orig = orig_path.contains(*p) && counts.get(p) == Some(&1);
-            single_orig || !to_remove.remove(p)
-        })
-        .cloned()
-        .collect_vec();
+    let path = without_added_paths(mise_diff, &orig_path, path);
 
     // put the pristine PATH back into the environment
     env.insert(
@@ -1379,6 +1364,43 @@ fn get_pristine_env(mise_diff: &EnvDiff, orig_env: EnvMap) -> EnvMap {
     );
     strip_inherited_secrets(&mut env, &INHERITED_SECRET_KEYS);
     env
+}
+
+/// `path` without the directories that activation put on it.
+fn without_added_paths(
+    mise_diff: &EnvDiff,
+    orig_path: &HashSet<PathBuf>,
+    path: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    // get the paths that were removed by mise as a hashset
+    let mut to_remove = mise_diff.path.iter().collect::<HashSet<_>>();
+
+    // remove those paths that were added by mise, but only once (the first time).
+    // A directory that was already on PATH before activation appears twice unless the
+    // shell deduplicates PATH (e.g. zsh `typeset -U path`); with a single occurrence it
+    // is the pre-activation entry, so keep it.
+    let counts = path.iter().counts();
+    path.iter()
+        .filter(|p| {
+            let single_orig = orig_path.contains(*p) && counts.get(p) == Some(&1);
+            single_orig || !to_remove.remove(p)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The `PATH` from before mise was activated, as [`PATH`], which holds nothing
+/// of one that is not Unicode.
+pub fn path_before_activation() -> Vec<PathBuf> {
+    match var_os(&*PATH_KEY) {
+        Some(path) if path.to_str().is_none() => {
+            let orig_path = var_os("__MISE_ORIG_PATH")
+                .map(|p| split_paths(&p).collect())
+                .unwrap_or_default();
+            without_added_paths(&__MISE_DIFF, &orig_path, split_paths(&path).collect())
+        }
+        _ => PATH.clone(),
+    }
 }
 
 /// Set in the environment of a task under `task_config.project_tools_only`, so shims and
