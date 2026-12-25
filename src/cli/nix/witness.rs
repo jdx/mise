@@ -90,6 +90,9 @@ pub(super) struct Witness {
     expected: [Option<Instant>; FORWARDED.len()],
     /// How often mise itself continued the witness since it last answered.
     resumed: u8,
+    /// Since when mise has yet to see the SIGCONT that it already continued
+    /// the command for.
+    continued: Option<Instant>,
 }
 
 impl Witness {
@@ -118,6 +121,7 @@ impl Witness {
             replies,
             expected: Default::default(),
             resumed: 0,
+            continued: None,
         })
     }
 
@@ -152,7 +156,12 @@ impl Witness {
         stops: &Mutex<()>,
         mut more: impl FnMut() -> Vec<libc::c_int>,
     ) -> Vec<libc::c_int> {
+        let outside =
+            || rustix::process::getpgid(Some(command)).ok() != Some(rustix::process::getpgrp());
+        let was_outside = outside();
         let mut seen = Counts::default();
+        let mut checked = 0;
+        self.continued = self.continued.filter(|at| at.elapsed() < LATE);
         // Signals keep arriving while mise asks. Go on until neither side has
         // a new one; bounded, so that a steady stream is passed on too. Asking
         // comes last: the witness gets a group's signal before mise does, so
@@ -165,24 +174,28 @@ impl Witness {
             let rest = more();
             let quiet = rest.is_empty();
             received.extend(rest);
-            if let Some(at) = received.iter().position(|signal| *signal == libc::SIGCONT)
-                && self.resume_with(command, stops)
-            {
-                received.remove(at);
+            let mut new = received.iter().skip(checked);
+            if let Some(at) = new.position(|signal| *signal == libc::SIGCONT) {
+                let continued = self.continued.take().is_some();
+                if self.resume_with(command, stops) || continued {
+                    received.remove(checked + at);
+                }
             }
+            checked = received.len();
             // None once the witness is gone: a signal is then rather passed
             // on twice than not at all.
             let new = self.ask(command, stops).unwrap_or_default();
             for (seen, new) in seen.iter_mut().zip(new) {
                 *seen = seen.saturating_add(new);
             }
-            if quiet && new == Counts::default() {
+            if quiet && new == Counts::default() && self.continued.is_none() {
                 break;
             }
         }
-        // A command that left mise's group got none of them. The witness was
-        // asked all the same, so that nothing is left for when it is back.
-        if rustix::process::getpgid(Some(command)).ok() != Some(rustix::process::getpgrp()) {
+        // A command that left mise's group got none of them. If it left or
+        // came back meanwhile, passing on one too many beats losing one. The
+        // witness was asked all the same, so that nothing is left for later.
+        if was_outside || outside() {
             self.expected = Default::default();
             return received;
         }
@@ -213,8 +226,11 @@ impl Witness {
     fn ask(&mut self, command: Pid, stops: &Mutex<()>) -> io::Result<Counts> {
         self.requests.write_all(&[0])?;
         while !poll(self.replies.as_raw_fd())? {
-            // It cannot answer while it is stopped.
-            self.resume_with(command, stops);
+            // It cannot answer while it is stopped. mise runs again, so it was
+            // sent a SIGCONT, but may not have seen it yet.
+            if self.resume_with(command, stops) {
+                self.continued = Some(Instant::now());
+            }
         }
         let mut seen = Counts::default();
         self.replies.read_exact(&mut seen)?;
@@ -375,5 +391,43 @@ mod tests {
     #[test]
     fn a_dead_witness_does_not_end_the_command() {
         command_starts_after(rustix::process::Signal::KILL);
+    }
+
+    /// The group is stopped while mise waits for an answer, and then only
+    /// mise continued. It continues the command before it has seen its own
+    /// SIGCONT, which must not reach the command as well.
+    #[test]
+    fn continuing_the_command_uses_up_the_signal_mise_got() {
+        let mut witness = Witness::start().unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let (command, stops) = (Pid::from_child(&child), Mutex::new(()));
+        let pid = witness.pid();
+        let mut calls = 0;
+        let mut received = vec![libc::SIGUSR1];
+        let mut sent = vec![];
+        while calls < 2 {
+            sent.extend(witness.sent_to_mise_alone(
+                std::mem::take(&mut received),
+                command,
+                &stops,
+                || {
+                    calls += 1;
+                    match calls {
+                        1 => {
+                            for pid in [command, pid] {
+                                kill_process(pid, rustix::process::Signal::STOP).unwrap();
+                            }
+                            while !is_stopped(pid) {}
+                            vec![]
+                        }
+                        2 => vec![libc::SIGCONT],
+                        _ => vec![],
+                    }
+                },
+            ));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(sent, [libc::SIGUSR1]);
     }
 }
