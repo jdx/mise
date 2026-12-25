@@ -54,7 +54,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Machine setup
 
-- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (634 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
+- [`bootstrap`](https://mise.jdx.dev/configuration/reference/bootstrap.md): machine-global bootstrapping (system packages, repos, macOS defaults, launchd agents, login shell) (636 keys). Guide: [Bootstrap](https://mise.jdx.dev/bootstrap.html)
 - [`dotfiles`](https://mise.jdx.dev/configuration/reference/dotfiles.md): dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target path or a logical name when every variant overrides the target; an omitted source for the latter resolves the relative key under dotfiles.root (32 keys). Guide: [Dotfiles](https://mise.jdx.dev/dotfiles.html)
 - [`dotfile_groups`](https://mise.jdx.dev/configuration/reference/dotfile_groups.md): named directory trees of dotfiles, applied with `mise dotfiles apply` or `mise bootstrap` while [bootstrap] dotfile_groups selects them (or is unset) (38 keys). Guide: [Dotfile groups](https://mise.jdx.dev/dotfiles/groups.html)
 - [`history`](https://mise.jdx.dev/configuration/reference/history.md): dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html) (11 keys). Guide: [Dotfiles history](https://mise.jdx.dev/dotfiles/history.html)

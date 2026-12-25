@@ -28,6 +28,7 @@ pub struct LaunchdRequest {
     pub run_at_load: bool,
     pub keep_alive: bool,
     pub keep_alive_on_failure: bool,
+    pub keep_alive_crashed: bool,
     /// `KeepAlive.PathState`: path, and whether the job runs while it exists.
     pub keep_alive_path_state: IndexMap<String, bool>,
     pub start_interval: Option<u64>,
@@ -90,6 +91,9 @@ impl LaunchdRequest {
         }
         if config.keep_alive && config.keep_alive_on_failure {
             bail!("{job} cannot set both `keep_alive` and `keep_alive_on_failure`");
+        }
+        if config.keep_alive && config.keep_alive_crashed {
+            bail!("{job} cannot set both `keep_alive` and `keep_alive_crashed`");
         }
         if config.keep_alive && !config.keep_alive_path_state.is_empty() {
             bail!("{job} cannot set both `keep_alive` and `keep_alive_path_state`");
@@ -190,6 +194,7 @@ impl LaunchdRequest {
             run_at_load: config.run_at_load,
             keep_alive: config.keep_alive,
             keep_alive_on_failure: config.keep_alive_on_failure,
+            keep_alive_crashed: config.keep_alive_crashed,
             keep_alive_path_state: config.keep_alive_path_state,
             start_interval: config.start_interval,
             throttle_interval: config.throttle_interval,
@@ -499,6 +504,9 @@ pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&s
         let mut keep_alive = Dictionary::new();
         if request.keep_alive_on_failure {
             keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
+        }
+        if request.keep_alive_crashed {
+            keep_alive.insert("Crashed".into(), Value::Boolean(true));
         }
         if !request.keep_alive_path_state.is_empty() {
             let mut paths = Dictionary::new();
@@ -1052,6 +1060,61 @@ mod tests {
     }
 
     #[test]
+    fn keep_alive_crashed_writes_the_crashed_condition() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_crashed = true
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut expected = Dictionary::new();
+        expected.insert("Crashed".into(), Value::Boolean(true));
+        assert_eq!(keep_alive, Value::Dictionary(expected));
+        // `false` is the default, not launchd's inverse `Crashed = false`
+        assert_eq!(
+            keep_alive_of("program = \"/bin/x\"\nkeep_alive_crashed = false").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn keep_alive_crashed_combines_with_the_other_conditions() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_on_failure = true
+            keep_alive_crashed = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let dict = keep_alive.as_dictionary().unwrap();
+        assert_eq!(dict.get("SuccessfulExit"), Some(&Value::Boolean(false)));
+        assert_eq!(dict.get("Crashed"), Some(&Value::Boolean(true)));
+        assert!(dict.get("PathState").unwrap().as_dictionary().is_some());
+    }
+
+    #[test]
+    fn keep_alive_crashed_conflicts_with_keep_alive() {
+        let err = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive = true
+            keep_alive_crashed = true
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot set both `keep_alive` and `keep_alive_crashed`"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn keep_alive_path_state_writes_path_conditions() {
         let keep_alive = keep_alive_of(
             r#"
@@ -1403,6 +1466,7 @@ mod tests {
             run_at_load: true,
             keep_alive: true,
             keep_alive_on_failure: false,
+            keep_alive_crashed: false,
             keep_alive_path_state: IndexMap::new(),
             start_interval: Some(60),
             throttle_interval: Some(300),
@@ -1524,6 +1588,7 @@ mod tests {
             run_at_load: false,
             keep_alive: false,
             keep_alive_on_failure: false,
+            keep_alive_crashed: false,
             keep_alive_path_state: IndexMap::new(),
             start_interval: None,
             throttle_interval: None,

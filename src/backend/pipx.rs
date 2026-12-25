@@ -306,6 +306,20 @@ impl<'a> PipxOptions<'a> {
         Ok(indexes)
     }
 
+    /// The URL of the named index `sources` pins `package` to, if it does.
+    fn source_index_url(&self, package: &str) -> Result<Option<String>> {
+        let sources = self.sources()?;
+        let Some((_, index)) = sources.get(&normalize_package_name(package)) else {
+            return Ok(None);
+        };
+        self.indexes()?
+            .iter()
+            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
+            .and_then(|table| table.get("url").and_then(toml::Value::as_str))
+            .map(|url| Some(url.to_string()))
+            .ok_or_else(|| eyre!("index {index} is not defined"))
+    }
+
     /// The index each package is pinned to, keyed by normalized package name
     /// and holding the name as written.
     fn sources(&self) -> Result<BTreeMap<String, (String, String)>> {
@@ -726,6 +740,23 @@ impl Backend for PIPXBackend {
                 .get_registry_url(&config)
                 .await
                 .is_ok_and(|url| is_pypi_index(&url)),
+            Err(_) => false,
+        };
+        if !public {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
+    async fn installed_advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+        options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        let public = match self.tool_name().parse() {
+            Ok(PipxRequest::Git(_)) => true,
+            Ok(PipxRequest::Pypi(_)) => installed_from_pypi(&self.tool_name(), options),
             Err(_) => false,
         };
         if !public {
@@ -1287,7 +1318,7 @@ impl Backend for PIPXBackend {
                 cmd = cmd.arg("--python").arg(python);
             }
             cmd = cmd.args(user_args);
-            cmd.execute()?;
+            self.execute_uv_resolution(cmd)?;
         } else {
             #[cfg(unix)]
             close_to_other_accounts(&tv)?;
@@ -1406,7 +1437,7 @@ impl Backend for PIPXBackend {
         if let Some(registry) = &settings.pypi.registry_url
             && registry != DEFAULT_REGISTRY_URL
         {
-            options.insert("pypi.registry".to_string(), registry.clone());
+            options.insert(PYPI_REGISTRY_IDENTITY_KEY.to_string(), registry.clone());
         }
         // A later entry installs from the first entry's registry, so that one is
         // part of what it is, under the keys it would have if the entry named it.
@@ -1424,6 +1455,58 @@ impl Backend for PIPXBackend {
             }
         }
         options
+    }
+}
+
+/// Whether the options `package` was installed with leave PyPI as the only index
+/// it can have come from.
+fn installed_from_pypi(package: &str, options: &BTreeMap<String, String>) -> bool {
+    let raw = ToolVersionOptions {
+        opts: options
+            .iter()
+            .map(|(key, value)| (key.clone(), toml::Value::String(value.clone())))
+            .collect(),
+        ..Default::default()
+    };
+    let recorded = PipxOptions::new(&raw);
+    // A tool that passes its own arguments names its indexes there.
+    if [recorded.uvx_args(), recorded.pipx_args()]
+        .into_iter()
+        .flatten()
+        .any(|args| !args.trim().is_empty())
+    {
+        return false;
+    }
+    match recorded.source_index_url(package) {
+        Ok(Some(url)) => return is_pypi_index(&url),
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    // uv searches the named indexes before the registry, except those kept for
+    // the packages `sources` pins to them.
+    let Ok(indexes) = recorded.indexes() else {
+        return false;
+    };
+    let searched_first_are_public = indexes
+        .iter()
+        .filter(|index| index.get("explicit").and_then(toml::Value::as_bool) != Some(true))
+        .all(|index| {
+            index
+                .get("url")
+                .and_then(toml::Value::as_str)
+                .is_some_and(is_pypi_index)
+        });
+    if !searched_first_are_public {
+        return false;
+    }
+    let mut registries = ["registry_url", PYPI_REGISTRY_IDENTITY_KEY]
+        .into_iter()
+        .filter_map(|key| options.get(key));
+    match recorded.registry_index_priority() {
+        // uv takes a package its first index lacks from the global one.
+        Ok(true) => registries.all(|url| is_pypi_index(url)),
+        Ok(false) => registries.next().is_none_or(|url| is_pypi_index(url)),
+        Err(_) => false,
     }
 }
 
@@ -1459,6 +1542,8 @@ fn validate_registry_url(registry_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// The identity key for the registry a setting names.
+const PYPI_REGISTRY_IDENTITY_KEY: &str = "pypi.registry";
 /// The `pypi.registry_url` default: PyPI itself.
 const DEFAULT_REGISTRY_URL: &str = "https://pypi.org/pypi/{}/json";
 
@@ -1798,6 +1883,30 @@ impl PIPXBackend {
         }
     }
 
+    /// Runs a uv command that resolves packages, and names the cause when it fails
+    /// after leaving out files the index gives no upload time for.
+    ///
+    /// uv treats such a file as newer than any `--exclude-newer`, prints that as a
+    /// warning, and then fails with "there is no version of ...", so an index
+    /// without upload times reads as one that does not have the release.
+    fn execute_uv_resolution(&self, cmd: CmdLineRunner<'_>) -> Result<()> {
+        let undated = Arc::new(std::sync::OnceLock::new());
+        let seen = undated.clone();
+        cmd.with_stderr_observer(move |line| {
+            if let Some(file) = uv_undated_file(line) {
+                let _ = seen.set(file);
+            }
+        })
+        .execute()
+        .map_err(|err| match undated.get() {
+            Some(file) => err.wrap_err(format!(
+                "uv skipped files that the package index gives no upload time for, such as {file}, because `minimum_release_age` cannot be checked without one. If the index publishes no upload times, set `minimum_release_age = \"0s\"` for {} to install it without a release-age check",
+                self.ba.short
+            )),
+            None => err,
+        })
+    }
+
     fn pip_uploaded_prior_to_args(before_date: Option<Timestamp>) -> Vec<OsString> {
         match before_date {
             Some(before_date) => {
@@ -2135,6 +2244,14 @@ enum PipxRequest {
     Git(GitSource),
     /// black@24.2.0
     Pypi(String),
+}
+
+/// The file named by uv's warning that it left one out for having no upload time:
+/// `warning: <file> is missing an upload date, but user provided: <cutoff>`.
+fn uv_undated_file(line: &str) -> Option<String> {
+    let line = console::strip_ansi_codes(line);
+    let (before, _) = line.split_once(" is missing an upload date")?;
+    before.split_whitespace().last().map(str::to_string)
 }
 
 /// Whether user-supplied `uv tool install` arguments already pick an interpreter.
@@ -2715,7 +2832,7 @@ mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
         UV_EXCLUDE_NEWER_VERSION, apply_request_options, inherit_registry, is_pypi_index,
-        uv_args_select_python, validate_pypi_version,
+        uv_args_select_python, uv_undated_file, validate_pypi_version,
     };
 
     #[test]
@@ -2746,6 +2863,74 @@ mod tests {
             "",
         ] {
             assert!(validate_pypi_version("ruff", version).is_err(), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_installed_advisory_queries_use_the_recorded_index() {
+        let backend = PIPXBackend::from_arg("pipx:black".into());
+        let request = ToolRequest::new(backend.ba().clone(), "1.0.0", ToolSource::Unknown).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".to_string());
+        let config = Config::get().await.unwrap();
+        let named = r#"[{"name":"private","url":"https://pypi.example.com/simple"}]"#;
+        let explicit =
+            r#"[{"name":"private","url":"https://pypi.example.com/simple","explicit":true}]"#;
+        let pypi = r#"[{"name":"pypi","url":"https://pypi.org/simple"}]"#;
+        let own_source = r#"{"Black":{"index":"private"}}"#;
+        let dependency = r#"{"click":{"index":"private"}}"#;
+        for (options, public) in [
+            (vec![], true),
+            (vec![("registry_url", "https://pypi.org/simple/{}/")], true),
+            (
+                vec![("registry_url", "https://pypi.example.com/simple/{}/")],
+                false,
+            ),
+            (
+                vec![("pypi.registry", "https://pypi.example.com/simple/{}/")],
+                false,
+            ),
+            (
+                vec![
+                    ("registry_url", "https://pypi.org/simple/{}/"),
+                    ("pypi.registry", "https://pypi.example.com/simple/{}/"),
+                ],
+                true,
+            ),
+            // The global index is where uv looks when the tool's own lacks it.
+            (
+                vec![
+                    ("registry_url", "https://pypi.org/simple/{}/"),
+                    ("registry_index", "priority"),
+                    ("pypi.registry", "https://pypi.example.com/simple/{}/"),
+                ],
+                false,
+            ),
+            (vec![("indexes", named), ("sources", own_source)], false),
+            // uv searches a named index for every package unless it is explicit.
+            (vec![("indexes", named)], false),
+            (vec![("indexes", named), ("sources", dependency)], false),
+            (vec![("indexes", explicit), ("sources", dependency)], true),
+            (vec![("indexes", pypi)], true),
+            (vec![("sources", own_source)], false),
+            // The installer's own arguments can name any index.
+            (
+                vec![("uvx_args", "--index https://pypi.example.com/simple")],
+                false,
+            ),
+            (
+                vec![("pipx_args", "-i https://pypi.example.com/simple")],
+                false,
+            ),
+            (vec![("uvx_args", "")], true),
+        ] {
+            let options = options
+                .iter()
+                .map(|(key, value): &(&str, &str)| (key.to_string(), value.to_string()))
+                .collect();
+            let queries = backend
+                .installed_advisory_queries(&config, &tv, &options)
+                .await;
+            assert_eq!(!queries.is_empty(), public, "{options:?}");
         }
     }
 
@@ -4827,6 +5012,19 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 ("1.0.0", Some("2024-01-01T00:00:00Z")),
                 ("2.0.0", Some("2024-02-01T00:00:00Z")),
             ]
+        );
+    }
+
+    #[test]
+    fn uv_undated_file_reads_the_missing_upload_date_warning() {
+        let warning = "warning: mydep-1.0.0-py3-none-any.whl is missing an upload date, but user provided: 2026-12-20T00:00:00Z";
+        let file = Some("mydep-1.0.0-py3-none-any.whl".to_string());
+        assert_eq!(uv_undated_file(warning), file);
+        let colored = "\u{1b}[1m\u{1b}[33mwarning\u{1b}[39m\u{1b}[0m\u{1b}[1m:\u{1b}[0m \u{1b}[1mmydep-1.0.0-py3-none-any.whl is missing an upload date, but user provided: 2026-12-20T00:00:00Z\u{1b}[0m";
+        assert_eq!(uv_undated_file(colored), file);
+        assert_eq!(
+            uv_undated_file("  × No solution found when resolving dependencies:"),
+            None
         );
     }
 

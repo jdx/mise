@@ -122,6 +122,16 @@ write_config mise-lock-cli "version = \"1.0.0\", registry_url = \"$private\", uv
 mise install
 assert_succeed 'mise x -- lock-cli'
 
+# A global index without upload times leaves uv nothing older than the cutoff. Its
+# error only says there is no such version, so mise names the cause and the setting.
+mise uninstall --all pypi:mise-exposed
+write_config mise-exposed 'version = "latest"' "$registry"
+assert_fail 'mise install' 'mise_exposed-1.0.0-py3-none-any.whl'
+assert_fail 'mise install' 'set `minimum_release_age = "0s"` for pypi:mise-exposed'
+write_config mise-exposed 'version = "latest", minimum_release_age = "0s"' "$registry"
+mise install
+assert_contains 'mise x -- exposed-cli' 'exposed'
+
 # A task tool declares its registry nowhere but on the request.
 mise uninstall -a pypi:mise-exposed >/dev/null 2>&1 || true
 cat >mise.toml <<EOF_TASK

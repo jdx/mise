@@ -8,8 +8,8 @@ use crate::schema::refs;
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-// mise-system rejects `keep_alive` together with `keep_alive_on_failure` or a non-empty
-// `keep_alive_path_state` when it builds the agent: `KeepAlive = true` leaves no room for
+// mise-system rejects `keep_alive` together with `keep_alive_on_failure`, `keep_alive_crashed` or a
+// non-empty `keep_alive_path_state` when it builds the agent: `KeepAlive = true` leaves no room for
 // conditions.
 /// macOS LaunchAgent written to ~/Library/LaunchAgents/dev.mise.<name>.plist and loaded for the current user
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -18,6 +18,10 @@ use crate::schema::refs;
         {
             "required": ["keep_alive", "keep_alive_on_failure"],
             "properties": {"keep_alive": {"const": true}, "keep_alive_on_failure": {"const": true}}
+        },
+        {
+            "required": ["keep_alive", "keep_alive_crashed"],
+            "properties": {"keep_alive": {"const": true}, "keep_alive_crashed": {"const": true}}
         },
         {
             "required": ["keep_alive", "keep_alive_path_state"],
@@ -50,6 +54,9 @@ pub struct LaunchdTomlConfig {
     /// write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive
     #[serde(default)]
     pub keep_alive_on_failure: bool,
+    /// write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive
+    #[serde(default)]
+    pub keep_alive_crashed: bool,
     /// write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive
     // Keys are paths and table keys are not rendered as templates, so the pattern has no
     // template alternative, unlike `queue_directories`.
