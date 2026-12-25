@@ -5893,14 +5893,40 @@ pub struct SplitByTools {
 
 impl SplitByTools {
     /// The whole-file entries that the step before the tools has surely
-    /// applied, for when that step was another process. It leaves out permissions-only
-    /// entries: whether one had to wait depends on what was on disk then. So it
-    /// does for edits, which is why none are listed. Applying either a second
-    /// time changes nothing.
+    /// applied, for when that step was another process. It leaves out what
+    /// depends on the disk: whether a permissions-only entry had to wait did
+    /// then, and so did the entries that depend on it, and all edits, which is
+    /// why none are listed. Applying one a second time changes nothing.
     pub fn applied_early(self) -> Vec<FileRequest> {
-        let mut files = self.early.0;
-        files.retain(|req| req.mode != FileMode::Permissions);
+        let files = self.early.0;
+        let mut unsure = files
+            .iter()
+            .map(|req| req.mode == FileMode::Permissions)
+            .collect::<Vec<_>>();
+        // until no dependent is added
+        loop {
+            let added = (0..files.len())
+                .filter(|&i| !unsure[i])
+                .filter(|&i| {
+                    files[i]
+                        .depends
+                        .iter()
+                        .flat_map(|dep| dependency_matches(dep, &files))
+                        .any(|dep| unsure[dep])
+                })
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                break;
+            }
+            for i in added {
+                unsure[i] = true;
+            }
+        }
         files
+            .into_iter()
+            .zip(unsure)
+            .filter_map(|(req, unsure)| (!unsure).then_some(req))
+            .collect()
     }
 }
 
@@ -10239,6 +10265,25 @@ variants = [{{ {field} = "linux" }}]"#
         };
         assert_eq!(targets(&split.early.0), ["/h/early"]);
         assert_eq!(targets(&split.late.0), ["/h/last", "/h/next", "/h/key"]);
+    }
+
+    #[test]
+    fn what_depends_on_permissions_is_not_surely_applied_early() {
+        let files = vec![
+            dependent("/h/alone", None, &[]),
+            FileRequest {
+                mode: FileMode::Permissions,
+                permissions: Some(0o700),
+                ..dependent("/h/dir", None, &["/h/alone"])
+            },
+            dependent("/h/next", None, &["/h/dir"]),
+            dependent("/h/last", None, &["/h/next"]),
+        ];
+        let split = split_by_tools(files, vec![]);
+        assert_eq!(split.early.0.len(), 4);
+        let applied = split.applied_early();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].target_raw, "/h/alone");
     }
 
     #[test]
