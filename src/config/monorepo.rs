@@ -1,9 +1,12 @@
 use super::settings::Settings;
+use crate::args::ProjectTools;
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::file::display_path;
 use crate::task::Task;
-use crate::toolset::{ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache};
+use crate::toolset::{
+    ResolveOptions, ToolRequest, ToolRequestSet, ToolRequestSetBuilder, reset_install_path_cache,
+};
 use crate::{backend, dirs, file, lockfile, version};
 use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
@@ -31,9 +34,13 @@ use super::tasks::definitions::{
 };
 use super::tasks::includes::default_task_includes;
 use super::{
-    _CONFIG, Config, ConfigMap, config_file, configs_at_root, load_config_files_from_paths,
-    load_plugins, overlay_plugins,
+    _CONFIG, Config, ConfigMap, config_file, configs_at_root, load_aliases,
+    load_config_files_from_paths, load_plugins, overlay_plugins,
 };
+
+mod backends;
+
+pub use backends::{BackendPreference, SettleOptions, SharedPlace, warn_other_backend_used};
 
 /// Has [`Config::get_`] return `config`, a project's from
 /// [`Config::monorepo_project`], until it is dropped: a tool's short name stands
@@ -502,8 +509,20 @@ impl Config {
         Ok(config)
     }
 
+    /// The requests of [`Self::monorepo_union`], with the backends installing uses.
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
-        Ok(self.monorepo_union().await?.tool_request_set)
+        let mut union = self.monorepo_union_to_settle().await?;
+        union
+            .settle_backends(
+                self,
+                &SettleOptions {
+                    resolve: ResolveOptions::without_lockfile_warnings(),
+                    ..Default::default()
+                },
+                &mut [],
+            )
+            .await?;
+        Ok(union.tool_request_set)
     }
 
     /// Loads the union plus the monorepo root directory's own effective
@@ -522,6 +541,13 @@ impl Config {
 
     pub async fn monorepo_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
         self.monorepo_union_with_root_toolset(RootToolset::Omit)
+            .await
+    }
+
+    /// [`Self::monorepo_union`], for [`MonorepoUnion::settle_backends`] to give the same
+    /// backends as those of [`Self::monorepo_install_union`].
+    pub async fn monorepo_union_to_settle(self: &Arc<Self>) -> Result<MonorepoUnion> {
+        self.monorepo_union_with_root_toolset(RootToolset::Beside)
             .await
     }
 
@@ -557,10 +583,12 @@ impl Config {
             .collect_vec();
 
         let mut union = ToolRequestSet::new();
+        let mut root_requests = ToolRequestSet::new();
         // The union is not ordered by precedence (declared roots are appended
         // after global config), so `[plugins]` is merged one hierarchy at a
         // time: what a root adds replaces what this config already has.
         let mut repo_urls = self.repo_urls.clone();
+        let mut projects = vec![];
         for root in roots {
             let root_config_files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
             let mut added = ConfigMap::default();
@@ -572,8 +600,11 @@ impl Config {
             }
             overlay_plugins(&mut repo_urls, load_plugins(&added)?);
 
+            let project = project_tools(self, root, &root_config_files)?;
+            projects.push(Arc::clone(&project));
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
+                .for_project(project)
                 .without_runtime_args()
                 .build(self)
                 .await?;
@@ -587,7 +618,7 @@ impl Config {
             // hierarchy so its requests stay live. Load it from the root
             // itself so the result does not depend on where mise runs.
             let (root_cfg, root_config_files) = match (root_toolset, self.monorepo_root()) {
-                (RootToolset::FromRoot, Some(root)) => {
+                (RootToolset::FromRoot | RootToolset::Beside, Some(root)) => {
                     let files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
                     // Rendered with the root's own vars and env, not the
                     // current project's.
@@ -598,17 +629,30 @@ impl Config {
                 }
                 _ => (self.clone(), base_config_files),
             };
-            for (path, cf) in &root_config_files {
+            let beside = root_toolset == RootToolset::Beside;
+            for (path, cf) in root_config_files.iter().filter(|_| !beside) {
                 config_files
                     .entry(path.clone())
                     .or_insert_with(|| cf.clone());
             }
+            let project = project_tools(
+                self,
+                self.monorepo_root().unwrap_or_default(),
+                &root_config_files,
+            )?;
+            projects.push(Arc::clone(&project));
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
+                .for_project(project)
                 .without_runtime_args()
                 .build(&root_cfg)
                 .await?;
-            extend_monorepo_tool_request_set(&mut union, &root_trs);
+            let into = if beside {
+                &mut root_requests
+            } else {
+                &mut union
+            };
+            extend_monorepo_tool_request_set(into, &root_trs);
         }
 
         // No config root replaces an entry of a global override file, or of the
@@ -628,6 +672,11 @@ impl Config {
             config_files,
             tool_request_set: union,
             repo_urls,
+            projects,
+            root_requests,
+            unsettled: None,
+            unsettled_tasks: vec![],
+            settled: Default::default(),
         })
     }
 }
@@ -642,12 +691,47 @@ enum RootToolset {
     Invocation,
     /// The monorepo root's own hierarchy, independent of the current directory.
     FromRoot,
+    /// As `FromRoot`, but in [`MonorepoUnion::root_requests`].
+    Beside,
 }
 
 pub struct MonorepoUnion {
     pub config_files: ConfigMap,
     pub tool_request_set: ToolRequestSet,
     pub repo_urls: HashMap<String, String>,
+    /// The aliases and plugins of each project whose requests these are.
+    projects: Vec<Arc<ProjectTools>>,
+    /// The root directory's own requests, where `tool_request_set` leaves them out:
+    /// installing everything includes them, so they take part in settling.
+    root_requests: ToolRequestSet,
+    /// The requests as the projects make them, once [`Self::settle_backends`] changed
+    /// `tool_request_set`.
+    unsettled: Option<ToolRequestSet>,
+    /// The same for the tools of tasks.
+    unsettled_tasks: Vec<ToolRequest>,
+    settled: backends::Settled,
+}
+
+/// What the project in `root`, whose hierarchy is `config_files`, says its tool names are.
+fn project_tools(
+    config: &Config,
+    root: PathBuf,
+    config_files: &ConfigMap,
+) -> Result<Arc<ProjectTools>> {
+    let aliases = load_aliases(config_files)?
+        .into_iter()
+        .filter_map(|(name, alias)| Some((name, alias.backend?)))
+        .collect();
+    let plugins = load_plugins(config_files)?;
+    let config = config.with_config_files(config_files.clone());
+    Ok(Arc::new(ProjectTools::new(
+        root,
+        aliases,
+        plugins,
+        Box::new(move |short, version| {
+            lockfile::get_locked_backend_for_version(&config, short, version)
+        }),
+    )))
 }
 
 /// `dir`'s full hierarchy (ancestors up to the filesystem ceiling, then global
@@ -674,16 +758,26 @@ fn extend_monorepo_tool_request_set(union: &mut ToolRequestSet, requests: &ToolR
     for (_ba, tool_requests, source) in requests.iter() {
         for request in tool_requests {
             let already_present = union.tools.get(request.ba()).is_some_and(|existing| {
-                existing.iter().any(|existing| {
-                    existing.version() == request.version()
-                        && existing.options() == request.options()
-                })
+                existing
+                    .iter()
+                    .any(|existing| same_install(existing, request))
             });
             if !already_present {
                 union.add_version(request.clone(), source);
             }
         }
     }
+}
+
+/// Whether two projects ask for the same thing by the same tool name.
+fn same_install(a: &ToolRequest, b: &ToolRequest) -> bool {
+    let other_project = [a, b]
+        .iter()
+        .any(|request| request.ba().project().is_some());
+    a.ba() == b.ba()
+        && a.version() == b.version()
+        && a.options() == b.options()
+        && (!other_project || a.ba().full() == b.ba().full())
 }
 
 const MONOREPO_LOCKFILE_WARN_AT: &str = "2026.12.0";

@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+
+# `mise install --monorepo` installs, for each project, the backend that the
+# project's own `[tool_alias]` and `[plugins]` choose for a tool, as `mise
+# install` run in that project does.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+
+echo "=== each project's own alias is installed, from any directory ==="
+for dir in . packages/a packages/b; do
+  reset_installs
+  assert_fail "cd $dir && mise install --monorepo --dry-run-code"
+  assert_succeed "cd $dir && mise install --monorepo >$HOME/output 2>&1"
+  assert_not_contains "cat $HOME/output" "WARN"
+  # the output tells the two apart
+  assert_contains "cat $HOME/output" ":kit)"
+  assert_kits "one 1.0.0" "two 1.0.0"
+  # --force and a tool name install both as well
+  assert_succeed "cd $dir && mise install --monorepo --force"
+  reset_installs
+  assert_succeed "cd $dir && mise install --monorepo kit"
+  assert_kits "one 1.0.0" "two 1.0.0"
+  # and so does a version, here also one that no config asks for
+  reset_installs
+  assert_succeed "cd $dir && mise install --monorepo kit@1.0.0"
+  assert_kits "one 1.0.0" "two 1.0.0"
+  assert_contains "cd $dir && mise install --monorepo kit@2.0.0 --dry-run 2>&1 | grep -c 'kit@2.0.0'" "2"
+done
+assert_contains "mise ls --monorepo kit" "packages/a/mise.toml"
+assert_contains "mise ls --monorepo kit" "packages/b/mise.toml"
+
+echo "=== with a version of its own ==="
+printf '[tools]\nkit = "2"\n\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0" "two 2.0.0"
+
+echo "=== a tool of the root config that a project gives another backend ==="
+printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
+rm packages/a/mise.toml
+printf '[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+# a directory needs a config file to be a project
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0" "two 1.0.0"
+cp ../root.toml mise.toml
+
+echo "=== an alias that only one project has ==="
+printf 'monorepo_root = true\n[monorepo]\nconfig_roots = ["packages/*"]\n' >mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "one:kit"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0" "two 1.0.0"
+cp ../root.toml mise.toml
+
+echo "=== a plugin that only one project has ==="
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "three:kit"\n[plugins]\n"vfox-backend:three" = "%s"\n' "$THREE" >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0" "three 1.0.0"
+
+echo "=== an os on the command line replaces that of each project ==="
+printf '[tools]\nkit = { version = "1.0.0", os = ["%s"] }\n' windows >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+os=linux
+[[ $(uname) != Darwin ]] || os=macos
+assert_succeed "mise install --monorepo 'kit[os=$os]@1.0.0'"
+assert_contains "mise ls --installed 2>&1" "1.0.0"
+assert "grep -rlE 'echo (one|two) 1.0.0' $MISE_DATA_DIR/installs --include=kit | wc -l | tr -d ' '" "2"
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+
+echo "=== the options of an alias stay with it ==="
+sed -i.bak 's/one:kit/one:kit[flavor=salt]/' mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0 salt" "two 1.0.0"
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit[flavor=mint]"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0 salt" "two 1.0.0 mint"
+# written in `[tools]`, an option belongs to the project's entry
+printf '[tools]\nkit = { version = "1.0.0", flavor = "lime" }\n[tool_alias]\nkit = "two:kit[flavor=mint]"\n' >packages/b/mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0 salt" "two 1.0.0 lime"
+cp ../root.toml mise.toml
+# which a version named on the command line gets as well, and no other project's does. The
+# files show what this install did, as running the tool would install it again.
+kits="find $MISE_DATA_DIR/installs -path '*/bin/kit' -exec tail -n 1 {} + | grep -o 'echo .*' | sort"
+for version in 1.0.0 2.0.0; do
+  reset_installs
+  assert_succeed "mise install --monorepo kit@$version"
+  assert "$kits" "echo one $version
+echo two $version lime"
+done
+
+echo "=== each project's lockfile records its own backend ==="
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = false/' mise.toml
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_contains "cat packages/a/mise.lock" 'backend = "one:kit"'
+assert_contains "cat packages/b/mise.lock" 'backend = "two:kit"'
+assert_kits "one 1.0.0" "two 1.0.0"
+rm packages/*/mise.lock
+# also where the lockfile of the root has another version for the same request
+cp mise.toml ../lock.toml
+printf '\n[tools]\nkit = "latest"\n' >>mise.toml
+printf '[tools]\nkit = "latest"\n' >packages/a/mise.toml
+printf '[[tools.kit]]\nversion = "1.0.0"\nbackend = "one:kit"\n' >mise.lock
+printf '[[tools.kit]]\nversion = "2.0.0"\nbackend = "one:kit"\n' >packages/a/mise.lock
+reset_installs
+assert_succeed "mise deps install --monorepo"
+assert "cd packages/a && MISE_OFFLINE=1 mise x -- kit" "one 2.0.0"
+mv ../lock.toml mise.toml
+rm mise.lock packages/*/mise.lock
+
+echo "=== a lockfile keeps a tool on the backend the registry had before ==="
+# only one project's lockfile does
+printf '[tools]\nripgrep = "14.1.1"\n' | tee packages/a/mise.toml >packages/b/mise.toml
+cat >packages/b/mise.lock <<'TOML'
+[[tools.ripgrep]]
+version = "14.1.1"
+backend = "cargo:ripgrep"
+TOML
+assert "mise install --monorepo --dry-run 2>&1 | grep -c 'ripgrep@14.1.1'" "2"
+# the lockfile of every project does, so no project differs
+sed -i.bak 's/^lockfile = false/lockfile = true/' mise.toml
+mv packages/b/mise.lock mise.lock
+for dir in . packages/a packages/b; do
+  assert "cd $dir && mise install --monorepo --dry-run 2>&1 | grep -c 'ripgrep@14.1.1'" "1"
+  assert_not_contains "cd $dir && mise install --monorepo --dry-run 2>&1" "comes from"
+done

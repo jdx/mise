@@ -5977,7 +5977,7 @@ fn tools_by_source_for_update(
             .or_default()
             .entry(new_tv.ba().short.to_string())
             .or_default();
-        existing_versions.retain(|tv| tv.request.version() != new_tv.request.version());
+        remove_replaced(existing_versions, new_tv);
         let mut new_tv = new_tv.clone();
         new_tv.strip_install_path_identity();
         existing_versions.push(new_tv);
@@ -5989,6 +5989,22 @@ fn tools_by_source_for_update(
         }
     }
     tools_by_source
+}
+
+/// Remove from `versions` what `new` was installed for. Projects of a monorepo can ask for
+/// what one config file requests with options of their own, and each of those has an entry:
+/// where one has the options of `new`, the others stay.
+fn remove_replaced(versions: &mut Vec<ToolVersion>, new: &ToolVersion) {
+    let same_request = |tv: &ToolVersion| {
+        tv.ba() == new.ba()
+            && tv.request.version() == new.request.version()
+            && tv.request.source() == new.request.source()
+    };
+    let same_options = |tv: &ToolVersion| tv.request.options() == new.request.options();
+    let has_same = versions
+        .iter()
+        .any(|tv| same_request(tv) && same_options(tv));
+    versions.retain(|tv| !same_request(tv) || (has_same && !same_options(tv)));
 }
 
 /// The tools with a lazy request left unresolved, by source. Such a request has no
@@ -6204,11 +6220,7 @@ pub(crate) async fn update_lockfiles(
                 let versions = tool_versions_by_short
                     .entry(new_version.short().to_string())
                     .or_default();
-                versions.retain(|tv| {
-                    tv.ba() != new_version.ba()
-                        || tv.request.version() != new_version.request.version()
-                        || tv.request.source() != new_version.request.source()
-                });
+                remove_replaced(versions, new_version);
                 versions.push(new_version.clone());
             } else if let Some(key) = tool_versions_by_short
                 .keys()

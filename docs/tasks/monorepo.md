@@ -323,6 +323,31 @@ Pass tool names to install only those tools, keeping every configured version:
 mise install --monorepo node
 ```
 
+Each project gets the backend that its own [`[tool_alias]`](/dev-tools/aliases.html)
+and `[plugins]` choose, as with `mise install` in its directory, also when you name a
+version, as in `mise install --monorepo terraform@1.9.0`. When the root sets
+`terraform = "aqua:hashicorp/terraform"` and `packages/legacy` sets
+`terraform = "asdf:mise-plugins/mise-hashicorp"`, both are installed.
+
+Two backends cannot provide the same version of a tool under one name when they
+would share an install directory or a lockfile. They share a directory in the default
+[install layout](/dev-tools/install-layout.html), and in every layout with `--shared`
+or `--system`. Every project then gets the same backend, with a warning that names the
+project and the backend it does not get: the backend that the lockfile records, else
+the one that the monorepo root chooses, else that of the first config root that asks
+for the tool. The install uses the options of the project whose backend it is. The
+lockfile has an entry for the options of each project, so that `mise install` in any of
+them finds its own. To use both backends, do one of these:
+
+- Set [`install_layout = "identity"`](/dev-tools/install-layout.html) (experimental),
+  which keeps the installs of each backend apart, and do not
+  [share a lockfile](#lockfiles) between the projects.
+- Use the backend's full name in the project that differs, such as
+  `"asdf:mise-plugins/mise-hashicorp" = "1.9.0"` in its `[tools]`.
+
+A plugin is installed once for each name. When two projects declare different sources
+for one name in `[plugins]`, every project gets the same one, with a warning.
+
 With `skills.auto_sync` on, the install also links each project's agent skills in
 that project; see
 [Keep project links up to date](/dev-tools/packslip-resources.html#auto-sync-monorepo).

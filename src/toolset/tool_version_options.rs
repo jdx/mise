@@ -446,6 +446,24 @@ impl ResolvedToolOptions {
         &mut self.options
     }
 
+    /// Take the options of `other` that say where and when it wants the tool, or go
+    /// without them as it does. The rest say what is installed.
+    pub(super) fn copy_eligibility(&mut self, other: &Self) {
+        self.options.os.clone_from(&other.options.os);
+        self.options.lazy = other.options.lazy;
+        self.options.lazy_bins.clone_from(&other.options.lazy_bins);
+        for key in ["os", "lazy", "lazy_bins"] {
+            match other.source_for_key(key) {
+                Some(source) => {
+                    self.sources.insert(key.to_string(), source);
+                }
+                None => {
+                    self.sources.shift_remove(key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn into_effective(self) -> ToolVersionOptions {
         self.options
     }

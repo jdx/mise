@@ -13,12 +13,14 @@ use crate::toolset::tool_request::ToolRequest;
 ///
 /// This deliberately matches the historical progress identity. A request's
 /// source controls resolution, but must not leak into user-facing progress
-/// rows or result bookkeeping.
+/// rows or result bookkeeping. Its backend is named only where the config of
+/// another project chooses it, since the same name can then be two tools.
 pub(super) type ToolKey = String;
 
 /// Creates the stable progress/result key for a ToolRequest.
-pub(crate) fn tool_key(tr: &ToolRequest) -> ToolKey {
-    format!("{}@{}", tr.ba().short, tr.version())
+pub fn tool_key(tr: &ToolRequest) -> String {
+    let ba = tr.ba();
+    format!("{}@{}{}", ba.short, tr.version(), ba.project_label())
 }
 
 /// Creates a scope-aware key for dependency scheduling and deduplication.
@@ -29,34 +31,44 @@ pub(crate) fn graph_key(tr: &ToolRequest) -> ToolKey {
     format!("{}#{}", tool_key(tr), tr.source())
 }
 
-fn install_destination_key(tr: &ToolRequest) -> String {
-    format!("{}@{}", tr.ba().short, tr.version())
-}
-
 /// Multiple option variants cannot safely share one install destination.
 /// Reject them before any install job starts instead of letting one variant
 /// silently satisfy (or race with) another.
 pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()> {
-    let mut seen: HashMap<String, (&ToolRequest, ToolVersionOptions)> = HashMap::new();
+    let mut seen: HashMap<String, Vec<(&ToolRequest, ToolVersionOptions)>> = HashMap::new();
     for request in requests {
-        let key = install_destination_key(request);
+        let key = format!("{}@{}", request.ba().short, request.version());
         let options = comparable_options(request);
-        if let Some((existing_request, existing)) = seen.get(&key)
-            && existing != &options
+        let others = seen.entry(key.clone()).or_default();
+        if let Some((existing, _)) = others
+            .iter()
+            .find(|(other, existing)| existing != &options && !has_own_backend(other, request))
         {
             bail!(
                 "conflicting options for {key}: multiple requests share the same install destination{}",
-                describe_option_conflict(existing_request, request)
+                describe_option_conflict(existing, request)
             );
         }
-        seen.insert(key, (request, options));
+        others.push((request, options));
     }
     Ok(())
 }
 
-/// A request's options with different spellings of the same install made equal.
+/// Whether projects of a monorepo give the tool name of these requests different
+/// backends. Two that would share a directory were settled on one before.
+fn has_own_backend(a: &ToolRequest, b: &ToolRequest) -> bool {
+    (a.ba().project().is_some() || b.ba().project().is_some())
+        && a.ba().full_without_opts() != b.ba().full_without_opts()
+}
+
+/// A request's options with different spellings of the same install made equal. `os`
+/// and `lazy` say where and when to install and not what: requests that they rule out are
+/// left out before.
 fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
     let mut options = request.options();
+    options.os = None;
+    options.lazy = None;
+    options.lazy_bins.clear();
     if is_core_rust(request) {
         crate::plugins::core::rust::canonicalize_list_options(&mut options);
     }

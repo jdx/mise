@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+
+# A lockfile has one entry, and so one backend, for a version of a tool. `mise install
+# --monorepo` and `mise lock` then use one backend for every project that shares the
+# lockfile, whichever directory they run in, and say so.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+
+echo "=== projects that share a lockfile share the backend of a version ==="
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+sed -i.bak 's/^config_roots.*/&\nlockfile = true/' mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  rm -f mise.lock
+  assert_contains "cd $dir && mise install --monorepo 2>&1" "kit@1.0.0 comes from one:kit for every project, not from two:kit as ~/workdir/repo/packages/b"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  # which is what a run in the project uses
+  assert_kits "one 1.0.0" "one 1.0.0"
+  rm mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "not from two:kit"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  # and says so again for the entry it finds
+  assert_contains "cd $dir && mise lock 2>&1" "not from two:kit"
+  # a version named on the command line is no different
+  reset_installs
+  assert_contains "cd $dir && mise install --monorepo kit@1.0.0 2>&1" "not from two:kit"
+  assert_kits "one 1.0.0" "one 1.0.0"
+  assert_not_contains "cd $dir && mise ls --monorepo kit" "missing"
+  assert "grep -c 'backend = ' mise.lock" "1"
+done
+# also when both projects get the tool from the root's `[tools]`
+printf '\n[tools]\nkit = "1.0.0"\n' >>mise.toml
+printf '[env]\nA = "1"\n' >packages/a/mise.toml
+printf '[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  rm -f mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert "grep -c 'backend = ' mise.lock" "1"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+done
+sed -i.bak '/^\[tools\]/,$d' mise.toml
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+# another version has an entry, and so a backend, of its own
+printf '[tools]\nkit = "2.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  rm -f mise.lock
+  assert_not_contains "cd $dir && mise lock 2>&1" "WARN"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  assert_contains "cat mise.lock" 'backend = "two:kit"'
+  assert_succeed "cd $dir && mise install --monorepo"
+  assert_kits "one 1.0.0" "two 2.0.0"
+  # unless the command line gives both the same version
+  assert_contains "cd $dir && mise lock kit@1.0.0 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert_not_contains "cat mise.lock" 'backend = "two:kit"'
+done
+# nothing of the backend that gives way is locked, such as the Python it selects
+printf '[tools]\nkit = "1.38.0"\n' >packages/a/mise.toml
+printf '[tools]\nkit = { version = "1.38.0", python = "3.12" }\n[tool_alias]\nkit = "pipx:yamllint"\n' >packages/b/mise.toml
+for args in "" "kit"; do
+  rm mise.lock
+  touch mise.lock
+  assert_succeed "MISE_PYPI_UVX=0 mise lock $args"
+  assert_contains "cat mise.lock" 'backend = "one:kit"'
+  assert_not_contains "cat mise.lock" "tools.python"
+  # and the check does not ask for it
+  for dir in . packages/a packages/b; do
+    assert_contains "cd $dir && mise lock --check" "is up to date"
+  done
+done
+# nor for what another version from the used backend selects
+sed -i.bak 's/"one:kit"/"pipx:yamllint"/' mise.toml
+mkdir packages/c
+printf '[tools]\nkit = "1.38.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/c/mise.toml
+for order in "a b" "b a"; do
+  read -r other used <<<"$order"
+  printf '[tools]\nkit = { version = "1.37.0", extras = "dev" }\n' >"packages/$other/mise.toml"
+  printf '[tools]\nkit = "1.38.0"\n' >"packages/$used/mise.toml"
+  rm mise.lock
+  assert_contains "MISE_PYPI_UVX=0 mise lock 2>&1" "comes from pipx:yamllint for every project, not from two:kit"
+  for dir in . packages/a packages/b packages/c; do
+    assert_contains "cd $dir && MISE_PYPI_UVX=0 mise lock --check" "is up to date"
+  done
+done
+rm -r packages/c
+sed -i.bak 's/"pipx:yamllint"/"one:kit"/' mise.toml
+# whether a project's tool is lazy does not matter to the lockfile
+for lazy in a b; do
+  printf '[tools]\nkit = "1.0.0"\n' | tee packages/a/mise.toml >packages/b/mise.toml
+  printf '[tools]\nkit = { version = "1.0.0", lazy = true, lazy_bins = ["kit"] }\n' >"packages/$lazy/mise.toml"
+  printf '[tool_alias]\nkit = "two:kit"\n' >>packages/b/mise.toml
+  rm mise.lock
+  assert_contains "mise lock 2>&1" "comes from one:kit for every project, not from two:kit"
+  assert "grep -c '^\[\[tools.kit' mise.lock" "1"
+  for dir in . packages/a packages/b; do
+    assert_contains "cd $dir && mise lock --check" "is up to date"
+  done
+done
+# a tool that no locked platform wants does not decide on the backend
+cp mise.toml ../shared.toml
+printf 'lockfile_platforms = ["linux-x64", "macos-arm64"]\n' >>mise.toml
+printf '[tools]\nkit = { version = "1.0.0", os = ["windows"] }\n' >packages/a/mise.toml
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for args in "" "kit"; do
+  rm mise.lock
+  touch mise.lock
+  assert_not_contains "mise lock $args 2>&1" "WARN"
+  assert "grep 'backend = ' mise.lock" 'backend = "two:kit"'
+done
+# but one for another platform than this does, so that everyone writes the same lockfile
+for os in linux macos; do
+  printf '[tools]\nkit = { version = "1.0.0", os = ["%s"] }\n' "$os" >packages/a/mise.toml
+  rm mise.lock
+  touch mise.lock
+  assert_contains "mise lock 2>&1" "comes from one:kit for every project, not from two:kit"
+  assert "grep 'backend = ' mise.lock" 'backend = "one:kit"'
+done
+cp ../shared.toml mise.toml
+printf '[tools]\nkit = "1.0.0"\n' >packages/a/mise.toml
+# a plugin that only one project lists is installed first, to know which version `1` is
+printf '[tools]\nkit = "1"\n[tool_alias]\nkit = "three:kit"\n[plugins]\n"vfox-backend:three" = "%s"\n' "$THREE" >packages/b/mise.toml
+for dir in . packages/b; do
+  rm -rf mise.lock "$MISE_DATA_DIR/plugins/three" "$MISE_CACHE_DIR"
+  touch mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "kit@1.0.0 comes from one:kit for every project, not from three:kit"
+  assert "grep 'version = \"' mise.lock" 'version = "1.0.0"'
+  assert_contains "mise lock --check" "is up to date"
+done
+# a global config's tools have a lockfile of their own
+printf '[tools]\nkit = "2.0.0"\n' >"$MISE_CONFIG_DIR/config.toml"
+printf '[tools]\nkit = "1.0.0"\n[tool_alias]\nkit = "two:kit"\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  rm -f mise.lock
+  assert_contains "cd $dir && mise lock 2>&1" "kit@1.0.0 comes from one:kit for every project"
+  assert_not_contains "cat mise.lock" '"2.0.0"'
+  assert_not_contains "cat mise.lock" 'backend = "two:kit"'
+done
+rm "$MISE_CONFIG_DIR/config.toml"

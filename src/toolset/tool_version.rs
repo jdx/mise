@@ -543,7 +543,7 @@ impl ToolVersion {
             && !matches!(request.source(), ToolSource::Argument)
     }
 
-    fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
+    pub(super) fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
         self.before_date = before_date;
         self
     }
@@ -606,29 +606,7 @@ impl ToolVersion {
 
     fn from_lockfile(mut request: ToolRequest, lt: LockfileTool) -> Self {
         if let Some(backend_full) = &lt.backend {
-            // A lock names a URL backend without its credentials. When it is
-            // the request's own backend, the request's spelling, credentials
-            // included, is what an install uses.
-            let backend = Arc::new(BackendArg::new(
-                request.ba().short.clone(),
-                Some(install_state::with_request_credentials(
-                    &request.ba().full(),
-                    backend_full.clone(),
-                )),
-            ));
-            // The registry's options are for the backend it chose; the lock's
-            // backend would read them as its own settings and record them.
-            if request.registry_options_are_not_for(backend_full) {
-                request = request.without_registry_options();
-            }
-            match &mut request {
-                ToolRequest::Version { backend: b, .. }
-                | ToolRequest::Prefix { backend: b, .. }
-                | ToolRequest::Ref { backend: b, .. }
-                | ToolRequest::Sub { backend: b, .. }
-                | ToolRequest::Path { backend: b, .. }
-                | ToolRequest::System { backend: b, .. } => *b = backend,
-            }
+            request = request.with_recorded_backend(backend_full);
         }
         // Lockfile options have already selected the matching lock entry; keep
         // the original request options so config/core install behavior survives.
@@ -1040,7 +1018,7 @@ impl ToolVersion {
             style(install_state::state_short(&self.ba().short))
                 .blue()
                 .for_stderr(),
-            style(&format!("@{}", self.version)).for_stderr()
+            style(&format!("@{}{}", self.version, self.ba().project_label())).for_stderr()
         )
     }
     /// The logical name of this version as a path component: the version, a

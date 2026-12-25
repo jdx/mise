@@ -4,7 +4,7 @@ use eyre::{Result, bail};
 
 use crate::config::Config;
 use crate::deps::{DepsEngine, DepsOptions, DepsProviderApplicability, DepsStepResult};
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 
 /// Install project dependencies
 ///
@@ -64,8 +64,8 @@ pub(crate) struct DepsInstall {
 impl DepsInstall {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+        let mut monorepo_union = if self.monorepo {
+            Some(config.monorepo_union_to_settle().await?)
         } else {
             None
         };
@@ -107,6 +107,26 @@ impl DepsInstall {
             Some(union) => config.with_config_files(union.config_files.clone()),
             None => config.clone(),
         };
+        if let Some(union) = &mut monorepo_union {
+            // Which version a request is, and so what it shares, is up to its backend.
+            if union.has_other_backends() && !self.explain {
+                union
+                    .ensure_plugins_installed(&install_config, self.dry_run)
+                    .await?;
+            }
+            union
+                .settle_backends(
+                    &install_config,
+                    &crate::config::SettleOptions {
+                        resolve: ResolveOptions::without_lockfile_warnings(),
+                        installing: true,
+                        keeps_installed: true,
+                        destination: None,
+                    },
+                    &mut [],
+                )
+                .await?;
+        }
         let mut ts = match &monorepo_union {
             Some(union) => {
                 let mut ts: Toolset = union.tool_request_set.clone().into();
@@ -151,6 +171,10 @@ impl DepsInstall {
 
         let install_opts = InstallOptions {
             missing_args_only: false,
+            settled_versions: monorepo_union
+                .as_ref()
+                .map(|union| union.settled_versions())
+                .unwrap_or_default(),
             dry_run: self.dry_run,
             ..Default::default()
         };
