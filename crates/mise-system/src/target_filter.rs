@@ -44,15 +44,14 @@ struct Selection<'a> {
 pub struct Selected {
     pub files: Vec<FileRequest>,
     pub edits: Vec<EditRequest>,
-    /// the arguments that name nothing
+    /// the arguments that name nothing, or a path in a tree whose source does
+    /// not exist (see [`missing_source`])
     pub unmatched: Vec<String>,
 }
 
 /// The requests `filters` name, in their order; everything without filters.
 /// Entries of a tree come back narrowed to the named paths (see
-/// [`FileRequest::only`]), so validate the composed footprint before this. A
-/// path in a tree whose source does not exist is an error, not an unmatched
-/// argument, which apply leaves out once it has reloaded the config.
+/// [`FileRequest::only`]), so validate the composed footprint before this.
 pub fn select(
     all_files: &[FileRequest],
     all_edits: &[EditRequest],
@@ -82,14 +81,10 @@ pub fn select(
             continue;
         }
         let path = files::resolve_target_arg(&from_cwd);
-        if let Some(req) = missing_source_above(all_files, &path) {
-            let target = req.target.display_user();
-            eyre::bail!(
-                "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
-                req.source.display_user(),
-            );
-        }
-        if !path.is_absolute() || !selection.pick_path(&path)? {
+        if !path.is_absolute()
+            || missing_source_above(all_files, &path).is_some()
+            || !selection.pick_path(&path)?
+        {
             unmatched.push(filter.clone());
         }
     }
@@ -199,6 +194,20 @@ fn missing_source_above<'a>(files: &'a [FileRequest], path: &Path) -> Option<&'a
     })
 }
 
+/// The error for the first of the unmatched `filters` that names a path in a
+/// tree whose source does not exist. Apply may leave out an argument that a
+/// config it wrote no longer declares, but not one of these.
+pub fn missing_source(all_files: &[FileRequest], filters: &[String]) -> Option<eyre::Report> {
+    filters.iter().find_map(|filter| {
+        let req = missing_source_above(all_files, &named_path(filter)?)?;
+        let target = req.target.display_user();
+        Some(eyre::eyre!(
+            "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
+            req.source.display_user(),
+        ))
+    })
+}
+
 /// The error for `filters` that name nothing.
 pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
     for filter in filters {
@@ -215,6 +224,9 @@ pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
                 req.source.display_user(),
             );
         }
+    }
+    if let Some(err) = missing_source(all_files, filters) {
+        return err;
     }
     eyre::eyre!("no dotfiles matched target filter: {}", filters.join(", "))
 }

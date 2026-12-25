@@ -56,6 +56,10 @@ fn select_requests(
             &selected.unmatched,
         ));
     }
+    if let Some(err) = crate::system::target_filter::missing_source(&all_files, &selected.unmatched)
+    {
+        return Err(err);
+    }
     Ok((selected.files, selected.edits))
 }
 

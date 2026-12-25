@@ -284,6 +284,24 @@ assert_succeed "test -e ~/.config/mise/conf.d/more.toml"
 assert_fail "test -e ~/both/app/f"
 rm "$HOME/.config/mise/conf.d/more.toml"
 
+# status still finds what a group left in such a tree
+mkdir -p gone
+echo 1 >gone/f
+cat <<EOF >mise.toml
+[dotfile_groups.gone]
+root = "$PWD/gone"
+target = "~/nest"
+mode = "copy"
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"~/nest" = { source = "$HOME/missing", mode = "symlink-each" }
+EOF
+assert_contains "mise dot status '~/nest/f'" "orphaned"
+assert_fail "mise dot status '~/nest/g'" "whose source ~/missing does not exist"
+rm "$HOME/nest/f"
+
 # --- a plain directory entry, moved to another source ---
 
 mkdir -p one/sub two/sub
