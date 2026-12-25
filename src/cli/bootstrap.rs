@@ -462,6 +462,44 @@ type DotfileEntries = (
     Vec<system::edits::EditRequest>,
 );
 
+/// The configuration that a dry run of the dotfiles step before the tools
+/// arrives at, and the entries it applies. As there, mise's own configuration
+/// is written first, and then what the new one declares.
+fn simulate_early_dotfiles(
+    config: &Arc<Config>,
+    texts: &mut DryRunTexts,
+) -> Result<(Arc<Config>, DotfileEntries)> {
+    let early = |config: &Config| -> Result<DotfileEntries> {
+        let split = system::files::split_by_tools(
+            system::files::files_from_config(config)?,
+            system::edits::edits_from_config(config)?,
+        );
+        Ok(split.early)
+    };
+    let mut simulate = |config: &Config, (files, edits): &DotfileEntries| {
+        let simulated = simulate_dotfiles_dry_run(config, files, edits, texts)?;
+        checked(config.with_bootstrap_dry_run_config_files(simulated)?)
+    };
+    let (files, mut edits) = early(config)?;
+    let files =
+        system::files::with_dependencies(&files, |req| is_config_target(config, &req.target));
+    edits.retain(|req| is_config_target(config, &req.path));
+    let first = (files, edits);
+    let config = simulate(config, &first)?;
+    let done = first
+        .0
+        .iter()
+        .map(|req| format!("{req:?}"))
+        .chain(first.1.iter().map(|req| format!("{req:?}")))
+        .collect::<HashSet<_>>();
+    let mut rest = early(&config)?;
+    rest.0.retain(|req| !done.contains(&format!("{req:?}")));
+    rest.1.retain(|req| !done.contains(&format!("{req:?}")));
+    let config = simulate(&config, &rest)?;
+    let entries = ([first.0, rest.0].concat(), [first.1, rest.1].concat());
+    Ok((config, entries))
+}
+
 /// Which `[dotfiles]` entries a dotfiles step applies.
 enum DotfilesStep {
     /// all but the ones that wait for `[tools]`
@@ -1538,14 +1576,9 @@ impl Bootstrap {
             if self.dry_run && in_user_part {
                 // the step before the tools was another process: start from the
                 // configuration that it would have written
-                let (files, edits) = system::files::split_by_tools(
-                    system::files::files_from_config(&config)?,
-                    system::edits::edits_from_config(&config)?,
-                )
-                .early;
-                let simulated =
-                    simulate_dotfiles_dry_run(&config, &files, &edits, &mut simulated_bodies)?;
-                config = checked(config.with_bootstrap_dry_run_config_files(simulated)?)?;
+                let (simulated, entries) = simulate_early_dotfiles(&config, &mut simulated_bodies)?;
+                config = simulated;
+                early_entries = Some(entries);
             }
             let (files, edits) = system::files::split_by_tools(
                 system::files::files_from_config(&config)?,
