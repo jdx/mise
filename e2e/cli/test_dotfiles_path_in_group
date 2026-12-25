@@ -389,3 +389,15 @@ EOF
 assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
 assert "cat ~/swapped/sibling" "keep"
 assert "cat swap/a" "a"
+
+# an entry that leaves its target alone does not replace it
+mkdir kept
+echo a >kept/a
+ln -s kept stage
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/stage" = { content = "seed", create_if_missing = true }
+"~/kept" = { source = "$PWD/stage", mode = "copy", depends = ["$PWD/stage"] }
+EOF
+assert_succeed "mise dot apply --yes '$PWD/stage' '~/kept/a'"
+assert "cat ~/kept/a" "a"

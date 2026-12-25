@@ -6057,7 +6057,8 @@ fn waits_for(from: usize, to: usize, edges: &[Vec<usize>]) -> bool {
     false
 }
 
-/// The targets `requests` create, and whether each deploys a directory.
+/// The targets `requests` create, and whether each deploys a directory. One
+/// that `create_if_missing` leaves alone stays what it is on disk.
 /// `pending` are those of earlier rounds.
 fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
     requests
@@ -6067,6 +6068,7 @@ fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(
                 req.mode,
                 FileMode::Absent | FileMode::Permissions | FileMode::Track
             ) && !req.remove_empty
+                && !keeps_existing(req)
         })
         .map(|req| {
             // a directory an earlier round creates is not on disk yet in
