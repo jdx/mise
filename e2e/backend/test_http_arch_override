@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+
+# MISE_OS and MISE_ARCH choose the platform a tool is downloaded for. The url, the bin, the
+# checksum_url and the lockfile entry must all be that platform's. The url used to be the one
+# of the platform mise was built for, so the install failed the other platform's checksum.
+
+sha256() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+SRV="$PWD/srv"
+for platform in linux-x64 linux-arm64 macos-x64 macos-arm64; do
+  mkdir -p "$SRV/$platform"
+  printf '#!/bin/sh\necho "built for %s"\n' "$platform" >"$SRV/$platform/mytool"
+  printf '%s  mytool\n' "$(sha256 "$SRV/$platform/mytool")" >"$SRV/$platform/mytool.sha256"
+done
+start_http_server --dir "$SRV"
+BASE="http://127.0.0.1:${HTTP_PORT}"
+
+{
+  cat <<EOT
+[tools."http:by-table"]
+version = "1.0.0"
+
+[tools."http:by-template"]
+version = "1.0.0"
+bin = "by-template"
+url = "$BASE/{{ os() }}-{{ arch() }}/mytool"
+checksum_url = "$BASE/{{ os() }}-{{ arch() }}/mytool.sha256"
+EOT
+  for platform in linux-x64 linux-arm64 macos-x64 macos-arm64; do
+    cat <<EOT
+
+[tools."http:by-table".platforms.$platform]
+url = "$BASE/$platform/mytool"
+checksum_url = "$BASE/$platform/mytool.sha256"
+bin = "by-table-$platform"
+EOT
+  done
+} >mise.toml
+
+cat >stub <<EOT
+#!/usr/bin/env -S mise tool-stub
+tool = "http:by-stub"
+version = "1.0.0"
+
+[platforms.linux-x64]
+url = "$BASE/linux-x64/mytool"
+bin = "stub-linux-x64"
+
+[platforms.linux-arm64]
+url = "$BASE/linux-arm64/mytool"
+bin = "stub-linux-arm64"
+
+[platforms.macos-x64]
+url = "$BASE/macos-x64/mytool"
+bin = "stub-macos-x64"
+
+[platforms.macos-arm64]
+url = "$BASE/macos-arm64/mytool"
+bin = "stub-macos-arm64"
+EOT
+
+export MISE_LOCKFILE=1
+data_dir="$MISE_DATA_DIR"
+
+# Whatever machine runs this, at most one of these is its own platform.
+for os in linux macos; do
+  for arch in x64 arm64; do
+    export MISE_OS="$os" MISE_ARCH="$arch"
+    export MISE_DATA_DIR="$data_dir/$os-$arch"
+    rm -f mise.lock
+    touch mise.lock
+
+    mise install
+    assert "mise x -- by-table-$os-$arch" "built for $os-$arch"
+    assert "mise x -- by-template" "built for $os-$arch"
+    assert "mise tool-stub ./stub" "built for $os-$arch"
+
+    # What the lockfile records under this platform's key is this platform's too.
+    for tool in by-table by-template; do
+      entry="grep -A3 -F '[tools.\"http:$tool\".\"platforms.$os-$arch\"]' mise.lock"
+      assert_contains "$entry" "url = \"$BASE/$os-$arch/mytool\""
+      assert_contains "$entry" "checksum = \"sha256:$(sha256 "$SRV/$os-$arch/mytool")\""
+    done
+  done
+done
+
+# A platform the tool does not list is the one the error names.
+MISE_OS=linux MISE_ARCH=riscv64 MISE_DATA_DIR="$data_dir/riscv64" \
+  assert_fail_contains "mise install http:by-table" "No URL for platform linux-riscv64"

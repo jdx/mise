@@ -1,8 +1,10 @@
 // Shared template logic for backends
 use crate::backend::platform_target::PlatformTarget;
+use crate::config::Settings;
 use crate::file;
 use crate::hash;
 use crate::http::HTTP;
+use crate::platform::Platform;
 use crate::toolset::ToolVersion;
 use crate::toolset::ToolVersionOptions;
 use crate::ui::progress_report::SingleReport;
@@ -734,14 +736,33 @@ pub(crate) fn unpack_read_contents() -> bool {
     READ_CONTENTS.with(|read| read.get())
 }
 
-/// Returns all possible aliases for the current platform (os, arch),
-/// with the preferred spelling first (macos/x64, linux/x64, etc).
-/// Inside [`for_target`], those of its target.
+/// The platform an install on this machine downloads for: the one the `os` and `arch`
+/// settings (`MISE_OS`, `MISE_ARCH`) choose, which are this machine's unless set. Inside
+/// [`for_target`], its target.
+///
+/// Every option lookup and template of an install uses this one, and not the platform mise
+/// was built for, so that the `url`, its checksum and the lockfile key name the same build.
+/// `baseline` is there on an x64 CPU without AVX2, for `avx2()`.
+fn install_target() -> PlatformTarget {
+    unpack_target().unwrap_or_else(|| {
+        let mut platform = Platform::current();
+        if platform.arch == "x64" && !crate::platform::host_has_avx2() {
+            let musl = platform.libc() == Some("musl");
+            platform.qualifier = Some(if musl { "musl-baseline" } else { "baseline" }.to_string());
+        }
+        PlatformTarget::new(platform)
+    })
+}
+
+/// Returns all possible aliases for the platform installs download for (os, arch),
+/// with the preferred spelling first (macos/x64, linux/x64, etc): the configured
+/// platform (`MISE_OS`, `MISE_ARCH`), or inside [`for_target`], its target.
 pub(crate) fn platform_aliases() -> Vec<(String, String)> {
     if let Some(target) = unpack_target() {
         return target_platform_aliases(&target);
     }
-    os_arch_aliases(std::env::consts::OS, std::env::consts::ARCH)
+    let settings = Settings::get();
+    os_arch_aliases(settings.os(), settings.arch())
 }
 
 /// The spellings an option key may give `os`, the preferred one first.
@@ -807,21 +828,30 @@ pub(crate) fn lookup_with_fallback(opts: &ToolVersionOptions, key: &str) -> Opti
     lookup_platform_key(opts, key).or_else(|| opts.get_string(key))
 }
 
-/// The `url` a download for this machine takes, and the `bin` named with it.
+/// The `url` a download for a platform takes, and the `bin` named with it.
 pub(crate) struct PlatformDownload {
     pub(crate) url: Option<String>,
     pub(crate) bin: Option<String>,
 }
 
-/// The `url` and `bin` of this machine's download.
-///
-/// The `url` is the one [`lookup_with_fallback`] finds: that of the first spelling of this
-/// machine's platform (`macos-arm64`, then `darwin-arm64`, ...) that sets one, else the
-/// top-level `url`. The `bin` is [`platform_bin`] of the spelling that set the `url`. With no
-/// platform `url`, the `bin` is looked up by itself, as for an install whose artifact does not
-/// come from a `url`.
+/// The [`platform_download_on`] the platform installs download for ([`platform_aliases`]).
 pub(crate) fn platform_download(opts: &ToolVersionOptions) -> PlatformDownload {
-    for (os, arch) in platform_aliases() {
+    let (os, arch) = platform_aliases().remove(0);
+    platform_download_on(opts, &os, &arch)
+}
+
+/// The `url` and `bin` of the download for `os`-`arch`.
+///
+/// The `url` is that of the first spelling of the platform (`macos-arm64`, then
+/// `darwin-arm64`, ...) that sets one, else the top-level `url`. The `bin` is [`platform_bin`]
+/// of the spelling that set the `url`. With no platform `url`, the `bin` is looked up by
+/// itself, as for an install whose artifact does not come from a `url`.
+pub(crate) fn platform_download_on(
+    opts: &ToolVersionOptions,
+    os: &str,
+    arch: &str,
+) -> PlatformDownload {
+    for (os, arch) in os_arch_aliases(os, arch) {
         let platform = format!("{os}-{arch}");
         if let Some(url) = platform_entry_string(opts, &platform, "url") {
             return PlatformDownload {
@@ -832,7 +862,7 @@ pub(crate) fn platform_download(opts: &ToolVersionOptions) -> PlatformDownload {
     }
     PlatformDownload {
         url: opts.get_string("url"),
-        bin: lookup_with_fallback(opts, "bin"),
+        bin: platform_bin(opts, &preferred_platform_spelling(&format!("{os}-{arch}"))),
     }
 }
 
@@ -1038,31 +1068,29 @@ pub(crate) fn list_available_platforms_with_key(
 }
 
 pub(crate) fn template_string(template: &str, tv: &ToolVersion) -> String {
-    // `os()`/`arch()` resolve to the current host platform, or to the one
-    // `for_target` unpacks for.
-    if let Some(target) = unpack_target() {
-        return template_string_for_target(template, tv, &target);
-    }
-    render_template(template, &tv.version, crate::tera::get_tera(None))
+    // `os()`/`arch()` resolve to the platform the option lookups use, so a templated
+    // `url` names the build that `checksum_url` and the lockfile key do.
+    template_string_for_target(template, tv, &install_target())
 }
 
 /// Like [`template_string`] but renders `os()`/`arch()` for an explicit target
-/// platform instead of the current host. Used by cross-platform `mise lock` to
-/// build URLs and checksum-file URLs for platforms other than the one mise runs on.
+/// platform. Used by cross-platform `mise lock` to build URLs and checksum-file URLs for
+/// platforms other than the one mise runs on.
 pub(crate) fn template_string_for_target(
     template: &str,
     tv: &ToolVersion,
     target: &PlatformTarget,
 ) -> String {
-    render_template(
-        template,
-        &tv.version,
-        crate::tera::get_tera_for_target(
-            None,
-            target.os_name(),
-            target.arch_name(),
-            target.qualifier(),
-        ),
+    render_template(template, &tv.version, tera_for(target))
+}
+
+/// The template engine whose `os()`, `arch()`, `libc()` and `avx2()` answer for `target`.
+fn tera_for(target: &PlatformTarget) -> crate::tera::TeraEngine {
+    crate::tera::get_tera_for_target(
+        None,
+        target.os_name(),
+        target.arch_name(),
+        target.qualifier(),
     )
 }
 
@@ -1077,7 +1105,7 @@ pub(crate) fn template_string_strict(template: &str, version: Option<&str>) -> R
     if let Some(version) = version {
         ctx.insert("version", version);
     }
-    let mut tera = crate::tera::get_tera(None);
+    let mut tera = tera_for(&install_target());
     Ok(crate::tera::render_str(&mut tera, template, &ctx)?)
 }
 
