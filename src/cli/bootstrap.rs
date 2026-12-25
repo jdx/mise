@@ -1627,7 +1627,14 @@ impl Bootstrap {
         // the account's part leaves the hint to the root bootstrap.
         let packages_previewed = self.dry_run && !skip.contains(&BootstrapPart::Packages);
         if !skip.contains(&BootstrapPart::Tools) && !in_user_part && !packages_previewed {
-            Install::hint_missing_system_packages().await;
+            // root can neither check nor install the packages of the account's
+            // managers
+            let excluded = if as_user.is_some() {
+                &system::bootstrap_user::USER_MANAGERS[..]
+            } else {
+                &[]
+            };
+            Install::hint_missing_system_packages(excluded).await;
         }
 
         // Settings plugins run after tools, like package plugins: a plugin's `requires` may be a

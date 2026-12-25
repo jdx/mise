@@ -328,7 +328,7 @@ impl Install {
         };
         crate::install_tree::report();
         if !self.skip_packages_hint {
-            Self::hint_missing_system_packages().await;
+            Self::hint_missing_system_packages(&[]).await;
         }
         Ok(())
     }
@@ -348,8 +348,9 @@ impl Install {
     }
 
     /// one-time hint when `[bootstrap.packages]` entries are missing — mise
-    /// never installs system packages implicitly
-    pub(crate) async fn hint_missing_system_packages() {
+    /// never installs system packages implicitly. `excluded` managers are left
+    /// out: this process cannot install their packages
+    pub(crate) async fn hint_missing_system_packages(excluded: &[&str]) {
         // the status queries spawn package-manager processes; skip them
         // entirely once the hint has been shown (or is disabled)
         if !crate::hint::hint_would_display("system_packages_missing") {
@@ -360,9 +361,10 @@ impl Install {
         };
         // a contradictory declaration is reported by the commands that act
         // on packages; a passing hint stays quiet about it
-        let Ok(mgrs) = crate::system::packages_from_config(&config) else {
+        let Ok(mut mgrs) = crate::system::packages_from_config(&config) else {
             return;
         };
+        mgrs.retain(|mp| !excluded.contains(&mp.manager.name()));
         if mgrs.is_empty() {
             return;
         }
