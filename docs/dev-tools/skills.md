@@ -795,7 +795,8 @@ the direct link.
   script in the skill that reads other files of the package through a relative
   path does not find them there. A symlink in the skill is replaced by the file or
   directory it leads to, or left out with a warning when that is outside both the
-  package and your project's repository.
+  package and your project's repository. When the skill's own directory is outside
+  both, mise reports the skill and does not link it.
 - mise does not tell you when a new version of the package changes a key you
   override, as it does for a skill it upgrades itself.
 - A skill whose frontmatter is missing or is not valid YAML is reported and not
