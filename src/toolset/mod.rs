@@ -102,17 +102,22 @@ pub struct Toolset {
     pub source: Option<ToolSource>,
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
-    /// Entries of a config file that is not loaded, whose options late requests take.
-    /// See [`Toolset::take_options_from`].
-    unloaded_requests: tool_request_set::RuntimeOptionCandidates,
-    /// The config of the project those entries belong to, when one has a `postinstall` hook.
-    /// See [`Toolset::hook_view`].
-    unloaded_view: Option<Arc<Config>>,
+    /// See [`Toolset::take_options_from`]. Behind a pointer because only `mise use --path` has
+    /// it, while a nested task run holds many toolsets on a stack that is nearly full.
+    unloaded: Option<Arc<UnloadedEntries>>,
     tera_ctx: OnceCell<tera::Context>,
     /// An explicitly selected flake development shell, the top layer.
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+}
+
+/// Entries of a config file that is not loaded, whose options late requests take.
+struct UnloadedEntries {
+    requests: tool_request_set::RuntimeOptionCandidates,
+    /// The config of the project they belong to, when one has a `postinstall` hook.
+    /// See [`Toolset::hook_view`].
+    hook_view: Option<Arc<Config>>,
 }
 
 impl Debug for Toolset {
@@ -197,19 +202,24 @@ impl Toolset {
     /// not be loaded from the current directory. The active versions stay as they are.
     /// `hook_view` is the config that `postinstall` hooks of those tools run with.
     pub fn take_options_from(&mut self, requests: &ToolRequestSet, hook_view: Option<Arc<Config>>) {
-        for (ba, requests, _) in requests.iter() {
-            self.unloaded_requests.insert(ba.clone(), requests.clone());
-        }
-        self.unloaded_view = hook_view;
+        self.unloaded = Some(Arc::new(UnloadedEntries {
+            requests: requests
+                .iter()
+                .map(|(ba, requests, _)| (ba.clone(), requests.clone()))
+                .collect(),
+            hook_view,
+        }));
     }
 
     /// The config the `postinstall` hook of `ba` runs with, when that is not the config of the
     /// current directory: a hook from another project's file must not see the env and tools of
     /// this one, nor miss its own.
     pub(crate) fn hook_view(&self, ba: &BackendArg) -> Option<&Arc<Config>> {
-        self.unloaded_view
+        let unloaded = self.unloaded.as_ref()?;
+        unloaded
+            .hook_view
             .as_ref()
-            .filter(|_| self.unloaded_requests.contains_key(ba))
+            .filter(|_| unloaded.requests.contains_key(ba))
     }
 
     /// Keeps only the tools `keep` accepts, as if the others had never been requested.

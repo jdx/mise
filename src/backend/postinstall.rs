@@ -107,7 +107,7 @@ static POSTINSTALL_PROJECT: LazyLock<TokioMutex<Option<SharedHookProject>>> =
 /// `ctx` as it is when the hook's own project installs the tool: with the config, tools and
 /// install dependencies of that project. `mise use --path` can take a hook from the file of a
 /// project other than the current directory's, whose env and tools are not for that hook.
-async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<InstallContext> {
+async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Box<InstallContext>> {
     let config = {
         let mut shared = POSTINSTALL_PROJECT.lock().await;
         let generation = POSTINSTALL_ENV_GENERATION.load(Ordering::SeqCst);
@@ -141,7 +141,7 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Ins
         .skipping_unrenderable()
         .build(&config)
         .await?;
-    Ok(InstallContext {
+    Ok(Box::new(InstallContext {
         config,
         ts: Arc::new(ts),
         pr: ctx.pr.clone(),
@@ -152,7 +152,7 @@ async fn project_context(ctx: &InstallContext, view: &Arc<Config>) -> Result<Ins
         verify: ctx.verify,
         before_date: ctx.before_date,
         dependency_context: Default::default(),
-    })
+    }))
 }
 
 /// Drop the shared resolution. Called after every hook, which may have changed a
@@ -182,7 +182,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
         Some(view) => Some(Box::pin(project_context(ctx, view)).await?),
         None => None,
     };
-    let ctx = project_ctx.as_ref().unwrap_or(ctx);
+    let ctx = project_ctx.as_deref().unwrap_or(ctx);
 
     // Get pre-tools environment variables from config
     let mut env_vars = backend.exec_env(&ctx.config, &ctx.ts, &tv_exact).await?;

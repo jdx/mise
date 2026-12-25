@@ -468,7 +468,9 @@ impl TaskExecutor {
             covered,
         } = ctx;
         let to_run = apply_run_entry_env(tasks, override_env)?;
-        let sub_deps = Deps::new_pruned(config, to_run, completion_state).await?;
+        // Boxed to keep it out of the future of every task run: this is where the stack of a
+        // nested run is deepest.
+        let sub_deps = Box::pin(Deps::new_pruned(config, to_run, completion_state)).await?;
         // Scheduling an injected task installs its tools before `run_task_sched` looks at it,
         // so a run that must not execute untrusted tasks refuses the whole sub-graph here,
         // before any of it is scheduled.

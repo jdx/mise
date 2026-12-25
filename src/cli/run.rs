@@ -2923,11 +2923,12 @@ impl Run {
         &self,
         ctx: TaskRunContext<'_>,
     ) -> Result<crate::task::task_executor::TaskRunOutcome> {
-        self.executor
+        let executor = self
+            .executor
             .as_ref()
-            .expect("executor must be initialized before running tasks")
-            .run_task_sched(ctx)
-            .await
+            .expect("executor must be initialized before running tasks");
+        // Boxed because a debug build holds several copies of an inline future on the stack.
+        Box::pin(executor.run_task_sched(ctx)).await
     }
 
     /// Record a failed task, returning whether the run was already stopping

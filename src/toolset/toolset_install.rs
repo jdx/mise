@@ -352,7 +352,8 @@ impl Toolset {
                 continue;
             }
             tr.reapply_alias_options();
-            if let Some(entries) = self.unloaded_requests.get(tr.ba()) {
+            let unloaded = self.unloaded.as_ref();
+            if let Some(entries) = unloaded.and_then(|unloaded| unloaded.requests.get(tr.ba())) {
                 if let Some(config_options) =
                     super::tool_request_set::configured_options_for_runtime_request(entries, tr)
                 {
