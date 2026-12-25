@@ -73,6 +73,15 @@ impl Toolset {
             .sorted()
             .collect();
         key_parts.extend(installed_strs);
+        // A project's flake shell: its directories go below the project's tools and above
+        // the others.
+        let flake = self.project_flake().map(|flake| {
+            let below = self.tools_below(config, flake);
+            (flake.path(), below)
+        });
+        if let Some(flake) = &flake {
+            key_parts.push(format!("flake {flake:?}"));
+        }
 
         let cache_key = key_parts.join("|");
         if let Some(entry) = LIST_PATHS_CACHE.get(&cache_key) {
@@ -83,6 +92,7 @@ impl Toolset {
         Self::sort_by_overrides(&mut installed).unwrap();
 
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut below: Vec<PathBuf> = Vec::new();
         let mut had_error = false;
         for (p, tv) in installed {
             let start = std::time::Instant::now();
@@ -98,7 +108,14 @@ impl Toolset {
                 tv.version,
                 start.elapsed().as_millis()
             );
-            paths.extend(new_paths);
+            match &flake {
+                Some((_, ids)) if ids.contains(p.id()) => below.extend(new_paths),
+                _ => paths.extend(new_paths),
+            }
+        }
+        if let Some((ours, _)) = flake {
+            paths.extend(ours);
+            paths.extend(below);
         }
         if !had_error {
             LIST_PATHS_CACHE.insert(cache_key, paths.clone());
@@ -189,7 +206,7 @@ impl Toolset {
     /// An explicit flake shell is the top layer: its `PATH` entries go ahead
     /// of every other directory mise adds.
     fn put_flake_paths_first(&self, paths: &mut Vec<PathBuf>) {
-        if let Some(layer) = &self.flake {
+        if let Some(layer) = self.explicit_flake() {
             let ours = layer.path();
             paths.retain(|path| !ours.contains(path));
             paths.splice(0..0, ours);

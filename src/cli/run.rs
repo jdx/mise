@@ -1489,7 +1489,7 @@ impl Run {
             (self.outputs_archive.is_some(), "--outputs-archive"),
             (self.remote_worker, "--remote-worker"),
             (
-                self.flake.selected().is_some(),
+                self.flake.flake.is_some(),
                 "--flake: a flake shell's inputs stay on this machine",
             ),
         ];
@@ -1961,22 +1961,34 @@ impl Run {
         );
         // The sandbox does not grant the flake shell's inputs yet.
         eyre::ensure!(
-            self.flake.selected().is_none() || !self.sandbox_flags(),
-            "--flake cannot be combined with sandbox restrictions yet"
+            !(self.sandbox_flags() && self.flake.explicit(&config)),
+            "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
-        let _flake = if self.dry_run {
-            None
+        let may_prepare = crate::flake::may_prepare(Settings::get().task.run_auto_install);
+        // A host has its own tools, and none of this machine's store.
+        let local = !self.dry_run && on_host.is_none();
+        let _flake = if local && self.flake.explicit(&config) {
+            Box::pin(self.flake.prepare(&config, may_prepare)).await?
         } else {
-            self.flake.prepare(&config).await?
+            // The project's shell is below its tools. A monorepo task has the
+            // one of its own project, so tasks look theirs up.
+            if local && !self.flake.no_flake {
+                self.context_builder.project_shells =
+                    crate::flake::ProjectShells::new(may_prepare).map(Arc::new);
+            }
+            None
         };
         if let Some(layer) = &_flake {
             // Tasks inherit the inputs' lock too, so the inputs stay in
             // place for any task that outlives mise.
             layer.share_with_children()?;
             crate::cli::flake_args::apply(layer, &mut ts);
-            self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
-            #[cfg(nix_store)]
-            layer.share_with_children()?;
+            self.context_builder.flake = Some(crate::flake::layer_env(layer));
+        } else if deps_engine.is_some()
+            && let Some(shells) = &self.context_builder.project_shells
+        {
+            let files = || async { Ok(config.config_files.clone()) };
+            ts.flake = Box::pin(shells.get(&config, None, files)).await?;
         }
 
         // Run auto-enabled deps steps (unless --no-deps)

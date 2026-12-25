@@ -62,7 +62,7 @@ impl HookEnv {
         let untrusted_configs = crate::config::skipped_untrusted_configs();
         // Shell activation must stay fast and non-networked; missing tools are
         // handled by the normal install paths instead of hook-env.
-        let ts = ToolsetBuilder::new()
+        let mut ts = ToolsetBuilder::new()
             .with_resolve_options(ResolveOptions {
                 offline: true,
                 ..Default::default()
@@ -110,6 +110,11 @@ impl HookEnv {
             return Ok(());
         }
         time!("should_exit_early false");
+        // Only what an earlier command prepared: a prompt evaluates, downloads
+        // and builds nothing, and a broken flake is a message.
+        let mut flake = crate::flake::activation(&config);
+        ts.flake = flake.env.take();
+        time!("flake shell");
         let old_patches = hook_env::clear_old_env_patches(&*shell);
         let cleared_keys: BTreeSet<&str> = old_patches
             .iter()
@@ -233,7 +238,7 @@ impl HookEnv {
             retain_shims,
         )?);
         patches.push(self.build_diff_operation(&diff)?);
-        let session = hook_env::build_session(
+        let mut session = hook_env::build_session(
             &config,
             mise_env,
             new_aliases.clone(),
@@ -243,6 +248,12 @@ impl HookEnv {
             config_paths.clone(),
         )
         .await?;
+        let flake_notices = flake
+            .watch
+            .as_mut()
+            .map(|watch| watch.show(&flake.notices, PREV_SESSION.flake.as_ref()))
+            .unwrap_or_default();
+        session.flake = flake.watch;
         patches.push(EnvDiffOperation::Add(
             "__MISE_SESSION".into(),
             hook_env::serialize(&session)?,
@@ -285,6 +296,11 @@ impl HookEnv {
             }
         }
         miseprint!("{daemon_commands}")?;
+        if !self.quiet {
+            for notice in flake_notices {
+                warn!("{notice}");
+            }
+        }
 
         // Build and output alias commands
         let alias_output =

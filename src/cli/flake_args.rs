@@ -1,6 +1,11 @@
 //! `--flake`, `--no-flake` and `--hook`: select a flake development shell as
-//! the top layer of a command's environment. See [crate::toolset::FlakeEnv].
+//! the top layer of a command's environment. Without them, `MISE_FLAKE` or the
+//! project's `[flake]` selects one. See [crate::toolset::FlakeEnv].
 use crate::config::Config;
+pub(crate) use crate::flake::FlakeLayer;
+#[cfg(nix_store)]
+use crate::flake::prepare_and_record;
+use crate::flake::{Selection, layer_env as env, selected_layer};
 use eyre::Result;
 use std::sync::Arc;
 
@@ -13,7 +18,8 @@ pub(crate) struct FlakeArgs {
     /// stdenv setup runs once in a sandbox, and what it exports becomes the
     /// top layer of the environment: its variables win over every tool,
     /// [env] and task variable, and its PATH entries come first. The shell
-    /// hook does not run unless `mise x` is given --hook.
+    /// hook does not run unless `mise x` is given --hook. To use a shell in
+    /// a whole project, set `[flake] shell = "default"` in its mise.toml.
     #[usage(
         long,
         value_name = "FLAKE",
@@ -25,7 +31,9 @@ pub(crate) struct FlakeArgs {
     pub flake: Option<String>,
 
     /// Run without a flake development shell
-    #[usage(long, conflicts = "flake")]
+    ///
+    /// Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
+    #[usage(long, conflicts = "flake", verbatim_doc_comment)]
     pub no_flake: bool,
 
     /// [experimental] Run the flake shell's hook on the host before the command
@@ -42,27 +50,26 @@ pub(crate) struct FlakeArgs {
     pub hook: bool,
 }
 
-#[cfg(nix_store)]
-pub(crate) use crate::backend::nix_flake::FlakeLayer;
-
-/// No flake layer is available without the Nix backend.
-#[cfg(not(nix_store))]
-pub(crate) enum FlakeLayer {}
-
-#[cfg(not(nix_store))]
-impl FlakeLayer {
-    pub(crate) fn share_with_children(&self) -> Result<()> {
-        match *self {}
-    }
-}
-
 impl FlakeArgs {
-    /// The selected flake, if any.
-    pub(crate) fn selected(&self) -> Option<&str> {
+    /// The flake shell the user selected for this command: with `--flake`, or
+    /// for the whole shell with `MISE_FLAKE`.
+    pub(crate) fn explicit(&self, config: &Config) -> bool {
+        self.selection(config)
+            .is_some_and(|selection| selection.project.is_none())
+    }
+
+    /// The flake shell of this command, if any.
+    fn selection(&self, config: &Config) -> Option<Selection> {
         if self.no_flake {
             return None;
         }
-        self.flake.as_deref()
+        match &self.flake {
+            Some(reference) => Some(Selection {
+                reference: reference.clone(),
+                project: None,
+            }),
+            None => crate::flake::selection(config),
+        }
     }
 
     /// Refuse a flake reference in the word after a bare `--flake`. The flag
@@ -103,22 +110,31 @@ impl FlakeArgs {
     }
 
     /// Evaluate the selected shell, realize its inputs and capture its
-    /// environment. An untrusted flake prompts on a terminal.
-    pub(crate) async fn prepare(&self, config: &Arc<Config>) -> Result<Option<FlakeLayer>> {
-        let Some(reference) = self.selected() else {
+    /// environment. An untrusted flake prompts on a terminal, if a flag names
+    /// it. A shell that `MISE_FLAKE` or `[flake]` selects is taken from its
+    /// last preparation if nothing changed since, and only prepared again with
+    /// `may_prepare`: without it a command does not install what it lacks.
+    pub(crate) async fn prepare(
+        &self,
+        config: &Arc<Config>,
+        may_prepare: bool,
+    ) -> Result<Option<FlakeLayer>> {
+        let Some(selection) = self.selection(config) else {
             return Ok(None);
         };
+        if self.flake.is_none() {
+            return selected_layer(config, &selection, may_prepare).await;
+        }
         #[cfg(nix_store)]
         {
             use crate::backend::nix_flake;
-            let request = nix_flake::Request {
-                reference: reference.to_string(),
-                large_eval: false,
-                build_import: Vec::new(),
-                downloads: nix_flake::local_builds_enabled(false),
-                prompt_trust: true,
+            let request = crate::flake::request(&selection, true);
+            let prepare = nix_flake::Prepare {
+                hook: self.hook,
+                selection,
+                record: false,
             };
-            let layer = nix_flake::prepare_layer(config.clone(), request, self.hook).await?;
+            let layer = nix_flake::prepare_layer(config.clone(), request, prepare).await?;
             if self.hook
                 && let Some(hook) = layer.hook.as_deref()
             {
@@ -133,23 +149,80 @@ impl FlakeArgs {
             Ok(Some(layer))
         }
         #[cfg(not(nix_store))]
+        crate::flake::no_backend("--flake")
+    }
+
+    /// Prepare the shell this command names, or the project's, and leave a
+    /// record of it for `mise activate`. Returns it as an absolute reference
+    /// that `MISE_FLAKE` can hold.
+    pub(crate) async fn prepare_for_shell(&self, config: &Arc<Config>) -> Result<String> {
+        let reference = self.flake.clone().unwrap_or_else(|| ".".into());
+        #[cfg(nix_store)]
+        {
+            let selection = Selection {
+                reference,
+                project: None,
+            };
+            let layer = prepare_and_record(config, &selection, true).await?;
+            let scheme = if selection.reference.starts_with("path:") {
+                "path:"
+            } else {
+                ""
+            };
+            let name = match selection.reference.split_once('#') {
+                Some((_, name)) if !name.is_empty() => format!("#{name}"),
+                _ => String::new(),
+            };
+            let dir: std::path::PathBuf = layer.dir.components().collect();
+            Ok(format!("{scheme}{}{name}", dir.display()))
+        }
+        #[cfg(not(nix_store))]
         {
             let _ = (config, reference);
-            eyre::bail!(
-                "--flake requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
-            )
+            crate::flake::no_backend("--flake")
         }
     }
 }
 
-/// The layer's environment, for a toolset's [crate::toolset::Toolset::flake].
-pub(crate) fn env(layer: &FlakeLayer) -> Arc<crate::toolset::FlakeEnv> {
+/// Prepare the selected shell for `mise install`, checking everything it
+/// depends on again. Returns whether a `dry_run` left something to do.
+pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool> {
+    if let Some(ignored) = crate::flake::ignored(config) {
+        warn!("{ignored}");
+    }
+    let Some(selection) = crate::flake::selection(config) else {
+        return Ok(false);
+    };
     #[cfg(nix_store)]
     {
-        layer.env.clone()
+        use crate::backend::nix_flake;
+        use eyre::WrapErr;
+        let exact = matches!(
+            nix_flake::last_layer(config, &selection),
+            Ok(Ok(last)) if last.exact
+        );
+        if dry_run {
+            if !exact {
+                info!(
+                    "[dry-run] Would prepare flake shell {}",
+                    selection.reference
+                );
+            }
+            return Ok(!exact);
+        }
+        prepare_and_record(config, &selection, false)
+            .await
+            .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
+        if !exact {
+            info!("prepared flake shell {}", selection.reference);
+        }
+        Ok(false)
     }
     #[cfg(not(nix_store))]
-    match *layer {}
+    {
+        let _ = (dry_run, selection);
+        Ok(false)
+    }
 }
 
 /// Put the layer's environment into `ts`, above everything else in it.

@@ -25,14 +25,17 @@ pub(super) struct Project {
     repository: Option<gix::Repository>,
 }
 
-impl Project {
-    /// `authorize` gets the source root and the directory of the selected
-    /// flake in it, before anything but directory entries is read.
-    pub(super) fn discover(
-        path: &Path,
-        explicit_path: bool,
-        authorize: impl FnOnce(&Path, &Path) -> Result<()>,
-    ) -> Result<Self> {
+/// Where a local flake is, known from directory entries alone.
+pub(super) struct Location {
+    /// As [Project::root].
+    pub(super) root: PathBuf,
+    /// The absolute directory containing flake.nix.
+    pub(super) flake: PathBuf,
+    in_git: bool,
+}
+
+impl Location {
+    pub(super) fn find(path: &Path, explicit_path: bool) -> Result<Self> {
         let start = path
             .canonicalize()
             .wrap_err_with(|| format!("resolving local flake path {}", path.display()))?;
@@ -49,8 +52,11 @@ impl Project {
                 "no flake.nix in path source {}",
                 start.display()
             );
-            authorize(&start, &start)?;
-            return Ok(Self::path(start, true));
+            return Ok(Self {
+                root: start.clone(),
+                flake: start,
+                in_git: false,
+            });
         }
 
         // Find the closest flake, but keep looking for its worktree root.
@@ -66,13 +72,36 @@ impl Project {
             if entry_type(&dir.join(".git"))?.is_some() {
                 let flake =
                     flake.ok_or_else(|| eyre!("no flake.nix in Git worktree {}", dir.display()))?;
-                authorize(dir, flake)?;
-                return Self::git(dir, flake);
+                return Ok(Self {
+                    root: dir.to_owned(),
+                    flake: flake.to_owned(),
+                    in_git: true,
+                });
             }
         }
         let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
-        authorize(root, root)?;
-        Ok(Self::path(root.to_owned(), false))
+        Ok(Self {
+            root: root.to_owned(),
+            flake: root.to_owned(),
+            in_git: false,
+        })
+    }
+}
+
+impl Project {
+    /// `authorize` gets the source root and the directory of the selected
+    /// flake in it, before anything but directory entries is read.
+    pub(super) fn discover(
+        path: &Path,
+        explicit_path: bool,
+        authorize: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        let found = Location::find(path, explicit_path)?;
+        authorize(&found.root, &found.flake)?;
+        if found.in_git {
+            return Self::git(&found.root, &found.flake);
+        }
+        Ok(Self::path(found.root, explicit_path))
     }
 
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {

@@ -324,7 +324,10 @@ Without `--hook`, mise leaves out variables that can run code, such as
 `MISE_PARANOID`, `XDG_STATE_HOME` and `CI`. Variables that belong to your own
 shell, such as `SHELL` and `SECONDS`, are never taken from the flake's
 variables; only a hook you run can set them. The flake's programs still come
-first on `PATH`, and running one runs the flake's code. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
+first on `PATH`, and running one runs the flake's code. A shell that a project
+selects with [`[flake]`](/dev-tools/backends/nix.html#project-flake) follows the
+same rules: `mise activate` applies nothing from it before you trust the project,
+and never runs its hook. In paranoid mode, mise [asks you to approve the hook](/paranoid.html#config).
 
 ### Typed in a terminal
 

@@ -18,6 +18,7 @@ use crate::deps::DepsDecl;
 use crate::doctor::DoctorConfig;
 use crate::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use crate::env::{EnvList, deserialize_root_env, deserialize_vars};
+use crate::flake::FlakeConfig;
 use crate::history::HistoryTomlConfig;
 use crate::hooks::{HookDef, Hooks};
 use crate::min_version::{MinVersionSpec, deserialize_min_version};
@@ -183,6 +184,10 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(transform = crate::experimental::UPGRADE_PRS.labels())]
     pub upgrade_prs: Option<UpgradePrsConfig>,
+    /// the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::NIX.labels())]
+    pub flake: Option<FlakeConfig>,
     // `[_]` holds the user's own data, which mise never reads.
     #[serde(default, rename = "_")]
     #[schemars(schema_with = "custom")]

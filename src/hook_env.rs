@@ -310,6 +310,7 @@ fn check_exit_early_fast() -> bool {
     // record it so its watch_files hook still runs.
     if session_files_changed(watch_files::add_modified_file)
         || deps_sources_changed()
+        || flake_changed()
         || deps_reminder_due()
     {
         return force_full_run();
@@ -394,6 +395,7 @@ pub fn session_is_current() -> bool {
         && !have_mise_env_vars_been_modified()
         && !has_untrusted_config_warning_marker()
         && !session_files_changed(drop)
+        && !flake_changed()
 }
 
 /// Check if hook-env can exit early after config is loaded.
@@ -430,7 +432,7 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if deps_sources_changed() || deps_reminder_due() {
+    if deps_sources_changed() || flake_changed() || deps_reminder_due() {
         return false;
     }
     // The fast path already decided this run is necessary. Check it only after
@@ -512,6 +514,19 @@ fn deps_sources_changed() -> bool {
     changed
 }
 
+/// Whether the project's flake shell was prepared again, or a file it was made
+/// from changed. Compares file stamps only.
+fn flake_changed() -> bool {
+    let changed = PREV_SESSION
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.changed());
+    if changed {
+        trace!("flake shell changed");
+    }
+    changed
+}
+
 /// Whether it is time to repeat the stale deps warning, which takes a full run
 /// to check that a provider is still stale.
 fn deps_reminder_due() -> bool {
@@ -579,6 +594,9 @@ pub struct HookEnvSession {
     /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
     deps_sources: Option<DepsSources>,
+    /// What decides whether the flake shell in the environment still holds.
+    #[serde(default)]
+    pub flake: Option<crate::flake::Watch>,
     /// When to repeat the stale deps warning, in milliseconds since the epoch.
     #[serde(default)]
     deps_reminder_at: Option<u128>,
@@ -894,6 +912,7 @@ pub async fn build_session(
             paths: deps_sources.paths.into_iter().collect(),
             patterns: deps_sources.patterns.into_iter().collect(),
         }),
+        flake: None,
         loaded_configs,
         loaded_tools,
         config_paths,

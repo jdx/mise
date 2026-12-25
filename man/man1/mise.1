@@ -7660,10 +7660,13 @@ dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes the
 top layer of the environment: its variables win over every tool,
 [env] and task variable, and its PATH entries come first. The shell
-hook does not run unless `mise x` is given \-\-hook.
+hook does not run unless `mise x` is given \-\-hook. To use a shell in
+a whole project, set `[flake] shell = "default"` in its mise.toml.
 .TP
 \fB\-\-no\-flake\fR
 Run without a flake development shell
+
+Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 .TP
 \fB\-\-hook\fR
 [experimental] Run the flake shell's hook on the host before the command
@@ -7838,10 +7841,13 @@ dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes the
 top layer of the environment: its variables win over every tool,
 [env] and task variable, and its PATH entries come first. The shell
-hook does not run unless `mise x` is given \-\-hook.
+hook does not run unless `mise x` is given \-\-hook. To use a shell in
+a whole project, set `[flake] shell = "default"` in its mise.toml.
 .TP
 \fB\-\-no\-flake\fR
 Run without a flake development shell
+
+Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 .TP
 \fB\-\-hook\fR
 [experimental] Run the flake shell's hook on the host before the command
@@ -12052,10 +12058,13 @@ dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes the
 top layer of the environment: its variables win over every tool,
 [env] and task variable, and its PATH entries come first. The shell
-hook does not run unless `mise x` is given \-\-hook.
+hook does not run unless `mise x` is given \-\-hook. To use a shell in
+a whole project, set `[flake] shell = "default"` in its mise.toml.
 .TP
 \fB\-\-no\-flake\fR
 Run without a flake development shell
+
+Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 .TP
 \fB\-\-hook\fR
 [experimental] Run the flake shell's hook on the host before the command
@@ -12836,6 +12845,18 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 
 Implies `\-\-jobs=1`.
 .TP
+\fB\-\-flake\fR \fI<FLAKE>\fR
+[experimental] Put a local flake's development shell on top of this shell
+
+FLAKE is a local directory with an optional #name, as for `mise x
+\-\-flake`. Without a value, the nearest flake's default shell. This
+builds what the shell needs, then sets MISE_FLAKE, so that the shell
+stays when you change directories. The flake's shell hook does not run.
+With \-\-unset, go back to what the project selects.
+.TP
+\fB\-\-no\-flake\fR
+Leave out the flake development shell that a project's `[flake]` selects
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -12863,6 +12884,12 @@ Drop every version set with `mise shell` or `MISE_<TOOL>_VERSION`
 .PP
 .RS 4
 mise shell \-\-unset \-\-all
+.RE
+.PP
+Use the ci development shell of the flake in ./nix
+.PP
+.RS 4
+mise shell \-\-flake=./nix#ci
 .RE
 .SH "MISE SSH"
 Open an SSH session, optionally borrowing read\-only GitHub access

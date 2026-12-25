@@ -315,8 +315,19 @@ impl Install {
                     .await?
             }
             None => {
-                self.install_missing_runtimes(config, task_requests, packages_pending)
-                    .await?
+                // The project's environment, not what `--system`, `--shared` or another
+                // config root installs.
+                let flake = !self.system && self.shared.is_none();
+                let mut pending = packages_pending;
+                if flake && self.is_dry_run() {
+                    pending |= Box::pin(super::flake_args::install(&config, true)).await?
+                        && self.dry_run_code;
+                }
+                self.install_missing_runtimes(config.clone(), task_requests, pending)
+                    .await?;
+                if flake && !self.is_dry_run() {
+                    Box::pin(super::flake_args::install(&config, false)).await?;
+                }
             }
         };
         crate::install_tree::report();

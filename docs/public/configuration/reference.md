@@ -63,6 +63,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 - [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (5 keys)
 - [`daemon_templates`](https://mise.jdx.dev/configuration/reference/daemon_templates.md): Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs. (1 key)
+- [`flake`](https://mise.jdx.dev/configuration/reference/flake.md): the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config (1 key)
 - [`packages`](https://mise.jdx.dev/configuration/reference/packages.md): native packages for this project, keyed by name or `provider:name` with provider-specific version requirements (1 key)
 - [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a git repository, an installed npm package or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
 

@@ -7,9 +7,12 @@
 //! commands inherit it. A slot is only emptied and filled again under the
 //! exclusive lock, so never while a command may use it. Beyond [KEEP]
 //! filled slots, idle ones are emptied, least recently filled first, so that
-//! a burst of concurrent shells does not keep its trees.
+//! a burst of concurrent shells does not keep its trees. A slot that a prepared
+//! shell's record names (see super::prepared) does not count among those: the
+//! user's shells use it without a lock.
 use jdix_nix_build::BuildError;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -41,6 +44,12 @@ impl Hold {
         &self.inputs
     }
 
+    /// The slot's number.
+    pub(super) fn slot(&self) -> usize {
+        let name = self.inputs.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.parse().ok()).unwrap_or_default()
+    }
+
     /// Let the programs this process starts, and their children, keep the
     /// inputs too: the shared lock stays open across `exec`.
     pub(crate) fn inherit(&self) -> io::Result<()> {
@@ -57,6 +66,29 @@ impl Hold {
     }
 }
 
+fn digest(identity: &str) -> String {
+    hex::encode(Sha256::digest(identity))
+}
+
+/// Whether slot `n` has the inputs of `identity`, without a promise that it
+/// keeps them.
+pub(super) fn is_filled(root: &Path, n: usize, identity: &str) -> bool {
+    let slot = Slot::new(&root.join(SLOTS), n);
+    slot.id().as_deref() == Some(digest(identity).as_str()) && slot.inputs.is_dir()
+}
+
+/// Hold slot `n` as [acquire] left it for `identity`, unless it has other
+/// inputs now or is being filled.
+pub(super) fn hold(root: &Path, n: usize, identity: &str) -> Option<Hold> {
+    if !is_filled(root, n, identity) {
+        return None;
+    }
+    let slot = Slot::new(&root.join(SLOTS), n);
+    let lock = open_lock(&slot.lock).ok()?;
+    lock.try_lock_shared().ok()?;
+    is_filled(root, n, identity).then(|| slot.hold(lock))
+}
+
 /// Use a slot with these inputs, or fill a free one. `fill` relocates the
 /// inputs into an empty directory or verifies a populated one, as
 /// `DevShellPlan::capture_env_reused` does, and returns what the command
@@ -69,7 +101,7 @@ pub(super) fn acquire<T>(
     let dir = root.join(SLOTS);
     super::super::runtime::private_dir(&root.join("runtime"))?;
     super::super::runtime::private_dir(&dir)?;
-    let id = hex::encode(Sha256::digest(identity));
+    let id = digest(identity);
     // Another process can take a slot between filling it and sharing it.
     for _ in 0..3 {
         let existing = slots(&dir)?;
@@ -100,7 +132,7 @@ pub(super) fn acquire<T>(
                 Err(err) => return Err(err.into()),
             }
         }
-        for n in candidates(&dir, &existing, stale) {
+        for n in candidates(&dir, &existing, &kept(&dir), stale) {
             let slot = Slot::new(&dir, n);
             let lock = open_lock(&slot.lock)?;
             if lock.try_lock().is_err() {
@@ -159,11 +191,16 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use.
-fn candidates(dir: &Path, existing: &[usize], stale: Option<usize>) -> Vec<usize> {
+/// is in use. The ones that records of prepared shells keep come last.
+fn candidates(
+    dir: &Path,
+    existing: &[usize],
+    recorded: &BTreeSet<usize>,
+    stale: Option<usize>,
+) -> Vec<usize> {
     let mut kept: Vec<(Option<std::time::SystemTime>, usize)> = existing
         .iter()
-        .filter(|n| Some(**n) != stale)
+        .filter(|n| Some(**n) != stale && !recorded.contains(n))
         .map(|&n| {
             let filled = Slot::new(dir, n)
                 .id
@@ -177,15 +214,29 @@ fn candidates(dir: &Path, existing: &[usize], stale: Option<usize>) -> Vec<usize
     kept.sort();
     let filled = kept.iter().position(|(time, _)| time.is_some());
     let (empty, filled) = kept.split_at(filled.unwrap_or(kept.len()));
+    let few = kept.len() + usize::from(stale.is_some()) < KEEP;
     let mut fresh = (0..MAX).filter(|n| !existing.contains(n));
     let mut order: Vec<usize> = stale.into_iter().collect();
     order.extend(empty.iter().map(|(_, n)| n));
-    if existing.len() < KEEP {
+    if few {
         order.extend(fresh.next());
     }
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
+    order.extend(recorded.iter().filter(|n| Some(**n) != stale));
     order
+}
+
+/// The filled slots that records of prepared shells name.
+fn kept(dir: &Path) -> BTreeSet<usize> {
+    let Some(runtime) = dir.parent() else {
+        return BTreeSet::new();
+    };
+    super::prepared::kept_slots(runtime)
+        .into_iter()
+        .filter(|(n, drv)| Slot::new(dir, *n).id().as_deref() == Some(digest(drv).as_str()))
+        .map(|(n, _)| n)
+        .collect()
 }
 
 /// Empty idle filled slots other than `ours` beyond [KEEP], least recently
@@ -196,9 +247,10 @@ fn trim(dir: &Path, ours: usize) {
     let Ok(existing) = slots(dir) else {
         return;
     };
+    let recorded = kept(dir);
     let mut filled: Vec<(std::time::SystemTime, usize)> = existing
         .iter()
-        .filter(|&&n| n != ours)
+        .filter(|&&n| n != ours && !recorded.contains(&n))
         .filter_map(|&n| {
             let modified = Slot::new(dir, n).id.metadata().and_then(|m| m.modified());
             modified.ok().map(|time| (time, n))
@@ -348,6 +400,40 @@ mod tests {
             .filter(|&n| Slot::new(&dir, n).inputs.exists())
             .count();
         assert_eq!(trees, KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_that_a_record_names_stays_until_no_other_is_left() -> eyre::Result<()> {
+        let root = root();
+        let dir = root.path().join(SLOTS);
+        for name in ["a", "b", "c", "d"] {
+            acquire(root.path(), name, shell(name))?;
+        }
+        let existing = slots(&dir)?;
+        let recorded = [0, 1].into();
+        let order = candidates(&dir, &existing, &recorded, None);
+        // Two others are filled, so there is room for new ones first.
+        assert_eq!(order[..4], [4, 2, 3, 5]);
+        assert_eq!(order[MAX - 2..], [0, 1]);
+        assert_eq!(order.len(), MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn a_filled_slot_is_held_for_its_own_inputs_only() -> eyre::Result<()> {
+        let root = root();
+        let (first, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let n = first.slot();
+        drop(first);
+        assert!(hold(root.path(), n, "b").is_none());
+        let held = hold(root.path(), n, "a").unwrap();
+        assert_eq!(held.inputs(), inputs);
+        assert!(
+            open_lock(&Slot::new(&root.path().join(SLOTS), n).lock)?
+                .try_lock()
+                .is_err()
+        );
         Ok(())
     }
 

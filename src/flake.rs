@@ -1,0 +1,471 @@
+//! The flake development shell an environment includes without `--flake`:
+//! `[flake]` in a project's mise.toml, or `MISE_FLAKE`.
+//!
+//! Selecting one only reads config. Commands evaluate and build the shell, and
+//! `mise activate` applies what they left (see `backend::nix_flake`).
+use crate::config::{Config, ConfigMap, Settings, SettingsExt, is_global_config};
+use crate::env::PRISTINE_ENV;
+use crate::file::{canonicalize_or_self, display_path, replace_path};
+use crate::toolset::FlakeEnv;
+use eyre::Result;
+use mise_config::flake::FlakeShell;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Selects a flake shell for this process tree, as `--flake` does for a
+/// command. `mise shell --flake` sets it. `false` selects none, not even the
+/// one `[flake]` does.
+pub const FLAKE_ENV: &str = "MISE_FLAKE";
+
+/// Set for what runs inside an explicitly selected shell, to the project whose
+/// `[flake]` a mise in there ignores: it would put the project's default over
+/// the shell the user asked for.
+pub const EXPLICIT_ENV: &str = "__MISE_FLAKE_PROJECT";
+
+/// A selected flake development shell.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Selection {
+    /// A flake directory with an optional `#name`, as `--flake` takes it.
+    pub reference: String,
+    /// The project whose `[flake]` this is. `MISE_FLAKE` has none: like
+    /// `--flake` it is above every tool and every `[env]`.
+    pub project: Option<PathBuf>,
+}
+
+/// The shell this process's environment includes when no flag says otherwise.
+pub fn selection(config: &Config) -> Option<Selection> {
+    selection_in(&config.config_files)
+}
+
+/// [selection] for the config hierarchy `files`, such as a monorepo task's.
+pub fn selection_in(files: &ConfigMap) -> Option<Selection> {
+    if Settings::safe_mode() {
+        return None;
+    }
+    match PRISTINE_ENV.get(FLAKE_ENV).map(|value| value.trim()) {
+        None | Some("") => {}
+        Some("false" | "0") => return None,
+        Some(reference) => {
+            return Some(Selection {
+                reference: reference.to_string(),
+                project: None,
+            });
+        }
+    }
+    let settings = Settings::get();
+    if !cfg!(nix_store)
+        || !settings.experimental_enabled(&mise_config::experimental::NIX)
+        || Settings::no_env()
+        || settings.no_env.unwrap_or(false)
+    {
+        return None;
+    }
+    let (root, shell) = declared(files)?;
+    let inside = PRISTINE_ENV.get(EXPLICIT_ENV).is_some_and(|explicit| {
+        let (explicit, root) = (Path::new(explicit), canonicalize_or_self(&root));
+        root.starts_with(explicit) || explicit.starts_with(&root)
+    });
+    if inside {
+        return None;
+    }
+    Some(Selection {
+        reference: reference(&root, &shell)?,
+        project: Some(root),
+    })
+}
+
+/// Why mise ignores the `[flake]` that `config` has, for a command that would
+/// prepare its shell.
+pub fn ignored(config: &Config) -> Option<String> {
+    let (root, shell) = declared(&config.config_files)?;
+    if shell == FlakeShell::Off || Settings::safe_mode() {
+        return None;
+    }
+    let why = if !cfg!(nix_store) {
+        "this mise has no Nix backend, which needs Linux or macOS"
+    } else if !Settings::get().experimental_enabled(&mise_config::experimental::NIX) {
+        "it is experimental. Enable it with `mise settings experimental=true`"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "ignoring [flake] in {}: {why}",
+        display_path(&root)
+    ))
+}
+
+/// The closest project config's `[flake]`, and that config's root. Global
+/// config has no flake of its own and applies in every project.
+fn declared(files: &ConfigMap) -> Option<(PathBuf, FlakeShell)> {
+    files.values().find_map(|cf| {
+        let flake = cf.flake_config()?;
+        let path = cf.get_path();
+        if is_global_config(path) {
+            warn_once!(
+                "ignoring [flake] in {}: it belongs in a project's mise.toml",
+                display_path(path)
+            );
+            return None;
+        }
+        Some((cf.config_root(), flake.shell))
+    })
+}
+
+/// What `--flake` would take for `shell` in the config of `root`.
+fn reference(root: &Path, shell: &FlakeShell) -> Option<String> {
+    let (dir, name) = match shell {
+        FlakeShell::Off => return None,
+        FlakeShell::Named(name) => (root.to_path_buf(), Some(name)),
+        FlakeShell::Dir(dir, name) => {
+            let (scheme, path) = match dir.strip_prefix("path:") {
+                Some(path) => ("path:", path),
+                None => ("", dir.as_str()),
+            };
+            let path = root.join(replace_path(path));
+            (
+                PathBuf::from(format!("{scheme}{}", path.display())),
+                name.as_ref(),
+            )
+        }
+    };
+    let dir = dir.display();
+    // The flake's default shell has one spelling, so one saved evaluation.
+    Some(match name.filter(|name| *name != "default") {
+        Some(name) => format!("{dir}#{name}"),
+        None => dir.to_string(),
+    })
+}
+
+/// What `mise activate` found out about the selected shell.
+#[derive(Debug, Default)]
+pub struct Activation {
+    /// The shell's environment, if it was prepared.
+    pub env: Option<Arc<FlakeEnv>>,
+    /// What the user should know, each a sentence.
+    pub notices: Vec<String>,
+    pub watch: Option<Watch>,
+}
+
+/// What decides whether [activation] would find the same again, checked at
+/// every prompt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Watch {
+    /// The record of the prepared shell, which names the files evaluation read.
+    record: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    fingerprint: String,
+    /// Digests of the notices the shell has seen.
+    notices: Vec<String>,
+}
+
+impl Watch {
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn new(record: Option<PathBuf>, paths: Vec<PathBuf>) -> Self {
+        let mut watch = Self {
+            record,
+            paths,
+            ..Default::default()
+        };
+        watch.fingerprint = watch.current();
+        watch
+    }
+
+    fn current(&self) -> String {
+        #[cfg(nix_store)]
+        let read = self
+            .record
+            .as_deref()
+            .map(crate::backend::nix_flake::watched_by)
+            .unwrap_or_default();
+        #[cfg(not(nix_store))]
+        let read: Vec<PathBuf> = vec![];
+        crate::deps::stamp_fingerprint(self.record.iter().chain(&self.paths).chain(&read))
+    }
+
+    /// Whether a file changed that evaluation read, or the shell was prepared
+    /// again or removed.
+    pub(crate) fn changed(&self) -> bool {
+        self.current() != self.fingerprint
+    }
+
+    /// Record `notices` as seen. Returns those that `previous` had not seen.
+    pub fn show<'a>(&mut self, notices: &'a [String], previous: Option<&Self>) -> Vec<&'a str> {
+        self.notices = notices.iter().map(crate::hash::hash_to_str).collect();
+        notices
+            .iter()
+            .zip(&self.notices)
+            .filter(|(_, seen)| previous.is_none_or(|previous| !previous.notices.contains(seen)))
+            .map(|(notice, _)| notice.as_str())
+            .collect()
+    }
+}
+
+/// The selected shell as it was last prepared. It never evaluates, downloads,
+/// builds or runs anything, and what goes wrong is a notice: this runs at the
+/// prompt.
+pub fn activation(config: &Config) -> Activation {
+    let Some(selection) = selection(config) else {
+        return Activation::default();
+    };
+    #[cfg(nix_store)]
+    return crate::backend::nix_flake::activate(config, &selection);
+    #[cfg(not(nix_store))]
+    Activation {
+        notices: vec![format!(
+            "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
+            selection.reference
+        )],
+        ..Default::default()
+    }
+}
+
+/// Whether the activated shell that started this process already printed
+/// `notice`, so a command in it need not repeat it.
+#[cfg(nix_store)]
+pub(crate) fn already_shown(notice: &String) -> bool {
+    crate::hook_env::PREV_SESSION
+        .flake
+        .as_ref()
+        .is_some_and(|watch| watch.notices.contains(&crate::hash::hash_to_str(notice)))
+}
+
+#[cfg(nix_store)]
+pub use crate::backend::nix_flake::FlakeLayer;
+
+/// No flake layer is available without the Nix backend.
+#[cfg(not(nix_store))]
+pub enum FlakeLayer {}
+
+#[cfg(not(nix_store))]
+impl FlakeLayer {
+    pub fn share_with_children(&self) -> Result<()> {
+        match *self {}
+    }
+}
+
+#[cfg(not(nix_store))]
+pub fn no_backend<T>(what: &str) -> Result<T> {
+    eyre::bail!("{what} requires mise's Nix backend (Linux or macOS, built with the `nix` feature)")
+}
+
+#[cfg(nix_store)]
+pub fn request(selection: &Selection, prompt_trust: bool) -> crate::backend::nix_flake::Request {
+    use crate::backend::nix_flake;
+    nix_flake::Request {
+        reference: selection.reference.clone(),
+        large_eval: false,
+        build_import: Vec::new(),
+        downloads: nix_flake::local_builds_enabled(false),
+        prompt_trust,
+    }
+}
+
+#[cfg(nix_store)]
+pub async fn prepare_and_record(
+    config: &Arc<Config>,
+    selection: &Selection,
+    prompt_trust: bool,
+) -> Result<FlakeLayer> {
+    use crate::backend::nix_flake;
+    let prepare = nix_flake::Prepare {
+        hook: false,
+        selection: selection.clone(),
+        record: true,
+    };
+    nix_flake::prepare_layer(config.clone(), request(selection, prompt_trust), prepare).await
+}
+
+/// The layer of a shell that `MISE_FLAKE` or `[flake]` selects. See
+/// the `prepare` of the CLI's flake flags.
+pub async fn selected_layer(
+    config: &Arc<Config>,
+    selection: &Selection,
+    may_prepare: bool,
+) -> Result<Option<FlakeLayer>> {
+    #[cfg(nix_store)]
+    {
+        use crate::backend::nix_flake;
+        use eyre::WrapErr;
+        let last = match nix_flake::last_layer(config, selection) {
+            Ok(last) => last,
+            // A command that prepares nothing works without the shell too.
+            Err(err) if !may_prepare => Err(format!("{err:#}")),
+            Err(err) => return Err(err).wrap_err_with(|| unusable(selection)),
+        };
+        let (layer, notices) = match last {
+            Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
+            _ if may_prepare => {
+                return prepare_and_record(config, selection, false)
+                    .await
+                    .map(Some)
+                    .wrap_err_with(|| unusable(selection));
+            }
+            Ok(_) => unreachable!("one of the two applies"),
+            Err(missing) => (None, vec![missing]),
+        };
+        for notice in notices.iter().filter(|notice| !already_shown(notice)) {
+            warn!("{notice}");
+        }
+        Ok(layer)
+    }
+    #[cfg(not(nix_store))]
+    {
+        let _ = (config, may_prepare);
+        no_backend(&format!("{}={}", FLAKE_ENV, selection.reference))
+    }
+}
+
+/// Which selection failed, and how to do without it.
+#[cfg(nix_store)]
+fn unusable(selection: &Selection) -> String {
+    let by = match &selection.project {
+        Some(project) => format!("[flake] in {}", crate::file::display_path(project)),
+        None => FLAKE_ENV.to_string(),
+    };
+    format!(
+        "cannot prepare the flake shell {} that {by} selects. Use --no-flake to run without it",
+        selection.reference
+    )
+}
+
+/// Whether a command may prepare the flake shell it lacks, as it may install
+/// the tools it lacks. `auto_install` is the command's own setting. A shim runs
+/// a tool of the user's, which must not start a build.
+pub fn may_prepare(auto_install: bool) -> bool {
+    auto_install
+        && Settings::get().auto_install
+        && !*crate::env::IS_RUNNING_AS_SHIM
+        && crate::env::MISE_SHIM_PATH.read().unwrap().is_none()
+}
+
+/// Say that a sandboxed command goes without the project's flake shell, whose
+/// inputs the sandbox does not grant yet. One the user selected for the command
+/// is an error instead.
+pub fn left_out_of_sandbox(what: &str) {
+    warn!(
+        "{what} runs without the project's flake shell: [flake] cannot be combined with sandbox restrictions yet"
+    );
+}
+
+/// The layer's environment, for a toolset's [crate::toolset::Toolset::flake].
+pub fn layer_env(layer: &FlakeLayer) -> Arc<FlakeEnv> {
+    #[cfg(nix_store)]
+    {
+        layer.env.clone()
+    }
+    #[cfg(not(nix_store))]
+    match *layer {}
+}
+
+/// The shells that the `[flake]`s of a task run select. Each is prepared when
+/// the first task that uses it starts, and its inputs are held until the run
+/// ends.
+pub struct ProjectShells {
+    may_prepare: bool,
+    /// By the directory whose config hierarchy selects it, `None` being the
+    /// current one.
+    selections: tokio::sync::Mutex<HashMap<Option<PathBuf>, Option<Selection>>>,
+    layers: tokio::sync::Mutex<HashMap<Selection, Option<FlakeLayer>>>,
+}
+
+impl ProjectShells {
+    /// None if no project's `[flake]` applies to this process.
+    pub fn new(may_prepare: bool) -> Option<Self> {
+        let enabled = cfg!(nix_store)
+            && !Settings::safe_mode()
+            && Settings::get().experimental_enabled(&mise_config::experimental::NIX);
+        enabled.then(|| Self {
+            may_prepare,
+            selections: Default::default(),
+            layers: Default::default(),
+        })
+    }
+
+    /// The shell selected in the hierarchy of `dir`, which `files` loads.
+    pub async fn get<F>(
+        &self,
+        config: &Arc<Config>,
+        dir: Option<PathBuf>,
+        files: impl FnOnce() -> F,
+    ) -> Result<Option<Arc<FlakeEnv>>>
+    where
+        F: Future<Output = Result<ConfigMap>>,
+    {
+        let selection = {
+            let mut selections = self.selections.lock().await;
+            match selections.get(&dir) {
+                Some(selection) => selection.clone(),
+                None => {
+                    let selection = selection_in(&files().await?);
+                    selections.insert(dir, selection.clone());
+                    selection
+                }
+            }
+        };
+        let Some(selection) = selection else {
+            return Ok(None);
+        };
+        // Held while preparing: the other tasks need the same shell.
+        let mut layers = self.layers.lock().await;
+        if !layers.contains_key(&selection) {
+            let layer = Box::pin(selected_layer(config, &selection, self.may_prepare)).await?;
+            if let Some(layer) = &layer {
+                // A task that outlives mise keeps the inputs in place.
+                layer.share_with_children()?;
+            }
+            layers.insert(selection.clone(), layer);
+        }
+        Ok(layers[&selection].as_ref().map(layer_env))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_is_what_the_flag_takes() {
+        let root = Path::new("/p");
+        let named = |name: &str| FlakeShell::Named(name.into());
+        let dir = |dir: &str, name: Option<&str>| FlakeShell::Dir(dir.into(), name.map(Into::into));
+        for (shell, expected) in [
+            (named("default"), "/p"),
+            (named("ci"), "/p#ci"),
+            (dir("nix", Some("ci")), "/p/nix#ci"),
+            (dir("nix", Some("default")), "/p/nix"),
+            (dir("path:nix", Some("ci")), "path:/p/nix#ci"),
+            (dir("/abs", None), "/abs"),
+        ] {
+            assert_eq!(reference(root, &shell).as_deref(), Some(expected));
+        }
+        assert_eq!(reference(root, &FlakeShell::Off), None);
+    }
+
+    #[test]
+    fn a_notice_shows_once_until_it_is_resolved() {
+        let stale = ["out of date".to_string()];
+        let both = [stale[0].clone(), "sets PAGER".to_string()];
+        let watch = || Watch::new(None, vec![]);
+        let (mut first, mut second, mut third) = (watch(), watch(), watch());
+        assert_eq!(first.show(&stale, None), ["out of date"]);
+        assert_eq!(second.show(&both, Some(&first)), ["sets PAGER"]);
+        assert!(third.show(&[], Some(&second)).is_empty());
+        assert_eq!(first.show(&stale, Some(&third)), ["out of date"]);
+    }
+
+    #[test]
+    fn a_watch_notices_an_edited_and_a_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (flake, lock) = (tmp.path().join("flake.nix"), tmp.path().join("flake.lock"));
+        std::fs::write(&flake, "{ }").unwrap();
+        let watch = Watch::new(None, vec![flake.clone(), lock.clone()]);
+        assert!(!watch.changed());
+        std::fs::write(&lock, "{}").unwrap();
+        assert!(watch.changed());
+        let watch = Watch::new(None, vec![flake.clone(), lock]);
+        std::fs::write(&flake, "{ x = 1; }").unwrap();
+        assert!(watch.changed());
+    }
+}

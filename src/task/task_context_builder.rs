@@ -51,7 +51,9 @@ type DirKey = (PathBuf, Option<String>);
 type ToolsetCacheKey = (PathBuf, PathBuf, ProjectToolsOnly, Option<String>);
 /// A config file, the hierarchy's directory, whether the hierarchy's own files are read and
 /// the task's `mise_env`.
-type EnvKey = (PathBuf, PathBuf, bool, Option<String>);
+/// The last part says whether the project's flake shell is in the env, which a sandboxed task
+/// goes without.
+type EnvKey = (PathBuf, PathBuf, bool, Option<String>, bool);
 
 type ViewCache = IndexMap<(PathBuf, Option<String>), Arc<tokio::sync::OnceCell<Arc<Config>>>>;
 
@@ -113,6 +115,8 @@ pub struct TaskContextBuilder {
     /// The flake development shell `--flake` selected for every task. It goes
     /// above the task's own environment (see [crate::toolset::FlakeEnv]).
     pub flake: Option<Arc<crate::toolset::FlakeEnv>>,
+    /// Without one, the shells that the tasks' projects select with `[flake]`.
+    pub project_shells: Option<Arc<crate::flake::ProjectShells>>,
 }
 
 impl Clone for TaskContextBuilder {
@@ -127,6 +131,7 @@ impl Clone for TaskContextBuilder {
             hierarchy_env_cache: RwLock::new(self.hierarchy_env_cache.read().unwrap().clone()),
             backend_aliases_cache: RwLock::new(self.backend_aliases_cache.read().unwrap().clone()),
             flake: self.flake.clone(),
+            project_shells: self.project_shells.clone(),
         }
     }
 }
@@ -140,6 +145,7 @@ impl TaskContextBuilder {
             hierarchy_env_cache: RwLock::new(IndexMap::new()),
             backend_aliases_cache: RwLock::new(IndexMap::new()),
             flake: None,
+            project_shells: None,
         }
     }
 
@@ -629,6 +635,30 @@ impl TaskContextBuilder {
         ))
     }
 
+    /// The flake shell for a task's toolset: the one `--flake` selected, or else the one
+    /// that `[flake]` in the task's own config hierarchy does.
+    pub(crate) async fn task_flake(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+    ) -> Result<Option<Arc<crate::toolset::FlakeEnv>>> {
+        if self.flake.is_some() {
+            return Ok(self.flake.clone());
+        }
+        let Some(shells) = &self.project_shells else {
+            return Ok(None);
+        };
+        let dir = Box::pin(Self::source_env_dir(config, task, task_cf)).await?;
+        let files = || async {
+            Ok(match self.task_config_files(config, task, task_cf).await? {
+                Some(files) => files,
+                None => config.config_files.clone(),
+            })
+        };
+        shells.get(config, dir, files).await
+    }
+
     /// The toolsets the secrets source of a monorepo task, or one with `mise_env`, is set up with: every tool in reach, to
     /// find what reads the secrets, and the tools the task itself gets.
     pub(crate) async fn source_toolsets(
@@ -860,6 +890,7 @@ impl TaskContextBuilder {
             canonicalize_path(&hierarchy_dir),
             task_config_files.is_some(),
             task.mise_env().map(String::from),
+            ts.flake.is_some(),
         );
 
         // Check cache first if task has no task-specific env directives or tools
@@ -959,7 +990,11 @@ impl TaskContextBuilder {
             )
             .await?
         };
-        let flake_leading: Vec<PathBuf> = ts.flake.iter().flat_map(|layer| layer.path()).collect();
+        let flake_leading: Vec<PathBuf> = ts
+            .explicit_flake()
+            .into_iter()
+            .flat_map(|layer| layer.path())
+            .collect();
         Self::apply_env_results_with_leading(
             &mut env,
             &mut env_remove,
@@ -1021,7 +1056,7 @@ impl TaskContextBuilder {
 
         // An explicit flake shell is the top layer, over the hierarchy's env too, so the
         // task's templates read its values here, as they do for a task in this project.
-        if let Some(layer) = &ts.flake {
+        if let Some(layer) = ts.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_remove)?;
         }
 

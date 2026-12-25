@@ -419,7 +419,13 @@ impl TaskArtifactCacheBuilder {
                     env_material.push('\0');
                 }
                 let env_digest = hash::hash_blake3_to_str(&env_material);
-                format!("{} hook:{} env:{}", flake.shell, flake.trusted, env_digest)
+                format!(
+                    "{} hook:{} explicit:{} env:{}",
+                    flake.shell,
+                    flake.trusted,
+                    flake.is_explicit(),
+                    env_digest
+                )
             }),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,

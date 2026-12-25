@@ -1,14 +1,31 @@
-//! An explicitly selected flake development shell (`--flake`) as the top
-//! layer of a command's environment: above the inherited environment, every
-//! tool, every `[env]` and a task's own variables. Its variables win, and
-//! its `PATH` entries come first. Nothing mise composes runs after it; only
-//! the shell's own hook, with `--hook`, does.
+//! A flake development shell as a layer of a command's environment.
+//!
+//! An explicitly selected one (`--flake`, `MISE_FLAKE`) is the top layer:
+//! above the inherited environment, every tool, every `[env]` and a task's own
+//! variables. Its variables win, and its `PATH` entries come first. Nothing
+//! mise composes runs after it; only the shell's own hook, with `--hook`, does.
+//!
+//! The one a project's `[flake]` selects is the project's base: above the
+//! tools of global and other outer config, and below the project's own tools
+//! and every `[env]`.
 use eyre::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::ToolSource;
+
 type EnvMap = BTreeMap<String, String>;
+
+/// Where a shell goes among the layers of the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlakePosition {
+    /// Above everything mise composes.
+    Top,
+    /// Below the tools configured in or under one of these directories, which
+    /// are the project's, and above those of every other config.
+    Project(Vec<PathBuf>),
+}
 
 /// The captured environment of one flake development shell, already
 /// filtered of sandbox-only variables. Only data: nothing here runs code.
@@ -26,6 +43,7 @@ pub struct FlakeEnv {
     /// apply variables that carry code (see [needs_hook]). Otherwise it is
     /// data only.
     pub trusted: bool,
+    pub position: FlakePosition,
 }
 
 /// The directories mise keeps its config, trust records and tools under.
@@ -172,6 +190,42 @@ pub(crate) fn held_back(variables: &EnvMap) -> Vec<&str> {
 }
 
 impl FlakeEnv {
+    /// Whether the user selected this shell for the command itself, rather
+    /// than the project for everything in it.
+    pub fn is_explicit(&self) -> bool {
+        self.position == FlakePosition::Top
+    }
+
+    /// Whether the layer goes above a tool that `source` configures. A tool
+    /// named on the command line or in a variable is above it, as the
+    /// project's own are.
+    pub(super) fn is_above(&self, source: &ToolSource) -> bool {
+        let FlakePosition::Project(roots) = &self.position else {
+            return true;
+        };
+        let Some(path) = source.path() else {
+            return false;
+        };
+        let dir = crate::file::canonicalize_or_self(path.parent().unwrap_or(path));
+        crate::config::is_global_config(path) || !roots.iter().any(|root| dir.starts_with(root))
+    }
+
+    /// Tell a mise in the environment `env` that this explicit shell is in it
+    /// already: it leaves the project's `[flake]` out, and does not take
+    /// another shell from an inherited `MISE_FLAKE`.
+    pub fn mark(&self, env: &mut EnvMap, env_remove: &mut BTreeSet<String>) {
+        use crate::flake::{EXPLICIT_ENV, FLAKE_ENV};
+        env.remove(FLAKE_ENV);
+        env_remove.insert(FLAKE_ENV.into());
+        env_remove.remove(EXPLICIT_ENV);
+        let root = self
+            .root
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(&self.root);
+        env.insert(EXPLICIT_ENV.into(), root.to_string_lossy().into_owned());
+    }
+
     /// The shell's own `PATH` entries, in order, without empty entries.
     pub fn path(&self) -> Vec<PathBuf> {
         self.variables
@@ -271,6 +325,7 @@ impl FlakeEnv {
     pub fn over(&self, pristine: &EnvMap) -> Result<EnvMap> {
         let mut env = pristine.clone();
         self.apply(&mut env, &mut BTreeSet::new())?;
+        self.mark(&mut env, &mut BTreeSet::new());
         Ok(env)
     }
 
@@ -294,7 +349,33 @@ mod tests {
                 ("XDG_DATA_DIRS", "/s/share"),
             ]),
             trusted: false,
+            position: FlakePosition::Top,
         }
+    }
+
+    #[test]
+    fn a_project_shell_is_below_the_projects_tools_only() {
+        let mut shell = layer();
+        let project = ToolSource::MiseToml("/p/sub/mise.toml".into());
+        let outer = ToolSource::MiseToml("/mise.toml".into());
+        assert!(shell.is_above(&project) && shell.is_above(&ToolSource::Argument));
+        shell.position = FlakePosition::Project(vec!["/p".into()]);
+        assert!(shell.is_above(&outer));
+        assert!(!shell.is_above(&project));
+        assert!(!shell.is_above(&ToolSource::Argument));
+        assert!(!shell.is_above(&ToolSource::Environment(
+            "MISE_GO_VERSION".into(),
+            "1".into()
+        )));
+    }
+
+    #[test]
+    fn a_nested_mise_leaves_the_project_shell_out() -> Result<()> {
+        use crate::flake::{EXPLICIT_ENV, FLAKE_ENV};
+        let env = layer().over(&map(&[(FLAKE_ENV, "/q#ci"), ("PATH", "/usr/bin")]))?;
+        assert_eq!(env[EXPLICIT_ENV], "/p");
+        assert!(!env.contains_key(FLAKE_ENV));
+        Ok(())
     }
 
     fn map(pairs: &[(&str, &str)]) -> EnvMap {

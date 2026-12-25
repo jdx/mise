@@ -14,7 +14,7 @@ use crate::{backend, parallel};
 pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
-pub use flake_layer::FlakeEnv;
+pub use flake_layer::{FlakeEnv, FlakePosition};
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -103,10 +103,23 @@ pub struct Toolset {
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
-    /// An explicitly selected flake development shell, the top layer.
+    /// The selected flake development shell. Its position says which layers it
+    /// is above.
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+}
+
+impl Toolset {
+    /// The flake shell when it is the top layer, selected for this command.
+    pub fn explicit_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| flake.is_explicit())
+    }
+
+    /// The flake shell when it is the base of the project's environment.
+    fn project_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| !flake.is_explicit())
+    }
 }
 
 impl Debug for Toolset {

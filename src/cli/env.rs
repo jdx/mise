@@ -112,10 +112,14 @@ impl Env {
             !self.flake.hook,
             "--hook needs a command: use mise x --flake --hook -- COMMAND"
         );
-        let layer = self.flake.prepare(&config).await?;
+        let may_prepare = crate::flake::may_prepare(true);
+        let layer = Box::pin(self.flake.prepare(&config, may_prepare)).await?;
         if let Some(layer) = &layer {
             crate::cli::flake_args::apply(layer, &mut ts);
-            // Nothing holds the printed paths once mise exits.
+        }
+        if self.flake.flake.is_some() {
+            // Nothing holds the printed paths once mise exits. A record keeps
+            // those of the project's shell.
             warn!(
                 "the printed environment names flake shell inputs that stay in place only \
                  until other flake shells need their slot: to keep them for a command, use \
@@ -133,7 +137,7 @@ impl Env {
         // Pre-compute final_env when needed by --redacted or --dotenv to
         // avoid calling it twice. final_env includes the tools-only pass
         // whose redactions are not in config.env_results().
-        let final_env = if self.redacted || (self.dotenv && ts.flake.is_none()) {
+        let final_env = if self.redacted || (self.dotenv && ts.explicit_flake().is_none()) {
             Some(ts.final_env(&config).await?)
         } else {
             None
@@ -169,7 +173,7 @@ impl Env {
         } else if self.json_extended {
             self.output_extended_json(&config, ts, &redacted_keys).await
         } else if self.dotenv {
-            let env = if ts.flake.is_some() {
+            let env = if ts.explicit_flake().is_some() {
                 ts.env_with_path(&config).await?
             } else {
                 final_env.unwrap().0
@@ -212,8 +216,8 @@ impl Env {
             res.insert(k.to_string(), BTreeMap::from([("value", v.to_string())]));
         });
 
-        // Only a source whose value won: an explicit flake shell, above every
-        // config and tool, can replace a value without being a source here.
+        // Only a source whose value won: a flake shell, above some or all
+        // configs and tools, can replace a value without being a source here.
         let wins = |name: &str, value: &str| !layered || env.get(name).is_some_and(|v| v == value);
         config
             .env_with_sources()

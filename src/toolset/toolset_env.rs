@@ -153,7 +153,11 @@ impl Toolset {
         }
         // An explicit flake shell is the top layer: its entries lead, ahead
         // of the command wrappers and the inherited entries.
-        for path in self.flake.iter().flat_map(|layer| layer.path()) {
+        for path in self
+            .explicit_flake()
+            .into_iter()
+            .flat_map(|layer| layer.path())
+        {
             path_env.add_leading(path);
         }
         for p in paths {
@@ -235,6 +239,7 @@ impl Toolset {
         task_dir: &std::path::Path,
     ) -> Result<TaskBaseEnv> {
         let entries = self.env_from_tools(config).await;
+        let tool_env = self.compose_tool_env(config, &entries)?;
         let mut tool_paths = Vec::new();
         let mut mise_env = EnvMap::new();
         // the uv project is found from the current directory; it is the task's too only when
@@ -252,12 +257,6 @@ impl Toolset {
                 .filter(|(k, _, _)| k == "MISE_ADD_PATH")
                 .flat_map(|(_, v, _)| env::split_paths(v)),
         );
-        let tool_env: EnvMap = entries
-            .into_iter()
-            .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
-            .map(|(k, v, _)| (k, v))
-            .rev()
-            .collect();
         // as in `env()`, the venv's variables win over the tools'
         mise_env = tool_env.into_iter().chain(mise_env).collect();
         self.prepend_packslip_manpaths(config, &mut mise_env)?;
@@ -786,30 +785,61 @@ impl Toolset {
             .collect()
     }
 
+    /// The variables of `entries` from [Self::env_from_tools], where the first tool to set
+    /// one wins. A project's flake shell goes between the project's tools and the others.
+    fn compose_tool_env(
+        &self,
+        config: &Arc<Config>,
+        entries: &[(String, String, String)],
+    ) -> Result<EnvMap> {
+        let below = match self.project_flake() {
+            Some(flake) => self.tools_below(config, flake),
+            None => BTreeSet::new(),
+        };
+        let compose = |is_below: bool| {
+            entries
+                .iter()
+                .filter(move |(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+                .filter(|(_, _, id)| below.contains(id) == is_below)
+                .map(|(k, v, _)| (k.clone(), v.clone()))
+                .rev()
+                .collect::<EnvMap>()
+        };
+        let mut env = compose(true);
+        if let Some(flake) = self.project_flake() {
+            flake.apply_variables(&mut env, &mut BTreeSet::new())?;
+        }
+        env.extend(compose(false));
+        Ok(env)
+    }
+
+    /// The ids of the installed tools a project's flake shell goes above.
+    pub(super) fn tools_below(
+        &self,
+        config: &Arc<Config>,
+        flake: &crate::toolset::FlakeEnv,
+    ) -> BTreeSet<String> {
+        self.list_current_installed_versions(config)
+            .into_iter()
+            .filter(|(_, tv)| flake.is_above(tv.request.source()))
+            .map(|(backend, _)| backend.id().to_string())
+            .collect()
+    }
+
     /// Resolve tool and non-tool environment contributions needed before the
     /// tools-aware environment pass.
     pub(crate) async fn env(&self, config: &Arc<Config>) -> Result<(EnvMap, Vec<PathBuf>)> {
         time!("env start");
-        let entries = self
-            .env_from_tools(config)
-            .await
-            .into_iter()
-            .map(|(k, v, _)| (k, v))
-            .collect::<Vec<(String, String)>>();
+        let entries = self.env_from_tools(config).await;
 
         // Collect and process MISE_ADD_PATH values into paths
         let paths_to_add: Vec<PathBuf> = entries
             .iter()
-            .filter(|(k, _)| k == "MISE_ADD_PATH")
-            .flat_map(|(_, v)| env::split_paths(v))
+            .filter(|(k, _, _)| k == "MISE_ADD_PATH")
+            .flat_map(|(_, v, _)| env::split_paths(v))
             .collect();
 
-        let mut env: EnvMap = entries
-            .into_iter()
-            .filter(|(k, _)| k != "MISE_ADD_PATH")
-            .filter(|(k, _)| !k.starts_with("MISE_TOOL_OPTS__"))
-            .rev()
-            .collect();
+        let mut env = self.compose_tool_env(config, &entries)?;
 
         env.extend(config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
@@ -931,7 +961,7 @@ impl Toolset {
 
         // An explicit flake shell is the top layer: its variables win over
         // every layer above, and list_final_paths puts its PATH entries first.
-        if let Some(layer) = &self.flake {
+        if let Some(layer) = self.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 

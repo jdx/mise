@@ -536,6 +536,11 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
         None
     }
+
+    /// `[flake]`, the development shell this project's environment includes.
+    fn flake_config(&self) -> Option<mise_config::flake::FlakeConfig> {
+        None
+    }
 }
 
 impl dyn ConfigFile {

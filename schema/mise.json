@@ -13571,6 +13571,27 @@
         }
       }
     },
+    "flake": {
+      "type": "object",
+      "description": "[experimental] the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config",
+      "additionalProperties": false,
+      "properties": {
+        "shell": {
+          "description": "which development shell to load: the name of one in the flake of this directory, such as \"default\"; a flake directory with an optional #name, such as \"./nix#ci\"; or false for none, which turns off one that a config further up selects",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^([^#]+#?|[^#]*#[^#]+)$",
+              "examples": ["default", "ci", "./nix", "./nix#ci"]
+            },
+            {
+              "const": false
+            }
+          ]
+        }
+      },
+      "required": ["shell"]
+    },
     "_": {
       "type": "object",
       "description": "free-form data for your own use; mise never reads it",
