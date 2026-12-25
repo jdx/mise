@@ -674,7 +674,14 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                 // Only an event says that a pending path appeared, and an
                 // event can be lost: look, so one that was does not leave
                 // the path unwatched and unsaved.
-                if state.pending_moved() {
+                let found = if state.pending_moved() {
+                    Some(Found::Check)
+                } else if !capture.lost_watches.is_empty() {
+                    Some(Found::Lost)
+                } else {
+                    None
+                };
+                if let Some(found) = found {
                     let followed = follow_tracked_paths(
                         &mut debouncer,
                         &mut installed,
@@ -682,7 +689,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                         &mut capture,
                         &mut intervals,
                         &mut next_reconcile,
-                        Found::Check,
+                        found,
                     )
                     .await;
                     if let Some(code) = followed {
@@ -1563,6 +1570,8 @@ enum Found {
     Replaced,
     /// The periodic check; the event was lost or has not arrived yet.
     Check,
+    /// The periodic check, while a watch that worked is still missing.
+    Lost,
 }
 
 /// Moves the watches to where the tracked paths are now and saves what is
@@ -1590,17 +1599,28 @@ async fn follow_tracked_paths(
                 ),
                 json!({ "message": format!("{err:#}") }),
             );
+            // What appeared is in the previous set too, so it is saved with
+            // that one, as a reconciliation does. A save that fails is
+            // retried, which the next check would not do for a minute.
+            capture.reconcile(&state.tracked, "a tracked path appeared");
+            capture.write_health();
             return None;
         }
     }
     apply_intervals(capture, intervals, next_reconcile);
     refresh_sync_plan(capture, Instant::now());
+    let had: Vec<Anchor> = installed
+        .iter()
+        .cloned()
+        .chain(std::mem::take(&mut capture.lost_watches))
+        .collect();
     // The check cannot tell whether a watched directory was replaced while
     // its events were lost, so it does not keep any watch either.
-    let outcome = if found == Found::Event {
-        install(debouncer, installed, &state.plan.anchors, capture)
-    } else {
-        reinstall(debouncer, installed, &state.plan.anchors, capture)
+    let outcome = match found {
+        Found::Event | Found::Lost => install(debouncer, installed, &state.plan.anchors, capture),
+        Found::Replaced | Found::Check => {
+            reinstall(debouncer, installed, &state.plan.anchors, capture)
+        }
     };
     *installed = match outcome {
         Ok(installed) => installed,
@@ -1609,6 +1629,7 @@ async fn follow_tracked_paths(
             return Some(1);
         }
     };
+    capture.lost_watches = lost_watches(had, &state.plan.anchors, installed);
     // what the new set no longer covers (a link's old target, say) leaves
     // the schedule
     prune_schedule(capture, state);
@@ -1617,10 +1638,10 @@ async fn follow_tracked_paths(
     // if periodic reconciliation is disabled, while preserving the
     // noisy-file schedule.
     capture.reconcile(&state.tracked, "watches updated");
-    let what = if found == Found::Check {
-        "a tracked path appeared without a filesystem event"
-    } else {
-        "a tracked path appeared"
+    let what = match found {
+        Found::Event | Found::Replaced => "a tracked path appeared",
+        Found::Check => "a tracked path appeared without a filesystem event",
+        Found::Lost => "tried again to set up a missing watch",
     };
     capture.out.emit(
         "replan",
@@ -1646,6 +1667,15 @@ fn reinstall(
         }
     }
     install(debouncer, &[], wanted, capture)
+}
+
+/// The watches that worked before (`had`), are still wanted, and could not
+/// be installed again. One that never worked is not among them: it was
+/// reported, and trying it every minute would only repeat that.
+fn lost_watches(had: Vec<Anchor>, wanted: &[Anchor], installed: &[Anchor]) -> Vec<Anchor> {
+    had.into_iter()
+        .filter(|anchor| wanted.contains(anchor) && !installed.contains(anchor))
+        .collect()
 }
 
 /// Opens the degraded-coverage message for a recursive watch that was
@@ -1769,6 +1799,9 @@ struct Capture {
     /// with the degraded message that produced; kept until that exact anchor
     /// is reinstalled or removed.
     partial_watch: Vec<(Anchor, String)>,
+    /// Watches that worked until they were made anew and could not be set up
+    /// again; the periodic check tries them again.
+    lost_watches: Vec<Anchor>,
 }
 
 impl Capture {
@@ -1812,6 +1845,7 @@ impl Capture {
             retry_kind: None,
             anchor_ids: Default::default(),
             partial_watch: Vec::new(),
+            lost_watches: Vec::new(),
             sync: SyncPlan::from_settings(&Settings::get(), Instant::now()),
             describe_next: std::collections::VecDeque::new(),
         }
@@ -2404,6 +2438,21 @@ mod tests {
         let state = load();
         assert!(state.plan.pending.is_empty());
         assert!(!state.pending_moved());
+    }
+
+    #[test]
+    fn only_a_watch_that_worked_and_is_still_wanted_is_lost() {
+        let anchor = |path: &str| Anchor {
+            path: PathBuf::from(path),
+            mode: Mode::Recursive,
+        };
+        let had = vec![anchor("/kept"), anchor("/failed"), anchor("/untracked")];
+        let wanted = [anchor("/kept"), anchor("/failed"), anchor("/never-worked")];
+        assert_eq!(
+            lost_watches(had.clone(), &wanted, &[anchor("/kept")]),
+            [anchor("/failed")]
+        );
+        assert!(lost_watches(had, &wanted, &[anchor("/kept"), anchor("/failed")]).is_empty());
     }
 
     #[test]
