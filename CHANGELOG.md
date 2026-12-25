@@ -1,5 +1,69 @@
 # Changelog
 
+## [2026.12.18](https://github.com/jdx/mise/releases/tag/v2026.12.18) - 2026-12-25
+
+### 🚀 Features
+
+- **(agents)** add a Claude Code plugin for the shell hook and mise skill by @jdx in [#17519](https://github.com/jdx/mise/pull/17519)
+- **(agents)** make the mise plugin available to Claude Code cloud sessions by @jdx in [#17524](https://github.com/jdx/mise/pull/17524)
+- **(nix)** create and update flake.lock with mise nix lock and update by @jdx in [#17512](https://github.com/jdx/mise/pull/17512)
+- **(upgrade)** show versions and release links in update pull requests by @jdx in [#17506](https://github.com/jdx/mise/pull/17506)
+- **(upgrade)** let security fixes skip the release age and list the advisories they fix by @jdx in [#17522](https://github.com/jdx/mise/pull/17522)
+- **(upgrade)** install arbitre when needed and explain the token update pull requests need by @jdx in [#17509](https://github.com/jdx/mise/pull/17509)
+
+### 🐛 Bug Fixes
+
+- **(agents)** avoid a download-and-run warning on the Claude Code plugin by @jdx in [#17533](https://github.com/jdx/mise/pull/17533)
+- **(config)** read the .miserc.toml of the directory named by -C or MISE_CD by @jdx in [#17505](https://github.com/jdx/mise/pull/17505)
+- **(dotfiles)** save a newly created tracked path when its file event is lost by @jdx in [#17532](https://github.com/jdx/mise/pull/17532)
+- **(http)** keep every pinned URL when many downloads of one file finish at once by @jdx in [#17158](https://github.com/jdx/mise/pull/17158)
+- **(install)** link path: skills that a postinstall hook writes by @jdx in [#17483](https://github.com/jdx/mise/pull/17483)
+- **(install)** link each monorepo project's skills in that project by @jdx in [#17489](https://github.com/jdx/mise/pull/17489)
+- **(install)** install the backend each project chooses with --monorepo by @jdx in [#17518](https://github.com/jdx/mise/pull/17518)
+- **(install)** look up a version named with --monorepo with each project's options by @jdx in [#17535](https://github.com/jdx/mise/pull/17535)
+- **(nix)** say why nixpkgs cannot provide a tool by @jdx in [#17493](https://github.com/jdx/mise/pull/17493)
+- **(nix)** say when another command blocks store cleanup by @jdx in [#17496](https://github.com/jdx/mise/pull/17496)
+- **(nix)** say what to do when a flake cannot be evaluated by @jdx in [#17494](https://github.com/jdx/mise/pull/17494)
+- **(nix)** update jdix to 1.5.0 for more tools and flakes by @jdx in [#17537](https://github.com/jdx/mise/pull/17537)
+- **(skills)** update links to skills in shared install directories by @jdx in [#17499](https://github.com/jdx/mise/pull/17499)
+- **(task)** find sources with !@gitignore in a worktree inside an ignored folder by @jdx in [#17503](https://github.com/jdx/mise/pull/17503)
+- **(task)** don't upload .git contents with mise run --on by @jdx in [#17515](https://github.com/jdx/mise/pull/17515)
+- **(task)** stop parallel tasks from hanging or missing a failure by @jdx in [#17514](https://github.com/jdx/mise/pull/17514)
+- **(upgrade)** keep tool entries as written when the version changes by @jdx in [#17513](https://github.com/jdx/mise/pull/17513)
+- **(upgrade)** keep update pull requests closed and undo more stray Cargo.lock changes by @jdx in [#17498](https://github.com/jdx/mise/pull/17498)
+- **(upgrade)** cover skills, every provider and older Cargo in upgrade pull requests without config by @jdx in [#17504](https://github.com/jdx/mise/pull/17504)
+
+### 📚 Documentation
+
+- **(bootstrap)** break up prose walls and tighten firewall, brew, pull, files, accounts, and remote guides by @jdx in [#17530](https://github.com/jdx/mise/pull/17530)
+- **(cli)** fix broken CLI configuration page, guide links, and command help by @jdx in [#17531](https://github.com/jdx/mise/pull/17531)
+- **(cookbook)** strengthen C++, Rails, Bazel, Neovim, Terraform, Python, and scaffolding recipes by @jdx in [#17526](https://github.com/jdx/mise/pull/17526)
+- **(nix)** overhaul Nix backend, flakes, and store documentation by @jdx in [#17528](https://github.com/jdx/mise/pull/17528)
+- **(task)** clean up task-configuration, tasks index, matrix, and workspace-graph by @jdx in [#17534](https://github.com/jdx/mise/pull/17534)
+- **(upgrade)** consolidate and improve update pull request docs by @jdx in [#17527](https://github.com/jdx/mise/pull/17527)
+- fix stale reference pages, backend troubleshooting, and plugin/apk guides by @jdx in [#17529](https://github.com/jdx/mise/pull/17529)
+- extract agent skills page and tighten security, daemons, dotfiles, and fnox guides by @jdx in [#17536](https://github.com/jdx/mise/pull/17536)
+
+### ⚡ Performance
+
+- **(nix)** reuse the evaluation of an unchanged flake by @jdx in [#17406](https://github.com/jdx/mise/pull/17406)
+
+### 🧪 Testing
+
+- **(ci)** give every unit test 10 seconds on the Mac mini runners by @jdx in [#17508](https://github.com/jdx/mise/pull/17508)
+
+### Ci
+
+- **(release)** hold other pull requests while a release goes out by @jdx in [#17511](https://github.com/jdx/mise/pull/17511)
+- let hk findings show inline on pull requests by @jdx in [#17521](https://github.com/jdx/mise/pull/17521)
+- restore the release label when updating a release PR by @jdx in [#17523](https://github.com/jdx/mise/pull/17523)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (1)
+
+- [`whereisdw/ward`](https://github.com/whereisdw/ward)
+
 ## [2026.12.17](https://github.com/jdx/mise/releases/tag/v2026.12.17) - 2026-12-24
 
 ### 🚀 Features

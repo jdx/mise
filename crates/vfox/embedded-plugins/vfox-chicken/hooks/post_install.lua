@@ -8,6 +8,16 @@ function PLUGIN:PostInstall(ctx)
 
     -- On macOS, we need to fix up library paths using install_name_tool
     if os_type == "darwin" then
+        -- The binaries are x86_64. Checked here rather than in PreInstall, which
+        -- `mise lock` also runs for other platforms than the host's.
+        if RUNTIME.archType == "arm64" then
+            local ok = os.execute("arch -x86_64 /usr/bin/true >/dev/null 2>&1")
+            -- Lua 5.1 returns the exit code; later versions return true or nil.
+            if ok ~= true and ok ~= 0 then
+                error("CHICKEN needs Rosetta 2 on Apple silicon. Install it with: softwareupdate --install-rosetta")
+            end
+        end
+
         local lib_path = file.join_path(root_path, "lib")
         local bin_path = file.join_path(root_path, "bin")
         local libchicken = file.join_path(lib_path, "libchicken.dylib")

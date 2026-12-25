@@ -12,8 +12,9 @@ function PLUGIN:PreInstall(ctx)
     local arch, os_name, variant
 
     if os_type == "darwin" then
-        if arch_type ~= "amd64" then
-            error("CHICKEN only has x86_64 binaries for macOS. ARM64 is not supported.")
+        -- Only x86_64 binaries are published. Apple silicon runs them through Rosetta 2.
+        if arch_type ~= "amd64" and arch_type ~= "arm64" then
+            error("CHICKEN only has x86_64 binaries for macOS. " .. arch_type .. " is not supported.")
         end
         arch = "x86_64"
         os_name = "macosx"
