@@ -3810,11 +3810,12 @@ impl Lock {
                 && projects_root
                     .as_ref()
                     .is_some_and(|root| path.starts_with(root))
-                && (self.projects == LockedProjects::All
-                    || cf.to_tool_request_set().is_ok_and(|trs| {
-                        (trs.tools.keys())
-                            .any(|ba| installed.iter().any(|tv| tv.short() == ba.short))
-                    }))
+                && match &self.projects {
+                    LockedProjects::Current => false,
+                    LockedProjects::Using(tools) => (cf.to_tool_request_set())
+                        .is_ok_and(|trs| trs.tools.keys().any(|ba| tools.contains(&ba.short))),
+                    LockedProjects::All => true,
+                }
         });
         let changed_lockfiles = installed
             .iter()

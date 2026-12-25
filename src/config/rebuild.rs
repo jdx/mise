@@ -8,7 +8,7 @@ use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
 use indexmap::IndexSet;
 use itertools::Itertools;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,13 +38,13 @@ pub async fn rebuild_shims_and_runtime_symlinks(
 }
 
 /// The projects of a monorepo whose own lockfiles an install updates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LockedProjects {
     /// The one that mise runs in.
     #[default]
     Current,
-    /// Also those that ask for an installed tool, as `mise install --monorepo node` does.
-    Installed,
+    /// Also those that ask for one of these tools, which were named on the command line.
+    Using(BTreeSet<String>),
     /// All of them.
     All,
 }

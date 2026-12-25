@@ -583,6 +583,9 @@ impl Install {
         let pins = monorepo_union.as_ref().map(|_| &*install_config);
         dedup_tool_requests(&mut tool_versions, pins);
         ensure_compatible_install_requests(&tool_versions)?;
+        let named_tools = (tool_versions.iter())
+            .map(|tr| tr.ba().short.clone())
+            .collect();
         let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
             warn!("no runtimes to install");
@@ -651,7 +654,7 @@ impl Install {
                     &versions,
                     &targeted_dirs,
                     crate::lockfile::LockfileUpdateMode::Normal,
-                    self.locked_projects(LockedProjects::Installed),
+                    self.locked_projects(LockedProjects::Using(named_tools)),
                 )
                 .await
             }

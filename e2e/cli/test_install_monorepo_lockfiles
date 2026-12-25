@@ -91,6 +91,10 @@ printf '[tools]\n"one:other" = "prefix:9"\n' >packages/c/mise.toml
 assert_succeed "mise install --monorepo kit"
 assert_lockfiles packages/a packages/b
 assert_fail "test -e packages/c/mise.lock"
+# also when it only checks what is installed
+rm packages/b/mise.lock
+assert_succeed "mise install --monorepo --verify kit"
+assert_lockfiles packages/a packages/b
 rm -r packages/c
 
 echo "=== the root's own request ==="
