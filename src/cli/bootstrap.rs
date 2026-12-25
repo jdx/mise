@@ -1621,6 +1621,17 @@ impl Bootstrap {
             }
         }
 
+        // The hint `mise install` ends with, once no package step is left: what is
+        // missing now stays missing, such as a package a dotfile just declared. A
+        // dry run that covers packages has already listed the missing ones. A
+        // bootstrap acting for an account never hints: root and the account each
+        // see only their own packages, and pull mode runs it without a terminal.
+        let packages_previewed = self.dry_run && !skip.contains(&BootstrapPart::Packages);
+        let for_account = as_user.is_some() || in_user_part;
+        if !skip.contains(&BootstrapPart::Tools) && !for_account && !packages_previewed {
+            Install::hint_missing_system_packages().await;
+        }
+
         // Settings plugins run after tools, like package plugins: a plugin's `requires` may be a
         // tool this run just installed.
         if skip.contains(&BootstrapPart::Settings) {

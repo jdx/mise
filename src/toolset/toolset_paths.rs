@@ -14,7 +14,9 @@ use itertools::Itertools;
 
 // Cache Toolset::list_paths results across identical toolsets within a process.
 // Keyed by project_root plus sorted list of backend@requested=version pairs currently installed.
-pub(super) static LIST_PATHS_CACHE: Lazy<DashMap<String, Vec<PathBuf>>> = Lazy::new(DashMap::new);
+// The number is how many of the paths go above the tools below the project's flake shell.
+pub(super) static LIST_PATHS_CACHE: Lazy<DashMap<String, (Vec<PathBuf>, usize)>> =
+    Lazy::new(DashMap::new);
 
 impl Toolset {
     /// Enumerate install dependency paths without swallowing backend errors.
@@ -50,6 +52,12 @@ impl Toolset {
     }
 
     pub async fn list_paths(&self, config: &Arc<Config>) -> Vec<PathBuf> {
+        self.list_layered_paths(config).await.0
+    }
+
+    /// [Self::list_paths], and how many of them come before those of the tools
+    /// below the project's flake shell.
+    async fn list_layered_paths(&self, config: &Arc<Config>) -> (Vec<PathBuf>, usize) {
         // Build a stable cache key based on project_root and current installed versions
         let mut key_parts = vec![];
         if let Some(root) = &config.project_root {
@@ -73,6 +81,15 @@ impl Toolset {
             .sorted()
             .collect();
         key_parts.extend(installed_strs);
+        // A project's flake shell: its directories go below the project's tools and above
+        // the others.
+        let flake = self.project_flake().map(|flake| {
+            let below = self.tools_below(config, flake);
+            (flake.path(), below)
+        });
+        if let Some(flake) = &flake {
+            key_parts.push(format!("flake {flake:?}"));
+        }
 
         let cache_key = key_parts.join("|");
         if let Some(entry) = LIST_PATHS_CACHE.get(&cache_key) {
@@ -83,6 +100,7 @@ impl Toolset {
         Self::sort_by_overrides(&mut installed).unwrap();
 
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut below: Vec<PathBuf> = Vec::new();
         let mut had_error = false;
         for (p, tv) in installed {
             let start = std::time::Instant::now();
@@ -98,15 +116,33 @@ impl Toolset {
                 tv.version,
                 start.elapsed().as_millis()
             );
-            paths.extend(new_paths);
+            match &flake {
+                Some((_, ids)) if ids.contains(p.id()) => below.extend(new_paths),
+                _ => paths.extend(new_paths),
+            }
         }
+        if let Some((ours, _)) = flake {
+            paths.extend(ours);
+        }
+        paths.retain(|p| p.parent().is_some()); // TODO: why?
+        let above = paths.len();
+        paths.extend(below.into_iter().filter(|p| p.parent().is_some()));
         if !had_error {
-            LIST_PATHS_CACHE.insert(cache_key, paths.clone());
+            LIST_PATHS_CACHE.insert(cache_key, (paths.clone(), above));
         }
+        (paths, above)
+    }
+
+    /// [Self::list_paths] with the directories that the tools below the
+    /// project's flake shell added: after the shell's, before those tools' own.
+    pub(super) async fn list_paths_with(
+        &self,
+        config: &Arc<Config>,
+        below: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let (mut paths, above) = self.list_layered_paths(config).await;
+        paths.splice(above..above, below.iter().cloned());
         paths
-            .into_iter()
-            .filter(|p| p.parent().is_some()) // TODO: why?
-            .collect()
     }
 
     /// same as list_paths but includes config.list_paths, venv paths, and MISE_ADD_PATHs from self.env()
@@ -132,7 +168,8 @@ impl Toolset {
         paths.extend(env_results.tool_add_paths);
 
         // 5. Tool paths
-        paths.extend(self.list_paths(config).await);
+        let below = &env_results.tool_add_paths_below;
+        paths.extend(self.list_paths_with(config, below).await);
 
         // 6. `_.path` entries with `position = "append"` go after the tool paths
         paths.extend(env_results.env_paths_append);
@@ -176,7 +213,8 @@ impl Toolset {
         tool_paths.extend(env_results.tool_add_paths);
 
         // Tool installation paths
-        tool_paths.extend(self.list_paths(config).await);
+        let below = &env_results.tool_add_paths_below;
+        tool_paths.extend(self.list_paths_with(config, below).await);
 
         // `_.path` entries with `position = "append"` follow the tool paths. They are filtered
         // against the original PATH like tool paths, so one the shell already has stays where
@@ -189,7 +227,7 @@ impl Toolset {
     /// An explicit flake shell is the top layer: its `PATH` entries go ahead
     /// of every other directory mise adds.
     fn put_flake_paths_first(&self, paths: &mut Vec<PathBuf>) {
-        if let Some(layer) = &self.flake {
+        if let Some(layer) = self.explicit_flake() {
             let ours = layer.path();
             paths.retain(|path| !ours.contains(path));
             paths.splice(0..0, ours);

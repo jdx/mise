@@ -246,6 +246,39 @@ A group without a table exists only while a list selects it, while a declared
 group also applies when no list is set. mise warns when the list names
 something that is neither declared nor a directory.
 
+## Apply part of a group {#apply-part-of-a-group}
+
+`mise dot apply`, `diff`, and `status` take a file or directory that a group
+deploys, and act only on what lies there:
+
+```sh
+mise dot diff ~/.config/app/a.conf   # one file of the group
+mise dot apply ~/.config/app         # one directory; the rest of the group is left as it is
+```
+
+This works for `symlink-each` and `copy` groups, and for `[dotfiles]` entries
+that deploy a directory with those modes. A directory also covers the
+[group entries](#group-entries), other entries, and
+[edits](/dotfiles/edits.html) whose targets lie inside it. A path that is
+itself the target of an entry selects that entry only. A relative path starts
+from the current directory.
+
+Everything mise knows about the rest of the group stays recorded, so a later
+`mise dot apply --prune` or `mise dot unapply --group` still finds it. A
+`symlink` group is a single link, so it has no parts to apply. Where one link
+stands in for a whole directory of a `symlink-each` group, as
+[Stow](#coming-from-gnu-stow) leaves it, applying a file inside replaces that
+link with a real directory and deploys everything your config has for that
+directory. A directory link that leads anywhere else is a conflict, and
+`--force` replaces it the same way.
+
+A path that the group excludes or does not hold is an error, also when another
+argument matches, and then nothing is applied. So is a path inside an entry
+whose source does not exist yet, such as one that another entry creates: apply
+both entries, or the whole config, first.
+
+`unapply` takes only the targets of entries, or a whole group with `--group`.
+
 ## Deselect and remove groups {#deselecting-and-removing-groups}
 
 Deselecting a group, or deleting its table, leaves its files in place, and

@@ -22,7 +22,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 
 ## Arguments
-- **`[TARGET]…`** — Only apply these targets
+- **`[TARGET]…`** — Only apply these targets, or the files a group or directory entry deploys at or below a path
 
 ## Flags
 - **`-f --force`** — Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
@@ -44,6 +44,12 @@ Print what would change
 
 ```
 mise dot apply --dry-run
+```
+
+Apply only what deploys into one directory, such as part of a group
+
+```
+mise dot apply ~/.config/app
 ```
 
 Also remove files left by dotfile groups

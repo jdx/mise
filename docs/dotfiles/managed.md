@@ -39,7 +39,8 @@ To check your work, preview with `mise dot apply --dry-run` (add `--verbose`
 to see content diffs) or [`mise dot diff`](/cli/dotfiles/diff.html), apply with
 `mise dot apply`, and confirm with
 [`mise dot status`](/cli/dotfiles/status.html). Apply skips targets that
-already match. The [reference](/dotfiles/reference.html#entry-keys) lists
+already match. Name a target, or a directory, to limit any of them to
+[part of your dotfiles](/dotfiles/groups.html#apply-part-of-a-group). The [reference](/dotfiles/reference.html#entry-keys) lists
 every entry key.
 
 `mise dot diff` reads the entries declared in your config, not only those you
@@ -387,6 +388,57 @@ trusted config.
 The experimental [`mise oci build`](/dev-tools/mise-oci.html#bootstrap-and-dotfiles-in-oci-images)
 renders templates with a restricted context; see that page for what it
 rejects.
+
+### Share template parts between files {#template-includes}
+
+A dotfile template can include another file, which is rendered in its place with
+the same variables and functions. Here two targets share one block:
+
+```toml
+[dotfiles]
+"~/.claude/CLAUDE.md" = { source = "claude.tera", mode = "template" }
+"~/.codex/AGENTS.md" = { source = "codex.tera", mode = "template" }
+
+[vars]
+who = "Ada"
+```
+
+`claude.tera` has its own heading, then the shared part:
+
+<div v-pre>
+
+```jinja
+# Claude Code
+{% include "shared.tera" %}
+```
+
+</div>
+
+`shared.tera` is itself a template:
+
+<div v-pre>
+
+```jinja
+Rules for {{ vars.who }}.
+{% if os() == "macos" %}Install packages with brew.{% endif %}
+```
+
+</div>
+
+A relative path starts from the directory of the config file that declares the
+entry, as for [`read_file()`](/templates.html#exec), in an included file too.
+The name must be a literal string. An included file can include others, but not
+one that includes it. A missing file is an error.
+
+An included file can do whatever the template that includes it can, such as run
+commands with `exec()`. Include only files you trust.
+
+[Components](/templates.html#parameterized-snippets-with-components) that an
+included file defines can be called from the template that includes it.
+
+`include` also works in [blocks and merge sources](/dotfiles/edits.html) with
+`template = "tera"`. It does not work in the values of `mise.toml`, and
+[safe mode](/security.html#safe-mode) refuses it.
 
 ### Remove the target when a template renders empty {#remove-empty}
 

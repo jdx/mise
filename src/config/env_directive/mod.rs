@@ -59,6 +59,8 @@ pub struct EnvResults {
     /// present. Names only.
     pub rendered_defaults: BTreeSet<String>,
     pub tool_add_paths: Vec<PathBuf>,
+    /// Those of the tools that the project's flake shell goes above.
+    pub tool_add_paths_below: Vec<PathBuf>,
     /// Files to watch for cache invalidation (from modules and _.source directives)
     pub watch_files: Vec<PathBuf>,
     /// True if any directive declared cacheable=false, is a dynamic module, or produced a
@@ -1645,6 +1647,7 @@ impl EnvResults {
             && self.env_paths_append.is_empty()
             && self.env_scripts.is_empty()
             && self.tool_add_paths.is_empty()
+            && self.tool_add_paths_below.is_empty()
     }
 }
 
@@ -1872,6 +1875,9 @@ impl Debug for EnvResults {
         }
         if !self.tool_add_paths.is_empty() {
             ds.field("tool_add_paths", &self.tool_add_paths);
+        }
+        if !self.tool_add_paths_below.is_empty() {
+            ds.field("tool_add_paths_below", &self.tool_add_paths_below);
         }
         ds.finish()
     }

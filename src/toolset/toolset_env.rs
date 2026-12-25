@@ -153,7 +153,11 @@ impl Toolset {
         }
         // An explicit flake shell is the top layer: its entries lead, ahead
         // of the command wrappers and the inherited entries.
-        for path in self.flake.iter().flat_map(|layer| layer.path()) {
+        for path in self
+            .explicit_flake()
+            .into_iter()
+            .flat_map(|layer| layer.path())
+        {
             path_env.add_leading(path);
         }
         for p in paths {
@@ -235,6 +239,7 @@ impl Toolset {
         task_dir: &std::path::Path,
     ) -> Result<TaskBaseEnv> {
         let entries = self.env_from_tools(config).await;
+        let tool_env = self.compose_tool_env(config, &entries)?;
         let mut tool_paths = Vec::new();
         let mut mise_env = EnvMap::new();
         // the uv project is found from the current directory; it is the task's too only when
@@ -246,22 +251,12 @@ impl Toolset {
             tool_paths.push(venv.venv_path.clone());
             mise_env.extend(venv.env.clone());
         }
-        tool_paths.extend(
-            entries
-                .iter()
-                .filter(|(k, _, _)| k == "MISE_ADD_PATH")
-                .flat_map(|(_, v, _)| env::split_paths(v)),
-        );
-        let tool_env: EnvMap = entries
-            .into_iter()
-            .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
-            .map(|(k, v, _)| (k, v))
-            .rev()
-            .collect();
+        let (added, below) = self.added_paths(config, &entries);
+        tool_paths.extend(added);
         // as in `env()`, the venv's variables win over the tools'
         mise_env = tool_env.into_iter().chain(mise_env).collect();
         self.prepend_packslip_manpaths(config, &mut mise_env)?;
-        tool_paths.extend(self.list_paths(config).await);
+        tool_paths.extend(self.list_paths_with(config, &below).await);
         let wrappers = !crate::config::load_command_wrappers(
             files,
             self.versions
@@ -294,6 +289,79 @@ impl Toolset {
         }
         env.extend(self.env_with_path_without_tools(config).await?);
         Ok(env)
+    }
+}
+
+/// `existing` with the man roots of tools: `above` first, and `below` after the last entry of
+/// the flake shell's own `MANPATH`, `ours`.
+fn compose_manpath(
+    (above, below): (Vec<PathBuf>, Vec<PathBuf>),
+    existing: Option<&str>,
+    ours: Option<&str>,
+) -> Vec<PathBuf> {
+    // An empty component asks `man` to retain its platform defaults.
+    // Without it, merely activating one Packslip tool would hide the
+    // operating system's own manual pages.
+    let mut paths = existing.map_or_else(
+        || vec![PathBuf::new()],
+        |existing| std::env::split_paths(existing).collect(),
+    );
+    paths.retain(|path| !above.contains(path) && !below.contains(path));
+    let ours: Vec<PathBuf> = ours
+        .map(|ours| std::env::split_paths(ours).collect())
+        .unwrap_or_default();
+    let last = paths
+        .iter()
+        .rposition(|path| !path.as_os_str().is_empty() && ours.contains(path));
+    let at = last.map_or(0, |last| last + 1);
+    paths.splice(at..at, below);
+    paths.splice(0..0, above);
+    let mut seen = BTreeSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths
+}
+
+/// Take what the activated shell that started this process set for its flake shell out of a
+/// command's environment, where that no longer sets it: with `--no-flake`, or another shell. Only
+/// the current shell's variables are undone, since the command inherits them.
+fn leave_activated_flake(env: &mut EnvMap, env_remove: &mut BTreeSet<String>) {
+    if crate::hook_env::PREV_SESSION.flake.is_none() {
+        return;
+    }
+    let live: EnvMap = env::vars_safe().collect();
+    restore_undone(
+        env::__MISE_DIFF.new.keys(),
+        (&live, &env::PRISTINE_ENV),
+        env,
+        env_remove,
+    );
+}
+
+/// Set each of `keys` to its `pristine` value, or remove it, if it has another one in `live` and
+/// `env` leaves it alone.
+fn restore_undone<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    (live, pristine): (&EnvMap, &EnvMap),
+    env: &mut EnvMap,
+    env_remove: &mut BTreeSet<String>,
+) {
+    for key in keys {
+        if key.starts_with("__MISE_")
+            || key == &*PATH_KEY
+            || env.contains_key(key)
+            || env_remove.contains(key)
+            || live.get(key) == pristine.get(key)
+        {
+            continue;
+        }
+        match pristine.get(key) {
+            Some(value) => {
+                env.insert(key.clone(), value.clone());
+            }
+            None => {
+                env_remove.insert(key.clone());
+            }
+        }
     }
 }
 
@@ -350,7 +418,7 @@ impl InstallDependencyContext {
         for key in &config.env_results().await?.env_remove {
             full_env.remove(key);
         }
-        let (mut env, add_paths) = self.toolset.env(config).await?;
+        let (mut env, (add_paths, below)) = self.toolset.env(config).await?;
         let mut path_env = PathEnv::new();
         for path in &self.paths {
             path_env.add(path.clone());
@@ -358,7 +426,7 @@ impl InstallDependencyContext {
         for path in config.path_dirs().await?.clone() {
             path_env.add(path);
         }
-        for path in add_paths {
+        for path in add_paths.into_iter().chain(below) {
             path_env.add(path);
         }
         for path in config.path_dirs_append().await?.clone() {
@@ -383,7 +451,7 @@ impl Toolset {
     /// runs, not the ones mise runs to install its tools. `[wrappers.cargo]` pointing at `mbx`
     /// would otherwise take over `cargo install` for a `cargo:` tool. (jdx/mr-boxington#919)
     pub(crate) async fn env_with_path_without_tools(&self, config: &Arc<Config>) -> Result<EnvMap> {
-        let (mut env, add_paths) = self.env(config).await?;
+        let (mut env, (add_paths, below)) = self.env(config).await?;
         // The inherited PATH goes through `from_iter`, which keeps it behind the directories added
         // below; only the command-wrapper directory is dropped from every source.
         let mut path_env = PathEnv::from_iter(
@@ -393,7 +461,7 @@ impl Toolset {
         );
         let mut added = config.path_dirs().await?.clone();
         added.extend(add_paths);
-        added.extend(self.list_paths(config).await);
+        added.extend(self.list_paths_with(config, &below).await);
         added.extend(config.path_dirs_append().await?.clone());
         // An entry may hold several PATH components, which `add` splits.
         for part in added.iter().flat_map(std::env::split_paths) {
@@ -439,10 +507,12 @@ impl Toolset {
                 .collect::<Vec<_>>();
             env.insert(PATH_KEY.to_string(), self.child_path(added.iter().cloned()));
             github::oauth::inject_token_env(&mut env);
-            return Ok((env, cached.env_remove, added));
+            let mut env_remove = cached.env_remove;
+            leave_activated_flake(&mut env, &mut env_remove);
+            return Ok((env, env_remove, added));
         }
 
-        let (mut env, env_results) = self.final_env(config).await?;
+        let (mut env, mut env_results) = self.final_env(config).await?;
         // Use split paths so we save a cache compatible with env_with_path_and_split
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
@@ -471,6 +541,7 @@ impl Toolset {
         // Inject GitHub OAuth token (if configured) after cache save so the
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
+        leave_activated_flake(&mut env, &mut env_results.env_remove);
 
         Ok((
             env,
@@ -786,30 +857,81 @@ impl Toolset {
             .collect()
     }
 
-    /// Resolve tool and non-tool environment contributions needed before the
-    /// tools-aware environment pass.
-    pub(crate) async fn env(&self, config: &Arc<Config>) -> Result<(EnvMap, Vec<PathBuf>)> {
-        time!("env start");
-        let entries = self
-            .env_from_tools(config)
-            .await
+    /// The variables of `entries` from [Self::env_from_tools], where the first tool to set
+    /// one wins. A project's flake shell goes between the project's tools and the others.
+    fn compose_tool_env(
+        &self,
+        config: &Arc<Config>,
+        entries: &[(String, String, String)],
+    ) -> Result<EnvMap> {
+        let below = match self.project_flake() {
+            Some(flake) => self.tools_below(config, flake),
+            None => BTreeSet::new(),
+        };
+        let compose = |is_below: bool| {
+            entries
+                .iter()
+                .filter(move |(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+                .filter(|(_, _, id)| below.contains(id) == is_below)
+                .map(|(k, v, _)| (k.clone(), v.clone()))
+                .rev()
+                .collect::<EnvMap>()
+        };
+        let mut env = compose(true);
+        if let Some(flake) = self.project_flake() {
+            flake.apply_variables(&mut env, &mut BTreeSet::new())?;
+        }
+        env.extend(compose(false));
+        Ok(env)
+    }
+
+    /// The ids of the installed tools a project's flake shell goes above.
+    pub(super) fn tools_below(
+        &self,
+        config: &Arc<Config>,
+        flake: &crate::toolset::FlakeEnv,
+    ) -> BTreeSet<String> {
+        self.list_current_installed_versions(config)
             .into_iter()
-            .map(|(k, v, _)| (k, v))
-            .collect::<Vec<(String, String)>>();
+            .filter(|(_, tv)| flake.is_above(tv.request.source()))
+            .map(|(backend, _)| backend.id().to_string())
+            .collect()
+    }
+
+    /// The `MISE_ADD_PATH` directories of `entries` from [Self::env_from_tools]:
+    /// those above a project's flake shell, and those below it.
+    fn added_paths(
+        &self,
+        config: &Arc<Config>,
+        entries: &[(String, String, String)],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let below = match self.project_flake() {
+            Some(flake) => self.tools_below(config, flake),
+            None => BTreeSet::new(),
+        };
+        let added = |is_below: bool| {
+            entries
+                .iter()
+                .filter(|(k, _, id)| k == "MISE_ADD_PATH" && below.contains(id) == is_below)
+                .flat_map(|(_, v, _)| env::split_paths(v))
+                .collect()
+        };
+        (added(false), added(true))
+    }
+
+    /// Resolve tool and non-tool environment contributions needed before the
+    /// tools-aware environment pass. The paths are those of [Self::added_paths].
+    pub(crate) async fn env(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, (Vec<PathBuf>, Vec<PathBuf>))> {
+        time!("env start");
+        let entries = self.env_from_tools(config).await;
 
         // Collect and process MISE_ADD_PATH values into paths
-        let paths_to_add: Vec<PathBuf> = entries
-            .iter()
-            .filter(|(k, _)| k == "MISE_ADD_PATH")
-            .flat_map(|(_, v)| env::split_paths(v))
-            .collect();
+        let paths_to_add = self.added_paths(config, &entries);
 
-        let mut env: EnvMap = entries
-            .into_iter()
-            .filter(|(k, _)| k != "MISE_ADD_PATH")
-            .filter(|(k, _)| !k.starts_with("MISE_TOOL_OPTS__"))
-            .rev()
-            .collect();
+        let mut env = self.compose_tool_env(config, &entries)?;
 
         env.extend(config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
@@ -825,31 +947,32 @@ impl Toolset {
         Ok((env, paths_to_add))
     }
 
-    /// Prepend normalized man roots from the active Packslip installs.
+    /// Prepend normalized man roots from the active Packslip installs. Those of
+    /// tools below a project's flake shell go after the shell's own.
     fn prepend_packslip_manpaths(&self, config: &Arc<Config>, env: &mut EnvMap) -> Result<()> {
-        let mut paths: Vec<PathBuf> = self
+        let flake = self.project_flake();
+        let (below, above): (Vec<_>, Vec<_>) = self
             .list_current_installed_versions(config)
             .into_iter()
             .filter(|(backend, _)| backend.get_type() == BackendType::Packslip)
-            .filter_map(|(_, tv)| crate::packslip::manpath(&tv.install_path()))
-            .collect();
-        if paths.is_empty() {
+            .filter_map(|(_, tv)| {
+                let below = flake.is_some_and(|flake| flake.is_above(tv.request.source()));
+                Some((below, crate::packslip::manpath(&tv.install_path())?))
+            })
+            .partition(|(below, _)| *below);
+        if below.is_empty() && above.is_empty() {
             return Ok(());
         }
-
+        let [above, below] = [above, below].map(|roots| roots.into_iter().map(|(_, root)| root));
         let existing = env
             .get("MANPATH")
             .or_else(|| crate::env::PRISTINE_ENV.get("MANPATH"));
-        if let Some(existing) = existing {
-            paths.extend(std::env::split_paths(existing));
-        } else {
-            // An empty component asks `man` to retain its platform defaults.
-            // Without it, merely activating one Packslip tool would hide the
-            // operating system's own manual pages.
-            paths.push(PathBuf::new());
-        }
-        let mut seen = BTreeSet::new();
-        paths.retain(|path| seen.insert(path.clone()));
+        let ours = flake.and_then(|flake| flake.variables.get("MANPATH"));
+        let paths = compose_manpath(
+            (above.collect(), below.collect()),
+            existing.map(String::as_str),
+            ours.map(String::as_str),
+        );
         env.insert(
             "MANPATH".into(),
             std::env::join_paths(paths)?.to_string_lossy().into_owned(),
@@ -859,7 +982,7 @@ impl Toolset {
 
     /// Resolve the complete environment, including tools-aware directives.
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
-        let (mut env, add_paths) = self.env(config).await?;
+        let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
         let mut tera_env = config.base_env();
         for key in &non_tool_env.env_remove {
@@ -874,7 +997,7 @@ impl Toolset {
         for p in &add_paths {
             path_env.add(p.clone());
         }
-        for p in self.list_paths(config).await {
+        for p in self.list_paths_with(config, &add_paths_below).await {
             path_env.add(p);
         }
         for p in config.path_dirs_append().await?.clone() {
@@ -904,6 +1027,7 @@ impl Toolset {
 
         // Store add_paths separately to maintain consistent PATH ordering
         env_results.tool_add_paths = add_paths;
+        env_results.tool_add_paths_below = add_paths_below;
 
         env.extend(
             env_results
@@ -931,7 +1055,7 @@ impl Toolset {
 
         // An explicit flake shell is the top layer: its variables win over
         // every layer above, and list_final_paths puts its PATH entries first.
-        if let Some(layer) = &self.flake {
+        if let Some(layer) = self.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
@@ -1040,5 +1164,37 @@ mod tests {
             Path::new("/installs/tiny/1/bin"),
             Path::new("/installs/tiny/1")
         ));
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> EnvMap {
+        let pairs = pairs.iter();
+        pairs.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn man_roots_of_global_tools_go_below_the_project_flake_shell() {
+        let man = |existing, ours| {
+            let roots = (vec!["/project".into()], vec!["/global".into()]);
+            let paths = compose_manpath(roots, existing, ours);
+            std::env::join_paths(paths).unwrap().into_string().unwrap()
+        };
+        assert_eq!(man(None, None), "/project:/global:");
+        assert_eq!(man(Some("/a:"), None), "/project:/global:/a:");
+        let composed = man(Some("/flake:/a"), Some("/flake"));
+        assert_eq!(composed, "/project:/flake:/global:/a");
+        // Composing again, as final_env does, changes nothing.
+        assert_eq!(man(Some(&composed), Some("/flake")), composed);
+    }
+
+    #[test]
+    fn a_command_without_the_flake_shell_does_not_inherit_its_variables() {
+        let live = map(&[("ONLY", "x"), ("OLD", "x"), ("SET", "x"), ("USER", "own")]);
+        let pristine = map(&[("OLD", "before"), ("USER", "own")]);
+        let mut env = map(&[("SET", "y")]);
+        let mut env_remove = BTreeSet::new();
+        restore_undone(live.keys(), (&live, &pristine), &mut env, &mut env_remove);
+        assert_eq!(env, map(&[("SET", "y"), ("OLD", "before")]));
+        assert_eq!(env_remove, ["ONLY".to_string()].into());
     }
 }

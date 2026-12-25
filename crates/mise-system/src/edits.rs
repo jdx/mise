@@ -913,7 +913,7 @@ fn render_source(config: &Config, req: &EditRequest, raw: &str) -> Result<String
         .render_dotfile_deferred(config, raw, &req.base, &req.origin.config)
         .map_err(|err| {
             eyre::eyre!(
-                "[dotfiles].\"{}/{}\": failed to render template: {err}",
+                "[dotfiles].\"{}/{}\": failed to render template: {err:#}",
                 req.path_raw,
                 req.id
             )
@@ -991,15 +991,18 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         let mut tera = crate::tool_path::dotfile_tera(&req.base);
         let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
         crate::host_context::insert(&mut context);
-        crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config).map_err(
-            |err| {
+        mise_util::tera::load_includes(&mut tera, &raw, &req.base)
+            .and_then(|()| {
+                crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config)
+            })
+            .map_err(|err| {
                 eyre::eyre!(
-                    "[dotfiles].\"{}/{}\": failed to render template: {err}",
+                    "[dotfiles].\"{}/{}\": failed to render template: {}",
                     req.path_raw,
-                    req.id
+                    req.id,
+                    mise_util::tera::error_chain(&err)
                 )
-            },
-        )?
+            })?
     } else {
         raw
     };

@@ -150,6 +150,11 @@ pub(crate) struct Install {
     /// Set internally by `mise bootstrap --yes`; not a user-facing flag.
     #[usage(skip)]
     yes: bool,
+
+    /// Don't hint about missing `[bootstrap.packages]`.
+    /// Set internally by `mise bootstrap`; not a user-facing flag.
+    #[usage(skip)]
+    skip_packages_hint: bool,
 }
 
 /// Whether the argument spells its own `os` option, which then overrides the config's.
@@ -202,11 +207,13 @@ pub(crate) fn reject_os_excluded(requests: Vec<ToolRequest>) -> Result<Vec<ToolR
 
 impl Install {
     /// a bare `mise install` (install everything missing from config), as run
-    /// by `mise bootstrap`
+    /// by `mise bootstrap`, which hints about missing packages itself once it
+    /// has installed the ones it is going to
     pub(crate) fn new_bare(dry_run: bool, yes: bool) -> Self {
         Self {
             dry_run,
             yes,
+            skip_packages_hint: true,
             ..Default::default()
         }
     }
@@ -315,12 +322,28 @@ impl Install {
                     .await?
             }
             None => {
-                self.install_missing_runtimes(config, task_requests, packages_pending)
-                    .await?
+                // The project's environment, not what `--system`, `--shared` or another
+                // config root installs.
+                let flake = !self.system && self.shared.is_none();
+                let mut pending = packages_pending;
+                if flake && self.is_dry_run() {
+                    pending |= Box::pin(super::flake_args::install(&config, true)).await?
+                        && self.dry_run_code;
+                }
+                self.install_missing_runtimes(config.clone(), task_requests, pending)
+                    .await?;
+                if flake && !self.is_dry_run() {
+                    // A postinstall hook can have changed the config, which was
+                    // then read again.
+                    let config = Config::get().await.unwrap_or(config);
+                    Box::pin(super::flake_args::install(&config, false)).await?;
+                }
             }
         };
         crate::install_tree::report();
-        self.hint_missing_system_packages().await;
+        if !self.skip_packages_hint {
+            Self::hint_missing_system_packages().await;
+        }
         Ok(())
     }
 
@@ -340,7 +363,7 @@ impl Install {
 
     /// one-time hint when `[bootstrap.packages]` entries are missing — mise
     /// never installs system packages implicitly
-    async fn hint_missing_system_packages(&self) {
+    pub(crate) async fn hint_missing_system_packages() {
         // the status queries spawn package-manager processes; skip them
         // entirely once the hint has been shown (or is disabled)
         if !crate::hint::hint_would_display("system_packages_missing") {

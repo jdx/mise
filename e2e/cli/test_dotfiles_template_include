@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# `{% include %}` in a dotfile template renders another file in its place, with
+# the path resolved as `read_file()` resolves it.
+
+mkdir -p repo
+cat <<'TOML' >repo/mise.toml
+[vars]
+who = "Ada"
+
+[dotfiles]
+"~/.claude/CLAUDE.md" = { source = "claude.tera", mode = "template" }
+"~/.codex/AGENTS.md" = { source = "codex.tera", mode = "template" }
+TOML
+cat <<'TERA' >repo/claude.tera
+# Claude Code
+{% include "shared.tera" %}
+TERA
+cat <<'TERA' >repo/codex.tera
+# Codex
+{% include "shared.tera" %}
+TERA
+cat <<'TERA' >repo/shared.tera
+Rules for {{ vars.who }}.
+{% if os() == "windows" %}Use scoop.{% else %}Use the package manager.{% endif %}
+{% include "parts/footer.tera" %}
+TERA
+mkdir repo/parts
+# a path in an included file starts from the config's directory too
+echo 'Signed: {{ vars.who | upper }}{% include "parts/end.tera" %}' >repo/parts/footer.tera
+echo -n '.' >repo/parts/end.tera
+mise trust repo/mise.toml
+cd repo
+
+echo "=== two targets share one part ==="
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.claude/CLAUDE.md" "# Claude Code
+Rules for Ada.
+Use the package manager.
+Signed: ADA."
+assert_contains "cat ~/.codex/AGENTS.md" "# Codex
+Rules for Ada."
+
+echo "=== a change to the shared part shows up in status and diff ==="
+assert_not_contains "mise dot status" "differs"
+sed 's/Rules/Guidelines/' shared.tera >shared.new && mv shared.new shared.tera
+assert_contains "mise dot status" "differs"
+assert_contains "mise dot diff" "+Guidelines for Ada."
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/.claude/CLAUDE.md" "Guidelines for Ada."
+
+echo "=== Tera 1 includes too ==="
+sed 's/Guidelines/Principles/' shared.tera >shared.new && mv shared.new shared.tera
+assert_succeed "MISE_TERA_V1=1 mise dot apply --yes"
+assert_contains "cat ~/.claude/CLAUDE.md" "Principles for Ada."
+
+echo "=== safe mode refuses to read the file ==="
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<TOML >"$MISE_CONFIG_DIR/config.toml"
+[dotfiles]
+"~/safe.txt" = { source = "$PWD/claude.tera", mode = "template" }
+TOML
+assert_fail "MISE_SAFE=1 mise dot apply --yes" 'cannot include `shared.tera`: include is disabled in safe mode (MISE_SAFE=1)'
+assert_fail "test -e ~/safe.txt"
+rm "$MISE_CONFIG_DIR/config.toml"
+
+echo "=== an error in the shared part names it, in both engines ==="
+cp shared.tera shared.bak
+echo '{{ vars.nobody }}' >shared.tera
+assert_fail "mise dot apply --yes" "shared.tera:1:"
+assert_fail "MISE_TERA_V1=1 mise dot apply --yes" "while rendering 'shared.tera'"
+mv shared.bak shared.tera
+
+echo "=== a missing file names the path and what includes it ==="
+rm parts/end.tera
+assert_fail "mise dot apply --yes" "failed to render template ~/workdir/repo/claude.tera: cannot include \`parts/end.tera\` from \`parts/footer.tera\`: file not found: $PWD/parts/end.tera"
+
+echo "=== a loop is an error ==="
+echo '{% include "shared.tera" %}' >parts/end.tera
+assert_fail "mise dot apply --yes" "templates include each other in a loop: shared.tera -> parts/footer.tera -> parts/end.tera -> shared.tera"
+echo -n '.' >parts/end.tera
+
+echo "=== blocks and merge sources include, config values do not ==="
+cat <<'TOML' >mise.toml
+[vars]
+who = "Ada"
+
+[dotfiles]
+"~/.notes/rules" = { source = "claude.tera", template = "tera" }
+"~/app.toml/all" = { source = "app.tera", template = "tera", merge = true }
+"~/app.toml/seed" = { source = "seed.tera", template = "tera", merge = "missing" }
+TOML
+echo 'owner = "{{ vars.who }}"' >owner.tera
+echo '{% include "owner.tera" %}' >app.tera
+echo 'first_{% include "owner.tera" %}' >seed.tera
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/.notes" "Principles for Ada."
+assert_contains "cat ~/app.toml" 'owner = "Ada"'
+assert_contains "cat ~/app.toml" 'first_owner = "Ada"'
+cat <<'TOML' >mise.toml
+[env]
+SHARED = "{% include 'owner.tera' %}"
+TOML
+assert_fail "mise env" "Unknown template"

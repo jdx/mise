@@ -207,7 +207,7 @@ impl Selection {
     // Check before opening the output cache, including fully signed hits.
     fn build_trees(&self, count: usize) -> Result<Option<jdix_nix_build::ShallowGitSources<'_>>> {
         match self {
-            Self::Plain(_) if count == 0 => Ok(None),
+            Self::Plain(..) if count == 0 => Ok(None),
             Self::Git(answer) if count > 0 && answer.pins().count() == count => {
                 Ok(Some(answer.sources()?))
             }

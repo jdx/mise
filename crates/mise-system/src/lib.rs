@@ -142,6 +142,7 @@ pub mod ssh;
 pub mod subordinate_ids;
 pub use mise_ui::sudo;
 pub mod systemd;
+pub mod target_filter;
 pub(crate) mod templating;
 pub mod tool_path;
 pub mod unapply;

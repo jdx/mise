@@ -51,6 +51,7 @@ pub mod exit;
 #[cfg_attr(windows, path = "fake_asdf_windows.rs")]
 mod fake_asdf;
 pub mod file;
+pub mod flake;
 pub mod forgejo;
 pub mod frontend;
 pub mod fuzzy;

@@ -14,7 +14,7 @@ Show what `mise dot apply` would change
 Prints a unified diff for every whole-file entry and edit that `mise dot apply` would change. Templates are rendered first, so trusted template functions may run. Tracked entries have nothing to apply; use `mise dot history diff` to see their unsaved changes.
 
 ## Arguments
-- **`[TARGET]…`** — Only show these targets
+- **`[TARGET]…`** — Only show these targets, or the files a group or directory entry deploys at or below a path
 
 ## Flags
 - **`--prompt-secrets`** — Prompt for `[bootstrap.secrets]` values that templates need and the environment does not set
@@ -32,6 +32,12 @@ Show the change for one target
 
 ```
 mise dot diff ~/.zshrc
+```
+
+Show the changes in one directory, such as part of a group
+
+```
+mise dot diff ~/.config/app
 ```
 
 <!-- generated reference navigation -->

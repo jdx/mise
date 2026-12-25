@@ -157,6 +157,8 @@ cat >secret.tmpl <<EOF
 token={{ read_file(path="$HOME/oci-host-secret") }}
 EOF
 assert_fail "mise oci build -o ./out-secret --from scratch --no-mise" "host file access is disabled for OCI dotfile templates"
+echo "{% include '$HOME/oci-host-secret' %}" >secret.tmpl
+assert_fail "mise oci build -o ./out-secret --from scratch --no-mise" "host file access is disabled for OCI dotfile templates"
 
 # --- 10. --copy and [[oci.copy]] each produce an annotated layer ---
 mkdir -p assets copy-subdir
