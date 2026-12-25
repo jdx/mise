@@ -53,9 +53,7 @@ mise use "python@${usage_version}" uv@latest ruff@latest
 
 add_task sync \
   --description "Sync locked dependencies" \
-  --sources "pyproject.toml" --sources "uv.lock" \
-  --outputs ".venv/.synced" \
-  -- sh -c 'uv sync --locked && touch .venv/.synced'
+  -- uv sync --locked
 
 add_task lint \
   --description "Lint with ruff" \
@@ -80,9 +78,10 @@ The `add_task` helper checks `mise tasks ls --no-global --hidden --name-only`
 each task, and stops if `mise tasks ls` fails. Running the script in a
 repository that already defines `sync`, `lint`, or `test` leaves those tasks
 alone unless you pass `--force` explicitly, avoiding `mise tasks add`'s
-deprecated implicit overwrite. `tasks.sync` writes a `.venv/.synced` stamp file
-after `uv sync --locked` succeeds so an empty `.venv` directory does not make
-`sync` appear up to date.
+deprecated implicit overwrite. `mise tasks add --force` updates `mise.toml`; if
+a higher-precedence file such as `mise.local.toml` also defines a task of the
+same name, update or remove it there (or pass `--env local`) so it does not
+shadow the generated task.
 
 Make the script executable:
 
@@ -112,9 +111,7 @@ uv = "latest"
 
 [tasks.sync]
 description = "Sync locked dependencies"
-sources = ["pyproject.toml", "uv.lock"]
-outputs = [".venv/.synced"]
-run = "sh -c 'uv sync --locked && touch .venv/.synced'"
+run = "uv sync --locked"
 
 [tasks.lint]
 description = "Lint with ruff"
@@ -141,9 +138,13 @@ sync with one shared set of tasks instead:
 - Use [`[task_templates]`](/tasks/templates.html) inside a monorepo so each
   package extends shared templates with `extends = "..."`.
 - Use [`task_config.includes`](/tasks/task-discovery.html#remote-git-includes)
-  with a pinned `git::` URL to pull shared tasks from a central repository:
+  with a pinned `git::` URL (experimental) to pull shared tasks from a central
+  repository:
 
 ```toml [mise.toml]
+[settings]
+experimental = true
+
 [task_config]
 includes = [
   "git::https://github.com/myorg/shared-tasks.git//python?ref=v1.0.0",
@@ -152,7 +153,8 @@ includes = [
 ]
 ```
 
-Because `task_config.includes` replaces mise's
+Remote `git::` task includes require `experimental = true`. Because
+`task_config.includes` replaces mise's
 [default task directories](/tasks/task-discovery.html#default-task-directories),
 list any local task directories your repository uses after the `git::` entry so
 existing local tasks stay loaded and can override shared ones.

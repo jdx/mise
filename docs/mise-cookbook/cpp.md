@@ -29,49 +29,51 @@ CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
 [tasks.configure]
 description = "Configure the CMake build with Ninja"
 sources = ["CMakeLists.txt"]
-outputs = ["build/CMakeCache.txt"]
-run = "cmake -S . -B build -DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}"
+outputs = [
+  "build/{{ env.CMAKE_BUILD_TYPE }}/build.ninja",
+  "build/{{ env.CMAKE_BUILD_TYPE }}/compile_commands.json",
+]
+run = "cmake -S . -B build/{{ env.CMAKE_BUILD_TYPE }} -DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}"
 
 [tasks.build]
 description = "Build the project"
 alias = "b"
 depends = ["configure"]
-sources = ["CMakeLists.txt", "build/CMakeCache.txt", "src/**/*"]
-outputs = ["build/app{% if os() == 'windows' %}.exe{% endif %}"]
-run = "cmake --build build"
+sources = [
+  "CMakeLists.txt",
+  "build/{{ env.CMAKE_BUILD_TYPE }}/build.ninja",
+  "src/**/*",
+]
+outputs = ["build/{{ env.CMAKE_BUILD_TYPE }}/app{% if os() == 'windows' %}.exe{% endif %}"]
+run = "cmake --build build/{{ env.CMAKE_BUILD_TYPE }}"
 
 [tasks.test]
 description = "Run tests with CTest"
 alias = "t"
 depends = ["build"]
-run = "ctest --test-dir build --output-on-failure"
+run = "ctest --test-dir build/{{ env.CMAKE_BUILD_TYPE }} --output-on-failure"
 
 [tasks.clean]
 description = "Remove compiled targets and keep the CMake configuration"
 alias = "c"
-run = "cmake --build build --target clean"
+run = "cmake --build build/{{ env.CMAKE_BUILD_TYPE }} --target clean"
 ```
 
-`CMAKE_BUILD_TYPE = { default = "Debug" }` sets a debug build unless the caller
-overrides it. Because CMake caches `CMAKE_BUILD_TYPE` in `build/CMakeCache.txt`,
-`tasks.configure` passes <code v-pre>-DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}</code>
-explicitly so reconfiguring updates the cached value:
+`CMAKE_BUILD_TYPE = { default = "Debug" }` defaults to a debug build in
+`build/Debug/`. Setting `CMAKE_BUILD_TYPE=Release` targets `build/Release/`
+instead, so switching build types keeps separate caches and binaries without
+invalidating each other:
 
 ```sh
-CMAKE_BUILD_TYPE=Release mise run --force configure
-CMAKE_BUILD_TYPE=Release mise run --force build
+CMAKE_BUILD_TYPE=Release mise run test
 ```
 
-When you switch build types often, use separate build directories (such as
-`build/debug` and `build/release`) or `CMakePresets.json` instead of reusing
-`build/`.
-
-Because `configure` and `build` declare
-[`sources` and `outputs`](/tasks/task-configuration.html#sources), mise skips
-reconfiguring when `CMakeLists.txt` has not changed and skips recompiling when
-sources under `src/` are older than the built binary. For larger projects,
-expand `sources` to cover subdirectories such as `**/CMakeLists.txt`,
-`cmake/**/*.cmake`, and `include/**/*`.
+Because `configure` tracks `build.ninja` and `compile_commands.json` and `build`
+depends on `build.ninja` and `src/**/*`, mise skips reconfiguring when
+`CMakeLists.txt` is unchanged and skips recompiling when sources under `src/`
+are older than the built binary. For larger projects, expand `sources` to cover
+subdirectories such as `**/CMakeLists.txt`, `cmake/**/*.cmake`, and
+`include/**/*`.
 
 For a runnable example, add `CMakeLists.txt` and `src/main.cpp` next to
 `mise.toml`. `cmake_minimum_required` states the oldest CMake the project
@@ -104,18 +106,18 @@ Run the full build and test chain from the project root:
 mise run test
 ```
 
-`mise run test` installs CMake and Ninja if needed, configures `build/`, compiles
-`build/app`, and runs CTest. Run `./build/app` directly to check the binary, or
-`mise run clean` to remove compiled targets while keeping the CMake cache. Add
-`build/` to `.gitignore`.
+`mise run test` installs CMake and Ninja if needed, configures `build/Debug/`,
+compiles `build/Debug/app`, and runs CTest. Run `./build/Debug/app` directly to
+check the binary, or `mise run clean` to remove compiled targets while keeping
+the CMake cache. Add `build/` to `.gitignore`.
 
 On Windows, Ninja picks up the MSVC compiler when run from a Visual Studio
-Developer Command Prompt and writes `build/app.exe` (matching the conditional
-output path above). If you drop `CMAKE_GENERATOR = "Ninja"` to use a
+Developer Command Prompt and writes `build/Debug/app.exe` (matching the
+conditional output path above). If you drop `CMAKE_GENERATOR = "Ninja"` to use a
 multi-configuration generator such as Visual Studio or Ninja Multi-Config, pass
 `--config Debug` (or `Release`) to `cmake --build` and `ctest -C Debug`, and
-update `build.outputs` to match that generator's configuration subdirectory
-(such as `build/Debug/app.exe`). See
+update `configure.outputs` (for example to `build/CMakeCache.txt`) and
+`build.outputs` to match that generator's layout. See
 [CMake's command-line reference](https://cmake.org/cmake/help/latest/manual/cmake.1.html)
 for generator options.
 

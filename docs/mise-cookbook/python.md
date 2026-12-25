@@ -54,7 +54,9 @@ run = "ruff check ."
 ```
 
 `install` tracks `.venv/.installed` instead of `.venv` itself because
-`_.python.venv` creates the empty `.venv` directory before the task runs. With
+`_.python.venv` creates the empty `.venv` directory before the task runs. If
+`requirements.txt` includes other files with `-r` (such as `-r base.txt`), list
+those files in `sources` too so edits trigger a reinstall. With
 `depends = ["install"]`, running `mise run test` or `mise run app` installs
 missing or updated packages automatically and skips `uv pip install` when
 nothing changed. To reinstall every package from scratch, remove `.venv` and run
@@ -85,10 +87,10 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 [tasks.sync]
 description = "Sync locked dependencies"
 sources = ["pyproject.toml", "uv.lock"]
-outputs = [".venv/.synced"]
+outputs = ["{{ env.UV_PROJECT_ENVIRONMENT | default(value='.venv') }}/.synced"]
 run = [
   "uv sync --locked",
-  '''python -c "from pathlib import Path; Path('.venv/.synced').touch()"''',
+  '''python -c "import os; from pathlib import Path; Path(os.environ.get('UV_PROJECT_ENVIRONMENT') or '.venv', '.synced').touch()"''',
 ]
 
 [tasks.test]
@@ -111,9 +113,10 @@ run = "uv run --locked ruff format ."
 
 `UV_PYTHON` with `tools = true` resolves after mise loads Python, so `uv sync`
 and `uv run` use the interpreter mise installed rather than downloading a
-separate copy. `tasks.sync` tracks `.venv/.synced` instead of `.venv` itself so
-an empty `.venv` created by `python.uv_venv_auto = "create|source"` does not
-make `sync` appear up to date.
+separate copy. `tasks.sync` writes a `.synced` stamp inside the active uv
+environment (`.venv`, or `UV_PROJECT_ENVIRONMENT` when set) so an empty `.venv`
+created by `python.uv_venv_auto = "create|source"` does not make `sync` appear
+up to date.
 
 For a brand-new repository without `uv.lock` yet, run `mise install` and then
 `mise exec -- uv sync` once to generate `uv.lock` and `.venv`. mise discovers

@@ -97,9 +97,11 @@ mise run terraform:plan
 mise run terraform:apply
 ```
 
-`terraform:plan` writes `terraform/tfplan-<workspace>` (defaulting to
-`terraform/tfplan-default` when `TF_WORKSPACE` is unset), keeping staging and
-production plans separate. `terraform:apply` prompts with
+`terraform:plan` writes `terraform/tfplan-<workspace>` based on `TF_WORKSPACE`
+(defaulting to `terraform/tfplan-default` when `TF_WORKSPACE` is unset), keeping
+staging and production plans separate. Select workspaces with `TF_WORKSPACE` or
+`mise -E <env>` rather than `terraform workspace select` so the plan filename
+always matches the active workspace. `terraform:apply` prompts with
 [`confirm`](/tasks/task-configuration.html#confirm) (defaulting to `no`),
 applies that workspace's saved plan so nothing drifts between review and apply,
 and removes the plan file once applied. `terraform:destroy` sets

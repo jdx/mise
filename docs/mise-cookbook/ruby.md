@@ -55,12 +55,14 @@ stays declared in one file for teammates and CI. If the app has no
 [version files](/lang/ruby.html#version-files) for the other files mise reads.
 
 Under `[env]`, `RAILS_ENV` and `DATABASE_URL` use
-[`default`](/environments/#defaults) so CI or your shell can override them, and
-[`_.file = ".env"`](/environments/#env-file) loads optional local overrides when
-a `.env` file exists (keep `.env` out of version control). Because Rails reads
-`DATABASE_URL` in the test environment too, `tasks.test` overrides
-`DATABASE_URL` with `TEST_DATABASE_URL` (falling back to `app_test`) so test
-runs never touch `app_development`.
+[`default`](/environments/#defaults) so CI or your shell can override them when
+no `.env` file sets them, and [`_.file = ".env"`](/environments/#env-file) loads
+optional local overrides when `.env` exists (keep `.env` out of version
+control). Values defined in `.env` take precedence over both the defaults and
+the enclosing shell; omit a variable from `.env` if you want shell overrides to
+win. Because Rails reads `DATABASE_URL` in the test environment too,
+`tasks.test` overrides `DATABASE_URL` with `TEST_DATABASE_URL` (falling back to
+`app_test`) so test runs never touch `app_development`.
 
 `tasks.install` uses [`skip_if = "bundle check"`](/tasks/task-configuration.html#skip-if),
 so `depends = ["install"]` skips `bundle install` whenever the active Ruby
@@ -139,6 +141,9 @@ for readiness checks, and export connection variables such as `DATABASE_URL` and
 experimental = true
 idiomatic_version_file_enable_tools = ["ruby"]
 
+[deps.bundler]
+auto = true
+
 [daemons]
 redis = "8"
 
@@ -162,11 +167,12 @@ env = { RAILS_ENV = "test", DATABASE_URL = "postgres://${PGUSER:-postgres}@${PGH
 run = "bin/rails test"
 ```
 
-When you run `mise run server` or `mise run test`, mise starts PostgreSQL and
-Redis if they are not already running and waits until both are ready. They stay
-running between task invocations so repeated test runs stay fast; stop them when
-you are done with `mise daemons stop`. Leave out any top-level `DATABASE_URL` in
-`[env]` so `tasks.server` receives the `postgres` preset's `DATABASE_URL`
+When you run `mise run server` or `mise run test`, `[deps.bundler]` installs
+missing or stale gems, and mise starts PostgreSQL and Redis if they are not
+already running and waits until both are ready. They stay running between task
+invocations so repeated test runs stay fast; stop them when you are done with
+`mise daemons stop`. Leave out any top-level `DATABASE_URL` in `[env]` so
+`tasks.server` receives the `postgres` preset's `DATABASE_URL`
 (`app_development`), while `tasks.test` overrides `DATABASE_URL` to use a
 separate `app_test` database on the same PostgreSQL server (create it once with
 `bin/rails db:prepare` using `RAILS_ENV=test` and that `DATABASE_URL`).
