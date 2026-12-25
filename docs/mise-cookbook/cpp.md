@@ -36,7 +36,7 @@ run = "cmake -S . -B build -DCMAKE_BUILD_TYPE={{ env.CMAKE_BUILD_TYPE }}"
 description = "Build the project"
 alias = "b"
 depends = ["configure"]
-sources = ["CMakeLists.txt", "src/**/*"]
+sources = ["CMakeLists.txt", "build/CMakeCache.txt", "src/**/*"]
 outputs = ["build/app{% if os() == 'windows' %}.exe{% endif %}"]
 run = "cmake --build build"
 
@@ -59,7 +59,7 @@ explicitly so reconfiguring updates the cached value:
 
 ```sh
 CMAKE_BUILD_TYPE=Release mise run --force configure
-CMAKE_BUILD_TYPE=Release mise run build
+CMAKE_BUILD_TYPE=Release mise run --force build
 ```
 
 When you switch build types often, use separate build directories (such as

@@ -57,15 +57,19 @@ depends = ["terraform:format-check", "terraform:validate"]
 extends = "terraform"
 description = "Create an execution plan for the active workspace"
 depends = ["terraform:init"]
-run = 'terraform plan -out="tfplan-${TF_WORKSPACE:-default}"'
+run = '''terraform plan -out="tfplan-{{ env.TF_WORKSPACE | default(value='default') }}"'''
 
 [tasks."terraform:apply"]
 extends = "terraform"
 description = "Apply the saved execution plan"
 confirm = { message = "Apply the saved Terraform plan?", default = "no" }
 run = [
-  'terraform apply "tfplan-${TF_WORKSPACE:-default}"',
-  'rm -f "tfplan-${TF_WORKSPACE:-default}"',
+  '''terraform apply "tfplan-{{ env.TF_WORKSPACE | default(value='default') }}"''',
+  '''rm -f "tfplan-{{ env.TF_WORKSPACE | default(value='default') }}"''',
+]
+run_windows = [
+  '''terraform apply "tfplan-{{ env.TF_WORKSPACE | default(value='default') }}"''',
+  '''del /f /q "tfplan-{{ env.TF_WORKSPACE | default(value='default') }}"''',
 ]
 
 [tasks."terraform:destroy"]

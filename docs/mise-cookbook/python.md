@@ -31,7 +31,10 @@ description = "Install dependencies from requirements.txt"
 alias = "i"
 sources = ["requirements.txt"]
 outputs = [".venv/.installed"]
-run = "uv pip install -r requirements.txt && touch .venv/.installed"
+run = [
+  "uv pip install -r requirements.txt",
+  '''python -c "from pathlib import Path; Path('.venv/.installed').touch()"''',
+]
 
 [tasks.app]
 description = "Run the application"
@@ -83,7 +86,10 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 description = "Sync locked dependencies"
 sources = ["pyproject.toml", "uv.lock"]
 outputs = [".venv/.synced"]
-run = "uv sync --locked && touch .venv/.synced"
+run = [
+  "uv sync --locked",
+  '''python -c "from pathlib import Path; Path('.venv/.synced').touch()"''',
+]
 
 [tasks.test]
 description = "Run tests"
