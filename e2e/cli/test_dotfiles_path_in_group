@@ -299,8 +299,25 @@ cat <<EOF >mise.toml
 "~/nest" = { source = "$HOME/missing", mode = "symlink-each" }
 EOF
 assert_contains "mise dot status '~/nest/f'" "orphaned"
+# next to what is declared there
+mkdir -p gone/sub
+echo 1 >gone/sub/f
+mv mise.toml keep.toml
+cat <<EOF >mise.toml
+[dotfile_groups.gone]
+root = "$PWD/gone"
+target = "~/nest"
+mode = "copy"
+EOF
+assert_succeed "mise dot apply --yes"
+mv keep.toml mise.toml
+echo '"~/nest/sub/declared" = { content = "x" }' >>mise.toml
+assert_contains "mise dot status '~/nest/sub'" "orphaned"
+assert_contains "mise dot status '~/nest/sub'" "declared"
+assert_fail "mise dot apply --yes '~/nest/sub'" "whose source ~/missing does not exist"
+assert_fail "test -e ~/nest/sub/declared"
 assert_fail "mise dot status '~/nest/g'" "whose source ~/missing does not exist"
-rm "$HOME/nest/f"
+rm -r "$HOME/nest"
 
 # --- a plain directory entry, moved to another source ---
 

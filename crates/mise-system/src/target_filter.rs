@@ -81,9 +81,10 @@ pub fn select(
             continue;
         }
         let path = files::resolve_target_arg(&from_cwd);
+        // what is known to be at such a path is picked all the same, for status
         if !path.is_absolute()
-            || missing_source_above(all_files, &path).is_some()
             || !selection.pick_path(&path)?
+            || missing_source_above(all_files, &path).is_some()
         {
             unmatched.push(filter.clone());
         }
