@@ -6072,21 +6072,20 @@ fn waits_for(from: usize, to: usize, edges: &[Vec<usize>]) -> bool {
     false
 }
 
-/// Whether `source` is a directory an earlier round creates, or a path in one.
+/// Whether `source` is a directory an earlier round creates, also as the parent
+/// of a target, or a path in one.
 fn pending_directory(source: &Path, pending: &[(PathBuf, bool)]) -> bool {
     let source = lexical_normalize(source);
-    pending
-        .iter()
-        .any(|(target, walks)| *walks && source.starts_with(target))
+    pending.iter().any(|(target, walks)| {
+        *walks && source.starts_with(target) || *target != source && target.starts_with(&source)
+    })
 }
 
-/// Whether `source` is a path an earlier round creates: the target itself, or
-/// a file beneath one that deploys a directory.
+/// Whether `source` is a path an earlier round creates: a target itself, a
+/// directory above one, or a file beneath one that deploys a directory.
 fn pending_source(source: &Path, pending: &[(PathBuf, bool)]) -> bool {
     let source = lexical_normalize(source);
-    pending
-        .iter()
-        .any(|(target, walks)| source == *target || *walks && source.starts_with(target))
+    pending_directory(&source, pending) || pending.iter().any(|(target, _)| *target == source)
 }
 
 /// The indices of the requests a `depends` item names: the members of a
