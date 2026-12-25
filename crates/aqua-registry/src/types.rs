@@ -439,6 +439,7 @@ use matchers::{
     AQUA_ASSET_FORMATS, AquaRequirement, asset_without_ext, normalize_libc, split_version_prefix,
 };
 use merge::apply_override;
+pub use verification::asset_template_ctx;
 
 #[cfg(test)]
 mod tests;

@@ -68,5 +68,20 @@ fi
 assert_contains "mise x aqua:stackrox/kube-linter@0.8.3 -- kube-linter version" "0.8.3"
 echo "✓ kube-linter installed and working correctly"
 
+echo "=== Testing Native Cosign Verification (bundle named with AssetWithoutExt) ==="
+# The registry names this bundle "{{.AssetWithoutExt}}.sigstore.json".
+output=$(mise install --verbose aqua:moby/buildkit@0.35.2 2>&1)
+echo "$output"
+
+if echo "$output" | grep "Cosign verified" >/dev/null; then
+  echo "✅ The bundle named after the asset without its extension was used"
+else
+  echo "❌ ERROR: Cosign verification was not detected in output"
+  exit 1
+fi
+
+assert_contains "mise x aqua:moby/buildkit@0.35.2 -- buildctl --version" "0.35.2"
+echo "✓ buildkit installed and working correctly"
+
 echo ""
 echo "=== Native Cosign Verification Test Passed ✓ ==="
