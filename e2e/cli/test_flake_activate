@@ -69,6 +69,7 @@ messages=$PWD/../messages
 prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL" 2>"$messages")"; }
 said() { grep -q "$1" "$messages" || { echo "expected '$1' in:"; cat "$messages"; exit 1; }; }
 quiet() { [ ! -s "$messages" ] || { echo "expected no message:"; cat "$messages"; exit 1; }; }
+path() { echo "$PATH" | tr : '\n' | grep -v '/mise/shims$' | paste -sd: -; }
 is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; exit 1; }; }
 project=$PWD
 SH
@@ -240,6 +241,7 @@ first() { case "$PATH" in "$inputs:$project/../inherited:"*) ;; *) echo "PATH=$P
 first
 prompt; cd sub; prompt; cd ..; prompt
 first
+is "$(set +e; eval "$(mise deactivate)"; path)" "$(PATH=$before; path)"
 cd ../outside; prompt
 is "$PATH" "$before"
 is "${FLAKE_ONLY-none} $MIXED" "none own"
@@ -259,7 +261,6 @@ fi
 # another tool, which the shell does not name.
 cat >steps.sh <<'SH'
 export MISE_STATE_DIR="$PWD/../task-state"
-path() { echo "$PATH" | tr : '\n' | grep -v '/mise/shims$' | paste -sd: -; }
 system=$(path) own=$project/../own/bin
 export PATH="$system:$own" __MISE_ORIG_PATH="$system:$own"
 cd ../outside; prompt

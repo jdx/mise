@@ -507,7 +507,11 @@ impl HookEnv {
 
                 // A flake shell moves such a directory to its own place, and a shell that
                 // deduplicates PATH then has it only there. That is not the user's order.
-                restore_order(&mut orig_reordered, &orig_paths, &PREV_SESSION.flake_moved);
+                hook_env::restore_order(
+                    &mut orig_reordered,
+                    &orig_paths,
+                    &PREV_SESSION.flake_moved,
+                );
 
                 (pre, orig_reordered, post_user)
             }
@@ -772,45 +776,4 @@ fn in_original_path(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let orig: HashSet<PathBuf> = split_paths(orig.as_ref()).collect();
     paths.retain(|path| orig.contains(path));
     paths
-}
-
-/// Put the `moved` entries of `paths` back where `orig` has them: after the closest entry before
-/// them that is there. The others keep their order.
-fn restore_order(paths: &mut Vec<PathBuf>, orig: &[PathBuf], moved: &[PathBuf]) {
-    if moved.is_empty() {
-        return;
-    }
-    paths.retain(|path| !moved.contains(path));
-    for (i, path) in orig.iter().enumerate() {
-        if !moved.contains(path) || paths.contains(path) || file::is_mise_shims_dir(path) {
-            continue;
-        }
-        let at = orig[..i]
-            .iter()
-            .rev()
-            .find_map(|before| paths.iter().position(|path| path == before))
-            .map_or(0, |before| before + 1);
-        paths.insert(at, path.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_directory_the_flake_shell_moved_goes_back_to_its_place() {
-        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let orig = paths(&["/system", "/shared", "/last", "/first"]);
-        let moved = paths(&["/shared"]);
-        // Once, as in a shell that deduplicates PATH, or twice. The user moved /first.
-        for current in [
-            paths(&["/shared", "/first", "/system", "/last"]),
-            paths(&["/shared", "/first", "/system", "/shared", "/last"]),
-        ] {
-            let mut current = current;
-            restore_order(&mut current, &orig, &moved);
-            assert_eq!(current, paths(&["/first", "/system", "/shared", "/last"]));
-        }
-    }
 }

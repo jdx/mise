@@ -1112,6 +1112,26 @@ pub(crate) fn clear_aliases(shell: &dyn Shell) -> String {
     output
 }
 
+/// Put the `moved` entries of `paths` back where `orig` has them: after the closest entry before
+/// them that is there. The others keep their order.
+pub fn restore_order(paths: &mut Vec<PathBuf>, orig: &[PathBuf], moved: &[PathBuf]) {
+    if moved.is_empty() {
+        return;
+    }
+    paths.retain(|path| !moved.contains(path));
+    for (i, path) in orig.iter().enumerate() {
+        if !moved.contains(path) || paths.contains(path) || file::is_mise_shims_dir(path) {
+            continue;
+        }
+        let at = orig[..i]
+            .iter()
+            .rev()
+            .find_map(|before| paths.iter().position(|path| path == before))
+            .map_or(0, |before| before + 1);
+        paths.insert(at, path.clone());
+    }
+}
+
 /// Compute PATH after deactivation, preserving user additions
 fn compute_deactivated_path() -> String {
     // Get current PATH (may include user additions since last hook-env)
@@ -1210,6 +1230,9 @@ fn compute_deactivated_path() -> String {
         }
     }
 
+    let pristine_paths: Vec<PathBuf> = env::split_paths(&pristine_path).collect();
+    restore_order(&mut final_paths, &pristine_paths, &PREV_SESSION.flake_moved);
+
     env::join_paths(final_paths.iter())
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or(pristine_path)
@@ -1301,6 +1324,25 @@ mod tests {
     use crate::env;
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_directory_the_flake_shell_moved_goes_back_to_its_place() {
+        use super::restore_order;
+        use std::path::PathBuf;
+
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let orig = paths(&["/system", "/shared", "/last", "/first"]);
+        let moved = paths(&["/shared"]);
+        // Once, as in a shell that deduplicates PATH, or twice. The user moved /first.
+        for current in [
+            paths(&["/shared", "/first", "/system", "/last"]),
+            paths(&["/shared", "/first", "/system", "/shared", "/last"]),
+        ] {
+            let mut current = current;
+            restore_order(&mut current, &orig, &moved);
+            assert_eq!(current, paths(&["/first", "/system", "/shared", "/last"]));
+        }
+    }
 
     #[test]
     fn without_added_entry_removes_only_the_copy_activation_added() {
