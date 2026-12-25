@@ -37,6 +37,26 @@ pub(super) fn for_plan(
         .wrap_err("verifying locked flake inputs for a local build")
 }
 
+/// Restore a recorded build with the inputs from [for_plan]. An earlier build
+/// may have taken an input's tree from the signed cache and kept it, and then
+/// restoring needs no inputs. So offline, a missing input matters only if
+/// restoring without it fails too. Online, a failed download or hash check
+/// always stops.
+pub(super) fn restore<T>(
+    inputs: Result<Option<FetchedSources>>,
+    offline: bool,
+    restore: impl FnOnce(Option<&FetchedSources>) -> Result<T>,
+) -> Result<T> {
+    match inputs {
+        Ok(inputs) => restore(inputs.as_ref()),
+        Err(missing) if offline => restore(None).map_err(|err| {
+            debug!("restoring a local Nix build without its flake inputs: {err:#}");
+            missing
+        }),
+        Err(failed) => Err(failed),
+    }
+}
+
 /// Whether a source of `closure` is the tree of an input in `lock`. The path
 /// of a source follows from its name and the hash of its contents.
 fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
@@ -278,6 +298,22 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn offline_a_missing_input_matters_only_if_restoring_without_it_fails() {
+        let missing = || Err(eyre::eyre!("missing input"));
+        let restored = restore(missing(), true, |inputs| {
+            assert!(inputs.is_none());
+            Ok(42)
+        });
+        assert_eq!(restored.unwrap(), 42);
+        let failed = restore::<()>(missing(), true, |_| Err(eyre::eyre!("changed receipt")));
+        assert_eq!(failed.unwrap_err().to_string(), "missing input");
+        let failed = restore::<()>(missing(), false, |_| unreachable!());
+        assert_eq!(failed.unwrap_err().to_string(), "missing input");
+        let failed = restore::<()>(Ok(None), true, |_| Err(eyre::eyre!("changed receipt")));
+        assert_eq!(failed.unwrap_err().to_string(), "changed receipt");
     }
 
     #[test]

@@ -500,16 +500,18 @@ impl Session<'_> {
         offline: bool,
     ) -> Result<jdix_nix_build::DevShellPlan> {
         let closure = &self.resolved.closure;
-        let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
-        receipt
-            .restore_dev_shell(
-                self.snapshot,
-                closure,
-                client,
-                BuildDirs::new(store, builds),
-                self.plan_options(inputs.as_ref()),
-            )
-            .wrap_err("verifying the locally built development shell inputs")
+        let inputs = super::inputs::for_plan(self.snapshot, self.cache, closure, offline);
+        super::inputs::restore(inputs, offline, |inputs| {
+            receipt
+                .restore_dev_shell(
+                    self.snapshot,
+                    closure,
+                    client,
+                    BuildDirs::new(store, builds),
+                    self.plan_options(inputs),
+                )
+                .wrap_err("verifying the locally built development shell inputs")
+        })
     }
 
     /// Substitute what the signed cache has, then fetch and build the rest of

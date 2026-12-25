@@ -1,4 +1,5 @@
 use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
+use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
@@ -249,35 +250,34 @@ impl Local<'_> {
         } = selection;
         let closure = &resolved.closure;
 
-        let existing = entry.existing()?;
-        ensure!(existing.is_some() || !offline, OFFLINE_MISS);
-        let inputs = super::super::inputs::for_plan(self.snapshot, self.cache, closure, offline)?;
-        #[cfg(target_os = "linux")]
-        let mut vendor = vendor.map(|vendor| match &inputs {
-            Some(inputs) => vendor.with_inputs(inputs),
-            None => vendor,
-        });
-
-        if let Some((receipt, store, builds)) = existing {
-            #[cfg(target_os = "linux")]
-            if let Some(v) = &vendor {
-                let dirs = (store.as_path(), builds.as_path());
-                return select(&entry, v.request.restore_package(&receipt, client, dirs)?);
-            }
-            let package = receipt.restore_package(
-                self.snapshot,
-                closure,
-                name,
-                client,
-                BuildDirs::new(&store, &builds),
-                self.plan_options(inputs.as_ref()),
-            )?;
+        let inputs = || inputs::for_plan(self.snapshot, self.cache, closure, offline);
+        if let Some((receipt, store, builds)) = entry.existing()? {
+            let package = inputs::restore(inputs(), offline, |inputs| {
+                #[cfg(target_os = "linux")]
+                if let Some(v) = vendor {
+                    let dirs = (store.as_path(), builds.as_path());
+                    let request = v.with_inputs(inputs).request;
+                    return Ok(request.restore_package(&receipt, client, dirs)?);
+                }
+                Ok(receipt.restore_package(
+                    self.snapshot,
+                    closure,
+                    name,
+                    client,
+                    BuildDirs::new(&store, &builds),
+                    self.plan_options(inputs),
+                )?)
+            })?;
             return select(&entry, package);
         }
+        ensure!(!offline, OFFLINE_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
+        let inputs = inputs()?;
+        #[cfg(target_os = "linux")]
+        let mut vendor = vendor.map(|vendor| vendor.with_inputs(inputs.as_ref()));
 
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
