@@ -260,60 +260,104 @@ pub(super) fn cask_staging_dir(cask: &Cask, kind: &str) -> PathBuf {
         ))
 }
 
-pub(super) async fn fetch_and_stage(cask: &Cask, pr: Option<&dyn SingleReport>) -> Result<PathBuf> {
-    if cask.url.ends_with(".git") {
-        return fetch_git_clone_and_stage(cask, pr).await;
-    }
-    let archive = fetch_archive(cask, pr).await?;
-    extract_archive(cask, &archive, pr)
+fn git_only_path(cask: &Cask) -> Option<&Path> {
+    cask.url_specs
+        .only_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.components().any(|part| part != Component::CurDir))
 }
 
-pub(super) async fn fetch_git_clone_and_stage(
+pub(super) fn fetch_git_clone_and_stage(
     cask: &Cask,
     pr: Option<&dyn SingleReport>,
-) -> Result<PathBuf> {
-    let extract_dir = cask_staging_dir(cask, "cask-extract");
-    file::remove_all(&extract_dir)?;
-    file::create_dir_all(&extract_dir)?;
-    let clone_dir = cask_staging_dir(cask, "cask-git-clone");
-    file::remove_all(&clone_dir)?;
-    let mut clone_opts = CloneOptions::default();
+) -> Result<tempfile::TempDir> {
+    // Each install owns its checkout and stage. Download scratch survives
+    // cache pruning and a later invocation sweeps interrupted installs.
+    let scratch = mise_util::http::invocation_scratch()?;
+    let stage = tempfile::tempdir_in(&scratch)?;
+    let workspace = tempfile::tempdir_in(&scratch)?;
+    let clone_dir = workspace.path().join("checkout");
+    clone_cask(cask, &clone_dir, pr)?;
+    let source = match git_only_path(cask) {
+        Some(path) => git_only_path_source(cask, &clone_dir, path)?,
+        None => clone_dir,
+    };
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_name() != ".git" {
+            file::rename(entry.path(), stage.path().join(entry.file_name()))?;
+        }
+    }
+    // Relative links can resolve differently after moving only a subtree.
+    // Check them before any installer can follow them into the host cache.
+    let root = stage.path().canonicalize()?;
+    for entry in WalkDir::new(&root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            let target = entry
+                .path()
+                .parent()
+                .unwrap()
+                .join(std::fs::read_link(entry.path())?);
+            if staged_relative_path(&root, &target).is_none()
+                || !path_starts_with_resolved_root(&target, &root)
+            {
+                bail!(
+                    "brew-cask:{}: Git symlink escapes staging directory: {}",
+                    cask.token,
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    Ok(stage)
+}
+
+pub(super) fn clone_cask(
+    cask: &Cask,
+    clone_dir: &Path,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    let mut clone_opts = CloneOptions::default().disable_hooks();
     if let Some(branch) = cask.url_specs.branch.as_deref() {
         clone_opts = clone_opts.branch(branch);
     }
     if let Some(pr) = pr {
         clone_opts = clone_opts.pr(pr);
     }
-    Git::new(&clone_dir)
-        .clone(&cask.url, clone_opts)
-        .wrap_err_with(|| format!("brew-cask:{}: failed to clone {}", cask.token, cask.url))?;
-    if let Some(only_path) = &cask.url_specs.only_path {
-        let source = git_only_path_source(cask, &clone_dir, Path::new(only_path))?;
-        for entry in std::fs::read_dir(&source)? {
-            let entry = entry?;
-            let dest = extract_dir.join(entry.file_name());
-            file::rename(entry.path(), &dest)?;
-        }
-    } else {
-        for entry in std::fs::read_dir(&clone_dir)? {
-            let entry = entry?;
-            if entry.file_name() == ".git" {
-                continue;
+    let only_path = git_only_path(cask);
+    if let Some(path) = only_path {
+        validate_git_only_path(cask, path)?;
+    }
+    if let Some(path) = only_path
+        && !cask
+            .url_specs
+            .branch
+            .as_deref()
+            .is_some_and(mise_util::git::looks_like_sha)
+    {
+        // Older clients can reject --filter, and some servers accept the
+        // initial clone but refuse the subsequent requests for missing blobs.
+        match Git::new(clone_dir).clone(&cask.url, clone_opts.clone().only_path(path)) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                debug!(
+                    "brew-cask:{}: partial clone failed, retrying full clone: {err:#}",
+                    cask.token
+                );
+                file::remove_all(clone_dir)?;
             }
-            let dest = extract_dir.join(entry.file_name());
-            file::rename(entry.path(), &dest)?;
         }
     }
-    file::remove_all(&clone_dir)?;
-    Ok(extract_dir)
+    Git::new(clone_dir)
+        .clone(&cask.url, clone_opts)
+        .wrap_err_with(|| format!("brew-cask:{}: failed to clone {}", cask.token, cask.url))
 }
 
-pub(super) fn git_only_path_source(
-    cask: &Cask,
-    clone_dir: &Path,
-    only_path: &Path,
-) -> Result<PathBuf> {
-    if only_path.is_absolute()
+fn validate_git_only_path(cask: &Cask, only_path: &Path) -> Result<()> {
+    if only_path.as_os_str().is_empty()
+        || only_path.is_absolute()
         || only_path
             .components()
             .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
@@ -323,6 +367,15 @@ pub(super) fn git_only_path_source(
             cask.token
         );
     }
+    Ok(())
+}
+
+pub(super) fn git_only_path_source(
+    cask: &Cask,
+    clone_dir: &Path,
+    only_path: &Path,
+) -> Result<PathBuf> {
+    validate_git_only_path(cask, only_path)?;
     let clone_root = clone_dir.canonicalize()?;
     let source = clone_dir.join(only_path).canonicalize().wrap_err_with(|| {
         format!(

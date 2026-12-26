@@ -133,20 +133,32 @@ impl Git {
     /// pulled all reachable objects, so a fetch with a `<sha>:<sha>` refspec
     /// would be redundant (and on servers without
     /// `uploadpack.allowReachableSHA1InWant`, would fail).
-    fn checkout(&self, gitref: &str) -> Result<()> {
+    fn checkout(&self, gitref: &str, disable_hooks: bool) -> Result<()> {
         validate_revision("revision", gitref)?;
         let target = checkout_target(gitref);
-        let cmd = git_cmd!(
-            &self.dir,
-            NO_REPLACE_OBJECTS,
-            "-c",
-            "advice.detachedHead=false",
-            "-c",
-            "advice.objectNameWarning=false",
-            "checkout",
-            "--force",
-            &target,
-        );
+        let cmd = if disable_hooks {
+            git_cmd!(
+                &self.dir,
+                NO_REPLACE_OBJECTS,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "--force",
+                &target
+            )
+        } else {
+            git_cmd!(
+                &self.dir,
+                NO_REPLACE_OBJECTS,
+                "-c",
+                "advice.detachedHead=false",
+                "-c",
+                "advice.objectNameWarning=false",
+                "checkout",
+                "--force",
+                &target,
+            )
+        };
         let res = cmd
             .stderr_to_stdout()
             .stdout_capture()
@@ -261,18 +273,23 @@ impl Git {
             .branch
             .as_deref()
             .filter(|b| !looks_like_sha(b) && revision.is_none());
+        // gix checks out the whole tree. Prefer Git for a partial checkout,
+        // but keep the normal clone available on machines without Git.
+        let only_path = options.only_path.as_deref().filter(|_| revision.is_none());
+        let git_version = std::cell::LazyCell::new(get_git_version);
         if (Settings::get().libgit2 || Settings::get().gix)
             && std::env::var_os("MISE_GITHUB_RELAY_SOCKET").is_none()
+            && (only_path.is_none() || git_version.is_err())
         {
             debug!("cloning {} to {} with gix", url, self.dir.display());
             self.clone_with_gix(url, named_branch)?;
             if let Some(revision) = revision {
-                self.checkout(revision)?;
+                self.checkout(revision, options.disable_hooks)?;
             }
             return Ok(());
         }
         debug!("cloning {} to {} with git", url, self.dir.display());
-        match get_git_version() {
+        match &*git_version {
             Ok(version) => trace!("git version: {}", version),
             Err(err) => warn!(
                 "failed to get git version: {:#}\n Git is required to use mise.",
@@ -289,20 +306,29 @@ impl Git {
                 .arg("-c")
                 .arg(github_credential_config("github.com"))
                 .arg("-c")
-                .arg(github_credential_config("github.com:443"))
-                .arg("clone")
-                .arg("-q")
-                .arg("-o")
-                .arg("origin")
-                .arg("-c")
-                .arg("core.autocrlf=false"),
+                .arg(github_credential_config("github.com:443")),
         );
+        if options.disable_hooks {
+            cmd = cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        }
+        cmd = cmd
+            .arg("clone")
+            .arg("-q")
+            .arg("-o")
+            .arg("origin")
+            .arg("-c")
+            .arg("core.autocrlf=false");
         // `--depth 1` is incompatible with checking out an arbitrary revision
         // later, so do a full clone when the caller supplied one.
         if revision.is_none() {
             cmd = cmd.arg("--depth").arg("1");
         }
-        cmd = cmd.arg(url).arg(&self.dir);
+        if options.disable_hooks {
+            cmd = cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        }
+        if only_path.is_some() {
+            cmd = cmd.args(["--filter=blob:none", "--no-checkout"]);
+        }
 
         if let Some(branch) = named_branch {
             cmd = cmd.args([
@@ -314,12 +340,58 @@ impl Git {
             ]);
         }
 
-        cmd.execute()?;
+        cmd.arg("--").arg(url).arg(&self.dir).execute()?;
 
+        if let Some(path) = only_path {
+            let path = self.checkout_path(path)?;
+            // Updating the sparse worktree in one pass lets Git fetch the
+            // selected blobs and their parent attributes in a single batch.
+            let info = self.dir.join(".git/info");
+            file::mkdirp(&info)?;
+            std::fs::write(info.join("sparse-checkout"), sparse_patterns(path)?)?;
+            git_cmd!(
+                &self.dir,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.sparseCheckout=true",
+                "-c",
+                "core.sparseCheckoutCone=false",
+                "read-tree",
+                "-mu",
+                "HEAD"
+            )
+            .run()?;
+        }
         if let Some(revision) = revision {
-            self.checkout(revision)?;
+            self.checkout(revision, options.disable_hooks)?;
         }
         Ok(())
+    }
+
+    // A pathspec cannot traverse a symlink or bring along its target. Use
+    // the full checkout for linked directories and let the caller validate
+    // the resolved path. ls-tree only reads trees, never the linked blobs.
+    fn checkout_path<'a>(&self, path: &'a Path) -> Result<&'a Path> {
+        for component in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            let entry = git_cmd!(
+                &self.dir,
+                "--literal-pathspecs",
+                "ls-tree",
+                "HEAD",
+                "--",
+                component
+            )
+            .read()?;
+            if entry.starts_with("120000 ") {
+                return Ok(Path::new("."));
+            }
+            // Git found this entry, so none of its parents can be links.
+            if !entry.is_empty() {
+                break;
+            }
+        }
+        Ok(path)
     }
 
     fn clone_with_gix(&self, url: &str, ref_name: Option<&str>) -> Result<()> {
@@ -976,7 +1048,7 @@ fn gix_checkout_differs_from_fetch(
 /// `ensure_pinned_commit_checked_out`. Abbreviated SHAs are intentionally not
 /// matched — they are ambiguous with short branch names and need server-side
 /// resolution before they can be checked out.
-fn looks_like_sha(s: &str) -> bool {
+pub fn looks_like_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1940,14 +2012,57 @@ impl Debug for Git {
     }
 }
 
-#[derive(Default)]
+// Non-cone sparse checkout uses gitignore syntax. Anchor each pattern
+// at the root and escape glob characters in literal directory names.
+fn sparse_patterns(path: &Path) -> Result<String> {
+    let mut patterns = String::new();
+    let mut prefix = String::from("/");
+    for part in path.iter().filter(|part| *part != ".") {
+        let name = part
+            .to_str()
+            .filter(|s| !s.contains(['\r', '\n']))
+            .ok_or_else(|| eyre!("path cannot be represented by a sparse checkout pattern"))?;
+        patterns.push_str(&prefix);
+        patterns.push_str(".gitattributes\n");
+        for ch in name.chars() {
+            if matches!(ch, '*' | '?' | '[' | '\\') {
+                prefix.push('\\');
+            }
+            prefix.push(ch);
+        }
+        prefix.push('/');
+    }
+    if prefix == "/" {
+        return Ok("/*\n".into());
+    }
+    patterns.push_str(&prefix);
+    patterns.push('\n');
+    Ok(patterns)
+}
+
+#[derive(Clone, Default)]
 pub struct CloneOptions<'a> {
+    disable_hooks: bool,
+    only_path: Option<PathBuf>,
     pr: Option<&'a dyn SingleReport>,
     branch: Option<String>,
     revision: Option<String>,
 }
 
 impl<'a> CloneOptions<'a> {
+    /// Ignore configured hooks in disposable checkouts of package sources.
+    pub fn disable_hooks(mut self) -> Self {
+        self.disable_hooks = true;
+        self
+    }
+
+    /// Limit a disposable checkout to this path when supported. Callers
+    /// must also tolerate a full clone.
+    pub fn only_path(mut self, path: &Path) -> Self {
+        self.only_path = Some(path.components().collect());
+        self
+    }
+
     pub fn pr(mut self, pr: &'a dyn SingleReport) -> Self {
         self.pr = Some(pr);
         self
