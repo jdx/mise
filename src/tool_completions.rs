@@ -314,8 +314,19 @@ async fn read_script(
         .which_spawnable(config, tv, command)
         .await?
         .ok_or_else(missing)?;
-    let root = tv.install_path().canonicalize().map_err(|_| missing())?;
-    let executable = executable.canonicalize().map_err(|_| missing())?;
+    // Only absence should retire the loader. Other I/O errors may clear
+    // before the next Tab, so preserve the ordinary error status for them.
+    let read_error = |err: std::io::Error| -> eyre::Report {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            missing().into()
+        } else {
+            eyre::Report::new(err).wrap_err(format!(
+                "cannot read {shell} completion for {command} at {name}"
+            ))
+        }
+    };
+    let root = tv.install_path().canonicalize().map_err(read_error)?;
+    let executable = executable.canonicalize().map_err(read_error)?;
     let relative = Path::new(&name);
     if !executable.starts_with(&root)
         || relative.has_root()
@@ -331,11 +342,11 @@ async fn read_script(
         .ok_or_else(missing)?
         .join(relative)
         .canonicalize()
-        .map_err(|_| missing())?;
-    if !path.starts_with(root) || !path.is_file() {
+        .map_err(read_error)?;
+    if !path.starts_with(root) || !path.metadata().map_err(read_error)?.is_file() {
         return Err(missing().into());
     }
-    let script = std::fs::read_to_string(path).map_err(|_| missing())?;
+    let script = std::fs::read_to_string(path).map_err(read_error)?;
     if script.trim().is_empty() {
         return Err(missing().into());
     }

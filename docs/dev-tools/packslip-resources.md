@@ -154,6 +154,11 @@ experimental = true
 scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
 ```
 
+Before committing `file` or `files` to a shared mise.toml, upgrade every client
+that reads it. Older versions that support only `run` reject the whole config
+even with experimental completions off. For mixed versions, keep these entries
+in your own global config or use the registry default.
+
 For a tool that ships completion scripts in its archive, use `file`. mise
 replaces `{shell}` in the path with the shell name.
 

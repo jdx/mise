@@ -52,3 +52,9 @@ EOF_CONFIG
 assert_fail "mise -C project-2 completion bash --tool hyperfine" "no usable bash completion"
 assert_fail "mise -C project-2 completion fish --tool hyperfine" "no usable fish completion"
 assert 'test ! -e ran && echo ok' ok
+
+# Missing scripts relinquish completion. Other I/O errors keep the loader for
+# another attempt (a symlink loop gives a reliable error even under root).
+assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "3"
+ln -s hyperfine.bash 3/release/autocomplete/hyperfine.bash
+assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "1"
