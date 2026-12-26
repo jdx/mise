@@ -1677,8 +1677,15 @@ fn create_windows_unc_symlink(target: &Path, link: &Path) -> std::io::Result<()>
     })
 }
 
+/// Create a directory link without replacing an entry that already exists.
+#[cfg(unix)]
+pub fn create_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    symlink(target, link)
+}
+
+/// Create a directory link without replacing an entry that already exists.
 #[cfg(windows)]
-fn create_windows_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+pub fn create_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
     if is_unc_path(target) {
         return create_windows_unc_symlink(target, link);
     }
@@ -1702,10 +1709,10 @@ fn create_windows_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn make_symlink(target: &Path, link: &Path) -> Result<(PathBuf, PathBuf)> {
-    if let Err(err) = create_windows_dir_link(target, link) {
+    if let Err(err) = create_dir_link(target, link) {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             remove_symlink_or_junction(link)?;
-            create_windows_dir_link(target, link)
+            create_dir_link(target, link)
         } else {
             Err(err)
         }

@@ -317,7 +317,16 @@ pub struct SkillsTarget {
     /// The `.claude/skills` beside a default `.agents/skills`: where mise
     /// makes its link, and whether it may make one now.
     alias: Option<PathBuf>,
-    create_alias: bool,
+    create_alias: AliasCreation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasCreation {
+    Never,
+    // Existing global skills can be shared before routing individual skills.
+    BeforeSync,
+    // Neither directory exists. Wait until sync has created one.
+    AfterSync,
 }
 
 impl SkillsTarget {
@@ -326,7 +335,7 @@ impl SkillsTarget {
         Self {
             dir,
             alias: None,
-            create_alias: false,
+            create_alias: AliasCreation::Never,
         }
     }
 
@@ -341,7 +350,7 @@ impl SkillsTarget {
     /// on disk says the two are one.
     fn writes(&self, dir: &Path) -> bool {
         same_dir(&self.dir, dir)
-            || self.create_alias
+            || self.create_alias == AliasCreation::AfterSync
                 && self.alias.as_deref().is_some_and(|alias| {
                     alias.symlink_metadata().is_err()
                         && !alias.parent().is_some_and(file::is_symlink_or_junction)
@@ -354,10 +363,27 @@ impl SkillsTarget {
         self.writes(&other.dir) || other.writes(&self.dir)
     }
 
+    /// Only route skills through an existing home directory's alias once it
+    /// is actually in place. A failed attempt can be retried on the next sync.
+    pub fn prepare_alias(&self) {
+        if self.create_alias == AliasCreation::BeforeSync
+            && let Err(err) = self.update_alias()
+        {
+            warn_once!("could not link .claude/skills: {err}");
+        }
+    }
+
     /// Make `.claude/skills` a symlink to the directory, for default global
     /// sync or a project where neither path existed. An existing path,
     /// even a dangling link, is somebody's and is left alone.
     pub fn link_alias(&self) -> Result<()> {
+        if self.create_alias == AliasCreation::BeforeSync {
+            return Ok(());
+        }
+        self.update_alias()
+    }
+
+    fn update_alias(&self) -> Result<()> {
         let Some(alias) = &self.alias else {
             return Ok(());
         };
@@ -367,7 +393,7 @@ impl SkillsTarget {
         // A `.claude` that is itself a link may be shared with other
         // projects: nothing here is ours to make, change or un-hide in it.
         if file::is_symlink_or_junction(parent) {
-            if self.create_alias && self.dir.is_dir() {
+            if self.create_alias != AliasCreation::Never && self.dir.is_dir() {
                 warn!(
                     "{} is a link, so mise did not make {}; link it to {} to have Claude Code read these skills",
                     file::display_path(parent),
@@ -385,7 +411,7 @@ impl SkillsTarget {
             }
             return Ok(());
         }
-        if !self.create_alias || !self.dir.is_dir() {
+        if self.create_alias == AliasCreation::Never || !self.dir.is_dir() {
             return Ok(());
         }
         file::create_dir_all(parent)?;
@@ -396,8 +422,7 @@ impl SkillsTarget {
         } else {
             PathBuf::from("../.agents/skills")
         };
-        file::make_symlink(&target, alias)?;
-        exclude::exclude_links(parent, ["skills"], SYNC_STATE)
+        exclude::create_alias(parent, alias, &target, SYNC_STATE)
     }
 }
 
@@ -456,7 +481,11 @@ fn default_target(root: &Path, scope: SkillsScope) -> SkillsTarget {
     if agents.is_dir() {
         return SkillsTarget {
             dir: agents,
-            create_alias: scope == SkillsScope::Global && claude.symlink_metadata().is_err(),
+            create_alias: if scope == SkillsScope::Global && claude.symlink_metadata().is_err() {
+                AliasCreation::BeforeSync
+            } else {
+                AliasCreation::Never
+            },
             alias: Some(claude),
         };
     }
@@ -466,7 +495,7 @@ fn default_target(root: &Path, scope: SkillsScope) -> SkillsTarget {
     SkillsTarget {
         dir: agents,
         alias: Some(claude),
-        create_alias: true,
+        create_alias: AliasCreation::AfterSync,
     }
 }
 
@@ -832,6 +861,20 @@ async fn sync_plans(
 ) {
     // whatever is synced below, a link made earlier shows this mise's skill
     builtin::refresh();
+    // An explicit destination in another project must stay independent.
+    // Prepare the global alias before grouping plans, even when a project
+    // rooted at home will do the actual sync.
+    if let Some(target) = plans
+        .iter()
+        .map(|plan| &plan.sync.target)
+        .find(|target| target.create_alias == AliasCreation::BeforeSync)
+        && let Some(alias) = &target.alias
+        && !plans
+            .iter()
+            .any(|plan| same_dir(&plan.sync.target.dir, alias))
+    {
+        target.prepare_alias();
+    }
     let mut done: Vec<PathBuf> = vec![];
     for plan in &plans {
         let target = &plan.sync.target;
@@ -852,18 +895,10 @@ async fn sync_plans(
 fn sharing<'a>(plans: &'a [Plan], plan: &'a Plan) -> Vec<&'a Plan> {
     let mut sharing = vec![plan];
     for other in plans {
-        if !other.sync.target.meets(&plan.sync.target) {
-            continue;
-        }
-        if let Some(known) = sharing.iter_mut().find(|known| {
+        let known = sharing.iter().any(|known| {
             known.sync.scope == other.sync.scope && Arc::ptr_eq(&known.config, &other.config)
-        }) {
-            // When home is also a project, both plans list the active skills.
-            // Keep the one that also creates the missing Claude link.
-            if other.sync.target.create_alias && !known.sync.target.create_alias {
-                *known = other;
-            }
-        } else {
+        });
+        if !known && other.sync.target.meets(&plan.sync.target) {
             sharing.push(other);
         }
     }

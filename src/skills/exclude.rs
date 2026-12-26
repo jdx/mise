@@ -148,8 +148,37 @@ pub(crate) fn exclude_links<'a>(
     names: impl IntoIterator<Item = &'a str>,
     state_file: &str,
 ) -> Result<()> {
+    with_exclusions(dir, names, state_file, || Ok(true))
+}
+
+/// Register the alias before publishing it, so a failed exclude write leaves
+/// the name free for a retry. Never rename over a concurrent dotfiles update.
+pub(super) fn create_alias(
+    parent: &Path,
+    alias: &Path,
+    target: &Path,
+    state_file: &str,
+) -> Result<()> {
+    with_exclusions(
+        parent,
+        ["skills"],
+        state_file,
+        || match file::create_dir_link(target, alias) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.into()),
+        },
+    )
+}
+
+fn with_exclusions<'a>(
+    dir: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+    state_file: &str,
+    publish: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
     let Some(repo) = repo_of(dir)? else {
-        return Ok(());
+        return publish().map(|_| ());
     };
     let mut entries = names
         .into_iter()
@@ -189,9 +218,14 @@ pub(crate) fn exclude_links<'a>(
     };
     let after = with_block(&before, &begin, &end, &entries);
     if after != before {
-        file::write_atomic(&repo.exclude, after)?;
+        file::write_atomic(&repo.exclude, &after)?;
     }
-    Ok(())
+    // Roll back under the same lock, so another sync's block survives.
+    let published = publish();
+    if !matches!(published, Ok(true)) && after != before {
+        file::write_atomic(&repo.exclude, before)?;
+    }
+    published.map(|_| ())
 }
 
 #[cfg(test)]
@@ -207,6 +241,24 @@ mod tests {
 
     fn exclude_of(root: &Path) -> String {
         std::fs::read_to_string(root.join(".git/info/exclude")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_concurrent_dotfile_is_neither_replaced_nor_hidden() {
+        let root = repo();
+        let parent = root.path().join("app/.claude");
+        std::fs::create_dir_all(&parent).unwrap();
+        let alias = parent.join("skills");
+        std::fs::write(&alias, "mine").unwrap();
+        create_alias(
+            &parent,
+            &alias,
+            &root.path().join("app/.agents/skills"),
+            ".mise-skills.json",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), "mine");
+        assert_eq!(exclude_of(root.path()), "");
     }
 
     #[test]
