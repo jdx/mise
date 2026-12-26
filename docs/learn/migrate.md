@@ -15,6 +15,9 @@ your normal prompt available for comparison.
 | direnv       | Move one literal export into [env](/direnv.html)                                 | Compare one non-secret variable in a child process                            |
 | Make or npm  | Wrap one target in a [task](/mise-cookbook/workflows.html#make)                  | Run both entry points against the same checkout                               |
 
+For dependency automation, [compare Renovate and Dependabot rules](/dev-tools/update-migration.html)
+with mise's experimental GitHub update PRs before changing the schedule.
+
 ## Keep existing version files
 
 If your project uses `.nvmrc` and `.python-version`, put this in `mise.toml`

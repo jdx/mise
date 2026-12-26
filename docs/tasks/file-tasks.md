@@ -261,6 +261,9 @@ is `cmd /c` by default, and cmd does not start a `.ps1` file by itself.
 
 ## Create or edit a file task
 
+[Write a global scaffolding task](/mise-cookbook/presets.html) to give
+each new Python project a starting config and a test command.
+
 `mise tasks edit build` opens `build` in `$EDITOR`. If the task does not exist,
 mise first creates an executable script with a Bash shebang in the first task
 directory that exists, or in `mise-tasks/` when there is none.

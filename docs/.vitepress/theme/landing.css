@@ -325,6 +325,43 @@
 .landing-page .landing-link:hover {
   text-decoration: underline;
 }
+.landing-update {
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 18px;
+  background: var(--vp-c-bg-alt);
+}
+.landing-update .update-branch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--vp-c-brand-1);
+  font: 600 14px/1.5 var(--vp-font-family-mono);
+  margin-bottom: 14px;
+}
+.landing-update dl {
+  font: 500 clamp(13px, 1.4vw, 16px)/1.5 var(--vp-font-family-mono);
+  margin: 18px 0 10px;
+}
+.landing-update dl div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  padding: 11px 0;
+  border-top: 1px solid var(--vp-c-divider);
+}
+.landing-update dd {
+  color: var(--vp-c-text-2);
+  margin: 0;
+}
+.landing-update dd span {
+  margin: 0 0.4em;
+}
+.landing-update dd strong {
+  color: var(--vp-c-green-1);
+}
+
 .landing-nix {
   border: 1px solid var(--vp-c-divider);
   padding: clamp(22px, 2.6vw, 36px);

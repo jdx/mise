@@ -72,6 +72,10 @@ skills](/dev-tools/skills.html#declared-skills) follow the scope
 of the config that declares them. Excluding a scope relaxes locked mode for
 that scope; mise still uses an existing lockfile there. If global tools should
 be locked and are missing from the lockfile, run `mise lock --global`.
+For a tool inherited from a separate parent project, run `mise lock` in
+that parent directory. For example, if `~/work/mise.toml` supplies Node
+and `~/work/app/mise.toml` supplies Go, lock both roots.
+
 `locked_scopes` is global-only, so a project cannot weaken your locked-mode
 policy.
 

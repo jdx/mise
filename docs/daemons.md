@@ -249,6 +249,8 @@ reference accepts only `provider` and `resource`.
 
 ## Start daemons before a task {#tasks-that-require-daemons}
 
+For a complete test setup, [start PostgreSQL and Redis for an npm test](/mise-cookbook/services.html#databases).
+
 Add `daemons` to a task to start its services before any task body runs:
 
 ```toml

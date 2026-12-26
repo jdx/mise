@@ -13,6 +13,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Set up your project](https://mise.jdx.dev/learn/setup.md): Choose your OS, shell and languages to get installation steps and a downloadable mise.toml.
 - [Starter projects](https://mise.jdx.dev/learn/starters.md): Download a working Node.js, Python, Go, Rust or monorepo project and run its tests with mise.
 - [Join a project](https://mise.jdx.dev/learn/join.md): Go from a fresh checkout to the first successful task without rewriting the project's tool versions.
+- [Fix a failing checkout](https://mise.jdx.dev/learn/first-failure.md): Fix a missing Node package in a clean checkout, then teach mise doctor project to explain a missing build output.
 - [Switch to mise](https://mise.jdx.dev/learn/migrate.md): Move from asdf, nvm, pyenv, direnv, Make or package scripts with a reversible first step.
 
 ## Build a project
@@ -37,6 +38,10 @@ pages for the version that is installed, as a skill for coding agents:
 ## Guides
 
 - [Find a guide](https://mise.jdx.dev/guides/index.md): Choose a workflow for a project, team, editor, CI runner or development machine.
+- [Automated update PRs (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
+- [Update groups and release age](https://mise.jdx.dev/dev-tools/update-groups.md): Choose which updates belong in one pull request and how long to wait for new releases.
+- [Automate review and fixes](https://mise.jdx.dev/dev-tools/update-automation.md): Choose which updates can merge automatically, add a fixup commit and retry a single update.
+- [Migrate from Renovate or Dependabot](https://mise.jdx.dev/dev-tools/update-migration.md): Map Renovate or Dependabot rules to mise and compare the planned groups before switching schedulers.
 - [Editors and IDEs](https://mise.jdx.dev/ide-integration.md): Connect your editor, language servers, debugger, and dev containers to the tools mise manages.
 - [Continuous integration](https://mise.jdx.dev/continuous-integration.md): Use the same mise.toml in CI and development so both environments select the same tools.
 - [Docker](https://mise.jdx.dev/mise-cookbook/docker.md): Run mise in Docker: choose an official image, install project tools during a build, and share tools between users.
@@ -93,13 +98,10 @@ pages for the version that is installed, as a skill for coding agents:
 - [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
 - [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
 - [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
+- [Review an update](https://mise.jdx.dev/dev-tools/review-lock.md): Read a Node update in mise.lock, check the download for each platform and rehearse a rollback in a clean checkout.
 - [Use lockfiles in CI](https://mise.jdx.dev/dev-tools/lock-ci.md): Prepare lockfile entries for your build platforms and make CI fail when an entry is missing or stale.
 - [Verify installed tools](https://mise.jdx.dev/dev-tools/verify-tools.md): Check what a restored cache contains and verify installed tools against their locked artifacts.
 - [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
-- [Update pull requests (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
-- [Update groups and release age](https://mise.jdx.dev/dev-tools/update-groups.md): Choose which updates belong in one pull request and how long to wait for new releases.
-- [Automate review and fixes](https://mise.jdx.dev/dev-tools/update-automation.md): Choose which updates can merge automatically, add a fixup commit and retry a single update.
-- [Migrate from Renovate or Dependabot](https://mise.jdx.dev/dev-tools/update-migration.md): Map an existing update policy to mise and compare the planned groups before switching schedulers.
 - [Git provider tokens](https://mise.jdx.dev/dev-tools/github-tokens.md): Set GitHub, GitLab, and Forgejo tokens for private releases, self-hosted instances, and higher API rate limits.
 - [System installs](https://mise.jdx.dev/dev-tools/system-installs.md): Install tools into a shared system directory so every user account on a machine can run one copy.
 - [OCI images (experimental)](https://mise.jdx.dev/dev-tools/mise-oci.md): Build container images from a project's mise.toml with one OCI layer per tool, then run them locally or push them to a registry.
@@ -140,6 +142,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Remote cache protocol](https://mise.jdx.dev/tasks/remote-cache-protocol.md): Implement a server or client for version 1 of the protocol behind mise's remote task cache.
 - [Remote task execution](https://mise.jdx.dev/tasks/remote-execution.md): Run a task's commands on another machine over SSH with mise run --on, and get its output and declared outputs back.
 - [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.md): Run tasks across the projects in one repository with //path:task names, per-project tools and environment, and shared root configuration.
+- [Which packages will run?](https://mise.jdx.dev/tasks/workspace-example.md): Compare the same commands at a repository root and inside a package, then see which tests a shared library change selects.
 - [Workspace project graph](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
 - [Project dependencies (experimental)](https://mise.jdx.dev/dev-tools/deps.md): Run your project's package installers, such as npm install or uv sync, when their lockfiles change or their outputs go missing.
 - [OpenTelemetry (experimental)](https://mise.jdx.dev/tasks/opentelemetry.md): Export OpenTelemetry traces and task output logs from mise run to Jaeger, Grafana Tempo, or any OTLP backend.
@@ -214,6 +217,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Groups](https://mise.jdx.dev/dotfiles/groups.md): Deploy whole directory trees of dotfiles as named groups, and choose which groups each machine applies.
 - [Edit part of a file](https://mise.jdx.dev/dotfiles/edits.md): Manage one block, one line, or a few keys of a file that something else owns, and leave the rest of the file alone.
 - [History](https://mise.jdx.dev/dotfiles/history.md): Save versions of your tracked dotfiles in local Git history, compare them, roll back a change, and choose what gets saved.
+- [Keep an edit on a second machine](https://mise.jdx.dev/dotfiles/second-machine.md): Rehearse sharing a dotfile between two temporary home directories, keep a local edit during a conflict and inspect the resulting Git history.
 - [Sync across machines](https://mise.jdx.dev/dotfiles/sync.md): Share the history of your tracked dotfiles between machines through a private Git repository, and resolve sync conflicts.
 - [Encrypted files](https://mise.jdx.dev/dotfiles/encryption.md): Encrypt tracked dotfiles before mise saves them to Git, choose age or SSH recipients, and remove plaintext from shared history.
 - [Dotfiles reference](https://mise.jdx.dev/dotfiles/reference.md): Look up every [dotfiles] and [history] key, the keys each mode accepts, pattern and variant rules, status states, and what history saves.
@@ -233,6 +237,7 @@ pages for the version that is installed, as a skill for coding agents:
 ## Concepts
 
 - [How mise works](https://mise.jdx.dev/concepts/index.md): Follow a command from config discovery through version selection, environment construction and task execution.
+- [Which value does my task see?](https://mise.jdx.dev/concepts/task-values.md): Predict what a task prints when a local variable overrides a shared value, then pass a value and an argument to a child process.
 - [Explore a project](https://mise.jdx.dev/concepts/explore.md): Toggle sample config files and compare version requests, environment variables, PATH and locked installs.
 - [mise.toml playground](https://mise.jdx.dev/configuration/playground.md): Write a mise.toml in the browser: hover any key to see what it does, get completions for keys and values, and see mistakes as you type.
 

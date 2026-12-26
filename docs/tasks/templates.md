@@ -17,6 +17,9 @@ expressions inside a value, including values that come from a task template.
 The Python examples assume a uv project with `pytest` and `pytest-cov` in its
 dev dependencies.
 
+For example, [run Terraform and OpenTofu from a subdirectory](/mise-cookbook/terraform.html)
+with a shared working directory for each task.
+
 ## Defining templates
 
 Add a named template under `[task_templates.<name>]` in `mise.toml`. A template

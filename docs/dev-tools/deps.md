@@ -15,6 +15,9 @@ package manager itself and `[deps]` to install the project's packages.
 `[settings]`, as in the examples below, or with `MISE_EXPERIMENTAL=1`.
 :::
 
+If you're unsure which install step failed, [follow a missing Node package](/learn/first-failure.html)
+from the first error to a passing test.
+
 ## Quick start
 
 For an npm project with `package.json` and `package-lock.json`, add:

@@ -442,6 +442,9 @@ For a file task, set it in the script's `#MISE` header. When a `[tasks.<name>]` 
 to a file task instead, `run`, `skip_if` and `dir` use it, but fields rendered as the script
 loads, such as `description` and `sources`, keep the invocation's values.
 
+[Trace a value into a child process](/concepts/task-values.html)
+to decide whether to use a task variable, environment variable or argument.
+
 ### `env`
 
 Type: `{ [key]: string | int | bool | directive }`, using the same value forms

@@ -126,6 +126,9 @@ works for any var name, with or without a `prompt`, and replaces that var's
 
 ## Task-local vars
 
+For a runnable example, [predict what a task will print](/concepts/task-values.html)
+when you override one of its inputs.
+
 TOML tasks can define their own vars. A task-local value overrides a config var
 while that task is rendered, without changing the value anywhere else:
 

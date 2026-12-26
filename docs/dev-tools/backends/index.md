@@ -8,7 +8,7 @@ Start with a [registry](/registry.html) name if one exists. For example,
 `mise use ripgrep@15` records the request and lets the registry pick the
 backend and options. Check the result with `mise exec -- rg --version`.
 
-The backend lists versions, downloads or builds the release and locates
+The [backend](/glossary.html#backend) lists versions, downloads or builds the release and locates
 its executables. Name one explicitly when a tool
 [has no registry entry](/errors.html#not-in-registry), you need a particular
 source, or you want to [select a release asset](/dev-tools/backends/github.html#asset-autodetection).

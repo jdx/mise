@@ -4,15 +4,20 @@ description: "Keep tools, lockfiles and project dependencies current with pull r
 
 # Automated update pull requests <Badge type="warning" text="experimental" />
 
-Use `mise upgrade --pr` to propose updates to tools, lockfiles and supported
-project dependencies. Publishing works only on GitHub. On GitHub.com you
-can generate a scheduled workflow. On GitHub Enterprise Server,
-[run the command in your own workflow](#local-runs-github-enterprise-server-and-read-only-tokens).
-For a local report without a dashboard, use `mise upgrade --pr --dry-run --json`
-after enabling the feature.
+Let mise open GitHub pull requests for the same tools and dependencies
+you update locally. Keep the policy in `mise.toml`, check the planned
+branches on your machine and let CI run the updates on a schedule.
 
-Already using a bot? [Compare Renovate and Dependabot settings](/dev-tools/update-migration.html)
-before turning on a second scheduler.
+- **Trying it for the first time?** [Preview the built-in groups](#quick-start)
+  and see [an example pull request](#example-pull-request).
+- **Replacing Renovate or Dependabot?** [Try one group first](/dev-tools/update-migration.html).
+  Keep your existing coverage while you compare the results.
+- **Already running updates?** [Adjust groups and release age](/dev-tools/update-groups.html)
+  or [automate review and fixes](/dev-tools/update-automation.html).
+
+Publishing works only on GitHub. On GitHub.com you can generate the
+workflow below. For GitHub Enterprise Server,
+[run the command in your own workflow](#local-runs-github-enterprise-server-and-read-only-tokens).
 
 ::: warning Experimental
 Update pull requests are experimental. Enable them with `experimental = true`
@@ -22,24 +27,30 @@ generated workflow can change between releases.
 
 ## Quick start
 
-Use a [dedicated checkout](#security) of a project you trust. After enabling
-the feature, preview the pull requests.
+Check `mise --version` first. Previewing the built-in groups without
+`[upgrade_prs]` requires mise 2026.12.18 or later. If an older release
+asks for that table, [update mise](/installing-mise.html#updating) or
+[try an explicit group](/dev-tools/update-migration.html#pilot).
+
+Use a [dedicated checkout](#security) of a project you trust. From the
+repository root, preview the groups before giving a workflow permission
+to publish. In a POSIX shell, turn on the experimental feature for this
+command only.
 
 ```sh
-mise upgrade --pr --dry-run
+MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run
 ```
 
-Check the proposed packages and groups. A dry run does not push branches.
-On GitHub.com, once the grouping looks right, generate the workflow
-and review it before committing.
+Look for a branch and the tools or packages assigned to each group.
+Add `--json` to compare the plan in a script. A preview shows what mise
+will check. A group with no eligible changes won't open a PR.
 
-```sh
-mise generate github-action --upgrade-pr --write
-```
+### Decide what to update
 
-This writes `.github/workflows/mise-upgrade.yml`, which runs `mise upgrade --pr`
-every Monday and on manual dispatch. By default it opens
-one pull request for each of these that the project has:
+With the built-in groups, updates **can change your version requests**
+and cross major versions. To keep a request such as `node = "24"`,
+[start with a restricted group](/dev-tools/update-migration.html#pilot).
+Otherwise, mise considers the following groups when their inputs exist.
 
 | Pull request                  | What it updates                                                                                                    |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -66,12 +77,27 @@ With these built-in groups:
   names a commit or digest moves to the new commit or digest. Nothing gets
   pinned that was not already pinned.
 
-In your repository settings, allow GitHub Actions to create pull requests
-(Settings → Actions → General → Workflow permissions). To have CI run on the
-opened pull requests, configure a [publishing token](#tokens-and-permissions).
-After committing the reviewed workflow, start it manually and compare its
-first pull request with the preview. Check the lockfile diff and CI result
-before merging.
+### Schedule the first run on GitHub.com {#schedule-the-first-run-on-github-com}
+
+Decide which identity publishes the PRs. The built-in `GITHUB_TOKEN`
+cannot update workflow files or trigger the usual PR checks. To have CI
+test the updates, [configure a GitHub App](#github-app) or store a
+[fine-grained token](#fine-grained-personal-access-token) in a repository
+secret. If you named the secret `UPGRADE_TOKEN`, run this command.
+
+```sh
+MISE_EXPERIMENTAL=1 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+```
+
+This writes `.github/workflows/mise-upgrade.yml`. Review it and the
+[permissions](#tokens-and-permissions) before committing. If you only need
+the workflow's own token, omit `--token-secret UPGRADE_TOKEN` and allow
+GitHub Actions to create pull requests in the repository settings.
+
+Once the workflow is on the default branch, run it manually from Actions.
+It also runs every Monday. Compare the branch names and changed files
+with the preview. Check that the expected CI jobs actually started and
+[review the lockfile diff](/dev-tools/review-lock.html) before merging.
 
 ### Example pull request
 
@@ -97,7 +123,8 @@ comments a [rebase checkbox](/dev-tools/update-automation.html#rebase-a-pull-req
 
 ### Generated workflow
 
-`mise generate github-action --upgrade-pr --write` writes:
+Here is the default workflow without a publishing secret. The
+[quick start](#quick-start) adds a token to let CI run on the PRs.
 
 ```yaml [.github/workflows/mise-upgrade.yml]
 name: mise-upgrade
@@ -161,6 +188,19 @@ name each group instead.
 mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
 ```
 
+### If the first run surprises you
+
+- **No PR appeared.** Compare the unfiltered JSON preview with the workflow
+  log. An absent group points to [group configuration](/dev-tools/update-groups.html).
+  A planned group can have no eligible changes, or a
+  [previously closed PR](#closed-pull-requests) for the same versions.
+- **The PR opened without checks.** Look at [which token published it](#tokens-and-permissions).
+  Check the next update for the expected CI jobs before enabling automatic merging.
+- **The PR changed a version range.** Check `bump` and `pin` in the
+  [group settings](/dev-tools/update-groups.html#group-keys). The built-in
+  groups can move past the current range. Preview a restricted group
+  before the next scheduled run.
+
 ## Why mise
 
 The same tool that resolves dependencies locally can update the lockfile's
@@ -170,8 +210,7 @@ you supply in your own repository.
 
 ## Split updates into groups {#split-updates-into-groups}
 
-Keep the built-in groups for the first run. If you want to review updates
-on different schedules or isolate a provider, [define groups and release
+If you want to review updates on different schedules or isolate a provider, [define groups and release
 age rules](/dev-tools/update-groups.html). Custom groups replace the built-in
 groups. Preview the plan again after changing them.
 

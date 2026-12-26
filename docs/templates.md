@@ -377,6 +377,9 @@ VENV_STATUS = "{% if config_root ~ '/.venv' is dir %}present{% else %}missing{% 
 
 ## Templates in tasks
 
+Try [Which value does my task see?](/concepts/task-values.html) to compare
+the same expression at config load and task execution.
+
 Task `run` scripts are rendered when the task runs, so they can use the
 [`tools`](#variables) map and the helpers below.
 

@@ -27,6 +27,8 @@ version separately if the pipeline also needs to control updates to mise
 itself. If only one runner fails, [check its working directory and
 platform](/dev-tools/lock-ci.html) before changing the lockfile.
 
+For a deployment example, [build a small Docker image from a Go project](/mise-cookbook/team.html#docker).
+
 ## GitHub Actions {#github-actions}
 
 [mise-action](https://github.com/jdx/mise-action) installs mise and the tools
@@ -85,12 +87,16 @@ mise generate github-action --write --task=ci
 
 ### Update pull requests {#update-pull-requests}
 
-`mise generate github-action --upgrade-pr --write` writes a scheduled workflow
-that runs `mise upgrade --pr` to keep the project's tools, `mise.lock`, package
-lockfiles, GitHub Actions, and Docker images current, in place of Renovate or
-Dependabot. Pass `--token-secret` so CI runs on the pull requests it opens, or
-`--daily-group` to run selected groups daily. See
-[Automated update pull requests](/dev-tools/upgrade-prs.html).
+[Automated update PRs](/dev-tools/upgrade-prs.html) let a scheduled
+GitHub workflow update tools, lockfiles, project dependencies, actions
+and Docker images. Preview the groups locally with
+`MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run` (experimental).
+Already using Renovate or Dependabot? [Compare one group](/dev-tools/update-migration.html#pilot)
+before changing your workflow.
+
+For the first run, [choose a publishing identity](/dev-tools/upgrade-prs.html#tokens-and-permissions)
+that triggers your usual PR checks. The built-in `GITHUB_TOKEN` won't
+trigger them.
 
 ### Cache downloads, not installs {#trusted-cache}
 

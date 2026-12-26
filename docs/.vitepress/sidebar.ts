@@ -17,6 +17,7 @@ export const sidebar: SidebarItem[] = [
       { text: "Set up your project", link: "/learn/setup" },
       { text: "Starter projects", link: "/learn/starters" },
       { text: "Join a project", link: "/learn/join" },
+      { text: "Fix a failing checkout", link: "/learn/first-failure" },
       { text: "Switch to mise", link: "/learn/migrate" },
     ],
   },
@@ -47,6 +48,26 @@ export const sidebar: SidebarItem[] = [
     text: "Guides",
     items: [
       { text: "Find a guide", link: "/guides/" },
+      {
+        text: "Automated update PRs (experimental)",
+        link: "/dev-tools/upgrade-prs",
+        collapsed: true,
+        items: [
+          {
+            text: "Update groups and release age",
+            link: "/dev-tools/update-groups",
+          },
+          {
+            text: "Automate review and fixes",
+            link: "/dev-tools/update-automation",
+          },
+          {
+            text: "Migrate from Renovate or Dependabot",
+            link: "/dev-tools/update-migration",
+          },
+        ],
+      },
+
       { text: "Editors and IDEs", link: "/ide-integration" },
       { text: "Continuous integration", link: "/continuous-integration" },
       { text: "Docker", link: "/mise-cookbook/docker" },
@@ -128,30 +149,12 @@ export const sidebar: SidebarItem[] = [
         link: "/dev-tools/mise-lock",
         collapsed: true,
         items: [
+          { text: "Review an update", link: "/dev-tools/review-lock" },
           { text: "Use lockfiles in CI", link: "/dev-tools/lock-ci" },
           { text: "Verify installed tools", link: "/dev-tools/verify-tools" },
           {
             text: "mise.lock reference",
             link: "/dev-tools/mise-lock-reference",
-          },
-        ],
-      },
-      {
-        text: "Update pull requests (experimental)",
-        link: "/dev-tools/upgrade-prs",
-        collapsed: true,
-        items: [
-          {
-            text: "Update groups and release age",
-            link: "/dev-tools/update-groups",
-          },
-          {
-            text: "Automate review and fixes",
-            link: "/dev-tools/update-automation",
-          },
-          {
-            text: "Migrate from Renovate or Dependabot",
-            link: "/dev-tools/update-migration",
           },
         ],
       },
@@ -232,6 +235,10 @@ export const sidebar: SidebarItem[] = [
         link: "/tasks/monorepo",
         collapsed: true,
         items: [
+          {
+            text: "Which packages will run?",
+            link: "/tasks/workspace-example",
+          },
           {
             text: "Workspace project graph",
             link: "/tasks/workspace-graph",
@@ -387,6 +394,10 @@ export const sidebar: SidebarItem[] = [
         link: "/dotfiles/history",
         collapsed: true,
         items: [
+          {
+            text: "Keep an edit on a second machine",
+            link: "/dotfiles/second-machine",
+          },
           { text: "Sync across machines", link: "/dotfiles/sync" },
           { text: "Encrypted files", link: "/dotfiles/encryption" },
         ],
@@ -424,6 +435,7 @@ export const sidebar: SidebarItem[] = [
     text: "Concepts",
     items: [
       { text: "How mise works", link: "/concepts/" },
+      { text: "Which value does my task see?", link: "/concepts/task-values" },
       { text: "Explore a project", link: "/concepts/explore" },
       { text: "mise.toml playground", link: "/configuration/playground" },
     ],

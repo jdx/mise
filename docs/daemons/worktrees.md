@@ -306,6 +306,8 @@ Named ports take part in the same collision checks as on a preset.
 
 ### Automatic ports
 
+For a project you can run in two checkouts, [give each worktree a port](/mise-cookbook/services.html#ports).
+
 Use `port = "auto"` to run the same daemon in the primary checkout and in
 linked worktrees without assigning ports by hand:
 

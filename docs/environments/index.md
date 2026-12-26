@@ -13,6 +13,9 @@ For separate files per deployment, such as `mise.production.toml`, see
 templates need, use [`[vars]`](/configuration/vars.html). To keep secret values
 out of plaintext config, see [Secrets](/environments/secrets/).
 
+[Follow a task into a child process](/concepts/task-values.html) to see
+which values are exported and when overrides take effect.
+
 ## Set and unset variables {#set-and-unset}
 
 ```toml [mise.toml]

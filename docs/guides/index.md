@@ -17,6 +17,14 @@ want to make. For a first project, [learn mise step by step](/learn/).
 | Automate commands       | [Write a task](/tasks/)                              | [Run checks in parallel](/tasks/architecture.html)                              |
 | Start local services    | [Development stack](/daemons/development-stack.html) | [Separate worktrees](/daemons/worktrees.html)                                   |
 
+## Automate dependency updates
+
+[Preview update pull requests](/dev-tools/upgrade-prs.html) for tools,
+project packages, GitHub Actions and Docker images. This experimental
+feature publishes on GitHub. If you already use a bot, [move one group
+from Renovate or Dependabot](/dev-tools/update-migration.html#pilot)
+and compare the first lockfile diff.
+
 ## Bring a team on board
 
 - [Adopt mise incrementally](/walkthrough.html) and [verify a new checkout](/learn/join.html).

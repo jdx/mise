@@ -5923,9 +5923,10 @@ installing them. Use `--bump` to resolve matching locked versions again.
 
 Run `mise install --locked` to install from lockfiles. Add
 `--include-task-tools` to prepare task tools and `--include-lazy` for
-tools marked lazy. By default, locked installs also check global and
-system tools. If their entries are missing, lock those configs separately
-with `mise lock --global` or review the locked scopes at
+tools marked lazy. Locked installs also check inherited tools by default.
+If a parent project supplies a tool from a separate config root, run
+`mise lock` in that root too. Use `mise lock --global` only for global
+and system configs. To choose which scopes must be locked, see
 https://mise.jdx.dev/dev-tools/lock-ci.html#locking-selected-scopes
 
 `mise lock TOOL@VERSION` locks that exact version. When the version falls

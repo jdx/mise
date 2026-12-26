@@ -235,6 +235,9 @@ now write to the checkout, through the link. Commit their changes there.
 
 ## On other machines
 
+[Try a second machine locally](/dotfiles/second-machine.html) to see how
+adoption handles a file you already edited.
+
 To adopt a repository on another machine over SSH, see
 [Remote hosts](/bootstrap/remote.html#private-configuration-repositories).
 

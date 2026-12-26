@@ -109,13 +109,9 @@ Git. Keep secrets out of committed config, and use a
 
 ## Share the setup {#share-the-setup}
 
-Commit `mise.toml`. To record the exact versions and download checksums that the
-requests resolved to, create a lockfile and commit it too:
-
-```sh
-mise lock
-git add mise.toml mise.lock
-```
+If your team wants to record exact versions and download checksums,
+run `mise lock`. You'll commit the resulting `mise.lock` with the final
+config after adding tasks.
 
 See [Lockfile](/dev-tools/mise-lock.html) for updating and enforcing it. If the
 config uses a feature from a recent mise release, require that release with
@@ -192,11 +188,15 @@ from subdirectories. See [Environment variables](/environments/) for more.
 
 ## Prove the change in a second checkout
 
-Review `git diff --cached` and `git status --short`. Commit `mise.toml`
-and the ignore rules. If the team uses a lockfile, include `mise.lock`
-and its [shared sidecars](/dev-tools/mise-lock-reference.html#sidecar-locations).
-Keep `mise.local.toml`, `mise.local.lock` and `.mise/locks/mise.local/`
-out of Git. Commit the setup separately from application changes.
+Stage the finished `mise.toml`, the ignore rules and any task files you
+added. If the team uses a lockfile, run `mise lock` again to include task
+tools, then stage `mise.lock` and its
+[shared sidecars](/dev-tools/mise-lock-reference.html#sidecar-locations).
+
+Review `git diff --cached` and `git status --short`. Check that your last
+task edits are staged and that `mise.local.toml`, `mise.local.lock` and
+`.mise/locks/mise.local/` stay out of Git. Commit the setup separately
+from application changes.
 
 In a fresh clone of that commit, [review and install the project](/learn/join.html).
 Repeat the original dependency install and test steps. For an npm project with

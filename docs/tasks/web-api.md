@@ -93,6 +93,9 @@ Change `/health` to `/ready` in `build.mjs` and run `mise run check` again.
 The build regenerates the file and the checks catch the change. Restore
 `/health` and rerun the check.
 
+To help a teammate who starts a server before building, [add a check for
+the generated file](/learn/first-failure.html#check-the-next-missing-piece).
+
 ## Run in CI {#ci}
 
 Commit the three scripts and `mise.toml`. After checkout and

@@ -116,6 +116,9 @@ does not change which tools or variables a command gets, only what mise prints:
 
 ## Related
 
+[Give an agent a Python check command](/mise-cookbook/team.html#agents)
+to verify its runtime and run the same tests as CI.
+
 - [AI assistants (MCP)](/mcp.html) lets an assistant read a project's tasks and
   config and run tasks through `mise mcp`.
 - [Shims](/dev-tools/shims.html) explains the trade-offs between shims and

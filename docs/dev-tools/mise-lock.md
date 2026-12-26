@@ -199,6 +199,10 @@ lockfile = false
 
 ## Updating locked versions {#workflow}
 
+Before accepting an update, [read a lockfile diff and rehearse a rollback](/dev-tools/review-lock.html).
+You can also [automate update pull requests](/dev-tools/upgrade-prs.html)
+on GitHub (experimental).
+
 | Goal                                                                 | Command                  |
 | -------------------------------------------------------------------- | ------------------------ |
 | Change the request in `mise.toml` and install it                     | `mise use node@26`       |

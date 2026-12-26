@@ -59,6 +59,11 @@ A missing module often means you still need the project's package install step.
 No tasks? Put the command from the README after `mise exec --`, for example
 `mise exec -- npm test`. Both forms work without editing your shell startup files.
 
+If the runtime starts but a package is missing, [reproduce a failing test
+and fix the checkout](/learn/first-failure.html). For an existing project
+with [diagnostics](/configuration/project-diagnostics.html), run
+`mise doctor project` and follow any hints before retrying.
+
 ## Check the handoff
 
 Run `git status --short` to spot unexpected tracked changes. If the command

@@ -4,7 +4,7 @@ description: "Write version requests such as 24, latest or prefix:1.20, and choo
 
 # Version requests and version files
 
-A version request is the value you give a tool in `mise.toml`, such as `"24"`
+A [version request](/glossary.html#version-request) is the value you give a tool in `mise.toml`, such as `"24"`
 in `node = "24"`. mise resolves each request to a concrete version when it
 runs; record the resolved versions in a [lockfile](/dev-tools/mise-lock.html)
 when everyone must get the same build.

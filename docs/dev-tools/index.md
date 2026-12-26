@@ -148,10 +148,10 @@ or `--no-prune` to keep it; set
 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) to
 `false` to keep replaced versions by default.
 
-To keep a repository's tools, `mise.lock`, and project dependencies current
-with scheduled GitHub pull requests in place of Renovate or Dependabot, use
-`mise upgrade --pr`; see
-[Automated update pull requests](/dev-tools/upgrade-prs.html).
+For scheduled updates on GitHub, [preview automated pull requests](/dev-tools/upgrade-prs.html)
+with `mise upgrade --pr --dry-run` (experimental). Already using Renovate
+or Dependabot? [Compare one update group](/dev-tools/update-migration.html#pilot)
+before switching.
 
 ## Automatic tool updates {#automatic-tool-updates}
 
