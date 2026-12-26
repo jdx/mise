@@ -277,16 +277,7 @@ pub(super) async fn fetch_git_clone_and_stage(
     file::create_dir_all(&extract_dir)?;
     let clone_dir = cask_staging_dir(cask, "cask-git-clone");
     file::remove_all(&clone_dir)?;
-    let mut clone_opts = CloneOptions::default();
-    if let Some(branch) = cask.url_specs.branch.as_deref() {
-        clone_opts = clone_opts.branch(branch);
-    }
-    if let Some(pr) = pr {
-        clone_opts = clone_opts.pr(pr);
-    }
-    Git::new(&clone_dir)
-        .clone(&cask.url, clone_opts)
-        .wrap_err_with(|| format!("brew-cask:{}: failed to clone {}", cask.token, cask.url))?;
+    clone_cask(cask, &clone_dir, pr)?;
     if let Some(only_path) = &cask.url_specs.only_path {
         let source = git_only_path_source(cask, &clone_dir, Path::new(only_path))?;
         for entry in std::fs::read_dir(&source)? {
@@ -308,12 +299,30 @@ pub(super) async fn fetch_git_clone_and_stage(
     Ok(extract_dir)
 }
 
-pub(super) fn git_only_path_source(
+pub(super) fn clone_cask(
     cask: &Cask,
     clone_dir: &Path,
-    only_path: &Path,
-) -> Result<PathBuf> {
-    if only_path.is_absolute()
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    let mut clone_opts = CloneOptions::default();
+    if let Some(path) = cask.url_specs.only_path.as_deref().map(Path::new) {
+        validate_git_only_path(cask, path)?;
+        clone_opts = clone_opts.only_path(path);
+    }
+    if let Some(branch) = cask.url_specs.branch.as_deref() {
+        clone_opts = clone_opts.branch(branch);
+    }
+    if let Some(pr) = pr {
+        clone_opts = clone_opts.pr(pr);
+    }
+    Git::new(clone_dir)
+        .clone(&cask.url, clone_opts)
+        .wrap_err_with(|| format!("brew-cask:{}: failed to clone {}", cask.token, cask.url))
+}
+
+fn validate_git_only_path(cask: &Cask, only_path: &Path) -> Result<()> {
+    if only_path.as_os_str().is_empty()
+        || only_path.is_absolute()
         || only_path
             .components()
             .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
@@ -323,6 +332,15 @@ pub(super) fn git_only_path_source(
             cask.token
         );
     }
+    Ok(())
+}
+
+pub(super) fn git_only_path_source(
+    cask: &Cask,
+    clone_dir: &Path,
+    only_path: &Path,
+) -> Result<PathBuf> {
+    validate_git_only_path(cask, only_path)?;
     let clone_root = clone_dir.canonicalize()?;
     let source = clone_dir.join(only_path).canonicalize().wrap_err_with(|| {
         format!(

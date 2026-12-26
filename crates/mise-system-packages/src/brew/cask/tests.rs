@@ -10180,6 +10180,8 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         "bold",
     )?;
 
+    std::fs::write(repo.join("unrelated.ttf"), "another font")?;
+
     // Use --initial-branch to avoid depending on the configured default branch name.
     let repo_str = repo.to_string_lossy().to_string();
     let run = |args: &[&str]| -> Result<()> {
@@ -10233,6 +10235,16 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         "updated fonts",
     ])?;
 
+    run(&["-C", &repo_str, "checkout", "-q", "main"])?;
+    run(&["-C", &repo_str, "config", "uploadpack.allowFilter", "true"])?;
+    run(&[
+        "-C",
+        &repo_str,
+        "config",
+        "uploadpack.allowAnySHA1InWant",
+        "true",
+    ])?;
+
     let url = format!("file://{}", repo.display());
 
     let cask = Cask {
@@ -10260,6 +10272,28 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         manager: CaskManager::BrewCask,
         appdir: None,
     };
+
+    // Inspect the clone before staging deletes it. A sparse working tree
+    // alone wouldn't prove we avoided downloading the unrelated font.
+    let checkout = tmp.path().join("checkout");
+    clone_cask(&cask, &checkout, None)?;
+    assert!(!checkout.join("unrelated.ttf").exists());
+    let git = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let unrelated = git(&["rev-parse", "HEAD:unrelated.ttf"])?;
+    let objects = git(&["rev-list", "--objects", "--missing=print", "HEAD"])?;
+    assert!(
+        objects
+            .lines()
+            .any(|line| line.strip_prefix('?') == Some(unrelated.trim())),
+        "{objects}"
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -261,8 +261,13 @@ impl Git {
             .branch
             .as_deref()
             .filter(|b| !looks_like_sha(b) && revision.is_none());
+        // gix checks out the whole tree. Prefer Git for a partial checkout,
+        // but keep the normal clone available on machines without Git.
+        let only_path = options.only_path.as_deref().filter(|_| revision.is_none());
+        let git_version = std::cell::LazyCell::new(get_git_version);
         if (Settings::get().libgit2 || Settings::get().gix)
             && std::env::var_os("MISE_GITHUB_RELAY_SOCKET").is_none()
+            && (only_path.is_none() || git_version.is_err())
         {
             debug!("cloning {} to {} with gix", url, self.dir.display());
             self.clone_with_gix(url, named_branch)?;
@@ -272,7 +277,7 @@ impl Git {
             return Ok(());
         }
         debug!("cloning {} to {} with git", url, self.dir.display());
-        match get_git_version() {
+        match &*git_version {
             Ok(version) => trace!("git version: {}", version),
             Err(err) => warn!(
                 "failed to get git version: {:#}\n Git is required to use mise.",
@@ -302,7 +307,9 @@ impl Git {
         if revision.is_none() {
             cmd = cmd.arg("--depth").arg("1");
         }
-        cmd = cmd.arg(url).arg(&self.dir);
+        if only_path.is_some() {
+            cmd = cmd.args(["--filter=blob:none", "--no-checkout"]);
+        }
 
         if let Some(branch) = named_branch {
             cmd = cmd.args([
@@ -314,8 +321,21 @@ impl Git {
             ]);
         }
 
-        cmd.execute()?;
+        cmd.arg("--").arg(url).arg(&self.dir).execute()?;
 
+        if let Some(path) = only_path {
+            // Checkout lazily fetches the needed blobs. Treat metadata as a
+            // literal filename even if it contains pathspec magic or globs.
+            git_cmd!(
+                &self.dir,
+                "--literal-pathspecs",
+                "checkout",
+                "HEAD",
+                "--",
+                path
+            )
+            .run()?;
+        }
         if let Some(revision) = revision {
             self.checkout(revision)?;
         }
@@ -1942,12 +1962,20 @@ impl Debug for Git {
 
 #[derive(Default)]
 pub struct CloneOptions<'a> {
+    only_path: Option<PathBuf>,
     pr: Option<&'a dyn SingleReport>,
     branch: Option<String>,
     revision: Option<String>,
 }
 
 impl<'a> CloneOptions<'a> {
+    /// Limit a disposable checkout to this path when supported. The index
+    /// is incomplete, and callers must also tolerate a full clone.
+    pub fn only_path(mut self, path: &Path) -> Self {
+        self.only_path = Some(path.to_owned());
+        self
+    }
+
     pub fn pr(mut self, pr: &'a dyn SingleReport) -> Self {
         self.pr = Some(pr);
         self
