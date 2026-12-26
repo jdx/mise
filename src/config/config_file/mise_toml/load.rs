@@ -251,9 +251,9 @@ impl MiseToml {
             path,
             check_trust,
             &mut |field| {
-                warn!(
-                    "{}",
-                    unknown.message(&super::super::unknown_key::segments(field))
+                // Counts in a scan of all tracked configs that does not list problems.
+                crate::config::report_tracked_problem(
+                    &unknown.message(&super::super::unknown_key::segments(field)),
                 );
             },
             // name the file the section is in, which for an include is not `path`

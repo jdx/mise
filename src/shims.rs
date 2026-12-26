@@ -1243,7 +1243,7 @@ async fn tracked_command_wrappers(
     config: &Config,
     current_requests: Vec<&crate::toolset::ToolRequest>,
 ) -> Result<TrackedWrappers> {
-    let tracked = config.get_tracked_config_files_and_unread().await?;
+    let tracked = config.get_tracked_config_files_quietly().await?;
     let mut unknown = tracked
         .unread
         .into_iter()
@@ -2266,9 +2266,10 @@ async fn get_desired_shims(
     // backend, so a project's `path:` entry can hide the global config's for the same tool.
     let mut path_versions = toolset.list_current_versions();
     let tracked = config
-        .get_tracked_config_files()
+        .get_tracked_config_files_quietly()
         .await
-        .wrap_err("failed to load tracked configs for path: shims")?;
+        .wrap_err("failed to load tracked configs for path: shims")?
+        .files;
     let config_files = config.config_files.iter().chain(
         tracked
             .iter()
