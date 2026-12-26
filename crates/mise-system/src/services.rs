@@ -964,8 +964,11 @@ fn inspect_service(
 // or disconnect a query it already accepted.
 fn transient_bus_error(error: &str) -> bool {
     [
+        "Broken pipe",
         "Connection refused",
         "Connection reset by peer",
+        "Connection terminated",
+        "Remote peer disconnected",
         "Transport endpoint is not connected",
         "Message recipient disconnected from message bus without replying",
     ]
@@ -1415,6 +1418,8 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         for error in [
             REFUSED,
             "Failed to get properties: Connection reset by peer",
+            "Failed to get properties: Broken pipe",
+            "Failed to get properties: Remote peer disconnected",
         ] {
             let (requests, calls) = inspect_with_stub(2, error, &[false]);
             assert_eq!(calls, 3);
