@@ -275,8 +275,12 @@ pub(super) async fn fetch_git_clone_and_stage(
     let extract_dir = cask_staging_dir(cask, "cask-extract");
     file::remove_all(&extract_dir)?;
     file::create_dir_all(&extract_dir)?;
-    let clone_dir = cask_staging_dir(cask, "cask-git-clone");
-    file::remove_all(&clone_dir)?;
+    // A retry must never remove another install's checkout. Keep the
+    // temporary directory on the same filesystem as the staged files.
+    let workspace = tempfile::Builder::new()
+        .prefix("cask-git-clone-")
+        .tempdir_in(mise_util::dirs::CACHE.join("system-brew"))?;
+    let clone_dir = workspace.path().join("checkout");
     clone_cask(cask, &clone_dir, pr)?;
     if let Some(only_path) = &cask.url_specs.only_path {
         let source = git_only_path_source(cask, &clone_dir, Path::new(only_path))?;
@@ -295,7 +299,6 @@ pub(super) async fn fetch_git_clone_and_stage(
             file::rename(entry.path(), &dest)?;
         }
     }
-    file::remove_all(&clone_dir)?;
     Ok(extract_dir)
 }
 
@@ -304,7 +307,7 @@ pub(super) fn clone_cask(
     clone_dir: &Path,
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
-    let mut clone_opts = CloneOptions::default();
+    let mut clone_opts = CloneOptions::default().disable_hooks();
     if let Some(branch) = cask.url_specs.branch.as_deref() {
         clone_opts = clone_opts.branch(branch);
     }

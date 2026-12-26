@@ -307,6 +307,9 @@ impl Git {
         if revision.is_none() {
             cmd = cmd.arg("--depth").arg("1");
         }
+        if options.disable_hooks {
+            cmd = cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        }
         if only_path.is_some() {
             cmd = cmd.args(["--filter=blob:none", "--no-checkout"]);
         }
@@ -1983,6 +1986,7 @@ impl Debug for Git {
 
 #[derive(Clone, Default)]
 pub struct CloneOptions<'a> {
+    disable_hooks: bool,
     only_path: Option<PathBuf>,
     pr: Option<&'a dyn SingleReport>,
     branch: Option<String>,
@@ -1990,10 +1994,16 @@ pub struct CloneOptions<'a> {
 }
 
 impl<'a> CloneOptions<'a> {
+    /// Ignore configured hooks in disposable checkouts of package sources.
+    pub fn disable_hooks(mut self) -> Self {
+        self.disable_hooks = true;
+        self
+    }
+
     /// Limit a disposable checkout to this path when supported. Callers
     /// must also tolerate a full clone.
     pub fn only_path(mut self, path: &Path) -> Self {
-        self.only_path = Some(path.to_owned());
+        self.only_path = Some(path.components().collect());
         self
     }
 

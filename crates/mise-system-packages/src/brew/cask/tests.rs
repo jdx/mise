@@ -10293,6 +10293,10 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         assert!(output.status.success(), "{output:?}");
         Ok(String::from_utf8(output.stdout)?)
     };
+    assert_eq!(
+        git(&["config", "--local", "core.hooksPath"])?.trim(),
+        "/dev/null"
+    );
     let unrelated = git(&["rev-parse", "HEAD:unrelated.ttf"])?;
     let objects = git(&["rev-list", "--objects", "--missing=print", "HEAD"])?;
     assert!(
@@ -10319,7 +10323,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     #[cfg(unix)]
     {
         let mut linked = cask.clone();
-        linked.url_specs.only_path = Some("current/sample".into());
+        linked.url_specs.only_path = Some("current/sample/".into());
         let stage = rt.block_on(fetch_git_clone_and_stage(&linked, None))?;
         assert_eq!(
             std::fs::read_to_string(stage.join("font.ttf"))?,
@@ -11757,13 +11761,10 @@ fn staging_directories_are_scoped_per_manager() -> Result<()> {
     assert_eq!(declared.token, brewed.token);
     assert_eq!(declared.version, brewed.version);
 
-    for kind in ["cask-extract", "cask-git-clone"] {
-        assert_ne!(
-            cask_staging_dir(&declared, kind),
-            cask_staging_dir(&brewed, kind),
-            "{kind} is shared between managers"
-        );
-    }
+    assert_ne!(
+        cask_staging_dir(&declared, "cask-extract"),
+        cask_staging_dir(&brewed, "cask-extract"),
+    );
     Ok(())
 }
 
