@@ -180,10 +180,11 @@ pub fn generate_seatbelt_profile(
         // Programs may list process IDs, which some need to look up their own
         // processes.
         rules.push("(allow process-info-listpids)".to_string());
-        // Seatbelt checks the process sysctls separately from process-info. This
-        // one returns the arguments and the environment; the command can still
-        // query its own processes. System programs can show the arguments of
-        // others all the same, so the docs promise to hide only the environment.
+        // This sysctl returns the arguments and the environment of a process.
+        // macOS 15 and 27 refuse it for others only if both this rule and the
+        // process-info rule above apply; the command can still query its own
+        // processes. System programs can show the arguments of others all the
+        // same, so the docs promise to hide only the environment.
         rules.push("(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))".to_string());
         // A task port gives access to a process, memory included. macOS 27 refuses
         // the read-only ports without a rule of their own; they have one for
@@ -705,14 +706,17 @@ sysctl = Fiddle::Function.new(
   [Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_LONG],
   Fiddle::TYPE_INT
 )
-pid = ARGV[0].to_i
-buffer = "\0" * 1048576
-size = [buffer.bytesize].pack("Q")
-result = sysctl.call([1, 49, pid].pack("i*"), 3, buffer, size, nil, 0)
-found = result == 0 && buffer.include?("invented-value")
+query = lambda do |pid|
+  buffer = "\0" * 1048576
+  size = [buffer.bytesize].pack("Q")
+  result = sysctl.call([1, 49, pid].pack("i*"), 3, buffer, size, nil, 0)
+  result == 0 ? buffer : ""
+end
+found = query.call(ARGV[0].to_i).include?("invented-value")
+own = query.call(Process.pid).include?("ruby")
 child = spawn("/bin/sleep", "0")
 Process.wait(child)
-puts "found=#{found} child=#{$?.success?}"
+puts "found=#{found} own=#{own} child=#{$?.success?}"
 "#;
         let mut other = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "sandbox::macos::tests::process_info_helper"])
@@ -738,27 +742,27 @@ puts "found=#{found} child=#{$?.success?}"
             Command::new(&args[0]).args(&args[1..]).output().unwrap()
         };
         let outputs = [
-            (None, "found=true child=true\n"),
+            (None, "found=true own=true child=true\n"),
             (
                 Some(SandboxConfig {
                     deny_env: true,
                     ..Default::default()
                 }),
-                "found=false child=true\n",
+                "found=false own=true child=true\n",
             ),
             (
                 Some(SandboxConfig {
                     deny_read: true,
                     ..Default::default()
                 }),
-                "found=false child=true\n",
+                "found=false own=true child=true\n",
             ),
             (
                 Some(SandboxConfig {
                     deny_write: true,
                     ..Default::default()
                 }),
-                "found=false child=true\n",
+                "found=false own=true child=true\n",
             ),
         ]
         .map(|(config, expected)| (run(config), expected));

@@ -551,16 +551,22 @@ mod tests {
     #[test]
     fn sandboxed_list_helper() {
         if std::env::var_os("MISE_TEST_SANDBOXED_LIST").is_some() {
-            println!("incomplete={}", sys::list().incomplete);
+            // The parent is the test that starts this one.
+            let parent = sys::command_line_paths(std::os::unix::process::parent_id() as i32);
+            println!(
+                "incomplete={} parent={:?}",
+                sys::list().incomplete,
+                parent.err().map(|err| err.kind())
+            );
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_refused_path_or_command_line_makes_the_list_incomplete() {
-        let list = |rule: &str| {
+    fn refused_processes_make_the_list_incomplete() {
+        let list = |rules: &str| {
             let output = Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", &format!("(version 1)(allow default){rule}")])
+                .args(["-p", &format!("(version 1)(allow default){rules}")])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture"])
                 .arg("toolset::running::tests::sandboxed_list_helper")
@@ -568,18 +574,21 @@ mod tests {
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            assert!(output.status.success(), "{rule}: {stdout}");
-            assert!(stdout.contains("incomplete="), "{rule}: {stdout}");
-            stdout.contains("incomplete=true")
+            assert!(output.status.success(), "{rules}: {stdout}");
+            let result = stdout.lines().find(|line| line.contains("incomplete="));
+            let result = result.unwrap_or_else(|| panic!("{rules}: {stdout}"));
+            result[result.find("incomplete=").unwrap()..].to_string()
         };
-        assert!(!list(""));
-        // Enough alone: an interpreted tool shows only in its command line.
-        assert!(list(
-            r#"(deny sysctl-read (sysctl-name-prefix "kern.procargs"))"#
-        ));
-        assert!(list(
-            "(deny process-info*)(allow process-info* (target self))(allow process-info-listpids)"
-        ));
+        let process_info =
+            "(deny process-info*)(allow process-info* (target self))(allow process-info-listpids)";
+        // macOS refuses the command lines only together with process-info.
+        let command_lines = r#"(deny sysctl-read (sysctl-name-prefix "kern.procargs"))"#;
+        assert_eq!(list(""), "incomplete=false parent=None");
+        assert_eq!(list(process_info), "incomplete=true parent=None");
+        assert_eq!(
+            list(&format!("{process_info}{command_lines}")),
+            "incomplete=true parent=Some(PermissionDenied)"
+        );
     }
 
     #[cfg(target_os = "macos")]

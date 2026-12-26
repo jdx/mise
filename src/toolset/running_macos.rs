@@ -94,7 +94,7 @@ fn process_name(pid: libc::pid_t, exe: Option<&std::path::Path>) -> String {
 /// The absolute paths in a process's command line, from `KERN_PROCARGS2`:
 /// an `argc`, the executable path, padding NULs, then the NUL-separated
 /// arguments followed by the environment.
-fn command_line_paths(pid: libc::pid_t) -> std::io::Result<Vec<PathBuf>> {
+pub(super) fn command_line_paths(pid: libc::pid_t) -> std::io::Result<Vec<PathBuf>> {
     let buf = procargs2(pid)?;
     let Some((argc, rest)) = buf.split_first_chunk::<4>() else {
         return Ok(vec![]);

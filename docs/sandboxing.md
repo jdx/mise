@@ -338,11 +338,11 @@ as arguments. The command can still look up its own processes.
 
 A restricted command can start another restricted command only if the same rules apply
 to both, because macOS refuses a second sandbox that differs from the first. Give both
-the same read, write, network and process restrictions, and restrict environment
-variables in both or in neither. Which variables they allow may differ. For example, a
-task with `deny_env = true` cannot run a task with only `deny_net = true`, and if just
-one of two tasks with `deny_net = true` also sets `deny_env` or `allow_env`, the inner
-one does not start.
+the same read, write, network and process restrictions. If these restrict neither reads
+nor writes, also restrict environment variables in both or in neither. Which variables
+they allow may differ. For example, a task with `deny_env = true` cannot run a task with
+only `deny_net = true`, and if just one of two tasks with only `deny_net = true` also
+sets `deny_env` or `allow_env`, the inner one does not start.
 
 ### Windows
 
