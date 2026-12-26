@@ -608,6 +608,8 @@ async fn test_download_total_timeout_bounds_trickling_response() {
     assert!(!message.contains("attempt 1, 0 bytes received"));
     assert!(message.contains("http_download_timeout"));
     assert!(message.contains("MISE_HTTP_DOWNLOAD_TIMEOUT"));
+    assert!(is_unavailable(&err));
+    assert!(!is_transient(&err));
     assert!(!path.exists());
 }
 

@@ -2522,13 +2522,13 @@ impl Client {
                 if let Err(err) = partial.load() {
                     debug!("failed to validate partial download after timeout: {err:#}");
                 }
-                bail!(
-                    "HTTP download timed out after {} for {} (attempt {}, {} bytes received; change with `http_download_timeout` or env `MISE_HTTP_DOWNLOAD_TIMEOUT`)",
-                    format_duration(total_timeout),
-                    log_url(&url),
-                    attempt.load(Ordering::Relaxed),
-                    progress.attempt.load(Ordering::Relaxed),
-                )
+                return Err(DownloadTimedOut {
+                    timeout: total_timeout,
+                    url: log_url(&url).into_owned(),
+                    attempt: attempt.load(Ordering::Relaxed),
+                    received: progress.attempt.load(Ordering::Relaxed),
+                }
+                .into());
             }
         };
 
@@ -3557,6 +3557,20 @@ async fn read_body_within<T>(
 pub struct BodyTimedOut {
     timeout: Duration,
     url: String,
+}
+
+/// A file download, retries included, that did not finish within
+/// `http_download_timeout`.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "HTTP download timed out after {} for {url} (attempt {attempt}, {received} bytes received; change with `http_download_timeout` or env `MISE_HTTP_DOWNLOAD_TIMEOUT`)",
+    format_duration(*timeout)
+)]
+struct DownloadTimedOut {
+    timeout: Duration,
+    url: String,
+    attempt: usize,
+    received: u64,
 }
 
 /// Most decoded bytes a successful response may hold in memory when mise parses
@@ -4958,6 +4972,26 @@ pub fn is_transient(err: &Report) -> bool {
     {
         return false;
     }
+    is_temporary(err)
+}
+
+/// Whether `err` says the file could not be had right now, rather than that it
+/// is missing or wrong: trying again later can succeed. Unlike
+/// [`is_transient`], which decides whether to retry within this request, this
+/// includes a DNS failure, a server that asked for a long wait, and a transfer
+/// that used up `http_download_timeout`.
+pub fn is_unavailable(err: &Report) -> bool {
+    is_unreachable(err)
+        || is_temporary(err)
+        || err.chain().any(|e| {
+            e.is::<BodyTimedOut>()
+                || e.is::<DownloadTimedOut>()
+                || e.downcast_ref::<crate::versions_host::GithubRetryFailed>()
+                    .is_some_and(|failed| failed.unavailable())
+        })
+}
+
+fn is_temporary(err: &Report) -> bool {
     err.chain().any(|e| {
         if e.downcast_ref::<DownloadSizeMismatch>().is_some() {
             return true;

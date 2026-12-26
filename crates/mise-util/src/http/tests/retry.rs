@@ -250,6 +250,7 @@ async fn test_reqwest_dns_error_is_not_transient_and_opens_circuit() {
 
     assert!(is_dns_error(err.as_ref()), "unexpected error: {err:#}");
     assert!(!is_transient(&err));
+    assert!(is_unavailable(&err));
     assert!(
         UNAVAILABLE_HTTP_HOSTS
             .lock()
@@ -264,6 +265,31 @@ async fn test_reqwest_dns_error_is_not_transient_and_opens_circuit() {
             .unwrap()
             .contains("token=secret")
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_unavailable_covers_outages_and_not_answers() {
+    let _guard = set_test_http_retries(0);
+    let get = async |response: &'static str| {
+        let (port, _count) = spawn_canned_server(vec![response]).await;
+        let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+        let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        client.get_async(url).await.unwrap_err()
+    };
+    let outage = get(bad_gateway_response()).await;
+    assert!(is_unavailable(&outage), "{outage:?}");
+    // The outer error says nothing of the status, so it is noted in it.
+    let after_mirror: Report =
+        crate::versions_host::GithubRetryFailed::new("x", &eyre!("mirror"), outage).into();
+    assert!(is_unavailable(&after_mirror), "{after_mirror:?}");
+
+    let missing =
+        get("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    assert!(!is_unavailable(&missing), "{missing:?}");
+    let after_mirror: Report =
+        crate::versions_host::GithubRetryFailed::new("x", &eyre!("mirror"), missing).into();
+    assert!(!is_unavailable(&after_mirror), "{after_mirror:?}");
+    assert!(!is_unavailable(&eyre!("checksum mismatch")));
 }
 
 #[test]
