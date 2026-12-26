@@ -169,23 +169,26 @@ pub(crate) fn publish_dependency_links(
         let Some(target) = pin_target(&backend, tv, &dir) else {
             continue;
         };
-        let Some(version) = target.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        // Use the same targets as a normal rebuild, including when another
-        // installed version or a configured alias wins a prefix.
-        let desired = list_symlinks_for_dir(config, None, None, &backend, &dir);
-        let links = generated_names_for(version)
-            .into_iter()
-            .filter_map(|name| {
-                let to = desired.get(&name)?;
-                let path = dir.join(&name);
-                if path.symlink_metadata().is_ok() && !is_runtime_symlink(&path) {
-                    return None;
-                }
-                Some((name, to.clone()))
-            })
-            .collect_vec();
+        // Publish only the names this installation wins in a normal rebuild,
+        // including configured aliases. Global selection waits for the batch.
+        let mut links = Vec::new();
+        let mut locks = Vec::new();
+        for (name, to) in list_symlinks_for_dir(config, None, None, &backend, &dir) {
+            if name == GLOBAL_LINK || to != target {
+                continue;
+            }
+            // A sibling may own this name even before it creates the directory.
+            // Hold its install lock through publication, including through sudo.
+            let path = dir.join(&name);
+            let Some(lock) = install_state::try_lock_install_path(&path)? else {
+                continue;
+            };
+            if path.symlink_metadata().is_ok() && !is_runtime_symlink(&path) {
+                continue;
+            }
+            locks.push(lock);
+            links.push((name, to));
+        }
         #[cfg(unix)]
         if dir.parent() == Some(crate::config::Settings::get().system_installs_dir())
             && crate::system_install::needs_elevation(&dir)
@@ -196,7 +199,7 @@ pub(crate) fn publish_dependency_links(
         for (name, to) in links {
             let path = dir.join(name);
             if runtime_symlink_target(&path).as_ref() != Some(&to) || is_text_file_alias(&path) {
-                file::make_dir_link(&to, &path)?;
+                write_runtime_link(&to, &path)?;
             }
         }
     }
@@ -292,22 +295,27 @@ fn rebuild_symlinks_in_dir(
                 continue;
             }
         }
-        if let Err(err) = file::make_dir_link(to, &from) {
-            if cfg!(windows) {
-                warn!(
-                    "could not create {} -> {}: {err:#}. The tool works through mise, but \
-                     external programs cannot use this path; run `mise where` for the real \
-                     install path.",
-                    from.display(),
-                    to.display()
-                );
-            } else {
-                return Err(err);
-            }
-        }
+        write_runtime_link(to, &from)?;
     }
     prune_stale_generated_symlinks(backend, installs_dir, &symlinks, &alias_names)?;
     remove_missing_symlinks_in_dir(installs_dir)?;
+    Ok(())
+}
+
+fn write_runtime_link(to: &Path, from: &Path) -> Result<()> {
+    if let Err(err) = file::make_dir_link(to, from) {
+        if cfg!(windows) {
+            warn!(
+                "could not create {} -> {}: {err:#}. The tool works through mise, but \
+                     external programs cannot use this path; run `mise where` for the real \
+                     install path.",
+                from.display(),
+                to.display()
+            );
+        } else {
+            return Err(err);
+        }
+    }
     Ok(())
 }
 
