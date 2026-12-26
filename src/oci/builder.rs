@@ -4,7 +4,8 @@
 //! bumping any single tool invalidates exactly one content-addressable blob.
 //! See the README in this module for the design.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Context, Result, bail};
@@ -21,7 +22,7 @@ use crate::oci::packages;
 use crate::oci::registry;
 use crate::oci::{OciConfig, OciCopy};
 use crate::system::ManagerPackages;
-use crate::system::files::{FileMode, FileRequest};
+use crate::system::files::{CopyKind, FileMode, FileRequest};
 use crate::toolset::{ToolVersion, Toolset};
 
 /// Annotations mise writes on tool layer descriptors. Together they form the
@@ -1312,8 +1313,8 @@ fn build_dotfiles_layer(
         "oci: adding {} [dotfiles] entries",
         requests.len() - skipped
     );
-    let (files, dirs) = entries.into_layer_inputs();
-    layer::build_layer_from_files_and_dirs(&files, &dirs, owner)
+    let (files, dirs, links) = entries.into_layer_inputs();
+    layer::build_layer_from_parts(&files, &dirs, &links, owner)
 }
 
 /// A directory-walking entry (`symlink-each`, a directory `copy`, or any
@@ -1326,11 +1327,24 @@ fn add_source_files(
     entries: &mut DotfilesLayerEntries,
 ) -> Result<()> {
     entries.add_dir(target.to_string())?;
-    for (source, deployed) in crate::system::files::directory_source_files(req)? {
+    let files = crate::system::files::directory_source_files(req)?;
+    let placed = files
+        .iter()
+        // a FIFO or socket is skipped below
+        .filter(|(source, _)| {
+            source.is_symlink() || std::fs::metadata(source).is_ok_and(|meta| meta.is_file())
+        })
+        .map(|(source, deployed)| (deployed.as_path(), source.as_path()))
+        .collect::<HashMap<_, _>>();
+    for (source, deployed) in &files {
+        let link = layer_link(req, source, deployed, &placed)?;
         // a FIFO or socket would block or fail the read, and so would a link
-        // to one; a dangling link or a link to a directory still fails the
-        // read below, so a declared dotfile is never silently left out
-        if std::fs::metadata(&source).is_ok_and(|meta| !meta.is_file() && !meta.is_dir()) {
+        // to one; unless a copy recreates it, a dangling link or a link to a
+        // directory still fails the read below, so a declared dotfile is
+        // never silently left out
+        if link.is_none()
+            && std::fs::metadata(source).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+        {
             warn!(
                 "oci: skipping non-file [dotfiles] source entry {}",
                 source.display()
@@ -1340,20 +1354,79 @@ fn add_source_files(
         let rel = deployed.strip_prefix(&req.target)?;
         for dir in rel.ancestors().skip(1) {
             if !dir.as_os_str().is_empty() {
-                entries.add_dir(oci_join(target, dir))?;
+                entries.add_dir(oci_join(target, dir)?)?;
             }
         }
+        if let Some(text) = link {
+            entries.add_link(oci_join(target, rel)?, text)?;
+            continue;
+        }
         entries.add_file(
-            oci_join(target, rel),
-            file::read(&source)?,
-            source_mode(&source)?,
+            oci_join(target, rel)?,
+            file::read(source)?,
+            source_mode(source)?,
         )?;
     }
     Ok(())
 }
 
-fn oci_join(target: &str, rel: &std::path::Path) -> String {
-    format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"))
+/// The text of the link the image gets for `source`, when it gets one. A link
+/// to a file the layer does not hold under the name the link spells, because
+/// it is absolute, its file is excluded or it goes through a directory that
+/// holds no file, would lead nowhere in the image, so the image gets the file.
+/// `placed` maps what the entry deploys to its source.
+fn layer_link(
+    req: &FileRequest,
+    source: &Path,
+    deployed: &Path,
+    placed: &HashMap<&Path, &Path>,
+) -> Result<Option<PathBuf>> {
+    if req.mode != FileMode::Copy {
+        return Ok(None);
+    }
+    let CopyKind::Link(text) = crate::system::files::copy_kind(req, source)? else {
+        return Ok(None);
+    };
+    if source.is_file() {
+        // a name that is not UTF-8, or that holds a backslash which is no
+        // separator, is spelled differently in the layer
+        let spelled = text
+            .to_str()
+            .is_some_and(|name| cfg!(windows) || !name.contains('\\'));
+        let mut steps = deployed
+            .parent()
+            .into_iter()
+            .flat_map(|dir| {
+                text.components().scan(dir.to_path_buf(), |at, component| {
+                    *at = crate::system::files::lexical_normalize(&at.join(component));
+                    Some(at.clone())
+                })
+            })
+            .collect::<Vec<_>>();
+        let held = text.is_relative()
+            && spelled
+            && steps
+                .pop()
+                .and_then(|path| placed.get(path.as_path()))
+                .is_some_and(|held| file::same_file(held, source))
+            // the layer has only the directories its files lie in
+            && steps
+                .iter()
+                .all(|dir| placed.keys().any(|path| path != dir && path.starts_with(dir)));
+        if !held {
+            return Ok(None);
+        }
+    }
+    Ok(Some(if cfg!(windows) {
+        PathBuf::from(text.to_string_lossy().replace('\\', "/"))
+    } else {
+        text
+    }))
+}
+
+fn oci_join(target: &str, rel: &std::path::Path) -> Result<String> {
+    let path = format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"));
+    safe_oci_path(&path).ok_or_else(|| eyre::eyre!("[dotfiles]: {path:?} is not a safe OCI path"))
 }
 
 fn collect_source_as_files(
@@ -1368,10 +1441,7 @@ fn collect_source_as_files(
             if entry.file_type().is_dir() {
                 let rel = entry.path().strip_prefix(source)?;
                 if !rel.as_os_str().is_empty() {
-                    entries.add_dir(format!(
-                        "{target}/{}",
-                        rel.to_string_lossy().replace('\\', "/")
-                    ))?;
+                    entries.add_dir(oci_join(target, rel)?)?;
                 }
                 continue;
             }
@@ -1384,7 +1454,7 @@ fn collect_source_as_files(
                 continue;
             }
             let rel = entry.path().strip_prefix(source)?;
-            let path = format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"));
+            let path = oci_join(target, rel)?;
             entries.add_file(path, file::read(entry.path())?, source_mode(entry.path())?)?;
         }
     } else {
@@ -1401,16 +1471,37 @@ fn collect_source_as_files(
 struct DotfilesLayerEntries {
     files: IndexMap<String, (Vec<u8>, u32)>,
     dirs: IndexSet<String>,
+    links: IndexMap<String, PathBuf>,
+    /// every directory above an entry, which no entry may be a link at
+    parents: HashSet<String>,
 }
 
 type DotfilesLayerFile = (String, Vec<u8>, u32);
 type DotfilesLayerFiles = Vec<DotfilesLayerFile>;
 type DotfilesLayerDirs = Vec<String>;
+type DotfilesLayerLinks = Vec<(String, PathBuf)>;
 
 impl DotfilesLayerEntries {
+    /// Note the directories above `path`, none of which may be a link.
+    fn add_parents(&mut self, path: &str) -> Result<()> {
+        for (end, _) in path.match_indices('/') {
+            let parent = &path[..end];
+            if self.links.contains_key(parent) {
+                bail!("[dotfiles]: OCI path {path:?} lies beneath the symlink {parent:?}");
+            }
+            if !self.parents.contains(parent) {
+                self.parents.insert(parent.to_string());
+            }
+        }
+        Ok(())
+    }
+
     fn add_file(&mut self, path: String, contents: Vec<u8>, mode: u32) -> Result<()> {
         if self.dirs.contains(&path) {
             bail!("[dotfiles]: duplicate OCI path {path:?} as both file and directory");
+        }
+        if self.links.contains_key(&path) {
+            bail!("[dotfiles]: duplicate OCI path {path:?} as both file and symlink");
         }
         if let Some((existing_contents, existing_mode)) = self.files.get(&path) {
             if existing_contents != &contents || *existing_mode != mode {
@@ -1418,6 +1509,7 @@ impl DotfilesLayerEntries {
             }
             return Ok(());
         }
+        self.add_parents(&path)?;
         self.files.insert(path, (contents, mode));
         Ok(())
     }
@@ -1426,7 +1518,30 @@ impl DotfilesLayerEntries {
         if self.files.contains_key(&path) {
             bail!("[dotfiles]: duplicate OCI path {path:?} as both file and directory");
         }
+        if self.links.contains_key(&path) {
+            bail!("[dotfiles]: duplicate OCI path {path:?} as both symlink and directory");
+        }
+        self.add_parents(&path)?;
         self.dirs.insert(path);
+        Ok(())
+    }
+
+    fn add_link(&mut self, path: String, text: PathBuf) -> Result<()> {
+        if self.files.contains_key(&path) || self.dirs.contains(&path) {
+            bail!("[dotfiles]: duplicate OCI path {path:?} as both symlink and file or directory");
+        }
+        if self
+            .links
+            .get(&path)
+            .is_some_and(|existing| *existing != text)
+        {
+            bail!("[dotfiles]: duplicate OCI symlink path {path:?}");
+        }
+        if self.parents.contains(&path) {
+            bail!("[dotfiles]: other OCI paths lie beneath the symlink {path:?}");
+        }
+        self.add_parents(&path)?;
+        self.links.insert(path, text);
         Ok(())
     }
 
@@ -1440,14 +1555,14 @@ impl DotfilesLayerEntries {
         self.add_file(whiteout, vec![], 0o644)
     }
 
-    fn into_layer_inputs(self) -> (DotfilesLayerFiles, DotfilesLayerDirs) {
+    fn into_layer_inputs(self) -> (DotfilesLayerFiles, DotfilesLayerDirs, DotfilesLayerLinks) {
         let files = self
             .files
             .into_iter()
             .map(|(path, (contents, mode))| (path, contents, mode))
             .collect();
         let dirs = self.dirs.into_iter().collect();
-        (files, dirs)
+        (files, dirs, self.links.into_iter().collect())
     }
 }
 
@@ -1464,13 +1579,22 @@ fn oci_target_path(req: &FileRequest) -> Result<String> {
             .to_string_lossy()
             .replace('\\', "/")
     };
-    if path.is_empty() || path.split('/').any(|p| p == "..") {
-        bail!(
+    safe_oci_path(&path).ok_or_else(|| {
+        eyre::eyre!(
             "[dotfiles].\"{}\": target is not a safe OCI path",
             req.target_raw
-        );
-    }
-    Ok(path)
+        )
+    })
+}
+
+/// The one spelling of `path` in a layer, so that entries are compared by where
+/// they go. None for a path that is empty or steps up.
+fn safe_oci_path(path: &str) -> Option<String> {
+    let parts = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>();
+    (!parts.is_empty() && !parts.contains(&"..")).then(|| parts.join("/"))
 }
 
 fn source_mode(path: &std::path::Path) -> Result<u32> {
@@ -2026,12 +2150,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_dotfile_lies_beneath_a_link_in_the_layer() -> Result<()> {
+        let link = |entries: &mut DotfilesLayerEntries| {
+            entries.add_link("root/x/a".into(), "missing".into())
+        };
+        for path in ["root/x/a/file", "root/x/a/b/file"] {
+            let mut entries = DotfilesLayerEntries::default();
+            link(&mut entries)?;
+            assert!(entries.add_file(path.into(), vec![], 0o644).is_err());
+            assert!(entries.add_dir(path.into()).is_err());
+            assert!(entries.add_link(path.into(), "f".into()).is_err());
+            let mut entries = DotfilesLayerEntries::default();
+            entries.add_file(path.into(), vec![], 0o644)?;
+            assert!(link(&mut entries).is_err());
+        }
+        // a name that merely starts the same is no parent
+        let mut entries = DotfilesLayerEntries::default();
+        entries.add_file("root/x/ab".into(), vec![], 0o644)?;
+        link(&mut entries)
+    }
+
+    #[test]
     fn a_removed_dotfile_is_whited_out_in_the_layer() -> Result<()> {
         let mut entries = DotfilesLayerEntries::default();
         entries.add_file("root/.bashrc".into(), b"kept\n".to_vec(), 0o644)?;
         entries.add_whiteout("root/.config/app/work.toml")?;
-        let (files, dirs) = entries.into_layer_inputs();
-        let blob = layer::build_layer_from_files_and_dirs(&files, &dirs, LayerOwner::default())?;
+        let (files, dirs, links) = entries.into_layer_inputs();
+        let blob = layer::build_layer_from_parts(&files, &dirs, &links, LayerOwner::default())?;
         let mut archive =
             jdx_tar::Archive::new(flate2::read::GzDecoder::new(blob.bytes.as_slice()));
         let mut whiteout = None;
@@ -2088,6 +2233,7 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            only: vec![],
             dot_prefix: false,
         };
         // every path in the layer build_dotfiles_layer produces, so the
@@ -2174,8 +2320,27 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            only: vec![],
             dot_prefix: true,
         })
+    }
+
+    #[test]
+    fn a_target_has_one_oci_path_however_it_is_spelled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut req = dot_prefix_req(dir.path())?;
+        for (raw, path) in [
+            ("~", "root"),
+            ("~/", "root"),
+            ("~/x/a", "root/x/a"),
+            ("~/./x//a/", "root/x/a"),
+        ] {
+            req.target_raw = raw.into();
+            assert_eq!(oci_target_path(&req)?, path, "{raw}");
+        }
+        req.target_raw = "~/x/../a".into();
+        assert!(oci_target_path(&req).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2215,6 +2380,101 @@ mod tests {
             std::os::unix::fs::symlink(source.join("missing"), source.join("dot-dangling"))?;
             assert!(add_source_files(&req, "root", &mut DotfilesLayerEntries::default()).is_err());
             std::fs::remove_file(source.join("dot-dangling"))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let source = req.source.clone();
+            let mut copy = req.clone();
+            copy.mode = FileMode::Copy;
+            copy.exclude.push(glob::Pattern::new("dot-hidden")?);
+            file::write(source.join("dot-hidden"), "hidden")?;
+            // a link to a file goes in as a link only when the image holds it
+            symlink("dot-bashrc", source.join("dot-held"))?;
+            symlink("dot-hidden", source.join("dot-shown"))?;
+            symlink("dot-config/app", source.join("dot-app"))?;
+            symlink("missing", source.join("dot-dangling"))?;
+            symlink(source.join("dot-bashrc"), source.join("dot-profile"))?;
+            // recreated without reading what it leads to
+            symlink("/dev/null", source.join("dot-null"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(
+                entries.links.into_iter().collect::<Vec<_>>(),
+                vec![
+                    ("root/.app".to_string(), PathBuf::from(".config/app")),
+                    ("root/.dangling".to_string(), PathBuf::from("missing")),
+                    ("root/.held".to_string(), PathBuf::from(".bashrc")),
+                    ("root/.null".to_string(), PathBuf::from("/dev/null")),
+                ]
+            );
+            // an absolute link would name a path of this machine
+            assert_eq!(entries.files["root/.profile"].0, b"dotted");
+            assert_eq!(entries.files["root/.shown"].0, b"hidden");
+            // the layer spells a name that is not UTF-8 another way
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let name = std::ffi::OsStr::from_bytes(b"raw-\xff");
+                file::write(source.join(name), "raw")?;
+                symlink(name, source.join("dot-raw"))?;
+                let mut entries = DotfilesLayerEntries::default();
+                add_source_files(&copy, "root", &mut entries)?;
+                assert_eq!(entries.files["root/.raw"].0, b"raw");
+                std::fs::remove_file(source.join(name))?;
+                std::fs::remove_file(source.join("dot-raw"))?;
+            }
+            // neither does it hold a directory without files, nor a backslash
+            file::create_dir_all(source.join("empty"))?;
+            file::write(source.join("back\\slash"), "slashed")?;
+            symlink("empty/../dot-bashrc", source.join("dot-roundabout"))?;
+            symlink("dot-config/../dot-bashrc", source.join("dot-detour"))?;
+            symlink("back\\slash", source.join("dot-slashed"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.files["root/.roundabout"].0, b"dotted");
+            assert_eq!(entries.files["root/.slashed"].0, b"slashed");
+            assert_eq!(
+                entries.links["root/.detour"],
+                PathBuf::from(".config/../.bashrc")
+            );
+            for name in ["back\\slash", "dot-roundabout", "dot-detour", "dot-slashed"] {
+                std::fs::remove_file(source.join(name))?;
+            }
+            // a name with backslashes is a path there, in its one spelling
+            symlink("nowhere", source.join("x\\.\\a"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.links["root/x/a"], PathBuf::from("nowhere"));
+            assert!(
+                entries
+                    .add_file("root/x/a/file".to_string(), vec![], 0o644)
+                    .is_err()
+            );
+            std::fs::remove_file(source.join("x\\.\\a"))?;
+            // nor a directory that holds only what the layer skips
+            nix::unistd::mkfifo(
+                &source.join("empty/pipe"),
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+            )?;
+            symlink("empty/../dot-bashrc", source.join("dot-piped"))?;
+            let mut entries = DotfilesLayerEntries::default();
+            add_source_files(&copy, "root", &mut entries)?;
+            assert_eq!(entries.files["root/.piped"].0, b"dotted");
+            std::fs::remove_dir_all(source.join("empty"))?;
+            std::fs::remove_file(source.join("dot-piped"))?;
+            for link in [
+                "dot-app",
+                "dot-dangling",
+                "dot-held",
+                "dot-hidden",
+                "dot-null",
+                "dot-profile",
+                "dot-shown",
+            ] {
+                std::fs::remove_file(source.join(link))?;
+            }
         }
 
         req.exclude.clear();

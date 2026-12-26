@@ -509,6 +509,12 @@ impl NixRoot {
         }))
     }
 
+    /// Where the root is, or would be, for a look at the prompt that must not
+    /// wait for a removal. Nothing there is certain to stay.
+    pub(super) fn peek() -> Result<PathBuf> {
+        select_root(None, true)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

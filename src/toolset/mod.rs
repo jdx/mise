@@ -14,7 +14,7 @@ use crate::{backend, parallel};
 pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
-pub use flake_layer::FlakeEnv;
+pub use flake_layer::{FlakeEnv, FlakePosition};
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -106,10 +106,23 @@ pub struct Toolset {
     /// it, while a nested task run holds many toolsets on a stack that is nearly full.
     unloaded: Option<Arc<UnloadedEntries>>,
     tera_ctx: OnceCell<tera::Context>,
-    /// An explicitly selected flake development shell, the top layer.
+    /// The selected flake development shell. Its position says which layers it
+    /// is above.
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+}
+
+impl Toolset {
+    /// The flake shell when it is the top layer, selected for this command.
+    pub fn explicit_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| flake.is_explicit())
+    }
+
+    /// The flake shell when it is the base of the project's environment.
+    fn project_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| !flake.is_explicit())
+    }
 }
 
 /// Entries of a config file that is not loaded, whose options late requests take.
@@ -1740,7 +1753,10 @@ pub async fn prunable_tools_with_sources(
         progress.set_message("checking running processes".into());
     }
     let candidates = to_delete.values().map(|(_, tv)| tv).collect::<Vec<_>>();
-    let mut processes = running::processes_running_from(&candidates);
+    let running::Running {
+        mut processes,
+        incomplete,
+    } = running::processes_running_from(&candidates);
     let mut running = vec![];
     to_delete.retain(|_, (_, tv)| match processes.remove(&tv.install_path()) {
         Some(procs) => {
@@ -1749,6 +1765,12 @@ pub async fn prunable_tools_with_sources(
         }
         None => true,
     });
+    if incomplete && !to_delete.is_empty() {
+        warn!(
+            "not pruning: some of your running processes are hidden from mise, for example by a sandbox or container, so any version may still be in use"
+        );
+        to_delete.clear();
+    }
 
     // A system installation that needs sudo is removed by the privileged helper,
     // which cannot remove every one; that one is left for its owner. This comes

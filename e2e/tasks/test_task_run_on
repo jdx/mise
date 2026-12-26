@@ -110,6 +110,11 @@ run = 'printf "<%s>\n" "\$@"'
 sources = ["src/**"]
 outputs = []
 
+[tasks.flake]
+run = 'echo "flake=\${MISE_FLAKE:-unset}"'
+sources = ["src/**"]
+outputs = []
+
 [tasks.cached]
 run = '''
 mkdir -p out
@@ -215,6 +220,13 @@ assert_contains "mise run --on box build 2>&1" "sources up-to-date, skipping"
 assert_empty "cat $ssh_log"
 
 # A failing task fails the run with its exit status, and the host is still cleaned up.
+# A run without a flake shell is also one on the host.
+assert_contains "mise run --on box flake 2>&1" "flake=unset"
+assert_contains "mise run --on box --no-flake flake 2>&1" "flake=false"
+assert_contains "MISE_FLAKE=false mise run --on box flake 2>&1" "flake=false"
+assert_fail_contains "MISE_FLAKE=. mise run --on box flake 2>&1" "--on cannot be combined with --flake or MISE_FLAKE"
+assert_contains "MISE_FLAKE=. mise run --on box --no-flake flake 2>&1" "flake=false"
+
 assert_fail_contains "mise run --on box fail 2>&1" "nope"
 assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
 # reported once, by this machine
@@ -283,6 +295,19 @@ assert_empty "cat $ssh_log"
 rm -rf out
 assert_contains "MODE=fast-mode mise run --on box cached 2>&1" "restored outputs from cache"
 assert_empty "cat $ssh_log"
+# but not for a project whose flake shell the host adds: this machine made it without
+cat >mise.local.toml <<'TOML'
+[flake]
+shell = "default"
+TOML
+rm -rf out
+: >"$ssh_log"
+# (the host then refuses, as the task sends no flake.nix)
+assert_not_contains "MODE=fast-mode mise run --on box cached 2>&1 || true" "restored outputs from cache"
+assert_not_empty "cat $ssh_log"
+rm -rf out
+assert_contains "MODE=fast-mode mise run --on box --no-flake cached 2>&1" "restored outputs from cache"
+rm mise.local.toml
 # The variable is unset on the host when it is unset here.
 assert_contains "mise run --on box cached 2>&1" "mode unset"
 

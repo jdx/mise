@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+
+# A project whose mise.toml turns on its flake's dev shell with `[flake]`:
+# `mise install` prepares it, then `mise activate`, `mise x`, `mise run` and
+# `mise env` use it without a flag, below the project's own tools and [env].
+# The prompt never evaluates; test_flake_activate covers it in more detail.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# Setup runs in Bubblewrap. CI containers usually cannot create its
+# namespaces, so check that a sandbox starts, not only that it exists.
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
+# Inputs relocate into the root, so it must be short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project outside
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager"; FLAKE_ONLY = builtins.readFile .\/label;\n          shellHook = "touch hook-ran";/' flake.nix
+printf one >label
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+
+[env]
+MIXED = "mise"
+
+[tasks.show]
+run = 'echo "MIXED=$MIXED only=$FLAKE_ONLY jq=$(command -v jq)"'
+
+[tasks.boxed]
+deny_net = true
+run = 'echo "only=${FLAKE_ONLY:-none}"'
+TOML
+git add .
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam project
+project=$PWD
+
+# Nothing is evaluated before the project is trusted.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent
+untrusted="env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0"
+assert_fail_contains "$untrusted mise env </dev/null" "not trusted"
+assert_not_contains "$untrusted mise hook-env -s bash 2>&1 </dev/null || true" "FLAKE_ONLY"
+assert_empty "ls '$MISE_NIX_ROOT'"
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+
+# The prompt and a dry run build nothing.
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+assert_contains "mise install --dry-run 2>&1" "Would prepare flake shell"
+assert_fail "mise install --dry-run-code"
+assert_empty "ls '$MISE_NIX_ROOT'"
+
+# Commands prepare what they need, except those that may not install.
+assert_contains "MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo only=\${FLAKE_ONLY:-none}' 2>&1" "only=none"
+assert "mise x -- printenv FLAKE_ONLY" "one"
+assert_succeed "mise install --dry-run-code"
+assert "mise x -- printenv MIXED" "mise"
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+assert_fail "mise x -- printenv PAGER"
+assert_contains "mise x -- true 2>&1" "PAGER"
+assert_fail "mise x --no-flake -- printenv FLAKE_ONLY"
+assert "mise x --flake -- printenv MIXED" "flake"
+assert "mise env --json | jq -r '.MIXED + .FLAKE_ONLY'" "miseone"
+assert_contains "mise run show" "MIXED=mise only=one jq=$MISE_NIX_ROOT/"
+assert_contains "mise run --no-flake show" "only= "
+assert_contains "mise run --flake show" "MIXED=flake"
+# A sandbox does not have the shell's inputs yet.
+assert_contains "mise run boxed 2>&1" "only=none"
+assert_contains "mise run boxed 2>&1" "without the project's flake shell"
+assert_fail_contains "MISE_FLAKE=$project mise x --deny-net -- true" "sandbox restrictions"
+# The shell the user asked for stays on top for a mise started in it.
+assert "mise x --flake -- mise x -- printenv FLAKE_ONLY" "one"
+assert "MISE_FLAKE=$project#ci mise x -- hello" "Hello, world!"
+
+# A project tool is above the shell, a global one below it.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+mise install
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/runtime"
+assert_contains "mise run show" "jq=$MISE_NIX_ROOT/runtime"
+rm "$MISE_CONFIG_DIR/config.toml"
+printf '\n[tools]\n"nix:jq" = "1.8.2"\n' >>mise.toml
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert_contains "mise run show" "jq=$MISE_DATA_DIR/"
+git checkout -q mise.toml
+
+# Activated shells: enter, change the flake, update, leave.
+cat >../steps.sh <<'SH'
+set -eu
+prompt() { eval "$(mise hook-env -s "$MISE_TEST_SHELL" 2>../messages)"; }
+is() { [ "$1" = "$2" ] || { echo "expected '$2', got '$1'"; exit 1; }; }
+unset PAGER
+eval "$(mise activate "$MISE_TEST_SHELL")"
+prompt
+is "$FLAKE_ONLY $MIXED ${PAGER-none}" "one mise none"
+jq --version
+printf two >label
+prompt; grep "label changed" ../messages
+is "$FLAKE_ONLY" one
+mise install
+prompt
+is "$FLAKE_ONLY" two
+mise shell --flake=.#ci
+prompt; hello
+is "${FLAKE_ONLY-none}" none
+cd ../outside; prompt; hello
+cd ../project
+mise shell --unset --flake
+prompt
+is "$FLAKE_ONLY" two
+cd ../outside; prompt
+is "${FLAKE_ONLY-none} ${MIXED-none}" "none none"
+cd ../project
+printf one >label
+mise install
+SH
+for shell in bash zsh; do
+  command -v $shell >/dev/null || continue
+  assert_succeed "MISE_TEST_SHELL=$shell $shell ../steps.sh"
+done
+
+# A file that Git no longer tracks is not in the flake, though it is still there.
+git rm -q --cached label
+assert_fail "mise install --dry-run-code"
+assert_fail_contains "mise x -- true" "label"
+git add label
+assert "mise x -- printenv FLAKE_ONLY" "one"
+
+# A broken flake fails the commands that need it, not the prompt.
+cp flake.nix ../flake.nix
+echo '{ broken' >flake.nix
+assert_fail_contains "mise x -- true" "--no-flake"
+assert_succeed "mise x --no-flake -- true"
+# A task that goes without the shell does not need it to work.
+assert_contains "mise run boxed 2>&1" "only=none"
+assert_contains "mise hook-env -s bash 2>/dev/null" "FLAKE_ONLY=one"
+cp ../flake.nix flake.nix
+
+assert_fail "test -e hook-ran"
+assert_empty "git status --porcelain --ignored --untracked-files=all"

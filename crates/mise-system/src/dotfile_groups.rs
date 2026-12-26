@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::created_dirs::CreatedDirs;
 use crate::edits::{self, EditRequest};
-use crate::files::{self, FileMode, FileRequest, FileTomlEntry, FileTomlTable};
+use crate::files::{self, CopyKind, FileMode, FileRequest, FileTomlEntry, FileTomlTable};
 use crate::history::journal;
 use crate::host::ConfigMap;
 use crate::resources::ResourceOrigin;
@@ -1020,6 +1020,9 @@ pub struct RecordedPath {
     /// for a link: the source it points at
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<PathBuf>,
+    /// for a symlink a `copy` group recreated: the text it holds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<PathBuf>,
     /// for a file: the sha256 of what mise wrote
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
@@ -1033,6 +1036,8 @@ impl RecordedPath {
         }
         if let Some(source) = &self.link {
             files::link_points_to(source, &self.target)
+        } else if let Some(text) = &self.link_text {
+            files::link_holds(&self.target, text)
         } else if let Some(digest) = &self.digest {
             !self.target.is_symlink()
                 && self.target.is_file()
@@ -1043,7 +1048,18 @@ impl RecordedPath {
     }
 
     fn exists(&self) -> bool {
-        self.target.symlink_metadata().is_ok()
+        self.target.symlink_metadata().is_ok() && !self.is_replaced_link()
+    }
+
+    /// Whether a real directory has taken the place of the link recorded here.
+    /// Apply does that when a file belongs beneath the link. The entry stays
+    /// for `mise dot undo`: a link it brings back is still known as mise's, and
+    /// the next apply does not write through it. The directory itself is not
+    /// what is recorded, so nothing lists or removes it.
+    fn is_replaced_link(&self) -> bool {
+        self.link_text.is_some()
+            && self.target.is_dir()
+            && !file::is_symlink_or_junction(&self.target)
     }
 
     /// Whether removing the path deletes only what sits at it. A symlinked
@@ -1146,6 +1162,7 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
             target,
             root: req.target.clone(),
             link: Some(source),
+            link_text: None,
             digest: None,
         })
     };
@@ -1157,6 +1174,7 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
                 target,
                 root: req.target.clone(),
                 link: None,
+                link_text: None,
                 digest: Some(digest),
             })
     };
@@ -1171,7 +1189,20 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
             .collect(),
         FileMode::Copy if req.source.is_dir() => walked()
             .into_iter()
-            .filter_map(|(_, target)| written(target))
+            .filter_map(
+                |(source, target)| match files::copy_kind(req, &source).ok()? {
+                    CopyKind::Content => written(target),
+                    CopyKind::Link(text) => {
+                        files::link_holds(&target, &text).then(|| RecordedPath {
+                            target,
+                            root: req.target.clone(),
+                            link: None,
+                            link_text: Some(text),
+                            digest: None,
+                        })
+                    }
+                },
+            )
             .collect(),
         FileMode::Copy | FileMode::Template | FileMode::Content | FileMode::Fnox => {
             written(req.target.clone()).into_iter().collect()
@@ -1183,12 +1214,15 @@ fn deployed_paths(req: &FileRequest) -> Vec<RecordedPath> {
 /// After an apply, record what each group among `requests` now has on disk.
 /// Paths under an applied entry's target are replaced by what it deployed
 /// this time; the rest of the record (other entries of a partially applied
-/// group) is kept.
+/// group) is kept. The links a directory copy made are recorded for every entry.
 pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequest>) {
     let mut by_group: IndexMap<&str, Vec<&FileRequest>> = IndexMap::new();
     for req in requests {
         if let Some(group) = &req.group {
             by_group.entry(group).or_default().push(req);
+        }
+        if let Err(err) = crate::copied_links::record(req) {
+            warn!("files: {err:#}");
         }
     }
     for (group, reqs) in by_group {
@@ -1197,7 +1231,11 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
             ..Default::default()
         });
         record.version = GROUP_RECORD_VERSION;
-        let roots = reqs.iter().map(|req| &req.target).collect::<HashSet<_>>();
+        // a narrowed entry says nothing about the paths it left out
+        let applied = |path: &RecordedPath| {
+            reqs.iter()
+                .any(|req| req.target == path.root && req.selects(&path.target))
+        };
         // a path reached through a linked directory is not one mise can
         // ever remove safely, so it is neither recorded nor kept
         let deployed = reqs
@@ -1210,7 +1248,7 @@ pub(crate) fn record_applied<'a>(requests: impl IntoIterator<Item = &'a FileRequ
         record.paths.retain(|path| {
             !deployed.iter().any(|p| p.target == path.target)
                 && path.safe_to_remove()
-                && (!roots.contains(&path.root) || path.is_owned())
+                && (!applied(path) || path.is_owned() || path.is_replaced_link())
         });
         record.paths.extend(deployed);
         save_record(&record);
@@ -1262,7 +1300,9 @@ pub fn orphaned(active: &[FileRequest]) -> Vec<GroupRecord> {
         // a declared group that failed to expand still owns its files
         .filter(|record| !unexpanded().contains(&record.group))
         .filter_map(|mut record| {
-            record.paths.retain(|path| !claimed.contains(&path.target));
+            record
+                .paths
+                .retain(|path| !is_claimed(path, &claimed) && !path.is_replaced_link());
             (!record.paths.is_empty()).then_some(record)
         })
         .collect()
@@ -1280,11 +1320,22 @@ pub fn without_claimed(record: &GroupRecord, active: &[FileRequest]) -> GroupRec
         paths: record
             .paths
             .iter()
-            .filter(|path| !claimed.contains(&path.target))
+            .filter(|path| !is_claimed(path, &claimed))
             .cloned()
             .collect(),
         ..record.clone()
     }
+}
+
+/// Whether `path` is one of the `claimed` paths, or a recreated link that one
+/// of them lies beneath: apply puts a directory in its place, and until then
+/// removing the link would take the way to that file along.
+fn is_claimed(path: &RecordedPath, claimed: &HashSet<PathBuf>) -> bool {
+    claimed.contains(&path.target)
+        || path.link_text.is_some()
+            && claimed
+                .iter()
+                .any(|target| target.starts_with(&path.target))
 }
 
 /// Every target path an active entry deploys: its target, and each file of
@@ -1477,6 +1528,10 @@ fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
             "{} now resolves through a linked directory or into dotfiles.root",
             target.display_user()
         );
+    }
+    // on Windows, a directory link is not removed as a file
+    if file::is_symlink_or_junction(target) {
+        return file::remove_symlink_or_junction(target);
     }
     file::remove_file(target)
 }

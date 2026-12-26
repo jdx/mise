@@ -11,6 +11,7 @@ trap '[[ -n $held ]] && kill "$held" 2>/dev/null' EXIT
 # needed: a copy of sleep inside the version's own install directory. The copy
 # keeps its name because multi-call coreutils and busybox pick the program to
 # run from it, and stays out of bin/ so mise does not create a shim for it.
+# The second argument is the name it runs under, by default its full path.
 start_held_process() {
   mkdir -p "$1/libexec"
   cp "$(command -v sleep)" "$1/libexec/sleep"
@@ -18,7 +19,7 @@ start_held_process() {
     # A copy of a system binary is killed on launch until it is signed again.
     codesign --force --sign - "$1/libexec/sleep" 2>/dev/null
   fi
-  "$1/libexec/sleep" 120 &
+  (exec -a "${2:-$1/libexec/sleep}" "$1/libexec/sleep" 120) &
   held=$!
   # Wait until the copy is the running program so the checks below do not
   # race its exec, and stop here if it could not start.
@@ -89,3 +90,50 @@ mv purgatory.json "$MISE_STATE_DIR/tool-purgatory.json"
 mise current >/dev/null
 assert_fail "ls $install"
 assert_fail "test -f '$MISE_STATE_DIR/tool-purgatory.json'"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  echo "=== a sandboxed mise that cannot see the process prunes nothing ==="
+  rm mise.toml
+  mise uninstall dummy@1.1.0
+  mise install dummy@1.0.0
+  # Its command line does not name the version, only its executable does.
+  start_held_process "$install" sleep
+  restricted="mise exec --allow-write='$HOME' --allow-write='$MISE_DATA_DIR' --allow-write='$MISE_STATE_DIR' --allow-write='$MISE_CACHE_DIR' --"
+  if ! eval "$restricted true"; then
+    echo "skipping: this kernel cannot restrict writes"
+    exit 0
+  fi
+  MISE_YES=1 assert_contains "$restricted mise prune --tools 2>&1" \
+    "not pruning: some of your running processes are hidden from mise"
+  assert "ls $install"
+  assert_not_contains "$restricted mise ls --prunable" "1.0.0"
+  # Nor does it once the process exits, because it still cannot tell.
+  stop_held_process
+  MISE_YES=1 assert_contains "$restricted mise prune --tools 2>&1" "not pruning"
+  assert "ls $install"
+
+  echo "=== nor does deferred pruning, which keeps its receipt for later ==="
+  cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "0s"
+EOF
+  start_held_process "$install" sleep
+  mise upgrade dummy
+  # The receipt becomes due inside the sandbox, because the mise that sets the
+  # sandbox up can still see the process and would handle it first.
+  cat <<'EOF' >due.sh
+jq '.entries[].remove_after = 0' "$MISE_STATE_DIR/tool-purgatory.json" >purgatory.json
+cat purgatory.json >"$MISE_STATE_DIR/tool-purgatory.json"
+mise current
+EOF
+  assert_contains "$restricted bash due.sh 2>&1" "not pruning"
+  assert "ls $install"
+  # Not again until the next check is due.
+  assert_not_contains "$restricted mise current 2>&1" "not pruning"
+  stop_held_process
+  bash due.sh >/dev/null
+  assert_fail "ls $install"
+fi

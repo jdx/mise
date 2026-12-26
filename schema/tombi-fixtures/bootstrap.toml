@@ -1,0 +1,24 @@
+#:schema ../mise.json
+
+[bootstrap.apt.sources]
+git-core = { ppa = "git-core/ppa", fingerprint = "F911AB184317630C59970973E363C90F8F1B6217" }
+old = { state = "absent", uris = "https://example.com/apt" }
+
+[bootstrap.apt.sources.firefox]
+uris = "https://packages.mozilla.org/apt"
+suites = "mozilla"
+components = "main"
+key = "https://packages.mozilla.org/apt/repo-signing-key.gpg"
+fingerprint = ["35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3"]
+
+[bootstrap.repos]
+"~/src/project.git" = { url = "https://github.com/acme/project.git", bare = true }
+
+[bootstrap.settings.desk]
+appearance = "dark"
+
+[bootstrap.repeat.runners]
+for_each = 2
+
+[bootstrap.repeat.runners.directories."/opt/runner-{{ repeat.item }}"]
+owner = "ci"

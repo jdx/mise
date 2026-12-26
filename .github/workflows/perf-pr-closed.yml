@@ -1,0 +1,31 @@
+name: perf-pr-closed
+
+# Drops a pull request's perf measurement when the pull request is merged or
+# closed. Every repository's measurements wait in one queue for one machine,
+# often for hours, so most pull requests merge before their turn, and nobody
+# reads the comparison after that. main is measured by perf.yml either way.
+#
+# Starting this run is all it takes: it joins the concurrency group that
+# perf-pr.yml uses for the same pull request, which cancels the run waiting or
+# measuring there. The job is always skipped, so this uses no runner. If the
+# group in perf-pr.yml changes, change it here too.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: perf-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: Cancel the queued measurement
+    # skipped on purpose: the concurrency group above does the work
+    # arbitre ignore=constant-condition
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: exit 0

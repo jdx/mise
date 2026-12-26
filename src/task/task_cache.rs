@@ -255,6 +255,8 @@ pub(crate) struct TaskCacheContext<'a> {
     pub(crate) task: &'a Task,
     pub(crate) config: &'a Arc<Config>,
     pub(crate) toolset: &'a Toolset,
+    /// The host that runs the task adds a flake shell this machine knows nothing of.
+    pub(crate) host_flake: bool,
     pub(crate) resolved_env: &'a BTreeMap<String, String>,
     pub(crate) declared_env: &'a [(String, String)],
     pub(crate) dependency_keys: &'a [String],
@@ -321,6 +323,7 @@ impl TaskArtifactCacheBuilder {
             task,
             config,
             toolset,
+            host_flake,
             resolved_env,
             declared_env,
             dependency_keys,
@@ -408,18 +411,35 @@ impl TaskArtifactCacheBuilder {
             command_inputs,
             vars,
             tools,
-            flake: toolset.flake.as_ref().map(|flake| {
-                let mut vars: Vec<_> = flake.variables.iter().collect();
-                vars.sort_by_key(|(a, _)| *a);
-                let mut env_material = String::new();
-                for (k, v) in vars {
-                    env_material.push_str(k);
-                    env_material.push('=');
-                    env_material.push_str(v);
-                    env_material.push('\0');
-                }
-                let env_digest = hash::hash_blake3_to_str(&env_material);
-                format!("{} hook:{} env:{}", flake.shell, flake.trusted, env_digest)
+            // Matches nothing this machine stored, with its own shell or without one.
+            flake: host_flake.then(|| "host".to_string()).or_else(|| {
+                toolset.flake.as_ref().map(|flake| {
+                    let mut vars: Vec<_> = flake.variables.iter().collect();
+                    vars.sort_by_key(|(a, _)| *a);
+                    let mut env_material = String::new();
+                    for (k, v) in vars {
+                        env_material.push_str(k);
+                        env_material.push('=');
+                        env_material.push_str(v);
+                        env_material.push('\0');
+                    }
+                    let env_digest = hash::hash_blake3_to_str(&env_material);
+                    // The same tools and shell run other programs in another order.
+                    let below = toolset
+                        .list_current_versions()
+                        .into_iter()
+                        .filter(|(_, tv)| flake.is_above(tv.request.source()))
+                        .map(|(_, tv)| tv.ba().full_without_opts())
+                        .sorted()
+                        .join(",");
+                    format!(
+                        "{} hook:{} explicit:{} above:{below} env:{}",
+                        flake.shell,
+                        flake.trusted,
+                        flake.is_explicit(),
+                        env_digest
+                    )
+                })
             }),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,

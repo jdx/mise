@@ -1,0 +1,10 @@
+#:schema ../mise.json
+
+[daemons.postgres]
+preset = "postgres"
+version = "17"
+options = { database = "app" }
+
+[daemon_templates.dev-server]
+run = "npm run dev"
+ready_delay = 3

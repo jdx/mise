@@ -21,7 +21,7 @@ use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest, ManagedS
 use crate::resources::ResourceAction;
 use crate::services_common::ServiceState;
 use crate::systemd::{self, SystemdRequest, SystemdState};
-use crate::{edits, files, managed_files, secrets, user_services};
+use crate::{edits, files, managed_files, merge_records, secrets, user_services};
 use mise_util::path::PathExt;
 
 #[derive(Debug, Default)]
@@ -63,6 +63,8 @@ pub struct Unapply {
     systemd_units: Vec<SystemdRequest>,
     dotfiles: Vec<files::FileRequest>,
     edits: Vec<edits::EditRequest>,
+    /// the records of the merges only the module's config files declare
+    released: HashSet<PathBuf>,
     pub removals: Vec<Removal>,
     pub skipped: Vec<Skip>,
     pub uncovered: Vec<Uncovered>,
@@ -71,6 +73,15 @@ pub struct Unapply {
 impl Unapply {
     pub fn is_empty(&self) -> bool {
         self.removals.is_empty()
+    }
+
+    /// Stop owning the keys the module's merges wrote, which stay in their
+    /// files. A plan that removes nothing may still have some. A `dry_run`
+    /// prints them.
+    pub fn release(&self, dry_run: bool) -> Result<()> {
+        self.released
+            .iter()
+            .try_for_each(|path| merge_records::release(path, dry_run))
     }
 }
 
@@ -354,6 +365,11 @@ pub async fn plan(
         .iter()
         .map(edit_key)
         .collect::<HashSet<_>>();
+    // from every declaration, as one the rest of the configuration overrides
+    // has a record too
+    let base_records = edits::declared_records(&base).1;
+    unapply.released = edits::declared_records(config).1;
+    unapply.released.retain(|path| !base_records.contains(path));
     for request in edits::edits_from_config(config)? {
         if base_edits.contains(&edit_key(&request)) {
             continue;
@@ -673,6 +689,7 @@ pub async fn execute(
     if !unapply.edits.is_empty() {
         edits::execute_unapply(&edit_plan, &edit_opts)?;
     }
+    unapply.release(opts.dry_run)?;
     if !unapply.dotfiles.is_empty() {
         files::execute_unapply(config, &dotfile_plan, &dotfile_opts)?;
     }

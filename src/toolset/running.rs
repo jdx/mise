@@ -27,8 +27,18 @@ impl Display for RunningProcess {
     }
 }
 
-/// Returns the processes running from each of `tvs`, keyed by install path.
-/// Versions no process runs from are absent.
+/// What [`processes_running_from`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Running {
+    /// The processes running from each version, keyed by install path.
+    /// Versions no process was found for are absent.
+    pub(crate) processes: BTreeMap<PathBuf, Vec<RunningProcess>>,
+    /// Some of the user's processes could not be seen, for example from inside a
+    /// sandbox, so a version absent from `processes` may still be in use.
+    pub(crate) incomplete: bool,
+}
+
+/// Returns the processes running from each of `tvs`.
 ///
 /// A process runs from an install when its executable, or an absolute path in
 /// its command line, is inside that directory. The command line covers
@@ -45,12 +55,11 @@ impl Display for RunningProcess {
 ///
 /// Processes are read from `/proc` on Linux, `libproc` and `sysctl` on macOS,
 /// and the process APIs on Windows. Processes that cannot be inspected, such as
-/// another user's, are skipped.
-pub(crate) fn processes_running_from(
-    tvs: &[&ToolVersion],
-) -> BTreeMap<PathBuf, Vec<RunningProcess>> {
+/// another user's, are skipped. [`Running::incomplete`] says when even the user's
+/// own ordinary processes could not be inspected.
+pub(crate) fn processes_running_from(tvs: &[&ToolVersion]) -> Running {
     if tvs.is_empty() {
-        return BTreeMap::new();
+        return Running::default();
     }
     let candidates = tvs
         .iter()
@@ -148,6 +157,9 @@ pub(super) struct Listing {
     pub(super) processes: Vec<Process>,
     /// Processes whose executable could not be read for lack of permission.
     pub(super) uninspected: usize,
+    /// The listing lacks processes that this user can normally inspect. Never set
+    /// on Windows.
+    pub(super) incomplete: bool,
 }
 
 struct Install<'a> {
@@ -209,7 +221,7 @@ fn comparable(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn scan(candidates: &[Candidate]) -> BTreeMap<PathBuf, Vec<RunningProcess>> {
+pub(super) fn scan(candidates: &[Candidate]) -> Running {
     let installs = candidates
         .iter()
         .map(|candidate| Install {
@@ -255,7 +267,10 @@ pub(super) fn scan(candidates: &[Candidate]) -> BTreeMap<PathBuf, Vec<RunningPro
     for processes in found.values_mut() {
         processes.sort_by_key(|p| p.pid);
     }
-    found
+    Running {
+        processes: found,
+        incomplete: listing.incomplete,
+    }
 }
 
 fn runs_from(
@@ -510,6 +525,10 @@ mod tests {
         );
     }
 
+    fn scan_processes(candidates: &[Candidate]) -> BTreeMap<PathBuf, Vec<RunningProcess>> {
+        scan(candidates).processes
+    }
+
     fn pids(found: &BTreeMap<PathBuf, Vec<RunningProcess>>, install: &Path) -> Vec<u32> {
         found
             .get(install)
@@ -519,6 +538,12 @@ mod tests {
 
     fn link_written_at(link: &Path, at: SystemTime) {
         crate::file::set_symlink_times(link, Some(at), Some(at)).unwrap();
+    }
+
+    #[test]
+    fn the_list_is_complete_outside_a_sandbox() {
+        // Also with processes around that nobody else may inspect.
+        assert!(!sys::list().incomplete);
     }
 
     #[cfg(target_os = "macos")]
@@ -544,14 +569,14 @@ mod tests {
         let sleep = install_with_sleep(&install);
         let mut child = spawn(Command::new(&sleep).arg("30"));
 
-        let found = scan(&[candidate(&install), candidate(&idle)]);
+        let found = scan_processes(&[candidate(&install), candidate(&idle)]);
         assert_eq!(pids(&found, &install), vec![child.0.id()]);
         assert_eq!(found[&install][0].name, "sleep");
         assert!(!found.contains_key(&idle));
 
         child.0.kill().unwrap();
         child.0.wait().unwrap();
-        assert!(!scan(&[candidate(&install)]).contains_key(&install));
+        assert!(!scan_processes(&[candidate(&install)]).contains_key(&install));
     }
 
     #[test]
@@ -561,7 +586,7 @@ mod tests {
         install_with_script(&install);
         let child = run_script(&install.join("bin/tool.sh"));
 
-        let found = scan(&[candidate(&install)]);
+        let found = scan_processes(&[candidate(&install)]);
         assert_eq!(pids(&found, &install), vec![child.0.id()]);
     }
 
@@ -574,7 +599,7 @@ mod tests {
         let sleep = install_with_sleep(&running);
         let _child = spawn(Command::new(&sleep).arg("30"));
 
-        let found = scan(&[candidate(&sibling)]);
+        let found = scan_processes(&[candidate(&sibling)]);
         assert!(!found.contains_key(&sibling));
     }
 
@@ -588,7 +613,7 @@ mod tests {
         let install = linked.join("1.0.0");
         let child = spawn(Command::new(&sleep).arg("30"));
 
-        let found = scan(&[candidate(&install)]);
+        let found = scan_processes(&[candidate(&install)]);
         assert_eq!(pids(&found, &install), vec![child.0.id()]);
     }
 
@@ -605,7 +630,7 @@ mod tests {
         link_written_at(&link, SystemTime::now() - Duration::from_secs(3600));
         let child = run_script(&link.join("bin/tool.sh"));
 
-        let found = scan(&[candidate(&used), candidate(&other)]);
+        let found = scan_processes(&[candidate(&used), candidate(&other)]);
         assert_eq!(pids(&found, &used), vec![child.0.id()]);
         assert!(!found.contains_key(&other));
     }
@@ -628,7 +653,7 @@ mod tests {
         std::fs::remove_file(&latest).unwrap();
         std::os::unix::fs::symlink("./2.0.0", &latest).unwrap();
 
-        let found = scan(&[candidate(&old)]);
+        let found = scan_processes(&[candidate(&old)]);
         assert_eq!(pids(&found, &old), vec![child.0.id()]);
     }
 
@@ -652,7 +677,7 @@ mod tests {
         std::fs::remove_file(&latest).unwrap();
         std::os::unix::fs::symlink("./2.0.0", &latest).unwrap();
 
-        let found = scan(&[candidate(&old), candidate(&new), candidate(&older)]);
+        let found = scan_processes(&[candidate(&old), candidate(&new), candidate(&older)]);
         assert_eq!(pids(&found, &old), vec![child.0.id()]);
         assert!(!found.contains_key(&new));
         assert!(!found.contains_key(&older));
@@ -680,7 +705,7 @@ mod tests {
         std::fs::remove_file(&latest).unwrap();
         std::os::unix::fs::symlink("./2.0.0", &latest).unwrap();
 
-        let found = scan(&[candidate(&old), candidate(&new)]);
+        let found = scan_processes(&[candidate(&old), candidate(&new)]);
         assert_eq!(pids(&found, &old), vec![child.0.id()]);
         assert!(!found.contains_key(&new));
     }
@@ -705,7 +730,7 @@ mod tests {
         std::os::unix::fs::symlink("./2.0.0", &latest).unwrap();
 
         let (old, new) = (tool.join("1.0.0"), tool.join("2.0.0"));
-        let found = scan(&[candidate(&old), candidate(&new)]);
+        let found = scan_processes(&[candidate(&old), candidate(&new)]);
         assert_eq!(pids(&found, &old), vec![child.0.id()]);
         assert!(!found.contains_key(&new));
     }
@@ -733,6 +758,10 @@ mod windows_tests {
             path: path.to_path_buf(),
             links_dirs: vec![path.parent().unwrap().to_path_buf()],
         }
+    }
+
+    fn scan_processes(candidates: &[Candidate]) -> BTreeMap<PathBuf, Vec<RunningProcess>> {
+        scan(candidates).processes
     }
 
     fn pids(found: &BTreeMap<PathBuf, Vec<RunningProcess>>, install: &Path) -> Vec<u32> {
@@ -787,7 +816,7 @@ mod windows_tests {
         let child = run_copy_of_cmd(&install);
         std::thread::sleep(std::time::Duration::from_millis(500));
 
-        let found = scan(&[candidate(&install), candidate(&idle)]);
+        let found = scan_processes(&[candidate(&install), candidate(&idle)]);
         assert_eq!(pids(&found, &install), vec![child.0.id()]);
         assert!(!found.contains_key(&idle));
     }
@@ -800,7 +829,7 @@ mod windows_tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         let upper = PathBuf::from(install.to_string_lossy().to_uppercase());
-        let found = scan(&[candidate(&upper)]);
+        let found = scan_processes(&[candidate(&upper)]);
         assert_eq!(pids(&found, &upper), vec![child.0.id()]);
     }
 
@@ -813,7 +842,7 @@ mod windows_tests {
         let _child = run_copy_of_cmd(&running);
         std::thread::sleep(std::time::Duration::from_millis(500));
 
-        assert!(!scan(&[candidate(&sibling)]).contains_key(&sibling));
+        assert!(!scan_processes(&[candidate(&sibling)]).contains_key(&sibling));
     }
 
     #[test]

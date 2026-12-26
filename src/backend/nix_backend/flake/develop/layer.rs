@@ -5,13 +5,16 @@
 //! runs on the host with that environment. Nothing here runs the hook.
 use super::super::super::roots::NixRoot;
 use super::super::build::go;
-use super::super::{Request, Settings, SettingsExt, Target, evaluate_with_trees};
-use super::{DevelopOptions, GoApprovals, Session, signed_transport, slots};
+use super::super::evaluations::Reads;
+use super::super::{Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
+use super::{DevelopOptions, GoApprovals, Session, prepared, signed_transport, slots};
 use crate::config::Config;
 use crate::toolset::FlakeEnv;
 use eyre::{Result, WrapErr};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,10 +59,77 @@ impl FlakeLayer {
     }
 }
 
+/// What to prepare a layer for.
+pub struct Prepare {
+    /// Run the shell's hook in the command, which applies every variable.
+    pub hook: bool,
+    pub selection: crate::flake::Selection,
+    /// Leave a record of the shell for `mise activate` and later commands.
+    pub record: bool,
+}
+
+/// A layer from the record of an earlier [prepare_layer].
+pub struct LastLayer {
+    pub layer: FlakeLayer,
+    /// Whether preparing it again would certainly give the same shell.
+    pub exact: bool,
+    /// Whether nothing is known to have changed since.
+    pub unchanged: bool,
+    /// What the user should know about it, each a sentence.
+    pub notices: Vec<String>,
+}
+
+/// The selected shell as it was last prepared, without evaluating it. The
+/// error is why there is none, in words for the user.
+pub fn last_layer(
+    config: &Config,
+    selection: &crate::flake::Selection,
+) -> Result<Result<LastLayer, String>> {
+    let shell = prepared::Shell::find(config, selection)?;
+    let missing = || prepared::not_prepared(&shell);
+    let Some(root) = NixRoot::existing()? else {
+        return Ok(Err(missing()));
+    };
+    let path = shell.record(root.path());
+    let Some(record) = prepared::Prepared::load_for(&path, &shell) else {
+        return Ok(Err(missing()));
+    };
+    let Some(hold) = slots::hold(root.path(), record.slot(), &record.drv) else {
+        return Ok(Err(missing()));
+    };
+    prepared::note_use(&path);
+    let notices = record
+        .changed()
+        .map(|changed| prepared::out_of_date(&shell, changed));
+    let unchanged = record.is_unchanged(&shell);
+    let exact = unchanged && !record.needs_evaluation();
+    let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
+    let env = record.env(shell.position(selection));
+    let notices = notices
+        .into_iter()
+        .chain(prepared::left_out(&attribute, &env.variables))
+        .collect();
+    Ok(Ok(LastLayer {
+        layer: FlakeLayer {
+            env: Arc::new(env),
+            hook: None,
+            functions: String::new(),
+            function_names: Vec::new(),
+            attribute,
+            dir,
+            hold,
+            _root: root,
+        },
+        exact,
+        unchanged,
+        notices,
+    }))
+}
+
 /// Evaluate the selected shell, realize its inputs as `mise nix dev`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
-/// With `hook` and a shell that has one, the command runs the hook, which in
+/// With [Prepare::hook] and a shell that has one, the command runs the hook, which in
 /// paranoid mode needs [super::super::approve_hook], and the layer applies
 /// every variable.
 /// Otherwise the layer is data only, and variables that carry code are left
@@ -67,8 +137,14 @@ impl FlakeLayer {
 pub async fn prepare_layer(
     config: Arc<Config>,
     request: Request,
-    hook: bool,
+    prepare: Prepare,
 ) -> Result<FlakeLayer> {
+    let Prepare {
+        hook,
+        selection: selected,
+        record,
+    } = prepare;
+    let started = std::time::SystemTime::now();
     let build_local = request.downloads;
     let approvals = GoApprovals::default();
     evaluate_with_trees(
@@ -78,6 +154,14 @@ pub async fn prepare_layer(
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
         move |selection, _, project, snapshot, (fetched, cache), go| {
+            let reads = match &selection {
+                Selection::Plain(_, reads) => reads.clone(),
+                // What it read is not known, so it is never taken as unchanged.
+                Selection::Git(_) => Reads {
+                    more: true,
+                    ..Default::default()
+                },
+            };
             let resolved = selection.into_resolved();
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
@@ -113,19 +197,17 @@ pub async fn prepare_layer(
             if !env.dropped.is_empty() {
                 debug!("flake shell variables left out: {}", env.dropped.join(", "));
             }
-            let code = crate::toolset::flake_layer::held_back(&env.variables);
             // Only a hook that runs lets code through. Without a hook, --hook
             // allows nothing.
             let runs_hook = hook && env.hook.is_some();
             if hook && !runs_hook {
                 debug!("flake shell {} has no shellHook", closure.attribute);
             }
-            if !runs_hook && !code.is_empty() {
-                warn!(
-                    "flake shell {} sets variables that run code or affect what mise trusts, applied only with --hook: {}",
-                    closure.attribute,
-                    code.join(", ")
-                );
+            if !runs_hook
+                && let Some(left_out) = prepared::left_out(&closure.attribute, &env.variables)
+                && !crate::flake::already_shown(&left_out)
+            {
+                warn!("{left_out}");
             }
             debug!(
                 "flake shell {} uses inputs in {}",
@@ -133,12 +215,39 @@ pub async fn prepare_layer(
                 hold.inputs().display()
             );
             let dir = project.root.join(&project.flake_dir);
+            if record {
+                let name = selected
+                    .reference
+                    .split_once('#')
+                    .map_or("", |(_, name)| name);
+                let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
+                let source = snapshot.source()?;
+                let source = prepared::Source {
+                    project,
+                    snapshot: source
+                        .entries()
+                        .map(|(path, _)| PathBuf::from(OsStr::from_bytes(path)))
+                        .collect(),
+                    reads,
+                    started,
+                };
+                prepared::Prepared::new(
+                    &shell,
+                    &source,
+                    (&closure.drv_path, &closure.attribute, hold.slot()),
+                    &env.variables,
+                )
+                .save(&shell.record(root.path()), &shell)
+                .wrap_err("recording the flake development shell")?;
+            }
+            let position = prepared::position(&dir, &selected);
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
                     shell: closure.drv_path.clone(),
                     variables: env.variables,
                     trusted: runs_hook,
+                    position,
                 }),
                 hook: env.hook,
                 functions: env.functions,

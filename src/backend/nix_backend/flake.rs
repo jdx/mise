@@ -22,7 +22,10 @@ mod shallow;
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };
-pub use develop::{DevelopOptions, FlakeLayer, GoApprovals, develop, prepare_layer};
+pub use develop::{
+    DevelopOptions, FlakeLayer, GoApprovals, Prepare, develop, last_layer, prepare_layer,
+};
+pub(crate) use develop::{activate, watched_by};
 pub use lock::{LockMode, LockRequest, lock};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
@@ -110,21 +113,22 @@ fn system() -> Result<&'static str> {
 
 // Keep the verified archives alive until a local build has consumed them.
 enum Selection {
-    Plain(ResolvedInstallable),
+    /// With what evaluation read from the source.
+    Plain(ResolvedInstallable, evaluations::Reads),
     Git(ShallowGitResolution),
 }
 
 impl Selection {
     fn resolved(&self) -> &ResolvedInstallable {
         match self {
-            Self::Plain(result) => result,
+            Self::Plain(result, _) => result,
             Self::Git(result) => &result.resolved,
         }
     }
 
     fn into_resolved(self) -> ResolvedInstallable {
         match self {
-            Self::Plain(result) => result,
+            Self::Plain(result, _) => result,
             Self::Git(result) => result.resolved,
         }
     }
@@ -657,13 +661,9 @@ fn ensure_enabled() -> Result<()> {
     Ok(())
 }
 
-/// Find the local flake that `reference` names, in a project the user trusts,
-/// and the output it selects after a `#`.
-fn open_project<'a>(
-    config: &Arc<Config>,
-    reference: &'a str,
-    prompt_trust: bool,
-) -> Result<(project::Project, &'a str)> {
+/// The parts of a local flake reference: its directory, whether `path:` names
+/// it, and the output after a `#`.
+fn parse_reference(reference: &str) -> Result<(&Path, bool, &str)> {
     let (path, output) = reference.split_once('#').unwrap_or((reference, ""));
     let explicit = path.strip_prefix("path:");
     let path = explicit.unwrap_or(path);
@@ -676,16 +676,39 @@ fn open_project<'a>(
     );
     let dir = Path::new(if path.is_empty() { "." } else { path });
     check_local(reference, path, output, explicit.is_some())?;
-    let project = project::Project::discover(dir, explicit.is_some(), |root, flake_dir| {
-        refuse_ignored_flake(dir, root, flake_dir)?;
-        ensure!(
-            config_file::is_project_dir_trusted(config, root)
-                || (prompt_trust && trust_on_prompt(root)?),
-            "untrusted flake project at {}. Review the project, then {}",
-            root.display(),
-            config_file::project_dir_trust_hint(root)
-        );
-        refuse_trust_across_ignored(root)
+    Ok((dir, explicit.is_some(), output))
+}
+
+/// Refuse a flake in a project the user does not trust. `named` is the
+/// directory as the user gave it, `root` and `flake_dir` as found.
+fn authorize(
+    config: &Config,
+    named: &Path,
+    root: &Path,
+    flake_dir: &Path,
+    prompt_trust: bool,
+) -> Result<()> {
+    refuse_ignored_flake(named, root, flake_dir)?;
+    ensure!(
+        config_file::is_project_dir_trusted(config, root)
+            || (prompt_trust && trust_on_prompt(root)?),
+        "untrusted flake project at {}. Review the project, then {}",
+        root.display(),
+        config_file::project_dir_trust_hint(root)
+    );
+    refuse_trust_across_ignored(root)
+}
+
+/// Find the local flake that `reference` names, in a project the user trusts,
+/// and the output it selects after a `#`.
+fn open_project<'a>(
+    config: &Arc<Config>,
+    reference: &'a str,
+    prompt_trust: bool,
+) -> Result<(project::Project, &'a str)> {
+    let (dir, explicit, output) = parse_reference(reference)?;
+    let project = project::Project::discover(dir, explicit, |root, flake_dir| {
+        authorize(config, dir, root, flake_dir, prompt_trust)
     })?;
     Ok((project, output))
 }
@@ -817,7 +840,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                     root.resolve_installable_traced(&inputs, system, selection, Some(&fetched));
                 traced.map_err(|error| explained(error.into()))
             };
-            let resolved = if build_import.is_empty() {
+            let (resolved, reads) = if build_import.is_empty() {
                 evaluations::resolve(
                     &project.root,
                     &root,
@@ -827,9 +850,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                 )?
             } else {
                 // The approvals are for this run only.
-                evaluate()?.into_resolved()
+                let traced = evaluate()?;
+                let reads = evaluations::Reads::new(traced.reads());
+                (traced.into_resolved(), reads)
             };
-            Selection::Plain(resolved)
+            Selection::Plain(resolved, reads)
         };
         let ignored = &resolved.resolved().ignored_nix_config;
         if !ignored.is_empty() {

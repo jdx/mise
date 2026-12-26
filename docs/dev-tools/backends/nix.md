@@ -14,8 +14,9 @@ This covers two workflows:
 - Install command-line tools from nixpkgs with `nix:<attr>` in `[tools]`. mise
   downloads prebuilt packages from `cache.nixos.org`, verifies their signatures
   and NAR hashes, and relocates them into a private user store.
-- Use a local project's [Nix flake](#flakes), either layered into `mise exec`,
-  `mise run`, and `mise env` with `--flake`, or directly through `mise nix`.
+- Use a local project's [Nix flake](#flakes): load its development shell when you
+  enter the project with [`[flake]`](#project-flake), layer it into one command
+  with `--flake`, or work with it directly through `mise nix`.
 
 To manage packages inside an existing Nix installation's user profile or export
 a NixOS module, use the [`nix` package manager](/bootstrap/packages/nix.html) of
@@ -154,8 +155,10 @@ mise can evaluate, build, run, and open development shells from a `flake.nix`
 in a local directory. For a remote flake on GitHub or another host, clone the
 repository first.
 
-You can use a flake in two ways:
+You can use a flake in three ways:
 
+- Set [`[flake]`](#project-flake) in `mise.toml` to make the flake's development
+  shell part of the project's mise environment.
 - Pass `--flake` to `mise exec`, `mise run`, or `mise env` to layer the flake's
   development shell on top of your project's `mise.toml` tools, environment,
   and tasks.
@@ -228,7 +231,90 @@ these limits in mind when locking with mise:
   GitLab input can be locked, while `mise nix build` evaluates GitHub inputs
   and NixOS release archives).
 
-### Combine a flake dev shell with mise {#flake-layer}
+### Use a flake dev shell in a project {#project-flake}
+
+Name the flake's development shell in the project's `mise.toml`:
+
+```toml
+[settings]
+experimental = true
+
+[flake]
+shell = "default"
+```
+
+Then trust the project, and prepare the shell once:
+
+```sh
+mise trust
+mise install
+```
+
+From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
+the project and unloads it when you leave, and `mise exec`, `mise run`, and
+`mise env` use it without a flag. A `flake.nix` without `[flake]` changes
+nothing.
+
+| `shell`      | Development shell                                     |
+| ------------ | ----------------------------------------------------- |
+| `"default"`  | The default shell of the flake next to `mise.toml`    |
+| `"ci"`       | The shell named `ci` of that flake                    |
+| `"./nix"`    | The default shell of the flake in `./nix`             |
+| `"./nix#ci"` | The shell named `ci` of the flake in `./nix`          |
+| `false`      | None, also if a parent directory's config selects one |
+
+**Precedence.** The project's `[tools]`, every `[env]`, and a task's own
+variables win over the shell. The shell wins over tools from outside the
+project, such as those in your global config, and over what your terminal
+already had. So a project can take most of its tools from the flake and
+override one in `mise.toml`.
+
+**Only `mise install`, `mise exec`, `mise run`, `mise env`, and `mise shell`
+evaluate, download, or build.** A prompt never does: it applies the shell as
+last prepared. If there is none, or the flake changed since, mise says so once
+and tells you to run `mise install`. Until then you keep the last working shell,
+or an environment without it. A flake that does not evaluate and a missing
+network therefore leave your terminal as it was. Commands that may not install
+missing tools, because [`auto_install`](/configuration/settings.html#auto_install)
+is off or because they run through a shim, behave like the prompt.
+
+**Code never runs on entry.** mise does nothing with the flake before you trust
+the project. The flake's `shellHook` does not run, and variables and functions
+that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
+left out and listed in a warning. To run the hook, ask for it for one command
+with [`mise exec --flake --hook`](#flake-layer).
+
+`MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
+It takes the same reference as `--flake` and, like it, goes
+[on top](#flake-layer) of the mise environment. `MISE_FLAKE=false` turns
+`[flake]` off. [`mise shell`](/cli/shell.html) sets it for you:
+
+```sh
+mise shell --flake          # the nearest flake's default shell
+mise shell --flake=./nix#ci
+mise shell --no-flake
+mise shell --unset --flake  # back to what the project selects
+```
+
+`--flake` and `--no-flake` on a command win over `MISE_FLAKE`, which wins over
+`[flake]`.
+
+- `[flake]` belongs in a project's config. mise ignores it in global and system
+  configs.
+- A prepared shell keeps its inputs on disk until its flake is gone or nothing
+  used it for 30 days. If you prepare more shells than mise has room for, the
+  ones that were prepared earlier can need another `mise install`.
+- Some flakes read or list a whole directory, such as `src = ./.`, or read their
+  own Git revision. Commands check those again on every run, and the prompt can
+  miss changes there. It also does not notice files you add to or remove from
+  the Git index.
+- A task with `sources` does not run again just because the shell changed, as
+  with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
+  `sources` if its outputs depend on the shell.
+- Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
+  the shell, with a warning.
+
+### Add a flake dev shell to one command {#flake-layer}
 
 <span id="add-the-development-shell-to-your-commands"></span>
 
@@ -253,8 +339,9 @@ The `=` is required; a space-separated flake reference after `--flake` is
 rejected so it is not confused with the command to run. Pass `--no-flake` to
 explicitly run without a flake development shell.
 
-Where both the flake and `mise.toml` provide a variable or executable, the
-flake wins. Passive shell activation (`mise activate`) never loads a flake.
+Where both the flake and `mise.toml` provide a variable or executable, a flake
+selected this way wins. One that [`[flake]`](#project-flake) selects is below the
+project's own tools and variables instead.
 
 By default, mise runs `stdenv` setup in the sandbox and skips the flake's
 `shellHook` (and drops shell-code variables such as `BASH_ENV` and mise trust

@@ -24,6 +24,10 @@ use crate::file::strip_shims_from_path_in;
 use crate::{dirs, duration, env, hash};
 use mise_settings::Settings;
 
+mod includes;
+
+pub use includes::{load_includes, refuse_includes_for_oci};
+
 /// Global tracker for files accessed during tera template rendering.
 /// Functions like `read_file`, `hash_file`, `file_size`, and `last_modified`
 /// push paths here so that hook-env can watch them for changes.
@@ -278,7 +282,13 @@ impl TeraEngine {
                 .render_str(input, context, false)
                 .map_err(|err| hide_env_names(err, context)),
             Self::V1(tera) => {
-                let context = tera1_context(input, context)?;
+                // the included files, which use variables of their own
+                let included = tera
+                    .templates
+                    .values()
+                    .map(|template| format!(" {:?}", template.ast))
+                    .collect::<String>();
+                let context = tera1_context(&format!("{input}{included}"), context)?;
                 // keep the cause (such as a function's own error) as the
                 // source, which the message alone leaves out
                 tera.render_str(input, &context)
@@ -1877,12 +1887,14 @@ pub fn get_tera(dir: Option<&Path>) -> TeraEngine {
     }
 }
 
+/// Why a template of [`get_tera_for_oci`] cannot read files.
+const OCI_FILE_MESSAGE: &str = "host file access is disabled for OCI dotfile templates";
+
 /// Returns the normal mise renderer without access to the host environment or
 /// command execution. OCI dotfile templates use this to avoid persisting
 /// ambient credentials in publishable image layers.
 pub fn get_tera_for_oci(dir: Option<&Path>) -> TeraEngine {
     const ENV_MESSAGE: &str = "environment access is disabled for OCI dotfile templates";
-    const FILE_MESSAGE: &str = "host file access is disabled for OCI dotfile templates";
     if use_tera_v1() {
         let mut tera = get_tera_v1(dir);
         tera.register_function("get_env", move |_: &HashMap<String, JsonValue>| {
@@ -1892,11 +1904,11 @@ pub fn get_tera_for_oci(dir: Option<&Path>) -> TeraEngine {
             Err(tera1_err(ENV_MESSAGE))
         });
         tera.register_function("read_file", move |_: &HashMap<String, JsonValue>| {
-            Err(tera1_err(FILE_MESSAGE))
+            Err(tera1_err(OCI_FILE_MESSAGE))
         });
         for (name, _) in STRUCTURED_FORMATS {
             tera.register_function(name, move |_: &HashMap<String, JsonValue>| {
-                Err(tera1_err(FILE_MESSAGE))
+                Err(tera1_err(OCI_FILE_MESSAGE))
             });
         }
         TeraEngine::V1(Box::new(tera))
@@ -1911,11 +1923,11 @@ pub fn get_tera_for_oci(dir: Option<&Path>) -> TeraEngine {
         });
         tera.register_function(
             "read_file",
-            move |_: Kwargs, _: &State| -> TeraResult<Value> { Err(tera_err(FILE_MESSAGE)) },
+            move |_: Kwargs, _: &State| -> TeraResult<Value> { Err(tera_err(OCI_FILE_MESSAGE)) },
         );
         for (name, _) in STRUCTURED_FORMATS {
             tera.register_function(name, move |_: Kwargs, _: &State| -> TeraResult<Value> {
-                Err(tera_err(FILE_MESSAGE))
+                Err(tera_err(OCI_FILE_MESSAGE))
             });
         }
         TeraEngine::V2(Box::new(tera))

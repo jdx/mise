@@ -122,6 +122,11 @@ and `x64` or `arm64`. mise also accepts `darwin`, `amd64`, `x86_64` and
 `aarch64`, so `darwin-aarch64` means `macos-arm64`. On a platform with no URL,
 the install fails with an error that lists the platforms that have one.
 
+The platform is this machine's unless the [`os`](/configuration/settings.html#os)
+or [`arch`](/configuration/settings.html#arch) setting names another. With
+`MISE_ARCH=x64` on an arm64 Mac, mise uses the `macos-x64` options, and `arch()`
+in a URL is `x64`.
+
 Other download options can be set per platform the same way: `checksum`,
 `checksum_url`, `size`, `headers`, `headers_forward`, `format`,
 `strip_components`, `bin_path`, `bin`, `rename_exe`, `filter_bins` and

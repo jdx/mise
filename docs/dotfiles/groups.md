@@ -36,17 +36,17 @@ group with the same name, its table replaces the whole group.
 
 ### Group keys {#group-keys}
 
-| Key          | Default        | Meaning                                                                                                                                                                           |
-| ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `root`       | the group name | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                          |
-| `target`     | `~`            | The directory the tree deploys into. A template; see [Target templates](#group-target-templates).                                                                                 |
-| `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
-| `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
-| `dot_prefix` | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                |
-| `manifest`   |                | `"git"` deploys only files in Git's index, as described in [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                  |
-| `relative`   |                | Link by relative paths, as described in [Relative symlinks](/dotfiles/managed.html#relative).                                                                                     |
-| `depends`    |                | Groups (by name) and whole-file entries (by target path) mise writes before this group and its entries, as described in [Wait for other entries](/dotfiles/managed.html#depends). |
-| `entries`    |                | Whole-file entries for parts of the tree; see [Group entries](#group-entries). Requires `symlink-each` or `copy`.                                                                 |
+| Key          | Default        | Meaning                                                                                                                                                                                                                    |
+| ------------ | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `root`       | the group name | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                                                                   |
+| `target`     | `~`            | The directory the tree deploys into. A template; see [Target templates](#group-target-templates).                                                                                                                          |
+| `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file and [recreates symlinks](/dotfiles/managed.html#modes), and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`. |
+| `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                                                               |
+| `dot_prefix` | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                                                         |
+| `manifest`   |                | `"git"` deploys only files in Git's index, as described in [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                                                           |
+| `relative`   |                | Link by relative paths, as described in [Relative symlinks](/dotfiles/managed.html#relative).                                                                                                                              |
+| `depends`    |                | Groups (by name) and whole-file entries (by target path) mise writes before this group and its entries, as described in [Wait for other entries](/dotfiles/managed.html#depends).                                          |
+| `entries`    |                | Whole-file entries for parts of the tree; see [Group entries](#group-entries). Requires `symlink-each` or `copy`.                                                                                                          |
 
 A group with `mode = "symlink"` and an `entries` table is invalid: mise warns
 and ignores the whole group. With `symlink`, mise also ignores `dot_prefix`
@@ -245,6 +245,39 @@ exclude = ["README.md"]
 A group without a table exists only while a list selects it, while a declared
 group also applies when no list is set. mise warns when the list names
 something that is neither declared nor a directory.
+
+## Apply part of a group {#apply-part-of-a-group}
+
+`mise dot apply`, `diff`, and `status` take a file or directory that a group
+deploys, and act only on what lies there:
+
+```sh
+mise dot diff ~/.config/app/a.conf   # one file of the group
+mise dot apply ~/.config/app         # one directory; the rest of the group is left as it is
+```
+
+This works for `symlink-each` and `copy` groups, and for `[dotfiles]` entries
+that deploy a directory with those modes. A directory also covers the
+[group entries](#group-entries), other entries, and
+[edits](/dotfiles/edits.html) whose targets lie inside it. A path that is
+itself the target of an entry selects that entry only. A relative path starts
+from the current directory.
+
+Everything mise knows about the rest of the group stays recorded, so a later
+`mise dot apply --prune` or `mise dot unapply --group` still finds it. A
+`symlink` group is a single link, so it has no parts to apply. Where one link
+stands in for a whole directory of a `symlink-each` group, as
+[Stow](#coming-from-gnu-stow) leaves it, applying a file inside replaces that
+link with a real directory and deploys everything your config has for that
+directory. A directory link that leads anywhere else is a conflict, and
+`--force` replaces it the same way.
+
+A path that the group excludes or does not hold is an error, also when another
+argument matches, and then nothing is applied. So is a path inside an entry
+whose source does not exist yet, such as one that another entry creates: apply
+both entries, or the whole config, first.
+
+`unapply` takes only the targets of entries, or a whole group with `--group`.
 
 ## Deselect and remove groups {#deselecting-and-removing-groups}
 

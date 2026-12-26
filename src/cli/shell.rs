@@ -3,8 +3,10 @@ use console::style;
 use indoc::formatdoc;
 
 use crate::args::ToolArg;
+use crate::cli::flake_args::FlakeArgs;
 use crate::config::Config;
 use crate::env;
+use crate::flake::FLAKE_ENV;
 use crate::shell::{EXAMPLE_SHELL, require_shell};
 use crate::toolset::{
     InstallOptions, ToolSource, ToolsetBuilder, tool_env_var_name, tool_from_env_var_name,
@@ -35,11 +37,15 @@ v20.19.5"###,
     example(
         r###"mise shell --unset --all"###,
         help = "Drop every version set with `mise shell` or `MISE_<TOOL>_VERSION`"
+    ),
+    example(
+        r###"mise shell --flake=./nix#ci"###,
+        help = "Use the ci development shell of the flake in ./nix"
     )
 )]
 pub(crate) struct Shell {
     /// Tools to set, such as node@20
-    #[usage(value_name = "TOOL@VERSION", required_unless = "all")]
+    #[usage(value_name = "TOOL@VERSION", required_unless = ["all", "flake", "no_flake"])]
     tool: Vec<ToolArg>,
 
     /// Number of jobs to run in parallel (default: the `jobs` setting)
@@ -61,6 +67,27 @@ pub(crate) struct Shell {
     /// Implies `--jobs=1`.
     #[usage(long, overrides = "jobs")]
     raw: bool,
+
+    /// [experimental] Put a local flake's development shell on top of this shell
+    ///
+    /// FLAKE is a local directory with an optional #name, as for `mise x
+    /// --flake`. Without a value, the nearest flake's default shell. This
+    /// builds what the shell needs, then sets MISE_FLAKE, so that the shell
+    /// stays when you change directories. The flake's shell hook does not run.
+    /// With --unset, go back to what the project selects.
+    #[usage(
+        long,
+        value_name = "FLAKE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing = ".",
+        verbatim_doc_comment
+    )]
+    flake: Option<String>,
+
+    /// Leave out the flake development shell that a project's `[flake]` selects
+    #[usage(long, conflicts = "flake")]
+    no_flake: bool,
 }
 
 impl Shell {
@@ -80,6 +107,9 @@ impl Shell {
         }
 
         if self.unset {
+            if self.flake.is_some() || self.no_flake {
+                miseprint!("{}", shell.unset_env(FLAKE_ENV))?;
+            }
             if self.all {
                 // Match on the name alone: `tool_env_vars()` also drops variables whose
                 // value is not valid UTF-8, which would leave them set.
@@ -99,6 +129,12 @@ impl Shell {
             return Ok(());
         }
 
+        let flake = FlakeArgs {
+            flake: self.flake.clone(),
+            ..Default::default()
+        };
+        flake.check_next_word()?;
+
         for ta in &self.tool {
             if ta.tvr.is_none() {
                 bail!(
@@ -108,26 +144,34 @@ impl Shell {
             }
         }
 
-        let mut ts = ToolsetBuilder::new()
-            .with_args(&self.tool)
-            .build(&config)
-            .await?;
-        let opts = InstallOptions {
-            force: false,
-            jobs: self.jobs,
-            raw: self.raw,
-            ..Default::default()
-        };
-        let (_, missing) = ts.install_missing_versions(&mut config, &opts).await?;
-        ts.notify_missing_versions(missing);
+        if !self.tool.is_empty() {
+            let mut ts = ToolsetBuilder::new()
+                .with_args(&self.tool)
+                .build(&config)
+                .await?;
+            let opts = InstallOptions {
+                force: false,
+                jobs: self.jobs,
+                raw: self.raw,
+                ..Default::default()
+            };
+            let (_, missing) = ts.install_missing_versions(&mut config, &opts).await?;
+            ts.notify_missing_versions(missing);
 
-        for (p, tv) in ts.list_current_installed_versions(&config) {
-            let source = &ts.versions.get(p.ba().as_ref()).unwrap().source;
-            if matches!(source, ToolSource::Argument) {
-                let k = tool_env_var_name(p.id());
-                let op = shell.set_env(&k, &tv.version);
-                miseprint!("{op}")?;
+            for (p, tv) in ts.list_current_installed_versions(&config) {
+                let source = &ts.versions.get(p.ba().as_ref()).unwrap().source;
+                if matches!(source, ToolSource::Argument) {
+                    let k = tool_env_var_name(p.id());
+                    let op = shell.set_env(&k, &tv.version);
+                    miseprint!("{op}")?;
+                }
             }
+        }
+        if self.no_flake {
+            miseprint!("{}", shell.set_env(FLAKE_ENV, "false"))?;
+        } else if self.flake.is_some() {
+            let reference = Box::pin(flake.prepare_for_shell(&config)).await?;
+            miseprint!("{}", shell.set_env(FLAKE_ENV, &reference))?;
         }
 
         Ok(())

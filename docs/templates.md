@@ -482,9 +482,10 @@ environment, working directory, and shell. `service` is required and `region`
 defaults to `us-east-1`. String arguments use quotes; pass an expression in
 braces, such as `region={vars.region}`.
 
-Define a component in the same template string that calls it; mise has no
-shared component library. A component defined in `[vars]` is rendered when the
-config loads, not when the task runs (see
+Define a component in the same template string that calls it. Only
+[dotfile templates](/dotfiles/managed.html#template-includes) can share
+components, by including the file that defines them. A component defined in
+`[vars]` is rendered when the config loads, not when the task runs (see
 [when vars are resolved](/configuration/vars.html#when-vars-are-resolved)). To
 share a whole task, use a [task template](/tasks/templates.html); to share shell
 logic across scripts, source a shell file. Components need the default Tera v2
