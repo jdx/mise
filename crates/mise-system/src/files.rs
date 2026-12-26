@@ -21,7 +21,7 @@
 //! applied by an explicit command, never implicitly.
 
 use crate::host::ConfigFileView;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -211,6 +211,8 @@ pub struct ExplicitFields {
     pub enabled: bool,
     pub exclude: bool,
     pub include: bool,
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 impl FilePolicy {
@@ -468,7 +470,57 @@ pub(crate) fn path_vars(cf: &dyn ConfigFileView, path: &Path) -> PathVars {
 struct TemplateError {
     group: Option<String>,
     message: String,
+    path: Option<UnrenderedPath>,
 }
+
+/// Why a path template did not render, with what it takes to try again.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+struct UnrenderedPath {
+    message: String,
+    what: &'static str,
+    template: String,
+    origin: ResourceOrigin,
+    vars: PathVars,
+}
+
+impl UnrenderedPath {
+    /// Whether it failed because of a var that the dry run `config` is for left
+    /// out: with a value for each of those it renders, or fails on something else.
+    fn for_unresolved_var(&self, config: &Config) -> bool {
+        let unresolved = config.bootstrap_dry_run_unresolved_vars(&self.origin.config);
+        if unresolved.is_empty() {
+            return false;
+        }
+        let mut vars = unresolved
+            .iter()
+            .map(|name| (name.clone(), tera::Value::from("unresolved")))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(known) = self.vars.as_ref().and_then(|vars| vars.as_map()) {
+            vars.extend(
+                known
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone())),
+            );
+        }
+        let vars = Some(tera::Value::from_serializable(&vars));
+        let retried = if self.what == SOURCE {
+            render_source_template(&self.template, &self.origin, &vars)
+        } else {
+            render_target(self.what, &self.template, &self.origin, &vars)
+        };
+        // tera lists the fields there are, which the added values change
+        static AVAILABLE: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r" Available fields: .*").unwrap());
+        let cause = |message: &str| AVAILABLE.replace_all(message, "").into_owned();
+        retried.map_or_else(
+            |err| cause(&err.to_string()) != cause(&self.message),
+            |_| true,
+        )
+    }
+}
+
+const SOURCE: &str = "source";
 
 thread_local! {
     static TEMPLATE_ERRORS: std::cell::RefCell<Vec<TemplateError>> =
@@ -491,7 +543,12 @@ pub(crate) fn unknown_until_in_effect(target: &str) -> bool {
 
 /// Note that a path template of a `[dotfiles]` declaration, or of a group entry,
 /// did not render, so the commands that deploy it fail.
-fn record_entry_template_error(group: Option<&str>, target: &str, config: &Path, err: &str) {
+fn record_entry_template_error(
+    group: Option<&str>,
+    target: &str,
+    config: &Path,
+    err: &eyre::Report,
+) {
     let section = match group {
         Some(group) => format!("[dotfile_groups.{group}.entries]"),
         None => "[dotfiles]".to_string(),
@@ -499,6 +556,7 @@ fn record_entry_template_error(group: Option<&str>, target: &str, config: &Path,
     record_template_error(
         group,
         format!("{section}.\"{target}\" in {}: {err}", config.display_user()),
+        err,
     );
 }
 
@@ -585,7 +643,7 @@ pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<Fi
 /// Note a `source` or `target` template that did not render. The entry is
 /// skipped, which would let an inherited one deploy in its place, so
 /// [`check_template_errors`] fails the commands that act on dotfiles.
-pub(crate) fn record_template_error(group: Option<&str>, message: String) {
+pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &eyre::Report) {
     TEMPLATE_ERRORS.with_borrow_mut(|errors| {
         if !errors
             .iter()
@@ -594,9 +652,38 @@ pub(crate) fn record_template_error(group: Option<&str>, message: String) {
             errors.push(TemplateError {
                 group: group.map(str::to_string),
                 message,
+                path: err.downcast_ref::<UnrenderedPath>().cloned(),
             });
         }
     });
+}
+
+thread_local! {
+    static SKIP_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when [`check_template_errors`] let an entry be skipped for that.
+    static SKIPPED_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read` on the configuration a dry run simulates, which leaves out the
+/// vars that need a command. An entry whose path reads one is skipped with a
+/// warning, where it would otherwise fail the preview of all the others. Not
+/// for pruning (see [`skips_unresolved`]).
+pub fn skipping_unresolved<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let outer = SKIP_UNRESOLVED.replace(true);
+    let result = read();
+    SKIP_UNRESOLVED.set(outer);
+    result
+}
+
+/// Whether [`skipping_unresolved`] skips an entry of `config`. Pruning would
+/// take the file of that entry for an orphan.
+pub fn skips_unresolved(config: &Config) -> Result<bool> {
+    SKIPPED_UNRESOLVED.set(false);
+    skipping_unresolved(|| {
+        files_from_config(config)?;
+        crate::edits::edits_from_config(config)
+    })?;
+    Ok(SKIPPED_UNRESOLVED.get())
 }
 
 /// Fail on the path templates that did not render since
@@ -611,6 +698,17 @@ pub(crate) fn check_template_errors(config: &Config) -> Result<()> {
         .into_iter()
         .filter(|error| {
             crate::dotfile_groups::group_selected(error.group.as_deref(), selection.as_deref())
+        })
+        .filter(|error| {
+            let skip = SKIP_UNRESOLVED.get()
+                && error
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.for_unresolved_var(config));
+            if skip {
+                SKIPPED_UNRESOLVED.set(true);
+            }
+            !skip
         })
         .map(|error| error.message)
         .collect_vec();
@@ -639,16 +737,39 @@ pub(crate) fn render_source(
             "source {source:?} is a template, which `mise oci build` renders only with --include-global"
         );
     }
-    let rendered = render_path_template("source", source, origin, vars).and_then(|rendered| {
-        if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
-            bail!("source {source:?} is not a usable path (rendered {rendered:?})");
-        }
-        Ok(rendered)
-    });
-    match rendered {
+    match render_source_template(source, origin, vars) {
         Err(_) if KEEP_FAILED_SOURCES.get() => Ok(unrendered_source(source)),
-        rendered => rendered,
+        rendered => rendered.map_err(|err| unrendered(SOURCE, source, origin, vars, &err)),
     }
+}
+
+fn render_source_template(
+    source: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+) -> Result<String> {
+    let rendered = render_path_template(SOURCE, source, origin, vars)?;
+    if rendered.trim().is_empty() || rendered.chars().any(char::is_control) {
+        bail!("source {source:?} is not a usable path (rendered {rendered:?})");
+    }
+    Ok(rendered)
+}
+
+fn unrendered(
+    what: &'static str,
+    template: &str,
+    origin: &ResourceOrigin,
+    vars: &PathVars,
+    err: &eyre::Report,
+) -> eyre::Report {
+    UnrenderedPath {
+        message: err.to_string(),
+        what,
+        template: template.to_string(),
+        origin: origin.clone(),
+        vars: vars.clone(),
+    }
+    .into()
 }
 
 /// Render a path template named `what` in messages.
@@ -680,7 +801,9 @@ fn render_path_template(
 /// without `exec()` so a preview cannot run commands, then check the result is
 /// a destination.
 fn render_variant_target(target: &str, origin: &ResourceOrigin, vars: &PathVars) -> Result<String> {
-    render_target("variant target", target, origin, vars)
+    const WHAT: &str = "variant target";
+    render_target(WHAT, target, origin, vars)
+        .map_err(|err| unrendered(WHAT, target, origin, vars, &err))
 }
 
 /// Render a `[dotfile_groups]` table's `target` the way a variant's target
@@ -693,7 +816,9 @@ pub(crate) fn render_group_target(
     if !mise_util::tera::contains_template_syntax(target) {
         return Ok(target.to_string());
     }
-    render_target("target", target, origin, vars)
+    const WHAT: &str = "target";
+    render_target(WHAT, target, origin, vars)
+        .map_err(|err| unrendered(WHAT, target, origin, vars, &err))
 }
 
 /// Render a destination template named `what` in messages, and check the
@@ -818,6 +943,9 @@ pub(crate) struct FileTomlTable {
     /// writes them before it renders or reads this entry
     #[serde(default)]
     pub(crate) depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs `[tools]`
+    #[serde(default)]
+    pub(crate) requires_tools: Option<bool>,
 }
 
 impl FileRequest {
@@ -869,6 +997,9 @@ impl FileRequest {
         if explicit.include {
             self.include = later.include;
         }
+        if explicit.requires_tools {
+            self.requires_tools = later.requires_tools;
+        }
         // the later file is the effective declaration
         self.origin = later.origin;
         let mine = self.policy.explicit;
@@ -881,6 +1012,7 @@ impl FileRequest {
             enabled: mine.enabled || explicit.enabled,
             exclude: mine.exclude || explicit.exclude,
             include: mine.include || explicit.include,
+            requires_tools: mine.requires_tools || explicit.requires_tools,
         };
     }
 }
@@ -944,6 +1076,9 @@ pub struct FileRequest {
     /// entry waits for: a dependency is written before this entry is
     /// rendered or read, so the entry can use files the dependency creates
     pub depends: Vec<String>,
+    /// `mise bootstrap` applies the entry after it installs `[tools]`, with
+    /// every entry that depends on it (see [`split_by_tools`])
+    pub requires_tools: bool,
     /// directory-walking modes only: the paths beneath `target` a command was
     /// narrowed to (see [`crate::target_filter`]). Empty means the whole tree;
     /// configuration never sets it
@@ -1457,6 +1592,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                             | "main_checkout"
                             | "group"
                             | "depends"
+                            | "requires_tools"
                     ) {
                         bail!(
                             "unknown dotfile key {key:?} for {target} in {}",
@@ -1487,6 +1623,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                     main_checkout,
                     group,
                     depends,
+                    requires_tools,
                     merge,
                     ..
                 } = *table;
@@ -1497,6 +1634,11 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 }
                 if depends.is_some() && matches!(mode.as_deref(), Some("track" | TRACK_LOCAL)) {
                     bail!("dotfile {target}: mode = \"track\" takes no depends");
+                }
+                if requires_tools == Some(true)
+                    && matches!(mode.as_deref(), Some("track" | TRACK_LOCAL))
+                {
+                    bail!("dotfile {target}: mode = \"track\" takes no requires_tools");
                 }
                 if group.is_some() {
                     bail!("dotfile {target}: {GROUP_KEY_IN_DOTFILES}");
@@ -2015,7 +2157,8 @@ fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileToml
                     || table.contains_key("main_checkout")
                     || table.contains_key("dot_prefix")
                     || table.contains_key("group")
-                    || table.contains_key("depends"))
+                    || table.contains_key("depends")
+                    || table.contains_key("requires_tools"))
                     && !table.contains_key("block")
                     && !table.contains_key("line")
                     && !table.contains_key("template")
@@ -2154,10 +2297,12 @@ fn merge_file_entry(
         main_checkout,
         group,
         depends,
+        requires_tools,
         merge,
     ) = match entry {
         FileTomlEntry::Source(source) => (
             Some(source),
+            None,
             None,
             None,
             None,
@@ -2199,6 +2344,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                requires_tools,
                 merge,
             } = *table;
             (
@@ -2221,6 +2367,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                requires_tools,
                 merge,
             )
         }
@@ -2293,7 +2440,9 @@ fn merge_file_entry(
         enabled: enabled.is_some(),
         exclude: exclude.is_some(),
         include: include.is_some(),
+        requires_tools: requires_tools.is_some(),
     };
+    let requires_tools = requires_tools.unwrap_or(false);
     let enabled = enabled.unwrap_or(true);
     let variants = variants.unwrap_or_default();
     let implied_variant_source = match validate_file_variants(
@@ -2352,11 +2501,12 @@ fn merge_file_entry(
             || dot_prefix
             || group.is_some()
             || !depends.is_empty()
+            || requires_tools
         {
             record_invalid(
                 &target_raw,
                 &origin.config,
-                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, main_checkout, dot_prefix, group, or depends",
+                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, main_checkout, dot_prefix, group, depends, or requires_tools",
                 local,
             );
             return;
@@ -2436,6 +2586,7 @@ fn merge_file_entry(
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
         };
         // a later file of the same directory (`config.local.toml` after
@@ -2483,7 +2634,7 @@ fn merge_file_entry(
                             group.as_deref(),
                             &target_raw,
                             &origin.config,
-                            &err.to_string(),
+                            &err,
                         );
                     }
                     record_invalid(&target_raw, &origin.config, err.to_string(), local);
@@ -2587,6 +2738,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
                 only: vec![],
             },
         );
@@ -2748,6 +2900,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
                 only: vec![],
             },
         );
@@ -2784,6 +2937,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
                 only: vec![],
             },
         );
@@ -2813,6 +2967,7 @@ fn merge_file_entry(
                 relative: false,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
                 only: vec![],
             },
         );
@@ -2834,12 +2989,7 @@ fn merge_file_entry(
                         return;
                     }
                     Err(err) => {
-                        record_entry_template_error(
-                            None,
-                            &target_raw,
-                            &origin.config,
-                            &err.to_string(),
-                        );
+                        record_entry_template_error(None, &target_raw, &origin.config, &err);
                         record_invalid(&target_raw, &origin.config, err.to_string(), local);
                         return;
                     }
@@ -2887,6 +3037,7 @@ fn merge_file_entry(
         relative: relative_symlinks(mode, relative),
         group,
         depends,
+        requires_tools,
         only: vec![],
     }) {
         // after expansion, so each match maps on its own
@@ -3109,6 +3260,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
         relative,
         group,
         depends,
+        requires_tools,
         ..
     } = req;
     if !is_glob_pattern(&source) {
@@ -3133,6 +3285,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             relative,
             group,
             depends,
+            requires_tools,
             only: vec![],
         }];
     }
@@ -3195,6 +3348,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             dot_prefix,
             relative,
             depends,
+            requires_tools,
             only: vec![],
             group,
         }];
@@ -3241,6 +3395,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
                 relative,
                 group: group.clone(),
                 depends: depends.clone(),
+                requires_tools,
                 only: vec![],
             })
         })
@@ -4013,19 +4168,19 @@ fn computed_content(config: &Config, req: &FileRequest, secrets: &SecretValues) 
 /// and errors go straight to the terminal.
 fn read_fnox_file(req: &FileRequest) -> Result<String> {
     let context = || format!("[dotfiles].\"{}\"", req.target_raw);
-    let Some(fnox) = file::which_spawnable("fnox") else {
+    let Some(mut fnox) = crate::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox {FNOX_FILES_MIN_VERSION} or newer on PATH; install it with `mise use -g fnox`",
             context()
         );
     };
-    let output = Command::new(&fnox)
+    let output = fnox
         .args(["get", "--file"])
         .arg(&req.target)
         .stdin(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .output()
-        .wrap_err_with(|| format!("{}: failed to run {}", context(), fnox.display_user()))?;
+        .wrap_err_with(|| format!("{}: failed to run fnox", context()))?;
     if !output.status.success() {
         bail!(
             "{}: `fnox get --file {}` exited with {}; its error output is above. mode = \"fnox\" needs fnox {FNOX_FILES_MIN_VERSION} or newer, and the file stored with `fnox set --file {}`",
@@ -6159,24 +6314,30 @@ pub fn apply(
     secrets: &SecretValues,
     written: &mut Vec<PathBuf>,
 ) -> Result<bool> {
-    apply_layers(config, requests, opts, secrets, written, |_| true)
+    apply_layers(config, requests, &[], opts, secrets, written, |_| true)
 }
 
 /// [`apply`], showing each planned layer to `before`, which returns whether
 /// to execute it: `false` skips a layer that has nothing to do, and refuses
 /// one that does, which stops the apply. A config without `depends` is one
-/// layer.
+/// layer. `earlier` are the entries a previous step of the same run applied:
+/// a dry run did not write them, so a source they create is not missing.
 pub fn apply_layers(
     config: &Config,
     requests: &[FileRequest],
+    earlier: &[FileRequest],
     opts: &ApplyOpts,
     secrets: &SecretValues,
     written: &mut Vec<PathBuf>,
     mut before: impl FnMut(&ApplyPlan<'_>) -> bool,
 ) -> Result<bool> {
+    // what earlier rounds create, for a dry run that has not written it
+    let mut pending: Vec<(PathBuf, bool)> = vec![];
+    add_created(&mut pending, earlier);
     let layers = dependency_layers(config, requests)?;
     if layers.len() <= 1 {
-        let plan = plan_apply(config, requests, opts, secrets)?;
+        let active = files_from_config(config)?;
+        let plan = plan_apply_after(config, requests, &active, opts, secrets, &pending)?;
         return if before(&plan) {
             execute_apply(config, plan, opts, written)
         } else {
@@ -6192,8 +6353,6 @@ pub fn apply_layers(
         track_walking_targets(config, requests)?;
     }
     let mut worked = false;
-    // what earlier rounds create, for a dry run that has not written it
-    let mut pending: Vec<(PathBuf, bool)> = vec![];
     // a layer is planned only after the ones it depends on are written, so a
     // template or fnox entry reads the files its dependencies created
     for (i, layer) in layers.iter().enumerate() {
@@ -6236,10 +6395,45 @@ pub fn apply_layers(
                 return Err(err);
             }
         }
-        let created = created_paths(&layer_requests, &pending);
-        pending.extend(created);
+        add_created(&mut pending, &layer_requests);
     }
     Ok(true)
+}
+
+/// Adds the targets `requests` create to `pending`, each with whether it is a
+/// directory with files beneath it.
+fn add_created(pending: &mut Vec<(PathBuf, bool)>, requests: &[FileRequest]) {
+    for req in requests {
+        if matches!(
+            req.mode,
+            FileMode::Absent | FileMode::Permissions | FileMode::Track
+        ) || req.remove_empty
+            // also a dangling link, which then stays dangling
+            || keeps_existing(req)
+        {
+            continue;
+        }
+        // a directory an earlier round creates is not on disk yet in
+        // a dry run, so copying or linking it still deploys a tree
+        let walks = walks_directory(req)
+            || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
+                && pending_directory(&req.source, pending);
+        pending.push((req.target.clone(), walks));
+    }
+    // the requests may be listed before the ones that create their source
+    loop {
+        let found = requests
+            .iter()
+            .filter(|req| matches!(req.mode, FileMode::Copy | FileMode::Symlink))
+            .filter(|req| pending_directory(&req.source, pending))
+            .find_map(|req| {
+                pending
+                    .iter()
+                    .position(|(target, walks)| !walks && *target == req.target)
+            });
+        let Some(index) = found else { break };
+        pending[index].1 = true;
+    }
 }
 
 /// Group `requests` into layers of indices: every request comes after the
@@ -6281,6 +6475,299 @@ pub fn with_dependencies(
         .collect()
 }
 
+/// The whole-file entries and edits of each side of [`split_by_tools`].
+pub struct SplitByTools {
+    pub early: (Vec<FileRequest>, Vec<crate::edits::EditRequest>),
+    pub late: (Vec<FileRequest>, Vec<crate::edits::EditRequest>),
+}
+
+/// Splits what `mise bootstrap` applies before it installs `[tools]` from what
+/// waits for them: the entries with `requires_tools`, what depends on one of
+/// those, the permissions of what only they create, the edits of a file that
+/// such an entry writes or of a group that depends on one, and all edits of a
+/// file that has one that waits.
+pub fn split_by_tools(
+    files: Vec<FileRequest>,
+    edits: Vec<crate::edits::EditRequest>,
+) -> SplitByTools {
+    let mut waits = files
+        .iter()
+        .map(|req| req.requires_tools)
+        .collect::<Vec<_>>();
+    let edges = files
+        .iter()
+        .map(|req| {
+            req.depends
+                .iter()
+                .flat_map(|dep| dependency_matches(dep, &files))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // a permissions-only entry whose target is missing, and who creates it
+    let creators = (0..files.len())
+        .map(|i| {
+            if !waits_for_creators(&files[i]) {
+                return vec![];
+            }
+            (0..files.len())
+                .filter(|&other| {
+                    other != i
+                        && creates_for_permissions(&files[other], &files[i])
+                        && !waits_for(other, i, &edges)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // until no dependent is added: each round can make another entry wait
+    loop {
+        let added = (0..files.len())
+            .filter(|&i| !waits[i])
+            .filter(|&i| {
+                // an early creator is enough for the permissions to be set
+                // early, unless they would lock out the later one
+                let creators = &creators[i];
+                let directory = creators
+                    .iter()
+                    .any(|&other| writes_beneath(&files[other], &files[i].target));
+                let created_late = if makes_writable(&files[i], directory) {
+                    !creators.is_empty() && creators.iter().all(|&other| waits[other])
+                } else {
+                    creators.iter().any(|&other| waits[other])
+                };
+                created_late || edges[i].iter().any(|&dep| waits[dep])
+            })
+            .collect::<Vec<_>>();
+        if added.is_empty() {
+            break;
+        }
+        for i in added {
+            waits[i] = true;
+        }
+    }
+    let writers = (!edits.is_empty() && waits.contains(&true)).then(|| Writers::new(&files));
+    let mut edit_waits = edits
+        .iter()
+        .map(|edit| {
+            edit.requires_tools
+                || edit
+                    .depends
+                    .iter()
+                    .flat_map(|dep| dependency_matches(dep, &files))
+                    .any(|i| waits[i])
+                || writers
+                    .as_ref()
+                    .is_some_and(|writers| writers.any_writes(|i| waits[i], &edit.path))
+        })
+        .collect::<Vec<_>>();
+    // the edits of one file depend on each other: defaults are merged last, the
+    // permissions of a merge are set after them all, and an edit may need the
+    // file that another one creates
+    let edited_late = edits
+        .iter()
+        .zip(&edit_waits)
+        .filter(|(_, waits)| **waits)
+        .map(|(edit, _)| edit.path.clone())
+        .collect::<Vec<_>>();
+    for (edit, waits) in edits.iter().zip(&mut edit_waits) {
+        *waits = *waits
+            || edited_late
+                .iter()
+                .any(|path| crate::edits::same_target(path, &edit.path));
+    }
+    let (late, early): (Vec<_>, Vec<_>) =
+        files.into_iter().zip(waits).partition(|(_, waits)| *waits);
+    let [early, late] = [early, late].map(|part| {
+        part.into_iter()
+            .map(|(req, _)| req)
+            .collect::<Vec<FileRequest>>()
+    });
+    let (late_edits, early_edits): (Vec<_>, Vec<_>) = edits
+        .into_iter()
+        .zip(edit_waits)
+        .partition(|(_, waits)| *waits);
+    let [early_edits, late_edits] =
+        [early_edits, late_edits].map(|part| part.into_iter().map(|(edit, _)| edit).collect());
+    SplitByTools {
+        early: (early, early_edits),
+        late: (late, late_edits),
+    }
+}
+
+/// Tells which entries write a path, however it is spelled.
+struct Writers {
+    written: Vec<Written>,
+}
+
+/// Something that applying `entry` writes.
+struct Written {
+    entry: usize,
+    place: Place,
+    /// anything beneath the path as well: what a missing source will hold is
+    /// not known, and neither is what a linked directory shows
+    tree: bool,
+    /// the entries that `entry` gets it from, and itself
+    chain: Vec<usize>,
+}
+
+impl Writers {
+    /// Starts from what each entry deploys now. What lands in the source of a
+    /// directory entry is then deployed by that one too. An entry does not get
+    /// back what it wrote itself: one that deploys into its own source would do
+    /// so without end.
+    fn new(files: &[FileRequest]) -> Self {
+        let mut written = vec![];
+        let mut sources = vec![];
+        for (entry, req) in files.iter().enumerate() {
+            if matches!(req.mode, FileMode::Permissions | FileMode::Track) {
+                continue;
+            }
+            let mut add = |path: PathBuf, tree| {
+                written.push(Written {
+                    entry,
+                    place: Place::new(path),
+                    tree,
+                    chain: vec![entry],
+                });
+            };
+            match walks_source_dir(req).then(|| walk_source_files(req)) {
+                Some(Ok(walk)) => {
+                    add(req.target.clone(), false);
+                    for (_, target) in walk {
+                        add(target, false);
+                    }
+                    sources.push((entry, Place::new(req.source.clone())));
+                }
+                _ => add(req.target.clone(), true),
+            }
+        }
+        // the chains by which an entry already got a path
+        let mut seen: HashMap<(usize, PathBuf, bool), Vec<Vec<usize>>> = HashMap::new();
+        let mut next = 0;
+        while next < written.len() {
+            let mut added = vec![];
+            let from = &written[next];
+            for (entry, source) in &sources {
+                let req = &files[*entry];
+                if files[from.entry].mode == FileMode::Absent || from.chain.contains(entry) {
+                    continue;
+                }
+                let mut paths = from
+                    .place
+                    .beneath(source)
+                    .into_iter()
+                    .map(|rel| match rel.as_os_str().is_empty() {
+                        true => req.target.clone(),
+                        false => req.target.join(target_rel(req, &rel)),
+                    })
+                    .collect::<Vec<_>>();
+                if paths.is_empty() && from.tree && !source.beneath(&from.place).is_empty() {
+                    paths.push(req.target.clone());
+                }
+                for path in paths {
+                    let chains = seen.entry((*entry, path.clone(), from.tree)).or_default();
+                    // a shorter chain leads everywhere that a longer one does
+                    if chains
+                        .iter()
+                        .any(|chain| chain.iter().all(|entry| from.chain.contains(entry)))
+                    {
+                        continue;
+                    }
+                    chains.push(from.chain.clone());
+                    added.push(Written {
+                        entry: *entry,
+                        place: Place::new(path),
+                        tree: from.tree,
+                        chain: from.chain.iter().copied().chain([*entry]).collect(),
+                    });
+                }
+            }
+            written.extend(added);
+            next += 1;
+        }
+        Self { written }
+    }
+
+    /// Whether applying one of the entries that `picked` accepts writes `path`.
+    fn any_writes(&self, picked: impl Fn(usize) -> bool, path: &Path) -> bool {
+        let place = Place::new(path.to_path_buf());
+        self.written.iter().any(|written| {
+            picked(written.entry)
+                && (crate::edits::same_target(path, &written.place.path)
+                    || written.tree && !place.beneath(&written.place).is_empty())
+        })
+    }
+}
+
+/// A path as written, and with the links in it followed.
+struct Place {
+    path: PathBuf,
+    resolved: PathBuf,
+}
+
+impl Place {
+    fn new(path: PathBuf) -> Self {
+        let (existing, tail) = crate::edits::split_existing(&path);
+        let mut resolved = existing.canonicalize().unwrap_or(existing);
+        resolved.extend(tail);
+        Self { path, resolved }
+    }
+
+    /// This path relative to `dir`, as written and with links followed. The two
+    /// differ for a path through a link inside `dir`, and it lies beneath `dir`
+    /// under both names.
+    fn beneath(&self, dir: &Place) -> Vec<PathBuf> {
+        let mut found = [
+            self.path.strip_prefix(&dir.path),
+            self.resolved.strip_prefix(&dir.resolved),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+        found.dedup();
+        found
+    }
+}
+
+/// Whether a permissions-only entry leaves its owner able to write its target,
+/// which for a `directory` also takes the right to search it.
+fn makes_writable(req: &FileRequest, directory: bool) -> bool {
+    let needed = if directory { 0o300 } else { 0o200 };
+    req.permissions.is_none_or(|mode| mode & needed == needed)
+}
+
+/// Whether applying `req` makes `path` a directory, by writing beneath it.
+fn writes_beneath(req: &FileRequest, path: &Path) -> bool {
+    let beneath = |target: &Path| target != path && target.starts_with(path);
+    beneath(&req.target)
+        || walks_source_dir(req)
+            && walk_source_files(req)
+                .is_ok_and(|walk| walk.iter().any(|(_, target)| beneath(target)))
+}
+
+/// Whether `req` sets permissions on something that other entries have to
+/// write first. A directory that is already there may need its mode fixed
+/// before anything can be written inside it, so it keeps its place, unless
+/// the mode it gets takes the owner's write access away.
+fn waits_for_creators(req: &FileRequest) -> bool {
+    req.mode == FileMode::Permissions
+        && !std::fs::symlink_metadata(&req.target)
+            .is_ok_and(|meta| makes_writable(req, meta.is_dir()))
+}
+
+/// Whether `other` creates the target of the permissions-only entry `req`, or
+/// what lies beneath it.
+fn creates_for_permissions(other: &FileRequest, req: &FileRequest) -> bool {
+    !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
+        && (other.target.starts_with(&req.target)
+            // only a directory has anything beneath it, also one whose source
+            // an earlier entry has yet to create
+            || matches!(
+                other.mode,
+                FileMode::SymlinkEach | FileMode::Copy | FileMode::Symlink
+            ) && req.target.starts_with(&other.target))
+}
+
 /// [`dependency_layers`] given every entry of the config (`known`), which
 /// tells a name that is not part of a narrowed apply from a misspelt one.
 fn layering(requests: &[FileRequest], known: &[FileRequest]) -> Result<Vec<Vec<usize>>> {
@@ -6307,20 +6794,12 @@ fn layering(requests: &[FileRequest], known: &[FileRequest]) -> Result<Vec<Vec<u
     // it, unless one of those waits for it, however indirectly. Its dependents
     // then wait for it in turn.
     for (index, req) in requests.iter().enumerate() {
-        // a directory that is already there may need its mode fixed before
-        // anything can be written inside it, so it keeps its place, unless
-        // the mode it gets takes the owner's write access away
-        let makes_writable = req.permissions.is_none_or(|mode| mode & 0o200 != 0);
-        if req.mode != FileMode::Permissions
-            || makes_writable && std::fs::symlink_metadata(&req.target).is_ok()
-        {
+        if !waits_for_creators(req) {
             continue;
         }
         for (creator, other) in requests.iter().enumerate() {
             if creator != index
-                && !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
-                && (other.target.starts_with(&req.target)
-                    || walks_directory(other) && req.target.starts_with(&other.target))
+                && creates_for_permissions(other, req)
                 && !waits_for(creator, index, &edges)
             {
                 edges[index].push(creator);
@@ -6367,30 +6846,6 @@ fn waits_for(from: usize, to: usize, edges: &[Vec<usize>]) -> bool {
     false
 }
 
-/// The targets `requests` create, and whether each deploys a directory. One
-/// that `create_if_missing` leaves alone stays what it is on disk.
-/// `pending` are those of earlier rounds.
-fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
-    requests
-        .iter()
-        .filter(|req| {
-            !matches!(
-                req.mode,
-                FileMode::Absent | FileMode::Permissions | FileMode::Track
-            ) && !req.remove_empty
-                && !keeps_existing(req)
-        })
-        .map(|req| {
-            // a directory an earlier round creates is not on disk yet in
-            // a dry run, so copying or linking it still deploys a tree
-            let walks = walks_directory(req)
-                || matches!(req.mode, FileMode::Copy | FileMode::Symlink)
-                    && pending_directory(&req.source, pending);
-            (req.target.clone(), walks)
-        })
-        .collect()
-}
-
 /// Whether the source of a narrowed request became a file since its paths were
 /// picked from a directory. That file would replace the whole target.
 fn narrowed_to_file(req: &FileRequest) -> bool {
@@ -6406,21 +6861,20 @@ fn narrowed_to_file_reason(req: &FileRequest) -> String {
     )
 }
 
-/// Whether `source` is a directory an earlier round creates, or a path in one.
+/// Whether `source` is a directory an earlier round creates, also as the parent
+/// of a target, or a path in one.
 fn pending_directory(source: &Path, pending: &[(PathBuf, bool)]) -> bool {
     let source = lexical_normalize(source);
-    pending
-        .iter()
-        .any(|(target, walks)| *walks && source.starts_with(target))
+    pending.iter().any(|(target, walks)| {
+        *walks && source.starts_with(target) || *target != source && target.starts_with(&source)
+    })
 }
 
-/// Whether `source` is a path an earlier round creates: the target itself, or
-/// a file beneath one that deploys a directory.
+/// Whether `source` is a path an earlier round creates: a target itself, a
+/// directory above one, or a file beneath one that deploys a directory.
 fn pending_source(source: &Path, pending: &[(PathBuf, bool)]) -> bool {
     let source = lexical_normalize(source);
-    pending
-        .iter()
-        .any(|(target, walks)| source == *target || *walks && source.starts_with(target))
+    pending_directory(&source, pending) || pending.iter().any(|(target, _)| *target == source)
 }
 
 /// The indices of the requests a `depends` item names: the members of a
@@ -7211,10 +7665,10 @@ fn plan_apply_after<'a>(
         // for what paths as written do not tell
         let replaced = || {
             let source = lexical_normalize(&req.source);
-            pending
+            let mut created = pending.to_vec();
+            add_created(&mut created, &requests[..index]);
+            created
                 .iter()
-                .cloned()
-                .chain(created_paths(&requests[..index], pending))
                 .rfind(|(target, _)| *target == source)
                 .is_some_and(|(_, walks)| !walks)
         };
@@ -7334,7 +7788,8 @@ fn plan_apply_after<'a>(
             // an absent entry removes rather than creates
             !matches!(other.mode, FileMode::Permissions | FileMode::Absent)
                 && other.target.starts_with(&req.target)
-        }) {
+        }) || opts.dry_run && pending_source(&req.target, pending)
+        {
             deferred.push((req, None));
         } else {
             warn!(
@@ -10568,6 +11023,7 @@ variants = [{{ {field} = "linux" }}]"#
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
         }
     }
@@ -10767,6 +11223,295 @@ variants = [{{ {field} = "linux" }}]"#
             .map(|req| req.target_raw.as_str())
             .collect::<Vec<_>>();
         assert_eq!(targets, ["/h/.config/mise/conf.d/x.toml", "/h/.ssh/key"]);
+    }
+
+    #[test]
+    fn dependents_of_an_entry_that_needs_tools_wait_with_it() {
+        let files = vec![
+            dependent("/h/early", None, &[]),
+            dependent("/h/last", None, &["/h/next"]),
+            dependent("/h/next", None, &["secrets"]),
+            FileRequest {
+                requires_tools: true,
+                ..dependent("/h/key", Some("secrets"), &["/h/early"])
+            },
+        ];
+        let split = split_by_tools(files, vec![]);
+        let targets = |files: &[FileRequest]| {
+            files
+                .iter()
+                .map(|req| req.target_raw.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&split.early.0), ["/h/early"]);
+        assert_eq!(targets(&split.late.0), ["/h/last", "/h/next", "/h/key"]);
+    }
+
+    #[test]
+    fn trees_deployed_above_their_own_sources_are_followed_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        // as groups that all deploy into the home directory do
+        let files = (0..12)
+            .map(|i| {
+                let source = home.join(format!("dotfiles/{i}"));
+                std::fs::create_dir_all(source.join("dotfiles"))?;
+                std::fs::write(source.join(format!("rc{i}")), "x")?;
+                Ok(link_req(&source, home, FileMode::Copy))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let writers = Writers::new(&files);
+        assert!(writers.any_writes(|i| i == 3, &home.join("rc3")));
+        assert!(!writers.any_writes(|i| i == 3, &home.join("rc4")));
+        assert!(!writers.any_writes(|_| true, &home.join("notes")));
+        // one whose source is missing can write into all of the others
+        let mut files = files;
+        std::fs::remove_dir_all(home.join("dotfiles/0"))?;
+        assert!(Writers::new(&files).any_writes(|i| i == 3, &home.join("notes")));
+        // and one into its own source does not go on forever
+        files.truncate(1);
+        files[0] = link_req(home, &home.join("backup"), FileMode::Copy);
+        assert!(!Writers::new(&files).any_writes(|_| true, &home.join("notes")));
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_wait_for_the_tools_only_when_a_late_entry_creates_the_target() {
+        let permissions = |mode: u32, depends: &[&str]| FileRequest {
+            mode: FileMode::Permissions,
+            permissions: Some(mode),
+            ..dependent("/h/dir", None, depends)
+        };
+        let content = |target: &str, requires_tools: bool, depends: &[&str]| FileRequest {
+            mode: FileMode::Content,
+            requires_tools,
+            ..dependent(target, None, depends)
+        };
+        let is_late = |files: Vec<FileRequest>| {
+            let split = split_by_tools(files, vec![]);
+            split.late.0.iter().any(|req| req.target_raw == "/h/dir")
+        };
+        let late = || content("/h/dir/late", true, &[]);
+        let early = || content("/h/dir/early", false, &[]);
+        assert!(is_late(vec![permissions(0o700, &[]), late()]));
+        assert!(!is_late(vec![permissions(0o700, &[]), early()]));
+        // the early entry creates the directory, which must not stay open
+        // until the tools are installed
+        assert!(!is_late(vec![permissions(0o700, &[]), early(), late()]));
+        // but read-only permissions would stop the late entry
+        assert!(is_late(vec![permissions(0o500, &[]), early(), late()]));
+        // and so would a directory that cannot be searched
+        assert!(is_late(vec![permissions(0o600, &[]), early(), late()]));
+        // an entry that waits for the permissions cannot hold them up
+        assert!(!is_late(vec![
+            permissions(0o700, &[]),
+            content("/h/dir/late", true, &["/h/dir"]),
+        ]));
+    }
+
+    #[test]
+    fn edits_wait_for_the_late_entry_that_writes_their_file() -> Result<()> {
+        use crate::edits::{EditOp, EditRequest, LinePosition};
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let edit = |path: &str| EditRequest {
+            path_raw: path.into(),
+            path: path.into(),
+            id: "x".into(),
+            op: EditOp::Line {
+                line: "x".into(),
+                position: LinePosition::Append,
+            },
+            base: PathBuf::from("/"),
+            config_path: PathBuf::from("/mise.toml"),
+            origin: absent_req(Path::new("/h")).origin,
+            group: None,
+            requires_tools: false,
+            depends: vec![],
+        };
+        let late = || {
+            let tree = FileRequest {
+                requires_tools: true,
+                ..link_req(&source, Path::new("/h"), FileMode::Copy)
+            };
+            let split = split_by_tools(vec![tree], vec![edit("/h/a"), edit("/h/b")]);
+            split
+                .late
+                .1
+                .into_iter()
+                .map(|edit| edit.path_raw)
+                .collect::<Vec<_>>()
+        };
+        // an earlier entry may still create the source, with anything in it
+        assert_eq!(late(), ["/h/a", "/h/b"]);
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join("a"), "")?;
+        assert_eq!(late(), ["/h/a"]);
+        // another entry adds the file to the source, or to the source of that
+        // one, which copies the tree back again
+        let trees = |sources: &[(&Path, &Path)]| {
+            sources
+                .iter()
+                .map(|(source, target)| FileRequest {
+                    requires_tools: *target == Path::new("/h"),
+                    ..link_req(source, target, FileMode::Copy)
+                })
+                .collect::<Vec<_>>()
+        };
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        let mut files = trees(&[
+            (&source, Path::new("/h")),
+            (&other, &source),
+            (&source, &other),
+        ]);
+        let waits = |files: &[FileRequest]| {
+            !split_by_tools(files.to_vec(), vec![edit("/h/b")])
+                .late
+                .1
+                .is_empty()
+        };
+        assert!(!waits(&files));
+        files.push(FileRequest {
+            mode: FileMode::Content,
+            ..link_req(&source, &other.join("b"), FileMode::Copy)
+        });
+        assert!(waits(&files));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_wait_for_a_late_entry_that_names_their_file_another_way() -> Result<()> {
+        use crate::edits::{EditOp, EditRequest, LinePosition};
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(home.join("real"))?;
+        std::fs::create_dir_all(source.join("link"))?;
+        std::fs::write(source.join("link/conf"), "")?;
+        std::os::unix::fs::symlink(home.join("real"), home.join("link"))?;
+        let waits = |target: &Path, path: &str, mode: FileMode| {
+            let edit = EditRequest {
+                path_raw: path.into(),
+                path: home.join(path),
+                id: "x".into(),
+                op: EditOp::Line {
+                    line: "x".into(),
+                    position: LinePosition::Append,
+                },
+                base: PathBuf::from("/"),
+                config_path: PathBuf::from("/mise.toml"),
+                origin: absent_req(Path::new("/h")).origin,
+                group: None,
+                requires_tools: false,
+                depends: vec![],
+            };
+            let late = FileRequest {
+                requires_tools: true,
+                ..link_req(&source, target, mode)
+            };
+            !split_by_tools(vec![late], vec![edit]).late.1.is_empty()
+        };
+        // a file that another entry writes through a link inside the source is
+        // deployed where the link leads
+        std::fs::create_dir(source.join("dir"))?;
+        std::os::unix::fs::symlink("dir", source.join("alias"))?;
+        let written = FileRequest {
+            mode: FileMode::Content,
+            ..link_req(&source, &source.join("alias/new"), FileMode::Copy)
+        };
+        let tree = link_req(&source, &home, FileMode::Copy);
+        let writers = Writers::new(&[tree, written]);
+        assert!(writers.any_writes(|i| i == 0, &home.join("dir/new")));
+        assert!(!writers.any_writes(|i| i == 0, &home.join("dir/other")));
+        std::fs::remove_file(source.join("alias"))?;
+
+        let file = home.join("link/conf");
+        assert!(waits(&file, "real/conf", FileMode::Content));
+        assert!(!waits(&file, "real/other", FileMode::Content));
+        assert!(waits(&home, "real/conf", FileMode::Copy));
+        assert!(!waits(&home, "real/other", FileMode::Copy));
+        // a link with another name
+        std::fs::write(home.join("real/conf"), "")?;
+        std::os::unix::fs::symlink(home.join("real/conf"), home.join("alias"))?;
+        assert!(waits(&home, "alias", FileMode::Copy));
+        Ok(())
+    }
+
+    #[test]
+    fn a_dry_run_finds_directories_that_are_listed_before_their_source() {
+        let copy = |source: &str, target: &str| {
+            link_req(Path::new(source), Path::new(target), FileMode::Copy)
+        };
+        let mut pending = vec![];
+        add_created(
+            &mut pending,
+            &[
+                copy("/none/b", "/none/c"),
+                copy("/none/a", "/none/b"),
+                FileRequest {
+                    mode: FileMode::Content,
+                    ..copy("/none", "/none/a/file")
+                },
+            ],
+        );
+        let walks = pending.iter().map(|(_, walks)| *walks).collect::<Vec<_>>();
+        assert_eq!(walks, [true, true, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dry_run_does_not_count_on_a_dangling_link_that_stays() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link)?;
+        let seed = |target: &Path| FileRequest {
+            create_if_missing: true,
+            ..link_req(Path::new("/none"), target, FileMode::Content)
+        };
+        let new = tmp.path().join("new");
+        let mut pending = vec![];
+        add_created(&mut pending, &[seed(&link), seed(&new)]);
+        assert!(!pending_source(&link, &pending));
+        assert!(pending_source(&new, &pending));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_of_one_file_wait_together() {
+        use crate::edits::{BlockSource, EditOp, EditRequest};
+        let merge = |id: &str, path: &str, missing_only: bool, requires_tools: bool| EditRequest {
+            path_raw: path.into(),
+            path: path.into(),
+            id: id.into(),
+            op: EditOp::Merge {
+                prune: false,
+                source: BlockSource::Inline("a = 1".into()),
+                format: mise_util::structured_merge::Format::Toml,
+                template: false,
+                missing_only,
+                permissions: None,
+            },
+            base: PathBuf::from("/"),
+            config_path: PathBuf::from("/mise.toml"),
+            origin: absent_req(Path::new("/h")).origin,
+            group: None,
+            requires_tools,
+            depends: vec![],
+        };
+        let split = split_by_tools(
+            vec![],
+            vec![
+                merge("defaults", "/h/a.toml", true, false),
+                merge("early", "/h/a.toml", false, false),
+                merge("late", "/h/a.toml", false, true),
+                merge("elsewhere", "/h/b.toml", true, false),
+            ],
+        );
+        let ids = |edits: &[EditRequest]| edits.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&split.early.1), ["elsewhere"]);
+        assert_eq!(ids(&split.late.1), ["defaults", "early", "late"]);
     }
 
     fn validate_incoming_body(body: &str) -> Result<()> {
@@ -11095,6 +11840,8 @@ source = "oldrc""#,
             config_path: PathBuf::from("/mise.toml"),
             origin: origin.clone(),
             group: None,
+            requires_tools: false,
+            depends: vec![],
         };
         let err =
             validate_absent_edit_targets(&[absent_req(&target)], &[edit(&target)]).unwrap_err();
@@ -11314,6 +12061,7 @@ source = "oldrc""#,
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
         };
         let mut first = request(vec!["sessions"], true);
@@ -11323,6 +12071,16 @@ source = "oldrc""#,
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec![], false));
         assert_eq!(first.exclude[0].as_str(), "sessions");
+
+        // a repeat that leaves `requires_tools` out keeps it
+        let mut first = request(vec![], false);
+        first.requires_tools = true;
+        first.override_from(request(vec![], false));
+        assert!(first.requires_tools);
+        let mut later = request(vec![], false);
+        later.policy.explicit.requires_tools = true;
+        first.override_from(later);
+        assert!(!first.requires_tools);
     }
 
     #[test]
@@ -11458,6 +12216,7 @@ source = "oldrc""#,
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
         }
     }

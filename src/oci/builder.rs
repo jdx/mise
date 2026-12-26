@@ -2233,6 +2233,7 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
             dot_prefix: false,
         };
@@ -2320,6 +2321,7 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
             dot_prefix: true,
         })

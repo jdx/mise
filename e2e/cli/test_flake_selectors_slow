@@ -370,8 +370,9 @@ kill -TERM "$pid"
 wait "$pid" || true
 assert "cat term-seen" "stopped"
 rm started term-seen
-# The command has its own process group: a signal sent to mise's whole
-# group reaches it once, and an interrupt sent to mise alone reaches it too.
+# Without a terminal the command shares mise's process group: a signal sent
+# to the whole group reaches it once, and an interrupt sent to mise alone
+# reaches it too.
 # setsid gives mise a group of its own, and SIGINT its default action, which
 # a background job of this script would otherwise ignore.
 perl -MPOSIX -e '$SIG{INT} = "DEFAULT"; POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!"' \

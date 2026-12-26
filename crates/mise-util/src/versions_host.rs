@@ -807,6 +807,9 @@ pub struct GithubRetryFailed {
     /// GitHub's answer was a file. Noted here because boxing the report
     /// leaves its type nothing to be found by.
     not_a_directory: bool,
+    /// GitHub could not be reached or was failing, noted here for the same
+    /// reason.
+    unavailable: bool,
     #[source]
     github: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
@@ -819,12 +822,17 @@ impl GithubRetryFailed {
             not_a_directory: github
                 .downcast_ref::<crate::github::NotADirectory>()
                 .is_some(),
+            unavailable: crate::http::is_unavailable(&github),
             github: github.into(),
         }
     }
 
     pub(crate) fn not_a_directory(&self) -> bool {
         self.not_a_directory
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        self.unavailable
     }
 }
 

@@ -957,6 +957,7 @@ impl PlannedAdd {
             relative: system::files::relative_symlinks(self.mode, None),
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
             origin: crate::system::resources::ResourceOrigin {
                 config: config_path.to_path_buf(),
