@@ -7,9 +7,11 @@ use mlua::{FromLua, IntoLua, Lua, LuaSerdeExt, Value, prelude::LuaError};
 use crate::{Plugin, error::Result};
 
 /// The dotted keys mise wants the current values of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SettingsReadContext {
     pub keys: Vec<String>,
+    /// The values the config declares for `keys`, by key.
+    pub declared: IndexMap<String, serde_json::Value>,
 }
 
 /// Current values by dotted key. A key left out is unset.
@@ -62,6 +64,11 @@ impl IntoLua for SettingsReadContext {
     fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
         let table = lua.create_table()?;
         table.set("keys", lua.create_sequence_from(self.keys)?)?;
+        let declared = lua.create_table()?;
+        for (key, value) in self.declared {
+            declared.set(key, lua.to_value(&value)?)?;
+        }
+        table.set("declared", declared)?;
         Ok(Value::Table(table))
     }
 }
@@ -152,6 +159,8 @@ mod tests {
             r#"function PLUGIN:SettingsRead(ctx)
                 assert(#ctx.keys == 2)
                 assert(ctx.keys[1] == "appearance.blur")
+                assert(ctx.declared["appearance.blur"] == true)
+                assert(ctx.declared["appearance.size"] == 3)
                 return { values = { ["appearance.blur"] = false, ["appearance.size"] = 2 } }
             end"#,
             r#"function PLUGIN:SettingsWrite(ctx)
@@ -167,6 +176,10 @@ mod tests {
         let read = plugin
             .settings_read(SettingsReadContext {
                 keys: vec!["appearance.blur".into(), "appearance.size".into()],
+                declared: IndexMap::from([
+                    ("appearance.blur".into(), json!(true)),
+                    ("appearance.size".into(), json!(3)),
+                ]),
             })
             .await
             .unwrap();
@@ -200,7 +213,10 @@ mod tests {
             "function PLUGIN:SettingsWrite(ctx) end",
         );
         let read = plugin
-            .settings_read(SettingsReadContext { keys: vec![] })
+            .settings_read(SettingsReadContext {
+                keys: vec![],
+                declared: IndexMap::new(),
+            })
             .await
             .unwrap();
         assert!(read.values.is_empty());
