@@ -27595,6 +27595,36 @@ packages:
           - goos: windows
             format: zip
   - type: github_release
+    repo_owner: carbium-sh
+    repo_name: carbium-js
+    description: Command line tool for Carbium's Solana RPC, DAS, WebSocket and quote services
+    version_prefix: cli-v
+    files:
+      - name: carbium
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: carbium-{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: carbium-sh/carbium-js/.github/workflows/release.yml
+        overrides:
+          - goos: linux
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            asset: carbium-{{.OS}}-{{.Arch}}-musl
+            variants:
+              - key: libc
+                value: musl
+  - type: github_release
     repo_owner: cargo-bins
     repo_name: cargo-binstall
     description: Binary installation for rust projects
@@ -40712,6 +40742,16 @@ packages:
         overrides:
           - goos: windows
             format: zip
+      - version_constraint: semver("< 0.202.0")
+        asset: caprock_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: caprock_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -40720,6 +40760,11 @@ packages:
           asset: checksums.txt
           algorithm: sha256
         overrides:
+          - goos: linux
+            minisign:
+              type: github_release
+              asset: "{{.Asset}}.minisig"
+              public_key: RWTX1RX33pVjQu6PgjfJjd9yG0IAEMskOZbDzsOMugDUiz5sTShBZ1rB
           - goos: windows
             format: zip
   - type: github_release

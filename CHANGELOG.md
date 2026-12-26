@@ -1,5 +1,75 @@
 # Changelog
 
+## [2026.12.19](https://github.com/jdx/mise/releases/tag/v2026.12.19) - 2026-12-26
+
+### 🚀 Features
+
+- **(audit)** add --inactive to check every installed version by @jdx in [#17555](https://github.com/jdx/mise/pull/17555)
+- **(bootstrap)** add keep_alive_crashed to launchd agents and daemons by @jdx in [#17556](https://github.com/jdx/mise/pull/17556)
+- **(bootstrap)** pass declared values to a settings plugin's SettingsRead by @jdx in [#17591](https://github.com/jdx/mise/pull/17591)
+- **(dotfiles)** accept a path inside a group in apply, diff and status by @jdx in [#17567](https://github.com/jdx/mise/pull/17567)
+- **(dotfiles)** share template parts between files with include by @jdx in [#17568](https://github.com/jdx/mise/pull/17568)
+- **(dotfiles)** remove merged keys that leave the source with prune by @jdx in [#17571](https://github.com/jdx/mise/pull/17571)
+- **(dotfiles)** add requires_tools for entries that need a tool from [tools] by @jdx in [#17570](https://github.com/jdx/mise/pull/17570)
+- **(nix)** load a project's flake dev shell with [flake] in mise.toml by @jdx in [#17574](https://github.com/jdx/mise/pull/17574)
+- **(skills)** change the frontmatter of skills from npm packages by @jdx in [#17551](https://github.com/jdx/mise/pull/17551)
+- **(skills)** check a repository skill against the digests its packslip signs by @jdx in [#17582](https://github.com/jdx/mise/pull/17582)
+
+### 🐛 Bug Fixes
+
+- **(aqua)** install foundry and buildkit when GitHub attestations are off by @jdx in [#17550](https://github.com/jdx/mise/pull/17550)
+- **(bootstrap)** tell package manager plugins to refresh metadata on upgrade by @jdx in [#17564](https://github.com/jdx/mise/pull/17564)
+- **(bootstrap)** don't hint about packages the same run installs by @jdx in [#17572](https://github.com/jdx/mise/pull/17572)
+- **(bootstrap)** keep a settings key that another key continues with a dot by @jdx in [#17590](https://github.com/jdx/mise/pull/17590)
+- **(dotfiles)** recreate symlinks when copying a directory by @jdx in [#17569](https://github.com/jdx/mise/pull/17569)
+- **(dotfiles)** find installed tools in exec() and for fnox by @jdx in [#17566](https://github.com/jdx/mise/pull/17566)
+- **(dotfiles)** do not replace a whole directory when applying one path in it by @jdx in [#17585](https://github.com/jdx/mise/pull/17585)
+- **(exec)** deliver group signals to `mise x --flake` commands once by @jdx in [#17581](https://github.com/jdx/mise/pull/17581)
+- **(github)** apply changed tool options to an installed version by @jdx in [#17552](https://github.com/jdx/mise/pull/17552)
+- **(http)** download the build MISE_ARCH and MISE_OS ask for by @jdx in [#17579](https://github.com/jdx/mise/pull/17579)
+- **(install)** write every project's lockfile with --monorepo by @jdx in [#17525](https://github.com/jdx/mise/pull/17525)
+- **(install)** keep a tool when its skill cannot be downloaded by @jdx in [#17576](https://github.com/jdx/mise/pull/17576)
+- **(nix)** build packages that use a file from a flake input by @jdx in [#17540](https://github.com/jdx/mise/pull/17540)
+- **(nix)** update jdix to 1.6.0 to replace damaged downloads by @jdx in [#17586](https://github.com/jdx/mise/pull/17586)
+- **(prune)** keep versions when running processes can't be seen by @jdx in [#17573](https://github.com/jdx/mise/pull/17573)
+- **(pypi)** explain uv failures when an index has no upload dates by @jdx in [#17554](https://github.com/jdx/mise/pull/17554)
+- **(sandbox)** limit process information to the sandbox on macOS by @jdx in [#17587](https://github.com/jdx/mise/pull/17587)
+- **(schema)** stop strict-mode warnings on valid apt sources, skills and daemons by @jdx in [#17584](https://github.com/jdx/mise/pull/17584)
+- **(use)** keep a tool's options when --path names a config outside the current directory by @jdx in [#17541](https://github.com/jdx/mise/pull/17541)
+
+### 🧪 Testing
+
+- **(nix)** run the sandboxed build tests in CI and fix three of them by @jdx in [#17542](https://github.com/jdx/mise/pull/17542)
+- **(schema)** split the slow ajv schema test so it stays under the time limit by @jdx in [#17565](https://github.com/jdx/mise/pull/17565)
+- **(upgrade)** stop test_upgrade_pr failing when two runs share a second by @jdx in [#17545](https://github.com/jdx/mise/pull/17545)
+
+### 📦️ Dependency Updates
+
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17547](https://github.com/jdx/mise/pull/17547)
+- update cargo-jdx dependencies by @jdx-aube-lock[bot] in [#17548](https://github.com/jdx/mise/pull/17548)
+
+### 📦 Registry
+
+- add linux-arm64 to android-cli by @jdx in [#17578](https://github.com/jdx/mise/pull/17578)
+
+### Ci
+
+- cancel a pull request's perf measurement once it is merged or closed by @jdx in [#17583](https://github.com/jdx/mise/pull/17583)
+
+### Security
+
+- **(config)** require trust for git describe names of Git-installed tools by @jdx in [#17553](https://github.com/jdx/mise/pull/17553)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (1)
+
+- [`carbium-sh/carbium-js`](https://github.com/carbium-sh/carbium-js)
+
+#### Updated Packages (1)
+
+- [`dspv/caprock`](https://github.com/dspv/caprock)
+
 ## [2026.12.18](https://github.com/jdx/mise/releases/tag/v2026.12.18) - 2026-12-25
 
 ### 🚀 Features
