@@ -95,8 +95,12 @@ test("OpenCode and Pi use the command directory and leave the parent alone", asy
   }
   assert.equal(base.AGENT_PROBE, undefined);
   assert.equal(
-    miseEnv(dir, { ...base, MISE_YES: "1", MISE_TRUSTED_CONFIG_PATHS: "" })
-      .AGENT_PROBE,
+    miseEnv(dir, {
+      ...base,
+      CI: "true",
+      MISE_YES: "1",
+      MISE_TRUSTED_CONFIG_PATHS: "",
+    }).AGENT_PROBE,
     undefined,
   );
   assert.deepEqual(miseEnv(dir, { PATH: dir }), {});
