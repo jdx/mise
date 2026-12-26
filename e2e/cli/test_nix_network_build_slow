@@ -90,7 +90,7 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD" MISE_YES=0
 assert_fail_contains "mise nix build --no-build" "missing from the signed Nix cache"
 # That saved the evaluation, and the builder has not run. A project that is no
 # longer trusted gets neither from it.
-assert_contains "MISE_DEBUG=1 mise nix build --no-build 2>&1 || true" "project: Hit"
+assert_contains "MISE_DEBUG=1 mise nix build --no-build 2>&1 || true" "project: saved"
 refused_without_trust
 assert_fail_contains "mise nix build '.#wrong'" "hash mismatch"
 output=$(mise nix build 2>&1 >../built) || fail "the builder failed: $output"
