@@ -24,9 +24,13 @@ assert "MISE_OS=windows MISE_ARCH=arm64 mise registry android-cli" "http:android
 # The controls. Without them a rule that matched x64 selectors everywhere would pass both
 # assertions above.
 
-# Linux on arm64 cannot execute an x86_64 build. android-cli publishes only linux-x64, so having no
-# backend there is the correct answer and has to stay that way.
-assert_empty "MISE_OS=linux MISE_ARCH=arm64 mise registry android-cli"
+# Linux on arm64 cannot execute an x86_64 build. c3c's only backend is limited to linux-x64 on
+# Linux, so having no backend on arm64 is the correct answer.
+assert "MISE_OS=linux MISE_ARCH=x64 mise registry c3c" "github:c3lang/c3c"
+assert_empty "MISE_OS=linux MISE_ARCH=arm64 mise registry c3c"
+
+# android-cli does have a linux-arm64 build, which Google's download page leaves out.
+assert "MISE_OS=linux MISE_ARCH=arm64 mise registry android-cli" "http:android-cli"
 
 # macOS has Rosetta, but aqua declares no rule for it and this change invents none: imagemagick's
 # aqua backend stays out of reach on macos/arm64, exactly as before.
