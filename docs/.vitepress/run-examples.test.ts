@@ -36,6 +36,8 @@ function extract(t: TestContext, zip: string) {
         ...process.env,
         NODE_TEST_CONTEXT: undefined,
         MISE_TRUSTED_CONFIG_PATHS: root,
+        // CI names a commit in the outer checkout, absent from these temporary repos.
+        MISE_AFFECTED_HEAD: "HEAD",
         MISE_GLOBAL_CONFIG_FILE: join(root, "global.toml"),
         MISE_YES: "1",
       },
