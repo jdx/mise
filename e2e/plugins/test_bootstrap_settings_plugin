@@ -158,3 +158,13 @@ blur = true
 blur_strength = 6
 TOML
 assert_fail_contains "mise bootstrap settings apply" "reload the desk"
+
+# A key that continues another with a dot is a separate setting.
+rm "$HOME/desk.break-read" "$HOME/desk.read-fails"
+cat >mise.toml <<'TOML'
+[bootstrap.settings.desk.apps]
+"com.example" = true
+"com.example.overlay" = true
+TOML
+assert_contains "mise bootstrap settings status" "apps.com.example "
+assert_contains "mise bootstrap settings status" "apps.com.example.overlay"
