@@ -954,12 +954,28 @@ args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
 `,
   completions: toml`
-# each key is a command, and the value prints its completion script
+# Upgrade all readers before sharing file or files entries.
+# Remove those entries before rolling back to a run-only client.
+# each key names the command to complete
 [completions]
 kubectl = "kubectl completion {shell}"
 scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
+hyperfine = { file = "autocomplete/hyperfine.{shell}", shells = ["bash", "fish"] }
 # turn off the completions a parent config or a packslip release provides
 hk = false
+`,
+  "completions.<key>.file": toml`
+[completions]
+hyperfine = { file = "autocomplete/hyperfine.{shell}", shells = ["bash", "fish"] }
+`,
+  "completions.<key>.files": toml`
+[completions.hyperfine.files]
+fish = "autocomplete/hyperfine.fish"
+zsh = "autocomplete/_hyperfine"
+`,
+  "completions.<key>.files.<key>": toml`
+[completions.hyperfine.files]
+powershell = "autocomplete/_hyperfine.ps1"
 `,
   "completions.<key>": toml`
 [completions]

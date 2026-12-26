@@ -163,7 +163,7 @@ your-tool = "your-tool completion {shell}"
 | `description`     | expected        | One line, shown by `mise search` and on the [registry page](/registry.html)                          |
 | `test`            | for new entries | The installation check; see [tool tests](#tool-testing)                                              |
 | `bins`            | often           | Executable names, used to create shims before the tool is installed; see [executables](#executables) |
-| `completions`     | no              | How the tool's commands print their shell completions; see [completions](#completions)               |
+| `completions`     | no              | Shell completion files or commands that print them; see [completions](#completions)                  |
 | `aliases`         | no              | Other names that resolve to this entry                                                               |
 | `os`              | no              | Operating systems the tool supports (`linux`, `macos`, `windows`); mise skips the tool elsewhere     |
 | `url`             | no              | The project's homepage, when the link inferred from the backends is missing or wrong                 |
@@ -262,7 +262,11 @@ backend provides.
 
 ### Completions {#completions}
 
-Set `completions` when the tool can print its own shell completion script. Each
+For a tool that ships scripts, use the same [`file` or `files` forms](/dev-tools/packslip-resources.html#declared-completions)
+as in mise.toml. Paths start at the resolved executable's directory and must
+stay inside the installation. See `registry/hyperfine.toml` for an example.
+
+For a tool that prints its own shell completion script, set `completions`. Each
 key is one of the tool's commands, and the value is the command line that prints
 the script, in which `{shell}` stands for `bash`, `zsh`, `fish`, or
 `powershell`:
@@ -291,8 +295,7 @@ for people who install the tool by its shorthand, and runs the command on their
 machine when their shell completes the tool. So the command line must start
 with one of the tool's own executables, takes no shell syntax (mise splits it
 into words and runs it without a shell), and should only print the script: no
-network access, no files written. Leave the key out for a tool that has no such
-command, or whose script only works after the tool has installed something else.
+network access, no files written. Leave the key out if the script only works after the tool has installed something else.
 
 Write the command line the latest release takes. Entries are not tied to a
 version range: with an older version that lacks the command, mise finds it has
@@ -603,9 +606,8 @@ first, and <code v-pre>{{version}}</code> becomes the version it installed, not
 a wildcard. Use <code v-pre>{{version}}</code> when the command prints that
 version; otherwise pick another stable part of the output.
 
-When the entry has [`completions`](#completions), the test then runs each of
-those commands for each shell it lists, and fails on one that exits non-zero or
-prints something other than a completion script for that shell.
+When the entry has [`completions`](#completions), the test reads each file or runs
+each command and checks for a completion script for every listed shell.
 
 If `cmd` needs other mise-managed tools on `PATH`, list them in `tools`. Only
 `mise test-tool` uses them; they do not change how the tool installs.

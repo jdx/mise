@@ -669,9 +669,9 @@ These are skipped without an error, so resolution commands keep working:
   skill from that `mise.lock`, changes no skill sharing that entry from another
   project, and `mise lock --check` does not report what these rules leave.
 - Project [`[completions]`](/dev-tools/packslip-resources.html#declared-completions),
-  so a repository cannot declare a completion command. A declaration from your
-  global config or the registry still runs the executable of the tool version
-  the project selects.
+  so a repository cannot declare a completion command or file. A declaration
+  from your global config or the registry can still run the executable or load
+  a script from the tool version the project selects.
 - Project `[bootstrap]`, `[dotfiles]`, `[dotfile_groups]`, and project
   `[bootstrap] config_roots`, because applying them writes into your home
   directory, clones repositories and installs packages.

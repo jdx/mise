@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+export MISE_OFFLINE=1
+export FIXTURE_ROOT="$PWD"
+for version in 1 2 3; do
+  mkdir -p "$version/bin" "$version/release/autocomplete" "project-$version"
+  printf '#!/bin/sh\ntouch "$FIXTURE_ROOT/ran"\n' >"$version/release/hyperfine"
+  chmod +x "$version/release/hyperfine"
+  ln -s ../release/hyperfine "$version/bin/hyperfine"
+  mise link "hyperfine@$version.0.0" "$PWD/$version"
+  printf '[tools]\nhyperfine = "%s.0.0"\n' "$version" >"project-$version/mise.toml"
+done
+for version in 1 2; do
+  echo "complete -W version$version hyperfine" >"$version/release/autocomplete/hyperfine.bash"
+done
+echo 'complete -c hyperfine -a from-file' >1/release/autocomplete/hyperfine.fish
+echo '#compdef hyperfine' >1/release/autocomplete/_hyperfine
+assert "mise -C project-1 completion fish --tool hyperfine" "complete -c hyperfine -a from-file"
+assert "mise -C project-1 completion zsh --tool hyperfine" "#compdef hyperfine"
+
+# A missing file restores the pre-existing shell completion on the first Tab.
+bash --noprofile --norc <<'BASH' >session.out
+set -eu
+complete -W original hyperfine
+eval "$(mise activate bash)"
+for version in 1 2 3; do
+  cd "$FIXTURE_ROOT/project-$version"
+  eval "$(mise hook-env -s bash --force)"
+  __mise_complete_hyperfine || test "$?" = 124
+  complete -p hyperfine
+done
+BASH
+assert_contains 'sed -n 1p session.out' version1
+assert_contains 'sed -n 2p session.out' version2
+assert_contains 'sed -n 3p session.out' original
+
+echo "complete -W custom hyperfine" >1/release/custom.bash
+cat >>project-1/mise.toml <<'EOF_CONFIG'
+[completions]
+hyperfine = { file = "custom.{shell}", shells = ["bash"] }
+EOF_CONFIG
+assert "mise -C project-1 completion bash --tool hyperfine" "complete -W custom hyperfine"
+assert "mise -C project-1 completion fish --tool hyperfine" "complete -c hyperfine -a from-file"
+
+echo "complete -W outside hyperfine" >outside
+ln -s "$PWD/outside" 2/release/escape
+cat >>project-2/mise.toml <<'EOF_CONFIG'
+[completions.hyperfine.files]
+bash = "escape"
+fish = "../../outside"
+EOF_CONFIG
+assert_fail "mise -C project-2 completion bash --tool hyperfine" "no usable bash completion"
+assert_fail "mise -C project-2 completion fish --tool hyperfine" "no usable fish completion"
+assert 'test ! -e ran && echo ok' ok
+
+# Missing scripts relinquish completion. Other I/O errors keep the loader for
+# another attempt (a symlink loop gives a reliable error even under root).
+assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "3"
+ln -s hyperfine.bash 3/release/autocomplete/hyperfine.bash
+assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "1"
+
+# An executable lookup miss can also be temporary while the tool remains active.
+mv 3/release/autocomplete/hyperfine.bash 3/release/autocomplete/broken-link
+echo "complete -W restored hyperfine" >3/release/autocomplete/hyperfine.bash
+chmod -x 3/release/hyperfine
+assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "1"
+chmod +x 3/release/hyperfine
+assert 'mise -C project-3 completion bash --tool hyperfine' 'complete -W restored hyperfine'
+
+# The file limit matches generated scripts. Do not print a truncated script.
+dd if=/dev/zero bs=1048576 count=4 >>1/release/custom.bash 2>/dev/null
+assert_fail 'mise -C project-1 completion bash --tool hyperfine' 'exceeds 4194304 bytes'
+
+# An opt-out for a tool name must survive alias resolution.
+mkdir alias
+cat >alias/mise.toml <<'EOF_CONFIG'
+[tools]
+node = "path:../1"
+
+[completions]
+node = false
+hyperfine = { file = "autocomplete/hyperfine.bash", shells = ["bash"] }
+EOF_CONFIG
+assert_fail 'mise -C alias completion bash --tool node' 'turns off completions for node'

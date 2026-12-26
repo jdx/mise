@@ -2013,6 +2013,10 @@ pub(crate) fn completion_sources_among(
     sources
 }
 
+fn names_tool(backend: &dyn Backend, name: &str) -> bool {
+    backend.ba().short == name || backend.tool_name() == name || backend.id() == name
+}
+
 /// The active, installed tool called `name`, or the one providing an
 /// executable called `name`.
 async fn find_tool(
@@ -2026,12 +2030,15 @@ async fn find_tool(
     let by_name = ts
         .list_current_installed_versions(config)
         .into_iter()
-        .find(|(b, _)| b.ba().short == name || b.tool_name() == name || b.id() == name);
+        .find(|(b, _)| names_tool(b.as_ref(), name));
     match by_name {
         Some(found) => Ok(found),
         None => bail!("{name} is not an active, installed tool or one of their executables"),
     }
 }
+
+/// Bound both generated resources and completion scripts read from disk.
+pub(crate) const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Run one of the tool's own executables and return what it printed.
 async fn run_tool(
@@ -2080,7 +2087,7 @@ pub(crate) async fn run_resource_command(
         .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
         .current_dir(work.path())
         .with_timeout(timeout)
-        .output_isolated(4 * 1024 * 1024)
+        .output_isolated(MAX_RESOURCE_BYTES)
         .await?;
     if !output.status.success() {
         return Err(NoScript(format!(
@@ -2206,9 +2213,19 @@ async fn find_completion(
     // declarations are keyed by command, so the second is resolved to the command they
     // have for that tool.
     let named = packslip::command_name(tool);
-    let resolved = match backend.which_spawnable(config, &tv, named).await? {
-        Some(_) => None,
-        None => crate::tool_completions::command_of(config, &backend, &tv, shell).await?,
+    // A Windows interpreter script is a command even though mise cannot
+    // spawn it directly. Preserve tool-name lookup for an undeclared script
+    // named after the tool when another command supplies the completion.
+    let alias = names_tool(backend.as_ref(), tool)
+        && backend.which_spawnable(config, &tv, named).await?.is_none()
+        && (backend.which(config, &tv, named).await?.is_none()
+            || (!crate::tool_completions::has_declaration(config, &tv, named)
+                && statement(&tv.install_path())?.is_none()));
+    let resolved = if alias {
+        crate::tool_completions::ensure_not_off(config, named, shell)?;
+        crate::tool_completions::command_of(config, &backend, &tv, shell).await?
+    } else {
+        None
     };
     let command = resolved.as_deref().unwrap_or(named);
     // What `[completions]` declares for the command replaces what the release ships.
@@ -2225,8 +2242,10 @@ async fn find_completion(
         {
             return Ok(script);
         }
-        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
-            .await?;
+        crate::tool_completions::ensure_registry_not_gated(
+            config, &backend, &tv, command, shell, alias,
+        )
+        .await?;
         bail!(
             "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
@@ -2253,8 +2272,10 @@ async fn find_completion(
         {
             return Ok(script);
         }
-        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
-            .await?;
+        crate::tool_completions::ensure_registry_not_gated(
+            config, &backend, &tv, command, shell, alias,
+        )
+        .await?;
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",

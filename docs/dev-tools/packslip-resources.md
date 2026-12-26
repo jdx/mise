@@ -112,8 +112,8 @@ during installation; it does not stop on-demand completion generation.
 ### Completions for tools from other backends {#declared-completions}
 
 A tool installed with another backend, such as `aqua:` or `github:`, has no
-manifest to declare its completions. `[completions]` declares them instead: for
-each command, the command line that prints its completion script. It is
+manifest to declare its completions. In `[completions]`, give each command a
+script file or a command line that prints the script. This feature is
 experimental, so turn on
 [`experimental`](/configuration/settings.html#experimental) first.
 
@@ -153,6 +153,37 @@ experimental = true
 [completions]
 scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
 ```
+
+Before committing `file` or `files` to a shared mise.toml, upgrade every client
+that reads it. Older versions that support only `run` reject the whole config
+even with experimental completions off. For mixed versions, keep these entries
+in your own global config or use the registry default.
+Before rolling back to an older client, remove the file declarations from any
+config it reads or replace them with supported commands.
+
+For a tool that ships completion scripts in its archive, use `file`. mise
+replaces `{shell}` in the path with the shell name.
+
+```toml
+[completions]
+hyperfine = { file = "autocomplete/hyperfine.{shell}", shells = ["bash", "fish"] }
+```
+
+Use `files` when the names differ by shell. Only the listed shells use this entry.
+
+```toml
+[completions.hyperfine.files]
+bash = "autocomplete/hyperfine.bash"
+fish = "autocomplete/hyperfine.fish"
+powershell = "autocomplete/_hyperfine.ps1"
+zsh = "autocomplete/_hyperfine"
+```
+
+Paths are relative to the directory containing the active executable after
+following symlinks. Both the executable and the script must resolve inside the
+tool installation. When you press Tab, mise reads the script for that version
+without running the tool. If the file is missing, the shell keeps its previous
+completion. The shell runs the script, so use files you trust.
 
 Some tools print their completion script when an environment variable is set,
 not when they are given arguments. CLIs built on Python's Click, for example,

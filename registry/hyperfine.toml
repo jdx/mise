@@ -8,3 +8,9 @@ backends = [
 ]
 description = "A command-line benchmarking tool"
 version_order = "semver"
+
+[completions.hyperfine.files]
+bash = "autocomplete/hyperfine.bash"
+fish = "autocomplete/hyperfine.fish"
+powershell = "autocomplete/_hyperfine.ps1"
+zsh = "autocomplete/_hyperfine"

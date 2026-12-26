@@ -170,7 +170,7 @@
     },
     "completions": {
       "type": "object",
-      "description": "How the tool's commands print their shell completion scripts, keyed by command. Used as the default for [completions] when the tool is installed by this shorthand",
+      "description": "Shell completion scripts or commands that print them, keyed by command. Used as the default for [completions] when the tool is installed by this shorthand",
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
       },
@@ -203,6 +203,49 @@
               }
             },
             "required": ["run"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "shells": {
+                "type": "array",
+                "description": "Shells to load the file in (omit for all four)",
+                "items": {
+                  "type": "string",
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "file": {
+                "type": "string",
+                "description": "Script relative to the resolved executable inside the tool installation. {shell} stands for bash, zsh, fish or powershell",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              }
+            },
+            "required": ["file"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "files": {
+                "type": "object",
+                "description": "Relative completion script paths by shell",
+                "minProperties": 1,
+                "propertyNames": {
+                  "type": "string",
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": ".*\\S.*"
+                }
+              }
+            },
+            "required": ["files"],
             "additionalProperties": false
           }
         ]

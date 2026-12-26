@@ -44,6 +44,7 @@ mise registry --json --hide-aliased |
 			./scripts/registry-add-bins.sh "$registry_file" "$bins"
 		fi
 	done
+python3 ./scripts/registry-completions.py "$registry_tmpdir/registry"
 tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
 
 # Load the archive the way a floating client does before publishing it. A bad
