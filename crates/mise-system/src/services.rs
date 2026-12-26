@@ -216,8 +216,22 @@ pub fn inspect_requests(requests: &mut [ServiceRequest]) {
         }
         return;
     };
+    inspect_requests_with(&systemctl, requests);
+}
+
+fn inspect_requests_with(systemctl: &Path, requests: &mut [ServiceRequest]) {
+    // A package upgrade can return while systemd is still re-executing.
+    // Bound the wait per manager even when many units share an outage.
+    let mut system = [100, 200, 400].into_iter();
+    let mut user = system.clone();
     for request in requests {
-        request.inspection = Some(inspect_service(&systemctl, &request.unit, request.user));
+        let delays = if request.user { &mut user } else { &mut system };
+        request.inspection = Some(inspect_service(
+            systemctl,
+            &request.unit,
+            request.user,
+            delays,
+        ));
     }
 }
 
@@ -824,7 +838,14 @@ fn apply_actions_with(
     let mut commands = vec![];
     for action in actions {
         let mut request = ServiceRequest::from_action(action);
-        request.inspection = Some(inspect_service(systemctl, &request.unit, user));
+        // daemon-reload already reached the manager. Fail closed here without
+        // extending the interval after the interruption checks.
+        request.inspection = Some(inspect_service(
+            systemctl,
+            &request.unit,
+            user,
+            std::iter::empty(),
+        ));
         commands.push(request.commands_after_reload(action.notified)?);
     }
     for service_commands in commands {
@@ -895,7 +916,12 @@ impl ServiceAction {
     }
 }
 
-fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> ServiceInspection {
+fn inspect_service(
+    systemctl: &Path,
+    unit: &str,
+    user: bool,
+    mut delays: impl Iterator<Item = u64>,
+) -> ServiceInspection {
     let args = scoped(
         user,
         vec![
@@ -913,8 +939,6 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
             unit.to_string(),
         ],
     );
-    // A package upgrade can return while systemd is still re-executing.
-    let mut delays = [100, 200, 400].into_iter();
     loop {
         let output = match systemctl_output(systemctl, &args) {
             Ok(output) => output,
@@ -926,8 +950,7 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
             return parse_inspection(&String::from_utf8_lossy(&output.stdout));
         }
         let error = output_error(&output);
-        if error.contains("Failed to connect to")
-            && error.contains("Connection refused")
+        if transient_bus_error(&error)
             && let Some(ms) = delays.next()
         {
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -935,6 +958,19 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
         }
         return ServiceInspection::Unavailable(format!("systemctl show: {error}"));
     }
+}
+
+// systemctl_output sets LC_ALL=C. The bus may refuse a new connection
+// or disconnect a query it already accepted.
+fn transient_bus_error(error: &str) -> bool {
+    [
+        "Connection refused",
+        "Connection reset by peer",
+        "Transport endpoint is not connected",
+        "Message recipient disconnected from message bus without replying",
+    ]
+    .iter()
+    .any(|reason| error.contains(reason))
 }
 
 fn parse_inspection(output: &str) -> ServiceInspection {
@@ -1330,7 +1366,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn inspect_with_stub(failures: usize, message: &str) -> (ServiceRequest, usize) {
+    fn inspect_with_stub(
+        failures: usize,
+        message: &str,
+        scopes: &[bool],
+    ) -> (Vec<ServiceRequest>, usize) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let systemctl = dir.path().join("systemctl");
@@ -1338,6 +1378,7 @@ mod tests {
             &systemctl,
             format!(
                 r#"#!/bin/sh
+[ "$1" = --user ] && shift
 [ "$1" = show ] || exit 2
 echo show >> "$0.calls"
 if [ "$(wc -l < "$0.calls")" -le {failures} ]; then
@@ -1350,11 +1391,18 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut request =
-            ServiceRequest::from_toml("chrony".to_string(), Default::default()).unwrap();
-        request.inspection = Some(inspect_service(&systemctl, &request.unit, false));
+        let mut requests = scopes
+            .iter()
+            .map(|&user| {
+                let mut request =
+                    ServiceRequest::from_toml("chrony".to_string(), Default::default()).unwrap();
+                request.user = user;
+                request
+            })
+            .collect::<Vec<_>>();
+        inspect_requests_with(&systemctl, &mut requests);
         let calls = std::fs::read_to_string(dir.path().join("systemctl.calls")).unwrap();
-        (request, calls.lines().count())
+        (requests, calls.lines().count())
     }
 
     #[cfg(unix)]
@@ -1364,16 +1412,37 @@ printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
     #[cfg(unix)]
     #[test]
     fn retries_inspection_while_systemd_reexecutes() {
-        let (request, calls) = inspect_with_stub(2, REFUSED);
-        assert_eq!(calls, 3);
-        assert!(request.action(ServiceChange::default()).unwrap().is_none());
+        for error in [
+            REFUSED,
+            "Failed to get properties: Connection reset by peer",
+        ] {
+            let (requests, calls) = inspect_with_stub(2, error, &[false]);
+            assert_eq!(calls, 3);
+            assert!(
+                requests[0]
+                    .action(ServiceChange::default())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shares_retries_only_within_the_same_manager() {
+        let (requests, calls) = inspect_with_stub(6, REFUSED, &[false, false, true]);
+        assert_eq!(calls, 7);
+        assert_eq!(requests[0].plan().action, ResourceAction::Unknown);
+        assert_eq!(requests[1].plan().action, ResourceAction::Unknown);
+        assert_eq!(requests[2].plan().action, ResourceAction::Noop);
     }
 
     #[cfg(unix)]
     #[test]
     fn reports_inspection_errors_and_limits_retries() {
         for (message, expected) in [(REFUSED, 4), ("Access denied", 1)] {
-            let (request, calls) = inspect_with_stub(5, message);
+            let (requests, calls) = inspect_with_stub(5, message, &[false]);
+            let request = &requests[0];
             assert_eq!(calls, expected);
             for result in [
                 request.action(ServiceChange::default()),
