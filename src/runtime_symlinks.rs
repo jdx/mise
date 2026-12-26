@@ -173,6 +173,9 @@ pub(crate) fn publish_dependency_links(
 ) -> Result<()> {
     let backend = tv.backend()?;
     for dir in install_dirs_for(&backend) {
+        if !is_own_installs_dir(backend.ba(), &dir) && !writable_by_us(&dir) {
+            continue;
+        }
         let Some(target) = pin_target(&backend, tv, &dir) else {
             continue;
         };
@@ -192,7 +195,6 @@ pub(crate) fn publish_dependency_links(
         }
         // A different installed version may win the same prefix. Publish
         // exactly the target the normal rebuild would select.
-        let mut links = Vec::new();
         for (name, to) in list_symlinks_for_dir(config, None, None, &backend, &dir) {
             let Some(lock) = locks.get(&name) else {
                 continue;
@@ -208,22 +210,9 @@ pub(crate) fn publish_dependency_links(
                 continue;
             }
             if lock.is_none() {
-                if install_state::is_incomplete(backend.ba(), &name) {
-                    continue;
-                }
                 eyre::bail!("another install is updating {}", path.display());
             }
-            links.push((name, to));
-        }
-        #[cfg(unix)]
-        if dir.parent() == Some(crate::config::Settings::get().system_installs_dir())
-            && crate::system_install::needs_elevation(&dir)
-        {
-            crate::system_install::links(&dir, links, vec![], vec![])?;
-            continue;
-        }
-        for (name, to) in links {
-            write_runtime_link(&to, &dir.join(name))?;
+            write_runtime_link(&to, &path)?;
         }
     }
     install_state::forget_installed_checks();

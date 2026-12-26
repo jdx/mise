@@ -123,16 +123,6 @@ where
         self.graph.node_count() == 0
     }
 
-    /// Whether another node still depends on this one.
-    pub fn has_dependents(&self, key: &K) -> bool {
-        self.node_indices.get(key).is_some_and(|&idx| {
-            self.graph
-                .neighbors_directed(idx, Direction::Incoming)
-                .next()
-                .is_some()
-        })
-    }
-
     /// Keys this node still depends on. Completed nodes have left the graph,
     /// so this shrinks as dependencies finish.
     pub fn dependencies_of(&self, key: &K) -> Vec<K> {
@@ -351,7 +341,6 @@ mod tests {
 
         let first = rx.try_recv().unwrap().unwrap();
         assert_eq!(first, "a");
-        assert!(deps.has_dependents(&first));
         assert!(rx.try_recv().is_err());
 
         deps.complete_success(&"a".into());
@@ -361,7 +350,6 @@ mod tests {
         deps.complete_success(&"b".into());
         let third = rx.try_recv().unwrap().unwrap();
         assert_eq!(third, "c");
-        assert!(!deps.has_dependents(&third));
 
         deps.complete_success(&"c".into());
         let done = rx.try_recv().unwrap();
