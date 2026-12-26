@@ -293,7 +293,7 @@ impl MiseToml {
             );
         }
         for key in moved.unknown {
-            warn!(
+            crate::config::tracked_warn!(
                 "unknown key in {}: bootstrap.settings.macos.{key}",
                 display_path(path)
             );

@@ -119,7 +119,7 @@ async fn load(parent: &Path, reference: &str) -> Result<(PathBuf, String)> {
         // the copy that works, and rewrite it so the next attempt waits a
         // full ttl.
         Err(err) if age.is_some() => {
-            warn!("using the cached config include {reference}: {err:#}");
+            crate::config::tracked_warn!("using the cached config include {reference}: {err:#}");
             let body = file::read_to_string(&cache)?;
             file::write_atomic(&cache, &body)?;
             body

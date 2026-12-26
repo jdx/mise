@@ -169,11 +169,23 @@ impl Config {
             let report_unknown = report && !self.config_files.contains_key(&path);
             let mut parsed = match cached {
                 Some(parsed) => parsed,
-                None => match parse(&path, detection, report_unknown, &mut uncacheable).await {
+                None => match load_reporting(
+                    report_unknown,
+                    config_file::parse_detected(&path, detection),
+                    &mut uncacheable,
+                )
+                .await
+                {
                     // Its `include`d fragments are part of the config, as they are wherever
                     // else the config loads (see `parse_config_file`): a tool only a
                     // fragment declares is still needed.
-                    Ok(cf) => match remote_include::apply(cf.clone(), None).await {
+                    Ok(cf) => match load_reporting(
+                        report_unknown,
+                        remote_include::apply(cf.clone(), None),
+                        &mut uncacheable,
+                    )
+                    .await
+                    {
                         Ok(merged) => {
                             uncacheable |= !merged.included_paths().is_empty();
                             Ok(merged)
@@ -914,22 +926,20 @@ pub(crate) fn forget_tracked_parses() {
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 
-/// Parses a tracked config. Without `report`, problems that do not stop it from loading are
-/// only logged at debug level, and set `uncacheable`: a scan that reports them has to parse
-/// it again.
-async fn parse(
-    path: &Path,
-    detection: config_file::ConfigFileDetection,
+/// Runs `load`, a step of loading one tracked config. Without `report`, problems that do not
+/// stop it from loading are only logged at debug level, and set `uncacheable`: a scan that
+/// reports them has to load it again.
+async fn load_reporting<T>(
     report: bool,
+    load: impl std::future::Future<Output = T>,
     uncacheable: &mut bool,
-) -> Result<Arc<dyn ConfigFile>> {
-    let parse = config_file::parse_detected(path, detection);
+) -> T {
     if report {
-        return parse.await;
+        return load.await;
     }
-    let (parsed, problems) = with_quiet_tracked_config_errors(parse).await;
+    let (loaded, problems) = with_quiet_tracked_config_errors(load).await;
     *uncacheable |= problems > 0;
-    parsed
+    loaded
 }
 
 /// Runs `future` with problems in tracked configs and stubs demoted to debug output.
