@@ -1771,7 +1771,7 @@ pub(crate) fn link_target_hidden(slot: &Path) -> bool {
 }
 
 /// The absolute path the link at `slot` points to.
-fn linked_path(slot: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_path(slot: &Path) -> Option<PathBuf> {
     let target = file::resolve_symlink(slot).ok().flatten()?;
     let target = if target.is_absolute() {
         target

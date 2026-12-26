@@ -3843,7 +3843,7 @@ pub trait Backend: Debug + Send + Sync {
                 pr.set_message(format!("remove {}", would_remove.join(", ")));
             }
         } else {
-            self.cleanup_empty_installs_dir();
+            self.cleanup_empty_installs_dir(tv);
         }
         Ok(())
     }
@@ -4005,14 +4005,25 @@ pub trait Backend: Debug + Send + Sync {
             }
         }
     }
-    fn cleanup_empty_installs_dir(&self) {
+    /// Tidies the tool's directory after `tv`, whose install locks are held, was its last
+    /// installation.
+    fn cleanup_empty_installs_dir(&self, tv: &ToolVersion) {
         let installs_path = &self.ba().installs_path();
         if file::dir_subdirs(installs_path).is_ok_and(|entries| entries.is_empty()) {
             // `dir_subdirs` skips links whose target is gone, so the alias links of the
             // version just removed (`latest`, `5`, `global`) leave the directory looking
             // empty. Drop them here: once the backend metadata below is gone, nothing
             // would visit this directory again, and they would stay forever.
-            let _ = crate::runtime_symlinks::remove_missing_symlinks_in_dir(installs_path);
+            let _ = crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(
+                installs_path,
+                &[&tv.install_path(), &installs_path.join(tv.state_key())],
+            );
+            // What is left names a version that another mise is installing.
+            if crate::runtime_symlinks::missing_symlinks_in_dir(installs_path)
+                .is_ok_and(|links| !links.is_empty())
+            {
+                return;
+            }
             let _ = file::remove_file(installs_path.join(".mise.backend.toml"));
             if installs_path
                 .read_dir()

@@ -656,7 +656,9 @@ fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> 
         return Ok(false);
     }
     match installs_dir {
-        Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir)?,
+        Some(dir) => {
+            crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[install_path])?
+        }
         // An identity-layout installation's tool directory is not known once its tool is
         // no longer listed; its version links are found by the installation they name
         // instead.
@@ -758,6 +760,24 @@ mod tests {
         assert!(clean_up());
         assert!(!link.is_symlink());
         assert!(installs_dir.join("2.0.0").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleaning_up_after_a_missing_version_keeps_links_to_one_being_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = format!("purgatory-sibling-test-{}", std::process::id());
+        let installs_dir = dir.path().join(&tool);
+        std::fs::create_dir(&installs_dir).unwrap();
+        let (gone, sibling) = (installs_dir.join("1.0"), installs_dir.join("2.0"));
+        std::os::unix::fs::symlink("./1.0.0", &gone).unwrap();
+        std::os::unix::fs::symlink("./2.0.0", &sibling).unwrap();
+
+        let ba = BackendArg::from(tool.as_str());
+        let _installing = crate::toolset::install_state::lock_tool_version(&ba, "2.0.0").unwrap();
+        assert!(remove_links_to_missing(&installs_dir.join("1.0.0"), Some(&installs_dir)).unwrap());
+        assert!(!gone.is_symlink());
+        assert!(sibling.is_symlink());
     }
 
     #[test]

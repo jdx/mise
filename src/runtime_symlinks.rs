@@ -249,7 +249,11 @@ fn rebuild_symlinks_in_dir(
         // pruning below is computed here and sent along with the desired links.
         let remove = stale_generated_symlinks(backend, installs_dir, &symlinks, &alias_names)?
             .into_iter()
-            .chain(missing_symlinks_in_dir(installs_dir)?)
+            .chain(
+                missing_symlinks_in_dir(installs_dir)?
+                    .into_iter()
+                    .filter(|path| try_lock_link_target(installs_dir, path, &[]).is_some()),
+            )
             .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         // A real directory in a generated selector slot (`latest`, a version
@@ -743,11 +747,31 @@ pub fn remove_missing_symlinks(backend: Arc<dyn Backend>) -> Result<()> {
     remove_missing_symlinks_in_dir(backend.ba().installs_path())
 }
 
+/// Removes the runtime symlinks in `installs_dir` whose installation is gone. Keeps the
+/// links to one that another mise is installing: it is missing only until that install
+/// finishes.
 pub(crate) fn remove_missing_symlinks_in_dir(installs_dir: &Path) -> Result<()> {
+    remove_missing_symlinks_in_dir_holding(installs_dir, &[])
+}
+
+/// [`remove_missing_symlinks_in_dir`] for a caller that holds the install locks of the
+/// `held` paths, which cannot be taken a second time.
+pub(crate) fn remove_missing_symlinks_in_dir_holding(
+    installs_dir: &Path,
+    held: &[&Path],
+) -> Result<()> {
     if !installs_dir.exists() {
         return Ok(());
     }
     for path in missing_symlinks_in_dir(installs_dir)? {
+        let Some(_locks) = try_lock_link_target(installs_dir, &path, held) else {
+            trace!("Keeping missing symlink in use: {}", path.display());
+            continue;
+        };
+        // An install may have finished since the directory was read.
+        if !is_missing_symlink(installs_dir, &path) {
+            continue;
+        }
         trace!("Removing missing symlink: {}", path.display());
         file::remove_dir_link(&path)?;
     }
@@ -756,32 +780,74 @@ pub(crate) fn remove_missing_symlinks_in_dir(installs_dir: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Takes the locks an install of what `link` names would hold, other than the `held`
+/// ones. Does not wait: `None` when one is taken, or cannot be.
+fn try_lock_link_target(
+    installs_dir: &Path,
+    link: &Path,
+    held: &[&Path],
+) -> Option<Vec<fslock::LockFile>> {
+    use crate::install_layout::resolver;
+
+    // The version slot: what an alias (`1.0`, `latest`) names, or the link itself when
+    // it is the slot of an identity-layout installation.
+    let slot = runtime_symlink_target(link)
+        .map_or_else(|| link.to_path_buf(), |target| installs_dir.join(target));
+    // An install in that layout locks its installation, not the version slot.
+    let installation = resolver::is_compat_link_shape(&slot)
+        .then(|| resolver::linked_path(&slot))
+        .flatten();
+    let mut locks = vec![];
+    for path in std::iter::once(slot).chain(installation) {
+        if held.contains(&path.as_path()) {
+            continue;
+        }
+        match install_state::try_lock_install_path(&path) {
+            Ok(Some(lock)) => locks.push(lock),
+            Ok(None) => return None,
+            Err(err) => {
+                debug!("could not lock {}: {err:#}", path.display());
+                return None;
+            }
+        }
+    }
+    Some(locks)
+}
+
 /// Runtime symlinks whose target no longer exists.
-fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
     if !installs_dir.exists() {
         return Ok(vec![]);
     }
     let mut missing = vec![];
     for entry in std::fs::read_dir(installs_dir)? {
         let path = entry?.path();
-        // On Windows runtime symlinks are regular files containing the relative
-        // target, so `path.exists()` cannot detect a dangling pointer — resolve
-        // the stored target and check that instead. On unix this is equivalent
-        // to following the symlink. (#5260)
-        if let Some(target) = runtime_symlink_target(&path)
-            // A target this user may not look at is not known to be missing.
-            && matches!(installs_dir.join(target).try_exists(), Ok(false))
-        {
-            missing.push(path);
-        } else if crate::install_layout::resolver::is_compat_link_shape(&path)
-            && crate::install_layout::resolver::link_target(&path).is_none()
-            && !crate::install_layout::resolver::link_target_hidden(&path)
-        {
-            // A version link into the identity layout whose installation is gone.
+        if is_missing_symlink(installs_dir, &path) {
             missing.push(path);
         }
     }
     Ok(missing)
+}
+
+/// Whether `path`, an entry of `installs_dir`, is a runtime symlink whose target no
+/// longer exists.
+fn is_missing_symlink(installs_dir: &Path, path: &Path) -> bool {
+    use crate::install_layout::resolver;
+
+    // On Windows runtime symlinks are regular files containing the relative
+    // target, so `path.exists()` cannot detect a dangling pointer — resolve
+    // the stored target and check that instead. On unix this is equivalent
+    // to following the symlink. (#5260)
+    if let Some(target) = runtime_symlink_target(path)
+        // A target this user may not look at is not known to be missing.
+        && matches!(installs_dir.join(target).try_exists(), Ok(false))
+    {
+        return true;
+    }
+    // A version link into the identity layout whose installation is gone.
+    resolver::is_compat_link_shape(path)
+        && resolver::link_target(path).is_none()
+        && !resolver::link_target_hidden(path)
 }
 
 pub fn is_runtime_symlink(path: &Path) -> bool {
@@ -968,7 +1034,7 @@ mod tests {
     #[test]
     fn remove_missing_symlinks_in_dir_removes_dangling_pointers() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
-        let installs_dir = temp_dir.path().join("installs").join("dummy");
+        let installs_dir = temp_dir.path().join("installs").join("dangling-links-test");
         fs::create_dir_all(installs_dir.join("1.0.0"))?;
         // valid pointer -> concrete install
         make_symlink_or_file(Path::new("./1.0.0"), &installs_dir.join("1"))?;
@@ -983,6 +1049,70 @@ mod tests {
         // concrete install and valid pointer retained
         assert!(installs_dir.join("1.0.0").is_dir());
         assert!(is_runtime_symlink(&installs_dir.join("1")));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_missing_symlinks_in_dir_keeps_links_to_a_version_being_installed() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let tool = format!("sibling-links-test-{}", std::process::id());
+        let installs_dir = temp_dir.path().join("installs").join(&tool);
+        fs::create_dir_all(&installs_dir)?;
+        make_symlink_or_file(Path::new("./1.0.0"), &installs_dir.join("1"))?;
+        make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join("2"))?;
+        make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join("latest"))?;
+        let links = || {
+            ["1", "2", "latest"]
+                .into_iter()
+                .filter(|name| fs::symlink_metadata(installs_dir.join(name)).is_ok())
+                .collect_vec()
+        };
+
+        // Another mise is reinstalling 2.0.0.
+        let ba = crate::args::BackendArg::from(tool.as_str());
+        let installing = install_state::lock_tool_version(&ba, "2.0.0")?;
+        remove_missing_symlinks_in_dir(&installs_dir)?;
+        assert_eq!(links(), ["2", "latest"]);
+
+        // This process holds that lock itself, having removed 2.0.0.
+        remove_missing_symlinks_in_dir_holding(&installs_dir, &[&installs_dir.join("2.0.0")])?;
+        assert!(!installs_dir.exists());
+        drop(installing);
+
+        // The install failed, so nothing is coming back.
+        fs::create_dir_all(&installs_dir)?;
+        make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join("2"))?;
+        remove_missing_symlinks_in_dir(&installs_dir)?;
+        assert!(!installs_dir.exists());
+        Ok(())
+    }
+
+    /// A reinstall in the identity layout forgets the receipt first, so its version link
+    /// and the aliases that go through it look missing until it is done.
+    #[test]
+    fn remove_missing_symlinks_in_dir_keeps_links_to_an_installation_being_installed() -> Result<()>
+    {
+        use crate::install_layout::resolver;
+
+        let temp_dir = tempfile::tempdir()?;
+        let installs_dir = temp_dir
+            .path()
+            .join("installs")
+            .join("installation-links-test");
+        fs::create_dir_all(&installs_dir)?;
+        let installation =
+            dirs::INSTALL_STORE.join(format!("links-{}-abcdefgh", std::process::id()));
+        file::make_dir_link(&installation, &installs_dir.join("1.0.0"))?;
+        make_symlink_or_file(Path::new("./1.0.0"), &installs_dir.join("latest"))?;
+
+        let installing = resolver::try_lock_install(&installation)?.expect("nothing else holds it");
+        remove_missing_symlinks_in_dir(&installs_dir)?;
+        assert!(fs::symlink_metadata(installs_dir.join("1.0.0")).is_ok());
+        assert!(fs::symlink_metadata(installs_dir.join("latest")).is_ok());
+        drop(installing);
+
+        remove_missing_symlinks_in_dir(&installs_dir)?;
+        assert!(!installs_dir.exists());
         Ok(())
     }
 
@@ -1005,7 +1135,10 @@ mod tests {
     fn remove_missing_symlinks_in_dir_removes_dir_when_only_dangling_pointers_remain() -> Result<()>
     {
         let temp_dir = tempfile::tempdir()?;
-        let installs_dir = temp_dir.path().join("installs").join("dummy");
+        let installs_dir = temp_dir
+            .path()
+            .join("installs")
+            .join("only-dangling-links-test");
         fs::create_dir_all(&installs_dir)?;
         fs::write(installs_dir.join(".mise.backend.json"), "{}")?;
         make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join("2"))?;
