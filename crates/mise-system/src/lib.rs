@@ -189,7 +189,9 @@ pub use mise_config::dotfiles::DotfilesTomlConfig;
 /// Put `higher`'s settings over `base`, leaving `base` as one table of dotted keys.
 /// `appearance = { blur = .. }` and `"appearance.blur"` are the same setting, so a higher file's
 /// value wins however either file spells it. A key that continues another with a dot, such as
-/// `"com.example.overlay"` beside `"com.example"`, is a separate setting.
+/// `"com.example.overlay"` beside `"com.example"`, is a separate setting. An empty table is kept
+/// as a value: it declares no key, but replaces a lower value at its path, including in a later
+/// merge.
 pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
     let lower = std::mem::take(base);
     insert_dotted_keys(base, None, lower);
@@ -203,7 +205,9 @@ fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::
             None => key,
         };
         match value {
-            toml::Value::Table(table) => insert_dotted_keys(out, Some(&key), table),
+            toml::Value::Table(table) if !table.is_empty() => {
+                insert_dotted_keys(out, Some(&key), table)
+            }
             value => {
                 out.insert(key, value);
             }

@@ -144,10 +144,12 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
     Ok(sections)
 }
 
-/// The values of a table `merge_settings_table` built, which is already keyed by dotted keys.
+/// The values of a table `merge_settings_table` built, which is already keyed by dotted keys. An
+/// empty table only hides a lower value, so it is not a setting.
 fn dotted_values(table: toml::Table) -> impl Iterator<Item = (String, Json)> {
     table
         .into_iter()
+        .filter(|(_, value)| !value.is_table())
         .map(|(key, value)| (key, toml_to_json(value)))
 }
 
@@ -708,6 +710,19 @@ mod tests {
             assert_eq!(values["com.example.overlay"], json!(false));
             assert_eq!(values.len(), 2);
         }
+    }
+
+    #[test]
+    fn a_higher_empty_table_replaces_a_lower_value() {
+        let table = |s: &str| -> toml::Table { toml::from_str(s).unwrap() };
+        // as an included file under the one naming it, then that result over a global file
+        let mut included = toml::Table::new();
+        mise_system::merge_settings_table(&mut included, table("appearance = {}"));
+        let mut base = table("appearance = false\nsize = 2");
+        mise_system::merge_settings_table(&mut base, included);
+        let values: IndexMap<_, _> = dotted_values(base).collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values["size"], json!(2));
     }
 
     #[test]
