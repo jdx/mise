@@ -1,4 +1,5 @@
 <script setup>
+import TomlTokens from "./toml-tokens.vue";
 import { computed, ref, watch } from "vue";
 import { data } from "../settings.data";
 import { copyText } from "./clipboard";
@@ -132,7 +133,7 @@ async function copy(text) {
               {{ copied === item.snippet ? "Copied" : "Copy TOML" }}
             </button>
           </div>
-          <pre><code>{{item.snippet}}</code></pre>
+          <pre><code><TomlTokens :code="item.snippet" /></code></pre>
         </template>
       </article>
       <button v-if="results.length > limit" type="button" @click="limit += 10">

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TomlTokens from "./toml-tokens.vue";
 import { computed, ref, watch } from "vue";
 import {
   platforms,
@@ -97,7 +98,7 @@ async function copy(body: string) {
           </button>
         </div>
         <p>{{ step.note }}</p>
-        <pre><code>{{step.body}}</code></pre>
+        <pre><code><TomlTokens v-if="step.body===config" :code="config" /><template v-else>{{step.body}}</template></code></pre>
         <div v-if="step.body === config" class="links">
           <a
             download="mise.toml"

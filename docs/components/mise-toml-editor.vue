@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import TomlTokens from "./toml-tokens.vue";
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
-// page, so until then, and without scripts, the config shows as plain text.
+// page, so until then, and without scripts, the highlighted example stays visible.
 import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import { copyText } from "./clipboard";
 import { PARAM, decode, encode, playgroundUrl } from "./playground-url";
@@ -141,7 +142,10 @@ function reset() {
     :class="{ ready, compact, titled: !!title }"
   >
     <div v-if="title" class="mte-title">{{ title }}</div>
-    <pre v-if="!ready" class="mte-fallback"><code>{{ initial }}</code></pre>
+    <pre
+      v-if="!ready"
+      class="mte-fallback"
+    ><code><TomlTokens :code="initial" /></code></pre>
     <div ref="host" class="mte-host" />
     <span v-if="compact" class="mte-corner">
       <button
@@ -200,12 +204,6 @@ function reset() {
 
 <style>
 .mise-toml-editor {
-  --mte-heading: var(--vp-c-brand-1);
-  --mte-key: var(--vp-c-indigo-1);
-  --mte-string: var(--vp-c-green-1);
-  --mte-literal: var(--vp-c-yellow-1);
-  --mte-comment: var(--vp-c-text-3);
-  --mte-punctuation: var(--vp-c-text-2);
   margin: 16px 0;
 }
 

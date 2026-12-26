@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TomlTokens from "../../components/toml-tokens.vue";
 import { computed, onUnmounted, ref } from "vue";
 import { copyText } from "../../components/clipboard";
 import { playgroundUrl } from "../../components/playground-url";
@@ -165,7 +166,7 @@ onUnmounted(() => clearTimeout(copyTimeout));
         </div>
       </div>
       <div aria-live="polite" aria-atomic="true">
-        <pre><code><span v-for="(line, i) in lines" :key="i" class="editor-line"><template v-if="line.includes(' = ')">{{ line.split(' = ')[0] }} = <span class="editor-value">{{ line.split(' = ')[1] }}</span></template><span v-else class="editor-heading">{{ line }}</span>
+        <pre><code><span v-for="(line, i) in lines" :key="i" class="editor-line"><TomlTokens :code="line" />
 </span></code></pre>
         <div class="editor-result">
           <code

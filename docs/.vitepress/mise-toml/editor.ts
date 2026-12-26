@@ -20,7 +20,6 @@ import {
   bracketMatching,
   HighlightStyle,
   StreamLanguage,
-  type StringStream,
   syntaxHighlighting,
 } from "@codemirror/language";
 import { linter, lintGutter, lintKeymap } from "@codemirror/lint";
@@ -34,6 +33,7 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
+import { type ModeState, startState, token } from "./highlight.ts";
 import { tags } from "@lezer/highlight";
 import { type Analysis, analyze, type Hover } from "./analyze.ts";
 import { MiseSchema } from "./schema.ts";
@@ -48,86 +48,11 @@ export function loadSchema(): Promise<MiseSchema> {
   return schema;
 }
 
-// TOML, token by token: a key until its `=`, then a value, with inline tables and arrays
-// tracked so a key inside `{ }` reads as a key.
-type ModeState = { string: string | null; key: boolean; stack: ("{" | "[")[] };
-
 const tomlMode = StreamLanguage.define<ModeState>({
   name: "toml",
-  startState: () => ({ string: null, key: true, stack: [] }),
-  copyState: (s) => ({ string: s.string, key: s.key, stack: [...s.stack] }),
-  token(stream: StringStream, state: ModeState): string | null {
-    if (state.string) return inString(stream, state);
-    if (stream.sol() && state.stack.length === 0) state.key = true;
-    if (stream.eatSpace()) return null;
-    if (stream.peek() === "#") {
-      stream.skipToEnd();
-      return "comment";
-    }
-    if (
-      state.key &&
-      state.stack.length === 0 &&
-      stream.sol() &&
-      stream.match(/^\[\[?[^\]]*\]\]?/)
-    ) {
-      return "heading";
-    }
-    const quote = stream.match(/^('''|"""|'|")/) as RegExpMatchArray | null;
-    if (quote) {
-      state.string = quote[0];
-      return inString(stream, state);
-    }
-    if (state.key) {
-      if (stream.match(/^[A-Za-z0-9_-]+/)) return "propertyName";
-      if (stream.eat(".")) return "punctuation";
-      if (stream.eat("=")) {
-        state.key = false;
-        return "operator";
-      }
-      if (stream.eat("}")) {
-        state.stack.pop();
-        state.key = false;
-        return "bracket";
-      }
-      stream.next();
-      return null;
-    }
-    if (stream.eat("{")) {
-      state.stack.push("{");
-      state.key = true;
-      return "bracket";
-    }
-    if (stream.eat("[")) {
-      state.stack.push("[");
-      return "bracket";
-    }
-    if (stream.eat("]") || stream.eat("}")) {
-      state.stack.pop();
-      return "bracket";
-    }
-    if (stream.eat(",")) {
-      // After a comma in an inline table comes another key.
-      if (state.stack[state.stack.length - 1] === "{") state.key = true;
-      return "punctuation";
-    }
-    if (stream.match(/^(true|false)\b/)) return "bool";
-    if (
-      stream.match(
-        /^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?)?/,
-      )
-    ) {
-      return "atom";
-    }
-    if (
-      stream.match(
-        /^[+-]?(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|inf|nan|\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d[\d_]*)?)/,
-      )
-    ) {
-      return "number";
-    }
-    stream.next();
-    return null;
-  },
+  startState,
+  copyState: (s) => ({ ...s, stack: [...s.stack] }),
+  token,
   languageData: { commentTokens: { line: "#" } },
   tokenTable: {
     propertyName: tags.propertyName,
@@ -135,21 +60,6 @@ const tomlMode = StreamLanguage.define<ModeState>({
     bool: tags.bool,
   },
 });
-
-function inString(stream: StringStream, state: ModeState): string {
-  const close = state.string!;
-  while (!stream.eol()) {
-    if (stream.match(close)) {
-      state.string = null;
-      break;
-    }
-    if (close.startsWith('"') && stream.peek() === "\\") stream.next();
-    stream.next();
-  }
-  // A single-line string ends with its line, closed or not.
-  if (close.length === 1) state.string = null;
-  return state.key ? "propertyName" : "string";
-}
 
 const highlight = HighlightStyle.define([
   { tag: tags.heading, color: "var(--mte-heading)", fontWeight: "600" },

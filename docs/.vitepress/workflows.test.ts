@@ -1,3 +1,4 @@
+import { tokens } from "./mise-toml/highlight.ts";
 import { strFromU8, unzipSync } from "fflate";
 import { namedFiles } from "./project-archive.ts";
 import { projectConfig, runtimes } from "../components/setup-plan.ts";
@@ -162,5 +163,39 @@ test("all language combinations work in the playground", () => {
     assert.ok(result.tasks.has("versions"));
     for (const runtime of runtimes)
       assert.equal(config.includes(runtime.check), tools.includes(runtime));
+  }
+});
+
+test("static TOML preserves the downloaded file and highlights multiline values", () => {
+  const source = projectConfig(["node", "go", "rust"]);
+  const parts = tokens(source);
+  assert.equal(parts.map((p) => p.text).join(""), source);
+  assert.deepEqual(
+    parts.filter((p) => p.kind === "heading").map((p) => p.text),
+    ["[tools]", "[tasks.versions]"],
+  );
+  assert.deepEqual(
+    parts.filter((p) => p.kind === "propertyName").map((p) => p.text),
+    ["node", "go", "rust", "run"],
+  );
+  assert.equal(parts.filter((p) => p.kind === "string").length, 6);
+  const nested = `  [[tools.node]]
+options = { "quoted.key" = true, values = [42, "# value"] } # note
+run = """
+echo "<tag>"
+"""
+`;
+  const result = tokens(nested);
+  assert.equal(result.map((p) => p.text).join(""), nested);
+  for (const [text, kind] of [
+    ["[[tools.node]]", "heading"],
+    ['"quoted.key"', "propertyName"],
+    ["true", "bool"],
+    ["42", "number"],
+    ['"# value"', "string"],
+    ["# note", "comment"],
+    ['echo "<tag>"', "string"],
+  ]) {
+    assert.equal(result.find((p) => p.text === text)?.kind, kind, text);
   }
 });

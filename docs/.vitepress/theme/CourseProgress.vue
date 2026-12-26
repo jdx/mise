@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TomlTokens from "../../components/toml-tokens.vue";
 import { computed, ref, watch } from "vue";
 import { data } from "../course.data";
 const props = defineProps<{ page: string }>();
@@ -50,7 +51,7 @@ watch(index, () => {
           </option>
         </select>
       </label>
-      <pre><code>{{chapter.files[selected]}}</code></pre>
+      <pre><code><TomlTokens v-if="selected.endsWith('.toml')" :code="chapter.files[selected]" /><template v-else>{{ chapter.files[selected] }}</template></code></pre>
       <a
         :download="selected.split('/').pop()"
         :href="

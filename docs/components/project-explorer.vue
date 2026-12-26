@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TomlTokens from "./toml-tokens.vue";
 import { computed, ref } from "vue";
 
 const files = [
@@ -40,8 +41,12 @@ const blocked = computed(() => lock.value && tool.value?.node === "22");
       <label
         ><input type="checkbox" v-model="enabled[i]" />{{ file.name }}</label
       >
-      <code v-if="file.node">tools.node = "{{ file.node }}"</code>
-      <code v-if="file.guest">env.GUEST = "{{ file.guest }}"</code>
+      <code v-if="file.node"
+        ><TomlTokens :code="`tools.node = &quot;${file.node}&quot;`"
+      /></code>
+      <code v-if="file.guest"
+        ><TomlTokens :code="`env.GUEST = &quot;${file.guest}&quot;`"
+      /></code>
     </div>
     <label
       ><input type="checkbox" v-model="lock" />Install with --locked (only Node

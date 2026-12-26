@@ -239,12 +239,11 @@
   color: #ac98a7;
   user-select: none;
 }
-.editor-value {
-  color: #bcdca5;
-}
-.editor-heading {
-  color: #ffacc9;
-  font-weight: 600;
+.hero-editor .toml-tokens {
+  --mte-heading: #ffacc9;
+  --mte-key: #c9c8ff;
+  --mte-string: #bcdca5;
+  --mte-punctuation: #dbc9d5;
 }
 .editor-result {
   background: #19151c;
