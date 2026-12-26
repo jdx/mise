@@ -97,15 +97,10 @@ pub(crate) async fn ensure_registry_not_gated(
         .iter()
         .find(|completion| completion.command == command && completion.covers(shell));
     // `command` may name the tool rather than one of its executables
-    if found.is_none()
-        && backend
-            .which_spawnable(config, tv, command)
-            .await?
-            .is_none()
-    {
+    if found.is_none() && backend.which(config, tv, command).await?.is_none() {
         for completion in listed.iter().filter(|completion| completion.covers(shell)) {
             if backend
-                .which_spawnable(config, tv, completion.command)
+                .which(config, tv, completion.command)
                 .await?
                 .is_some()
             {
@@ -311,7 +306,7 @@ async fn read_script(
         ))
     };
     let executable = backend
-        .which_spawnable(config, tv, command)
+        .which(config, tv, command)
         .await?
         .ok_or_else(|| eyre::eyre!("cannot locate {command} in {}", tv.style()))?;
     // Only absence should retire the loader. Other I/O errors may clear
@@ -518,7 +513,7 @@ pub(crate) async fn command_of(
     }
     let mut commands = vec![];
     for name in names {
-        if backend.which_spawnable(config, tv, &name).await?.is_some() {
+        if backend.which(config, tv, &name).await?.is_some() {
             commands.push(name);
         }
     }
