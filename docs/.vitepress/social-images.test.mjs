@@ -203,7 +203,7 @@ test("built-page checks offer the showreel as og:video on the homepage only", ()
     <meta name="twitter:card" content="summary_large_image">`;
   const vtt = "WEBVTT\n";
   const player = (video = src, poster = posterSrc) => `
-    <a class="action-btn" href="/#showreel">Watch the demo</a>
+    <a class="action-btn" href="/#showreel">Watch video tour</a>
     <section id="showreel" class="home-showreel"><video src="${video}" poster="${poster}" preload="none"><track kind="chapters" src="/showreel-chapters.vtt?v=${version(Buffer.from(vtt))}"></video></section>`;
   const homeWith = (url, body = player()) =>
     page("", "Home", home, {
@@ -274,7 +274,7 @@ test("built-page checks offer the showreel as og:video on the homepage only", ()
       ),
     );
     expectFailure(/The player's poster is not the deployed render's/);
-    // Watch the demo needs the player's anchor.
+    // Watch video tour needs the player's anchor.
     writeFileSync(
       join(dir, "index.html"),
       homeWith(
@@ -319,12 +319,12 @@ test("built-page checks offer the showreel as og:video on the homepage only", ()
     expectFailure(/The homepage has a player but no showreel\.mp4/);
     writeFileSync(
       join(dir, "index.html"),
-      plain + '<a href="/#showreel">Watch the demo</a>',
+      plain + '<a href="/#showreel">Watch video tour</a>',
     );
     expectFailure(/A link to \/#showreel, but no showreel\.mp4/);
     writeFileSync(
       join(dir, "index.html"),
-      plain + '<a href="/demo">Watch the demo</a>',
+      plain + '<a href="https://mise.jdx.dev/#showreel">Watch video tour</a>',
     );
     const without = check();
     assert.equal(without.status, 0, without.stderr);

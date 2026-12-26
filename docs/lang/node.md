@@ -26,6 +26,25 @@ personal default; a project's version overrides it inside that project.
 [FAQ](/faq.html#what-is-the-difference-between-nodejs-and-node-or-golang-and-go).
 For project recipes, see the [Node.js cookbook](/mise-cookbook/nodejs.html).
 
+## Project checks in your editor and CI {#project-checks}
+
+For an npm project with a test script and installed packages, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+node = "26"
+
+[tasks.test]
+run = "npm test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which node` from the project root.
+
+Run `mise exec -- node -p process.execPath` and compare the path with the debugger runtime. For a clean install from a committed package lock, run `mise exec -- npm ci` first.
+
 ## Choosing a version
 
 | Request            | Selects                                                           |

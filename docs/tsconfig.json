@@ -1,5 +1,7 @@
 {
   "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
     "module": "esnext",
     "target": "esnext",
     "moduleResolution": "bundler",

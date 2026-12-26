@@ -37,6 +37,13 @@ const tag = computed(
         (<span v-html="setting.typeHint"></span>)</template
       >
     </li>
+    <li>
+      <a href="/cli/settings/get.html">Inspect</a> with
+      <code>mise settings get {{ setting.key }}</code> ·
+      <a href="/configuration/settings.html#change-a-setting"
+        >Change a setting</a
+      >
+    </li>
     <li>Default: <span v-html="setting.default"></span></li>
     <li v-if="setting.env">
       Environment variable: <code>{{ setting.env }}</code

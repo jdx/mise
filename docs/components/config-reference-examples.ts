@@ -2305,7 +2305,7 @@ export function exampleFor(path: string): string | undefined {
   const task = path.match(
     /^(tasks|task_templates)\.<name>\.((?:tools|packages|env|vars)\..+)$/,
   );
-  const base = task && exampleFor(task[2]);
+  const base = task ? exampleFor(task[2]) : undefined;
   if (task && base !== undefined) {
     const prefix = `${task[1]}.${taskSections[task[1] as keyof typeof taskSections]}`;
     return base.replace(

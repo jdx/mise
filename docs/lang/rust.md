@@ -22,6 +22,25 @@ In a Cargo project, run `mise exec -- cargo build` or a mise task. These
 commands select the toolchain through mise and do not need shell activation.
 Add `-g` to `mise use` for a personal default.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Cargo workspace, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+rust = "1.99"
+
+[tasks.test]
+run = "cargo test --workspace"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which rustc` from the project root.
+
+Check `mise exec -- rustup show active-toolchain` and the toolchain your language server uses. A rustup proxy path alone cannot identify the active toolchain.
+
 ## Choosing a version
 
 | Request                   | Selects                                                        |

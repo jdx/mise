@@ -8,11 +8,9 @@ Install mise, then give a project its own Node.js version, an environment
 variable and a task. Steps 1 to 3 work without changing your shell
 configuration; step 4 adds optional shell activation.
 
-Joining a project that already has a `mise.toml`? Install mise (step 1), read
-the project's `mise.toml` (see [trust](#trust)), then run `mise install` in the
-project directory and `mise tasks ls` to list its tasks.
-[Use mise in an existing project](/walkthrough.html) covers adding mise to a
-project that does not use it yet.
+Joining a team? [Start from a checkout](/learn/join.html). To add mise to
+a repository, follow the [existing project guide](/walkthrough.html).
+For a hands-on course, [build Hello from scratch](/learn/).
 
 ## 1. Install mise {#installing-mise-cli}
 

@@ -119,6 +119,7 @@ mise install --include-task-tools
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tools).
 - [Installing and selecting tools](/dev-tools/).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

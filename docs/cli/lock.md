@@ -188,6 +188,7 @@ mise lock --global
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#settings).
 - [Lockfiles and strict installation](/dev-tools/mise-lock.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -94,6 +94,7 @@ mise tasks add --json --dry-run deploy --confirm "Deploy to production?" -- ./de
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tasks).
 - [TOML tasks](/tasks/toml-tasks.html).
 - [`mise tasks [FLAGS] [TASK] [SUBCOMMAND]`](/cli/tasks.html).
 - [Global flags and argument syntax](/cli/#global-flags).

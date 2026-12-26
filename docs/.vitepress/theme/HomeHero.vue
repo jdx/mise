@@ -1,91 +1,56 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue";
+import { copyText } from "../../components/clipboard";
+import { playgroundUrl } from "../../components/playground-url";
 import { data as showreel } from "../showreel.data";
 
-// With a rendered showreel, "Watch the demo" goes to the player under the
-// hero; builds without one keep the recorded demo page.
-const demoLink = showreel ? "/#showreel" : "/demo";
+// Preview builds without MP4s can still link to the published player.
+const videoLink = showreel ? "/#showreel" : "https://mise.jdx.dev/#showreel";
 
 const examples = [
   {
-    name: "Tools",
-    section: "[tools]",
-    lines: ['node = "24"', 'python = "3.14"'],
-    command: "mise install",
-    output: ["✓ installed 2 tools in 6.2s: node@24.21.0, python@3.14.8"],
-    caption: "Tool versions for this project",
-    link: "/dev-tools/",
+    name: "Node.js",
+    tool: "node",
+    version: "24",
+    variable: "NODE_ENV",
+    value: "development",
+    run: "node -p process.env.NODE_ENV",
   },
   {
-    name: "Environments",
-    section: "[env]",
-    lines: [
-      'DATABASE_URL = "postgres://localhost/app"',
-      '_.file = ".env.local"',
-    ],
-    command: "mise set",
-    output: [
-      "key           value                    source",
-      "DATABASE_URL  postgres://localhost/app ~/my-project/mise.toml",
-      "API_KEY       dev-key                  ~/my-project/.env.local",
-    ],
-    caption: "Project environment variables",
-    link: "/environments/",
+    name: "Python",
+    tool: "python",
+    version: "3.14",
+    variable: "PYTHONUSERBASE",
+    value: "./.local",
+    run: "python -m site --user-base",
   },
   {
-    name: "Tasks",
-    section: "[tasks.lint]",
-    lines: ['run = "ruff check"'],
-    command: "mise run lint",
-    output: ["[lint] $ ruff check", "All checks passed!"],
-    caption: "A named command to lint the project",
-    link: "/tasks/",
-  },
-  {
-    name: "Bootstrap",
-    section: "[bootstrap.packages]",
-    lines: ['"apt:tmux" = "latest"', '"apt:tree" = "latest"'],
-    command: "mise bootstrap status",
-    output: [
-      "Part      Item      Current  State",
-      "packages  apt:tmux           missing",
-      "packages  apt:tree           missing",
-    ],
-    caption: "System packages for this machine",
-    link: "/bootstrap.html",
+    name: "Bun",
+    tool: "bun",
+    version: "1",
+    variable: "PORT",
+    value: "3000",
+    run: "bun -p Bun.env.PORT",
   },
 ];
-const selected = ref(0);
-const active = computed(() => examples[selected.value]);
+const active = ref(examples[0]);
+const lines = computed(() => [
+  "[tools]",
+  `${active.value.tool} = "${active.value.version}"`,
+  "",
+  "[env]",
+  `${active.value.variable} = "${active.value.value}"`,
+  "",
+  "[tasks.check]",
+  `run = "${active.value.run}"`,
+]);
 const copyState = ref("Copy");
 const installCommand = "curl -fsSL https://mise.run | sh";
 const installCode = ref<HTMLElement | null>(null);
 let copyTimeout: ReturnType<typeof setTimeout> | undefined;
 
 async function copyInstall() {
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(installCommand);
-    copied = true;
-  } catch {
-    // Keep copy working when the Clipboard API is unavailable or denied.
-    const button = document.activeElement;
-    const textarea = document.createElement("textarea");
-    textarea.value = installCommand;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      // Select the visible command below if neither clipboard method works.
-    } finally {
-      textarea.remove();
-      if (button instanceof HTMLElement) button.focus({ preventScroll: true });
-    }
-  }
+  const copied = await copyText(installCommand);
   clearTimeout(copyTimeout);
   if (!installCode.value) return;
   if (copied) {
@@ -111,103 +76,144 @@ onUnmounted(() => clearTimeout(copyTimeout));
 <template>
   <section class="home-hero" aria-labelledby="home-title">
     <div class="hero-copy">
-      <a class="hero-song" href="/mise-en-place.html">
-        <span class="hero-song-play" aria-hidden="true">▶</span>
-        <span
-          ><strong>mise run</strong>, the theme song<span
-            class="hero-song-extra"
-          >
-            and music video</span
-          ></span
+      <div class="hero-top">
+        <p class="hero-name">mise-en-place <span>/meez/</span></p>
+        <a href="/mise-en-place.html"
+          ><span aria-hidden="true">♫</span> mise run music video</a
         >
-        <span class="hero-song-arrow" aria-hidden="true">→</span>
-      </a>
-      <h1 id="home-title" class="hero-title">mise-en-place</h1>
-      <p class="hero-meaning">Dev tools, env vars, and tasks in one CLI</p>
-      <p class="hero-pronunciation">
-        mise is pronounced <strong>“meez”</strong>
-      </p>
+      </div>
+      <h1 id="home-title">
+        Your dev setup,<br />
+        <em
+          >in one file.<svg aria-hidden="true" viewBox="0 0 330 18" fill="none">
+            <path
+              d="M4 15C87 2 205 -1 326 10C229 6 99 9 22 17Z"
+              fill="currentColor"
+            /></svg
+        ></em>
+      </h1>
       <p class="hero-lede">
-        mise installs a project's tools, sets its environment variables, and
-        runs its tasks from one <code>mise.toml</code> that works in your shell,
-        editor, and CI. With <code>mise bootstrap</code>, it can also set up a
-        whole machine: packages, dotfiles, and services.
+        mise installs your tools, loads environment variables, and runs tasks
+        from a single <code>mise.toml</code>. Share it across your shell,
+        editor, and CI.
       </p>
       <div class="hero-actions">
-        <a class="action-btn action-btn-brand" href="/getting-started.html">
-          Get started <span aria-hidden="true">→</span>
-        </a>
-        <a class="action-btn action-btn-alt" :href="demoLink">Watch the demo</a>
+        <a class="hero-start" href="/learn/"
+          >Get started <span aria-hidden="true">→</span></a
+        >
+        <a :href="videoLink"
+          ><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18">
+            <circle
+              cx="9"
+              cy="9"
+              r="8"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+            />
+            <path d="M7 5.5v7L13 9Z" fill="currentColor" /></svg
+          >Watch video tour</a
+        >
       </div>
       <div class="hero-install">
-        <span class="install-prompt" aria-hidden="true">$</span>
+        <span aria-hidden="true">$</span>
         <code ref="installCode" tabindex="-1">{{ installCommand }}</code>
         <button
           type="button"
           aria-label="Copy mise install command"
           @click="copyInstall"
         >
-          <span aria-live="polite">{{ copyState }}</span>
+          <svg
+            v-if="copyState === 'Copy'"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            aria-hidden="true"
+          >
+            <rect x="8" y="8" width="13" height="13" rx="2" />
+            <path
+              d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"
+            />
+          </svg>
+          <span aria-live="polite">{{
+            copyState === "Copy" ? "" : copyState
+          }}</span>
         </button>
       </div>
       <p class="hero-install-note">
-        macOS &amp; Linux <span aria-hidden="true">·</span>
-        <a href="/installing-mise.html#windows">Installing on Windows?</a>
+        macOS &amp; Linux ·
+        <a href="/installing-mise.html#windows">Windows</a> ·
+        <a href="/installing-mise.html">All install methods</a>
       </p>
     </div>
-    <div class="hero-workbench">
-      <div class="workbench-bar">
-        <span class="workbench-file"
-          ><span aria-hidden="true">≡</span> mise.toml</span
-        >
-        <span>Example configuration</span>
-      </div>
-      <div
-        class="workbench-select"
-        role="group"
-        aria-label="Explore mise features"
-      >
-        <button
-          v-for="(example, index) in examples"
-          :key="example.name"
-          type="button"
-          :aria-pressed="selected === index"
-          aria-controls="workbench-example"
-          @click="selected = index"
-        >
-          {{ example.name }}
-        </button>
-      </div>
-      <div id="workbench-example" aria-live="polite" aria-atomic="true">
-        <div class="workbench-config">
-          <p class="workbench-comment"># {{ active.caption }}</p>
-          <pre
-            :aria-label="`${active.name} configuration example`"
-          ><code><span class="workbench-section">{{ active.section }}</span>
-<span v-for="line in active.lines" :key="line" class="workbench-line">{{ line.split(' = ')[0] }}<span class="workbench-equals"> = </span><span class="workbench-value">{{ line.split(' = ')[1] }}</span>
-</span></code></pre>
-        </div>
-        <div class="workbench-terminal">
-          <p class="workbench-terminal-label">
-            Example output <span>~/my-project</span>
-          </p>
-          <pre><code><span class="workbench-prompt">$</span> {{ active.command }}
-<span v-for="line in active.output" :key="line" class="workbench-output">{{ line }}
-</span></code></pre>
+    <div class="hero-editor">
+      <div class="editor-head">
+        <span>mise.toml</span>
+        <div role="group" aria-label="Example runtime">
+          <button
+            v-for="example in examples"
+            :key="example.tool"
+            type="button"
+            :aria-pressed="active.tool === example.tool"
+            @click="active = example"
+          >
+            {{ example.name }}
+          </button>
         </div>
       </div>
-      <a class="workbench-guide" :href="active.link"
-        >Explore {{ active.name.toLowerCase() }}
-        <span aria-hidden="true">→</span></a
-      >
+      <div aria-live="polite" aria-atomic="true">
+        <pre><code><span v-for="(line, i) in lines" :key="i" class="editor-line"><template v-if="line.includes(' = ')">{{ line.split(' = ')[0] }} = <span class="editor-value">{{ line.split(' = ')[1] }}</span></template><span v-else class="editor-heading">{{ line }}</span>
+</span></code></pre>
+        <div class="editor-result">
+          <code
+            ><span aria-hidden="true">$</span> mise run check<br />{{
+              active.value
+            }}</code
+          >
+          <a :href="playgroundUrl(lines.join('\n'))"
+            >Edit in playground <span aria-hidden="true">→</span></a
+          >
+        </div>
+      </div>
     </div>
   </section>
-  <div class="hero-footnote">
-    <span>Open source, MIT licensed</span>
-    <ul aria-label="About mise">
-      <li>macOS, Linux &amp; Windows</li>
-      <li>Written in Rust</li>
-      <li>Releases several times a week</li>
-    </ul>
-  </div>
+  <nav class="hero-guides" aria-label="What mise manages">
+    <a href="/dev-tools/" class="pillar-tools">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"
+        />
+      </svg>
+      <strong>Dev tools</strong>
+      Pin versions per project
+    </a>
+    <a href="/environments/" class="pillar-env">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 7h3m6 0h9M3 17h9m6 0h3" />
+        <circle cx="9" cy="7" r="3" />
+        <circle cx="15" cy="17" r="3" />
+      </svg>
+      <strong>Environments</strong>
+      Load variables and secrets
+    </a>
+    <a href="/tasks/" class="pillar-tasks">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="16" rx="3" />
+        <path d="m6 9 3 3-3 3m6 0h5" />
+      </svg>
+      <strong>Tasks</strong>
+      Run commands in parallel
+    </a>
+    <a href="/bootstrap.html" class="pillar-boot">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <path d="M12 17v4m-5 0h10M9 10l2 2 4-4" />
+      </svg>
+      <strong>Bootstrap</strong>
+      Set up a new machine
+    </a>
+  </nav>
 </template>

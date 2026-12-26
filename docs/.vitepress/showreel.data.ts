@@ -4,8 +4,8 @@
 // rendered files' versioned URLs, the reel's length, and its chapters with
 // the captions they show, for the screen-reader list under the player. It is
 // null when this build has no render, and then the page is exactly what it
-// is without one: no player, no og:video, and "Watch the demo" goes to
-// /demo. Only the capture set and the timeline are read for the chapters
+// is without one: no player, no og:video, and "Watch video tour" links
+// to the published player. Only the capture set and the timeline are read for the chapters
 // (or the chapters kept with the render, SHOWREEL_CHAPTERS); nothing that
 // draws is imported, so it is safe in the config and on the server.
 import { createHash } from "node:crypto";

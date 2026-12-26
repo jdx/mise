@@ -286,6 +286,22 @@ const guides: Record<string, [string, string]> = {
   which: ["Shims and executable lookup", "/dev-tools/shims.html"],
 };
 
+const examples: Record<string, string> = {
+  use: "tools",
+  install: "tools",
+  exec: "tools",
+  ls: "tools",
+  which: "tools",
+  set: "env",
+  unset: "env",
+  env: "env",
+  "tasks add": "tasks",
+  "tasks info": "tasks",
+  run: "tasks",
+  lock: "settings",
+  upgrade: "settings",
+};
+
 const categories = [
   [
     "Install and inspect tools",
@@ -478,7 +494,10 @@ function main(cliDir = resolve(docsDir, "cli")) {
       const parentLink = parent.length
         ? `[\`mise ${parentUsage}\`](/cli/${parent.join("/")}.html)`
         : "[All commands](/cli/)";
-      page += `\n\n${navigationMarker}\n\n## Related documentation\n\n- [${guide[0]}](${guide[1]}).\n- ${parentLink}.\n- [Global flags and argument syntax](/cli/#global-flags).\n`;
+      const example = examples[name]
+        ? `- [Command and mise.toml example](/reference/#${examples[name]}).\n`
+        : "";
+      page += `\n\n${navigationMarker}\n\n## Related documentation\n\n${example}- [${guide[0]}](${guide[1]}).\n- ${parentLink}.\n- [Global flags and argument syntax](/cli/#global-flags).\n`;
     } else {
       page = page.replace(
         /^(?:- )?\*\*Usage:\*\* `[^\n]+`/m,

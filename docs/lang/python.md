@@ -25,6 +25,36 @@ project's dependencies into a [virtual environment](#automatic-virtualenv-activa
 See the [Python cookbook](/mise-cookbook/python.html) for project recipes,
 including uv projects.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a project with standard-library tests in `tests/`, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+python = "3.14"
+
+[tasks.test]
+run = "python -m unittest discover -s tests"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which python` from the project root.
+
+Compare `mise exec -- python -c "import sys; print(sys.executable)"` with your editor interpreter. With a virtualenv, select its Python executable in the editor.
+
+### Choose a package workflow
+
+| Project files      | Run tests                                                                                                                    | Interpreter for the editor                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `requirements.txt` | [Create the project virtualenv](/mise-cookbook/python.html#a-python-project-with-virtualenv) and run `mise run test`         | The virtualenv's Python                                             |
+| `uv.lock`          | [Sync the uv project](/mise-cookbook/python.html#mise-uv) and run `mise exec -- uv run python -m unittest discover -s tests` | The Python in `UV_PROJECT_ENVIRONMENT` if set, otherwise in `.venv` |
+| `poetry.lock`      | With Poetry installed, run `mise exec -- poetry install` and `mise exec -- poetry run python -m unittest discover -s tests`  | The path from `mise exec -- poetry env info --executable`           |
+
+Use one environment manager per project. To install a standalone Python CLI
+in isolation, see [the PyPI backend](/dev-tools/backends/pypi.html).
+
 ## Choosing a version
 
 | Request             | Selects                                            |

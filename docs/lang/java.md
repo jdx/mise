@@ -20,6 +20,25 @@ mise exec -- javac -version
 Use `mise use -g java@temurin-25` for a personal default. Naming the vendor
 makes the project's distribution choice explicit.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Gradle project with an executable wrapper on macOS or Linux, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+java = "temurin-25"
+
+[tasks.test]
+run = "./gradlew test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which java` from the project root.
+
+Compare the JVM in `mise exec -- ./gradlew --version` with your IDE’s Gradle JVM. A Gradle toolchain can select a different compiler.
+
 ## Choosing a vendor and version {#choosing-a-version}
 
 | Request                  | Selects                                                                                   |

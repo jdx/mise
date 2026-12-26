@@ -7,59 +7,55 @@ https://mise.jdx.dev/llms-full.txt has every page in one file. mise also holds t
 pages for the version that is installed, as a skill for coding agents:
 `mise skills ls` prints where.
 
-## Start here
+## Learn
+
+- [Choose a starting point](https://mise.jdx.dev/learn/index.md): Choose a path through mise, from joining a team to building a development environment from scratch.
+- [Join a project](https://mise.jdx.dev/learn/join.md): Go from a fresh checkout to the first successful task without rewriting the project's tool versions.
+- [Switch to mise](https://mise.jdx.dev/learn/migrate.md): Move from asdf, nvm, pyenv, direnv, Make or package scripts with a reversible first step.
+
+## Build a project
+
+- [1. Run a tool](https://mise.jdx.dev/learn/run.md): Start the Hello project and run a specific Node.js version without changing your shell.
+- [2. Choose a runtime](https://mise.jdx.dev/learn/runtime.md): Save Node 24 in mise.toml and write a greeting program that runs with the project runtime.
+- [3. Load variables](https://mise.jdx.dev/learn/env.md): Pass a name to Hello through the environment and keep personal values out of version control.
+- [4. Write tasks](https://mise.jdx.dev/learn/tasks.md): Write a test for Hello and give local development and CI a common check task.
+- [5. Share the project](https://mise.jdx.dev/learn/team.md): Commit Hello and verify that a clean clone works without personal configuration.
+- [6. Run in CI](https://mise.jdx.dev/learn/ci.md): Run the Hello check task on GitHub Actions with the same mise.toml used on your machine.
+- [7. Lock and upgrade](https://mise.jdx.dev/learn/lock.md): Lock Hello's toolchain for development and Linux CI, then rehearse an upgrade.
+- [8. Add a second project](https://mise.jdx.dev/learn/monorepo.md): Give a second project its own task while sharing the Hello repository's Node version.
+- [9. Set up a machine](https://mise.jdx.dev/learn/machine.md): Preview machine setup separately from the Hello repository and decide what belongs in personal configuration.
+
+## Setup
 
 - [Getting started](https://mise.jdx.dev/getting-started.md): Install mise, then give a project its own Node.js version, environment variable, and task.
 - [Installing mise](https://mise.jdx.dev/installing-mise.md): Install mise on macOS, Linux, or Windows, verify the executable, and keep it up to date.
 - [Shell setup](https://mise.jdx.dev/shell-setup.md): Add mise activation to bash, zsh, fish, PowerShell, Nushell, Xonsh, or Elvish, and install shell completions.
 - [Existing projects](https://mise.jdx.dev/walkthrough.md): Adopt mise in an existing repository, share the setup with your team, and run the project's commands as tasks.
+
+## Guides
+
+- [Find a guide](https://mise.jdx.dev/guides/index.md): Choose a workflow for a project, team, editor, CI runner or development machine.
 - [Editors and IDEs](https://mise.jdx.dev/ide-integration.md): Connect your editor, language servers, debugger, and dev containers to the tools mise manages.
 - [Continuous integration](https://mise.jdx.dev/continuous-integration.md): Use the same mise.toml in CI and development so both environments select the same tools.
 - [Docker](https://mise.jdx.dev/mise-cookbook/docker.md): Run mise in Docker: choose an official image, install project tools during a build, and share tools between users.
 - [Coding agents](https://mise.jdx.dev/agents.md): Put a project's mise tools and environment variables on the PATH of a coding agent's non-interactive shell, with a tested Claude Code hook.
 - [AI assistants (MCP)](https://mise.jdx.dev/mcp.md): Connect an AI assistant to a project's mise tools, tasks, environment, and config through the mise MCP server.
 
-## Dev tools
+## Cookbook
 
-- [Overview](https://mise.jdx.dev/dev-tools/index.md): Install tools such as Node.js and Python, pick their versions per project, and upgrade or remove them.
-- [Version requests and version files](https://mise.jdx.dev/dev-tools/versions.md): Write version requests such as 24, latest or prefix:1.20, and choose which version files mise reads.
-- [Tool options](https://mise.jdx.dev/dev-tools/tool-options.md): Set options on a tool in mise.toml or on the command line, such as its platforms, install dependencies, install environment, and postinstall command.
-- [Registry](https://mise.jdx.dev/registry.md): Look up the short tool names mise knows and the backends each one installs from.
-- [Backends](https://mise.jdx.dev/dev-tools/backends/index.md): Choose a tool's backend, write backend identifiers, and control which backend a short name uses.
-- [aqua](https://mise.jdx.dev/dev-tools/backends/aqua.md): Install prebuilt release binaries from aqua registry recipes, with signature and provenance checks.
-- [asdf (legacy)](https://mise.jdx.dev/dev-tools/backends/asdf.md): Install tools with legacy asdf plugins, Git repositories of shell scripts, on Linux and macOS.
-- [cargo](https://mise.jdx.dev/dev-tools/backends/cargo.md): Install Rust command-line tools from crates.io or Git, as prebuilt binaries or built with Cargo.
-- [conda](https://mise.jdx.dev/dev-tools/backends/conda.md): Install conda packages and their dependencies from conda-forge or another channel, without conda.
-- [dotnet](https://mise.jdx.dev/dev-tools/backends/dotnet.md): Install .NET command-line tools from NuGet with dotnet tool install, each into its own directory.
-- [forgejo](https://mise.jdx.dev/dev-tools/backends/forgejo.md): Install prebuilt tools from Forgejo release assets on Codeberg or another Forgejo server.
-- [gem](https://mise.jdx.dev/dev-tools/backends/gem.md): Install Ruby command-line applications from RubyGems, each in its own directory and GEM_HOME.
-- [github](https://mise.jdx.dev/dev-tools/backends/github.md): Install prebuilt tools from GitHub releases, with the asset options gitlab and forgejo share.
-- [gitlab](https://mise.jdx.dev/dev-tools/backends/gitlab.md): Install prebuilt tools from GitLab release links on gitlab.com or a self-managed instance.
-- [go](https://mise.jdx.dev/dev-tools/backends/go.md): Build and install Go command-line packages with go install, using the Go version configured in mise.
-- [http](https://mise.jdx.dev/dev-tools/backends/http.md): Install a binary, script or archive from a URL, with URL templates, version lists and checksums.
-- [nix (experimental)](https://mise.jdx.dev/dev-tools/backends/nix.md): Install nixpkgs tools and build, run, or develop local Nix flakes with mise, powered by jdix, without installing Nix.
-- [npm](https://mise.jdx.dev/dev-tools/backends/npm.md): Install npm command-line packages, each in its own directory, with the embedded aube installer.
-- [packslip](https://mise.jdx.dev/dev-tools/backends/packslip.md): Install tools from signed packslip releases, with publisher verification, checksum checks, and version-matched completions and skills.
-- [Verification and policy](https://mise.jdx.dev/dev-tools/packslip-verification.md): Understand how mise finds packslip releases, verifies their publishers, enforces trust policies, and picks a build for your platform.
-- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use man pages, shell completions, and agent skills from packslip releases, plus declare completions for tools from other backends.
-- [pypi](https://mise.jdx.dev/dev-tools/backends/pypi.md): Install Python command-line applications from PyPI or Git into isolated environments.
-- [s3](https://mise.jdx.dev/dev-tools/backends/s3.md): Install tools from Amazon S3 or S3-compatible storage such as MinIO, using your AWS credentials.
-- [spinel (experimental)](https://mise.jdx.dev/dev-tools/backends/spinel.md): Compile a Ruby command-line tool from GitHub into a native executable with Spinel.
-- [spm](https://mise.jdx.dev/dev-tools/backends/spm.md): Install Swift package executables from GitHub or GitLab, from an artifact bundle or a source build.
-- [vfox](https://mise.jdx.dev/dev-tools/backends/vfox.md): Install tools with vfox plugins: Lua plugins that run on Linux, macOS and Windows.
-- [Shims](https://mise.jdx.dev/dev-tools/shims.md): Choose between shell activation, shims and mise exec, and run the right tool version from editors and scripts.
-- [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.md): Use [tool_alias] to point a tool name at a different backend or give a version request a stable name.
-- [Tool stubs](https://mise.jdx.dev/dev-tools/tool-stubs.md): Commit an executable file that names one tool and version, so ./bin/tool installs and runs it through mise.
-- [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
-- [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
-- [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
-- [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
-- [Update pull requests (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
-- [Git provider tokens](https://mise.jdx.dev/dev-tools/github-tokens.md): Set GitHub, GitLab, and Forgejo tokens for private releases, self-hosted instances, and higher API rate limits.
-- [System installs](https://mise.jdx.dev/dev-tools/system-installs.md): Install tools into a shared system directory so every user account on a machine can run one copy.
-- [OCI images (experimental)](https://mise.jdx.dev/dev-tools/mise-oci.md): Build container images from a project's mise.toml with one OCI layer per tool, then run them locally or push them to a registry.
-- [Identity install layout (experimental)](https://mise.jdx.dev/dev-tools/install-layout.md): Name each tool installation by what it is, so shorthands share one install and variants of one version coexist.
-- [Migrating from asdf](https://mise.jdx.dev/dev-tools/comparison-to-asdf.md): Move projects and personal defaults from asdf to mise, with command equivalents and the differences to expect.
+- [Cookbook overview](https://mise.jdx.dev/mise-cookbook/index.md): Find working recipes for project tools, tasks, services, Docker, CI, coding agents and machine setup.
+- [Everyday workflows](https://mise.jdx.dev/mise-cookbook/workflows.md): Move from nvm, pyenv, direnv and Make, keep credentials local, and run Python tests in a uv virtual environment.
+- [Services and worktrees](https://mise.jdx.dev/mise-cookbook/services.md): Start PostgreSQL and Redis for integration tests and assign a development port to each Git worktree.
+- [Team automation](https://mise.jdx.dev/mise-cookbook/team.md): Share checks across a monorepo, run a coding agent's checks, build a small Docker image and preview macOS setup.
+- [Tips and tricks](https://mise.jdx.dev/tips-and-tricks.md): Apply short recipes for everyday mise commands, scripts, configuration, shell prompts, and Intel tools on Apple silicon.
+- [Bazel](https://mise.jdx.dev/mise-cookbook/bazel.md): Install the Bazel version a project pins in .bazelversion, or run Bazelisk, with mise.
+- [C++ and CMake](https://mise.jdx.dev/mise-cookbook/cpp.md): Install CMake with mise and define configure, build and clean tasks for a C++ project.
+- [Neovim](https://mise.jdx.dev/mise-cookbook/neovim.md): Highlight scripts embedded in mise.toml and metadata in file tasks, then add language-server features with otter.nvim.
+- [Node.js](https://mise.jdx.dev/mise-cookbook/nodejs.md): Pin Node.js and a package manager per project, run package scripts as tasks, and replace Corepack.
+- [Python](https://mise.jdx.dev/mise-cookbook/python.md): Set up Python projects with mise: a requirements.txt virtualenv, a uv project, and uv scripts with inline dependencies.
+- [Ruby on Rails](https://mise.jdx.dev/mise-cookbook/ruby.md): Select Ruby from a Rails app's .ruby-version and run its Bundler and Rails commands as mise tasks.
+- [Project scaffolding tasks](https://mise.jdx.dev/mise-cookbook/presets.md): Write a global mise task that adds tools and tasks to a new project, such as a Python and uv setup.
+- [Terraform and OpenTofu](https://mise.jdx.dev/mise-cookbook/terraform.md): Run Terraform or OpenTofu commands for a subdirectory as mise tasks: init, check, plan and apply.
 
 ## Languages
 
@@ -77,6 +73,28 @@ pages for the version that is installed, as a skill for coding agents:
 - [Rust](https://mise.jdx.dev/lang/rust.md): Install Rust toolchains with mise through rustup, with components, targets and rust-toolchain.toml.
 - [Swift](https://mise.jdx.dev/lang/swift.md): Install the swift.org Swift toolchains for macOS and Linux with mise and select one per project.
 - [Zig](https://mise.jdx.dev/lang/zig.md): Install Zig with mise from ziglang.org or its mirrors, including nightly and Mach versions.
+
+## Dev tools
+
+- [Overview](https://mise.jdx.dev/dev-tools/index.md): Install tools such as Node.js and Python, pick their versions per project, and upgrade or remove them.
+- [Version requests and version files](https://mise.jdx.dev/dev-tools/versions.md): Write version requests such as 24, latest or prefix:1.20, and choose which version files mise reads.
+- [Tool options](https://mise.jdx.dev/dev-tools/tool-options.md): Set options on a tool in mise.toml or on the command line, such as its platforms, install dependencies, install environment, and postinstall command.
+
+## Managing tools
+
+- [Shims](https://mise.jdx.dev/dev-tools/shims.md): Choose between shell activation, shims and mise exec, and run the right tool version from editors and scripts.
+- [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.md): Use [tool_alias] to point a tool name at a different backend or give a version request a stable name.
+- [Tool stubs](https://mise.jdx.dev/dev-tools/tool-stubs.md): Commit an executable file that names one tool and version, so ./bin/tool installs and runs it through mise.
+- [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
+- [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
+- [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
+- [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
+- [Update pull requests (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
+- [Git provider tokens](https://mise.jdx.dev/dev-tools/github-tokens.md): Set GitHub, GitLab, and Forgejo tokens for private releases, self-hosted instances, and higher API rate limits.
+- [System installs](https://mise.jdx.dev/dev-tools/system-installs.md): Install tools into a shared system directory so every user account on a machine can run one copy.
+- [OCI images (experimental)](https://mise.jdx.dev/dev-tools/mise-oci.md): Build container images from a project's mise.toml with one OCI layer per tool, then run them locally or push them to a registry.
+- [Identity install layout (experimental)](https://mise.jdx.dev/dev-tools/install-layout.md): Name each tool installation by what it is, so shorthands share one install and variants of one version coexist.
+- [Migrating from asdf](https://mise.jdx.dev/dev-tools/comparison-to-asdf.md): Move projects and personal defaults from asdf to mise, with command equivalents and the differences to expect.
 
 ## Environments
 
@@ -109,7 +127,6 @@ pages for the version that is installed, as a skill for coding agents:
 - [Workspace project graph](https://mise.jdx.dev/tasks/workspace-graph.md): Infer projects and dependencies from Cargo, uv, Go, Gradle, and Node.js workspaces to run affected and upstream tasks in a monorepo.
 - [Project dependencies (experimental)](https://mise.jdx.dev/dev-tools/deps.md): Run your project's package installers, such as npm install or uv sync, when their lockfiles change or their outputs go missing.
 - [OpenTelemetry (experimental)](https://mise.jdx.dev/tasks/opentelemetry.md): Export OpenTelemetry traces and task output logs from mise run to Jaeger, Grafana Tempo, or any OTLP backend.
-- [Task configuration reference](https://mise.jdx.dev/tasks/task-configuration.md): Look up every task property, task_config option, task environment variable, and setting that controls mise tasks.
 
 ## Daemons (experimental)
 
@@ -180,28 +197,6 @@ pages for the version that is installed, as a skill for coding agents:
 - [Encrypted files](https://mise.jdx.dev/dotfiles/encryption.md): Encrypt tracked dotfiles before mise saves them to Git, choose age or SSH recipients, and remove plaintext from shared history.
 - [Dotfiles reference](https://mise.jdx.dev/dotfiles/reference.md): Look up every [dotfiles] and [history] key, the keys each mode accepts, pattern and variant rules, status states, and what history saves.
 
-## Configuration
-
-- [mise.toml](https://mise.jdx.dev/configuration.md): Configure tools, environment variables, and tasks in mise.toml, and control where mise finds and writes config files.
-- [mise.toml reference](https://mise.jdx.dev/configuration/reference.md): Look up every key mise reads from mise.toml, with its type, description and where it goes, generated from the mise.toml schema.
-- [mise.toml playground](https://mise.jdx.dev/configuration/playground.md): Write a mise.toml in the browser: hover any key to see what it does, get completions for keys and values, and see mistakes as you type.
-- [Language server](https://mise.jdx.dev/lsp.md): Run the mise lsp language server in your editor for diagnostics, completion, hover, formatting and task navigation in mise config files.
-- [Config environments](https://mise.jdx.dev/configuration/environments.md): Load extra config files such as mise.production.toml by selecting a config environment with -E or MISE_ENV.
-- [Settings](https://mise.jdx.dev/configuration/settings.md): Change how mise installs tools, loads config and runs tasks, and see which value wins when a setting is set in several places.
-- [Config variables](https://mise.jdx.dev/configuration/vars.md): Define reusable values in mise.toml vars and reference them from Tera templates without exporting them to commands.
-- [Tera templates](https://mise.jdx.dev/templates.md): Render config values with Tera templates: the variables, functions, filters, and tests available in mise.toml, tasks, and .miserc.toml.
-- [MISE_* variables](https://mise.jdx.dev/configuration/environment-variables.md): Look up the MISE_* environment variables that are not settings: directories, logging, per-tool version overrides, and terminal output.
-- [Directories](https://mise.jdx.dev/directories.md): Find where mise keeps config, installed tools, caches, and state, and which MISE_*_DIR variable moves each one.
-- [Caches](https://mise.jdx.dev/cache-behavior.md): Refresh or clear the version lists, environments, and task results mise caches, and see when mise refetches them.
-- [URL replacements](https://mise.jdx.dev/url-replacements.md): Rewrite the URLs mise requests with url_replacements to send downloads and release metadata through a mirror or proxy.
-- [Project diagnostics](https://mise.jdx.dev/configuration/project-diagnostics.md): Declare project checks with actionable failures and run them with mise doctor project.
-
-## Security
-
-- [Security overview](https://mise.jdx.dev/security.md): Control which project config can run code, verify downloads, hold back new releases, and restrict the commands mise starts.
-- [Paranoid mode](https://mise.jdx.dev/paranoid.md): Require content-bound trust for project config and env files, refuse unregistered plugins, and re-verify provenance, each selectable on its own.
-- [Sandboxing](https://mise.jdx.dev/sandboxing.md): Restrict the files, network access, and environment variables available to commands that mise exec and mise run start.
-
 ## Plugins
 
 - [Plugins](https://mise.jdx.dev/plugins.md): Install, configure, update and remove plugins that add tools, environment variables or package managers to mise.
@@ -214,25 +209,65 @@ pages for the version that is installed, as a skill for coding agents:
 - [Publishing plugins](https://mise.jdx.dev/plugin-publishing.md): Release a mise plugin from Git or as a signed archive, test the published revision, and show users how to pin it.
 - [asdf plugins (legacy)](https://mise.jdx.dev/asdf-legacy-plugins.md): Use, maintain and test shell-script asdf plugins with mise, and port them to Lua tool plugins.
 
-## Help
+## Concepts
 
-- [Troubleshooting](https://mise.jdx.dev/troubleshooting.md): Diagnose problems with shell activation, tool versions, downloads, tasks, and Windows setups.
-- [Error messages](https://mise.jdx.dev/errors.md): Look up a mise error or warning message to find what caused it and how to fix it.
-- [FAQ](https://mise.jdx.dev/faq.md): Get short answers about mise commands, version requests, shell activation, config trust, and related tools.
-- [Glossary](https://mise.jdx.dev/glossary.md): Look up the terms used across the mise docs, from backends and version requests to trust, shims, and bootstrap.
+- [How mise works](https://mise.jdx.dev/concepts/index.md): Follow a command from config discovery through version selection, environment construction and task execution.
+- [Explore a project](https://mise.jdx.dev/concepts/explore.md): Toggle sample config files and compare version requests, environment variables, PATH and locked installs.
+- [mise.toml playground](https://mise.jdx.dev/configuration/playground.md): Write a mise.toml in the browser: hover any key to see what it does, get completions for keys and values, and see mistakes as you type.
 
-## Cookbook
+## Configuration
 
-- [Cookbook overview](https://mise.jdx.dev/mise-cookbook/index.md): Start from a working mise.toml for Node.js, Python, Rails, C++, Bazel, Terraform or Docker projects.
-- [Tips and tricks](https://mise.jdx.dev/tips-and-tricks.md): Apply short recipes for everyday mise commands, scripts, configuration, shell prompts, and Intel tools on Apple silicon.
-- [Bazel](https://mise.jdx.dev/mise-cookbook/bazel.md): Install the Bazel version a project pins in .bazelversion, or run Bazelisk, with mise.
-- [C++ and CMake](https://mise.jdx.dev/mise-cookbook/cpp.md): Install CMake with mise and define configure, build and clean tasks for a C++ project.
-- [Neovim](https://mise.jdx.dev/mise-cookbook/neovim.md): Highlight scripts embedded in mise.toml and metadata in file tasks, then add language-server features with otter.nvim.
-- [Node.js](https://mise.jdx.dev/mise-cookbook/nodejs.md): Pin Node.js and a package manager per project, run package scripts as tasks, and replace Corepack.
-- [Python](https://mise.jdx.dev/mise-cookbook/python.md): Set up Python projects with mise: a requirements.txt virtualenv, a uv project, and uv scripts with inline dependencies.
-- [Ruby on Rails](https://mise.jdx.dev/mise-cookbook/ruby.md): Select Ruby from a Rails app's .ruby-version and run its Bundler and Rails commands as mise tasks.
-- [Project scaffolding tasks](https://mise.jdx.dev/mise-cookbook/presets.md): Write a global mise task that adds tools and tasks to a new project, such as a Python and uv setup.
-- [Terraform and OpenTofu](https://mise.jdx.dev/mise-cookbook/terraform.md): Run Terraform or OpenTofu commands for a subdirectory as mise tasks: init, check, plan and apply.
+- [mise.toml](https://mise.jdx.dev/configuration.md): Configure tools, environment variables, and tasks in mise.toml, and control where mise finds and writes config files.
+- [Language server](https://mise.jdx.dev/lsp.md): Run the mise lsp language server in your editor for diagnostics, completion, hover, formatting and task navigation in mise config files.
+- [Config environments](https://mise.jdx.dev/configuration/environments.md): Load extra config files such as mise.production.toml by selecting a config environment with -E or MISE_ENV.
+- [Config variables](https://mise.jdx.dev/configuration/vars.md): Define reusable values in mise.toml vars and reference them from Tera templates without exporting them to commands.
+- [Tera templates](https://mise.jdx.dev/templates.md): Render config values with Tera templates: the variables, functions, filters, and tests available in mise.toml, tasks, and .miserc.toml.
+- [Directories](https://mise.jdx.dev/directories.md): Find where mise keeps config, installed tools, caches, and state, and which MISE_*_DIR variable moves each one.
+- [Caches](https://mise.jdx.dev/cache-behavior.md): Refresh or clear the version lists, environments, and task results mise caches, and see when mise refetches them.
+- [URL replacements](https://mise.jdx.dev/url-replacements.md): Rewrite the URLs mise requests with url_replacements to send downloads and release metadata through a mirror or proxy.
+- [Project diagnostics](https://mise.jdx.dev/configuration/project-diagnostics.md): Declare project checks with actionable failures and run them with mise doctor project.
+
+## Security
+
+- [Security overview](https://mise.jdx.dev/security.md): Control which project config can run code, verify downloads, hold back new releases, and restrict the commands mise starts.
+- [Paranoid mode](https://mise.jdx.dev/paranoid.md): Require content-bound trust for project config and env files, refuse unregistered plugins, and re-verify provenance, each selectable on its own.
+- [Sandboxing](https://mise.jdx.dev/sandboxing.md): Restrict the files, network access, and environment variables available to commands that mise exec and mise run start.
+
+## Reference
+
+- [Reference index](https://mise.jdx.dev/reference/index.md): Connect CLI commands to their mise.toml equivalents, settings, effects and troubleshooting guides.
+- [mise.toml keys](https://mise.jdx.dev/configuration/reference.md): Look up every key mise reads from mise.toml, with its type, description and where it goes, generated from the mise.toml schema.
+- [Settings](https://mise.jdx.dev/configuration/settings.md): Change how mise installs tools, loads config and runs tasks, and see which value wins when a setting is set in several places.
+- [MISE_* variables](https://mise.jdx.dev/configuration/environment-variables.md): Look up the MISE_* environment variables that are not settings: directories, logging, per-tool version overrides, and terminal output.
+- [Task configuration](https://mise.jdx.dev/tasks/task-configuration.md): Look up every task property, task_config option, task environment variable, and setting that controls mise tasks.
+- [Tool registry](https://mise.jdx.dev/registry.md): Look up the short tool names mise knows and the backends each one installs from.
+- [Backends](https://mise.jdx.dev/dev-tools/backends/index.md): Choose a tool's backend, write backend identifiers, and control which backend a short name uses.
+- [aqua](https://mise.jdx.dev/dev-tools/backends/aqua.md): Install prebuilt release binaries from aqua registry recipes, with signature and provenance checks.
+- [asdf (legacy)](https://mise.jdx.dev/dev-tools/backends/asdf.md): Install tools with legacy asdf plugins, Git repositories of shell scripts, on Linux and macOS.
+- [cargo](https://mise.jdx.dev/dev-tools/backends/cargo.md): Install Rust command-line tools from crates.io or Git, as prebuilt binaries or built with Cargo.
+- [conda](https://mise.jdx.dev/dev-tools/backends/conda.md): Install conda packages and their dependencies from conda-forge or another channel, without conda.
+- [dotnet](https://mise.jdx.dev/dev-tools/backends/dotnet.md): Install .NET command-line tools from NuGet with dotnet tool install, each into its own directory.
+- [forgejo](https://mise.jdx.dev/dev-tools/backends/forgejo.md): Install prebuilt tools from Forgejo release assets on Codeberg or another Forgejo server.
+- [gem](https://mise.jdx.dev/dev-tools/backends/gem.md): Install Ruby command-line applications from RubyGems, each in its own directory and GEM_HOME.
+- [github](https://mise.jdx.dev/dev-tools/backends/github.md): Install prebuilt tools from GitHub releases, with the asset options gitlab and forgejo share.
+- [gitlab](https://mise.jdx.dev/dev-tools/backends/gitlab.md): Install prebuilt tools from GitLab release links on gitlab.com or a self-managed instance.
+- [go](https://mise.jdx.dev/dev-tools/backends/go.md): Build and install Go command-line packages with go install, using the Go version configured in mise.
+- [http](https://mise.jdx.dev/dev-tools/backends/http.md): Install a binary, script or archive from a URL, with URL templates, version lists and checksums.
+- [nix (experimental)](https://mise.jdx.dev/dev-tools/backends/nix.md): Install nixpkgs tools and build, run, or develop local Nix flakes with mise, powered by jdix, without installing Nix.
+- [npm](https://mise.jdx.dev/dev-tools/backends/npm.md): Install npm command-line packages, each in its own directory, with the embedded aube installer.
+- [packslip](https://mise.jdx.dev/dev-tools/backends/packslip.md): Install tools from signed packslip releases, with publisher verification, checksum checks, and version-matched completions and skills.
+- [Verification and policy](https://mise.jdx.dev/dev-tools/packslip-verification.md): Understand how mise finds packslip releases, verifies their publishers, enforces trust policies, and picks a build for your platform.
+- [Man pages, completions, and skills](https://mise.jdx.dev/dev-tools/packslip-resources.md): Use man pages, shell completions, and agent skills from packslip releases, plus declare completions for tools from other backends.
+- [pypi](https://mise.jdx.dev/dev-tools/backends/pypi.md): Install Python command-line applications from PyPI or Git into isolated environments.
+- [s3](https://mise.jdx.dev/dev-tools/backends/s3.md): Install tools from Amazon S3 or S3-compatible storage such as MinIO, using your AWS credentials.
+- [spinel (experimental)](https://mise.jdx.dev/dev-tools/backends/spinel.md): Compile a Ruby command-line tool from GitHub into a native executable with Spinel.
+- [spm](https://mise.jdx.dev/dev-tools/backends/spm.md): Install Swift package executables from GitHub or GitLab, from an artifact bundle or a source build.
+- [Migrate off ubi](https://mise.jdx.dev/dev-tools/backends/ubi.md): Migrate removed ubi: tools to the github, gitlab, or http backend using the option mapping and behavior differences.
+- [vfox](https://mise.jdx.dev/dev-tools/backends/vfox.md): Install tools with vfox plugins: Lua plugins that run on Linux, macOS and Windows.
+
+## CLI reference
+
+- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 292 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
 
 ## About
 
@@ -249,6 +284,10 @@ pages for the version that is installed, as a skill for coding agents:
 - [Codebase architecture](https://mise.jdx.dev/architecture.md): Find where commands, configuration, backends, tasks, environments, and bootstrap live in the mise source tree.
 - [Packaging mise](https://mise.jdx.dev/packaging.md): Package mise for a distribution: choose build features, turn off self-update, ship update instructions, and test the package.
 
-## CLI reference
+## Troubleshoot
 
-- [CLI overview](https://mise.jdx.dev/cli/index.md): Explore mise commands for managing tools, environments, tasks, and machine setup. Each of the 292 commands and subcommands has a page it links to, such as [mise activate](https://mise.jdx.dev/cli/activate.md).
+- [Guided diagnosis](https://mise.jdx.dev/diagnose.md): Diagnose a wrong runtime, a missing task or an installation failure one check at a time.
+- [Troubleshooting](https://mise.jdx.dev/troubleshooting.md): Diagnose problems with shell activation, tool versions, downloads, tasks, and Windows setups.
+- [Error messages](https://mise.jdx.dev/errors.md): Look up a mise error or warning message to find what caused it and how to fix it.
+- [FAQ](https://mise.jdx.dev/faq.md): Get short answers about mise commands, version requests, shell activation, config trust, and related tools.
+- [Glossary](https://mise.jdx.dev/glossary.md): Look up the terms used across the mise docs, from backends and version requests to trust, shims, and bootstrap.

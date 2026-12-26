@@ -38,6 +38,7 @@ mise tasks info test --json
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tasks).
 - [Task configuration reference](/tasks/task-configuration.html).
 - [`mise tasks [FLAGS] [TASK] [SUBCOMMAND]`](/cli/tasks.html).
 - [Global flags and argument syntax](/cli/#global-flags).

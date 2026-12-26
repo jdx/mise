@@ -5,7 +5,8 @@ outline: [2, 3]
 
 # Troubleshooting
 
-Fix common problems with shell activation, tool versions, downloads, tasks,
+Start with the [guided diagnosis](/diagnose.html) or use this page to
+fix common problems with shell activation, tool versions, downloads, tasks,
 and Windows setups, grouped by symptom. To look up a message that mise printed,
 see [Error messages](/errors.html).
 

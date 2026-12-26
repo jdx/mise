@@ -4,6 +4,7 @@
 import { computed, inject, ref } from "vue";
 import MiseTomlEditor from "/components/mise-toml-editor.vue";
 import { guideFor } from "/components/config-reference-sections.ts";
+import { commandsFor } from "./related-commands";
 import { snippet } from "/components/config-reference-toml.ts";
 
 const props = defineProps({
@@ -116,6 +117,15 @@ function link(path) {
         <dt>Choices</dt>
         <dd class="choices">
           <code v-for="choice in item.choices" :key="choice">{{ choice }}</code>
+        </dd>
+      </div>
+      <div>
+        <dt>CLI</dt>
+        <dd>
+          <template v-for="cmd in commandsFor(item.path)" :key="cmd">
+            <a :href="'/cli/' + cmd + '.html'">mise {{ cmd }}</a> ·
+          </template>
+          <a href="/cli/config/explain.html">mise config explain</a>
         </dd>
       </div>
       <div v-if="guide">

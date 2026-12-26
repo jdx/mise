@@ -132,6 +132,7 @@ mise x --secrets GH_TOKEN -- gh release list
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tools).
 - [Running tools](/dev-tools/).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

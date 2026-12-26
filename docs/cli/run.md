@@ -286,6 +286,7 @@ mise run --secrets DEPLOY_KEY deploy
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tasks).
 - [Running tasks](/tasks/running-tasks.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -2,8 +2,15 @@
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
 // page, so until then, and without scripts, the config shows as plain text.
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+import { copyText } from "./clipboard";
+import { PARAM, decode, encode, playgroundUrl } from "./playground-url";
 
+const ProjectPreview = defineAsyncComponent(
+  () => import("./project-preview.vue"),
+);
+const detail = ref<HTMLElement | null>(null);
+const previewText = ref("");
 const props = defineProps<{
   /** The config to start with. */
   code?: string;
@@ -30,30 +37,6 @@ const initial = props.compact
   ? (props.code ?? "").replace(/\n+$/, "")
   : (props.code ?? "");
 let current = initial;
-
-const PARAM = "config";
-
-// The config in the URL is base64url, so a link survives being pasted anywhere.
-function encode(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
-
-function decode(text: string): string | undefined {
-  try {
-    const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-    return new TextDecoder().decode(
-      Uint8Array.from(binary, (c) => c.charCodeAt(0)),
-    );
-  } catch {
-    return undefined;
-  }
-}
 
 // Pages show hundreds of examples, so a compact one loads its editor only once it is near the screen.
 function whenVisible(): Promise<void> {
@@ -85,6 +68,7 @@ onMounted(async () => {
     doc = (shared && decode(shared)) ?? doc;
   }
   current = doc;
+  if (props.share) previewText.value = doc;
   try {
     await whenVisible();
     if (unmounted) return;
@@ -93,7 +77,12 @@ onMounted(async () => {
     const created = await createEditor(host.value!, {
       doc,
       readonly: props.readonly,
+      compact: props.compact,
+      onInspect: (card) => {
+        if (detail.value) detail.value.replaceChildren(...(card ? [card] : []));
+      },
       onChange: (text) => {
+        if (props.share) previewText.value = text;
         current = text;
         copied.value = "";
       },
@@ -117,12 +106,7 @@ onBeforeUnmount(() => {
 });
 
 async function copy(text: string, what: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    copied.value = what;
-  } catch {
-    copied.value = "";
-  }
+  copied.value = (await copyText(text)) ? what : "";
 }
 
 function copyConfig() {
@@ -139,9 +123,7 @@ function copyLink() {
 
 // The playground takes the config from the URL, the same as a shared link.
 function openPlayground() {
-  const url = new URL("/configuration/playground.html", window.location.origin);
-  url.searchParams.set(PARAM, encode(props.code ?? ""));
-  window.open(url, "_blank", "noopener");
+  window.open(playgroundUrl(props.code ?? ""), "_blank", "noopener");
 }
 
 function reset() {
@@ -194,8 +176,8 @@ function reset() {
       <span class="mte-hint">
         {{
           readonly
-            ? "Hover a key for what it does"
-            : "Hover a key for what it does; Ctrl-Space suggests keys"
+            ? "Click a key or press Ctrl/⌘ + Enter to inspect it."
+            : "Click a key or press Ctrl/⌘ + Enter to inspect it. Ctrl + Space suggests keys."
         }}
       </span>
       <span class="mte-actions">
@@ -208,10 +190,12 @@ function reset() {
         <button v-if="!readonly" type="button" @click="reset">Reset</button>
       </span>
     </div>
+    <div ref="detail" class="mte-detail" aria-live="polite" />
     <p v-if="failed" class="mte-hint">
       The editor did not load; the config above is plain text.
     </p>
   </div>
+  <ProjectPreview v-if="share && ready" :text="previewText" />
 </template>
 
 <style>
@@ -401,6 +385,14 @@ function reset() {
   color: var(--vp-c-text-1);
 }
 
+.mte-detail:not(:empty) {
+  border-left: 3px solid var(--vp-c-brand-1);
+  background: var(--vp-c-bg-soft);
+  overflow-wrap: anywhere;
+}
+.mte-detail .mte-card {
+  max-width: none;
+}
 /* The hover card: its tooltip lives inside the editor, so these apply there. */
 .mte-card {
   max-width: min(32em, 80vw);

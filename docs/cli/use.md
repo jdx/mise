@@ -135,6 +135,7 @@ mise use --env staging node@24
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tools).
 - [Installing and selecting tools](/dev-tools/).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

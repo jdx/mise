@@ -23,6 +23,26 @@ Use `mise use -g erlang@29` for a personal default. For Elixir, see
 [Elixir](/lang/elixir.html), which explains how to pick an Elixir build for
 your OTP major.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Rebar3 project with EUnit tests, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+rebar = "latest"
+erlang = "29"
+
+[tasks.test]
+run = "rebar3 eunit"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which erl` from the project root.
+
+If an old build fails after an OTP change, compare the OTP release printed by `mise exec -- rebar3 --version` with the quick start above.
+
 ## Choosing a version
 
 `erlang@29` selects the newest 29.x release, `erlang@29.1.1` selects that

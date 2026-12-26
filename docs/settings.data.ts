@@ -158,7 +158,11 @@ export default {
       };
     }
 
-    function appendSettings(group, node, keyPath: string[]) {
+    function appendSettings(
+      group: { settings: ReturnType<typeof buildElement>[] },
+      node: typeof doc,
+      keyPath: string[],
+    ) {
       for (const key in node) {
         const props = node[key];
         if (typeof props !== "object" || props === null || props.hide) {

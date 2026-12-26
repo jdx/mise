@@ -24,6 +24,26 @@ In an existing Mix project, run `mise exec -- mix deps.get` to fetch the
 application's dependencies; selecting Elixir does not install them. Add `-g` to
 `mise use` to set personal defaults.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Mix project with dependencies fetched, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+erlang = "29"
+elixir = "1.20.4-otp-29"
+
+[tasks.test]
+run = "mix test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which elixir` from the project root.
+
+Compare the OTP release in `mise exec -- elixir --version` with the OTP suffix of your Elixir build.
+
 ## Choosing a version
 
 Hex publishes each Elixir release compiled for several Erlang/OTP majors, as

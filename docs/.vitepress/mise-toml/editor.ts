@@ -343,9 +343,12 @@ function card(hover: Hover, reference: string): HTMLElement {
 export type EditorOptions = {
   doc: string;
   readonly?: boolean;
+  /** Inline code fences already have a keyboard-accessible link to the playground. */
+  compact?: boolean;
   /** The URL of the mise.toml reference page, for the link in each hover card. */
   reference?: string;
   onChange?: (doc: string) => void;
+  onInspect?: (detail: HTMLElement | null) => void;
 };
 
 /** An editor in `parent`. The schema is loaded first, so it may take a moment. */
@@ -355,6 +358,11 @@ export async function createEditor(
 ): Promise<EditorView> {
   const resolved = await loadSchema();
   const reference = options.reference ?? "/configuration/reference.html";
+  function inspect(view: EditorView, pos: number | null) {
+    const hover =
+      pos === null ? null : analysisOf(view.state.doc, resolved).hover(pos);
+    options.onInspect?.(hover?.info.known ? card(hover, reference) : null);
+  }
   const extensions = [
     lineNumbers(),
     highlightActiveLineGutter(),
@@ -366,6 +374,12 @@ export async function createEditor(
     syntaxHighlighting(highlight),
     theme,
     EditorView.lineWrapping,
+    EditorView.domEventHandlers({
+      click(event, view) {
+        const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+        inspect(view, pos);
+      },
+    }),
     hoverTooltip(
       (view, pos) => {
         const hover = analysisOf(view.state.doc, resolved).hover(pos);
@@ -382,6 +396,13 @@ export async function createEditor(
     ),
     ...(options.readonly ? [] : editing(resolved)),
     keymap.of([
+      {
+        key: "Mod-Enter",
+        run(view) {
+          inspect(view, view.state.selection.main.head);
+          return true;
+        },
+      },
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...historyKeymap,
@@ -390,13 +411,19 @@ export async function createEditor(
         : [...completionKeymap, ...lintKeymap, indentWithTab]),
     ]),
     EditorView.updateListener.of((update) => {
-      if (update.docChanged) options.onChange?.(update.state.doc.toString());
+      if (update.docChanged) {
+        options.onInspect?.(null);
+        options.onChange?.(update.state.doc.toString());
+      }
     }),
   ];
   if (options.readonly)
     extensions.push(
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
+      ...(options.compact
+        ? []
+        : [EditorView.contentAttributes.of({ tabindex: "0" })]),
     );
   return new EditorView({
     parent,

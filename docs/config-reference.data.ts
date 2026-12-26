@@ -230,7 +230,12 @@ export function describeKey(
   const named = new Map<string, Schema[]>();
   for (const n of nodes) {
     for (const [child, childSchema] of Object.entries(n.properties ?? {})) {
-      if (forbidden.has(child) || typeof childSchema !== "object") continue;
+      if (
+        forbidden.has(child) ||
+        childSchema === null ||
+        typeof childSchema !== "object"
+      )
+        continue;
       const schemas = named.get(child) ?? [];
       if (!schemas.includes(childSchema)) schemas.push(childSchema as Schema);
       named.set(child, schemas);

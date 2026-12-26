@@ -23,6 +23,25 @@ Update Deno with [`mise upgrade deno`](/cli/upgrade.html). `deno upgrade`
 replaces the binary inside mise's install directory without changing the
 version mise recorded.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Deno project with `*_test.ts` modules, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+deno = "2"
+
+[tasks.test]
+run = "deno test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which deno` from the project root.
+
+If the test needs permissions, grant only the required paths or hosts in the test command.
+
 ## Choosing a version
 
 `deno@2` selects the newest 2.x release, `deno@2.9.7` selects that release, and

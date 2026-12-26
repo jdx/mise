@@ -122,6 +122,7 @@ them from 2027.1.0 and removes them in 2027.7.0.
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tools).
 - [Development tools](/dev-tools/).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).
