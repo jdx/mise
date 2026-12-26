@@ -14,13 +14,22 @@ const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * libc::MAXPATHLEN as usize;
 
 pub(super) fn list() -> Listing {
     let mut listing = Listing::default();
-    for pid in pids() {
+    let pids = pids();
+    // At least this process runs.
+    listing.incomplete = pids.is_empty();
+    for pid in pids {
         let exe = exe_path(pid);
-        if exe.is_none() {
-            // Other users' processes, and zombies.
+        if let Err(err) = &exe {
+            // Zombies, and processes the system gives no details about.
             listing.uninspected += 1;
+            listing.incomplete |= err.kind() == std::io::ErrorKind::PermissionDenied;
         }
-        let args = command_line_paths(pid);
+        let exe = exe.ok();
+        let args = command_line_paths(pid).unwrap_or_else(|err| {
+            // Another user's process and one that ended give other errors.
+            listing.incomplete |= err.kind() == std::io::ErrorKind::PermissionDenied;
+            vec![]
+        });
         if exe.is_none() && args.is_empty() {
             continue;
         }
@@ -56,13 +65,16 @@ fn pids() -> Vec<libc::pid_t> {
     pids
 }
 
-fn exe_path(pid: libc::pid_t) -> Option<PathBuf> {
+fn exe_path(pid: libc::pid_t) -> std::io::Result<PathBuf> {
     let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: the buffer is `buf.len()` bytes long.
     let len =
         unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
-    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or_else(std::io::Error::last_os_error)?;
+    Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
 fn process_name(pid: libc::pid_t, exe: Option<&std::path::Path>) -> String {
@@ -82,26 +94,24 @@ fn process_name(pid: libc::pid_t, exe: Option<&std::path::Path>) -> String {
 /// The absolute paths in a process's command line, from `KERN_PROCARGS2`:
 /// an `argc`, the executable path, padding NULs, then the NUL-separated
 /// arguments followed by the environment.
-fn command_line_paths(pid: libc::pid_t) -> Vec<PathBuf> {
-    let Some(buf) = procargs2(pid) else {
-        return vec![];
-    };
+pub(super) fn command_line_paths(pid: libc::pid_t) -> std::io::Result<Vec<PathBuf>> {
+    let buf = procargs2(pid)?;
     let Some((argc, rest)) = buf.split_first_chunk::<4>() else {
-        return vec![];
+        return Ok(vec![]);
     };
     let argc = i32::from_ne_bytes(*argc).max(0) as usize;
     let mut fields = rest.split(|b| *b == 0);
     // Skip the executable path and the padding after it.
     fields.next();
-    fields
+    Ok(fields
         .skip_while(|field| field.is_empty())
         .take(argc)
         .filter(|arg| arg.first() == Some(&b'/'))
         .map(|arg| PathBuf::from(OsStr::from_bytes(arg)))
-        .collect()
+        .collect())
 }
 
-fn procargs2(pid: libc::pid_t) -> Option<Vec<u8>> {
+fn procargs2(pid: libc::pid_t) -> std::io::Result<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = 0usize;
     // SAFETY: a null buffer asks for the size needed.
@@ -115,8 +125,8 @@ fn procargs2(pid: libc::pid_t) -> Option<Vec<u8>> {
             0,
         )
     };
-    if rc != 0 || size == 0 {
-        return None;
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     let mut buf = vec![0u8; size];
     // SAFETY: the buffer is `size` bytes long.
@@ -131,10 +141,10 @@ fn procargs2(pid: libc::pid_t) -> Option<Vec<u8>> {
         )
     };
     if rc != 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     buf.truncate(size);
-    Some(buf)
+    Ok(buf)
 }
 
 pub(super) fn start_time(pid: u32) -> Option<SystemTime> {

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Under a restriction that hides other processes, mise cannot tell which versions
+# are in use, so it must not delete any. test_prune_running_process covers Linux.
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "skipping: Seatbelt is macOS-only"
+  exit 0
+fi
+
+install="$MISE_DATA_DIR/installs/dummy/1.0.0"
+warning="not pruning: some of your running processes are hidden from mise"
+
+# Installed on its own, so no tracked config mentions dummy at all.
+assert "mise install dummy@1.0.0"
+
+# The variables of the test environment have to reach the inner mise.
+for restriction in "--allow-env='MISE_*'" "--allow-write='$HOME'" "--deny-read --allow-read=/"; do
+  restricted="mise exec $restriction -- mise"
+  MISE_YES=1 assert_contains "$restricted prune --tools 2>&1" "$warning"
+  assert "ls $install"
+  # The previews name nothing either, and say why.
+  assert_contains "$restricted prune --tools --dry-run-code 2>&1" "$warning"
+  assert_contains "$restricted ls --prunable 2>&1" "$warning"
+  assert_not_contains "$restricted ls --prunable" "1.0.0"
+done
+
+# A network restriction hides no processes.
+MISE_YES=1 assert_not_contains "mise exec --deny-net -- mise prune --tools 2>&1" "not pruning"
+assert_fail "ls $install"

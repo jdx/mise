@@ -172,6 +172,33 @@ pub fn generate_seatbelt_profile(
         }
     }
 
+    // Keep the command to its own processes
+    if config.effective_deny_env() || config.effective_deny_read() || config.effective_deny_write()
+    {
+        rules.push("(deny process-info*)".to_string());
+        rules.push("(allow process-info* (target same-sandbox))".to_string());
+        // Programs may list process IDs, which some need to look up their own
+        // processes.
+        rules.push("(allow process-info-listpids)".to_string());
+        // This sysctl returns the arguments and the environment of a process.
+        // macOS 15 and 27 refuse it for others only if both this rule and the
+        // process-info rule above apply; the command can still query its own
+        // processes. System programs can show the arguments of others all the
+        // same, so the docs promise to hide only the environment.
+        rules.push("(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))".to_string());
+        // A task port gives access to a process, memory included. macOS 27 refuses
+        // the read-only ports without a rule of their own; they have one for
+        // versions that check them separately. An operation that a version doesn't
+        // know would keep the whole profile from loading, hence `defined?`.
+        rules.push("(deny mach-priv-task-port)".to_string());
+        rules.push("(allow mach-priv-task-port (target same-sandbox))".to_string());
+        for port in ["mach-task-read", "mach-task-inspect"] {
+            rules.push(format!(
+                "(if (defined? '{port}) (begin (deny {port}) (allow {port} (target same-sandbox))))"
+            ));
+        }
+    }
+
     // Network restrictions
     if config.effective_deny_net() {
         rules.push("(deny network*)".to_string());
@@ -604,6 +631,152 @@ puts "read #{File.read(path)}"
         assert!(profile.contains("(deny file-read*)"));
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("(deny network*)"));
+    }
+
+    #[tokio::test]
+    async fn test_env_and_file_restrictions_limit_process_info() {
+        let limits_process_info = |config: SandboxConfig| {
+            let profile = generate_seatbelt_profile(&config, None);
+            let rules = [
+                "(deny process-info*)",
+                "(allow process-info* (target same-sandbox))",
+                "(allow process-info-listpids)",
+                "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
+                "(deny mach-priv-task-port)",
+                "(allow mach-priv-task-port (target same-sandbox))",
+                "(deny mach-task-read)",
+                "(allow mach-task-read (target same-sandbox))",
+                "(deny mach-task-inspect)",
+                "(allow mach-task-inspect (target same-sandbox))",
+            ];
+            let present = rules.iter().filter(|rule| profile.contains(**rule)).count();
+            assert!(
+                present == 0 || present == rules.len(),
+                "incomplete rules in:\n{profile}"
+            );
+            present > 0
+        };
+        assert!(limits_process_info(SandboxConfig {
+            deny_env: true,
+            ..Default::default()
+        }));
+        assert!(limits_process_info(SandboxConfig {
+            deny_read: true,
+            ..Default::default()
+        }));
+        assert!(limits_process_info(SandboxConfig {
+            deny_write: true,
+            ..Default::default()
+        }));
+        assert!(limits_process_info(SandboxConfig {
+            allow_env: vec!["CI".to_string()],
+            ..Default::default()
+        }));
+        assert!(!limits_process_info(SandboxConfig {
+            deny_net: true,
+            ..Default::default()
+        }));
+        assert!(!limits_process_info(SandboxConfig {
+            deny_process: true,
+            ..Default::default()
+        }));
+    }
+
+    /// The second process of `test_process_info_at_runtime`, which starts this
+    /// test binary again with the variable set. Waits until its stdin closes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_info_helper() {
+        if std::env::var_os("MISE_TEST_PROCESS_INFO").is_some() {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_process_info_at_runtime() {
+        use std::process::Stdio;
+
+        // Prints whether the invented value is found for the given process, and
+        // whether the script can still look at itself.
+        let script = r#"
+require "fiddle"
+sysctl = Fiddle::Function.new(
+  Fiddle.dlopen(nil)["sysctl"],
+  [Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_LONG],
+  Fiddle::TYPE_INT
+)
+query = lambda do |pid|
+  buffer = "\0" * 1048576
+  size = [buffer.bytesize].pack("Q")
+  result = sysctl.call([1, 49, pid].pack("i*"), 3, buffer, size, nil, 0)
+  result == 0 ? buffer : ""
+end
+found = query.call(ARGV[0].to_i).include?("invented-value")
+own = query.call(Process.pid).include?("ruby")
+child = spawn("/bin/sleep", "0")
+Process.wait(child)
+puts "found=#{found} own=#{own} child=#{$?.success?}"
+"#;
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sandbox::macos::tests::process_info_helper"])
+            .env("MISE_TEST_PROCESS_INFO", "invented-value")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = other.id().to_string();
+        let run = |config: Option<SandboxConfig>| {
+            let mut args = Vec::new();
+            if let Some(config) = config {
+                let profile = generate_seatbelt_profile(&config, None);
+                args.extend([
+                    SANDBOX_EXEC.to_string(),
+                    "-p".to_string(),
+                    profile,
+                    "--".to_string(),
+                ]);
+            }
+            args.extend(["/usr/bin/ruby", "--disable-gems", "-e", script, &pid].map(String::from));
+            Command::new(&args[0]).args(&args[1..]).output().unwrap()
+        };
+        let outputs = [
+            (None, "found=true own=true child=true\n"),
+            (
+                Some(SandboxConfig {
+                    deny_env: true,
+                    ..Default::default()
+                }),
+                "found=false own=true child=true\n",
+            ),
+            (
+                Some(SandboxConfig {
+                    deny_read: true,
+                    ..Default::default()
+                }),
+                "found=false own=true child=true\n",
+            ),
+            (
+                Some(SandboxConfig {
+                    deny_write: true,
+                    ..Default::default()
+                }),
+                "found=false own=true child=true\n",
+            ),
+        ]
+        .map(|(config, expected)| (run(config), expected));
+        drop(other.stdin.take());
+        other.wait().unwrap();
+
+        for (output, expected) in outputs {
+            assert!(
+                output.status.success(),
+                "Ruby failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
     }
 
     #[tokio::test]
