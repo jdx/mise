@@ -325,17 +325,12 @@ impl Git {
 
         if let Some(path) = only_path {
             let path = self.checkout_path(path)?;
+            // Populate the index so checkout can apply .gitattributes from
+            // parent directories without materializing the whole worktree.
+            git_cmd!(&self.dir, "read-tree", "HEAD").run()?;
             // Checkout lazily fetches the needed blobs. Treat metadata as a
             // literal filename even if it contains pathspec magic or globs.
-            git_cmd!(
-                &self.dir,
-                "--literal-pathspecs",
-                "checkout",
-                "HEAD",
-                "--",
-                path
-            )
-            .run()?;
+            git_cmd!(&self.dir, "--literal-pathspecs", "checkout", "--", path).run()?;
         }
         if let Some(revision) = revision {
             self.checkout(revision)?;
@@ -1986,7 +1981,7 @@ impl Debug for Git {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CloneOptions<'a> {
     only_path: Option<PathBuf>,
     pr: Option<&'a dyn SingleReport>,
@@ -1995,8 +1990,8 @@ pub struct CloneOptions<'a> {
 }
 
 impl<'a> CloneOptions<'a> {
-    /// Limit a disposable checkout to this path when supported. The index
-    /// is incomplete, and callers must also tolerate a full clone.
+    /// Limit a disposable checkout to this path when supported. Callers
+    /// must also tolerate a full clone.
     pub fn only_path(mut self, path: &Path) -> Self {
         self.only_path = Some(path.to_owned());
         self

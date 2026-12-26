@@ -10181,6 +10181,11 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     )?;
 
     std::fs::write(repo.join("unrelated.ttf"), "another font")?;
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "fonts/sample/notes.txt text eol=crlf\n",
+    )?;
+    std::fs::write(repo.join("fonts/sample/notes.txt"), "notes\n")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink("fonts", repo.join("current"))?;
 
@@ -10304,6 +10309,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
 
     assert!(stage.join("font.ttf").is_file());
     assert!(stage.join("font-bold.ttf").is_file());
+    assert_eq!(std::fs::read(stage.join("notes.txt"))?, b"notes\r\n");
     // Verify the content from the dedicated branch, not the default branch.
     assert_eq!(
         std::fs::read_to_string(stage.join("font.ttf"))?,
@@ -10312,7 +10318,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
 
     #[cfg(unix)]
     {
-        let mut linked = cask;
+        let mut linked = cask.clone();
         linked.url_specs.only_path = Some("current/sample".into());
         let stage = rt.block_on(fetch_git_clone_and_stage(&linked, None))?;
         assert_eq!(
@@ -10320,6 +10326,22 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
             "branch content"
         );
     }
+
+    // A server can advertise filtering but reject the requested filter.
+    run(&[
+        "-C",
+        &repo_str,
+        "config",
+        "uploadpackfilter.blob:none.allow",
+        "false",
+    ])?;
+    let fallback = tmp.path().join("fallback");
+    clone_cask(&cask, &fallback, None)?;
+    assert!(fallback.join("unrelated.ttf").is_file());
+    assert_eq!(
+        std::fs::read_to_string(fallback.join("fonts/sample/font.ttf"))?,
+        "branch content"
+    );
     Ok(())
 }
 

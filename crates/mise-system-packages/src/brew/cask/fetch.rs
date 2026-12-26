@@ -305,15 +305,26 @@ pub(super) fn clone_cask(
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
     let mut clone_opts = CloneOptions::default();
-    if let Some(path) = cask.url_specs.only_path.as_deref().map(Path::new) {
-        validate_git_only_path(cask, path)?;
-        clone_opts = clone_opts.only_path(path);
-    }
     if let Some(branch) = cask.url_specs.branch.as_deref() {
         clone_opts = clone_opts.branch(branch);
     }
     if let Some(pr) = pr {
         clone_opts = clone_opts.pr(pr);
+    }
+    if let Some(path) = cask.url_specs.only_path.as_deref().map(Path::new) {
+        validate_git_only_path(cask, path)?;
+        // Older clients can reject --filter, and some servers accept the
+        // initial clone but refuse the subsequent requests for missing blobs.
+        match Git::new(clone_dir).clone(&cask.url, clone_opts.clone().only_path(path)) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                debug!(
+                    "brew-cask:{}: partial clone failed, retrying full clone: {err:#}",
+                    cask.token
+                );
+                file::remove_all(clone_dir)?;
+            }
+        }
     }
     Git::new(clone_dir)
         .clone(&cask.url, clone_opts)
