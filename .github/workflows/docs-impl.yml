@@ -30,6 +30,29 @@ env:
   MBX_DISABLE: "1"
 
 jobs:
+  # Run the downloads from this revision on fresh hosted runners. Only the
+  # docs job below has the credentials to deploy the site.
+  examples:
+    if: github.repository == 'jdx/mise'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.15
+          install_args: aube node
+          github_token: ${{ github.token }}
+      - run: mise run --skip-tools docs:examples
+
   # The landing-page showreel, for the trusted runs that are not pull
   # requests (main, releases, dispatch). On a cache miss it records the
   # captures in containers (machine 2 privileged, for systemd) that run
@@ -249,10 +272,11 @@ jobs:
           retention-days: 7
 
   docs:
-    needs: [showreel]
-    # Runs whatever the showreel job's result, so that a trusted run outside
+    needs: [examples, showreel]
+    # Require working downloads before publishing. Accept any showreel
+    # result here so a trusted run outside
     # pull requests can fail with the reason when it has no render.
-    if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' }}
+    if: ${{ always() && !cancelled() && github.repository == 'jdx/mise' && needs.examples.result == 'success' }}
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
     # The build and deploy take about two minutes, but the rate-limit step below can
     # sleep until the hourly reset first, and this job publishes the site.
