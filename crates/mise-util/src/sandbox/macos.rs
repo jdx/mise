@@ -180,11 +180,22 @@ pub fn generate_seatbelt_profile(
         // Programs may list process IDs, which some need to look up their own
         // processes.
         rules.push("(allow process-info-listpids)".to_string());
-        // Seatbelt checks the process sysctls separately from process-info.
+        // Seatbelt checks the process sysctls separately from process-info. This
+        // one returns the arguments and the environment; the command can still
+        // query its own processes. System programs can show the arguments of
+        // others all the same, so the docs promise to hide only the environment.
         rules.push("(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))".to_string());
-        // The task port gives access to all of a process, memory included.
+        // A task port gives access to a process, memory included. macOS 27 refuses
+        // the read-only ports without a rule of their own; they have one for
+        // versions that check them separately. An operation that a version doesn't
+        // know would keep the whole profile from loading, hence `defined?`.
         rules.push("(deny mach-priv-task-port)".to_string());
         rules.push("(allow mach-priv-task-port (target same-sandbox))".to_string());
+        for port in ["mach-task-read", "mach-task-inspect"] {
+            rules.push(format!(
+                "(if (defined? '{port}) (begin (deny {port}) (allow {port} (target same-sandbox))))"
+            ));
+        }
     }
 
     // Network restrictions
@@ -632,6 +643,10 @@ puts "read #{File.read(path)}"
                 "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
                 "(deny mach-priv-task-port)",
                 "(allow mach-priv-task-port (target same-sandbox))",
+                "(deny mach-task-read)",
+                "(allow mach-task-read (target same-sandbox))",
+                "(deny mach-task-inspect)",
+                "(allow mach-task-inspect (target same-sandbox))",
             ];
             let present = rules.iter().filter(|rule| profile.contains(**rule)).count();
             assert!(

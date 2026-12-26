@@ -107,6 +107,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     "not pruning: some of your running processes are hidden from mise"
   assert "ls $install"
   assert_not_contains "$restricted mise ls --prunable" "1.0.0"
+  assert_contains "$restricted mise ls --prunable 2>&1" "not pruning"
+  assert_contains "$restricted mise prune --tools --dry-run-code 2>&1" "not pruning"
   # Nor does it once the process exits, because it still cannot tell.
   stop_held_process
   MISE_YES=1 assert_contains "$restricted mise prune --tools 2>&1" "not pruning"

@@ -332,13 +332,17 @@ runtimes need to find their own location. They cannot list those directories or
 read anything else in them.
 
 When environment variables, reads or writes are restricted, a command cannot read the
-environment of processes outside its sandbox. Some information about other processes
-stays visible, including their arguments, so do not pass secrets as arguments.
+environment of processes outside its sandbox. Their IDs and names stay visible, and
+some programs that come with macOS still show their arguments, so do not pass secrets
+as arguments. The command can still look up its own processes.
 
-A restricted command can start another restricted command only if both have the same
-read, write, network and process restrictions, because macOS refuses a second sandbox
-that differs from the first. Their environment lists may differ. For example, a task
-with `deny_env = true` cannot run a task with `deny_net = true`.
+A restricted command can start another restricted command only if the same rules apply
+to both, because macOS refuses a second sandbox that differs from the first. Give both
+the same read, write, network and process restrictions, and restrict environment
+variables in both or in neither. Which variables they allow may differ. For example, a
+task with `deny_env = true` cannot run a task with only `deny_net = true`, and if just
+one of two tasks with `deny_net = true` also sets `deny_env` or `allow_env`, the inner
+one does not start.
 
 ### Windows
 

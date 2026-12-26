@@ -546,6 +546,42 @@ mod tests {
         assert!(!sys::list().incomplete);
     }
 
+    /// Run by the next test in a sandbox: prints what the list says.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandboxed_list_helper() {
+        if std::env::var_os("MISE_TEST_SANDBOXED_LIST").is_some() {
+            println!("incomplete={}", sys::list().incomplete);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_path_or_command_line_makes_the_list_incomplete() {
+        let list = |rule: &str| {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &format!("(version 1)(allow default){rule}")])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("toolset::running::tests::sandboxed_list_helper")
+                .env("MISE_TEST_SANDBOXED_LIST", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(output.status.success(), "{rule}: {stdout}");
+            assert!(stdout.contains("incomplete="), "{rule}: {stdout}");
+            stdout.contains("incomplete=true")
+        };
+        assert!(!list(""));
+        // Enough alone: an interpreted tool shows only in its command line.
+        assert!(list(
+            r#"(deny sysctl-read (sysctl-name-prefix "kern.procargs"))"#
+        ));
+        assert!(list(
+            "(deny process-info*)(allow process-info* (target self))(allow process-info-listpids)"
+        ));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn lists_every_process_on_macos() {
