@@ -163,13 +163,18 @@ impl RegistryIdiomaticFile {
     }
 }
 
-/// The command line that prints the completion script of one of a tool's commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionSource {
+    Run(&'static str),
+    File(&'static str),
+}
+
+/// The completion script for one of a tool's commands.
 #[derive(Debug, Clone)]
 pub struct RegistryCompletion {
     /// The command that is completed.
     pub command: &'static str,
-    /// The command line, in which `{shell}` stands for the shell.
-    pub run: &'static str,
+    pub source: CompletionSource,
     /// The shells it prints a script for; all of them when empty.
     pub shells: &'static [&'static str],
 }
@@ -633,7 +638,12 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         })
         .transpose()?;
     let test = table.get("test").map(parse_registry_test).transpose()?;
-    let completions = parse_registry_completions(table.get("completions"))?;
+    // The published archive hides file entries from clients that reject new options.
+    let completions = parse_registry_completions(
+        table
+            .get("completions_v2")
+            .or_else(|| table.get("completions")),
+    )?;
 
     let tool = RegistryTool {
         short: leak_string(short.to_string()),
@@ -808,68 +818,32 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
     }
 }
 
-/// The `completions` of a registry entry, under the rules `registry_completions` in `build.rs`
-/// applies to the baked registry.
+#[path = "../build/registry_completions.rs"]
+mod registry_completions;
+
 fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<RegistryCompletion>> {
-    let Some(value) = value else {
-        return Ok(vec![]);
-    };
-    value
-        .as_table()
-        .ok_or_else(|| eyre::eyre!("completions must be a table keyed by command"))?
-        .iter()
-        .map(|(command, value)| {
-            ensure!(
-                mise_config::completions::is_command_name(command),
-                "completions.{command}: not the name of a command"
-            );
-            let (run, shells) = match value {
-                toml::Value::String(run) => (run.as_str(), vec![]),
-                toml::Value::Table(options) => {
-                    if let Some(key) = options.keys().find(|key| *key != "run" && *key != "shells")
-                    {
-                        bail!("completions.{command}: unknown key {key:?}");
-                    }
-                    let run = options
-                        .get("run")
-                        .and_then(toml::Value::as_str)
-                        .ok_or_else(|| eyre::eyre!("completions.{command}.run must be a string"))?;
-                    let shells = string_array(
-                        options.get("shells"),
-                        &format!("completions.{command}.shells"),
-                    )?;
-                    ensure!(
-                        options.get("shells").is_none() || !shells.is_empty(),
-                        "completions.{command}.shells must not be empty"
-                    );
-                    ensure!(
-                        shells
-                            .iter()
-                            .all(|shell| mise_config::completions::SHELLS.contains(shell)),
-                        "completions.{command}.shells must list bash, zsh, fish or powershell"
-                    );
-                    ensure!(
-                        shells
-                            .iter()
-                            .enumerate()
-                            .all(|(i, shell)| !shells[..i].contains(shell)),
-                        "completions.{command}.shells must not list a shell twice"
-                    );
-                    (run, shells)
-                }
-                _ => bail!("completions.{command} must be a command or a table with `run`"),
-            };
-            ensure!(
-                !run.trim().is_empty(),
-                "completions.{command}: the command must not be blank"
-            );
-            Ok(RegistryCompletion {
-                command: leak_string(command.to_string()),
-                run: leak_string(run.to_string()),
-                shells: leak_vec(shells),
-            })
+    Ok(registry_completions::parse(value)
+        .map_err(eyre::Report::msg)?
+        .into_iter()
+        .map(|entry| {
+            let value = leak_string(entry.value.to_owned());
+            RegistryCompletion {
+                command: leak_string(entry.command.to_owned()),
+                source: if entry.file {
+                    CompletionSource::File(value)
+                } else {
+                    CompletionSource::Run(value)
+                },
+                shells: leak_vec(
+                    entry
+                        .shells
+                        .into_iter()
+                        .map(|s| leak_string(s.to_owned()))
+                        .collect(),
+                ),
+            }
         })
-        .collect()
+        .collect())
 }
 
 fn parse_registry_test(value: &toml::Value) -> Result<RegistryToolTest> {
@@ -2277,18 +2251,33 @@ test = { cmd = "example --version", expected = "{{version}}", tools = ["node"] }
 backends = ["aqua:example/tool"]
 version_order = "semver"
 
-[completions]
+[completions_v2]
 example = "example completion {shell}"
 examplectl = { run = "examplectl gen {shell}", shells = ["bash", "zsh"] }
+other = { file = "other.{shell}", shells = ["fish"] }
+mapped = { files = { zsh = "_mapped" } }
 "#
             .to_string(),
         )]))
         .unwrap();
 
         let completions = registry.get("example").unwrap().completions;
-        assert_eq!(completions.len(), 2);
+        assert_eq!(completions.len(), 4);
+        assert_eq!(
+            completions[2].source,
+            super::CompletionSource::File("other.{shell}")
+        );
+        assert!(completions[2].covers("fish"));
+        assert_eq!(
+            completions[3].source,
+            super::CompletionSource::File("_mapped")
+        );
+        assert!(!completions[3].covers("fish"));
         assert_eq!(completions[0].command, "example");
-        assert_eq!(completions[0].run, "example completion {shell}");
+        assert_eq!(
+            completions[0].source,
+            super::CompletionSource::Run("example completion {shell}")
+        );
         for shell in mise_config::completions::SHELLS {
             assert!(completions[0].covers(shell), "{shell}");
         }
@@ -2301,6 +2290,15 @@ examplectl = { run = "examplectl gen {shell}", shells = ["bash", "zsh"] }
     #[test]
     fn test_dynamic_registry_rejects_invalid_completions() {
         for (completions, expected) in [
+            (r#"completions = { example = { files = {} } }"#, "nonempty"),
+            (
+                r#"completions = { example = { files = { nu = "x" } } }"#,
+                "unknown shell",
+            ),
+            (
+                r#"completions = { example = { run = "x", file = "x" } }"#,
+                "unknown key",
+            ),
             (r#"completions = "example completion""#, "must be a table"),
             (
                 r#"completions = { "a b" = "a completion" }"#,

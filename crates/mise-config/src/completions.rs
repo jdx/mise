@@ -40,6 +40,8 @@ pub enum CompletionDecl {
     /// false registers no completion for the command, not the one a parent config declares nor the one a packslip release ships
     Off(#[schemars(extend("const" = false))] bool),
     Detailed(CompletionOptions),
+    File(CompletionFile),
+    Files(CompletionFiles),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -61,8 +63,27 @@ pub struct CompletionOptions {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionFile {
+    /// script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell
+    #[schemars(regex(pattern = r".*\S.*"))]
+    pub file: String,
+    /// shells to load the script in, all four when omitted
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    pub shells: Option<Vec<CompletionShell>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionFiles {
+    /// scripts by shell, each relative to the resolved executable's directory inside the tool installation
+    #[schemars(with = "IndexMap<String, String>", extend("minProperties" = 1, "propertyNames" = {"enum": SHELLS}, "additionalProperties" = {"type":"string", "pattern":r".*\S.*"}))]
+    pub files: IndexMap<CompletionShell, String>,
+}
+
 /// a shell mise registers completions in
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CompletionShell {
     Bash,
@@ -84,11 +105,11 @@ impl CompletionShell {
 }
 
 impl CompletionDecl {
-    /// The command line that prints the script, or `None` where completions are turned off.
+    /// The command line that prints the script, or `None` for files and disabled entries.
     pub fn run(&self) -> Option<&str> {
         match self {
             Self::Command(run) => Some(run),
-            Self::Off(_) => None,
+            Self::Off(_) | Self::File(_) | Self::Files(_) => None,
             Self::Detailed(options) => Some(&options.run),
         }
     }
@@ -98,19 +119,38 @@ impl CompletionDecl {
     pub fn env(&self) -> Option<&BTreeMap<String, String>> {
         match self {
             Self::Detailed(options) => Some(&options.env),
-            Self::Command(_) | Self::Off(_) => None,
+            Self::Command(_) | Self::Off(_) | Self::File(_) | Self::Files(_) => None,
         }
     }
 
-    /// Whether this says anything about `shell`, one of [`SHELLS`]. Turning completions off
-    /// covers every shell; a command covers the shells it lists, or all of them.
+    pub fn file(&self, shell: &str) -> Option<&str> {
+        match self {
+            Self::File(options) if self.covers(shell) => Some(&options.file),
+            Self::Files(options) => options
+                .files
+                .iter()
+                .find(|(key, _)| key.as_str() == shell)
+                .map(|(_, path)| path.as_str()),
+            _ => None,
+        }
+    }
+
+    fn shells(&self) -> Option<&[CompletionShell]> {
+        match self {
+            Self::Detailed(options) => options.shells.as_deref(),
+            Self::File(options) => options.shells.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this entry applies in the given shell, including an explicit opt-out.
     pub fn covers(&self, shell: &str) -> bool {
         match self {
-            Self::Command(_) | Self::Off(_) => SHELLS.contains(&shell),
-            Self::Detailed(options) => match &options.shells {
-                Some(shells) => shells.iter().any(|s| s.as_str() == shell),
-                None => SHELLS.contains(&shell),
-            },
+            Self::Files(options) => options.files.keys().any(|s| s.as_str() == shell),
+            _ => self.shells().map_or_else(
+                || SHELLS.contains(&shell),
+                |shells| shells.iter().any(|s| s.as_str() == shell),
+            ),
         }
     }
 }
@@ -123,7 +163,7 @@ impl<'de> Deserialize<'de> for CompletionDecl {
             type Value = CompletionDecl;
 
             fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
-                formatter.write_str("a command, false, or a table with `run`")
+                formatter.write_str("a command, false, or a table with `run`, `file` or `files`")
             }
 
             fn visit_str<E: de::Error>(self, run: &str) -> Result<Self::Value, E> {
@@ -140,8 +180,15 @@ impl<'de> Deserialize<'de> for CompletionDecl {
             }
 
             fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                CompletionOptions::deserialize(de::value::MapAccessDeserializer::new(map))
-                    .map(CompletionDecl::Detailed)
+                let table = toml::Table::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                if table.contains_key("files") {
+                    table.try_into().map(CompletionDecl::Files)
+                } else if table.contains_key("file") {
+                    table.try_into().map(CompletionDecl::File)
+                } else {
+                    table.try_into().map(CompletionDecl::Detailed)
+                }
+                .map_err(M::Error::custom)
             }
         }
 
@@ -167,18 +214,21 @@ pub fn deserialize_completions<'de, D: Deserializer<'de>>(
                 "the completion of {name:?} needs the command that prints its completion script"
             )));
         }
-        if let CompletionDecl::Detailed(options) = decl
-            && options
-                .shells
-                .as_ref()
-                .is_some_and(|shells| shells.is_empty())
+        if matches!(decl, CompletionDecl::Files(options) if options.files.is_empty())
+            || SHELLS
+                .iter()
+                .any(|shell| decl.file(shell).is_some_and(|path| path.trim().is_empty()))
         {
+            return Err(D::Error::custom(format!(
+                "the completion of {name:?} needs a nonempty file path"
+            )));
+        }
+        if decl.shells().is_some_and(<[_]>::is_empty) {
             return Err(D::Error::custom(format!(
                 "the completion of {name:?} lists no shells: leave `shells` out for every shell, or set {name} = false to turn its completions off"
             )));
         }
-        if let CompletionDecl::Detailed(options) = decl
-            && let Some(shells) = &options.shells
+        if let Some(shells) = decl.shells()
             && let Some((i, repeated)) = shells
                 .iter()
                 .enumerate()
@@ -268,6 +318,30 @@ mod tests {
         );
         let completions = parse("[completions]\nkubectl = \"kubectl completion {shell}\"").unwrap();
         assert_eq!(completions["kubectl"].env(), None);
+    }
+
+    #[test]
+    fn file_forms_agree_with_the_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(CompletionDecl)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for (entry, valid) in [
+            (r#"{ file = "bin/foo.{shell}", shells = ["fish"] }"#, true),
+            (r#"{ files = { zsh = "_foo", fish = "foo.fish" } }"#, true),
+            (r#"{ file = " " }"#, false),
+            (r#"{ file = "foo", run = "foo" }"#, false),
+            (r#"{ file = "foo", shells = [] }"#, false),
+            (r#"{ file = "foo", env = {} }"#, false),
+            (r#"{ files = {} }"#, false),
+            (r#"{ files = { zsh = " " } }"#, false),
+            (r#"{ files = { nu = "foo" } }"#, false),
+            (r#"{ files = { zsh = "_foo" }, shells = ["fish"] }"#, false),
+        ] {
+            let body = format!("[completions]\nfoo = {entry}");
+            let table: toml::Table = toml::from_str(&body).unwrap();
+            let json = serde_json::to_value(&table["completions"]["foo"]).unwrap();
+            assert_eq!(validator.is_valid(&json), valid, "{entry}");
+            assert_eq!(parse(&body).is_ok(), valid, "{entry}");
+        }
     }
 
     #[test]

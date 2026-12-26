@@ -20,7 +20,7 @@ use mise_config::completions::CompletionDecl;
 use crate::backend::Backend;
 use crate::config::{Config, Settings};
 use crate::file::{self, display_path};
-use crate::registry::RegistryCompletion;
+use crate::registry::{CompletionSource, RegistryCompletion};
 use crate::toolset::{ToolVersion, Toolset};
 
 /// What a config file says about completing one command.
@@ -143,7 +143,7 @@ pub(crate) async fn select_commands(
         if !declared.decl.covers(shell) {
             continue;
         }
-        if declared.decl.run().is_none() {
+        if matches!(declared.decl, CompletionDecl::Off(_)) {
             commands.remove(command);
             continue;
         }
@@ -222,6 +222,11 @@ pub(crate) async fn script(
         return Ok(None);
     }
     ensure_not_off(config, command, shell)?;
+    if let Some(file) = declared.decl.file(shell) {
+        return read_script(config, backend, tv, command, shell, file)
+            .await
+            .map(Some);
+    }
     let source = display_path(&declared.source);
     let Some(run) = declared.decl.run() else {
         return Ok(None);
@@ -241,7 +246,7 @@ pub(crate) async fn script(
 pub(crate) fn ensure_not_off(config: &Arc<Config>, command: &str, shell: &str) -> Result<()> {
     if let Some(declared) = declared(config).get(command)
         && declared.decl.covers(shell)
-        && declared.decl.run().is_none()
+        && matches!(declared.decl, CompletionDecl::Off(_))
     {
         bail!(
             "[completions] in {} turns off completions for {command}",
@@ -264,8 +269,21 @@ pub(crate) async fn registry_script(
     let Some(completion) = registry_default(tv, command, shell) else {
         return Ok(None);
     };
+    let run = match completion.source {
+        CompletionSource::Run(run) => run,
+        CompletionSource::File(file) => {
+            let script = read_script(config, backend, tv, command, shell, file).await?;
+            if !looks_like_script(shell, &script) {
+                return Err(NoScript(format!(
+                    "{file} does not contain a {shell} completion for {command}"
+                ))
+                .into());
+            }
+            return Ok(Some(script));
+        }
+    };
     let line = CommandLine {
-        run: completion.run,
+        run,
         env: None,
         source: "mise's registry",
         registry: true,
@@ -273,6 +291,55 @@ pub(crate) async fn registry_script(
     generate(config, backend, tv, command, shell, &line, lookup)
         .await
         .map(Some)
+}
+
+/// Resolve both symlinks (the executable and the script) against the same
+/// active installation. A missing script lets the shell restore its completion.
+async fn read_script(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    command: &str,
+    shell: &str,
+    file: &str,
+) -> Result<String> {
+    let name = file.replace("{shell}", shell);
+    let missing = || {
+        NoScript(format!(
+            "{} has no usable {shell} completion for {command} at {name}",
+            tv.style()
+        ))
+    };
+    let executable = backend
+        .which_spawnable(config, tv, command)
+        .await?
+        .ok_or_else(missing)?;
+    let root = tv.install_path().canonicalize().map_err(|_| missing())?;
+    let executable = executable.canonicalize().map_err(|_| missing())?;
+    let relative = Path::new(&name);
+    if !executable.starts_with(&root)
+        || relative.has_root()
+        || matches!(
+            relative.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Err(missing().into());
+    }
+    let path = executable
+        .parent()
+        .ok_or_else(missing)?
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| missing())?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(missing().into());
+    }
+    let script = std::fs::read_to_string(path).map_err(|_| missing())?;
+    if script.trim().is_empty() {
+        return Err(missing().into());
+    }
+    Ok(script)
 }
 
 /// mise has no completion script to give for the active version of a tool, and asking
@@ -424,7 +491,9 @@ pub(crate) async fn command_of(
     // registry either.
     let mut names: Vec<String> = declared
         .iter()
-        .filter(|(_, declared)| declared.decl.covers(shell) && declared.decl.run().is_some())
+        .filter(|(_, declared)| {
+            declared.decl.covers(shell) && !matches!(declared.decl, CompletionDecl::Off(_))
+        })
         .map(|(command, _)| command.clone())
         .collect();
     for completion in registry_defaults(tv) {
@@ -514,7 +583,18 @@ pub async fn check_registry(
             .iter()
             .filter(|shell| completion.covers(shell));
         for shell in shells {
-            let argv = argv(completion.run, shell)
+            let run = match completion.source {
+                CompletionSource::Run(run) => run,
+                CompletionSource::File(file) => {
+                    let script = read_script(config, backend, tv, command, shell, file).await?;
+                    if !looks_like_script(shell, &script) {
+                        bail!("completions.{command}: {file} is not a {shell} completion script");
+                    }
+                    ran.push(file.replace("{shell}", shell));
+                    continue;
+                }
+            };
+            let argv = argv(run, shell)
                 .wrap_err_with(|| format!("completions.{command} is not a command"))?;
             let path = executable(config, backend, tv, command, &argv, "the registry").await?;
             let line = argv.join(" ");
