@@ -248,21 +248,27 @@ fn pending_alias(repo: &Repo) -> PathBuf {
         .join(crate::hash::hash_to_str(&(&repo.exclude, &repo.prefix)))
 }
 
+crate::remove_by!("2027.12.0", "legacy-skill-alias-exclusion");
+// Older versions listed just the alias and state file in the ordinary
+// block. Leave blocks that manage real skills in the parent alone.
+fn legacy_alias_block(repo: &Repo, text: &str) -> Option<(String, String)> {
+    let (begin, end) = markers(&repo.prefix);
+    let old = format!(
+        "{begin}\n{0}/skills\n{0}/{1}\n{end}",
+        repo.prefix,
+        super::SYNC_STATE
+    );
+    text.contains(&old).then_some((begin, end))
+}
+
 /// Called under the exclude lock. Recheck the current entry before either
 /// removing a stale rule or finishing an interrupted publication.
 fn reconcile(repo: &Repo, alias: &Path) -> Result<()> {
     let (begin, end) = alias_markers(repo);
     let text = read_exclude(repo)?;
-    // Older versions listed just the alias and state file in the ordinary
-    // block. Stop hiding a replacement directory without dropping a block
-    // that manages real skills in the parent.
-    let (old_begin, old_end) = markers(&repo.prefix);
-    let old = format!(
-        "{old_begin}\n{0}/skills\n{0}/{1}\n{old_end}",
-        repo.prefix,
-        super::SYNC_STATE
-    );
-    if text.contains(&old) && !file::is_symlink_or_junction(alias) {
+    if let Some((old_begin, old_end)) = legacy_alias_block(repo, &text)
+        && !file::is_symlink_or_junction(alias)
+    {
         update_block(repo, &old_begin, &old_end, &[])?;
     }
     let mut lines = text.lines().skip_while(|line| *line != begin);
@@ -308,8 +314,7 @@ pub(super) fn reconcile_alias(parent: &Path, alias: &Path) -> Result<()> {
         return Ok(());
     };
     let (begin, _) = alias_markers(&repo);
-    let (old_begin, _) = markers(&repo.prefix);
-    if text.lines().any(|line| line == begin || line == old_begin) {
+    if text.lines().any(|line| line == begin) || legacy_alias_block(&repo, &text).is_some() {
         let _lock = lock_exclude(&repo)?;
         reconcile(&repo, alias)?;
     }
