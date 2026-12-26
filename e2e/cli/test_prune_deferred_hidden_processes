@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# A mise that cannot see all processes, here in a sandbox, cannot tell whether a
+# replaced version is still in use. It must leave the version to the next mise that
+# can, however often it comes first itself.
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "skipping: uses a Landlock sandbox"
+  exit 0
+fi
+
+install="$MISE_DATA_DIR/installs/dummy/1.0.0"
+state="$MISE_STATE_DIR/tool-purgatory.json"
+warning="not pruning: some of your running processes are hidden from mise"
+
+restricted="mise exec --allow-write='$HOME' --allow-write='$MISE_DATA_DIR' --allow-write='$MISE_STATE_DIR' --allow-write='$MISE_CACHE_DIR' --"
+if ! eval "$restricted true"; then
+  echo "skipping: this kernel cannot restrict writes"
+  exit 0
+fi
+
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "1h"
+EOF
+mise install dummy@1.0.0
+mise upgrade dummy
+assert "test -f '$state'"
+
+# The version becomes due inside the sandbox, because the mise that sets the sandbox
+# up still sees every process and would remove it.
+cat <<'EOF' >sandboxed.sh
+state="$MISE_STATE_DIR/tool-purgatory.json"
+jq '.entries[].remove_after = 1' "$state" >due.json
+cat due.json >"$state"
+for _ in 1 2 3; do mise current; done
+EOF
+
+echo "=== a version that a config still needs causes no warning ==="
+mkdir other
+echo 'tools.dummy = "1.0.0"' >other/mise.toml
+(cd other && mise install)
+# Unused, but not due.
+mise install dummy@1.0.1
+output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
+assert "grep -c 'not pruning' <<<'$output' || true" "0"
+assert "jq '.entries[].remove_after' '$state'" "1"
+# The configs are not looked at again today.
+assert "test -f '$MISE_STATE_DIR/tool-purgatory.hidden-check'"
+
+echo "=== an unneeded one is left alone, with one warning ==="
+rm -r other "$MISE_STATE_DIR/tool-purgatory.hidden-check"
+# Not due for the mise that sets the sandbox up.
+jq '.entries[].remove_after = 9999999999' "$state" >later.json
+cat later.json >"$state"
+output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
+echo "$output"
+assert "ls $install"
+assert "grep -c '$warning' <<<'$output'" "1"
+# Still due.
+assert "jq '.entries[].remove_after' '$state'" "1"
+
+# The first mise that sees every process removes the version.
+mise current >/dev/null
+assert_fail "ls $install"
+assert_fail "test -f '$state'"

@@ -195,6 +195,11 @@ pub(super) fn absolute_paths(line: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The listing is never incomplete on Windows.
+pub(super) fn hides_processes() -> bool {
+    false
+}
+
 pub(super) fn start_time(pid: u32) -> Option<SystemTime> {
     let handle = Handle::open(pid)?;
     let zero = FILETIME {

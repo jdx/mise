@@ -15,9 +15,7 @@ pub(super) fn list() -> Listing {
         return listing;
     };
     let own = Credentials::read(Path::new("/proc/self"));
-    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    listing.incomplete =
-        may_omit_processes(&read("/proc/self/status"), &read("/proc/self/mountinfo"));
+    listing.incomplete = this_process_may_miss_others();
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
@@ -28,9 +26,7 @@ pub(super) fn list() -> Listing {
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
                     listing.uninspected += 1;
-                    listing.incomplete |= own
-                        .as_ref()
-                        .is_none_or(|own| may_hide_a_version(&proc_dir, own));
+                    listing.incomplete |= refusal_may_hide_a_version(&proc_dir, own.as_ref());
                 }
                 None
             }
@@ -47,6 +43,41 @@ pub(super) fn list() -> Listing {
         });
     }
     listing
+}
+
+/// What [`list`] sets `incomplete` to, without reading more than that needs: it stops
+/// at the first process that is hidden.
+pub(super) fn hides_processes() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    if this_process_may_miss_others() {
+        return true;
+    }
+    let own = Credentials::read(Path::new("/proc/self"));
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .is_some_and(|name| name.parse::<u32>().is_ok())
+        })
+        .any(|entry| {
+            let proc_dir = entry.path();
+            std::fs::read_link(proc_dir.join("exe"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+                && refusal_may_hide_a_version(&proc_dir, own.as_ref())
+        })
+}
+
+fn this_process_may_miss_others() -> bool {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    may_omit_processes(&read("/proc/self/status"), &read("/proc/self/mountinfo"))
+}
+
+/// [`may_hide_a_version`], also if this process cannot read its own credentials.
+fn refusal_may_hide_a_version(proc_dir: &Path, own: Option<&Credentials>) -> bool {
+    own.is_none_or(|own| may_hide_a_version(proc_dir, own))
 }
 
 /// Whether `/proc` may leave out processes instead of refusing to describe them.
@@ -284,6 +315,11 @@ mod tests {
             assert!(own.expects_to_read(&own, same_namespace, true));
             assert!(!own.expects_to_read(&own, same_namespace, false));
         }
+    }
+
+    #[test]
+    fn hides_processes_agrees_with_the_listing() {
+        assert_eq!(hides_processes(), list().incomplete);
     }
 
     #[test]

@@ -20,6 +20,10 @@ const STATE_SCHEMA_VERSION: u8 = 1;
 /// every command while a tracked config keeps referencing the version.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long an invocation that cannot see all processes waits before it checks again
+/// whether to warn about that.
+const HIDDEN_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, Deserialize, Serialize)]
 struct PurgatoryState {
     schema_version: u8,
@@ -205,7 +209,17 @@ pub async fn auto_prune() -> Result<()> {
     // taking either lock. Saves are atomic renames, so an unlocked read sees
     // a complete state. A failed read falls through to the locked path.
     let now = now_epoch_seconds()?;
-    if load_state().is_ok_and(|state| !state.has_due(now)) {
+    let due = load_state().map(|state| state.has_due(now));
+    if matches!(due, Ok(false)) {
+        return Ok(());
+    }
+    // From inside a sandbox, for example, no version can be shown to be unused. The
+    // receipts stay due, so the next invocation that sees every process handles them.
+    if due.is_ok() && crate::toolset::hides_processes() {
+        debug!("skipping deferred pruning because some processes are hidden");
+        if claim_hidden_check(&state_path().with_extension("hidden-check"), now) {
+            warn_about_hidden_processes(now).await?;
+        }
         return Ok(());
     }
     // Config resolution below may execute trusted templates. If one of those
@@ -519,6 +533,39 @@ pub async fn auto_prune() -> Result<()> {
     Ok(())
 }
 
+/// Warns if hidden processes are all that keeps a due version. One that a config still
+/// needs stays anyway.
+async fn warn_about_hidden_processes(now: u64) -> Result<()> {
+    let due = load_state()?
+        .entries
+        .into_values()
+        .filter(|entry| entry.remove_after <= now && !needs_sudo_to_prune(&entry.install_path))
+        .map(|entry| entry.install_path)
+        .collect::<HashSet<_>>();
+    // As for the cleanup itself.
+    let _suspended = crate::install_layout::snapshots::suspend();
+    let config = Config::get().await?;
+    let _offline = mise_util::network::suspend();
+    let (result, skipped) = crate::config::with_quiet_tracked_config_errors(
+        crate::toolset::warn_if_hidden_processes_keep(&config, &due),
+    )
+    .await;
+    crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
+    result
+}
+
+/// Whether to check now, which loads every tracked config. `stamp` records when that
+/// was last the case. If it cannot be written, every command would check and warn
+/// again, so none does.
+fn claim_hidden_check(stamp: &Path, now: u64) -> bool {
+    let last = std::fs::read_to_string(stamp)
+        .ok()
+        .and_then(|last| last.trim().parse::<u64>().ok());
+    // A time in the future is from before the clock was set back.
+    let quiet = |last| last <= now && now - last < HIDDEN_CHECK_INTERVAL.as_secs();
+    !last.is_some_and(quiet) && crate::file::write_atomic(stamp, now.to_string()).is_ok()
+}
+
 /// Drops the receipts in `removed` and looks at the ones in `kept` again in a day.
 fn finish_pass(
     removed: Vec<(String, PurgatoryEntry)>,
@@ -550,6 +597,25 @@ mod tests {
                 remove_after,
             },
         )
+    }
+
+    #[test]
+    fn checks_for_a_warning_about_hidden_processes_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("stamp");
+        let day = HIDDEN_CHECK_INTERVAL.as_secs();
+        let now = 10 * day;
+        assert!(claim_hidden_check(&stamp, now));
+        assert!(!claim_hidden_check(&stamp, now));
+        assert!(!claim_hidden_check(&stamp, now + day - 1));
+        assert!(claim_hidden_check(&stamp, now + day));
+        // The clock was set back.
+        assert!(claim_hidden_check(&stamp, now));
+        std::fs::write(&stamp, "not a time").unwrap();
+        assert!(claim_hidden_check(&stamp, now));
+
+        let missing = dir.path().join("missing/stamp");
+        assert!(!claim_hidden_check(&missing, now));
     }
 
     #[test]

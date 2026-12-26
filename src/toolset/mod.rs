@@ -35,6 +35,7 @@ use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
 pub use running::RunningProcess;
+pub(crate) use running::hides_processes;
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
@@ -1651,6 +1652,28 @@ pub async fn prunable_tools_with_sources(
     scope: PruneScope,
     progress: Option<&dyn crate::ui::progress_report::SingleReport>,
 ) -> Result<PrunableTools> {
+    find_prunable_tools(config, tools, scope, progress, None).await
+}
+
+/// Warns if one of the installations in `paths` could be pruned, were it not for
+/// processes that are hidden from mise.
+pub(crate) async fn warn_if_hidden_processes_keep(
+    config: &Arc<Config>,
+    paths: &HashSet<PathBuf>,
+) -> Result<()> {
+    let scope = PruneScope::UserAndSystem;
+    find_prunable_tools(config, vec![], scope, None, Some(paths)).await?;
+    Ok(())
+}
+
+/// `only` limits the candidates to the installations at these paths.
+async fn find_prunable_tools(
+    config: &Arc<Config>,
+    tools: Vec<&BackendArg>,
+    scope: PruneScope,
+    progress: Option<&dyn crate::ui::progress_report::SingleReport>,
+    only: Option<&HashSet<PathBuf>>,
+) -> Result<PrunableTools> {
     // Resolving the toolset of this directory inspects it from the environment
     // prune runs in; it must not replace what the project's snapshots say.
     let _suspended = crate::install_layout::snapshots::suspend();
@@ -1697,6 +1720,9 @@ pub async fn prunable_tools_with_sources(
 
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
+    }
+    if let Some(only) = only {
+        to_delete.retain(|(_, path), _| only.contains(path));
     }
 
     // Tools the user excluded from pruning are never candidates.

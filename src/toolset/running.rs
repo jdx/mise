@@ -38,6 +38,12 @@ pub(crate) struct Running {
     pub(crate) incomplete: bool,
 }
 
+/// Whether [`Running::incomplete`] would be set. Takes less time than looking for the
+/// processes of a version.
+pub(crate) fn hides_processes() -> bool {
+    sys::hides_processes()
+}
+
 /// Returns the processes running from each of `tvs`.
 ///
 /// A process runs from an install when its executable, or an absolute path in
@@ -121,6 +127,10 @@ mod sys {
 
     pub(super) fn list() -> Listing {
         Listing::default()
+    }
+
+    pub(super) fn hides_processes() -> bool {
+        false
     }
 
     pub(super) fn start_time(_pid: u32) -> Option<std::time::SystemTime> {
