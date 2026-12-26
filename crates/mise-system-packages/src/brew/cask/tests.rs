@@ -10898,8 +10898,28 @@ fn running_app_matches_bundle_processes_by_path_component() {
     ));
 }
 
-/// A process launched from inside the bundle is seen until it exits. The
-/// executable links to `/bin/sleep`; a copied platform binary is killed on exec.
+/// Runs `executable`, a link to `/bin/cat`, until it is killed or its stdin
+/// closes. A copied platform binary would be killed on exec, so it is a link.
+///
+/// Returns once the process has echoed a byte, which proves it is past its
+/// exec. Before that `ps` can miss its path, so a check made straight after
+/// `spawn` failed now and then.
+#[cfg(target_os = "macos")]
+fn launch_from_bundle(executable: &Path) -> Result<std::process::Child> {
+    use std::io::{Read, Write};
+
+    std::os::unix::fs::symlink("/bin/cat", executable)?;
+    let mut child = std::process::Command::new(executable)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    child.stdin.as_mut().unwrap().write_all(b"\n")?;
+    child.stdout.as_mut().unwrap().read_exact(&mut [0])?;
+    Ok(child)
+}
+
+/// A process launched from inside the bundle is seen until it exits.
 #[cfg(target_os = "macos")]
 #[test]
 fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
@@ -10907,14 +10927,8 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     let app = tmp.path().join("Sleeper.app");
     let executable = app.join("Contents/MacOS/Sleeper");
     file::create_dir_all(executable.parent().unwrap())?;
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
     assert!(!app_is_running(&app));
-    let mut child = std::process::Command::new(&executable)
-        .arg("600")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut child = launch_from_bundle(&executable)?;
     let running = app_is_running(&app);
     child.kill()?;
     child.wait()?;
@@ -10934,19 +10948,9 @@ fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> 
     let executable = app.join("Contents/MacOS/Sleeper");
     file::create_dir_all(extension.parent().unwrap())?;
     file::create_dir_all(executable.parent().unwrap())?;
-    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
-    let spawn = |path: &std::path::Path| {
-        std::process::Command::new(path)
-            .arg("600")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    };
-    let mut service = spawn(&extension)?;
+    let mut service = launch_from_bundle(&extension)?;
     let extension_only = app_is_running(&app);
-    let mut main = spawn(&executable)?;
+    let mut main = launch_from_bundle(&executable)?;
     let with_main = app_is_running(&app);
     for child in [&mut service, &mut main] {
         child.kill()?;
@@ -10975,18 +10979,12 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
     file::write(stage.join("Example.app/Contents/app"), "downloaded")?;
     file::write(target.join("Contents/app"), "installed")?;
     let executable = target.join("Contents/MacOS/Example");
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
     let app = AppArtifact {
         source: "Example.app".to_string(),
         target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
     };
 
-    let mut child = std::process::Command::new(&executable)
-        .arg("600")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut child = launch_from_bundle(&executable)?;
     let result = install_app(
         &stage,
         &caskroom,
