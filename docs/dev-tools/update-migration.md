@@ -26,9 +26,9 @@ runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
 
 Suppose your Renovate policy groups Node updates under `runtime`, waits
 seven days and leaves major upgrades for manual review. The project has
-`node = "24"` under `[tools]` and a committed `mise.lock`. In a trusted,
-dedicated checkout, merge the following into `mise.toml`. Reuse an existing
-`[settings]` table if you have one.
+`node = "24"` under `[tools]`, a committed `mise.lock` and no `[skills]`.
+In a trusted, dedicated checkout, merge the following into `mise.toml`.
+Reuse an existing `[settings]` table if you have one.
 
 ```toml
 [settings]
@@ -41,8 +41,8 @@ bump = false
 automerge = false
 ```
 
-**Custom groups replace all built-in groups.** This pilot covers only
-Node. It keeps the request at `24` and can update the locked release
+**Custom groups replace all built-in groups.** In this project, the
+pilot keeps the Node request at `24` and can update the locked release
 within that line. Keep your current bot responsible for npm packages,
 actions, images and any other updates until you explicitly move them.
 
@@ -56,7 +56,15 @@ mise/upgrade-runtime (group runtime, in .)
 ```
 
 This confirms the branch, group, directory and tool. It doesn't promise
-that a new release is eligible. Run `mise upgrade --pr --dry-run --json`
+that a new release is eligible.
+
+**Check for a `skills` line below `tool node`.** If your project declares
+[agent skills](/dev-tools/skills.html#declared-skills), the first group
+that selects a tool also handles skill updates. Here that group is
+`runtime`. Even with `bump = false`, its PR can update remote skills.
+If you want to try Node alone, choose a project without declared skills.
+
+Run `mise upgrade --pr --dry-run --json`
 without the filter to see **every** group that a scheduled run will use.
 If the list is shorter than you expected, check the working directory,
 provider names and [matching rules](/dev-tools/update-groups.html#how-groups-match-tools-and-packages).
@@ -69,7 +77,7 @@ provider names and [matching rules](/dev-tools/update-groups.html#how-groups-mat
    [the first-run instructions](/dev-tools/upgrade-prs.html#schedule-the-first-run-on-github-com)
    to review the workflow and publishing identity before enabling it.
 3. Run the workflow manually. On the first eligible update, check that
-   `mise/upgrade-runtime` changes only the expected files, stays on Node 24
+   `mise/upgrade-runtime` changes only the agreed files, stays on Node 24
    and starts the required CI jobs. [Read the lockfile diff](/dev-tools/review-lock.html).
 4. Move another group only after its preview matches your plan. Retire
    the old configuration when every update has an owner.
