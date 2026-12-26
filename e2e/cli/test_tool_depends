@@ -5,9 +5,10 @@
 # installed on disk — simulating a real runtime dependency like pipx:ruff needing python.
 
 # With depends, needs-dummy waits for dummy even though it is listed first.
+# Its hook must also be able to use the minor-version link in the same install.
 cat <<EOF >mise.toml
 [tools]
-needs-dummy = { version = "1.0.0", depends = ["dummy"] }
+needs-dummy = { version = "1.0.0", depends = ["dummy"], postinstall = 'test -x "$MISE_DATA_DIR/installs/dummy/2.0/bin/dummy"' }
 dummy = "2.0.0"
 EOF
 

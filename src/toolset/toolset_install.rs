@@ -889,6 +889,19 @@ impl Toolset {
                     match result {
                         Ok((tr, Ok(tv))) => {
                             mpr.footer_inc(1);
+                            // A dependent installer can persist a path like python/3.14 in
+                            // a virtualenv. Publish the links before releasing it, while
+                            // leaving unrelated tools to the normal end-of-batch rebuild.
+                            if !opts.dry_run
+                                && tv.install_satisfied != Some(true)
+                                && tool_deps.lock().await.has_dependents(&tr)
+                                && let Ok(backend) = tv.backend()
+                                && let Err(err) = runtime_symlinks::rebuild_for_backends(
+                                    config, &ts, [backend], &[tv.install_path()],
+                                ).await
+                            {
+                                warn!("failed to rebuild runtime symlinks for {tv}: {err:#}");
+                            }
                             installed.push(tv);
                             tool_deps.lock().await.complete_success(&tr);
                         }
