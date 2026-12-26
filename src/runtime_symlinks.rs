@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +36,21 @@ pub(crate) async fn rebuild_for_backends(
     backends: impl IntoIterator<Item = Arc<dyn Backend>>,
     changed: &[PathBuf],
 ) -> Result<()> {
+    // Look at the `global` links before resolving what they should name, and drop what was
+    // read before that, so that the resolution sees every version found ready here. One
+    // that another mise finishes later is then not taken for one no longer selected.
+    let rebuilds = backends
+        .into_iter()
+        .flat_map(|backend| {
+            install_dirs_for(&backend)
+                .into_iter()
+                .map(move |installs_dir| {
+                    let global_was_ready = is_global_target_ready(&backend, &installs_dir);
+                    (backend.clone(), installs_dir, global_was_ready)
+                })
+        })
+        .collect_vec();
+    install_state::reset_tools();
     let global = global_toolset(config, ConfigScope::GlobalOnly).await;
     // A shared dir belongs to the administrator: its `global` link follows the
     // system config alone, never the invoking user's global config.
@@ -43,12 +59,7 @@ pub(crate) async fn rebuild_for_backends(
     } else {
         global_toolset(config, ConfigScope::SystemOnly).await
     };
-    let rebuilds = backends.into_iter().flat_map(|backend| {
-        install_dirs_for(&backend)
-            .into_iter()
-            .map(move |installs_dir| (backend.clone(), installs_dir))
-    });
-    let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
+    let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir, global_was_ready)| {
         let shared = !is_own_installs_dir(backend.ba(), &installs_dir);
         if shared && leave_alone(&installs_dir, changed) {
             return Ok(());
@@ -58,7 +69,15 @@ pub(crate) async fn rebuild_for_backends(
         } else {
             global.as_ref()
         };
-        rebuild_symlinks_in_dir(config, ts, global, &backend, &installs_dir).wrap_err_with(|| {
+        rebuild_symlinks_in_dir(
+            config,
+            ts,
+            global,
+            &backend,
+            &installs_dir,
+            global_was_ready,
+        )
+        .wrap_err_with(|| {
             format!(
                 "failed to rebuild runtime symlinks for {} in {}",
                 backend.ba().short,
@@ -225,6 +244,7 @@ fn rebuild_symlinks_in_dir(
     global: Option<&Toolset>,
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
+    global_was_ready: bool,
 ) -> Result<()> {
     if is_own_installs_dir(backend.ba(), installs_dir) {
         crate::install_layout::resolver::heal_links(backend.ba());
@@ -233,7 +253,6 @@ fn rebuild_symlinks_in_dir(
     // just published for a dependent. Take this after catalog repair.
     let _version_links = lock_version_links(installs_dir)?;
     let concrete_installs = concrete_installs_in_dir(backend, installs_dir);
-    let global_was_ready = is_global_target_ready(backend, installs_dir);
     let symlinks = list_symlinks_for_dir(config, Some(ts), global, backend, installs_dir);
     let default_alias = Alias::default();
     let aliases = &config
@@ -262,9 +281,10 @@ fn rebuild_symlinks_in_dir(
             .collect())
         };
         // The locks are held until the helper is done with the links.
-        let (remove, _target_locks) = lock_removable_links(installs_dir, &[], removable)?;
-        let remove = remove
-            .into_iter()
+        let removable = lock_removable_links(installs_dir, &[], removable)?;
+        let remove = removable
+            .links
+            .iter()
             .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         // A real directory in a generated selector slot (`latest`, a version
@@ -706,7 +726,7 @@ fn prune_stale_generated_symlinks(
     alias_names: &HashSet<String>,
     global_was_ready: bool,
 ) -> Result<()> {
-    let (stale, _target_locks) = lock_removable_links(installs_dir, &[], || {
+    let stale = lock_removable_links(installs_dir, &[], || {
         stale_generated_symlinks(
             backend,
             installs_dir,
@@ -715,9 +735,9 @@ fn prune_stale_generated_symlinks(
             global_was_ready,
         )
     })?;
-    for path in stale {
+    for path in &stale.links {
         trace!("Removing stale runtime symlink: {}", path.display());
-        file::remove_dir_link(&path)?;
+        file::remove_dir_link(path)?;
     }
     Ok(())
 }
@@ -733,8 +753,9 @@ fn is_global_target_ready(backend: &Arc<dyn Backend>, installs_dir: &Path) -> bo
 
 /// Generated symlinks that point at a version no longer eligible for them.
 ///
-/// `global_was_ready` is [`is_global_target_ready`] from before `desired` was computed. If
-/// the version was not ready then and is now, `desired` lacks `global` only because of that.
+/// `global_was_ready` is [`is_global_target_ready`] from before the global config was
+/// resolved. If the version was not ready then and is now, `desired` can lack `global` only
+/// because of that.
 fn stale_generated_symlinks(
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
@@ -810,17 +831,25 @@ pub(crate) fn remove_missing_symlinks_in_dir_holding(
     if !installs_dir.exists() {
         return Ok(true);
     }
-    let (missing, target_locks) =
+    let removable =
         lock_removable_links(installs_dir, held, || missing_symlinks_in_dir(installs_dir))?;
-    for path in missing {
+    for path in &removable.links {
         trace!("Removing missing symlink: {}", path.display());
-        file::remove_dir_link(&path)?;
+        file::remove_dir_link(path)?;
     }
-    drop(target_locks);
-    let none_kept = missing_symlinks_in_dir(installs_dir)?.is_empty();
     // remove install dir if empty (ignore metadata)
     file::remove_dir_ignore(installs_dir, vec![".mise.backend.json", ".mise.backend"])?;
-    Ok(none_kept)
+    Ok(!removable.kept_any)
+}
+
+/// What [`lock_removable_links`] found.
+struct RemovableLinks {
+    links: Vec<PathBuf>,
+    /// Whether links were left out because their version is in use. Whether they still lead
+    /// nowhere does not say so: an unfinished install has its directory already.
+    kept_any: bool,
+    /// The locks that keep the versions the links name as they are.
+    _target_locks: Vec<fslock::LockFile>,
 }
 
 /// The links `find` returns, less those to a version that another mise is installing or
@@ -830,13 +859,15 @@ fn lock_removable_links(
     installs_dir: &Path,
     held: &[&Path],
     find: impl Fn() -> Result<Vec<PathBuf>>,
-) -> Result<(Vec<PathBuf>, Vec<fslock::LockFile>)> {
+) -> Result<RemovableLinks> {
     let mut locks = vec![];
+    let mut kept_any = false;
     // Several links name one version, and its lock can be taken only once.
     let mut free: HashMap<PathBuf, bool> = HashMap::new();
+    let installations = OnceCell::new();
     let mut links = find()?;
     links.retain(|link| {
-        let unused = link_target_lock_paths(installs_dir, link)
+        let unused = link_target_lock_paths(installs_dir, link, &installations)
             .into_iter()
             .filter(|path| !held.contains(&path.as_path()))
             .all(|path| {
@@ -855,6 +886,7 @@ fn lock_removable_links(
                 })
             });
         if !unused {
+            kept_any = true;
             trace!("Keeping symlink in use: {}", link.display());
         }
         unused
@@ -864,11 +896,21 @@ fn lock_removable_links(
         let still = find()?.into_iter().collect::<HashSet<_>>();
         links.retain(|link| still.contains(link));
     }
-    Ok((links, locks))
+    Ok(RemovableLinks {
+        links,
+        kept_any,
+        _target_locks: locks,
+    })
 }
 
-/// The install paths that an install of what `link` names locks.
-fn link_target_lock_paths(installs_dir: &Path, link: &Path) -> Vec<PathBuf> {
+/// The install paths that an install of what `link` names locks. `installations` keeps
+/// [`resolver::installations_by_name`](crate::install_layout::resolver::installations_by_name)
+/// once a link needed it.
+fn link_target_lock_paths(
+    installs_dir: &Path,
+    link: &Path,
+    installations: &OnceCell<HashMap<String, Vec<PathBuf>>>,
+) -> Vec<PathBuf> {
     use crate::install_layout::resolver;
 
     // The version slot: what an alias (`1.0`, `latest`) names, or the link itself when
@@ -877,18 +919,23 @@ fn link_target_lock_paths(installs_dir: &Path, link: &Path) -> Vec<PathBuf> {
         .map_or_else(|| link.to_path_buf(), |target| installs_dir.join(target));
     // An install in that layout locks its installation, not the version slot, and a
     // reinstall takes the slot away until it is done.
-    let installations = if resolver::is_compat_link_shape(&slot) {
+    let installed_at = if resolver::is_compat_link_shape(&slot) {
         resolver::linked_path(&slot).into_iter().collect()
     } else if slot.symlink_metadata().is_err()
         && installs_dir.parent().is_some_and(resolver::is_primary_root)
     {
         slot.file_name()
-            .map(|name| resolver::installations_named(&name.to_string_lossy()))
+            .and_then(|name| {
+                installations
+                    .get_or_init(resolver::installations_by_name)
+                    .get(&*name.to_string_lossy())
+                    .cloned()
+            })
             .unwrap_or_default()
     } else {
         vec![]
     };
-    std::iter::once(slot).chain(installations).collect()
+    std::iter::once(slot).chain(installed_at).collect()
 }
 
 /// Runtime symlinks whose target no longer exists.
@@ -1222,6 +1269,32 @@ mod tests {
 
         assert!(remove_missing_symlinks_in_dir(&installs_dir)?);
         assert!(!installs_dir.exists());
+        Ok(())
+    }
+
+    /// An install that has its directory can still fail, so a link left alone for it counts
+    /// as kept although it no longer dangles.
+    #[test]
+    fn lock_removable_links_reports_a_link_kept_for_an_install_that_has_its_directory() -> Result<()>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = unique_backend(&temp_dir);
+        let installs_dir = backend.ba().installs_path().to_path_buf();
+        fs::create_dir_all(&installs_dir)?;
+        make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join("2"))?;
+        let sweep = || {
+            lock_removable_links(&installs_dir, &[], || {
+                let missing = missing_symlinks_in_dir(&installs_dir);
+                fs::create_dir_all(installs_dir.join("2.0.0"))?;
+                missing
+            })
+        };
+
+        let _installing = install_state::lock_tool_version(backend.ba(), "2.0.0")?;
+        let removable = sweep()?;
+        assert!(removable.links.is_empty());
+        assert!(removable.kept_any);
+        assert!(missing_symlinks_in_dir(&installs_dir)?.is_empty());
         Ok(())
     }
 

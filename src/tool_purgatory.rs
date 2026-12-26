@@ -35,6 +35,24 @@ struct PurgatoryEntry {
     install_path: PathBuf,
     display: String,
     remove_after: u64,
+    /// The tool directory with the links to it, for an identity-layout installation, whose
+    /// path does not say it. A receipt an older mise wrote has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installs_dir: Option<PathBuf>,
+}
+
+impl PurgatoryEntry {
+    /// The directory of the tool it belongs to, in the user's or the system installs
+    /// directory, if known.
+    fn tool_installs_dir(&self) -> Option<PathBuf> {
+        tool_installs_dir(&self.install_path).or_else(|| {
+            self.installs_dir.clone().filter(|dir| {
+                installs_roots()
+                    .iter()
+                    .any(|root| dir.parent() == Some(root))
+            })
+        })
+    }
 }
 
 impl PurgatoryState {
@@ -146,12 +164,15 @@ pub fn schedule(tv: &ToolVersion, after: Duration) -> Result<()> {
     let _lock = crate::lock_file::get(state_path(), false)?;
     let mut state = load_state()?;
     let install_path = tv.install_path();
+    let installs_dir = crate::install_layout::resolver::is_primary_install(&install_path)
+        .then(|| tv.ba().installs_path().to_path_buf());
     state.entries.insert(
         entry_key(&install_path),
         PurgatoryEntry {
             install_path,
             display: tv.to_string(),
             remove_after: now_epoch_seconds()?.saturating_add(after.as_secs()),
+            installs_dir,
         },
     );
     save_state(&state)
@@ -385,6 +406,9 @@ pub async fn auto_prune() -> Result<()> {
     let mpr = MultiProgressReport::get();
     let mut install_state_changed = false;
     let mut entries_awaiting_reconciliation = vec![];
+    // They say which install roots lost a version, so a system version's shims are rebuilt
+    // as well as the user's.
+    let mut removed_paths = vec![];
     let mut entries_to_remove = vec![];
     for (key, entry) in due {
         let install_path = &entry.install_path;
@@ -397,7 +421,8 @@ pub async fn auto_prune() -> Result<()> {
             prunable_by_path
                 .get(install_path)
                 .map(|(_, tv)| tv.ba().installs_path().to_path_buf())
-        } else if let Some(installs_dir) = tool_installs_dir(install_path) {
+                .or_else(|| entry.tool_installs_dir())
+        } else if let Some(installs_dir) = entry.tool_installs_dir() {
             Some(installs_dir)
         } else {
             warn!(
@@ -462,6 +487,8 @@ pub async fn auto_prune() -> Result<()> {
                     }
                     uninstalled.push(info);
                     install_state_changed = true;
+                    // Its shims are due now, also when links beside it have to wait.
+                    removed_paths.push(install_path.clone());
                     match remove_missing_links(&installs_dir) {
                         Ok(true) => entries_awaiting_reconciliation.push((key, entry)),
                         Ok(false) => debug!(
@@ -490,6 +517,7 @@ pub async fn auto_prune() -> Result<()> {
             match remove_links_to_missing(install_path, installs_dir.as_deref()) {
                 Ok(true) => {
                     install_state_changed = true;
+                    removed_paths.push(install_path.clone());
                     entries_awaiting_reconciliation.push((key, entry));
                 }
                 Ok(false) => debug!(
@@ -517,12 +545,6 @@ pub async fn auto_prune() -> Result<()> {
     mpr.finish_progress();
     hooks::run_uninstall_hooks(&config, Hooks::Postuninstall, &uninstalled, false).await;
     if install_state_changed {
-        // The removed paths say which install roots lost a version, so a system
-        // version's shims are rebuilt as well as the user's.
-        let removed_paths = entries_awaiting_reconciliation
-            .iter()
-            .map(|(_, entry)| entry.install_path.clone())
-            .collect::<Vec<_>>();
         match reconcile(&removed_paths).await {
             Ok(()) => {
                 entries_to_remove.extend(entries_awaiting_reconciliation);
@@ -585,7 +607,7 @@ async fn finish_removals(gone: Vec<(String, PurgatoryEntry)>) -> Result<()> {
     let mut finished = vec![];
     for (key, entry) in gone {
         let path = &entry.install_path;
-        let installs_dir = tool_installs_dir(path);
+        let installs_dir = entry.tool_installs_dir();
         let known =
             installs_dir.is_some() || crate::install_layout::resolver::is_primary_install(path);
         if !known {
@@ -661,17 +683,16 @@ fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> 
     if !is_gone(install_path) {
         return Ok(false);
     }
+    // Several tool directories can link an identity-layout installation, so its version
+    // links are found by the installation they name.
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        crate::install_layout::resolver::unlink_installation(install_path);
+    }
     match installs_dir {
         Some(dir) => {
             crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[install_path])
         }
-        // An identity-layout installation's tool directory is not known once its tool is
-        // no longer listed; its version links are found by the installation they name
-        // instead.
-        None => {
-            crate::install_layout::resolver::unlink_installation(install_path);
-            Ok(true)
-        }
+        None => Ok(true),
     }
 }
 
@@ -736,6 +757,7 @@ mod tests {
                 install_path: PathBuf::from(path),
                 display: path.to_string(),
                 remove_after,
+                installs_dir: None,
             },
         )
     }
@@ -793,6 +815,28 @@ mod tests {
         drop(installing);
         assert!(clean_up());
         assert!(!sibling.is_symlink());
+    }
+
+    #[test]
+    fn knows_the_tool_directory_of_an_identity_layout_installation() {
+        let installs = crate::dirs::INSTALLS.to_path_buf();
+        // As an older mise wrote it.
+        let mut entry: PurgatoryEntry = serde_json::from_value(serde_json::json!({
+            "install_path": installs.join("0123456789abcdef"),
+            "display": "node@22.0.0",
+            "remove_after": 1,
+        }))
+        .unwrap();
+        assert_eq!(entry.installs_dir, None);
+
+        entry.installs_dir = Some(installs.join("node"));
+        assert_eq!(entry.tool_installs_dir(), Some(installs.join("node")));
+        // Only a tool directory is cleaned up.
+        entry.installs_dir = Some(installs.join("node/22.0.0"));
+        assert_eq!(entry.tool_installs_dir(), None);
+
+        let (_, legacy) = self::entry(installs.join("node/22.0.0").to_str().unwrap(), 1);
+        assert_eq!(legacy.tool_installs_dir(), Some(installs.join("node")));
     }
 
     #[test]

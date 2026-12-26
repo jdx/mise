@@ -927,16 +927,19 @@ fn listing_name(record: &IdentityRecord) -> String {
     identity.version.clone()
 }
 
-/// Where every tool's version `name` is, or would be, installed in the primary root. For a
-/// version link that is gone, so that nothing says which installation it named.
-pub(crate) fn installations_named(name: &str) -> Vec<PathBuf> {
+/// Where each version of any tool is, or would be, installed in the primary root, by the
+/// version's name. For a version whose link is gone, which does not say what it named.
+/// Reads every record, so a caller with several names to look up keeps the result.
+pub(crate) fn installations_by_name() -> HashMap<String, Vec<PathBuf>> {
     let catalog = Catalog::new(dirs::INSTALLS.to_path_buf());
-    catalog
-        .records()
-        .iter()
-        .filter(|record| listing_name(record) == name)
-        .map(|record| catalog.install_dir(record))
-        .collect()
+    let mut installations: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for record in catalog.records() {
+        installations
+            .entry(listing_name(&record))
+            .or_default()
+            .push(catalog.install_dir(&record));
+    }
+    installations
 }
 
 /// The complete identity-layout installations of a tool: `(listing name, directory)`.
