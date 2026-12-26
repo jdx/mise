@@ -365,7 +365,7 @@ Each check answers a different question:
   failed. It does not verify that existing executables still work.
 - [`mise doctor --json`](/cli/doctor.html) reports mise diagnostics, including
   missing installations. A populated install directory can still be missing
-  its executable. Likewise, [`--locked`](/dev-tools/mise-lock.html#restored-caches)
+  its executable. Likewise, [`--locked`](/dev-tools/verify-tools.html#restored-caches)
   checks downloads, not files already present in the install directory.
 - [`mise doctor project --json`](/configuration/project-diagnostics.html)
   runs the checks you declare. For tools the agent relies on, check the

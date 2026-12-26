@@ -56,7 +56,7 @@ mise devbox: using mise 2026.12.8 linux-x64 (2026-12-10)
 - The host needs a POSIX shell with `cksum`, `mktemp`, `tar` and `uname`.
   Windows hosts are not supported.
 - Every task of the run, including the dependencies that run, declares
-  [`sources`](/tasks/task-configuration.html#sources). mise sends nothing a task
+  [`sources`](/tasks/incremental-builds.html#sources). mise sends nothing a task
   does not declare, so a task without `sources` is refused before anything
   connects:
 
@@ -83,7 +83,7 @@ mise also refuses, before it connects:
   tasks [dependencies](#dependencies) instead;
 - a task with a [`matrix`](/tasks/task-configuration.html#matrix): the host
   would run every combination where your machine runs one;
-- a task that requires [`daemons`](/tasks/task-configuration.html#daemons):
+- a task that requires [`daemons`](/tasks/dependency-order.html#daemons):
   mise would start them on your machine, not on the host;
 - a global task, a task whose directory or sources lie outside the project,
   also when a linked directory of the project leads there, and tasks from two
@@ -118,7 +118,7 @@ An inventory host uses its `user`, `port`, `identity_file` and `ssh_options`.
 mise also reads your `~/.ssh/config` and keeps OpenSSH's host-key checks.
 
 mise gets onto the host the way it does for
-[`mise bootstrap remote`](/bootstrap/remote.html#provisioning-mise-itself): by
+[`mise bootstrap remote`](/bootstrap/remote-provisioning.html#provisioning-mise-itself): by
 default it uploads the mise you are running, or downloads the same version's
 official release when the host has another platform, into the temporary
 directory of the run. An inventory host can set `mise_bin`, `remote_mise`,
@@ -136,7 +136,7 @@ For each task that runs, mise sends:
   link, along with the file in the project it leads to; an absolute link into
   the project becomes a relative one, so it leads to the same file on the host.
   A link to a file outside the project is sent alone. `sources` select files,
-  here as for [freshness](/tasks/task-configuration.html#sources): a link to a
+  here as for [freshness](/tasks/incremental-builds.html#sources): a link to a
   directory, or one that leads nowhere, is not sent for being named in them.
   Select the files the task reads beneath a linked directory instead;
 - the project's config files that mise loaded, and the

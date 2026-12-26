@@ -259,7 +259,7 @@ it tries root's `chsh` first:
   covers `chsh`, and while sudo still remembers a password you typed earlier in
   the run.
 - In a run without a terminal that has a `SUDO_ASKPASS` helper, which includes
-  [`--ask-sudo-password`](/bootstrap/remote.html#sudo), mise runs
+  [`--ask-sudo-password`](/bootstrap/remote-fleet.html#sudo), mise runs
   `sudo -A chsh -s /opt/homebrew/bin/fish <user>` instead and the helper
   answers.
 - When sudo refuses, mise says so and runs your own

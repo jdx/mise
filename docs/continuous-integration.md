@@ -22,7 +22,7 @@ mise lock --platform linux-x64,linux-arm64,macos-arm64
 `--locked` fails when a tool has no lockfile entry, instead of looking it up.
 For backends that record download URLs, the entry also needs a URL for the
 current platform; see
-[strict lockfile mode](/dev-tools/mise-lock.html#strict-lockfile-mode). Pin the mise
+[strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode). Pin the mise
 version separately if the pipeline also needs to control updates to mise
 itself.
 
@@ -124,10 +124,10 @@ than restoring installs, and tools compiled from source still compile. The store
 holds up to [`download_cache_max_size`](/configuration/settings.html#download_cache_max_size)
 (2 GiB by default). See
 [`download_cache`](/configuration/settings.html#download_cache) and
-[Restored caches and installed tools](/dev-tools/mise-lock.html#restored-caches).
+[Restored caches and installed tools](/dev-tools/verify-tools.html#restored-caches).
 
 If you cache installs anyway, the experimental
-[`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
+[`verify_installs`](/dev-tools/verify-tools.html#verifying-installed-tools)
 setting checks restored tools against digests `mise.lock` records and
 reinstalls any whose files differ. It covers the `github`, `gitlab`,
 `forgejo`, `aqua`, `http`, `s3` and `packslip` backends so far. An `aqua`
@@ -140,7 +140,7 @@ packslip sources from outside the artifact. Of the core tools, `node` and
 `go` record digests too, but `node` is never checked and `go` only with
 `GOBIN` outside its install: `npm install --global` and `go install` write
 packages there, and a reinstall would delete them. See
-[node and go](/dev-tools/mise-lock.html#verifying-node-and-go).
+[node and go](/dev-tools/verify-tools.html#verifying-node-and-go).
 
 ## GitLab CI {#gitlab-ci}
 

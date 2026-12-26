@@ -442,7 +442,7 @@ port = 3100
 
 Some things exist once on the machine: a database the tests do not namespace, a
 port a test suite hard-codes, a simulator or a device. Give the tasks that use
-one a [`lock`](/tasks/task-configuration.html#lock), so runs from different
+one a [`lock`](/tasks/resource-locks.html#lock), so runs from different
 worktrees take turns instead of colliding.
 
 ## Stable URLs per worktree

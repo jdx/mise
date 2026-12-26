@@ -96,7 +96,7 @@ With the lockfile, the build installs the recorded versions without fetching
 any tool's list of available versions; the layer has no cached lists, so
 without one mise looks up every tool on each rebuild. Lock the image's
 platforms, such as `mise lock --platform linux-x64,linux-arm64`; see
-[lockfiles in CI and Docker](/dev-tools/mise-lock.html#ci-cd). If the project
+[lockfiles in CI and Docker](/dev-tools/lock-ci.html#ci-cd). If the project
 has npm or PyPI tools whose
 [dependency graphs](/dev-tools/mise-lock.html#dependency-graphs) are locked in
 `.mise/locks/`, also add `COPY .mise/locks .mise/locks` before the install.

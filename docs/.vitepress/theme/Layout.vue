@@ -20,6 +20,9 @@
       >
         mise.toml · {{ section }} →
       </a>
+      <a v-if="video" class="config-link" :href="video.url"
+        >▶ Watch {{ video.label }} in the video tour</a
+      >
       <CourseProgress
         v-if="page.relativePath.startsWith('learn/')"
         :page="page.relativePath"
@@ -42,9 +45,23 @@ import { computed, defineAsyncComponent, onMounted } from "vue";
 import EndevFooter from "./EndevFooter.vue";
 import EndevSponsors from "./EndevSponsors.vue";
 import HomeHero from "./HomeHero.vue";
+import { data as showreel } from "../showreel.data";
+import { guides, chapterUrl } from "./tour";
 import HomeShowreel from "./HomeShowreel.vue";
 
 const { page, theme } = useData();
+const video = computed(() => {
+  const entry = Object.entries(guides).find(
+    ([, guide]) => guide.page === page.value.relativePath,
+  );
+  if (!entry) return;
+  const [id, guide] = entry;
+  const chapter = showreel?.chapters.find((c) => c.id === id);
+  return {
+    label: chapter?.label ?? guide.title,
+    url: (chapter ? "" : "https://mise.jdx.dev") + chapterUrl(id),
+  };
+});
 const trail = computed(() => {
   const path = "/" + page.value.relativePath;
   const groups: SidebarItem[] | undefined = theme.value.sidebar?.[path];

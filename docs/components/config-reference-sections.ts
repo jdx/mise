@@ -394,7 +394,7 @@ const keyGuides: Record<string, Guide> = {
   },
 };
 
-// The ids of the headings in /tasks/task-configuration.html, by the property they describe.
+// Task guide pages and heading ids, by the property they describe.
 const taskProperties: Record<string, string> = {
   run: "run",
   run_windows: "run-windows",
@@ -408,19 +408,20 @@ const taskProperties: Record<string, string> = {
   alias: "alias",
   hide: "hide",
   confirm: "confirm",
-  depends: "depends",
-  depends_post: "depends-post",
-  wait_for: "wait-for",
-  daemons: "daemons",
+  depends: "dependency-order.html#depends",
+  depends_post: "dependency-order.html#depends-post",
+  wait_for: "dependency-order.html#wait-for",
+  daemons: "dependency-order.html#daemons",
   env: "env",
   vars: "task-vars",
   secrets: "secrets",
   tools: "tools",
-  skip_if: "skip-if",
-  sources: "sources",
-  outputs: "outputs",
-  watch: "watch",
-  cache: "cache",
+  skip_if: "incremental-builds.html#skip-if",
+  sources: "incremental-builds.html#sources",
+  outputs: "incremental-builds.html#outputs",
+  watch: "incremental-builds.html#watch",
+  cache: "incremental-builds.html#cache",
+  lock: "resource-locks.html#lock",
   timeout: "timeout",
   raw: "raw",
   interactive: "interactive",
@@ -435,7 +436,9 @@ function ruleGuide(path: string): Guide | undefined {
   if (id) {
     return {
       text: `The ${task[1]} property`,
-      link: `/tasks/task-configuration.html#${id}`,
+      link: id.includes("#")
+        ? `/tasks/${id}`
+        : `/tasks/task-configuration.html#${id}`,
     };
   }
   const config = path.match(/^task_config\.([a-z_]+)$/);

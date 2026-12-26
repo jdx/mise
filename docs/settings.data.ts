@@ -132,7 +132,24 @@ export default {
       )
         .filter((flag) => props[flag])
         .map((flag) => restrictions[flag]);
+      // Use only concrete TOML values. Defaults described in prose may depend
+      // on the host, and environment-only settings never belong in a file.
+      const example =
+        props.default ?? (props.type === "Bool" ? true : undefined);
+      const location = props.env_only
+        ? "env"
+        : props.rc
+          ? "rc"
+          : props.global_only
+            ? "global"
+            : "project";
+      const snippet =
+        example === undefined || props.deprecated || props.env_only
+          ? undefined
+          : `${props.rc ? "" : "[settings]\n"}${key} = ${tomlLiteral(example)}`;
       return {
+        location,
+        snippet,
         key,
         type: typeLabels[props.type] ?? props.type,
         typeHint: typeHints[props.type],

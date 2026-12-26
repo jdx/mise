@@ -85,7 +85,7 @@ pub(super) struct BootstrapRemote {
     /// password, it asks here, one target at a time, checks the password on
     /// the target, and then answers every sudo of that target's run with it:
     /// hooks, steps, and task commands. Targets whose sudo needs no password
-    /// are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+    /// are not asked. See https://mise.jdx.dev/bootstrap/remote-fleet.html#sudo.
     #[usage(long, conflicts = "sudo_askpass")]
     ask_sudo_password: bool,
 
@@ -154,7 +154,7 @@ pub(super) struct BootstrapRemote {
     /// the host's own user can already log in and sudo, this does nothing. A
     /// grant a run could not remove is removed by the next `mise bootstrap`
     /// on the host. See
-    /// https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+    /// https://mise.jdx.dev/bootstrap/remote-provisioning.html#hosts-that-start-with-only-root.
     #[usage(
         long,
         value_name = "USER",
@@ -227,7 +227,7 @@ pub(super) struct BootstrapRemote {
     ///
     /// The default when `[bootstrap.remote.rollout]` is configured. Each
     /// target's health check must pass before the next batch starts. See
-    /// https://mise.jdx.dev/bootstrap/remote.html#rolling-apply.
+    /// https://mise.jdx.dev/bootstrap/remote-fleet.html#rolling-apply.
     #[usage(long, conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
     rolling: bool,
 

@@ -34,8 +34,8 @@ runs it prints `[build] sources up-to-date, skipping` until the task becomes
 [stale](#what-makes-a-task-stale). Use `mise run --force build` to run it
 anyway; `--force` also reruns the task's dependencies.
 
-[`sources`](/tasks/task-configuration.html#sources) and
-[`outputs`](/tasks/task-configuration.html#outputs) accept globs, `!`
+[`sources`](/tasks/incremental-builds.html#sources) and
+[`outputs`](/tasks/incremental-builds.html#outputs) accept globs, `!`
 exclusions, and usage arguments; the task configuration reference describes the
 pattern syntax. [`mise watch`](/cli/watch.html) uses the same `sources` to decide
 which files to watch.

@@ -704,8 +704,14 @@ fn component(ctx: &Context, name: &str, attrs: &str, scripts: &str) -> Result<St
                 intro: attr("intro").map(|v| v != "false"),
             })
         }
-        // The filter operates on the following Markdown table.
-        "RecipeFilter" => Ok(String::new()),
+        // The examples and reference entries are already in the Markdown.
+        "RecipeFilter" | "StarterDownload" | "SettingsFinder" => Ok(String::new()),
+        "SetupPlanner" => Ok(
+            "Follow [installation](/installing-mise.html) and [shell setup](/shell-setup.html). \
+             In an empty directory, create `mise.toml` and run `mise install` followed by `mise run versions`.\n\n\
+             ```toml\n[tools]\nnode = \"24\"\n\n[tasks.versions]\nrun = \"node --version\"\n```"
+                .to_string(),
+        ),
         "ProjectExplorer" => Ok(
             "In the sample, the global file selects Node 22 and GUEST=world, \
             the project selects Node 24 and GUEST=team, and mise.local.toml selects Node 22. \

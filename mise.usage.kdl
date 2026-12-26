@@ -2589,7 +2589,7 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
             long_help #"""
 Ask for each target's sudo password once, before anything changes there
 
-mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See https://mise.jdx.dev/bootstrap/remote-fleet.html#sudo.
 """#
         }
         flag --bootstrap-command help="Shell command, run on each target, that installs mise and puts it on PATH" {
@@ -2626,7 +2626,7 @@ It still connects to each target, uploads the project, stages mise, and inspects
             long_help #"""
 Account to create the host's inventory user with, on a host that has only root
 
-For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote-provisioning.html#hosts-that-start-with-only-root.
 """#
             conflicts "--adopt" "--ask-sudo-password" "--sudo-askpass"
             arg <USER>
@@ -2705,7 +2705,7 @@ Targets start in inventory order. With more than one target, each output line st
             long_help #"""
 Apply in batches and stop at the first batch with a failure or an unhealthy target
 
-The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See https://mise.jdx.dev/bootstrap/remote.html#rolling-apply.
+The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See https://mise.jdx.dev/bootstrap/remote-fleet.html#rolling-apply.
 """#
             conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
         }
@@ -4669,7 +4669,7 @@ installed version in the current toolset against the `tree` digest mise.lock
 records for it, without reinstalling anything. A tool whose files differ is
 a problem; one whose files differ from a digest from mise-versions that no
 install has confirmed is only a warning. See
-https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
 """#
     flag "-J --json" help="Output in JSON format"
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -6057,7 +6057,7 @@ Record a digest of each tool's installed files for verifying installs
 For each platform, downloads and unpacks the locked artifacts and records
 the digest of the files an install there would have, as `tree`. The same
 as the `verify_installs` setting, for this run; see
-https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
 Experimental: needs `experimental = true`.
 """#
     }
