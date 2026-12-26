@@ -424,6 +424,20 @@ pub async fn uninstall_version(
         preview(config, tv).await;
         return backend.uninstall_version(config, tv, pr, true).await;
     }
+    uninstall_version_if(backend, config, tv, pr, &|| Ok(true)).await?;
+    Ok(())
+}
+
+/// Like [`uninstall_version`], for a removal decided on earlier: `wanted` is asked again
+/// before anything runs and once an install can no longer change the answer. Returns
+/// whether it still was.
+pub async fn uninstall_version_if(
+    backend: &Arc<dyn Backend>,
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+    pr: &dyn SingleReport,
+    wanted: &(dyn Fn() -> Result<bool> + Sync),
+) -> Result<bool> {
     let install_path = tv.install_path();
     // Fix the destination once so routed requests (which bypass INSTALL_PATH_CACHE)
     // cannot resolve to a different copy (e.g. shared installs) mid-removal.
@@ -439,6 +453,9 @@ pub async fn uninstall_version(
     let Ok(_claim) = claim(&record) else {
         bail!("{tv} is already being uninstalled");
     };
+    if !wanted()? {
+        return Ok(false);
+    }
     // Looking again under the claim keeps a second removal from running the commands
     // for a version the first has already removed.
     let prepared = match commands {
@@ -461,7 +478,10 @@ pub async fn uninstall_version(
         backend.check_install_resources(tv)?;
     }
     run("preuninstall", &preuninstall);
-    let result = backend.uninstall_version(config, tv, pr, false).await;
+    let result = backend.uninstall_version_if(config, tv, pr, wanted).await;
+    if matches!(result, Ok(false)) {
+        return Ok(false);
+    }
     let gone = is_gone(&install_path);
     // Cleanup can fail after removal. Run the hook whenever the install
     // actually disappeared, even if there is a cleanup error to return.

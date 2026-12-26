@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# A replaced version that is installed again while the deferred removal is on its way
+# must stay.
+
+installs="$MISE_DATA_DIR/installs"
+state="$MISE_STATE_DIR/tool-purgatory.json"
+
+# Replaces 1.0.0 and makes its removal due.
+replace() {
+  mise install -f dummy@1.0.0
+  mise upgrade dummy
+  assert "test -f '$state'"
+  jq '.entries[].remove_after = 1' "$state" >due.json
+  cat due.json >"$state"
+}
+
+cat <<'EOF' >again.sh
+if [ -e again ]; then
+  rm again
+  MISE_NO_HOOKS=1 mise install -f dummy@1.0.0
+  touch reinstalled
+fi
+EOF
+
+# The global hook runs after mise has chosen what to remove.
+cat <<EOF >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "1h"
+
+[hooks]
+preuninstall = "cd '$PWD' && bash again.sh"
+EOF
+replace
+touch again
+mise current
+assert "test -e reinstalled"
+assert "test -d '$installs/dummy/1.0.0'"
+assert_contains "mise x dummy@1.0.0 -- dummy" "This is Dummy 1.0.0!"
+assert_fail "test -e '$state'"
+
+# The tool's own hook runs right before the removal.
+rm reinstalled
+mise uninstall dummy --all
+cat <<EOF >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = "cd '$PWD' && bash again.sh" }
+
+[settings]
+upgrade.prune_after = "1h"
+EOF
+mise install
+sed -i.bak 's/"1.0.0"/"1"/' mise.toml
+mise upgrade dummy
+assert "test -f '$state'"
+jq '.entries[].remove_after = 1' "$state" >due.json
+cat due.json >"$state"
+touch again
+mise current
+assert "test -e reinstalled"
+assert "test -d '$installs/dummy/1.0.0'"
+assert_contains "mise x dummy@1.0.0 -- dummy" "This is Dummy 1.0.0!"
+
+# Without that, the next one removes it.
+mise uninstall dummy --all
+rm mise.toml
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "1h"
+EOF
+replace
+mise current
+assert_fail "test -e '$installs/dummy/1.0.0'"
