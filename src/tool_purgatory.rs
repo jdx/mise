@@ -336,6 +336,25 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     let mut held = HashSet::new();
+    let python = BackendArg::from("python");
+    let due_envs = due
+        .iter()
+        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
+        .map(|(_, tv)| tv)
+        .filter(|tv| *tv.ba() != python)
+        .collect::<Vec<_>>();
+    // An environment that was installed again can run on another Python than before.
+    let still_runs_an_env = |tv: &ToolVersion| -> Result<bool> {
+        if *tv.ba() != python {
+            return Ok(false);
+        }
+        for env in due_envs.iter().filter(|env| !is_gone(&env.install_path())) {
+            if !crate::toolset::pythons_run_by(env, [tv])?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
 
     // Keep blocked versions out of both the hook batch and the removal
     // loop, and retry their receipts on the usual recheck interval.
@@ -418,7 +437,8 @@ pub async fn auto_prune() -> Result<()> {
             let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
             // An install since the pass began, also by one of the hooks, cancels the removal.
-            let wanted = || Ok(load_state()?.entries.get(&key) == Some(&entry));
+            let wanted =
+                || Ok(load_state()?.entries.get(&key) == Some(&entry) && !still_runs_an_env(tv)?);
             match crate::tool_uninstall_hooks::uninstall_version_if(
                 backend,
                 &config,
@@ -429,8 +449,10 @@ pub async fn auto_prune() -> Result<()> {
             .await
             {
                 Ok(false) => {
-                    pr.finish_with_message("kept, no longer scheduled for removal".into());
+                    pr.finish_with_message("kept, it is needed again".into());
                     held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
+                    // Without effect on a receipt that is cancelled already.
+                    entries_to_recheck.push((key, entry));
                 }
                 Ok(true) => {
                     pr.finish();

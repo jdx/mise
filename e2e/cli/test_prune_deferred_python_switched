@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# An environment that is installed again on another Python during the deferred removal
+# stays, so that Python must stay as well, even if its own removal is due.
+
+installs="$MISE_DATA_DIR/installs"
+state="$MISE_STATE_DIR/tool-purgatory.json"
+env_dir="$installs/pipx-fakepkg/1.0.0~uv~abc"
+for version in 3.11.0 3.12.0 3.13.0; do
+  mkdir -p "$installs/python/$version/bin"
+  touch "$installs/python/$version/bin/python3"
+done
+mkdir -p "$env_dir/.mise-uv" "$MISE_STATE_DIR"
+printf 'short = "pipx:fakepkg"\nfull = "pipx:fakepkg"\n' >"$installs/pipx-fakepkg/.mise.backend.toml"
+
+cat <<'EOF' >runs-on.sh
+echo "[\"$MISE_DATA_DIR/installs/python/$1/bin/python3\", \"core:python:$1:abc\"]" \
+  >"$MISE_DATA_DIR/installs/pipx-fakepkg/1.0.0~uv~abc/.mise-uv/python.json"
+EOF
+bash runs-on.sh 3.11.0
+
+# What a new install of the environment does: it replaces it and cancels its removal.
+cat <<'EOF' >again.sh
+bash runs-on.sh 3.12.0
+state="$MISE_STATE_DIR/tool-purgatory.json"
+jq 'del(.entries[] | select(.display == "env"))' "$state" >new.json
+cat new.json >"$state"
+EOF
+cat <<EOF >mise.toml
+[hooks]
+preuninstall = "cd '$PWD' && bash again.sh"
+EOF
+
+entry() {
+  jq -n --arg key "$(printf %s "$2" | sha256sum | cut -d' ' -f1)" --arg path "$2" --arg display "$1" \
+    '{($key): {install_path: $path, display: $display, remove_after: 1}}'
+}
+{
+  entry env "$env_dir"
+  for version in 3.12.0 3.13.0; do entry "python@$version" "$installs/python/$version"; done
+} | jq -s '{schema_version: 1, entries: add}' >"$state"
+
+mise current
+assert "test -d '$env_dir'"
+assert "test -d '$installs/python/3.12.0'"
+assert_fail "test -e '$installs/python/3.13.0'"
+# It is looked at again later.
+assert "jq -r '.entries[].display' '$state'" "python@3.12.0"
+assert "jq '.entries[].remove_after > 1' '$state'" "true"
