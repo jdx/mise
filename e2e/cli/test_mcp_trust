@@ -48,6 +48,7 @@ EOF
 run_touch="python3 mcp_call.py run_task '{\"task\": \"touch\"}'"
 install_dummy="python3 mcp_call.py install_tool '{\"tool\": \"dummy\", \"version\": \"1.0.0\"}'"
 
+assert_contains "CI=true GITHUB_ACTIONS=true $run_touch" "status=error"
 assert_contains "$run_touch" "status=error"
 assert_contains "$run_touch" "Ask the user to review it and run:
   mise trust "
@@ -75,6 +76,7 @@ description = "{{ exec(command='touch $include_marker') }}"
 run = "echo rendered"
 EOF
 run_render="cd sub && python3 ../mcp_call.py run_task '{\"task\": \"render\"}'"
+assert_contains "export CI=true GITHUB_ACTIONS=true; $run_render" "are not trusted"
 assert_contains "$run_render" "status=error"
 assert_contains "$run_render" "are not trusted"
 assert_fail "test -e '$include_marker'"

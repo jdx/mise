@@ -14,9 +14,15 @@ If `mise` is not found, try `~/.local/bin/mise`. If that is missing too, tell th
 
 If the command fails or lists no `mise` entry, this mise is too old to carry the skill or has `skills.builtin` turned off. Use `mise <command> --help` and <https://mise.jdx.dev/llms.txt>, which may describe a newer release.
 
-Before executing anything from the project, run `mise status`. If the config is untrusted or you cannot establish trust, stop and show the user the file. Never run `mise trust` yourself. A trusted config can run code.
+Set `__MISE_REQUIRE_EXPLICIT_TRUST=agent` and `MISE_AUTO_INSTALL=0` before the first project lookup and keep them set for every project mise command. Start with:
 
-Set `__MISE_REQUIRE_EXPLICIT_TRUST=agent` and `MISE_AUTO_INSTALL=0` for project mise commands so a command cannot grant trust or request automatic tool installation. Ask before installing missing tools. Check `mise tasks` for an existing task before writing a new command. For example:
+```sh
+__MISE_REQUIRE_EXPLICIT_TRUST=agent MISE_AUTO_INSTALL=0 mise status
+```
+
+If the config is untrusted or you cannot establish trust, stop and show the user the file. Never run `mise trust` yourself. A trusted config can run code.
+
+Ask before installing missing tools. Check `mise tasks` for an existing task before writing a new command. For example:
 
 ```sh
 __MISE_REQUIRE_EXPLICIT_TRUST=agent MISE_AUTO_INSTALL=0 mise run test

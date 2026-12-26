@@ -92,7 +92,7 @@ impl Env {
     pub(crate) async fn run(self) -> Result<()> {
         if self.require_trust {
             eyre::ensure!(
-                crate::config::config_file::requires_explicit_trust(),
+                crate::config::config_file::requires_agent_trust(),
                 "failed to enable explicit trust"
             );
         }

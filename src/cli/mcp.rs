@@ -126,7 +126,7 @@ fn mise_child<S: AsRef<std::ffi::OsStr>>(
     command
         .args(args)
         .env("NO_COLOR", "1")
-        .env(REQUIRE_EXPLICIT_TRUST_ENV, "1")
+        .env(REQUIRE_EXPLICIT_TRUST_ENV, "agent")
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -7,12 +7,20 @@ const run = promisify(execFile);
 // own process environment. A failed lookup must leave the command usable.
 export async function miseEnv(cwd, env, signal) {
   try {
+    // Node can pass the first spelling of a duplicate Windows key.
+    const clean = Object.fromEntries(
+      Object.entries(env).filter(
+        ([key]) =>
+          !/^(MISE_CD|__MISE_REQUIRE_EXPLICIT_TRUST|MISE_YES|MISE_AUTO_INSTALL)$/i.test(
+            key,
+          ),
+      ),
+    );
     const lookup = run("mise", ["env", "--json", "--require-trust"], {
       cwd,
       env: {
-        ...env,
+        ...clean,
         __MISE_REQUIRE_EXPLICIT_TRUST: "agent",
-        MISE_CD: undefined,
         MISE_YES: "0",
         MISE_AUTO_INSTALL: "0",
       },

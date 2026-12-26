@@ -1166,20 +1166,17 @@ pub const REQUIRE_EXPLICIT_TRUST_ENV: &str = "__MISE_REQUIRE_EXPLICIT_TRUST";
 static REQUIRE_EXPLICIT_TRUST: Lazy<bool> =
     Lazy::new(|| std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| !v.is_empty()));
 
-// The agent plugin passes "agent" to cover mise processes started by a trusted
-// template as well. Existing callers (e.g. run --at) keep their CI trust policy.
-static AGENT_TRUST: Lazy<AtomicBool> = Lazy::new(|| {
-    AtomicBool::new(std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| v == "agent"))
-});
-
-/// Require prior trust even in CI for the agent's environment lookup.
-pub fn require_agent_trust() {
-    AGENT_TRUST.store(true, Ordering::Relaxed);
+/// Agent lookups and the MCP server require prior trust even on a CI runner.
+/// Other callers such as `run --at` keep their existing CI trust policy.
+pub fn requires_agent_trust() -> bool {
+    static AGENT: Lazy<bool> =
+        Lazy::new(|| std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| v == "agent"));
+    *AGENT
 }
 
 /// Whether this process trusts nothing on its own. See [`REQUIRE_EXPLICIT_TRUST_ENV`].
 pub fn requires_explicit_trust() -> bool {
-    *REQUIRE_EXPLICIT_TRUST || AGENT_TRUST.load(Ordering::Relaxed)
+    *REQUIRE_EXPLICIT_TRUST
 }
 
 pub fn set_implicitly_trust_active_config(enabled: bool) {
@@ -1187,7 +1184,7 @@ pub fn set_implicitly_trust_active_config(enabled: bool) {
 }
 
 fn implicitly_trusts_active_config() -> bool {
-    IMPLICITLY_TRUST_ACTIVE_CONFIG.load(Ordering::Relaxed) && !requires_explicit_trust()
+    IMPLICITLY_TRUST_ACTIVE_CONFIG.load(Ordering::Relaxed) && !*REQUIRE_EXPLICIT_TRUST
 }
 
 pub fn trust_active_config() -> Result<()> {
@@ -1412,7 +1409,7 @@ fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<(
     if decided(path) || mise_util::testing::in_tests() {
         return Ok(());
     }
-    if requires_explicit_trust() || new_trust_refused() {
+    if *REQUIRE_EXPLICIT_TRUST || new_trust_refused() {
         Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
     }
     ensure_trust_can_approve(path)?;
@@ -1475,7 +1472,7 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
     let hook_env = !*env::IS_RUNNING_AS_SHIM
         && env::ARGS.read().unwrap().get(1).map(String::as_str) == Some("hook-env");
     if Settings::safe_mode()
-        || requires_explicit_trust()
+        || *REQUIRE_EXPLICIT_TRUST
         || new_trust_refused()
         || STRICT_TRUST.load(Ordering::Relaxed)
         || hook_env
@@ -1759,10 +1756,8 @@ fn is_trusted_without_config_paths(
         if !trusted {
             return false;
         }
-    } else if mise_util::testing::in_tests()
-        || (*mise_util::env::IS_CI && !AGENT_TRUST.load(Ordering::Relaxed))
+    } else if mise_util::testing::in_tests() || (*mise_util::env::IS_CI && !requires_agent_trust())
     {
-        // CI alone cannot authorize a lookup on someone else's behalf.
         return true;
     } else if !record.owned {
         // No direct trust record. A config inside a linked git worktree

@@ -31,3 +31,15 @@ cat <<'EOF_CONFIG' >mise.toml
 FROM_CONFIG = "{{ env.CI }}"
 EOF_CONFIG
 assert "MISE_TRUSTED_CONFIG_PATHS='$PWD' mise env --json --require-trust | jq -r .FROM_CONFIG" "true"
+
+# A trusted template can start another mise in a different, untrusted checkout.
+mkdir ../agent-nested
+cat >../agent-nested/mise.toml <<'EOF_CONFIG'
+[env]
+OTHER_PROJECT = "private"
+EOF_CONFIG
+cat >mise.toml <<'EOF_CONFIG'
+[env]
+NESTED = "{{ exec(command='mise --cd ../agent-nested env --json >/dev/null 2>&1 && echo loaded || echo refused') }}"
+EOF_CONFIG
+assert "MISE_TRUSTED_CONFIG_PATHS='$PWD' mise env --json --require-trust | jq -r .NESTED" "refused"
