@@ -98,7 +98,7 @@ impl Tracker {
     /// `prune.forget_unused_after`, but no less than `REFRESH_AFTER`: a use is
     /// only recorded once an entry is that stale, so a shorter age would forget
     /// a file that was just loaded.
-    fn max_age() -> Option<Duration> {
+    pub(crate) fn max_age() -> Option<Duration> {
         Settings::get()
             .prune_forget_unused_after_duration()
             .unwrap_or_else(|err| {
@@ -106,6 +106,19 @@ impl Tracker {
                 None
             })
             .map(|max_age| max_age.max(REFRESH_AFTER))
+    }
+
+    /// Whether the tracked config at `path` was last used longer ago than
+    /// `prune.forget_unused_after`. [`Self::list_all`] forgets such a config, except one
+    /// whose file cannot be looked up.
+    pub(crate) fn is_unused(path: &Path) -> bool {
+        Self::is_unused_in(&TRACKED_CONFIGS, path, Self::max_age(), SystemTime::now())
+    }
+
+    fn is_unused_in(dir: &Path, path: &Path, max_age: Option<Duration>, now: SystemTime) -> bool {
+        let since = expiry_start(dir, now);
+        let used = last_used(&dir.join(hash_to_str(&path))).map_or(since, |used| used.max(since));
+        max_age.is_some_and(|max_age| now.duration_since(used).unwrap_or_default() > max_age)
     }
 
     fn list_all_in(dir: &Path, max_age: Option<Duration>, now: SystemTime) -> Result<Vec<PathBuf>> {
@@ -305,6 +318,23 @@ mod tests {
             fs::symlink_metadata(&entry).is_err(),
             "the tracking entry must be removed"
         );
+    }
+
+    #[test]
+    fn a_config_is_unused_after_the_age_from_its_last_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tracked");
+        let config = config(&tmp, "mise.toml");
+        let entry = track(&dir, &config);
+        let start = dir.with_extension("expiry-start");
+        fs::write(&start, "").unwrap();
+        set_last_used(&start, 365 * DAY);
+        let is_unused = |max_age| Tracker::is_unused_in(&dir, &config, max_age, SystemTime::now());
+
+        assert!(!is_unused(Some(90 * DAY)));
+        set_last_used(&entry, 91 * DAY);
+        assert!(is_unused(Some(90 * DAY)));
+        assert!(!is_unused(None));
     }
 
     /// Tracks a deleted file and a directory, each last used `ago`, with expiry

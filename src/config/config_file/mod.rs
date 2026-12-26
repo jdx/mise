@@ -344,6 +344,10 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn loaded_hash(&self) -> Option<String> {
         None
     }
+    /// A top-level field mise does not know, so the config may not mean what mise read.
+    fn unknown_field(&self) -> Option<&str> {
+        None
+    }
     /// Every tool this config sets, templated or not.
     fn tool_backends(&self) -> Vec<String> {
         self.to_tool_request_set()

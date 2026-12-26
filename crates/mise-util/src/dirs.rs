@@ -24,6 +24,8 @@ pub static COMMAND_WRAPPERS: Lazy<PathBuf> =
     Lazy::new(|| DATA.join("command-wrappers").join("bin"));
 
 pub static TRACKED_CONFIGS: Lazy<PathBuf> = Lazy::new(|| STATE.join("tracked-configs"));
+/// What each tracked config needed when mise last read it.
+pub static TRACKED_NEEDS: Lazy<PathBuf> = Lazy::new(|| STATE.join("tracked-needs"));
 pub static TRACKED_STUBS: Lazy<PathBuf> = Lazy::new(|| STATE.join("tracked-stubs"));
 pub static TOOL_PURGATORY: Lazy<PathBuf> = Lazy::new(|| STATE.join("tool-purgatory.json"));
 pub static TRUSTED_CONFIGS: Lazy<PathBuf> = Lazy::new(|| STATE.join("trusted-configs"));

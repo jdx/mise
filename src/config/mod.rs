@@ -54,6 +54,7 @@ pub mod schema;
 pub mod settings;
 mod tasks;
 mod tracked_configs;
+pub(crate) mod tracked_needs;
 pub mod tracking;
 mod trust;
 mod warnings;
@@ -134,7 +135,7 @@ pub use tasks::trust::{
     skip_task_file_outside, task_is_trusted, untrusted_task_reached,
 };
 pub use tracked_configs::{
-    TrackedConfigFiles, warn_quiet_tracked_problems, with_quiet_tracked_config_errors,
+    ReadProblem, TrackedConfigFiles, warn_quiet_tracked_problems, with_quiet_tracked_config_errors,
 };
 pub(crate) use tracked_configs::{
     TrackedProjects, WorkspaceGraphCache, count_quiet_tracked_problem, forget_tracked_parses,

@@ -112,6 +112,14 @@ impl Unuse {
             self.prune_scope(&config, requests).await?
         };
         if !prune_tools.is_empty() || !prune_versions.is_empty() {
+            let tools = prune_tools.iter().map(|ba| ba.as_ref()).collect::<Vec<_>>();
+            let edited = cfs
+                .iter()
+                .map(|cf| cf.get_path().to_path_buf())
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                crate::toolset::forget_remembered_needs(&edited, &tools, &prune_versions);
+            }
             prune_scoped(
                 &config,
                 prune_tools.iter().map(|ba| ba.as_ref()).collect(),

@@ -176,7 +176,10 @@ impl BootstrapConfig for Config {
 
     async fn get_tracked_config_files_and_unread(&self) -> Result<(host::ConfigMap, Vec<PathBuf>)> {
         let tracked = Config::get_tracked_config_files_and_unread(self).await?;
-        Ok((view_map(&tracked.files), tracked.unread))
+        Ok((
+            view_map(&tracked.files),
+            tracked.unread.into_keys().collect(),
+        ))
     }
 
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig> {

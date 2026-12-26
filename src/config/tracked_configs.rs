@@ -8,6 +8,7 @@ use crate::task::{Task, TaskToolValueExt};
 use crate::toolset::ToolSource;
 use crate::{backend, file};
 use eyre::Result;
+use indexmap::IndexMap;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,16 +58,16 @@ impl Config {
 
     async fn load_tracked_config_files(&self, report: bool) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
-        let mut unread = vec![];
+        let mut unread = IndexMap::new();
         let mut idiomatic_settings_by_root =
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
         // A file that is gone needs nothing kept for it. One that cannot be looked up is
         // not known to be gone.
-        let mut skip_unread = |path: &PathBuf| {
+        let mut skip_unread = |path: &PathBuf, why: ReadProblem| {
             if path.exists() || tracking::is_unreadable(path) {
-                unread.push(path.clone());
+                unread.insert(path.clone(), why);
             }
         };
         for path in Tracker::list_all()?.into_iter() {
@@ -81,7 +82,7 @@ impl Config {
                 && !config_file::is_path_trusted(&path)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
-                skip_unread(&path);
+                skip_unread(&path, ReadProblem::Untrusted);
                 continue;
             }
             // A tracked file keeps its original type even when the current
@@ -119,7 +120,7 @@ impl Config {
                 && !config_file::is_path_trusted(&path)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
-                skip_unread(&path);
+                skip_unread(&path, ReadProblem::Untrusted);
                 continue;
             }
             if matches!(
@@ -208,7 +209,7 @@ impl Config {
                             } else {
                                 debug!("{}", tracked_config_error_message(&path, &err));
                             }
-                            skip_unread(&path);
+                            skip_unread(&path, ReadProblem::Include);
                             Ok(cf)
                         }
                     },
@@ -227,12 +228,12 @@ impl Config {
                 // `mise prune --dry-run` to name it.
                 Err(failure) if failure.reported || !report => {
                     debug!("{}", failure.message);
-                    skip_unread(&path);
+                    skip_unread(&path, ReadProblem::of_failed_load(&path));
                 }
                 Err(failure) => {
                     report_tracked_problem(&failure.message);
                     failure.reported = true;
-                    skip_unread(&path);
+                    skip_unread(&path, ReadProblem::of_failed_load(&path));
                 }
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
@@ -244,8 +245,8 @@ impl Config {
         // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
         // overrides a recorded ignore cannot be checked for one either.
         for path in Tracker::list_unreadable()? {
-            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
-                unread.push(path);
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains_key(&path) {
+                unread.insert(path, ReadProblem::Inaccessible);
             }
         }
         Ok(TrackedConfigFiles {
@@ -889,7 +890,43 @@ pub struct TrackedConfigFiles {
     /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
     /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
     /// config wants must leave things alone while any is listed.
-    pub unread: Vec<PathBuf>,
+    pub unread: IndexMap<PathBuf, ReadProblem>,
+}
+
+/// Why it is not known, or not certain, what a tracked config needs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadProblem {
+    Untrusted,
+    Inaccessible,
+    Invalid,
+    Include,
+    Lockfile,
+    Tools,
+    /// A top-level field mise does not know. It could be a misspelled `[tools]`.
+    UnknownField(String),
+}
+
+impl ReadProblem {
+    fn of_failed_load(path: &Path) -> Self {
+        match std::fs::File::open(path) {
+            Ok(_) => Self::Invalid,
+            Err(_) => Self::Inaccessible,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Untrusted => write!(f, "not trusted"),
+            Self::Inaccessible => write!(f, "not accessible"),
+            Self::Invalid => write!(f, "invalid"),
+            Self::Include => write!(f, "an include fails to load"),
+            Self::Lockfile => write!(f, "its lockfile fails to load"),
+            Self::Tools => write!(f, "its tools fail to load"),
+            Self::UnknownField(field) => write!(f, "unknown field `{field}`"),
+        }
+    }
 }
 
 type TrackedParse = (
@@ -1018,7 +1055,7 @@ mod tests {
         };
 
         let read = config.get_tracked_config_files_quietly().await?;
-        assert!(read.unread.contains(&broken) && read.files.contains_key(&unknown));
+        assert!(read.unread.contains_key(&broken) && read.files.contains_key(&unknown));
         assert_eq!(cached(&broken), Some(false));
         // Only parsing it again finds the unknown field again.
         assert_eq!(cached(&unknown), None);

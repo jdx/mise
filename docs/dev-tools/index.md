@@ -287,7 +287,17 @@ such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-e
 macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
 
+When mise can't read a recorded config, because it is invalid, not trusted or not
+accessible, it keeps the versions the config needed when mise last read it. It does the
+same for tools that are missing from a config with an unknown top-level field, such as
+`[tool]` for `[tools]`. `mise prune` lists what it keeps for such a config and why. To let
+those versions go, fix, trust or delete the file, or add it to
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths). What a config
+needs is remembered when a command installs tools in that project, and whenever `mise
+prune` or `mise upgrade` checks every recorded config.
+
 A recorded file that is deleted stops protecting its versions straight away.
+That includes a project on a drive that is not mounted.
 mise forgets it a week later unless it comes back, or at once when you run
 `mise prune`. mise also forgets a file that no mise command has loaded or run
 for

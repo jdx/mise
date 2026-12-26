@@ -155,6 +155,7 @@ impl MiseToml {
                 own.entry(key).or_insert(value);
             }
         }
+        self.unknown_field = self.unknown_field.take().or(fragment.unknown_field);
         // Values rank by position, the later the stronger, so shared ones go
         // first. A PATH entry is the opposite: the earlier one is found first,
         // so shared directories go after this file's own.
@@ -246,19 +247,24 @@ impl MiseToml {
             );
         };
         let unknown = super::super::unknown_key::UnknownKeys::new(source, Some(body));
-        Self::parse_body_reporting(
+        let mut unknown_field = None;
+        let mut rf = Self::parse_body_reporting(
             body,
             path,
             check_trust,
             &mut |field| {
+                let segments = super::super::unknown_key::segments(field);
                 // Counts in a scan of all tracked configs that does not list problems.
-                crate::config::report_tracked_problem(
-                    &unknown.message(&super::super::unknown_key::segments(field)),
-                );
+                crate::config::report_tracked_problem(&unknown.message(&segments));
+                if let [field] = segments.as_slice() {
+                    unknown_field.get_or_insert_with(|| field.clone());
+                }
             },
             // name the file the section is in, which for an include is not `path`
             &mut |moved| Self::report_macos_settings_move(moved, source),
-        )
+        )?;
+        rf.unknown_field = unknown_field;
+        Ok(rf)
     }
 
     /// Fail like a malformed `[bootstrap.macos]` does: applying the rest of the config without
