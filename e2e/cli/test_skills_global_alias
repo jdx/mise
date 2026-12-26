@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# A project in a monorepo explicitly targets Claude. The default global
+# sync must not turn its destination into an alias of the agents directory.
+mkdir -p "$HOME/.agents/skills" repo/packages/child/mine
+cd repo || exit 1
+git init -q
+echo '# child' >packages/child/mine/SKILL.md
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings.skills]
+auto_sync = true
+TOML
+cat >packages/child/mise.toml <<EOF2
+[settings.skills]
+dir = "$HOME/.claude/skills"
+
+[skills.child]
+source = "path:mine"
+EOF2
+# The destination also belongs to the child while it has opted out of sync.
+echo '[settings.skills]
+auto_sync = false' >packages/child/mise.local.toml
+MISE_EXPERIMENTAL=1 mise install --monorepo
+assert_fail "test -L $HOME/.claude/skills"
+rm packages/child/mise.local.toml
+MISE_EXPERIMENTAL=1 mise install --monorepo
+assert "cat $HOME/.claude/skills/child/SKILL.md" "# child"
+assert_fail "test -L $HOME/.claude/skills"
+assert_fail "test -e $HOME/.agents/skills/child"
+
+# A Git exclude failure keeps the alias unpublished. A Claude-only skill
+# must not be written to the agents directory on the promise of a link.
+cd .. || exit 1
+rm -rf "$HOME/.claude/skills"
+git -C "$HOME/.claude" init -q
+mkdir -p "$MISE_CONFIG_DIR" "$HOME/review"
+echo '# review' >"$HOME/review/SKILL.md"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[skills.review]
+source = "path:review"
+dirs = [".claude/skills"]
+TOML
+exclude="$HOME/.claude/.git/info/exclude"
+mv "$exclude" "$exclude.saved"
+ln -s exclude.saved "$exclude"
+assert_contains "mise skills sync --global 2>&1" "could not link .claude/skills"
+assert_fail "test -L $HOME/.claude/skills"
+assert_fail "test -e $HOME/.agents/skills/review"
+
+# The next sync can finish both steps without claiming a user-created link.
+mv -f "$exclude.saved" "$exclude"
+mise skills sync --global
+assert "cat $HOME/.claude/skills/review/SKILL.md" "# review"
+assert_succeed "git -C $HOME/.claude check-ignore -q skills"
+
+# On a fresh project the links were already written, so even if updating
+# Git's excludes fails, the skills must remain reachable from Claude.
+mkdir -p fresh/.claude fresh/mine
+cd fresh || exit 1
+git -C .claude init -q
+mv .claude/.git/info/exclude .claude/.git/info/exclude.saved
+ln -s exclude.saved .claude/.git/info/exclude
+echo '# mine' >mine/SKILL.md
+cat >mise.toml <<'TOML'
+[skills.mine]
+source = "path:mine"
+dirs = [".claude/skills"]
+TOML
+mise skills sync
+assert "cat .claude/skills/mine/SKILL.md" "# mine"

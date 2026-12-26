@@ -159,6 +159,11 @@ pub(crate) fn exclude_links<'a>(
         entries.push(format!("{}/{}", repo.prefix, escape(state_file)?));
     }
     let (begin, end) = markers(&repo.prefix);
+    let _lock = lock_exclude(&repo)?;
+    update_block(&repo, &begin, &end, &entries)
+}
+
+fn lock_exclude(repo: &Repo) -> Result<fslock::LockFile> {
     let lock_path = repo.exclude.with_extension("mise-lock");
     // Git makes `info` and the file in it as a plain directory and file. A
     // link at either, or at the lock, would take the block and the names in
@@ -179,6 +184,10 @@ pub(crate) fn exclude_links<'a>(
     // old file and the later write would drop the other's block.
     let mut lock = fslock::LockFile::open(&lock_path)?;
     lock.lock()?;
+    Ok(lock)
+}
+
+fn read_exclude(repo: &Repo) -> Result<String> {
     // Only a file that is not there is empty. One that cannot be read, for
     // instance because a pattern in it is not UTF-8, is somebody's rules, and
     // writing over it would lose them.
@@ -187,11 +196,126 @@ pub(crate) fn exclude_links<'a>(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.into()),
     };
-    let after = with_block(&before, &begin, &end, &entries);
+    Ok(before)
+}
+
+fn update_block(repo: &Repo, begin: &str, end: &str, entries: &[String]) -> Result<()> {
+    let before = read_exclude(repo)?;
+    let after = with_block(&before, begin, end, entries);
     if after != before {
         file::write_atomic(&repo.exclude, after)?;
     }
     Ok(())
+}
+
+// A project may also sync individual skills into .claude itself. Keep the
+// directory alias separate from that project's block.
+fn alias_markers(repo: &Repo) -> (String, String) {
+    (
+        format!("# >>> mise skills alias ({})", repo.prefix),
+        format!("# <<< mise skills alias ({})", repo.prefix),
+    )
+}
+
+// Moving the staged link preserves its identity. A link a person puts in
+// its place, even to the same directory, must not inherit our ignore rule.
+fn identity(path: &Path) -> Result<String> {
+    let meta = path.symlink_metadata()?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        )
+    };
+    #[cfg(windows)]
+    let id = {
+        use std::os::windows::fs::MetadataExt;
+        format!("{}:{}", meta.creation_time(), meta.last_write_time())
+    };
+    Ok(format!("# link {id}"))
+}
+
+/// Called under the exclude lock. Recheck the current entry before either
+/// removing a stale rule or finishing an interrupted publication.
+fn reconcile(repo: &Repo, alias: &Path) -> Result<()> {
+    let (begin, end) = alias_markers(repo);
+    let text = read_exclude(repo)?;
+    // Older versions listed just the alias and state file in the ordinary
+    // block. Stop hiding a replacement directory without dropping a block
+    // that manages real skills in the parent.
+    let (old_begin, old_end) = markers(&repo.prefix);
+    let old = format!(
+        "{old_begin}\n{0}/skills\n{0}/{1}\n{old_end}",
+        repo.prefix,
+        super::SYNC_STATE
+    );
+    if text.contains(&old) && !file::is_symlink_or_junction(alias) {
+        update_block(repo, &old_begin, &old_end, &[])?;
+    }
+    let mut lines = text.lines().skip_while(|line| *line != begin);
+    if lines.next().is_none() {
+        return Ok(());
+    }
+    let mut entries = vec![];
+    if file::is_symlink_or_junction(alias) {
+        let id = identity(alias)?;
+        if lines.next() == Some(&id) {
+            entries = vec![id, format!("{}/skills", repo.prefix)];
+        }
+    }
+    update_block(repo, &begin, &end, &entries)
+}
+
+pub(super) fn reconcile_alias(parent: &Path, alias: &Path) -> Result<()> {
+    if let Some(repo) = repo_of(parent)? {
+        let _lock = lock_exclude(&repo)?;
+        reconcile(&repo, alias)?;
+    }
+    Ok(())
+}
+
+/// Finish the Windows junction or Unix symlink in private before claiming
+/// the destination. An interruption cannot leave an empty skills directory.
+pub(super) fn create_alias(parent: &Path, alias: &Path, target: &Path, fresh: bool) -> Result<()> {
+    let stage = tempfile::tempdir_in(parent)?;
+    let path = stage.path().join("skills");
+    file::create_dir_link(target, &path)?;
+    let staged = tempfile::TempPath::try_from_path(&path)?;
+    let publish = || match staged.persist_noclobber(alias) {
+        Ok(()) => Ok(()),
+        Err(_) if alias.symlink_metadata().is_ok() => Ok(()),
+        Err(err) => Err(err.error.into()),
+    };
+    let Some(repo) = repo_of(parent)? else {
+        return publish();
+    };
+    // Record just the identity first, never an ignore rule for a vacant name.
+    let register = || -> Result<_> {
+        let lock = lock_exclude(&repo)?;
+        if alias.symlink_metadata().is_err() {
+            let (begin, end) = alias_markers(&repo);
+            update_block(&repo, &begin, &end, &[identity(&path)?])?;
+        }
+        Ok(lock)
+    };
+    let _lock = match register() {
+        Ok(lock) => lock,
+        // A fresh sync already wrote skills for both paths. Keep them
+        // reachable even if Git's exclude file cannot be updated.
+        Err(err) if fresh => {
+            publish()?;
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    let result = publish();
+    reconcile(&repo, alias)?;
+    result
 }
 
 #[cfg(test)]
@@ -207,6 +331,61 @@ mod tests {
 
     fn exclude_of(root: &Path) -> String {
         std::fs::read_to_string(root.join(".git/info/exclude")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_concurrent_dotfile_is_neither_replaced_nor_hidden() {
+        let root = repo();
+        let parent = root.path().join("app/.claude");
+        std::fs::create_dir_all(&parent).unwrap();
+        let alias = parent.join("skills");
+        std::fs::write(&alias, "mine").unwrap();
+        create_alias(
+            &parent,
+            &alias,
+            &root.path().join("app/.agents/skills"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), "mine");
+        assert_eq!(exclude_of(root.path()), "");
+    }
+
+    #[test]
+    fn a_real_directory_replacing_an_old_alias_is_visible() {
+        let root = repo();
+        let parent = root.path().join("app/.claude");
+        let alias = parent.join("skills");
+        std::fs::create_dir_all(&alias).unwrap();
+        exclude_links(&parent, ["skills"], ".mise-skills.json").unwrap();
+        reconcile_alias(&parent, &alias).unwrap();
+        assert_eq!(exclude_of(root.path()), "");
+    }
+
+    #[test]
+    fn alias_exclusion_recovers_without_hiding_a_replacement() {
+        let root = repo();
+        let parent = root.path().join("app/.claude");
+        std::fs::create_dir_all(&parent).unwrap();
+        let alias = parent.join("skills");
+        let agents = root.path().join("app/.agents/skills");
+        create_alias(&parent, &alias, &agents, false).unwrap();
+        exclude_links(&parent, ["tool"], ".mise-skills.json").unwrap();
+        let rule = "/app/.claude/skills\n";
+        let text = exclude_of(root.path());
+        assert!(text.contains(rule));
+        // Interrupted after publishing the link, before adding its rule.
+        let exclude = root.path().join(".git/info/exclude");
+        std::fs::write(&exclude, text.replace(rule, "") + "*.swp\n").unwrap();
+        reconcile_alias(&parent, &alias).unwrap();
+        assert!(exclude_of(root.path()).contains(rule));
+        std::fs::rename(&alias, parent.join("old")).unwrap();
+        file::create_dir_link(&agents, &alias).unwrap();
+        reconcile_alias(&parent, &alias).unwrap();
+        let text = exclude_of(root.path());
+        assert!(!text.contains(rule));
+        assert!(text.contains("/app/.claude/tool\n"));
+        assert!(text.contains("*.swp\n"));
     }
 
     #[test]
