@@ -382,7 +382,8 @@ impl ServiceRequest {
             && self.on_change != ServiceChangeAction::None;
         let dependency_changed =
             changed_dependency && (notified || missing || self.needs_daemon_reload());
-        match self.plan().action {
+        let plan = self.plan();
+        match plan.action {
             ResourceAction::Noop if !notified || self.on_change == ServiceChangeAction::None => {
                 Ok(None)
             }
@@ -411,8 +412,9 @@ impl ServiceRequest {
                 active: false,
             })),
             ResourceAction::Unknown => bail!(
-                "refusing unsafe change to bootstrap service '{}'; inspect `mise bootstrap plan`",
-                self.name
+                "refusing unsafe change to bootstrap service '{}' ({}); inspect `mise bootstrap plan`",
+                self.name,
+                plan.current
             ),
             ResourceAction::Create | ResourceAction::Remove => {
                 unreachable!("service lifecycle requests do not create or remove units")
@@ -484,10 +486,12 @@ impl ServiceRequest {
 
     /// The action for this unit as `daemon-reload` left it.
     fn action_after_reload(&self, notified: bool) -> Result<Option<ServiceAction>> {
-        if self.plan().action == ResourceAction::Unknown {
+        let plan = self.plan();
+        if plan.action == ResourceAction::Unknown {
             bail!(
-                "refusing unsafe change to bootstrap service '{}'; current state remains unknown after systemctl daemon-reload",
-                self.name
+                "refusing unsafe change to bootstrap service '{}'; current state remains unknown after systemctl daemon-reload: {}",
+                self.name,
+                plan.current
             );
         }
         self.action(ServiceChange {
@@ -909,14 +913,28 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
             unit.to_string(),
         ],
     );
-    let output = match systemctl_output(systemctl, &args) {
-        Ok(output) => output,
-        Err(error) => return ServiceInspection::Unavailable(error.to_string()),
-    };
-    if !output.status.success() {
-        return ServiceInspection::Unavailable(output_error(&output));
+    // A package upgrade can return while systemd is still re-executing.
+    let mut delays = [100, 200, 400].into_iter();
+    loop {
+        let output = match systemctl_output(systemctl, &args) {
+            Ok(output) => output,
+            Err(error) => {
+                return ServiceInspection::Unavailable(format!("systemctl show: {error}"));
+            }
+        };
+        if output.status.success() {
+            return parse_inspection(&String::from_utf8_lossy(&output.stdout));
+        }
+        let error = output_error(&output);
+        if error.contains("Failed to connect to")
+            && error.contains("Connection refused")
+            && let Some(ms) = delays.next()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            continue;
+        }
+        return ServiceInspection::Unavailable(format!("systemctl show: {error}"));
     }
-    parse_inspection(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn parse_inspection(output: &str) -> ServiceInspection {
@@ -1309,6 +1327,67 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    fn inspect_with_stub(failures: usize, message: &str) -> (ServiceRequest, usize) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let systemctl = dir.path().join("systemctl");
+        std::fs::write(
+            &systemctl,
+            format!(
+                r#"#!/bin/sh
+[ "$1" = show ] || exit 2
+echo show >> "$0.calls"
+if [ "$(wc -l < "$0.calls")" -le {failures} ]; then
+    echo '{message}' >&2
+    exit 1
+fi
+printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut request =
+            ServiceRequest::from_toml("chrony".to_string(), Default::default()).unwrap();
+        request.inspection = Some(inspect_service(&systemctl, &request.unit, false));
+        let calls = std::fs::read_to_string(dir.path().join("systemctl.calls")).unwrap();
+        (request, calls.lines().count())
+    }
+
+    #[cfg(unix)]
+    const REFUSED: &str =
+        "Failed to connect to system scope bus via local transport: Connection refused";
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_inspection_while_systemd_reexecutes() {
+        let (request, calls) = inspect_with_stub(2, REFUSED);
+        assert_eq!(calls, 3);
+        assert!(request.action(ServiceChange::default()).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_inspection_errors_and_limits_retries() {
+        for (message, expected) in [(REFUSED, 4), ("Access denied", 1)] {
+            let (request, calls) = inspect_with_stub(5, message);
+            assert_eq!(calls, expected);
+            for result in [
+                request.action(ServiceChange::default()),
+                request.action_after_reload(false),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("chrony")
+                        && error.contains("systemctl show")
+                        && error.contains(message),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]
