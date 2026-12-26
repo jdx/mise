@@ -77,9 +77,14 @@ mise resolves only the inputs that the templates selected for a run use, so an
 unused declaration does not block anything. Before a full `mise bootstrap`
 changes anything, mise resolves those inputs and renders every template, so a
 missing value stops the run before it writes a partial file or runs earlier
-steps. A `merge = "missing"` template is the exception: it needs a secret only
-for a key the target lacks, which is known when apply reaches that entry, so an
-unavailable secret stops the run there and earlier changes stay.
+steps. Two kinds of template are exceptions, where an unavailable secret stops
+the run later and earlier changes stay:
+
+- A `merge = "missing"` template needs a secret only for a key the target lacks,
+  which is known when apply reaches that entry.
+- A template with
+  [`requires_tools = true`](/dotfiles/managed.html#requires-tools) is rendered
+  after `[tools]` are installed.
 
 A dry run changes nothing, so `mise bootstrap --dry-run` and
 `mise bootstrap files apply --dry-run` do not stop at a `[bootstrap.files]`
@@ -117,11 +122,17 @@ needs the secret; if every key is present, fnox never runs. Other hooks and
 installers do not inherit the value, and `mise bootstrap secrets status` lists
 the input as `fnox` without contacting fnox.
 
-fnox must be on `PATH` when mise resolves the secret. A full `mise bootstrap`
+fnox must be installed from [`[tools]`](/dev-tools/) or on `PATH` when mise
+resolves the secret. In [safe mode](/security.html#safe-mode) mise uses
+only the one on `PATH`, without the directories that `mise activate` and shims
+add. A full `mise bootstrap`
 renders most templates before it changes anything, so install fnox before you
 run it. The exception is a `merge = "missing"` template, whose secrets mise
 resolves when it applies that entry, so an earlier bootstrap phase can install
-fnox.
+fnox. A dotfile with
+[`requires_tools = true`](/dotfiles/managed.html#requires-tools) is not rendered
+until `[tools]` are installed, so its secrets can come from an fnox that the
+same run installs.
 
 Two [config roots](/bootstrap.html) that declare the same fnox input conflict,
 even with identical settings, because each would read its own `fnox.toml`.

@@ -117,6 +117,9 @@ pub struct DotfileTableDecl {
     pub variants: Option<Vec<DotfileVariantDecl>>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, so a template, a fnox file or a copy can use files they create. A dependency that fails stops this entry and everything after it; a cycle or a name that is neither is an error. Not for edits or track modes
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 /// The value of an entry's `merge` key: `true`, or `"missing"` to set only absent keys.
@@ -166,6 +169,9 @@ pub struct DotfileGroupDecl {
     pub target: Option<String>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it deploys this group and its entries
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too
+    #[serde(default)]
+    pub requires_tools: bool,
     /// how the tree is deployed
     #[schemars(extend("enum" = ["symlink-each", "copy", "symlink"], "default" = "symlink-each"))]
     pub mode: Option<String>,
@@ -250,6 +256,9 @@ pub struct DotfileGroupEntryTableDecl {
     pub variants: Option<Vec<DotfileVariantDecl>>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, in addition to the group's own. Not for edits or track modes
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Always true in a group that sets it
+    #[serde(default)]
+    pub requires_tools: bool,
     /// edit entry: block content, maintained between marker comments
     pub block: Option<String>,
     /// template engine to render block content with; currently only "tera"

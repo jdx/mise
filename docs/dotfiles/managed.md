@@ -396,6 +396,11 @@ template writes its rendered content and gives the target the source file's
 permissions, or the ones [`permissions`](#permissions) sets. A later apply
 also repairs changed permissions.
 
+`exec()` finds the installed tools of your [`[tools]`](/dev-tools/) on `PATH`,
+even when the shell you run mise from has not activated them. It also gets the
+variables those tools set, such as `JAVA_HOME`, but not your `[env]`. A tool that is not
+installed yet is not there, and mise does not install it to render a template.
+
 `status`, `diff`, and `apply` render templates to compare their output. This
 runs any `exec()` calls in those templates with your trusted config. Secret
 values are redacted from diffs and other command output. With `--dry-run`,
@@ -520,7 +525,7 @@ sets others:
 ```
 
 `content` takes the place of `source` and `mode`. It can be combined with
-`permissions`, [`create_if_missing`](#create-if-missing), `enabled`, `depends`,
+`permissions`, [`create_if_missing`](#create-if-missing), `enabled`, `depends`, `requires_tools`,
 and selector-only `variants`; see
 [Modes and keys](/dotfiles/reference.html#modes-and-keys) for the full
 compatibility table.
@@ -548,7 +553,9 @@ fnox set --file ~/.npmrc
 `mise dot apply` runs `fnox get --file` for the target and writes the result
 with permissions `0600`, unless [`permissions`](#permissions) sets others.
 `mise dot edit ~/.npmrc` runs `fnox edit --file`, which stores your change in
-fnox; apply again to deploy it. mise needs `fnox` on `PATH`. When a variant
+fnox; apply again to deploy it. mise uses the `fnox` installed from `[tools]`,
+or else the one on `PATH`, and only the one on `PATH` in
+[safe mode](/security.html#safe-mode). When a variant
 selects another `target`, fnox looks the file up by that path, so store it
 there with `fnox set --file`. `mise dot add` does not capture fnox files,
 because it would copy the secret into your dotfiles repository.
@@ -591,6 +598,35 @@ depend on them. Entries without `depends` are written in the first round.
 - `--dry-run` lists the entries that depend on others without rendering or
   reading them, and the confirmation prompt appears once per round.
 - Edits and `mode = "track"` entries take no `depends`.
+
+### Wait for your tools in a bootstrap {#requires-tools}
+
+[`mise bootstrap`](/bootstrap.html#how-it-runs) applies dotfiles before it
+installs `[tools]`, so that a dotfile can add tools to the config. An entry that
+runs one of those tools has to wait for them. Set `requires_tools = true`:
+
+```toml
+[tools]
+fnox = "latest"
+
+[dotfiles]
+"~/.npmrc" = { mode = "fnox", requires_tools = true }
+
+[dotfile_groups.secrets]
+mode = "copy"
+requires_tools = true
+```
+
+`mise bootstrap` then applies the entry after the tools and the `post-tools`
+hook. A group's key covers its tree and all of its entries, and a block, line,
+or merge edit accepts the key too. Whatever depends on a waiting entry waits
+with it, and so does an edit of a file that such an entry writes. When one edit
+of a file waits, the other edits of that file wait too. A mise configuration
+that a waiting entry writes applies in the same run, except that tools it adds to
+`[tools]` are installed by the next `mise bootstrap` or `mise install`.
+`--prune-dotfiles` runs after the waiting entries. With `--skip tools`, these entries still apply. `mise dot apply`
+installs no tools and treats the entry like any other. `mode = "track"` entries
+do not take `requires_tools`.
 
 `mise dot status` reads each entry as it is on disk, so before the first apply it
 reports a template that reads a file which does not exist yet.
@@ -664,7 +700,7 @@ remove it yourself. The one exception is a parent directory that mise created
 when an earlier entry wrote this target: once the file is gone and the
 directory is empty, it goes too, as [for templates](#remove-empty).
 
-An `absent` entry accepts `enabled`, `depends`, and `variants`, plus `autosave`
+An `absent` entry accepts `enabled`, `depends`, `requires_tools`, and `variants`, plus `autosave`
 (no effect) and explicit `false` values for `encrypt`, `relative`, and
 `main_checkout` (see [Modes and keys](/dotfiles/reference.html#modes-and-keys)).
 mise warns and ignores an entry that sets another entry or edit key; an unknown

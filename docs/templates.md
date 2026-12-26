@@ -175,7 +175,12 @@ config file that holds the template. For `.config/mise.toml` that is `.config/`,
 not the project root. In task run scripts it is the task's working directory
 (its `dir`, which defaults to the config root). It is never the directory you
 ran mise from. In `[env]`, `exec()` also sees variables set by earlier `[env]`
-entries; elsewhere it sees the environment mise started with.
+entries; elsewhere it sees the environment mise started with, without the
+changes mise itself made to it. The tools and shims that `mise activate` or
+`mise exec` put on `PATH` are therefore not there: call a tool from `[tools]` as
+`mise exec -- <command>`. Templates in
+[`[dotfiles]`](/dotfiles/managed.html#templates) are the exception and find
+installed tools on `PATH`.
 
 ```toml
 [env]

@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# `requires_tools = true` on a dotfile entry, a group, or an edit makes
+# `mise bootstrap` apply it after it installs [tools], with those tools on PATH.
+# `mise dot apply` treats it like any other entry.
+
+mkdir -p dist tree
+cat >dist/fnox <<'SH'
+#!/bin/sh
+echo "stored for $3"
+SH
+start_http_server --dir "$PWD/dist"
+echo tree-file >tree/.tree-file
+cat >late.tera <<'TERA'
+late={{ exec(command="fnox get --file x") }}
+TERA
+
+cat >mise.toml <<TOML
+[tools]
+"http:fnox" = { version = "1.0.0", url = "http://127.0.0.1:$HTTP_PORT/fnox", bin = "fnox" }
+
+[bootstrap.hooks.pre-tools]
+run = "ls -A ~ >$PWD/before-tools"
+
+[bootstrap.hooks.post-tools]
+run = "ls -A ~ >$PWD/after-tools"
+
+[dotfiles]
+"~/.early" = { content = "early\n" }
+"~/.npmrc" = { mode = "fnox", requires_tools = true }
+"~/.late" = { source = "late.tera", mode = "template", requires_tools = true }
+"~/.dependent" = { content = "dependent\n", depends = ["~/.late"] }
+"~/.npmrc/extra" = { line = "extra=1" }
+"~/.edited/block" = { block = '{{ exec(command="fnox get --file y") }}', template = "tera", requires_tools = true }
+
+[dotfile_groups.tree]
+root = "$PWD/tree"
+mode = "copy"
+requires_tools = true
+TOML
+
+# a dry run lists the late entries and writes nothing
+assert_contains "mise bootstrap --only dotfiles,tools --dry-run" ".npmrc"
+assert_fail "test -e ~/.early"
+
+# one run installs the tool and then writes what needs it
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/.npmrc" "stored for $HOME/.npmrc
+extra=1"
+assert "cat ~/.late" "late=stored for x"
+assert "cat ~/.dependent" "dependent"
+assert_contains "cat ~/.edited" "stored for y"
+assert "cat ~/.tree-file" "tree-file"
+
+# only the entry without requires_tools was there before the tools
+assert_contains "cat before-tools" ".early"
+for late in .npmrc .late .dependent .edited .tree-file; do
+  assert_not_contains "cat before-tools" "$late"
+  assert_not_contains "cat after-tools" "$late"
+done
+
+# --skip tools still applies them, and mise dot apply treats them alike
+rm ~/.npmrc ~/.early
+assert_contains "mise bootstrap --only dotfiles --yes 2>&1" "dotfiles with requires_tools still apply"
+assert_contains "cat ~/.npmrc" "stored for"
+rm ~/.npmrc ~/.early
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/.npmrc" "stored for"
+assert "cat ~/.early" "early"
+
+# in one run, a late entry can read what an early one creates, also in a dry
+# run; what belongs to a late entry waits with it; and a mise config that a late
+# entry writes applies
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-dotfiles]
+run = "ls -A ~ >after-early"
+
+[dotfiles]
+"~/.source" = { content = "from early\n" }
+"~/.from-source" = { source = "~/.source", mode = "copy", requires_tools = true }
+"~/tree-source/file" = { content = "file\n" }
+"~/.copied" = { source = "~/tree-source", mode = "copy", requires_tools = true }
+"~/.copied/file/extra" = { line = "extra=1" }
+"~/.copied/apart/extra" = { line = "apart=1" }
+"~/.private" = { permissions = "0700" }
+"~/.private/key" = { content = "key\n", requires_tools = true }
+"~/.locked" = { permissions = "0700", requires_tools = true }
+"~/.locked/config" = { content = "x\n" }
+"~/.config/mise/conf.d/added.toml" = { content = """
+[dotfiles]
+"~/.added" = { content = "added\\n" }
+"~/.added-late" = { content = "added late\\n", requires_tools = true }
+""", requires_tools = true }
+TOML
+mise bootstrap --only dotfiles --dry-run >dry-run 2>&1
+for target in .from-source .copied .private .added .added-late; do
+  assert_contains "cat dry-run" "$target"
+done
+assert_fail "test -e ~/.source"
+assert_not_contains "cat dry-run" "permissions not set"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.from-source" "from early"
+assert "cat ~/.copied/file" "file
+extra=1"
+# its file is not in the source, which was not there yet when the run began
+assert "cat ~/.copied/apart" "apart=1"
+assert "ls -ld ~/.private | cut -c1-10" "drwx------"
+assert "cat ~/.added" "added"
+assert "cat ~/.added-late" "added late"
+assert_contains "cat after-early" ".source"
+for late in .from-source .copied .private .added; do
+  assert_not_contains "cat after-early" "$late"
+done
+rm ~/.config/mise/conf.d/added.toml
+
+# --prune-dotfiles runs after a config that is written after the tools, and the
+# edits of one file stay together
+mkdir -p extra ~/other-source ~/other-late
+echo hello >extra/.greeting
+echo 'a = 1' >~/merged.toml
+printf '[a]\nb = 2\n' >defaults.toml
+printf '[a]\nc = 3\n' >late.toml
+rm mise.toml
+cat >~/.config/mise/conf.d/release.toml <<TOML
+[dotfile_groups.extra]
+root = "$PWD/extra"
+target = "~"
+mode = "copy"
+TOML
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.greeting" "hello"
+cat >mise.toml <<'TOML'
+[dotfiles]
+"~/merged.toml/defaults" = { merge = "missing", source = "defaults.toml" }
+"~/merged.toml/late" = { merge = true, source = "late.toml", requires_tools = true }
+"~/other-source/new" = { content = "new\n" }
+"~/other-late" = { source = "~/other-source", mode = "copy", requires_tools = true }
+"~/other-late/new/extra" = { line = "extra=1" }
+"~/.config/mise/conf.d/release.toml" = { content = "# released\n", requires_tools = true }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --prune-dotfiles --yes"
+assert_contains "cat ~/merged.toml" "b = 2"
+assert_contains "cat ~/merged.toml" "c = 3"
+assert "cat ~/other-late/new" "new
+extra=1"
+assert_fail "test -e ~/.greeting"
+rm ~/.config/mise/conf.d/release.toml
+
+# another config root that repeats an entry to turn it off need not repeat
+# requires_tools
+mkdir -p other
+cat >mise.toml <<'TOML'
+[bootstrap]
+config_roots = ["other"]
+
+[dotfiles]
+"~/.disabled" = { content = "x", requires_tools = true }
+"~/.enabled" = { content = "x", requires_tools = true }
+TOML
+cat >other/mise.toml <<'TOML'
+[dotfiles]
+"~/.disabled" = { content = "x", enabled = false }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.enabled" "x"
+assert_fail "test -e ~/.disabled"
+
+# two entries that claim one file are refused before either is written, also when
+# only one of them waits
+mkdir -p one two
+echo one >one/.claimed
+echo two >two/.claimed
+cat >mise.toml <<TOML
+[dotfile_groups.one]
+root = "$PWD/one"
+target = "~"
+mode = "copy"
+
+[dotfile_groups.two]
+root = "$PWD/two"
+target = "~"
+mode = "copy"
+requires_tools = true
+TOML
+assert_fail "mise bootstrap --only dotfiles --dry-run" ".claimed"
+assert_fail "mise bootstrap --only dotfiles --yes" ".claimed"
+assert_fail "test -e ~/.claimed"
+
+# the step after the tools does not repeat an edit of the first one, and prunes
+cat >~/.config/mise/conf.d/release.toml <<TOML
+[dotfile_groups.one]
+root = "$PWD/one"
+target = "~"
+mode = "copy"
+TOML
+rm mise.toml
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.claimed" "one"
+rm one/.claimed
+touch ~/once
+cat >mise.toml <<TOML
+[bootstrap.hooks.post-dotfiles]
+run = "echo later >~/once"
+
+[dotfiles]
+"~/once/line" = { line = "once" }
+"~/waits" = { content = "x", requires_tools = true }
+TOML
+assert_succeed "mise bootstrap --only dotfiles --prune-dotfiles --yes"
+assert "cat ~/once" "later"
+assert "cat ~/waits" "x"
+assert_fail "test -e ~/.claimed"
+rm ~/.config/mise/conf.d/release.toml
+
+# a hook after the tools can still change which entries wait: a file it puts in
+# the place of one whose removal it withdrew stays
+touch ~/replaced
+cat >~/.config/mise/conf.d/withdrawn.toml <<'TOML'
+[dotfiles]
+"~/replaced" = { mode = "absent", requires_tools = true }
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-tools]
+run = """
+rm ~/.config/mise/conf.d/withdrawn.toml
+echo new >~/replaced
+printf '[dotfiles]\\n"~/added" = { content = "x", requires_tools = true }\\n' >~/.config/mise/conf.d/added.toml
+"""
+TOML
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/replaced" "new"
+assert "cat ~/added" "x"
+rm ~/.config/mise/conf.d/added.toml
+
+# an entry that waited still applies when the hook says it need not wait
+cat >~/.config/mise/conf.d/flipped.toml <<'TOML'
+[dotfiles]
+"~/flipped" = { content = "x", requires_tools = true }
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.hooks.post-tools]
+run = """
+printf '[dotfiles]\\n"~/flipped" = { content = "x" }\\n' >~/.config/mise/conf.d/flipped.toml
+"""
+TOML
+assert_succeed "mise bootstrap --only dotfiles,tools --yes"
+assert "cat ~/flipped" "x"
+rm ~/.config/mise/conf.d/flipped.toml
+
+# the edits of a group wait with what the group depends on
+mkdir -p grouped
+cat >mise.toml <<TOML
+[dotfiles]
+"~/.key" = { content = "key", requires_tools = true }
+
+[dotfile_groups.grouped]
+root = "$PWD/grouped"
+mode = "copy"
+depends = ["~/.key"]
+
+[dotfile_groups.grouped.entries]
+"~/.reads-key/block" = { block = '{{ read_file(path="~/.key") }}', template = "tera" }
+TOML
+sed -i "s|path=\"~|path=\"$HOME|" mise.toml
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert_contains "cat ~/.reads-key" "key"
+
+# a dry run cannot run the command a var needs once configuration changes, so it
+# skips an entry whose path reads that var and previews the others
+mkdir -p dyn && cd dyn
+echo dyn >source
+cat >mise.toml <<'TOML'
+[vars]
+name = "{{ exec(command='echo dynamic') }}"
+
+[dotfiles.one]
+source = "one.toml"
+mode = "copy"
+variants = [{ default = true, target = "{{ config_root }}/mise.local.toml" }]
+TOML
+cat >one.toml <<'TOML'
+[dotfiles.two]
+source = "two.toml"
+mode = "copy"
+variants = [{ default = true, target = "{{ config_root }}/.config/mise/conf.d/two.toml" }]
+
+[dotfiles.near]
+source = "source"
+mode = "copy"
+variants = [{ default = true, target = "~/.near-{{ vars.name }}" }]
+
+[dotfiles.indirect]
+source = "source"
+mode = "copy"
+variants = [{ default = true, target = "{% set v = vars %}~/.indirect-{{ v.name }}" }]
+TOML
+cat >two.toml <<TOML
+[dotfiles]
+"~/.plain" = { content = "x", requires_tools = true }
+
+[dotfiles.dyn]
+source = "$PWD/source"
+mode = "copy"
+requires_tools = true
+variants = [{ default = true, target = "~/.{{ vars.name }}" }]
+TOML
+assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "ignoring entry"
+assert_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "~/.plain"
+assert_contains "mise bootstrap --only dotfiles --prune-dotfiles --dry-run 2>&1" "pruning is not previewed"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/.dynamic" "dyn"
+assert "cat ~/.near-dynamic" "dyn"
+assert "cat ~/.indirect-dynamic" "dyn"
+assert "cat ~/.plain" "x"
+# any other path that does not render still fails the preview
+cat >>two.toml <<'TOML'
+
+[dotfiles."vars.name"]
+source = "source"
+mode = "copy"
+requires_tools = true
+variants = [{ default = true, target = "~/.{{ vars.missing }}" }]
+TOML
+assert_fail "mise bootstrap --only dotfiles --dry-run" "vars.missing"
+cd .. && rm -r dyn
+
+# a tracked file is never written, so it has nothing to wait for
+rm mise.toml
+mkdir -p ~/.config/mise
+# schema: invalid
+cat >~/.config/mise/config.toml <<'TOML'
+[dotfiles]
+"~/.early" = { mode = "track", requires_tools = true }
+TOML
+assert_contains "mise dot status 2>&1" "requires_tools"

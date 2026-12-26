@@ -23,7 +23,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
    `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
 7. `tools`, then `[bootstrap.tools]` for other accounts
-8. Plugin `packages`, then user `services` with `requires_tools = true`
+8. `dotfiles` with `requires_tools = true`, plugin `packages`, then user
+   `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
 Hooks run before and after packages, repos, dotfiles, macOS defaults, the
@@ -73,7 +74,7 @@ resource-level changes.
   A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See <https://mise.jdx.dev/bootstrap/services.html#restart-when>.
 - **`--prune-dotfiles`** — Remove files that dotfile groups deployed but no active entry deploys now
 
-  The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.
+  The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.
 - **`--only <PART>`** — Run only these parts
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.

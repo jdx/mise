@@ -41,6 +41,8 @@ impl ShellActivationRequest {
                     source: None,
                 },
                 group: None,
+                requires_tools: false,
+                depends: vec![],
             },
         }
     }

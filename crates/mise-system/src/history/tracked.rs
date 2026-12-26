@@ -4093,6 +4093,7 @@ mod tests {
                 relative: false,
                 group: None,
                 depends: vec![],
+                requires_tools: false,
                 only: vec![],
             }]);
         }
@@ -5497,6 +5498,7 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
             only: vec![],
         }]);
         assert_eq!(set.manifest.enrollment.len(), 1);
