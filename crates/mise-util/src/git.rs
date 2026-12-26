@@ -344,26 +344,22 @@ impl Git {
 
         if let Some(path) = only_path {
             let path = self.checkout_path(path)?;
-            // Populate the index so checkout can apply .gitattributes from
-            // parent directories without materializing the whole worktree.
+            // Updating the sparse worktree in one pass lets Git fetch the
+            // selected blobs and their parent attributes in a single batch.
+            let info = self.dir.join(".git/info");
+            file::mkdirp(&info)?;
+            std::fs::write(info.join("sparse-checkout"), sparse_patterns(path)?)?;
             git_cmd!(
                 &self.dir,
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.sparseCheckout=true",
+                "-c",
+                "core.sparseCheckoutCone=false",
                 "read-tree",
+                "-mu",
                 "HEAD"
-            )
-            .run()?;
-            // Checkout lazily fetches the needed blobs. Treat metadata as a
-            // literal filename even if it contains pathspec magic or globs.
-            git_cmd!(
-                &self.dir,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "--literal-pathspecs",
-                "checkout",
-                "--",
-                path
             )
             .run()?;
         }
@@ -2014,6 +2010,34 @@ impl Debug for Git {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Git").field("dir", &self.dir).finish()
     }
+}
+
+// Non-cone sparse checkout uses gitignore syntax. Anchor each pattern
+// at the root and escape glob characters in literal directory names.
+fn sparse_patterns(path: &Path) -> Result<String> {
+    let mut patterns = String::new();
+    let mut prefix = String::from("/");
+    for part in path.iter().filter(|part| *part != ".") {
+        let name = part
+            .to_str()
+            .filter(|s| !s.contains(['\r', '\n']))
+            .ok_or_else(|| eyre!("path cannot be represented by a sparse checkout pattern"))?;
+        patterns.push_str(&prefix);
+        patterns.push_str(".gitattributes\n");
+        for ch in name.chars() {
+            if matches!(ch, '*' | '?' | '[' | '\\') {
+                prefix.push('\\');
+            }
+            prefix.push(ch);
+        }
+        prefix.push('/');
+    }
+    if prefix == "/" {
+        return Ok("/*\n".into());
+    }
+    patterns.push_str(&prefix);
+    patterns.push('\n');
+    Ok(patterns)
 }
 
 #[derive(Clone, Default)]

@@ -10187,12 +10187,21 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     )?;
     std::fs::write(repo.join("fonts/sample/notes.txt"), "notes\n")?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink("fonts", repo.join("current"))?;
+    {
+        std::os::unix::fs::symlink("fonts", repo.join("current"))?;
+        std::fs::create_dir(repo.join("links"))?;
+        std::os::unix::fs::symlink("../unrelated.ttf", repo.join("links/escape"))?;
+    }
+    std::fs::create_dir(repo.join("fonts/[x]"))?;
+    std::fs::write(repo.join("fonts/[x]/literal"), "literal")?;
+    std::fs::create_dir(repo.join("fonts/x"))?;
+    std::fs::write(repo.join("fonts/x/other"), "other")?;
 
     // Use --initial-branch to avoid depending on the configured default branch name.
     let repo_str = repo.to_string_lossy().to_string();
     let run = |args: &[&str]| -> Result<()> {
         let mut cmd = std::process::Command::new("git");
+        mise_util::git::sanitize_git_command(&mut cmd);
         if !cmd.args(args).status()?.success() {
             bail!("git {} failed", args.join(" "));
         }
@@ -10286,10 +10295,9 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     clone_cask(&cask, &checkout, None)?;
     assert!(!checkout.join("unrelated.ttf").exists());
     let git = |args: &[&str]| -> Result<String> {
-        let output = std::process::Command::new("git")
-            .current_dir(&checkout)
-            .args(args)
-            .output()?;
+        let mut cmd = std::process::Command::new("git");
+        mise_util::git::sanitize_git_command(&mut cmd);
+        let output = cmd.current_dir(&checkout).args(args).output()?;
         assert!(output.status.success(), "{output:?}");
         Ok(String::from_utf8(output.stdout)?)
     };
@@ -10320,6 +10328,11 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
 
     #[cfg(unix)]
     {
+        let mut escaped = cask.clone();
+        escaped.url_specs.only_path = Some("links".into());
+        let err = fetch_git_clone_and_stage(&escaped, None).unwrap_err();
+        assert!(err.to_string().contains("symlink escapes"), "{err}");
+
         let mut linked = cask.clone();
         linked.url_specs.only_path = Some("current/sample/".into());
         let linked_stage = fetch_git_clone_and_stage(&linked, None)?;
@@ -10330,6 +10343,13 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
             "branch content"
         );
     }
+
+    let mut literal = cask.clone();
+    literal.url_specs.only_path = Some("fonts/[x]".into());
+    let literal_checkout = tmp.path().join("literal");
+    clone_cask(&literal, &literal_checkout, None)?;
+    assert!(literal_checkout.join("fonts/[x]/literal").is_file());
+    assert!(!literal_checkout.join("fonts/x").exists());
 
     let mut root = cask.clone();
     root.url_specs.only_path = Some(String::new());

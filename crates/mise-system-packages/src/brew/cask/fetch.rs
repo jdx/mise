@@ -289,6 +289,28 @@ pub(super) fn fetch_git_clone_and_stage(
             file::rename(entry.path(), stage.path().join(entry.file_name()))?;
         }
     }
+    // Relative links can resolve differently after moving only a subtree.
+    // Check them before any installer can follow them into the host cache.
+    let root = stage.path().canonicalize()?;
+    for entry in WalkDir::new(&root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            let target = entry
+                .path()
+                .parent()
+                .unwrap()
+                .join(std::fs::read_link(entry.path())?);
+            if staged_relative_path(&root, &target).is_none()
+                || !path_starts_with_resolved_root(&target, &root)
+            {
+                bail!(
+                    "brew-cask:{}: Git symlink escapes staging directory: {}",
+                    cask.token,
+                    entry.path().display()
+                );
+            }
+        }
+    }
     Ok(stage)
 }
 
