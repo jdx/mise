@@ -12,7 +12,7 @@ use crate::backend::{Backend, OptionSpec, VersionInfo};
 use crate::config::{Config, Settings};
 use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
-use crate::toolset::{ToolVersion, ToolVersionOptions};
+use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions};
 
 #[cfg(nix_store)]
 pub(crate) mod admission;
@@ -62,6 +62,19 @@ impl NixBackend {
     ) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         Output::fetch(&self.tool_name(), platform, version, locked).await
+    }
+
+    /// Whether `request` can resolve to `version`.
+    fn request_accepts(&self, request: &ToolRequest, version: &str) -> bool {
+        let query = match request {
+            ToolRequest::Version { version, .. } => version,
+            ToolRequest::Prefix { prefix, .. } => prefix,
+            _ => return false,
+        };
+        query == "latest"
+            || !self
+                .fuzzy_match_filter(vec![version.to_owned()], query, false)
+                .is_empty()
     }
 
     fn catalog_matches(
@@ -213,10 +226,12 @@ impl Backend for NixBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
-        Ok(self
-            .fetch(&target.to_key(), &tv.version, None)
-            .await?
-            .lock())
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let accepts = |version: &str| self.request_accepts(&tv.request, version);
+        let output =
+            Output::fetch_to_lock(&self.tool_name(), &target.to_key(), &tv.version, accepts)
+                .await?;
+        Ok(output.lock())
     }
 
     fn locked_entry_error(
@@ -241,6 +256,14 @@ impl Backend for NixBackend {
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
         let output = self.fetch(&platform, &tv.version, locked).await?;
         output.ensure_native()?;
+        // The entry can have the version of another platform. An exact request for that
+        // version must not get what the entry has for this one.
+        ensure!(
+            output.version() == tv.version || self.request_accepts(&tv.request, output.version()),
+            "{tv} is not available on {platform}: mise.lock has nix:{}@{} for it",
+            output.name(),
+            output.version()
+        );
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"

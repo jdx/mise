@@ -116,6 +116,12 @@ git add mise.toml mise.lock
 Teammates and CI then install the exact locked outputs with
 `mise install --locked`.
 
+One `nixpkgs` revision can give a package a different version on each platform, such as
+`openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. For `"latest"` or a prefix such as
+`"21"`, the lockfile then has one entry with the version of the platform that ran `mise lock`.
+Every other platform installs its own locked output, and `mise ls` shows the version of the
+entry there too. If you request an exact version, platforms without it are left out.
+
 ### Prefer nix for registry tools {#prefer-nix}
 
 <span id="prefer-nix-for-registry-tools"></span>
