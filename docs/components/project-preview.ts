@@ -114,7 +114,9 @@ export function taskCommands(task: unknown) {
     typeof task === "string" || Array.isArray(task)
       ? task
       : new Map(entries(task)).get("run");
-  return (Array.isArray(run) ? run : [run]).filter(
-    (item): item is string => typeof item === "string",
+  if (run === undefined) return [];
+  // Preserve the position of structured steps even though we only show shell text.
+  return (Array.isArray(run) ? run : [run]).map((item): string | null =>
+    typeof item === "string" ? item : null,
   );
 }

@@ -226,6 +226,13 @@ test("playground examples preview commands without executing them", () => {
     "node --version",
     "npm test",
   ]);
+  const parallel = { parallel: ["cargo test", "cargo doc"] };
+  assert.deepEqual(taskCommands({ run: [parallel] }), [null]);
+  assert.deepEqual(
+    taskCommands({ run: ["echo start", parallel, "echo done"] }),
+    ["echo start", null, "echo done"],
+  );
+  assert.deepEqual(taskCommands({ depends: ["test"] }), []);
   const broken = preview(playgroundExamples["Dependency cycle"]);
   assert.throws(() => graph(broken.tasks, "build"), /build → test → build/);
   assert.equal(preview(playgroundExamples["Blank file"]).tasks.size, 0);

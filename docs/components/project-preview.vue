@@ -112,9 +112,12 @@ const commands = computed(() =>
                 <span v-if="focused && plan.edges.get(focused)?.length">
                   after {{ plan.edges.get(focused)?.join(", ") }}</span
                 >
-                <div v-for="(command, i) in commands" :key="i" class="command">
-                  {{ command }}
-                </div>
+                <template v-for="(command, i) in commands" :key="i">
+                  <div v-if="command !== null" class="command">
+                    {{ command }}
+                  </div>
+                  <p v-else>See the editor for this structured step.</p>
+                </template>
                 <p v-if="!commands.length">No direct shell command.</p>
               </div>
               <p v-if="plan.edges.size > 1">

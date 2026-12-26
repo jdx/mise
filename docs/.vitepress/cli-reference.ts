@@ -330,6 +330,15 @@ export function guideForCommand(name: string): [string, string] {
   return ["Getting started", "/getting-started.html"];
 }
 
+// usage turns indented help into unlabeled fences. Mark config blocks in the
+// Markdown itself so the site, the parser checks and the bundled docs agree.
+export function labelConfigExamples(page: string): string {
+  return page.replace(
+    /^```(?=\r?\n\[[\w.-]+\]\r?\n[ \t]*[\w.-]+[ \t]*=)/gm,
+    "```toml",
+  );
+}
+
 export function rewriteSettingsLink(page: string): string {
   return page.replace(
     "- [Settings](/cli/configuration.html)",
@@ -479,7 +488,9 @@ function main(cliDir = resolve(docsDir, "cli")) {
       removed++;
       continue;
     }
-    let page = readFileSync(file, "utf8").split(navigationMarker)[0].trimEnd();
+    let page = labelConfigExamples(
+      readFileSync(file, "utf8").split(navigationMarker)[0].trimEnd(),
+    );
     if (name) {
       const parts = name.split(" ");
       const guide = guideForCommand(name);

@@ -576,6 +576,7 @@ function reset(text?: string) {
 /* Scoped to the editor: it sits in a code block, and `.vp-doc [class*='language-'] code`
    would make each of these a full-width block with the block's padding. */
 .mise-toml-editor .mte-card code,
+.preview-pane .mte-card code,
 .mise-toml-editor .cm-completionInfo code {
   display: inline;
   width: auto;
@@ -589,7 +590,8 @@ function reset(text?: string) {
   line-height: inherit;
 }
 
-.mise-toml-editor .mte-card code.mte-chosen {
+.mise-toml-editor .mte-card code.mte-chosen,
+.preview-pane .mte-card code.mte-chosen {
   background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
 }

@@ -17,7 +17,7 @@ With an origin connected, the watcher also syncs according to the `history.sync`
 
 The built-in `history-watch` service runs this for you:
 
-```
+```toml
 [bootstrap.services.mise-history]
 builtin = "history-watch"
 ```

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   commandIndex,
   guideForCommand,
+  labelConfigExamples,
   removeGeneratedConfigPage,
   replaceCommandIndex,
   rewriteSettingsLink,
@@ -161,4 +162,17 @@ test("maps guide links and categories for audit, lsp, nix, packages, status, and
   assert.ok(output.includes("/cli/nix.html"));
   assert.ok(output.includes("/cli/packages.html"));
   assert.ok(output.includes("/cli/status.html"));
+});
+
+test("label config examples while preserving CLI output and explicit languages", () => {
+  const config = '```\n[tool_alias.node.versions]\nproject = "20"\n```';
+  const output = "```\n[notice]\ninstall complete\n```";
+  const explicit = config.replace("```", "```text");
+  const page = [output, config, explicit].join("\n\n");
+  const labeled = labelConfigExamples(page);
+  assert.equal(
+    labeled,
+    [output, config.replace("```", "```toml"), explicit].join("\n\n"),
+  );
+  assert.equal(labelConfigExamples(labeled), labeled);
 });

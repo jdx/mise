@@ -16,7 +16,7 @@ Lists version aliases from `[tool_alias.<tool>.versions]` in any loaded
 config file and the aliases that tool backends provide, such as node's
 `lts-*` names or an asdf plugin's `bin/list-aliases`. For example:
 
-```
+```toml
 [tool_alias.node.versions]
 project = "20"
 ```

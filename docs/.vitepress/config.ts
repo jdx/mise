@@ -167,14 +167,6 @@ function pathIsConfig(path: string): boolean {
 function miseTomlEditorFence(md: MarkdownIt) {
   const fence = md.renderer.rules.fence!;
   md.renderer.rules.fence = (tokens, idx, options, env, self) => {
-    // Indented config examples in generated CLI help have no fence label.
-    // Recognize a table followed by an assignment, leaving terminal output alone.
-    if (
-      !tokens[idx].info.trim() &&
-      /^\[[\w.-]+\]\r?\n[ \t]*[\w.-]+[ \t]*=/.test(tokens[idx].content)
-    ) {
-      tokens[idx].info = "toml";
-    }
     const info = tokens[idx].info.trim();
     const [lang, ...flags] = info.split(/\s+/);
     if (!["toml", "mise-toml"].includes(lang) || flags.includes("plain")) {
