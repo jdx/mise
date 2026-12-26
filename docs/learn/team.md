@@ -27,7 +27,7 @@ cd ../hello-clean
 Review the cloned config, then trust your copy and run it.
 
 ```sh
-mise trust
+mise trust ./mise.toml
 mise install
 mise run check
 mise run hello

@@ -186,12 +186,12 @@ for (const file of walk(root).filter(
     assert.match(
       html,
       /<section\b[^>]*\sid="showreel"/,
-      "The player has no #showreel anchor for Watch the demo",
+      "The player has no #showreel anchor for Watch video tour",
     );
     assert.match(
       html,
       /href="\/#showreel"/,
-      "Watch the demo does not go to the player",
+      "Watch video tour does not go to the player",
     );
   } else {
     assert.equal(meta(html, "og:type"), "website", `Wrong og:type: ${file}`);
@@ -204,7 +204,7 @@ for (const file of walk(root).filter(
       );
     }
   }
-  // "Watch the demo" goes to the player only when there is one.
+  // "Watch video tour" goes to the player only when there is one.
   if (!video) {
     assert.doesNotMatch(
       html,

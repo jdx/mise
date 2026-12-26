@@ -5,7 +5,8 @@ description: "Write a mise.toml in the browser: hover any key to see what it doe
 # mise.toml playground
 
 Edit this `mise.toml` in your browser to try config keys before you add them to
-a project. Select a key to keep its reference open. Change `build` to depend
+a project. Click a key or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (⌘+Enter on Mac)
+to keep its reference open. Change `build` to depend
 on just `install` and watch the graph below the editor. Add a dependency on
 `build` to `install` to see a cycle.
 

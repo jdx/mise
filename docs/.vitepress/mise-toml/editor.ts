@@ -356,6 +356,11 @@ export async function createEditor(
 ): Promise<EditorView> {
   const resolved = await loadSchema();
   const reference = options.reference ?? "/configuration/reference.html";
+  function inspect(view: EditorView, pos: number | null) {
+    const hover =
+      pos === null ? null : analysisOf(view.state.doc, resolved).hover(pos);
+    options.onInspect?.(hover?.info.known ? card(hover, reference) : null);
+  }
   const extensions = [
     lineNumbers(),
     highlightActiveLineGutter(),
@@ -370,9 +375,7 @@ export async function createEditor(
     EditorView.domEventHandlers({
       click(event, view) {
         const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
-        const hover =
-          pos === null ? null : analysisOf(view.state.doc, resolved).hover(pos);
-        options.onInspect?.(hover?.info.known ? card(hover, reference) : null);
+        inspect(view, pos);
       },
     }),
     hoverTooltip(
@@ -391,6 +394,13 @@ export async function createEditor(
     ),
     ...(options.readonly ? [] : editing(resolved)),
     keymap.of([
+      {
+        key: "Mod-Enter",
+        run(view) {
+          inspect(view, view.state.selection.main.head);
+          return true;
+        },
+      },
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...historyKeymap,
@@ -409,6 +419,7 @@ export async function createEditor(
     extensions.push(
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
+      EditorView.contentAttributes.of({ tabindex: "0" }),
     );
   return new EditorView({
     parent,

@@ -32,6 +32,7 @@ test("every page has exactly one active destination and the matching sidebar", (
       path,
     );
   }
+  assert.equal(menus["/dev-tools/backends/ubi.md"][0].text, "Reference");
   assert.equal(menus["/lang/python.md"][0].text, "Guides");
   assert.equal(menus["/cli/tasks/add.md"][0].text, "Reference");
   assert.equal(menus["/learn/index.md"][0].text, "Learn");
@@ -49,7 +50,8 @@ test("playground follows named edges, deduplicates shared dependencies and repor
     ["install", "syntax"],
     ["build"],
   ]);
-  tasks.set("syntax", { depends: "install" });
+  tasks.set("syntax", { depends: ["syntax", "install", "install"] });
+  assert.deepEqual(graph(tasks, "syntax").edges.get("syntax"), ["install"]);
   assert.deepEqual(graph(tasks, "build").levels, [
     ["install"],
     ["syntax"],

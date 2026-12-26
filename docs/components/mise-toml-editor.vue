@@ -3,6 +3,8 @@
 // type for completions, and see problems as they are made. The editor itself loads after the
 // page, so until then, and without scripts, the config shows as plain text.
 import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+import { copyText } from "./clipboard";
+import { PARAM, decode, encode, playgroundUrl } from "./playground-url";
 
 const ProjectPreview = defineAsyncComponent(
   () => import("./project-preview.vue"),
@@ -35,30 +37,6 @@ const initial = props.compact
   ? (props.code ?? "").replace(/\n+$/, "")
   : (props.code ?? "");
 let current = initial;
-
-const PARAM = "config";
-
-// The config in the URL is base64url, so a link survives being pasted anywhere.
-function encode(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
-
-function decode(text: string): string | undefined {
-  try {
-    const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-    return new TextDecoder().decode(
-      Uint8Array.from(binary, (c) => c.charCodeAt(0)),
-    );
-  } catch {
-    return undefined;
-  }
-}
 
 // Pages show hundreds of examples, so a compact one loads its editor only once it is near the screen.
 function whenVisible(): Promise<void> {
@@ -127,12 +105,7 @@ onBeforeUnmount(() => {
 });
 
 async function copy(text: string, what: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    copied.value = what;
-  } catch {
-    copied.value = "";
-  }
+  copied.value = (await copyText(text)) ? what : "";
 }
 
 function copyConfig() {
@@ -149,9 +122,7 @@ function copyLink() {
 
 // The playground takes the config from the URL, the same as a shared link.
 function openPlayground() {
-  const url = new URL("/configuration/playground.html", window.location.origin);
-  url.searchParams.set(PARAM, encode(props.code ?? ""));
-  window.open(url, "_blank", "noopener");
+  window.open(playgroundUrl(props.code ?? ""), "_blank", "noopener");
 }
 
 function reset() {
@@ -204,8 +175,8 @@ function reset() {
       <span class="mte-hint">
         {{
           readonly
-            ? "Hover a key for what it does"
-            : "Hover a key for what it does; Ctrl-Space suggests keys"
+            ? "Click a key or press Ctrl/⌘ + Enter to inspect it."
+            : "Click a key or press Ctrl/⌘ + Enter to inspect it. Ctrl + Space suggests keys."
         }}
       </span>
       <span class="mte-actions">

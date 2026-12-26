@@ -7,6 +7,12 @@
     <!-- Under the hero; left out of builds without a render. -->
     <template #home-hero-after><HomeShowreel /></template>
     <template #doc-before>
+      <nav v-if="trail" class="doc-trail" aria-label="Breadcrumb">
+        <a :href="trail.link">{{ trail.section }}</a>
+        <template v-if="trail.group">
+          <span aria-hidden="true">/</span>{{ trail.group }}
+        </template>
+      </nav>
       <a
         v-if="section"
         class="config-link"
@@ -28,6 +34,8 @@
 
 <script setup lang="ts">
 import DefaultTheme from "vitepress/theme";
+import { contains } from "../navigation";
+import type { SidebarItem } from "../sidebar";
 import { useData } from "vitepress";
 import { sectionFor } from "../../components/related-commands";
 import { computed, defineAsyncComponent, onMounted } from "vue";
@@ -36,7 +44,22 @@ import EndevSponsors from "./EndevSponsors.vue";
 import HomeHero from "./HomeHero.vue";
 import HomeShowreel from "./HomeShowreel.vue";
 
-const { page } = useData();
+const { page, theme } = useData();
+const trail = computed(() => {
+  const path = "/" + page.value.relativePath;
+  const groups: SidebarItem[] | undefined = theme.value.sidebar?.[path];
+  const first = groups?.[0];
+  const link = first?.items?.[0]?.link;
+  const route = path.replace(/index\.md$/, "").replace(/\.md$/, "");
+  if (!first || !link || route === link) return;
+  const group = groups?.find((item) => contains(item, route));
+  if (!group || group.text === "Build a project") return;
+  return {
+    link: link.endsWith("/") ? link : link + ".html",
+    section: first.text,
+    group: group === first ? "" : group.text,
+  };
+});
 const section = computed(() => sectionFor(page.value.relativePath));
 const CourseProgress = defineAsyncComponent(
   () => import("./CourseProgress.vue"),
@@ -53,6 +76,25 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.doc-trail {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+  font: 500 12px/1.6 var(--vp-font-family-mono);
+  color: var(--vp-c-text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+.doc-trail a {
+  color: var(--vp-c-brand-1);
+}
+.doc-trail a:hover {
+  text-decoration: underline;
+}
+.doc-trail span {
+  color: var(--vp-c-text-3);
+}
 .config-link {
   display: inline-block;
   font: 500 14px var(--vp-font-family-mono);

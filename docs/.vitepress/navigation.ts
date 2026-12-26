@@ -69,7 +69,7 @@ export function contextualSidebars(groups: SidebarItem[]) {
   return result;
 }
 
-function contains(group: SidebarItem, page: string): boolean {
+export function contains(group: SidebarItem, page: string): boolean {
   return (
     group.link === page || !!group.items?.some((item) => contains(item, page))
   );

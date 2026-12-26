@@ -49,11 +49,13 @@ export function graph(tasks: Map<string, unknown>, target: string) {
     const list = typeof deps === "string" ? [deps] : deps;
     if (!Array.isArray(list) || !list.every((dep) => typeof dep === "string"))
       throw new Error("Preview requires named dependencies");
+    // mise drops direct self-references before scheduling dependencies.
+    const dependencies = [...new Set(list.filter((dep) => dep !== name))];
     let level = 0;
-    for (const dep of list) level = Math.max(level, visit(dep) + 1);
+    for (const dep of dependencies) level = Math.max(level, visit(dep) + 1);
     visiting.delete(name);
     depth.set(name, level);
-    edges.set(name, list);
+    edges.set(name, dependencies);
     (levels[level] ??= []).push(name);
     return level;
   }

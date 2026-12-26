@@ -45,5 +45,5 @@ card. Every other page, and the homepage in a build without a render, is a
 `website` with no video tags, so `og:type` is set per page in `transformHead`
 rather than in the site-wide head. The built-page check also requires the
 homepage player to start on the deployed video and poster, the 120 fps file
-to be the one the player's script switches to, and "Watch the demo" to link
+to be the one the player's script switches to, and "Watch video tour" to link
 `/#showreel` only when the player is there.

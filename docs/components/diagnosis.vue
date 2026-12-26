@@ -59,8 +59,9 @@ const steps: Record<string, Step> = {
   },
   shell: {
     question:
-      "Compare the first Node executable on PATH with the one mise selected. Check aliases and shell setup.",
-    command: "mise doctor path --full",
+      "Check what your shell runs, including aliases. Compare it with the PATH mise builds.",
+    command:
+      "# Bash, Zsh or Fish\ntype -a node\n# PowerShell\nGet-Command node -All\n# Compare with mise\nmise doctor path --full",
     link: "#activation",
   },
   editor: {
@@ -166,6 +167,7 @@ const step = computed(() => steps[history.value.at(-1)!]);
 }
 code {
   display: block;
+  white-space: pre-wrap;
   margin-top: 12px;
   padding: 10px;
   background: var(--vp-c-bg);

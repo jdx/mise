@@ -96,7 +96,7 @@ function play() {
   void nextTick(() => video.focus({ preventScroll: true }));
 }
 
-// "Watch the demo" links here (/#showreel). The router scrolls; focus moves
+// "Watch video tour" links here (/#showreel). The router scrolls; focus moves
 // to the play button, so Enter or Space starts the reel.
 function focusOnArrival() {
   if (location.hash !== "#showreel" || started.value) return;
@@ -145,7 +145,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
     <nav
       v-if="showreel.overview"
       class="home-showreel-editions"
-      aria-label="Demo length"
+      aria-label="Video length"
     >
       <button
         type="button"
@@ -305,9 +305,9 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
   color: var(--vp-c-brand-1);
 }
 
-/* Under the hero's footnote strip, as wide as the landing page below it
-   (.landing-page and .hero-footnote: 1160 px, with 24 px gutters on narrower
-   screens). "What mise manages" brings its own top margin. */
+/* Under the hero's guide links, as wide as the landing page below it
+   (.landing-page and .hero-guides: 1160 px, with 24 px gutters on narrower
+   screens). */
 .home-showreel {
   max-width: 1208px;
   margin: 0 auto;
@@ -316,8 +316,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
 figure {
   margin: 0;
 }
-/* Framed like the hero's workbench card: its border, radius and offset
-   block. The reel is one dark stage in both site themes, so the element's
+/* The reel is one dark stage in both site themes, so the element's
    own background is the stage's colour (bible.ts PALETTE.bg): no white or
    page-coloured box shows before the poster paints. */
 video {

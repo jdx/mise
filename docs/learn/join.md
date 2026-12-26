@@ -4,18 +4,31 @@ description: "Go from a fresh checkout to the first successful task without rewr
 
 # Join a project that uses mise
 
-[Install mise](/installing-mise.html) and open the repository root. Read
-the README, `mise.toml` and any files it includes. A config can run code
-through hooks, templates and tasks. Review these before granting
-[trust](/getting-started.html#trust). If you don't recognize a command or
-download source, ask the team before proceeding.
+[Install mise](/installing-mise.html) and open the repository root.
+Before running project commands, check which configurations mise finds
+here and in parent directories.
+
+```sh
+mise trust --show
+```
+
+Read the README, the project's `mise.toml`, local overrides and any parent
+configs. Check included files, environment files, scripts and download
+sources. Hooks, templates and tasks can run code. If you don't recognize
+something, ask the team before proceeding.
+
+By default, trust covers the project and can extend from the main checkout
+to its Git worktrees. Interactive commands can also grant trust automatically.
+[Paranoid mode](/paranoid.html) can require separate approval of individual
+configs, environment files and scripts. Review each before trusting its path.
 
 ## Install what the project asks for
 
-After review, run the following from the checkout.
+After review, name the config you want to [trust](/cli/trust.html).
+For a checkout with a top-level `mise.toml`, run the following.
 
 ```sh
-mise trust
+mise trust ./mise.toml
 mise config
 mise install
 mise ls --current

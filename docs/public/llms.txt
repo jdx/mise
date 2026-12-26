@@ -262,6 +262,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [s3](https://mise.jdx.dev/dev-tools/backends/s3.md): Install tools from Amazon S3 or S3-compatible storage such as MinIO, using your AWS credentials.
 - [spinel (experimental)](https://mise.jdx.dev/dev-tools/backends/spinel.md): Compile a Ruby command-line tool from GitHub into a native executable with Spinel.
 - [spm](https://mise.jdx.dev/dev-tools/backends/spm.md): Install Swift package executables from GitHub or GitLab, from an artifact bundle or a source build.
+- [Migrate off ubi](https://mise.jdx.dev/dev-tools/backends/ubi.md): Migrate removed ubi: tools to the github, gitlab, or http backend using the option mapping and behavior differences.
 - [vfox](https://mise.jdx.dev/dev-tools/backends/vfox.md): Install tools with vfox plugins: Lua plugins that run on Linux, macOS and Windows.
 
 ## CLI reference

@@ -46,11 +46,11 @@ Compare `mise exec -- python -c "import sys; print(sys.executable)"` with your e
 
 ### Choose a package workflow
 
-| Project files      | Run tests                                                                                                                    | Interpreter for the editor                                |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `requirements.txt` | [Create the project virtualenv](/mise-cookbook/python.html#a-python-project-with-virtualenv) and run `mise run test`         | The virtualenv's Python                                   |
-| `uv.lock`          | [Sync the uv project](/mise-cookbook/python.html#mise-uv) and run `mise exec -- uv run python -m unittest discover -s tests` | The Python in `.venv`                                     |
-| `poetry.lock`      | With Poetry installed, run `mise exec -- poetry install` and `mise exec -- poetry run python -m unittest discover -s tests`  | The path from `mise exec -- poetry env info --executable` |
+| Project files      | Run tests                                                                                                                    | Interpreter for the editor                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `requirements.txt` | [Create the project virtualenv](/mise-cookbook/python.html#a-python-project-with-virtualenv) and run `mise run test`         | The virtualenv's Python                                             |
+| `uv.lock`          | [Sync the uv project](/mise-cookbook/python.html#mise-uv) and run `mise exec -- uv run python -m unittest discover -s tests` | The Python in `UV_PROJECT_ENVIRONMENT` if set, otherwise in `.venv` |
+| `poetry.lock`      | With Poetry installed, run `mise exec -- poetry install` and `mise exec -- poetry run python -m unittest discover -s tests`  | The path from `mise exec -- poetry env info --executable`           |
 
 Use one environment manager per project. To install a standalone Python CLI
 in isolation, see [the PyPI backend](/dev-tools/backends/pypi.html).
