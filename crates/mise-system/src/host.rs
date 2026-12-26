@@ -124,6 +124,16 @@ impl<T: BootstrapConfig + ?Sized> BootstrapConfig for Arc<T> {
     }
 }
 
+/// What installed tools add to the environment of a command.
+#[derive(Clone, Debug, Default)]
+pub struct InstalledTools {
+    /// directories for the front of `PATH`
+    pub paths: Vec<PathBuf>,
+    /// the variables the tools need themselves, such as `JAVA_HOME`, or
+    /// `RUSTUP_TOOLCHAIN`, which selects the version behind a shared directory
+    pub env: mise_util::env_diff::EnvMap,
+}
+
 pub struct Host {
     /// The loaded configuration, loading it first if needed.
     pub config: fn() -> LocalBoxFuture<'static, Result<Arc<dyn BootstrapConfig>>>,
@@ -153,8 +163,8 @@ pub struct Host {
     /// The variables that give a command mise starts the active environments,
     /// so that a `mise` among its descendants sees `-E` as well.
     pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
-    /// The directories the installed tools of the loaded configuration put on `PATH`.
-    pub installed_tool_paths: fn() -> Vec<PathBuf>,
+    /// What the installed tools of the loaded configuration add to the environment.
+    pub installed_tools: fn() -> InstalledTools,
     /// Whether a program is one of mise's shims or a link to one, whatever directory it is in.
     pub leads_to_shim: fn(&Path) -> bool,
     /// Verify a minisign signature made with mise's release key.
@@ -254,8 +264,8 @@ pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
     (host().mise_env_for_child)()
 }
 
-pub fn installed_tool_paths() -> Vec<PathBuf> {
-    (host().installed_tool_paths)()
+pub fn installed_tools() -> InstalledTools {
+    (host().installed_tools)()
 }
 
 pub fn leads_to_shim(path: &Path) -> bool {

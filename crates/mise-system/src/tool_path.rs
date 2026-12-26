@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::host::{InstalledTools, installed_tools};
 use mise_util::env::{self, PATH_KEY};
 use mise_util::env_diff::EnvMap;
 use mise_util::file;
@@ -27,27 +28,31 @@ fn prepend(tools: &[PathBuf], path: Option<&OsStr>) -> OsString {
 }
 
 /// The environment `exec()` runs with in a dotfile template: the one mise
-/// started with, and `tools` first on its `PATH`.
-fn exec_env(tools: &[PathBuf]) -> EnvMap {
+/// started with, the variables of `tools`, and those first on its `PATH`.
+fn exec_env(tools: &InstalledTools) -> EnvMap {
     let mut env = env::PRISTINE_ENV.clone();
-    let path = prepend(tools, env.get(&*PATH_KEY).map(OsStr::new));
+    env.extend(tools.env.clone());
+    let path = prepend(&tools.paths, env.get(&*PATH_KEY).map(OsStr::new));
     env.insert(PATH_KEY.to_string(), path.to_string_lossy().into_owned());
     env
 }
 
 /// Names the installed tools for the cache of `exec()`, so output cached before
-/// a tool was installed, upgraded or installed again is not used after it.
-fn cache_scope(tools: &[PathBuf]) -> String {
-    tools
+/// a tool was installed, upgraded or installed again is not used after it. The
+/// variables are part of it, as one can select the version of a tool.
+fn cache_scope(tools: &InstalledTools) -> String {
+    let dirs = tools.paths.iter().map(|dir| {
+        // a directory can be a link, such as `latest`, to the version
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        // and one that was installed again has the same name
+        let identity = dir_identity(&dir);
+        format!("\0{}\0{identity:?}", dir.display())
+    });
+    let vars = tools
+        .env
         .iter()
-        .map(|dir| {
-            // a directory can be a link, such as `latest`, to the version
-            let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            // and one that was installed again has the same name
-            let identity = dir_identity(&dir);
-            format!("\0{}\0{identity:?}", dir.display())
-        })
-        .collect()
+        .map(|(name, value)| format!("\0{name}={value}"));
+    dirs.chain(vars).collect()
 }
 
 /// What tells a directory from the one an install put in its place. Unpacking an
@@ -78,7 +83,7 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
         TeraEngine::V2(tera) => tera.register_function(
             "exec",
             move |args: tera::Kwargs, state: &tera::State| -> tera::TeraResult<tera::Value> {
-                let tools = crate::host::installed_tool_paths();
+                let tools = installed_tools();
                 tera_exec_scoped(dir.clone(), exec_env(&tools), cache_scope(&tools))(args, state)
             },
         ),
@@ -86,7 +91,7 @@ pub(crate) fn dotfile_tera(dir: &Path) -> TeraEngine {
             "exec",
             move |args: &std::collections::HashMap<String, serde_json::Value>| {
                 // Tera 1's exec() caches nothing
-                tera1_exec(dir.clone(), exec_env(&crate::host::installed_tool_paths()))(args)
+                tera1_exec(dir.clone(), exec_env(&installed_tools()))(args)
             },
         ),
     }
@@ -102,8 +107,8 @@ pub fn command(program: &str) -> Option<Command> {
         let bin = which_skipping(program, &path, crate::host::leads_to_shim)?;
         return Some(with_path(Command::new(bin), &path, None));
     }
-    let tools = crate::host::installed_tool_paths();
-    let bin = file::which_spawnable_in(program, &tools)
+    let tools = installed_tools();
+    let bin = file::which_spawnable_in(program, &tools.paths)
         .or_else(|| file::which_spawnable_in(program, &path))?;
     Some(with_tools(Command::new(bin), &tools))
 }
@@ -120,8 +125,8 @@ pub(crate) fn command_in(program: &str, dir: &Path) -> Option<Command> {
         let bin = which_skipping(program, &path, crate::host::leads_to_shim)?;
         with_path(Command::new(bin), &path, None)
     } else {
-        let tools = crate::host::installed_tool_paths();
-        let bin = file::which_spawnable_in(program, &tools).unwrap_or_else(|| program.into());
+        let tools = installed_tools();
+        let bin = file::which_spawnable_in(program, &tools.paths).unwrap_or_else(|| program.into());
         with_tools(Command::new(bin), &tools)
     };
     command.current_dir(dir);
@@ -155,11 +160,12 @@ fn without_mise(path: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `command` with `tools` first on its `PATH`.
-fn with_tools(command: Command, tools: &[PathBuf]) -> Command {
-    if !tools.is_empty() {
+/// `command` with the variables of `tools`, and those first on its `PATH`.
+fn with_tools(mut command: Command, tools: &InstalledTools) -> Command {
+    command.envs(&tools.env);
+    if !tools.paths.is_empty() {
         let live = env::var_os(&*PATH_KEY);
-        return with_path(command, tools, live.as_deref());
+        return with_path(command, &tools.paths, live.as_deref());
     }
     command
 }
@@ -172,6 +178,27 @@ fn with_path(mut command: Command, first: &[PathBuf], rest: Option<&OsStr>) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(paths: &[PathBuf]) -> InstalledTools {
+        InstalledTools {
+            paths: paths.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_variable_that_selects_a_version_changes_the_cache_scope() {
+        let bin = [PathBuf::from("/rustup/bin")];
+        let toolchain = |version: &str| InstalledTools {
+            env: [("RUSTUP_TOOLCHAIN".to_string(), version.to_string())].into(),
+            ..at(&bin)
+        };
+        assert_ne!(
+            cache_scope(&toolchain("1.85.0")),
+            cache_scope(&toolchain("1.86.0"))
+        );
+        assert_eq!(exec_env(&toolchain("1.85.0"))["RUSTUP_TOOLCHAIN"], "1.85.0");
+    }
 
     #[test]
     fn tools_come_before_the_inherited_path() {
@@ -217,14 +244,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let bin = [dir.path().join("bin")];
         std::fs::create_dir(&bin[0])?;
-        let before = cache_scope(&bin);
-        assert_eq!(cache_scope(&bin), before);
+        let before = cache_scope(&at(&bin));
+        assert_eq!(cache_scope(&at(&bin)), before);
         std::fs::remove_dir(&bin[0])?;
         std::fs::create_dir(&bin[0])?;
         // set, as file times can be too coarse to tell the two apart
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         file::set_times(&bin[0], None, Some(later))?;
-        assert_ne!(cache_scope(&bin), before);
+        assert_ne!(cache_scope(&at(&bin)), before);
         Ok(())
     }
 
@@ -234,13 +261,13 @@ mod tests {
         let bin = [dir.path().join("bin")];
         std::fs::create_dir(&bin[0])?;
         let modified = bin[0].metadata()?.modified()?;
-        let before = cache_scope(&bin);
+        let before = cache_scope(&at(&bin));
         // the clock of the file system can be coarse
         for _ in 0..50 {
             std::fs::remove_dir(&bin[0])?;
             std::fs::create_dir(&bin[0])?;
             file::set_times(&bin[0], None, Some(modified))?;
-            if cache_scope(&bin) != before {
+            if cache_scope(&at(&bin)) != before {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
