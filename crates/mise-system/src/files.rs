@@ -6924,7 +6924,12 @@ fn execute_layer(
     track_walking_targets(config, plan.requests)?;
     // those only a narrowed request needs gone stay until its source is checked
     let overlaps = |link: &ManagedLink, req: &FileRequest| {
-        link.target.starts_with(&req.target) || req.target.starts_with(&link.target)
+        let meets = |path: &Path| link.target.starts_with(path) || path.starts_with(&link.target);
+        if req.only.is_empty() {
+            meets(&req.target)
+        } else {
+            req.only.iter().any(|path| meets(path))
+        }
     };
     let (held, stale): (Vec<_>, Vec<_>) =
         plan.reconciliation.stale_links.iter().partition(|link| {
@@ -6948,7 +6953,8 @@ fn execute_layer(
             current = Some((*req, written.len()));
             recheck_removal(req, rendered.as_deref(), opts.force)?;
             refuse_untrusted_parents(req)?;
-            if narrowed_to_file(req) {
+            // its paths were picked from a directory, which may also be gone now
+            if !req.only.is_empty() && !req.source.is_dir() {
                 bail!("{}", narrowed_to_file_reason(req));
             }
             if !req.only.is_empty() {
