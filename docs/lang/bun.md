@@ -24,6 +24,25 @@ Update Bun with [`mise upgrade bun`](/cli/upgrade.html). `bun upgrade` replaces
 the binary inside mise's install directory without changing the version mise
 recorded.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Bun project with `*.test.ts` files, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+bun = "1"
+
+[tasks.test]
+run = "bun test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which bun` from the project root.
+
+Check that your editor runs Bun for tests. An npm script can still launch Node through a shebang.
+
 ## Choosing a version
 
 `bun@1` selects the newest 1.x release, `bun@1.3.14` selects that release, and

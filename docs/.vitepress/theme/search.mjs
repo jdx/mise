@@ -26,6 +26,13 @@ const STOP_WORDS = new Set(
 
 // Whole searches whose page is titled in other words.
 const SYNONYMS = new Map([
+  ["wrong version", "guided diagnosis"],
+  ["command not found", "guided diagnosis"],
+  ["new project", "learn mise"],
+  ["existing project", "join a project"],
+  ["migrate", "switch to mise"],
+  ["task graph", "mise.toml playground"],
+  ["precedence", "explore a project"],
   ["env var", "environment variables"],
   ["env vars", "environment variables"],
   [".env", "env file"],

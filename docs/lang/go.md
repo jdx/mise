@@ -19,6 +19,25 @@ mise exec -- go version
 Use `mise use -g go@1.27` for a personal default. [`mise upgrade go`](/cli/upgrade.html)
 updates within the configured request.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Go module with tests, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+go = "1.27"
+
+[tasks.test]
+run = "go test ./..."
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which go` from the project root.
+
+Compare `mise exec -- go env GOROOT GOTOOLCHAIN` with the module requirements. [Go can select a second toolchain](#go-toolchain-selection).
+
 ## Choosing a version
 
 | Request          | Selects                                |

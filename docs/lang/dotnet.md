@@ -35,6 +35,25 @@ To install .NET global tools such as `dotnet-ef`, use the
 [`dotnet:` backend](/dev-tools/backends/dotnet.html), for example
 `mise use dotnet:dotnet-ef`.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a directory with one .NET test project or solution, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+dotnet = "10"
+
+[tasks.test]
+run = "dotnet test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which dotnet` from the project root.
+
+If the SDK differs, run `mise exec -- dotnet --info` in the solution directory and check `global.json`.
+
 ## Choosing a version
 
 | Request                             | Installs                             |

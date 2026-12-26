@@ -51,6 +51,7 @@ mise which node --version
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#tools).
 - [Shims and executable lookup](/dev-tools/shims.html).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

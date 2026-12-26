@@ -1,4 +1,5 @@
 import type { EnhanceAppContext, Theme } from "vitepress";
+import { contextualSidebars } from "../navigation";
 import DefaultTheme from "vitepress/theme";
 import { enhanceAppWithTabs } from "vitepress-plugin-tabs/client";
 import { initBanner } from "./banner";
@@ -55,6 +56,17 @@ export default {
   enhanceApp({ app, router, siteData }) {
     enhanceAppWithTabs(app);
     rankSearchResults(siteData);
+    const { themeConfig } = siteData.value;
+    // The SSR renderer reuses site data across pages.
+    if (Array.isArray(themeConfig.sidebar)) {
+      siteData.value = {
+        ...siteData.value,
+        themeConfig: {
+          ...themeConfig,
+          sidebar: contextualSidebars(themeConfig.sidebar),
+        },
+      };
+    }
     app.component("MiseTomlEditor", MiseTomlEditor);
     initBanner();
 

@@ -346,6 +346,7 @@ export type EditorOptions = {
   /** The URL of the mise.toml reference page, for the link in each hover card. */
   reference?: string;
   onChange?: (doc: string) => void;
+  onInspect?: (detail: HTMLElement | null) => void;
 };
 
 /** An editor in `parent`. The schema is loaded first, so it may take a moment. */
@@ -366,6 +367,14 @@ export async function createEditor(
     syntaxHighlighting(highlight),
     theme,
     EditorView.lineWrapping,
+    EditorView.domEventHandlers({
+      click(event, view) {
+        const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+        const hover =
+          pos === null ? null : analysisOf(view.state.doc, resolved).hover(pos);
+        options.onInspect?.(hover?.info.known ? card(hover, reference) : null);
+      },
+    }),
     hoverTooltip(
       (view, pos) => {
         const hover = analysisOf(view.state.doc, resolved).hover(pos);
@@ -390,7 +399,10 @@ export async function createEditor(
         : [...completionKeymap, ...lintKeymap, indentWithTab]),
     ]),
     EditorView.updateListener.of((update) => {
-      if (update.docChanged) options.onChange?.(update.state.doc.toString());
+      if (update.docChanged) {
+        options.onInspect?.(null);
+        options.onChange?.(update.state.doc.toString());
+      }
     }),
   ];
   if (options.readonly)

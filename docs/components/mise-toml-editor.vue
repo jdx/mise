@@ -2,8 +2,13 @@
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
 // page, so until then, and without scripts, the config shows as plain text.
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
 
+const ProjectPreview = defineAsyncComponent(
+  () => import("./project-preview.vue"),
+);
+const detail = ref<HTMLElement | null>(null);
+const previewText = ref("");
 const props = defineProps<{
   /** The config to start with. */
   code?: string;
@@ -85,6 +90,7 @@ onMounted(async () => {
     doc = (shared && decode(shared)) ?? doc;
   }
   current = doc;
+  if (props.share) previewText.value = doc;
   try {
     await whenVisible();
     if (unmounted) return;
@@ -93,7 +99,11 @@ onMounted(async () => {
     const created = await createEditor(host.value!, {
       doc,
       readonly: props.readonly,
+      onInspect: (card) => {
+        if (detail.value) detail.value.replaceChildren(...(card ? [card] : []));
+      },
       onChange: (text) => {
+        if (props.share) previewText.value = text;
         current = text;
         copied.value = "";
       },
@@ -208,10 +218,12 @@ function reset() {
         <button v-if="!readonly" type="button" @click="reset">Reset</button>
       </span>
     </div>
+    <div ref="detail" class="mte-detail" aria-live="polite" />
     <p v-if="failed" class="mte-hint">
       The editor did not load; the config above is plain text.
     </p>
   </div>
+  <ProjectPreview v-if="share && ready" :text="previewText" />
 </template>
 
 <style>
@@ -401,6 +413,14 @@ function reset() {
   color: var(--vp-c-text-1);
 }
 
+.mte-detail:not(:empty) {
+  border-left: 3px solid var(--vp-c-brand-1);
+  background: var(--vp-c-bg-soft);
+  overflow-wrap: anywhere;
+}
+.mte-detail .mte-card {
+  max-width: none;
+}
 /* The hover card: its tooltip lives inside the editor, so these apply there. */
 .mte-card {
   max-width: min(32em, 80vw);

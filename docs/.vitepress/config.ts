@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import type MarkdownIt from "markdown-it";
 import { defineConfig } from "vitepress";
 import { sidebar } from "./sidebar";
+import { navigation } from "./navigation";
 import { pageRedirects, redirectStub, stubFile } from "./redirects.mjs";
 import { releaseNotesPlugin } from "@jdxcode/docs-releases/vitepress";
 import {
@@ -214,51 +215,7 @@ export default withMermaid(
       logo: { light: "/logo-light.svg", dark: "/logo-dark.svg" },
       outline: "deep",
       nav: [
-        {
-          text: "Dev tools",
-          link: "/dev-tools/",
-          activeMatch: "^/(dev-tools|lang|core-tools|registry)",
-        },
-        {
-          text: "Environments",
-          link: "/environments/",
-          activeMatch: "^/(environments|shell-aliases|hooks|direnv)",
-        },
-        { text: "Tasks", link: "/tasks/", activeMatch: "^/(tasks|daemons)" },
-        {
-          text: "Bootstrap",
-          link: "/bootstrap",
-          activeMatch: "^/(bootstrap|dotfiles)",
-        },
-        {
-          text: "Reference",
-          items: [
-            {
-              items: [
-                { text: "CLI commands", link: "/cli/" },
-                { text: "mise.toml", link: "/configuration" },
-                { text: "Settings", link: "/configuration/settings" },
-                {
-                  text: "MISE_* variables",
-                  link: "/configuration/environment-variables",
-                },
-                {
-                  text: "Task configuration",
-                  link: "/tasks/task-configuration",
-                },
-                { text: "Tool registry", link: "/registry" },
-              ],
-            },
-            {
-              items: [
-                { text: "Troubleshooting", link: "/troubleshooting" },
-                { text: "Error messages", link: "/errors" },
-                { text: "Glossary", link: "/glossary" },
-              ],
-            },
-          ],
-        },
-        { text: "mise-versions", link: "https://mise-versions.jdx.dev/" },
+        ...navigation(sidebar),
         {
           text: `v${latestVersion}`,
           // The releases page opens the release named in the hash.

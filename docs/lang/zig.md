@@ -19,6 +19,25 @@ mise exec -- zig version
 
 Use `mise use -g zig@0.17` for a personal default.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Zig project with a `test` step in `build.zig`, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+zig = "0.17"
+
+[tasks.test]
+run = "zig build test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which zig` from the project root.
+
+If the test step is missing, inspect `mise exec -- zig build --help`. Check that your language server supports the project compiler.
+
 ## Choosing a version
 
 | Request           | Selects                                         |

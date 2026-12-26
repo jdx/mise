@@ -185,6 +185,7 @@ The `--local` flag is deprecated in favor of `--no-global`. mise warns about it 
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#settings).
 - [Upgrading tools](/dev-tools/#upgrade-tools).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -23,6 +23,25 @@ a personal default. In an existing Bundler project, run
 `mise exec -- bundle exec`. See the [Ruby cookbook](/mise-cookbook/ruby.html)
 for a Rails project.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Bundler project with a Rake test target and installed gems, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+ruby = "4.0"
+
+[tasks.test]
+run = "bundle exec rake test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which ruby` from the project root.
+
+Compare `mise exec -- bundle exec ruby -v` with the Ruby constraint in the Gemfile. Use `mise exec -- bundle install` when the selected Ruby has no bundle yet.
+
 ## Choosing a version
 
 | Request            | Selects                  |

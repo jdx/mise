@@ -100,6 +100,7 @@ mise set --age-encrypt --prompt API_KEY
 
 ## Related documentation
 
+- [Command and mise.toml example](/reference/#env).
 - [Environment variables](/environments/).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

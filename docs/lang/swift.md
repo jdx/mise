@@ -19,6 +19,25 @@ mise exec -- swift --version
 Use `mise use -g swift@6` for a personal default. In an existing Swift package
 with a `Package.swift`, run `mise exec -- swift build` to build it.
 
+## Project checks in your editor and CI {#project-checks}
+
+For a Swift package with a test target, use this `mise.toml` at the project root.
+
+```toml
+[tools]
+swift = "6"
+
+[tasks.test]
+run = "swift test"
+```
+
+Run `mise run test` and check that the expected suite runs. In
+[CI](/continuous-integration.html), install the same tools and project
+dependencies before running that task. To check your [editor setup](/ide-integration.html),
+run `mise which swift` from the project root.
+
+Compare `mise exec -- swift --version` with the toolchain selected in [Xcode](/ide-integration.html#xcode).
+
 ## Choosing a version
 
 `swift@6` selects the newest 6.x release, `swift@6.4.0` selects that release,

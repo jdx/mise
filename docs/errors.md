@@ -5,6 +5,8 @@ outline: [2, 3]
 
 # Error messages
 
+No error message? [Diagnose a symptom](/diagnose.html).
+
 Look up a message that mise printed to see what causes it and how to fix it.
 Problems without a clear message, such as the wrong tool version running, are
 in [Troubleshooting](/troubleshooting.html).

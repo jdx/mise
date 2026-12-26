@@ -557,3 +557,53 @@
     transition: none !important;
   }
 }
+
+/* Keep the three starting points as ordinary links in the Markdown copy. */
+.learn-index .vp-doc h1 + p + ul {
+  display: grid;
+  gap: 12px;
+  list-style: none;
+  padding: 0;
+}
+.learn-index .vp-doc h1 + p + ul li {
+  position: relative;
+  padding: 16px 48px 16px 20px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  margin: 0;
+  background: var(--vp-c-bg-soft);
+}
+.learn-index .vp-doc h1 + p + ul li:is(:hover, :focus-within) {
+  border-color: var(--vp-c-brand-1);
+}
+.learn-index .vp-doc h1 + p + ul strong {
+  display: block;
+}
+.learn-index .vp-doc h1 + p + ul a::after {
+  content: "→";
+  position: absolute;
+  inset: 0;
+  text-align: right;
+  align-content: center;
+  padding-right: 18px;
+  font-size: 22px;
+}
+
+/* Use the same icon-only search as mobile until the full header fits. */
+@media (min-width: 768px) and (max-width: 1099px) {
+  .VPNavBar .VPNavBarSearch {
+    padding-left: 12px;
+  }
+  .VPNavBarSearch .DocSearch-Button {
+    justify-content: center;
+    width: 40px;
+    padding: 0;
+  }
+  .VPNavBarSearch .DocSearch-Button-Placeholder,
+  .VPNavBarSearch .DocSearch-Button-Keys {
+    display: none;
+  }
+  .VPNavBarMenu .VPNavBarMenuLink {
+    padding-inline: 6px;
+  }
+}

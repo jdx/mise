@@ -134,7 +134,7 @@ onUnmounted(() => clearTimeout(copyTimeout));
         whole machine: packages, dotfiles, and services.
       </p>
       <div class="hero-actions">
-        <a class="action-btn action-btn-brand" href="/getting-started.html">
+        <a class="action-btn action-btn-brand" href="/learn/">
           Get started <span aria-hidden="true">→</span>
         </a>
         <a class="action-btn action-btn-alt" :href="demoLink">Watch the demo</a>
