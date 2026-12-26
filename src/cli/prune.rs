@@ -108,6 +108,9 @@ impl Prune {
         // started in, including when it rebuilds shims afterwards; none of that is
         // a use of the project, so it must not replace the project's snapshots.
         let _suspended = crate::install_layout::snapshots::suspend();
+        let _preview = self
+            .is_dry_run()
+            .then(crate::config::tracked_needs::preview);
         let mut config = Config::get().await?;
         let tools_only = self.tools || self.system;
         if self.configs || !tools_only {

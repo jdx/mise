@@ -34,9 +34,10 @@ pub async fn rebuild_shims_and_runtime_symlinks(
         lockfile_update_mode,
     )
     .await?;
-    generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await?;
+    let generated =
+        generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await;
     crate::toolset::remember_needs_of_loaded_configs(config).await;
-    Ok(())
+    generated
 }
 
 /// The projects of a monorepo whose own lockfiles an install updates.
@@ -76,9 +77,9 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
         lockfile_update_mode,
     )
     .await?;
-    generate_lockfiles(config, new_versions, lockfile_update_mode, projects).await?;
+    let generated = generate_lockfiles(config, new_versions, lockfile_update_mode, projects).await;
     crate::toolset::remember_needs_of_loaded_configs(config).await;
-    Ok(())
+    generated
 }
 
 /// Run complete lockfile generation once the shim farm reflects the change.

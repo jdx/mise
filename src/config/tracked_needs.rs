@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::Result;
@@ -91,12 +92,38 @@ fn read(dir: &Path, config: &Path) -> Option<Record> {
         .ok()
 }
 
-fn write(dir: &Path, config: &Path, record: &Record) -> Result<()> {
+/// Replaces the record of `config` with what `change` makes of it. The record is read again
+/// under a lock, so that nothing another mise wrote meanwhile is lost.
+fn update(dir: &Path, config: &Path, change: impl Fn(&Record) -> Record) -> Result<()> {
+    let _lock = crate::lock_file::get(dir, false)?;
+    let old = read(dir, config);
+    let new = change(&old.clone().unwrap_or_default());
+    if old.as_ref() == Some(&new) {
+        return Ok(());
+    }
     file::create_dir_all(dir)?;
-    file::write_atomic_unsynced(
-        dir.join(hash_to_str(&config)),
-        serde_json::to_string(record)?,
-    )
+    file::write_atomic_unsynced(dir.join(hash_to_str(&config)), serde_json::to_string(&new)?)
+}
+
+static PREVIEWS: AtomicUsize = AtomicUsize::new(0);
+
+/// While held, scans of the tracked configs leave the records as they are, for a command
+/// that only shows what another one would do.
+pub struct Preview;
+
+pub fn preview() -> Preview {
+    PREVIEWS.fetch_add(1, Ordering::SeqCst);
+    Preview
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        PREVIEWS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn is_preview() -> bool {
+    PREVIEWS.load(Ordering::SeqCst) > 0
 }
 
 /// Notes that `config` was read and needs `needs`. Returns what it needed before and may
@@ -108,7 +135,13 @@ pub(crate) fn note_read(
     complete: bool,
     save: bool,
 ) -> BTreeSet<Key> {
-    note_read_in(&TRACKED_NEEDS, config, needs, complete, save)
+    note_read_in(
+        &TRACKED_NEEDS,
+        config,
+        needs,
+        complete,
+        save && !is_preview(),
+    )
 }
 
 fn note_read_in(
@@ -120,13 +153,11 @@ fn note_read_in(
 ) -> BTreeSet<Key> {
     let (now, max_age) = (now(), Tracker::max_age());
     let old = read(dir, config);
-    let new = old
-        .clone()
-        .unwrap_or_default()
-        .after_read(needs, complete, now, max_age);
+    let change = |old: &Record| old.after_read(needs.clone(), complete, now, max_age);
+    let new = change(&old.clone().unwrap_or_default());
     if save
         && old.as_ref() != Some(&new)
-        && let Err(err) = write(dir, config, &new)
+        && let Err(err) = update(dir, config, change)
     {
         // Only protects versions while the config cannot be read, so it is no reason to fail.
         debug!(
@@ -153,23 +184,26 @@ pub(crate) fn of_unread(config: &Path) -> Option<BTreeSet<Key>> {
 
 /// Drops `keys` from the record of `config`: the user replaced or removed them there.
 pub(crate) fn forget(config: &Path, keys: &BTreeSet<Key>) {
-    let Some(old) = read(&TRACKED_NEEDS, config) else {
+    if read(&TRACKED_NEEDS, config).is_none() {
         return;
+    }
+    let change = |old: &Record| {
+        let mut new = old.clone();
+        new.needs.retain(|key| !keys.contains(key));
+        new.earlier
+            .retain(|(tool, dir, _)| !keys.contains(&(tool.clone(), dir.clone())));
+        new
     };
-    let mut new = old.clone();
-    new.needs.retain(|key| !keys.contains(key));
-    new.earlier
-        .retain(|(tool, dir, _)| !keys.contains(&(tool.clone(), dir.clone())));
-    if new != old
-        && let Err(err) = write(&TRACKED_NEEDS, config, &new)
-    {
+    if let Err(err) = update(&TRACKED_NEEDS, config, change) {
         debug!("failed to update what {} needs: {err:#}", config.display());
     }
 }
 
 /// Removes the records of configs that are no longer tracked.
 pub(crate) fn clean() {
-    clean_in(&TRACKED_NEEDS, &TRACKED_CONFIGS);
+    if !is_preview() {
+        clean_in(&TRACKED_NEEDS, &TRACKED_CONFIGS);
+    }
 }
 
 fn clean_in(dir: &Path, tracked: &Path) {
@@ -252,6 +286,7 @@ mod tests {
         let long_ago = SystemTime::now() - Duration::from_secs(DAY);
         let set = fs::File::options().write(true).open(&record).unwrap();
         set.set_modified(long_ago).unwrap();
+        drop(set);
         let written = fs::metadata(&record).unwrap().modified().unwrap();
         note_read_in(&dir, &config, keys(&["a"]), true, true);
         assert_eq!(fs::metadata(&record).unwrap().modified().unwrap(), written);
@@ -260,6 +295,23 @@ mod tests {
         fs::write(&record, "{").unwrap();
         assert!(note_read_in(&dir, &config, keys(&["b"]), false, true).is_empty());
         assert_eq!(read(&dir, &config).unwrap().needs, keys(&["b"]));
+    }
+
+    #[test]
+    fn concurrent_incomplete_reads_lose_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("mise.toml");
+        let dir = tmp.path().join("needs");
+        let names = ["a", "b", "c", "d", "e", "f"];
+        std::thread::scope(|scope| {
+            for name in names {
+                scope.spawn(|| note_read_in(&dir, &config, keys(&[name]), false, true));
+            }
+        });
+        let record = read(&dir, &config).unwrap();
+        let mut known = record.earlier_keys(now(), MAX_AGE);
+        known.extend(record.needs);
+        assert_eq!(known, keys(&names));
     }
 
     #[test]

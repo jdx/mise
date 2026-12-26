@@ -54,7 +54,7 @@ pub mod schema;
 pub mod settings;
 mod tasks;
 mod tracked_configs;
-pub(crate) mod tracked_needs;
+pub mod tracked_needs;
 pub mod tracking;
 mod trust;
 mod warnings;

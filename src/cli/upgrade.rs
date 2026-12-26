@@ -2122,11 +2122,15 @@ impl Upgrade {
                 // a project's request matches among them is what it uses now. Other
                 // projects' problems are not this upgrade's, so they are counted and
                 // summarized in one line rather than warned about one by one.
-                let replaced = to_remove
-                    .iter()
-                    .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
-                    .collect::<Vec<_>>();
-                crate::toolset::forget_remembered_needs(&upgraded_config_paths, &[], &replaced);
+                for (o, old) in &to_remove {
+                    let upgraded = successful_versions
+                        .iter()
+                        .any(|v| v.ba() == o.tool_version.ba());
+                    if let Some(path) = o.source.path().filter(|_| upgraded) {
+                        let old = ToolVersion::new(o.tool_version.request.clone(), old.clone());
+                        crate::toolset::forget_remembered_needs(path, &[], &[old]);
+                    }
+                }
                 let (result, skipped) = crate::config::with_quiet_tracked_config_errors(async {
                     let mut needed = get_versions_needed_by_tracked_configs_excluding_locks(
                         config,

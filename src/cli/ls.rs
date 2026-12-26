@@ -423,6 +423,7 @@ impl Ls {
     /// install the user did not name. Agreeing with `prune` is the more useful of the two
     /// consistencies.
     async fn get_prunable_runtime_list(&self, config: &Arc<Config>) -> Result<Vec<RuntimeRow<'_>>> {
+        let _preview = crate::config::tracked_needs::preview();
         let installed_tool = self.installed_tool.clone().unwrap_or_default();
         Ok(crate::toolset::prunable_tools(
             config,

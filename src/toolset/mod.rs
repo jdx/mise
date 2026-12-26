@@ -1317,13 +1317,9 @@ pub(crate) async fn remember_needs_of_loaded_configs(config: &Arc<Config>) {
     .await;
 }
 
-/// Drops `versions` and every version of `tools` from what is remembered of the configs at
-/// `paths`, after the user replaced or removed them there.
-pub fn forget_remembered_needs<'a>(
-    paths: impl IntoIterator<Item = &'a PathBuf>,
-    tools: &[&BackendArg],
-    versions: &[ToolVersion],
-) {
+/// Drops `versions` and every version of `tools` from what is remembered of the config at
+/// `path`, after the user replaced or removed them there.
+pub fn forget_remembered_needs(path: &Path, tools: &[&BackendArg], versions: &[ToolVersion]) {
     let mut keys = NeededVersions::new();
     for ba in tools {
         keep_every_installation(ba, Path::new(""), &mut keys);
@@ -1332,9 +1328,7 @@ pub fn forget_remembered_needs<'a>(
         .into_keys()
         .chain(versions.iter().map(needed_key))
         .collect();
-    for path in paths {
-        tracked_needs::forget(path, &keys);
-    }
+    tracked_needs::forget(path, &keys);
 }
 
 /// Like [`get_versions_needed_by_tracked_configs_excluding_locks`], reporting

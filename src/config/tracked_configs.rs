@@ -908,7 +908,7 @@ pub enum ReadProblem {
 
 impl ReadProblem {
     fn of_failed_load(path: &Path) -> Self {
-        match std::fs::File::open(path) {
+        match file::open_regular_file(path) {
             Ok(_) => Self::Invalid,
             Err(_) => Self::Inaccessible,
         }

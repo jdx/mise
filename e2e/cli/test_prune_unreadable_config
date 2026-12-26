@@ -112,6 +112,34 @@ assert_succeed "mise -C proj upgrade --prune"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
 assert_directory_not_exists "$version"
 
+# Also when it is only removed from the config, or replaced where another config
+# of the project still needs it.
+setup 'tiny = "1.0.0"'
+printf '[brand_new]\nx = 1\n[tools]\ndummy = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C proj unuse --no-prune dummy"
+assert_succeed "mise -C other prune --yes"
+assert_directory_not_exists "$version"
+setup 'dummy = "1.0.0"'
+mkdir "$root/other/child"
+printf '[tools]\ndummy = "1"\n' >"$root/other/child/mise.toml"
+mise trust -q "$root/other/child/mise.toml"
+rm -rf "$root/proj"
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ntiny = "1"\n' >"$root/other/mise.toml"
+mise install -q tiny@1.0.0
+assert_succeed "mise -C other/child upgrade --prune"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+assert_directory_exists "$version"
+# The upgraded config is remembered with its new version.
+printf '[tools\n' >"$root/other/child/mise.toml"
+assert_succeed "mise -C '$HOME' prune --yes"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+
+# A tool that is not removed from the config keeps its protection.
+setup 'tiny = "1.0.0"'
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C proj unuse tiny dummy"
+assert_directory_exists "$version"
+
 # A deleted project protects nothing.
 setup 'tiny = "1.0.0"'
 damage "invalid"
@@ -132,6 +160,12 @@ setup 'tiny = "1.0.0"'
 assert_succeed "mise -C other prune --yes"
 sleep 1
 touch "$TMPDIR/before"
+# A preview writes none either, even when there is something new.
+printf '[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C other prune --dry-run"
+assert_succeed "mise -C other ls --prunable"
+assert_empty "find '$needs' -newer '$TMPDIR/before'"
+printf '[tools]\ndummy = "1.0.0"\n' >"$root/proj/mise.toml"
 assert_succeed "mise -C other prune --yes"
 assert_empty "find '$needs' -newer '$TMPDIR/before'"
 rm -rf "$needs"

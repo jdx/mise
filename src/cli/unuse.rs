@@ -5,7 +5,7 @@ use crate::cli::prune::prune_scoped;
 use crate::config::config_file::ConfigFile;
 use crate::config::{Config, config_file};
 use crate::file::display_path;
-use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, ToolVersion};
 use crate::{config, env, shims};
 use eyre::Result;
 use itertools::Itertools;
@@ -91,6 +91,16 @@ impl Unuse {
                 let removals = removed_here.iter().join(", ");
                 info!("removed: {removals} from {}", display_path(cf.get_path()));
             }
+            // Whether or not the versions are pruned now, this file no longer needs them.
+            for ta in &removed_here {
+                let opts = ResolveOptions {
+                    offline: true,
+                    ..Default::default()
+                };
+                let (tools, versions) = Self::installed_of(&config, ta, &opts).await?;
+                let tools = tools.iter().map(|ba| ba.as_ref()).collect::<Vec<_>>();
+                crate::toolset::forget_remembered_needs(cf.get_path(), &tools, &versions);
+            }
             for ta in removed_here {
                 if !removed
                     .iter()
@@ -112,14 +122,6 @@ impl Unuse {
             self.prune_scope(&config, requests).await?
         };
         if !prune_tools.is_empty() || !prune_versions.is_empty() {
-            let tools = prune_tools.iter().map(|ba| ba.as_ref()).collect::<Vec<_>>();
-            let edited = cfs
-                .iter()
-                .map(|cf| cf.get_path().to_path_buf())
-                .collect::<Vec<_>>();
-            if !removed.is_empty() {
-                crate::toolset::forget_remembered_needs(&edited, &tools, &prune_versions);
-            }
             prune_scoped(
                 &config,
                 prune_tools.iter().map(|ba| ba.as_ref()).collect(),
@@ -234,57 +236,70 @@ impl Unuse {
             {
                 continue;
             }
-            let (Some(version), Some(tvr)) = (&ta.version, &ta.tvr) else {
-                tools.push(ta.ba.clone());
-                continue;
-            };
-            // The config is already edited, so a backend that cannot be resolved
-            // (a removed plugin, say) leaves nothing to prune rather than failing.
-            let Ok(backend) = ta.ba.backend() else {
-                debug!("no backend for {}, nothing to prune", ta.ba);
-                continue;
-            };
-            let installed = backend.list_installed_versions();
-            // Same lookup as `mise uninstall`: an installed version of that exact
-            // name, else whatever the request resolves to. A ref installs into
-            // `ref-main` though it resolves as `ref:main`, so compare the
-            // directory name.
-            let name = if installed.contains(version) {
-                version.clone()
-            } else {
-                match tvr.resolve(config, &Default::default()).await {
-                    Ok(tv) if installed.contains(&tv.tv_pathname()) => tv.tv_pathname(),
-                    _ => {
-                        debug!("{backend} has no installed version matching {version}");
-                        continue;
-                    }
-                }
-            };
-            // Installations of one version that differ in install options share
-            // its name and each is needed or not on its own, so every one is a
-            // candidate; the version link only names one of them.
-            let mut dirs = crate::install_layout::resolver::installs_of(&ta.ba)
-                .into_iter()
-                .filter(|(n, _)| *n == name)
-                .map(|(_, dir)| dir)
-                .collect::<Vec<_>>();
-            dirs.extend(crate::install_layout::resolver::physical_dir(&ta.ba, &name));
-            dirs.sort();
-            dirs.dedup();
-            let tvr = ToolRequest::new(ta.ba.clone(), &name, ToolSource::Unknown)?;
-            let version = tvr.version();
-            let dirs = if dirs.is_empty() {
-                vec![None]
-            } else {
-                dirs.into_iter().map(Some).collect()
-            };
-            for dir in dirs {
-                let mut tv = ToolVersion::new(tvr.clone(), version.clone());
-                tv.install_path = dir;
-                versions.push(tv);
-            }
+            let (more_tools, more_versions) =
+                Self::installed_of(config, ta, &Default::default()).await?;
+            tools.extend(more_tools);
+            versions.extend(more_versions);
         }
         Ok((tools, versions))
+    }
+
+    /// The tool when `ta` names no version, or else the installed versions it stands for.
+    async fn installed_of(
+        config: &Arc<Config>,
+        ta: &ToolArg,
+        opts: &ResolveOptions,
+    ) -> Result<(Vec<Arc<BackendArg>>, Vec<ToolVersion>)> {
+        let mut versions = vec![];
+        let (Some(version), Some(tvr)) = (&ta.version, &ta.tvr) else {
+            return Ok((vec![ta.ba.clone()], versions));
+        };
+        // The config is already edited, so a backend that cannot be resolved
+        // (a removed plugin, say) leaves nothing to prune rather than failing.
+        let Ok(backend) = ta.ba.backend() else {
+            debug!("no backend for {}, nothing to prune", ta.ba);
+            return Ok((vec![], versions));
+        };
+        let installed = backend.list_installed_versions();
+        // Same lookup as `mise uninstall`: an installed version of that exact
+        // name, else whatever the request resolves to. A ref installs into
+        // `ref-main` though it resolves as `ref:main`, so compare the
+        // directory name.
+        let name = if installed.contains(version) {
+            version.clone()
+        } else {
+            match tvr.resolve(config, opts).await {
+                Ok(tv) if installed.contains(&tv.tv_pathname()) => tv.tv_pathname(),
+                _ => {
+                    debug!("{backend} has no installed version matching {version}");
+                    return Ok((vec![], versions));
+                }
+            }
+        };
+        // Installations of one version that differ in install options share
+        // its name and each is needed or not on its own, so every one is a
+        // candidate; the version link only names one of them.
+        let mut dirs = crate::install_layout::resolver::installs_of(&ta.ba)
+            .into_iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, dir)| dir)
+            .collect::<Vec<_>>();
+        dirs.extend(crate::install_layout::resolver::physical_dir(&ta.ba, &name));
+        dirs.sort();
+        dirs.dedup();
+        let tvr = ToolRequest::new(ta.ba.clone(), &name, ToolSource::Unknown)?;
+        let version = tvr.version();
+        let dirs = if dirs.is_empty() {
+            vec![None]
+        } else {
+            dirs.into_iter().map(Some).collect()
+        };
+        for dir in dirs {
+            let mut tv = ToolVersion::new(tvr.clone(), version.clone());
+            tv.install_path = dir;
+            versions.push(tv);
+        }
+        Ok((vec![], versions))
     }
 
     async fn get_config_files(&self, config: &Config) -> Result<Vec<Arc<dyn ConfigFile>>> {
