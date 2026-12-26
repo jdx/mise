@@ -214,7 +214,7 @@ fn replaced_through_elevation(tv: &ToolVersion) -> bool {
 /// [`Backend::install_version_`], from validating the request to recording the install.
 pub(super) async fn install_version<B: Backend + ?Sized>(
     backend: &B,
-    ctx: InstallContext,
+    mut ctx: InstallContext,
     tv: ToolVersion,
 ) -> eyre::Result<ToolVersion> {
     // Before anything is keyed by the version: it names the install directory, which plugin
@@ -526,6 +526,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             tv.install_satisfied = Some(true);
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
+            ctx.prepare_install_dependencies(&tv.request).await?;
             backend.run_postinstall_hook(&ctx, &tv, script).await?;
             // A command the hook added joins the links mise generated earlier.
             if install_tree::generated_bins_marked(&tv.install_path()) {
@@ -551,7 +552,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // succeeded. Validate configured dependencies before replacing the target or
     // creating any of its install directories, then reuse the stored context in
     // backend and tool-level hooks.
-    ctx.dependency_context(&tv.request).await?;
+    ctx.prepare_install_dependencies(&tv.request).await?;
 
     // From here the install writes into its directory: repairing it in place
     // or installing it afresh.
