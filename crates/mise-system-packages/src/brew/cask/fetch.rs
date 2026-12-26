@@ -271,9 +271,12 @@ fn git_only_path(cask: &Cask) -> Option<&Path> {
 pub(super) fn fetch_git_clone_and_stage(
     cask: &Cask,
     pr: Option<&dyn SingleReport>,
-) -> Result<Stage> {
-    let stage = Stage::git(cask, "cask-git-stage")?;
-    let workspace = Stage::git(cask, "cask-git-clone")?;
+) -> Result<tempfile::TempDir> {
+    // Each install owns its checkout and stage. Download scratch survives
+    // cache pruning and a later invocation sweeps interrupted installs.
+    let scratch = mise_util::http::invocation_scratch()?;
+    let stage = tempfile::tempdir_in(&scratch)?;
+    let workspace = tempfile::tempdir_in(&scratch)?;
     let clone_dir = workspace.path().join("checkout");
     clone_cask(cask, &clone_dir, pr)?;
     let source = match git_only_path(cask) {

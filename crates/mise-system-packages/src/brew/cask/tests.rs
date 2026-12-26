@@ -10338,6 +10338,17 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     assert!(!root_stage.path().join(".git").exists());
     assert!(stage.join("font.ttf").is_file());
 
+    // Pinned casks use the original full-clone path and still stage only
+    // the requested directory.
+    let mut pinned = cask.clone();
+    pinned.url_specs.branch = Some(Git::new(&repo).current_sha()?);
+    let pinned_stage = fetch_git_clone_and_stage(&pinned, None)?;
+    assert_eq!(
+        std::fs::read_to_string(pinned_stage.path().join("font.ttf"))?,
+        "initial content"
+    );
+    assert!(!pinned_stage.path().join("unrelated.ttf").exists());
+
     // A server can advertise filtering but reject the requested filter.
     run(&[
         "-C",

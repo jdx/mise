@@ -133,20 +133,32 @@ impl Git {
     /// pulled all reachable objects, so a fetch with a `<sha>:<sha>` refspec
     /// would be redundant (and on servers without
     /// `uploadpack.allowReachableSHA1InWant`, would fail).
-    fn checkout(&self, gitref: &str) -> Result<()> {
+    fn checkout(&self, gitref: &str, disable_hooks: bool) -> Result<()> {
         validate_revision("revision", gitref)?;
         let target = checkout_target(gitref);
-        let cmd = git_cmd!(
-            &self.dir,
-            NO_REPLACE_OBJECTS,
-            "-c",
-            "advice.detachedHead=false",
-            "-c",
-            "advice.objectNameWarning=false",
-            "checkout",
-            "--force",
-            &target,
-        );
+        let cmd = if disable_hooks {
+            git_cmd!(
+                &self.dir,
+                NO_REPLACE_OBJECTS,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "--force",
+                &target
+            )
+        } else {
+            git_cmd!(
+                &self.dir,
+                NO_REPLACE_OBJECTS,
+                "-c",
+                "advice.detachedHead=false",
+                "-c",
+                "advice.objectNameWarning=false",
+                "checkout",
+                "--force",
+                &target,
+            )
+        };
         let res = cmd
             .stderr_to_stdout()
             .stdout_capture()
@@ -272,7 +284,7 @@ impl Git {
             debug!("cloning {} to {} with gix", url, self.dir.display());
             self.clone_with_gix(url, named_branch)?;
             if let Some(revision) = revision {
-                self.checkout(revision)?;
+                self.checkout(revision, options.disable_hooks)?;
             }
             return Ok(());
         }
@@ -356,7 +368,7 @@ impl Git {
             .run()?;
         }
         if let Some(revision) = revision {
-            self.checkout(revision)?;
+            self.checkout(revision, options.disable_hooks)?;
         }
         Ok(())
     }
