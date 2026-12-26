@@ -100,6 +100,9 @@ pub(crate) struct EditTomlTable {
     /// an existing target keeps the mode it has
     #[serde(default)]
     pub permissions: Option<String>,
+    /// `mise bootstrap` applies this edit after it installs `[tools]`
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 pub use mise_config::dotfiles::MergeSetting;
@@ -220,6 +223,11 @@ pub struct EditRequest {
     /// the `[dotfile_groups]` table that declared this edit; it applies only
     /// while that group is selected
     pub group: Option<String>,
+    /// `mise bootstrap` applies the edit after it installs `[tools]`
+    pub requires_tools: bool,
+    /// what the edit's group depends on. Edits come after all whole files, so
+    /// it matters only when one of those waits for `[tools]`
+    pub depends: Vec<String>,
 }
 
 impl EditRequest {
@@ -278,8 +286,11 @@ pub fn edits_from_config(config: &Config) -> Result<Vec<EditRequest>> {
             })
         {
             let key = format!("{}\u{0}{}", request.path.display(), request.id);
-            if let Some(existing) = composed.get(&key) {
+            if let Some(existing) = composed.get_mut(&key) {
                 if edit_requests_match(config, existing, &request) {
+                    // either declaration can say that the edit needs the tools
+                    existing.requires_tools |= request.requires_tools;
+                    existing.depends.extend(request.depends);
                     continue;
                 }
                 bail!(
@@ -320,7 +331,7 @@ fn edit_requests_match(config: &Config, first: &EditRequest, second: &EditReques
 pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditRequest> {
     let mut merged: IndexMap<String, EditRequest> = IndexMap::new();
     // sources that did not render, until a more local layer replaces the edit
-    let mut unrendered: IndexMap<String, String> = IndexMap::new();
+    let mut unrendered: IndexMap<String, (String, eyre::Report)> = IndexMap::new();
     let edit_key = |path: &Path, id: &str| format!("{}\u{0}{}", path.display(), id);
     // config_files is ordered local -> global; reverse for global -> local
     for (cf_path, cf) in config_files.iter().rev() {
@@ -352,10 +363,12 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
                         warn!("{message}, ignoring entry");
                         match split_edit_key(&path_and_id) {
                             Some((path_raw, id)) => {
-                                unrendered
-                                    .insert(edit_key(&file::replace_path(&path_raw), &id), message);
+                                unrendered.insert(
+                                    edit_key(&file::replace_path(&path_raw), &id),
+                                    (message, err),
+                                );
                             }
-                            None => crate::files::record_template_error(None, message),
+                            None => crate::files::record_template_error(None, message, &err),
                         }
                         continue;
                     }
@@ -376,8 +389,8 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
             }
         }
     }
-    for message in unrendered.into_values() {
-        crate::files::record_template_error(None, message);
+    for (message, err) in unrendered.into_values() {
+        crate::files::record_template_error(None, message, &err);
     }
     merged.into_values().collect()
 }
@@ -497,6 +510,8 @@ fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTom
                 // a whole-file entry; anything else is an edit mise cannot read
                 let is_whole_file_table = table.is_empty()
                     || table.contains_key("source")
+                    // an edit takes this one too
+                    || table.contains_key("requires_tools")
                     || WHOLE_FILE_KEYS.iter().any(|key| table.contains_key(*key));
                 if is_whole_file_table {
                     return None;
@@ -563,6 +578,7 @@ fn resolve_entry(
             format: None,
             prune: None,
             permissions: None,
+            requires_tools: false,
         },
         EditTomlEntry::Table(table) => table,
     };
@@ -585,6 +601,8 @@ fn resolve_entry(
             config_path: config_path.to_path_buf(),
             origin,
             group: None,
+            requires_tools: entry.requires_tools,
+            depends: vec![],
         });
     }
     if entry.format.is_some() {
@@ -678,6 +696,8 @@ fn resolve_entry(
         config_path: config_path.to_path_buf(),
         origin,
         group: None,
+        requires_tools: entry.requires_tools,
+        depends: vec![],
     })
 }
 
@@ -1692,7 +1712,7 @@ fn block_state(req: &EditRequest, desired: Option<&str>) -> Result<FileState> {
 /// not guessed at: whether the directory ignores case can't be learned without
 /// writing to it. Once the first of two such entries has created the file, the
 /// pair is compared by identity and a conflict between them is refused.
-fn same_target(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_target(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -1723,7 +1743,7 @@ fn same_identity(a: &Path, b: &Path) -> Option<bool> {
 
 /// The nearest existing ancestor of `path` (or `path` itself) and the
 /// components below it.
-fn split_existing(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+pub(crate) fn split_existing(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
     let mut existing = path;
     let mut tail = vec![];
     while !existing.exists() {
@@ -2986,6 +3006,8 @@ mod tests {
                 source: None,
             },
             group: None,
+            requires_tools: false,
+            depends: vec![],
         };
 
         // a writable file is recorded and edited
@@ -3039,6 +3061,8 @@ mod tests {
                 source: Some(source.clone()),
             },
             group: None,
+            requires_tools: false,
+            depends: vec![],
         };
         let mut written = vec![];
         let err = apply_one(&req, Some("[app]\nk = 1\n"), None, None, &mut written).unwrap_err();
@@ -3441,9 +3465,13 @@ mod tests {
     }
 
     #[test]
-    fn an_enabled_only_table_is_a_whole_file_entry() {
-        let value: toml::Value = toml::from_str("enabled = false").unwrap();
-        assert!(edit_entry_from_toml("~/.config/foo", value).is_none());
+    fn a_table_with_one_whole_file_key_is_a_whole_file_entry() {
+        for key in ["enabled = false", "requires_tools = true"] {
+            let value: toml::Value = toml::from_str(key).unwrap();
+            assert!(edit_entry_from_toml("~/.config/foo", value).is_none());
+        }
+        let value: toml::Value = toml::from_str("line = \"text\"\nrequires_tools = true").unwrap();
+        assert!(edit_entry_from_toml("~/a/config/id", value).is_some());
     }
 
     #[cfg(unix)]

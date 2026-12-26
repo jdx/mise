@@ -71,6 +71,9 @@ struct GroupToml {
     /// groups and whole-file entries written before this group is read
     #[serde(default)]
     depends: Vec<String>,
+    /// `mise bootstrap` applies the group and its entries after it installs `[tools]`
+    #[serde(default)]
+    requires_tools: bool,
     /// whole-file entries keyed by target, cut out of the tree's walk
     #[serde(default)]
     entries: IndexMap<String, toml::Value>,
@@ -315,6 +318,7 @@ fn expand_group(
                         "[dotfile_groups.{name}] in {}: {err}",
                         origin.config.display_user()
                     ),
+                    err,
                 );
             }
         })?,
@@ -346,12 +350,14 @@ fn expand_group(
     for (key, value) in group.entries {
         files::warn_unknown_entry_keys(&format!("[dotfile_groups.{name}.entries]"), &key, &value);
         let value = render_declared_source(value, origin, vars).map_err(|err| {
+            let err = &err;
             files::record_template_error(
                 Some(name),
                 format!(
                     "[dotfile_groups.{name}.entries].\"{key}\" in {}: {err}",
                     origin.config.display_user()
                 ),
+                err,
             );
             eyre::eyre!("entries.{key:?}: {err}")
         })?;
@@ -432,6 +438,10 @@ fn expand_group(
                 }
             }
             table.insert("depends".into(), toml::Value::Array(depends));
+        }
+        // and it needs the tools for each of them
+        if group.requires_tools {
+            table.insert("requires_tools".into(), toml::Value::Boolean(true));
         }
         files::merge_group_toml_entry(
             entry.key,
@@ -562,6 +572,7 @@ fn expand_group(
             main_checkout: None,
             group: Some(name.to_string()),
             depends: (!group.depends.is_empty()).then(|| group.depends.clone()),
+            requires_tools: group.requires_tools.then_some(true),
         })),
         base,
         origin,
@@ -570,7 +581,14 @@ fn expand_group(
     merged.extend(entry_requests);
     Ok((
         merged.into_values().collect(),
-        edits.into_iter().map(|edit| edit.request).collect(),
+        edits
+            .into_iter()
+            .map(|edit| EditRequest {
+                requires_tools: edit.request.requires_tools || group.requires_tools,
+                depends: group.depends.clone(),
+                ..edit.request
+            })
+            .collect(),
     ))
 }
 
