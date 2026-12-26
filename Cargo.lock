@@ -8625,9 +8625,9 @@ dependencies = [
 
 [[package]]
 name = "packslip"
-version = "1.12.2"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1b5660efbbf9a074adde0818cf3894261fd741ba1865f60fb7f0c31b31650c5"
+checksum = "2339b865ae829716e687be2bb7d8bc2bbb9f426db055962f6954f9af7b611c5a"
 dependencies = [
  "base64 0.23.1",
  "blake2",

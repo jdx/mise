@@ -14,6 +14,7 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
+use packslip::{ResourceFile, ResourceFiles};
 use reqwest::header::HeaderMap;
 
 use crate::backend::packslip::{
@@ -361,17 +362,67 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
 /// Fetch the files the statement sources from separate release assets and
 /// from the source repository, so they are on disk before a shell asks for
 /// one. An asset must match the digest the statement signed; a repository
-/// file is pinned by the commit it is fetched at. Skills are directories
-/// and are not fetched here.
+/// file is pinned by the commit it is fetched at, and a skill's files are held
+/// to their signed digests too where the statement lists them. `signed` is the
+/// payload `statement` was read from, when it is at hand: `Statement` itself
+/// leaves those digests out.
 pub(crate) async fn fetch_files(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: Option<&[u8]>,
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
-    let fetched = fetch_files_inner(tv, statement, artifact, pr, false).await?;
-    note_unavailable_skills(&tv.install_path(), &fetched.unavailable_skills)?;
+    let fetched = fetch_files_inner(tv, statement, signed, artifact, pr, false).await?;
+    let install_path = tv.install_path();
+    note_unavailable_skills(&install_path, &fetched.unavailable_skills)?;
+    // Kept until no skill is left to fetch, whatever a retry came to: one
+    // without it would take the listed files unchecked.
+    let kept = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
+    match signed {
+        Some(signed) if fetched.lists_still_needed => {
+            // Replaced whole, and only when it changes: it is the one copy, and
+            // a retry that stops halfway must not leave a part of it.
+            if (Settings::get().skills.fetch || kept.exists())
+                && std::fs::read(&kept).ok().as_deref() != Some(signed)
+            {
+                file::create_dir_all(install_path.join(RESOURCES_DIR))?;
+                file::write_atomic(&kept, signed)?;
+            }
+        }
+        _ if kept.exists() => file::remove_file(kept)?,
+        _ => {}
+    }
     mark_fallback(&tv.install_path(), fetched.from_first_sources)
+}
+
+/// The payload of a packslip that lists a skill's files, kept in
+/// [`RESOURCES_DIR`] while any skill is still to be fetched, as after an
+/// outage: the install's own statement does not hold the digests a retry must
+/// check against.
+const SIGNED_PAYLOAD_FILE: &str = "signed-statement.json";
+
+/// The repository files an install leaves out because the packslip lists the
+/// files of the skill they are in, kept in [`RESOURCES_DIR`]: without it, one
+/// of them looks the same as a file that could not be fetched. `mise lock` and
+/// an install write the same list, so it is part of the tree they record.
+const LEFT_OUT_FILE: &str = "left-out.json";
+
+fn left_out_files(install_path: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read(install_path.join(RESOURCES_DIR).join(LEFT_OUT_FILE))
+        .ok()
+        .and_then(|list| serde_json::from_slice(&list).ok())
+        .unwrap_or_default()
+}
+
+/// The payload an install with a missing skill kept, for [`fetch_files`].
+pub(crate) fn kept_payload(install_path: &Path) -> Result<Option<Vec<u8>>> {
+    let path = install_path.join(RESOURCES_DIR).join(SIGNED_PAYLOAD_FILE);
+    match std::fs::read(&path) {
+        Ok(payload) => Ok(Some(payload)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).wrap_err_with(|| format!("reading {}", path.display())),
+    }
 }
 
 /// For `install_tree_complete`: an install with a fallback skill is not a
@@ -400,10 +451,11 @@ pub(crate) const FALLBACK_FILE: &str = ".mise-packslip-fallback";
 pub(crate) async fn fetch_files_complete(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: &[u8],
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<bool> {
-    let fetched = fetch_files_inner(tv, statement, artifact, pr, true).await?;
+    let fetched = fetch_files_inner(tv, statement, Some(signed), artifact, pr, true).await?;
     Ok(fetched.from_first_sources && fetched_resources_present(tv, statement, artifact))
 }
 
@@ -414,6 +466,9 @@ struct Fetched {
     /// Skills still missing only because their sources could not be reached:
     /// each source that was tried failed that way, so a later try can succeed.
     unavailable_skills: std::collections::BTreeSet<String>,
+    /// The packslip lists the files of a skill, and a later install would fetch
+    /// something again: a skill is missing, or is there only from a fallback.
+    lists_still_needed: bool,
 }
 
 /// One try at a skill's source.
@@ -427,10 +482,15 @@ struct SkillAttempt {
 async fn fetch_files_inner(
     tv: &ToolVersion,
     statement: &Statement,
+    signed: Option<&[u8]>,
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
     for_lock: bool,
 ) -> Result<Fetched> {
+    let signed_files = match signed {
+        Some(signed) => ResourceFiles::read(signed)?,
+        None => ResourceFiles::default(),
+    };
     let base = tv.install_path().join(RESOURCES_DIR);
     let fetch_skills = Settings::get().skills.fetch;
     let mut resources = selected_resources(statement, artifact);
@@ -454,6 +514,15 @@ async fn fetch_files_inner(
             first_of.entry(name).or_insert(index);
         }
     }
+    let listed_skills: Vec<(&str, &[ResourceFile])> = resources
+        .iter()
+        .filter_map(|r| Some((repo_path(r)?, signed_files.of(statement, r)?)))
+        .collect();
+    // A retry without the payload still leaves out what the install did.
+    let mut left_out = match signed {
+        Some(_) => std::collections::BTreeSet::new(),
+        None => left_out_files(&tv.install_path()),
+    };
     let mut from_first_sources = true;
     let mut attempted: Option<SkillAttempt> = None;
     let mut failed: Vec<SkillAttempt> = vec![];
@@ -582,9 +651,15 @@ async fn fetch_files_inner(
                 };
                 let dest = base.join("repo").join(rel);
                 // A finished skill holds SKILL.md; a bare directory may be
-                // no more than a parent that fetching a file created.
+                // no more than a parent that fetching a file created. One whose
+                // files the packslip lists is held to them here too, since a
+                // resource of its own can be a file in this directory.
+                let listed = signed_files.of(statement, resource);
                 if dest.join("SKILL.md").is_file() {
-                    continue;
+                    if listed.is_none_or(|files| check_skill_files(&dest, files).is_ok()) {
+                        continue;
+                    }
+                    file::remove_all(&dest)?;
                 }
                 let Some(repo) = github_repo(statement) else {
                     warn!(
@@ -599,12 +674,34 @@ async fn fetch_files_inner(
                     Ok(staging) => {
                         let built =
                             fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
-                                .await;
+                                .await
+                                .and_then(|()| match listed {
+                                    Some(files) => check_skill_files(&staging, files),
+                                    None => Ok(()),
+                                })
+                                // This replaces the skills inside it too.
+                                .and_then(|()| {
+                                    listed_skills.iter().try_for_each(|(dir, files)| {
+                                        match within_dir(dir, rel) {
+                                            Some(inner) if staging.join(inner).is_dir() => {
+                                                check_skill_files(&staging.join(inner), files)
+                                            }
+                                            _ => Ok(()),
+                                        }
+                                    })
+                                });
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
                 };
                 if let Err(err) = fetched {
+                    // As for an asset: files that arrive with the wrong digest
+                    // are not a failed fetch.
+                    if err.is::<WrongSkillFile>() {
+                        return Err(err.wrap_err(format!(
+                            "skill {rel} from the source repository does not match the packslip"
+                        )));
+                    }
                     if let Some(attempt) = &mut attempted {
                         attempt.unavailable = crate::http::is_unavailable(&err);
                     }
@@ -676,7 +773,11 @@ async fn fetch_files_inner(
                     continue;
                 };
                 let dest = base.join("repo").join(rel);
-                if dest.exists() {
+                let in_skill = in_listed_skill(rel, &listed_skills);
+                // A directory is not the file, but is nothing to fetch over. In
+                // a listed skill it is still recorded below.
+                if dest.is_file() || left_out.contains(rel) || (dest.exists() && in_skill.is_none())
+                {
                     continue;
                 }
                 let Some((url, headers)) = repo_file_request(statement, rel)? else {
@@ -685,6 +786,25 @@ async fn fetch_files_inner(
                         tv.style()
                     );
                     continue;
+                };
+                // Agents read a skill's directory, so nothing goes into one that
+                // its signed list does not name. SKILL.md comes only with the
+                // whole skill, since it marks the skill as finished.
+                let expected = match in_skill {
+                    Some((_, None)) => {
+                        warn!(
+                            "{}: {rel} is in a skill's directory, but the packslip does not list it there",
+                            tv.style()
+                        );
+                        left_out.insert(rel.to_string());
+                        continue;
+                    }
+                    Some(("SKILL.md", _)) => {
+                        left_out.insert(rel.to_string());
+                        continue;
+                    }
+                    Some((_, file)) => file,
+                    None => None,
                 };
                 pr.set_message(format!("fetch {rel}"));
                 file::create_dir_all(dest.parent().unwrap_or(&base))?;
@@ -696,6 +816,11 @@ async fn fetch_files_inner(
                         "{}: could not fetch {rel} from the source repository: {err}",
                         tv.style()
                     );
+                } else if let Some(expected) = expected
+                    && let Err(err) = check_skill_file(&dest, expected)
+                {
+                    let _ = file::remove_all(&dest);
+                    return Err(err);
                 }
             }
             _ => {}
@@ -711,9 +836,42 @@ async fn fetch_files_inner(
             &mut failed,
         );
     }
+    let install_path = tv.install_path();
+    // A file that arrived with its skill is not left out, whichever of the two
+    // came first and whether it took a retry. The record then only depends on
+    // the release, which a locked digest of the tree needs.
+    left_out.retain(|rel| !base.join("repo").join(rel).is_file());
+    let left_out_file = base.join(LEFT_OUT_FILE);
+    if left_out.is_empty() {
+        file::remove_file_if_exists(&left_out_file)?;
+    } else {
+        file::create_dir_all(&base)?;
+        file::write(&left_out_file, serde_json::to_string(&left_out)?)?;
+    }
+    let listed_skill_missing = resources.iter().enumerate().any(|(index, listed)| {
+        signed_files.of(statement, listed).is_some()
+            && !resources[..=index].iter().any(|r| {
+                r.kind == "skill"
+                    && skill_name(r) == skill_name(listed)
+                    && resource_dir(&install_path, r).is_some()
+            })
+    });
+    // A retry for any skill goes through every resource again, so a missing
+    // skill without a list needs the lists of the others too.
+    let skill_missing = || {
+        !required_missing_skills(
+            statement,
+            &install_path,
+            &tv.ba().to_string(),
+            &tv.version,
+            artifact,
+        )
+        .is_empty()
+    };
     Ok(Fetched {
         from_first_sources,
-        unavailable_skills: unavailable_skills(&resources, &failed, run_exec, &tv.install_path()),
+        unavailable_skills: unavailable_skills(&resources, &failed, run_exec, &install_path),
+        lists_still_needed: listed_skill_missing || (!listed_skills.is_empty() && skill_missing()),
     })
 }
 
@@ -802,14 +960,18 @@ pub(crate) fn has_exec_generated_skill(
 /// Whether everything [`fetch_files`] fetches, and every declared skill, is
 /// in the install now. The final state, not what each fetch reported: an
 /// asset archive that unpacked without `SKILL.md` has no skill, and a later
-/// source may still have supplied one.
+/// source may still have supplied one. A file in [`LEFT_OUT_FILE`] was not
+/// fetched on purpose, so it is not missing.
 pub(crate) fn fetched_resources_present(
     tv: &ToolVersion,
     statement: &Statement,
     artifact: Option<&Artifact>,
 ) -> bool {
     let install_path = tv.install_path();
-    let files = selected_resources(statement, artifact)
+    let resources = selected_resources(statement, artifact);
+    let left_out = left_out_files(&install_path);
+    let was_left_out = |r: &Resource| repo_path(r).is_some_and(|rel| left_out.contains(rel));
+    let files = resources
         .into_iter()
         .filter(|r| r.kind != "skill")
         .filter(|r| {
@@ -818,7 +980,7 @@ pub(crate) fn fetched_resources_present(
                 Some(ResourceSource::Asset | ResourceSource::Repo)
             )
         })
-        .all(|r| resource_path(&install_path, r).is_some());
+        .all(|r| resource_path(&install_path, r).is_some() || was_left_out(r));
     files
         && required_missing_skills(
             statement,
@@ -965,6 +1127,78 @@ pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Resul
             dir.display()
         )
     })
+}
+
+/// A file of a skill directory is not the one the packslip signed.
+#[derive(Debug, thiserror::Error)]
+#[error("{path}: sha256 is {actual}, the packslip says {expected}")]
+struct WrongSkillFile {
+    path: String,
+    actual: String,
+    expected: String,
+}
+
+/// Hold a fetched skill directory to the files the packslip lists for it:
+/// each must be there with its digest, and anything else is removed.
+fn check_skill_files(dir: &Path, files: &[ResourceFile]) -> Result<()> {
+    let mut expected = std::collections::BTreeSet::new();
+    for listed in files {
+        let path = dir.join(&listed.path);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            bail!("the packslip lists {}, which was not found", listed.path);
+        }
+        check_skill_file(&path, listed)?;
+        expected.insert(path);
+    }
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() && !expected.contains(entry.path()) {
+            debug!("{} is not in the packslip", entry.path().display());
+            file::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn check_skill_file(path: &Path, listed: &ResourceFile) -> Result<()> {
+    let (actual, _) = packslip::digest_file(path)?;
+    if actual != listed.digest.sha256 {
+        return Err(WrongSkillFile {
+            path: listed.path.clone(),
+            actual,
+            expected: listed.digest.sha256.clone(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The path of `rel` within the directory `dir`, both repository paths. Names
+/// that differ only in case count as the same directory, as they are one on
+/// macOS and Windows; an install of a release holds the same files everywhere.
+fn within_dir<'a>(rel: &'a str, dir: &str) -> Option<&'a str> {
+    dir.split('/').try_fold(rel, |rest, name| {
+        let (first, rest) = rest.split_once('/')?;
+        (first.to_lowercase() == name.to_lowercase()).then_some(rest)
+    })
+}
+
+/// For a repository path inside the directory of a skill that lists its files:
+/// the path within that directory, and its entry in the list, if it has one. A
+/// skill inside another's directory decides about its own files. A path that
+/// spells the directory in another case is not in the list.
+fn in_listed_skill<'a, 'b>(
+    rel: &'a str,
+    skills: &[(&str, &'b [ResourceFile])],
+) -> Option<(&'a str, Option<&'b ResourceFile>)> {
+    let (within, dir, files) = skills
+        .iter()
+        .filter_map(|(dir, files)| Some((within_dir(rel, dir)?, dir, files)))
+        .min_by_key(|(within, dir, _)| (within.len(), !rel.starts_with(**dir)))?;
+    let listed = files
+        .iter()
+        .find(|file| file.path == within && rel.starts_with(*dir));
+    Some((within, listed))
 }
 
 /// A repository at a commit, and the REST API that serves it.
@@ -2857,6 +3091,388 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repository_skill_is_held_to_its_signed_files() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(0);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        for (path, body) in [
+            (
+                "/repos/o/r/contents/skills/s?ref=abc",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"unlisted.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/s/SKILL.md?ref=abc", "skill"),
+            ("/repos/o/r/contents/skills/s/unlisted.md?ref=abc", "x"),
+            (
+                "/repos/o/r/contents/skills/s/refs?ref=abc",
+                r#"[{"name":"notes.md","type":"file"}]"#,
+            ),
+            (
+                "/repos/o/r/contents/skills/s/refs/notes.md?ref=abc",
+                "notes",
+            ),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+        }
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/o/r"),
+        );
+        let mut statement = statement_with(r#"[{"kind":"skill","name":"s","repo":"skills/s"}]"#);
+        statement.predicate.source = Some(packslip::Source {
+            repo: "https://github.com/o/r".into(),
+            commit: Some("abc".into()),
+            tag: None,
+        });
+        // The payload as signed, with the files `Statement` leaves out.
+        let signed = |files: &[(&str, &str)]| {
+            let mut payload = serde_json::to_value(&statement).unwrap();
+            if !files.is_empty() {
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|(path, content)| ResourceFile::new(*path, content.as_bytes()))
+                    .collect();
+                payload["predicate"]["resources"][0]["files"] = serde_json::json!(files);
+            }
+            serde_json::to_vec(&payload).unwrap()
+        };
+        let install_at = async |root: &Path, signed: &[u8]| {
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+            tv.install_path = Some(root.to_path_buf());
+            fetch_files(
+                &tv,
+                &statement,
+                Some(signed),
+                None,
+                &crate::ui::progress_report::QuietReport::new(),
+            )
+            .await
+        };
+        let install = async |signed: &[u8]| {
+            let root = tempfile::tempdir().unwrap();
+            let fetched = install_at(root.path(), signed).await;
+            let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
+            (root, skill, fetched)
+        };
+
+        let listed = signed(&[("SKILL.md", "skill"), ("refs/notes.md", "notes")]);
+        let (_root, skill, fetched) = install(&listed).await;
+        fetched.unwrap();
+        assert!(skill.join("refs/notes.md").is_file());
+        assert!(!skill.join("unlisted.md").exists());
+
+        // A different file fails the install, and nothing of the skill stays.
+        let changed = signed(&[("SKILL.md", "skill"), ("refs/notes.md", "other")]);
+        let (_root, skill, fetched) = install(&changed).await;
+        let err = format!("{:#}", fetched.unwrap_err());
+        assert!(err.contains("does not match the packslip"), "{err}");
+        assert!(err.contains("refs/notes.md: sha256 is"), "{err}");
+        assert!(!skill.exists());
+
+        // One the repository does not have leaves the skill missing, and the
+        // list stays through a retry that comes to the same.
+        let more = signed(&[("SKILL.md", "skill"), ("gone.md", "")]);
+        let (root, skill, fetched) = install(&more).await;
+        fetched.unwrap();
+        assert!(!skill.exists());
+        install_at(root.path(), &more).await.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(more));
+        // A list that is at hand replaces the one kept from before.
+        let other = signed(&[("SKILL.md", "skill"), ("missing.md", "")]);
+        install_at(root.path(), &other).await.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(other));
+        // Nor does a file that is there already pass for a checked one.
+        file::create_dir_all(&skill).unwrap();
+        file::write(skill.join("SKILL.md"), "not the skill").unwrap();
+        // Once the skill is there, the list is no longer kept.
+        install_at(root.path(), &listed).await.unwrap();
+        assert_eq!(
+            file::read_to_string(skill.join("SKILL.md")).unwrap(),
+            "skill"
+        );
+        assert_eq!(kept_payload(root.path()).unwrap(), None);
+
+        // A packslip without the list is taken as before.
+        let (_root, skill, fetched) = install(&signed(&[])).await;
+        fetched.unwrap();
+        assert!(skill.join("unlisted.md").is_file());
+
+        // An outage keeps the list for the install that fetches the skill
+        // later, and that install is held to it.
+        server.reset();
+        let down = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(503)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let (root, _, fetched) = install(&changed).await;
+        fetched.unwrap();
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(changed));
+        down.assert_async().await;
+    }
+
+    #[test]
+    fn the_innermost_listed_skill_decides_about_a_file() {
+        let outer = [ResourceFile::new("SKILL.md", b"outer")];
+        let inner = [ResourceFile::new("a.md", b"inner")];
+        for skills in [
+            [("skills/s", &outer[..]), ("skills/s/inner", &inner[..])],
+            [("skills/s/inner", &inner[..]), ("skills/s", &outer[..])],
+        ] {
+            let found = |rel| {
+                in_listed_skill(rel, &skills)
+                    .map(|(within, file)| (within, file.map(|f| f.digest.sha256.as_str())))
+            };
+            let digest = inner[0].digest.sha256.as_str();
+            assert_eq!(found("skills/s/inner/a.md"), Some(("a.md", Some(digest))));
+            assert_eq!(found("skills/s/b.md"), Some(("b.md", None)));
+            assert_eq!(found("skills/sibling.md"), None);
+            // One directory on macOS and Windows, but not one the list names.
+            assert_eq!(found("Skills/S/SKILL.md"), Some(("SKILL.md", None)));
+            assert_eq!(found("skills/s/Inner/a.md"), Some(("a.md", None)));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_sources_do_not_get_around_a_skills_signed_files() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(0);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+            "https://raw.githubusercontent.com".to_string() => format!("{}/raw", server.url()),
+        });
+        Settings::reset(Some(settings));
+        let listing = r#"[{"name":"SKILL.md","type":"file"},{"name":"a.md","type":"file"}]"#;
+        for (path, body) in [
+            (
+                "/repos/o/r/contents/skills?ref=abc",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"s","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/SKILL.md?ref=abc", "outer"),
+            ("/repos/o/r/contents/skills/s?ref=abc", listing),
+            ("/repos/o/r/contents/skills/s/SKILL.md?ref=abc", "skill"),
+            ("/repos/o/r/contents/skills/s/a.md?ref=abc", "a"),
+            (
+                "/repos/o/r/contents/skills/d?ref=abc",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/d/SKILL.md?ref=abc", "skill"),
+            (
+                "/repos/o/r/contents/skills/d/refs?ref=abc",
+                r#"[{"name":"b.md","type":"file"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/d/refs/b.md?ref=abc", "b"),
+            ("/raw/o/r/abc/skills/s/a.md", "a"),
+            ("/raw/o/r/abc/skills/s/extra.md", "extra"),
+            ("/raw/o/r/abc/skills/sibling.md", "sibling"),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        server
+            .mock("GET", "/repos/o/r/contents/skills/down?ref=abc")
+            .with_status(503)
+            .create_async()
+            .await;
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/o/r"),
+        );
+        // Installs `resources`, the first skill of which lists `files`.
+        let install = async |resources: &str, files: &[(&str, &str)]| {
+            let mut statement = statement_with(resources);
+            statement.predicate.source = Some(packslip::Source {
+                repo: "https://github.com/o/r".into(),
+                commit: Some("abc".into()),
+                tag: None,
+            });
+            let index = statement
+                .predicate
+                .resources
+                .iter()
+                .position(|r| r.kind == "skill")
+                .unwrap();
+            let mut payload = serde_json::to_value(&statement).unwrap();
+            let files: Vec<_> = files
+                .iter()
+                .map(|(path, content)| ResourceFile::new(*path, content.as_bytes()))
+                .collect();
+            payload["predicate"]["resources"][index]["files"] = serde_json::json!(files);
+            let payload = serde_json::to_vec(&payload).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+            tv.install_path = Some(root.path().to_path_buf());
+            let fetched = fetch_files(
+                &tv,
+                &statement,
+                Some(&payload),
+                None,
+                &crate::ui::progress_report::QuietReport::new(),
+            )
+            .await;
+            let present = fetched_resources_present(&tv, &statement, None);
+            (root, payload, fetched, present)
+        };
+        let files = [("SKILL.md", "skill"), ("a.md", "a")];
+
+        // A resource of its own does not add a file to the skill's directory.
+        let (root, _, fetched, present) = install(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"doc","repo":"skills/s/a.md"},
+            {"kind":"doc","repo":"skills/s/extra.md"},
+            {"kind":"doc","repo":"Skills/S/extra.md"},
+            {"kind":"doc","repo":"skills/sibling.md"}
+        ]"#,
+            &files,
+        )
+        .await;
+        fetched.unwrap();
+        let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
+        assert!(repo.join("s/a.md").is_file());
+        assert!(!repo.join("s/extra.md").exists());
+        // Checked by the file, since a case-insensitive filesystem has only the
+        // one directory.
+        let other_case = root.path().join(RESOURCES_DIR).join("repo/Skills/S");
+        assert!(!other_case.join("extra.md").exists());
+        assert!(repo.join("sibling.md").is_file());
+        // Leaving that file out on purpose does not make the install a partial one.
+        assert!(present);
+        assert!(
+            root.path()
+                .join(RESOURCES_DIR)
+                .join(LEFT_OUT_FILE)
+                .is_file()
+        );
+
+        // One that arrives with the skill is not recorded, though it was looked
+        // at first, and neither is one that an earlier try left out.
+        let (root, payload, fetched, present) = install(
+            r#"[
+            {"kind":"doc","repo":"skills/s/SKILL.md"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+            &files,
+        )
+        .await;
+        fetched.unwrap();
+        assert!(present);
+        let record = root.path().join(RESOURCES_DIR).join(LEFT_OUT_FILE);
+        assert!(!record.exists());
+        std::fs::write(&record, r#"["skills/s/SKILL.md"]"#).unwrap();
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        tv.install_path = Some(root.path().to_path_buf());
+        let statement: Statement = serde_json::from_slice(&payload).unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        fetch_files(&tv, &statement, None, None, &pr).await.unwrap();
+        assert!(!record.exists());
+
+        // A directory of the skill is not the file a resource names, whichever
+        // of the two comes first.
+        for resources in [
+            r#"[
+            {"kind":"doc","repo":"skills/d/refs"},
+            {"kind":"skill","name":"d","repo":"skills/d"}
+        ]"#,
+            r#"[
+            {"kind":"skill","name":"d","repo":"skills/d"},
+            {"kind":"doc","repo":"skills/d/refs"}
+        ]"#,
+        ] {
+            let files = [("SKILL.md", "skill"), ("refs/b.md", "b")];
+            let (root, _, fetched, present) = install(resources, &files).await;
+            fetched.unwrap();
+            assert!(present);
+            let resources = root.path().join(RESOURCES_DIR);
+            assert!(resources.join("repo/skills/d/refs/b.md").is_file());
+            assert_eq!(
+                file::read_to_string(resources.join(LEFT_OUT_FILE)).unwrap(),
+                r#"["skills/d/refs"]"#
+            );
+        }
+
+        // Nor does it bring one with another digest, fetched before the skill.
+        let (root, _, fetched, _) = install(
+            r#"[
+            {"kind":"doc","repo":"skills/s/a.md"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+            &[("SKILL.md", "skill"), ("a.md", "changed")],
+        )
+        .await;
+        let err = fetched.unwrap_err().to_string();
+        assert!(err.contains("a.md: sha256 is"), "{err}");
+        let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
+        assert!(!repo.join("s/a.md").exists());
+
+        // Nor does a skill around it that lists no files, fetched after it.
+        let (root, _, fetched, _) = install(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"skill","name":"outer","repo":"skills"}
+        ]"#,
+            &[("SKILL.md", "skill")],
+        )
+        .await;
+        fetched.unwrap();
+        let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
+        assert!(repo.join("SKILL.md").is_file());
+        assert!(repo.join("s/SKILL.md").is_file());
+        assert!(!repo.join("s/a.md").exists());
+
+        // A fallback does not end the wait for the source before it, so the
+        // list stays for the install that fetches it.
+        let (root, payload, fetched, _) = install(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/down"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+            &files,
+        )
+        .await;
+        fetched.unwrap();
+        let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
+        assert!(repo.join("s/SKILL.md").is_file());
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(payload));
+
+        // Another skill's retry goes through this one's files again, so the
+        // list stays for it as well.
+        let (root, payload, fetched, _) = install(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"skill","name":"unlisted","repo":"skills/down"}
+        ]"#,
+            &files,
+        )
+        .await;
+        fetched.unwrap();
+        let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
+        assert!(repo.join("s/SKILL.md").is_file());
+        assert_eq!(kept_payload(root.path()).unwrap(), Some(payload));
+    }
+
+    #[tokio::test]
     async fn test_fetch_repo_dir_refuses_a_directory_without_skill_md() {
         use crate::config::SettingsExt;
         use crate::config::settings::SettingsPartial;
@@ -4073,6 +4689,21 @@ mod tests {
         assert!(!fetched_resources_present(&tv, &s, artifact));
         std::fs::write(skill.join("SKILL.md"), "# s").unwrap();
         assert!(fetched_resources_present(&tv, &s, artifact));
+
+        // A file in the skill's directory that could not be fetched is missing
+        // like any other: only a signed list leaves one out on purpose.
+        let s = statement_with(
+            r#"[
+            {"kind":"doc","repo":"skills/s/extra.md"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+        );
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        let left_out = root.path().join(RESOURCES_DIR).join(LEFT_OUT_FILE);
+        std::fs::write(&left_out, r#"["skills/s/other.md"]"#).unwrap();
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        std::fs::write(&left_out, r#"["skills/s/extra.md"]"#).unwrap();
+        assert!(fetched_resources_present(&tv, &s, artifact));
     }
 
     #[test]
@@ -4114,6 +4745,7 @@ mod tests {
             rt.block_on(fetch_files_inner(
                 &tv,
                 statement,
+                None,
                 artifact,
                 &crate::ui::progress_report::QuietReport::new(),
                 false,

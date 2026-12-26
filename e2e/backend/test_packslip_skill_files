@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+
+# A packslip that signs a digest for every file of a skill in its source
+# repository: a changed file fails the install, and one the packslip doesn't
+# name isn't installed.
+
+packslip() {
+  mise x packslip@1.13.0 -- packslip "$@"
+}
+
+site="$PWD/site"
+mkdir -p "$site/v1.0.0" "$site/.well-known" tool repo/skills/guide/references
+
+printf '#!/usr/bin/env sh\necho tool\n' >tool/tool
+chmod +x tool/tool
+tar -C tool -czf "$site/v1.0.0/tool.tar.gz" tool
+
+printf -- '---\nname: guide\ndescription: How to use tool\n---\nshipped by tool\n' >repo/skills/guide/SKILL.md
+echo "more" >repo/skills/guide/references/more.md
+git -C repo init -q
+git -C repo add .
+git -C repo -c user.name=test -c user.email=test@example.test commit -qm init
+commit="$(git -C repo rev-parse HEAD)"
+
+packslip keygen --out release.key
+cd repo || exit 1
+packslip create \
+  --project tool.example.test \
+  --version 1.0.0 \
+  --bin tool \
+  --url-base https://tool.example.test/v1.0.0 \
+  --source-repo https://github.com/example/tool \
+  --commit "$commit" \
+  --resource "skill/guide=repo:skills/guide" \
+  --key ../release.key \
+  --no-log \
+  --out "$site/v1.0.0" \
+  "$site/v1.0.0/tool.tar.gz:any"
+cd .. || exit 1
+packslip releases \
+  --project tool.example.test \
+  --sequence 1 \
+  --latest 1.0.0 \
+  --release "https://tool.example.test/v1.0.0/packslip.sigstore.json=$site/v1.0.0/packslip.sigstore.json" \
+  --key release.key \
+  --no-log \
+  --out "$site/.well-known/packslip.json"
+
+# The contents API: a listing for a directory, the bytes of a file.
+mkdir -p "$site/contents"
+cp -R repo/skills "$site/contents/skills"
+start_http_server --dir "$site" --handler - <<'PY'
+import json
+import os
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0].strip("/")
+        if not path.startswith("contents/") or not os.path.isdir(path):
+            super().do_GET()
+            return
+        entries = [
+            {
+                "name": name,
+                "path": os.path.relpath(os.path.join(path, name), "contents"),
+                "type": "dir" if os.path.isdir(os.path.join(path, name)) else "file",
+            }
+            for name in sorted(os.listdir(path))
+        ]
+        body = json.dumps(entries).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+
+mkdir project
+cat >project/mise.toml <<EOF
+[settings]
+http_retries = 0
+url_replacements = { "https://tool.example.test" = "http://127.0.0.1:$HTTP_PORT", "https://api.github.com/repos/example/tool/contents" = "http://127.0.0.1:$HTTP_PORT/contents" }
+
+[tools]
+"packslip:tool.example.test" = { version = "1.0.0", pubkey = "$PWD/release.pub", allow_unlogged = true }
+EOF
+cd project || exit 1
+
+served="$site/contents/skills/guide"
+echo "changed" >"$served/references/more.md"
+assert_fail "mise install" "does not match the packslip"
+assert_fail "mise where packslip:tool.example.test@1.0.0"
+
+cp ../repo/skills/guide/references/more.md "$served/references/more.md"
+echo "not signed" >"$served/extra.md"
+assert_succeed "mise install"
+skill="$(mise where packslip:tool.example.test@1.0.0)/.mise-packslip/repo/skills/guide"
+assert_contains "cat $skill/SKILL.md" "shipped by tool"
+assert "cat $skill/references/more.md" "more"
+assert_fail "test -e $skill/extra.md"

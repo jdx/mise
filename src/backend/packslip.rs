@@ -1116,6 +1116,8 @@ impl Pin {
 struct Accepted {
     verified: packslip::Verified,
     check: Option<Check>,
+    /// The verified statement as it was signed.
+    payload: Vec<u8>,
 }
 
 impl Accepted {
@@ -1130,6 +1132,15 @@ impl Accepted {
         }
         Ok(())
     }
+}
+
+/// A verified release and the artifact one target installs from it.
+#[derive(Clone)]
+struct TargetRelease {
+    statement: Statement,
+    /// The statement as it was signed; see [`Accepted::payload`].
+    payload: Vec<u8>,
+    artifact: Artifact,
 }
 
 /// How a vendor's bundles are checked beyond the signer pin: whether a
@@ -1194,6 +1205,7 @@ fn verify_bundle(
             return Ok(Accepted {
                 verified: verified.verified,
                 check: Some(verified.check),
+                payload: payload(bundle)?,
             });
         }
         let verified = pin.verify_any(|trust| {
@@ -1210,8 +1222,17 @@ fn verify_bundle(
             )?),
             None => None,
         };
-        Ok(Accepted { verified, check })
+        Ok(Accepted {
+            verified,
+            check,
+            payload: payload(bundle)?,
+        })
     })
+}
+
+/// What a bundle signs, for one whose signature has been verified.
+fn payload(bundle: &str) -> Result<Vec<u8>> {
+    packslip::sigstore::peek_statement(bundle).map_err(|e| eyre!("{e}"))
 }
 
 /// Verify a vendor's release list for `project`: a forge project's by its
@@ -2141,8 +2162,7 @@ impl PackslipBackend {
                 listed: &listed,
             },
         )?;
-        let payload = packslip::sigstore::peek_statement(&text).map_err(|e| eyre!("{e}"))?;
-        let statement: Statement = serde_json::from_slice(&payload)?;
+        let statement: Statement = serde_json::from_slice(&accepted.payload)?;
         Ok((statement, accepted))
     }
 
@@ -2622,8 +2642,7 @@ impl PackslipBackend {
             .await?;
         let accepted = verify_bundle(&bundle, &pin, forge.as_ref(), &checks, &[])
             .wrap_err_with(|| format!("verifying the packslip of {}", tv.style()))?;
-        let payload = packslip::sigstore::peek_statement(&bundle).map_err(|e| eyre!("{e}"))?;
-        let statement: Statement = serde_json::from_slice(&payload)?;
+        let statement: Statement = serde_json::from_slice(&accepted.payload)?;
         accepted.check_project(&project)?;
         let check = accepted.check.as_ref();
         check_list_still_missing(&project, &located, check)?;
@@ -2848,7 +2867,14 @@ impl PackslipBackend {
         )?;
         // Completions and CLI specs the vendor keeps outside the artifact.
         if !vfox_plugin {
-            crate::packslip::fetch_files(&tv, &statement, Some(&artifact), ctx.pr.as_ref()).await?;
+            crate::packslip::fetch_files(
+                &tv,
+                &statement,
+                Some(&accepted.payload),
+                Some(&artifact),
+                ctx.pr.as_ref(),
+            )
+            .await?;
             crate::packslip::install_man_pages(&tv.install_path(), &statement, Some(&artifact))?;
         }
         if let Some(check) = check {
@@ -2891,13 +2917,13 @@ impl PackslipBackend {
         .map_err(|_| eyre!("packslip lookup panicked"))?
     }
 
-    /// The verified statement and the artifact `target` installs, as
+    /// The verified release and the artifact `target` installs, as
     /// [`Self::resolve_lock_info`] and a locked install choose them.
     fn release_for_target(
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> Result<(Statement, Artifact)> {
+    ) -> Result<TargetRelease> {
         let backend = Self::from_arg((*self.ba).clone());
         let tv = tv.clone();
         let target = target.clone();
@@ -2908,7 +2934,7 @@ impl PackslipBackend {
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> Result<(Statement, Artifact)> {
+    ) -> Result<TargetRelease> {
         let project = self.project()?;
         let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
@@ -2922,7 +2948,7 @@ impl PackslipBackend {
             ),
             None => None,
         };
-        let (statement, _) = self
+        let (statement, accepted) = self
             .verified_release(&project, tv, &pin, &opts, stamp)
             .await?;
         let artifact =
@@ -2948,7 +2974,11 @@ impl PackslipBackend {
                     selected.clone()
                 }
             };
-        Ok((statement, artifact))
+        Ok(TargetRelease {
+            statement,
+            payload: accepted.payload,
+            artifact,
+        })
     }
 
     /// Name the download as an install does: by the artifact the statement
@@ -2969,20 +2999,16 @@ impl PackslipBackend {
         Ok(named)
     }
 
-    fn fetch_install_resources(
-        tv: &ToolVersion,
-        statement: &Statement,
-        artifact: &Artifact,
-    ) -> Result<()> {
+    fn fetch_install_resources(tv: &ToolVersion, release: &TargetRelease) -> Result<()> {
         let fetched = tv.clone();
-        let statement_owned = statement.clone();
-        let artifact_owned = artifact.clone();
+        let release_owned = release.clone();
         let complete = Self::on_runtime(async move {
             let pr = crate::ui::progress_report::QuietReport::new();
             crate::packslip::fetch_files_complete(
                 &fetched,
-                &statement_owned,
-                Some(&artifact_owned),
+                &release_owned.statement,
+                &release_owned.payload,
+                Some(&release_owned.artifact),
                 &pr,
             )
             .await
@@ -2992,7 +3018,11 @@ impl PackslipBackend {
                 "a completion, skill or man page was not fetched, or came from a fallback source"
             );
         }
-        crate::packslip::install_man_pages(&tv.install_path(), statement, Some(artifact))
+        crate::packslip::install_man_pages(
+            &tv.install_path(),
+            &release.statement,
+            Some(&release.artifact),
+        )
     }
 }
 
@@ -3297,7 +3327,17 @@ impl Backend for PackslipBackend {
         if !skills_incomplete && missing.is_empty() {
             return Ok(false);
         }
-        crate::packslip::fetch_files(tv, &statement, artifact.as_ref(), ctx.pr.as_ref()).await?;
+        let signed = crate::packslip::kept_payload(&install_path)?;
+        crate::packslip::fetch_files(
+            tv,
+            &statement,
+            signed.as_deref(),
+            artifact.as_ref(),
+            ctx.pr.as_ref(),
+        )
+        .await?;
+        // The outage that kept a skill away can have kept a man page away too.
+        crate::packslip::install_man_pages(&install_path, &statement, artifact.as_ref())?;
         // The shared install flow runs the configured postinstall hook before
         // `verify_repaired_install`. A hook can provide the last declared
         // skill, so defer this check until after that hook just like a fresh
@@ -3389,7 +3429,8 @@ impl Backend for PackslipBackend {
         if artifacts.len() > 1 {
             bail!("{} records more than one artifact", self.id());
         }
-        let (statement, selected) = self.release_for_target(tv, target)?;
+        let release = self.release_for_target(tv, target)?;
+        let selected = &release.artifact;
         let mut tv = tv.clone();
         tv.install_path = Some(dest.to_path_buf());
         let file_path = Self::named_artifact(artifact, &selected.name, dest)?;
@@ -3410,15 +3451,15 @@ impl Backend for PackslipBackend {
                 ArchiveLayout::Declared,
                 None,
             )?;
-            Self::link_bins(&tv, &selected)?;
+            Self::link_bins(&tv, selected)?;
             file::write(
                 dest.join(STATEMENT_FILE),
-                serde_json::to_vec_pretty(&statement)?,
+                serde_json::to_vec_pretty(&release.statement)?,
             )?;
             file::write(dest.join(SELECTED_ARTIFACT_FILE), selected.name.as_bytes())?;
             eyre::Ok(())
         })?;
-        Self::fetch_install_resources(&tv, &statement, &selected)
+        Self::fetch_install_resources(&tv, &release)
     }
 
     fn artifact_formats(
@@ -3430,7 +3471,7 @@ impl Backend for PackslipBackend {
         let named = artifacts.first().and_then(|path| {
             self.release_for_target(tv, target)
                 .ok()
-                .map(|(_, artifact)| (path.clone(), artifact))
+                .map(|release| (path.clone(), release.artifact))
         });
         for_target(target, || {
             artifacts
@@ -3480,7 +3521,12 @@ impl Backend for PackslipBackend {
             ),
             None => None,
         };
-        let (statement, Accepted { verified, check }) = self
+        let (
+            statement,
+            Accepted {
+                verified, check, ..
+            },
+        ) = self
             .verified_release(&project, tv, &pin, &opts, stamp)
             .await?;
         // Locking records the version that resolution already chose, so a
@@ -3755,6 +3801,7 @@ mod tests {
             crate::packslip::fetch_files(
                 &tv,
                 &self.statement,
+                None,
                 self.statement.predicate.artifacts.first(),
                 ctx.pr.as_ref(),
             )
