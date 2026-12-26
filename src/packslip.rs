@@ -833,9 +833,16 @@ async fn fetch_files_inner(
         );
     }
     let install_path = tv.install_path();
-    if !left_out.is_empty() {
+    // A file that arrived with its skill is not left out, whichever of the two
+    // came first and whether it took a retry. The record then only depends on
+    // the release, which a locked digest of the tree needs.
+    left_out.retain(|rel| !base.join("repo").join(rel).exists());
+    let left_out_file = base.join(LEFT_OUT_FILE);
+    if left_out.is_empty() {
+        file::remove_file_if_exists(&left_out_file)?;
+    } else {
         file::create_dir_all(&base)?;
-        file::write(base.join(LEFT_OUT_FILE), serde_json::to_string(&left_out)?)?;
+        file::write(&left_out_file, serde_json::to_string(&left_out)?)?;
     }
     let listed_skill_missing = resources.iter().enumerate().any(|(index, listed)| {
         signed_files.of(statement, listed).is_some()
@@ -3331,7 +3338,10 @@ mod tests {
         let repo = root.path().join(RESOURCES_DIR).join("repo/skills");
         assert!(repo.join("s/a.md").is_file());
         assert!(!repo.join("s/extra.md").exists());
-        assert!(!root.path().join(RESOURCES_DIR).join("repo/Skills").exists());
+        // Checked by the file, since a case-insensitive filesystem has only the
+        // one directory.
+        let other_case = root.path().join(RESOURCES_DIR).join("repo/Skills/S");
+        assert!(!other_case.join("extra.md").exists());
         assert!(repo.join("sibling.md").is_file());
         // Leaving that file out on purpose does not make the install a partial one.
         assert!(present);
@@ -3341,6 +3351,28 @@ mod tests {
                 .join(LEFT_OUT_FILE)
                 .is_file()
         );
+
+        // One that arrives with the skill is not recorded, though it was looked
+        // at first, and neither is one that an earlier try left out.
+        let (root, payload, fetched, present) = install(
+            r#"[
+            {"kind":"doc","repo":"skills/s/SKILL.md"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+            &files,
+        )
+        .await;
+        fetched.unwrap();
+        assert!(present);
+        let record = root.path().join(RESOURCES_DIR).join(LEFT_OUT_FILE);
+        assert!(!record.exists());
+        std::fs::write(&record, r#"["skills/s/SKILL.md"]"#).unwrap();
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        tv.install_path = Some(root.path().to_path_buf());
+        let statement: Statement = serde_json::from_slice(&payload).unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        fetch_files(&tv, &statement, None, None, &pr).await.unwrap();
+        assert!(!record.exists());
 
         // Nor does it bring one with another digest, fetched before the skill.
         let (root, _, fetched, _) = install(
