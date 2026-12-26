@@ -421,6 +421,9 @@
   border: 0;
   font-size: clamp(1.5rem, 3vw, 1.85rem);
 }
+.VPDoc .vp-doc h2 .header-anchor {
+  top: 0;
+}
 .VPDoc .vp-doc h3 {
   font-size: 1.3rem;
   margin-top: 32px;
