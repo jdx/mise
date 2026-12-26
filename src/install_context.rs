@@ -234,7 +234,8 @@ impl InstallDependencyContext {
         }
         // All scheduled prerequisites have finished. Repair their links before
         // computing PATH, including on a retry where only the dependent is
-        // missing. Read-only consumers of this context (e.g. lock) skip this.
+        // missing. Backends such as pipx can first request this context while
+        // preparing an install, before the usual dependency check.
         if publish_links {
             for (_, dependency) in toolset.list_current_versions() {
                 crate::runtime_symlinks::publish_dependency_links(config, &dependency)
@@ -282,21 +283,15 @@ pub struct InstallContext {
 }
 
 impl InstallContext {
-    /// Prepare a real install, after dry-run and already-installed checks.
-    pub(crate) async fn prepare_install_dependencies(&self, request: &ToolRequest) -> Result<()> {
-        self.dependency_context
-            .get_or_try_init(|| InstallDependencyContext::resolve(&self.config, request, true))
-            .await?;
-        Ok(())
-    }
-
     /// Resolve the dependency context for this install's single tool request.
     pub(crate) async fn dependency_context(
         &self,
         request: &ToolRequest,
     ) -> Result<&InstallDependencyContext> {
         self.dependency_context
-            .get_or_try_init(|| InstallDependencyContext::resolve(&self.config, request, false))
+            .get_or_try_init(|| {
+                InstallDependencyContext::resolve(&self.config, request, !self.dry_run)
+            })
             .await
     }
 }
