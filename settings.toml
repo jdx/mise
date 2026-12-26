@@ -4235,7 +4235,9 @@ To link into more than one directory, use [`skills.dirs`](#skills.dirs).
 
 With both unset, mise uses `.agents/skills` if it exists, then `.claude/skills` if it
 exists. When neither exists it creates `.agents/skills` and a `.claude/skills`
-symlink to it, so agents that read either path find the skills. See
+symlink to it, so agents that read either path find the skills. With no directory
+settings, global sync also creates the missing `~/.claude/skills` link when
+`~/.agents/skills` already exists. See
 [Choose a skill directory](/dev-tools/skills.html#choose-a-skill-directory).
 """
 env = "MISE_SKILLS_DIR"

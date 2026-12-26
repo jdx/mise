@@ -354,8 +354,8 @@ impl SkillsTarget {
         self.writes(&other.dir) || other.writes(&self.dir)
     }
 
-    /// Make `.claude/skills` a symlink to the directory, for a target mise
-    /// chose because neither default existed. A path that is already there,
+    /// Make `.claude/skills` a symlink to the directory, for default global
+    /// sync or a project where neither path existed. An existing path,
     /// even a dangling link, is somebody's and is left alone.
     pub fn link_alias(&self) -> Result<()> {
         let Some(alias) = &self.alias else {
@@ -408,7 +408,12 @@ impl SkillsTarget {
 /// and `.claude/skills` is linked to it.
 pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
     let skills = &Settings::get().skills;
-    targets_in(root, skills.dirs.as_deref(), skills.dir.as_deref())
+    targets_in(
+        root,
+        skills.dirs.as_deref(),
+        skills.dir.as_deref(),
+        SkillsScope::Project,
+    )
 }
 
 /// [`project_targets`] for the home directory, where `skills.global_dirs`
@@ -416,7 +421,12 @@ pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
 pub fn global_targets() -> Vec<SkillsTarget> {
     let skills = &Settings::get().skills;
     let dirs = non_empty(skills.global_dirs.as_deref()).or(skills.dirs.as_deref());
-    targets_in(&crate::dirs::HOME, dirs, skills.dir.as_deref())
+    targets_in(
+        &crate::dirs::HOME,
+        dirs,
+        skills.dir.as_deref(),
+        SkillsScope::Global,
+    )
 }
 
 /// An empty list is no choice of directories.
@@ -424,7 +434,12 @@ fn non_empty(dirs: Option<&[PathBuf]>) -> Option<&[PathBuf]> {
     dirs.filter(|dirs| !dirs.is_empty())
 }
 
-fn targets_in(root: &Path, dirs: Option<&[PathBuf]>, dir: Option<&Path>) -> Vec<SkillsTarget> {
+fn targets_in(
+    root: &Path,
+    dirs: Option<&[PathBuf]>,
+    dir: Option<&Path>,
+    scope: SkillsScope,
+) -> Vec<SkillsTarget> {
     let at = |dir: &Path| SkillsTarget::at(root.join(file::replace_path(dir)));
     if let Some(dirs) = non_empty(dirs) {
         return dirs.iter().map(|dir| at(dir)).collect();
@@ -432,17 +447,17 @@ fn targets_in(root: &Path, dirs: Option<&[PathBuf]>, dir: Option<&Path>) -> Vec<
     if let Some(dir) = dir {
         return vec![at(dir)];
     }
-    vec![default_target(root)]
+    vec![default_target(root, scope)]
 }
 
-fn default_target(root: &Path) -> SkillsTarget {
+fn default_target(root: &Path, scope: SkillsScope) -> SkillsTarget {
     let agents = root.join(".agents/skills");
     let claude = root.join(".claude/skills");
     if agents.is_dir() {
         return SkillsTarget {
             dir: agents,
+            create_alias: scope == SkillsScope::Global && claude.symlink_metadata().is_err(),
             alias: Some(claude),
-            create_alias: false,
         };
     }
     if claude.is_dir() {
