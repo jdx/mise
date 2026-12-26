@@ -1912,7 +1912,6 @@ impl Upgrade {
             .collect::<Vec<_>>();
 
         let mut successful_versions = vec![];
-        let mut upgraded_tools = vec![];
         let mut install_errors = vec![];
         if !user_requests.is_empty() {
             let (installed, result) =
@@ -2096,23 +2095,14 @@ impl Upgrade {
                 let Ok(trs) = cf.to_tool_request_set() else {
                     continue;
                 };
-                let tools = trs
+                if trs
                     .tools
                     .keys()
-                    .filter(|ba| backend_matches(&successful_backends, ba))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !tools.is_empty() {
+                    .any(|ba| backend_matches(&successful_backends, ba))
+                {
                     upgraded_config_paths.insert(path.clone());
-                    upgraded_tools.push((path.clone(), tools));
                 }
             }
-            crate::toolset::replace_remembered_needs(
-                config,
-                &upgraded_tools,
-                &upgraded_config_paths,
-            )
-            .await;
             // Resolving every tracked config and stub is only worth doing when something is
             // actually up for removal — with --no-prune, or when every upgrade was in-place,
             // the answer would be discarded.
@@ -2344,9 +2334,6 @@ impl Upgrade {
             }
         }
 
-        // The lockfile may have pinned the replaced versions until now. The rebuild records
-        // what is needed after it has updated the lockfile.
-        crate::toolset::forget_remembered_needs(&upgraded_tools);
         config::rebuild_shims_and_runtime_symlinks(
             config,
             ts,

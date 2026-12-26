@@ -1296,19 +1296,16 @@ fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
     );
 }
 
-/// Remembers what the loaded configs need, for when one of them cannot be read. Called after
-/// a command that installs tools.
+/// Adds what the loaded configs need to what is remembered of them, for when one of them
+/// cannot be read. Called after a command that installs tools. Only a scan of all tracked
+/// configs drops something again.
 pub(crate) async fn remember_needs_of_loaded_configs(config: &Arc<Config>) {
-    remember_needs_of(config, &config.config_files, &HashSet::new()).await;
-}
-
-/// `stale_locks` are configs whose lockfile still pins what the command has replaced.
-async fn remember_needs_of(
-    config: &Arc<Config>,
-    files: &crate::config::ConfigMap,
-    stale_locks: &HashSet<PathBuf>,
-) {
-    let mut scan = NeedsScan::new(config, files, true, true, stale_locks, false);
+    if Settings::safe_mode() {
+        return;
+    }
+    let files = &config.config_files;
+    let stale_locks = HashSet::new();
+    let mut scan = NeedsScan::new(config, files, true, true, &stale_locks, false);
     scan.ask_remotes = false;
     // Installing a tool must not run the templates of `task_config`. The tools of the task
     // files it may name are then recorded by the next scan of all tracked configs.
@@ -1324,65 +1321,12 @@ async fn remember_needs_of(
     crate::config::with_quiet_tracked_config_errors(async {
         for (path, cf) in files {
             match scan.read(path, cf).await {
-                Ok((needed, problem)) => {
-                    let needed = needed.into_keys().collect();
-                    let save = !Settings::safe_mode();
-                    tracked_needs::note_read(path, needed, problem.is_none(), save);
-                }
+                Ok((needed, _)) => tracked_needs::add(path, needed.into_keys().collect()),
                 Err(err) => debug!("not remembering what {} needs: {err:#}", display_path(path)),
             }
         }
     })
     .await;
-}
-
-/// Configs, each with the tools that the user removed or replaced there.
-type EditedTools = [(PathBuf, Vec<Arc<BackendArg>>)];
-
-/// Drops every version of the tools from what is remembered of the configs they were edited
-/// in. What a config still needs has to be remembered again, by
-/// [`replace_remembered_needs`] or a later scan.
-pub fn forget_remembered_needs(edited: &EditedTools) {
-    for (path, tools) in edited {
-        let mut names = HashSet::new();
-        let mut dirs = HashSet::new();
-        for ba in tools {
-            names.extend([
-                ba.short.clone(),
-                ba.install_short().to_owned(),
-                backend::canonical_backend_full(&ba.full_without_opts()).into_owned(),
-            ]);
-            dirs.extend(
-                crate::install_layout::resolver::installs_of(ba)
-                    .iter()
-                    .filter_map(|(_, dir)| crate::install_layout::resolver::dir_name_of(dir)),
-            );
-        }
-        tracked_needs::forget(path, |(tool, dir)| {
-            names.contains(tool) || (tool.is_empty() && dirs.contains(dir))
-        });
-    }
-}
-
-/// Remembers what the loaded and the edited configs need after the edit. See
-/// [`forget_remembered_needs`]; `stale_locks` are configs whose lockfile still pins what was
-/// replaced.
-pub async fn replace_remembered_needs(
-    config: &Arc<Config>,
-    edited: &EditedTools,
-    stale_locks: &HashSet<PathBuf>,
-) {
-    forget_remembered_needs(edited);
-    let mut files = config.config_files.clone();
-    for (path, _) in edited {
-        // `--path` can name a config that is not loaded here.
-        if !files.contains_key(path)
-            && let Ok(cf) = crate::config::config_file::parse(path).await
-        {
-            files.insert(path.clone(), cf);
-        }
-    }
-    remember_needs_of(config, &files, stale_locks).await;
 }
 
 /// Like [`get_versions_needed_by_tracked_configs_excluding_locks`], reporting
@@ -1693,9 +1637,6 @@ impl<'a> NeedsScan<'a> {
             &mut self.workspace_graphs,
             self.with_task_includes,
         );
-        if !self.with_task_includes {
-            problem.get_or_insert(ReadProblem::Tools);
-        }
         for tvr in task_requests {
             requests.add_version(tvr, &cf.source());
         }

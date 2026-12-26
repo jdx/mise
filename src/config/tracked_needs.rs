@@ -5,6 +5,9 @@
 //! turned out to need are remembered, and stay protected while it is untrusted, invalid or
 //! not accessible, or has a field mise does not know, such as `[tool]` for `[tools]`.
 //!
+//! Only a scan of all tracked configs that reads a config completely replaces its record.
+//! Every other read adds to it, so a version stays protected when in doubt.
+//!
 //! A record holds installation names only, and is only written from a config that was
 //! trusted and loaded anyway. It lasts as long as the config's tracking entry, whose file
 //! name it shares, and an older mise ignores it.
@@ -160,21 +163,46 @@ fn note_read_in(
     save: bool,
 ) -> BTreeSet<Key> {
     let (now, max_age) = (now(), Tracker::max_age());
-    let old = read(dir, config);
     let change = |old: &Record| old.after_read(needs.clone(), complete, now, max_age);
-    let mut new = change(&old.clone().unwrap_or_default());
-    if save && old.as_ref() != Some(&new) {
-        match update(dir, config, change) {
-            Ok(written) => new = written,
-            // Only protects versions while the config cannot be read, so it is no reason
-            // to fail.
-            Err(err) => debug!(
+    let saved = save.then(|| update(dir, config, change));
+    let record = match saved {
+        Some(Ok(record)) => record,
+        // Only protects versions while the config cannot be read, so it is no reason to fail.
+        Some(Err(err)) => {
+            debug!(
                 "failed to remember what {} needs: {err:#}",
                 config.display()
-            ),
+            );
+            change(&read(dir, config).unwrap_or_default())
         }
+        None => change(&read(dir, config).unwrap_or_default()),
+    };
+    record.earlier_keys(now, max_age)
+}
+
+/// Adds `needs` to the record of `config`, and drops nothing from it.
+pub(crate) fn add(config: &Path, needs: BTreeSet<Key>) {
+    if let Err(err) = add_in(&TRACKED_NEEDS, config, needs) {
+        debug!(
+            "failed to remember what {} needs: {err:#}",
+            config.display()
+        );
     }
-    new.earlier_keys(now, max_age)
+}
+
+fn add_in(dir: &Path, config: &Path, needs: BTreeSet<Key>) -> Result<()> {
+    // Usually there is nothing new, and then the lock is not needed either.
+    if read(dir, config).is_some_and(|record| record.needs.is_superset(&needs)) {
+        return Ok(());
+    }
+    update(dir, config, |old| {
+        let mut new = old.clone();
+        new.needs.extend(needs.iter().cloned());
+        new.earlier
+            .retain(|(tool, dir, _)| !needs.contains(&(tool.clone(), dir.clone())));
+        new
+    })?;
+    Ok(())
 }
 
 /// What `config`, which cannot be read now, needed when it last could. `None` when that is
@@ -189,24 +217,6 @@ pub(crate) fn of_unread(config: &Path) -> Option<BTreeSet<Key>> {
     let mut keys = record.earlier_keys(now(), Tracker::max_age());
     keys.extend(record.needs);
     Some(keys)
-}
-
-/// Drops the keys that are `dropped` from the record of `config`: the user replaced or
-/// removed them there.
-pub(crate) fn forget(config: &Path, dropped: impl Fn(&Key) -> bool) {
-    if read(&TRACKED_NEEDS, config).is_none() {
-        return;
-    }
-    let change = |old: &Record| {
-        let mut new = old.clone();
-        new.needs.retain(|key| !dropped(key));
-        new.earlier
-            .retain(|(tool, dir, _)| !dropped(&(tool.clone(), dir.clone())));
-        new
-    };
-    if let Err(err) = update(&TRACKED_NEEDS, config, change) {
-        debug!("failed to update what {} needs: {err:#}", config.display());
-    }
 }
 
 /// Removes the records of configs that are no longer tracked.
@@ -317,6 +327,29 @@ mod tests {
         fs::write(&record, "{").unwrap();
         assert!(note_read_in(&dir, &config, keys(&["b"]), false, true).is_empty());
         assert_eq!(read(&dir, &config).unwrap().needs, keys(&["b"]));
+    }
+
+    #[test]
+    fn adding_drops_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("mise.toml");
+        let dir = tmp.path().join("needs");
+
+        add_in(&dir, &config, keys(&["a", "b"])).unwrap();
+        add_in(&dir, &config, keys(&["c"])).unwrap();
+        assert_eq!(read(&dir, &config).unwrap().needs, keys(&["a", "b", "c"]));
+
+        // Only a complete read drops something. Until then it is kept as an earlier need.
+        assert_eq!(
+            note_read_in(&dir, &config, keys(&["c"]), false, true),
+            keys(&["a", "b"])
+        );
+        add_in(&dir, &config, keys(&["a"])).unwrap();
+        let record = read(&dir, &config).unwrap();
+        assert_eq!(record.needs, keys(&["a", "c"]));
+        assert_eq!(record.earlier_keys(now(), MAX_AGE), keys(&["b"]));
+        assert!(note_read_in(&dir, &config, keys(&["c"]), true, true).is_empty());
+        assert_eq!(read(&dir, &config).unwrap().needs, keys(&["c"]));
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::{path::PathBuf, sync::Arc};
 
 use crate::args::{BackendArg, ToolArg};
@@ -83,7 +82,6 @@ impl Unuse {
         let cfs = self.get_config_files(&config).await?;
         let system_config = cfs.iter().any(|cf| config::is_system_config(cf.get_path()));
         let mut removed: Vec<&ToolArg> = vec![];
-        let mut edited = vec![];
         for cf in &cfs {
             // Re-read under the lock, as `mise use` does, so a concurrent edit is kept.
             let (_lock, cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
@@ -92,8 +90,6 @@ impl Unuse {
                 cf.save()?;
                 let removals = removed_here.iter().join(", ");
                 info!("removed: {removals} from {}", display_path(cf.get_path()));
-                let tools = removed_here.iter().map(|ta| ta.ba.clone()).collect();
-                edited.push((cf.get_path().to_path_buf(), tools));
             }
             for ta in removed_here {
                 if !removed
@@ -110,7 +106,6 @@ impl Unuse {
             warn!("no matching tool request found in {files}; nothing was removed");
         }
 
-        crate::toolset::forget_remembered_needs(&edited);
         let (prune_tools, prune_versions) = if self.no_prune {
             (vec![], vec![])
         } else {
@@ -146,8 +141,6 @@ impl Unuse {
                     crate::lockfile::LockfileUpdateMode::Normal,
                 )
                 .await?;
-                // The lockfile pinned the removed versions until now.
-                crate::toolset::replace_remembered_needs(&config, &edited, &HashSet::new()).await;
             }
         }
 

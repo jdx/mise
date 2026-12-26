@@ -101,31 +101,46 @@ assert_directory_exists "$version"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
 assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
 
-# What mise itself replaces or removes there is not held back.
+# With certainty about what a config needs, unuse and upgrade delete right away.
 setup 'tiny = "1.0.0"'
-printf '[brand_new]\nx = 1\n[tools]\ndummy = "1.0.0"\n' >"$root/proj/mise.toml"
 assert_succeed "mise -C proj unuse dummy"
 assert_directory_not_exists "$version"
 setup 'tiny = "1.0.0"'
-printf '[brand_new]\nx = 1\n[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
+mise uninstall -q dummy@1.1.0 # so that there is something to upgrade
+printf '[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
 assert_succeed "mise -C proj upgrade --prune"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
 assert_directory_not_exists "$version"
 
-# Also when it is only removed from the config, or replaced where another config
-# of the project still needs it.
+# Without it, what they remove or replace stays until the config reads cleanly.
+for args in "unuse dummy" "upgrade --prune" "upgrade --prune dummy@1"; do
+  setup 'tiny = "1.0.0"'
+  mise uninstall -q dummy@1.1.0
+  printf '[brand_new]\nx = 1\n[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
+  assert_succeed "mise -C proj $args"
+  assert_contains "mise -C other prune --yes 2>&1" "dummy@1.0.0 is kept"
+  assert_directory_exists "$version"
+  printf '[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+  assert_succeed "mise -C other prune --yes"
+  assert_directory_not_exists "$version"
+done
+
+# So does what is only removed from the config, if it breaks before the next prune.
 setup 'tiny = "1.0.0"'
-printf '[brand_new]\nx = 1\n[tools]\ndummy = "1.0.0"\n' >"$root/proj/mise.toml"
 assert_succeed "mise -C proj unuse --no-prune dummy"
+damage "invalid"
 assert_succeed "mise -C other prune --yes"
-assert_directory_not_exists "$version"
+assert_directory_exists "$version"
+
+# An upgrade leaves alone what another config of the project needed.
 setup 'dummy = "1.0.0"'
+mise uninstall -q dummy@1.1.0 2>/dev/null || true
 mkdir "$root/other/child"
 printf '[tools]\ndummy = "1"\n' >"$root/other/child/mise.toml"
 mise trust -q "$root/other/child/mise.toml"
 rm -rf "$root/proj"
-printf '[tool]\ndummy = "1.0.0"\n[tools]\ntiny = "1"\n' >"$root/other/mise.toml"
-mise install -q tiny@1.0.0
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ndummy = "2.0.0"\n' >"$root/other/mise.toml"
+mise install -q dummy@2.0.0
 assert_succeed "mise -C other/child upgrade --prune"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
 assert_directory_exists "$version"
@@ -134,22 +149,21 @@ printf '[tools\n' >"$root/other/child/mise.toml"
 assert_succeed "mise -C '$HOME' prune --yes"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
 
-# Neither --no-prune nor a version argument changes that.
-for args in "--no-prune" "--prune dummy@1"; do
-  setup 'tiny = "1.0.0"'
-  mise uninstall -q dummy@1.1.0 # so that there is something to upgrade
-  printf '[brand_new]\nx = 1\n[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
-  assert_succeed "mise -C proj upgrade $args"
-  assert_succeed "mise -C other prune --yes"
-  assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
-  assert_directory_not_exists "$version"
-done
-
 # What a task still needs is not forgotten with the tool of the project.
 setup 'tiny = "1.0.0"'
 printf '[tools]\ndummy = "1.0.0"\n[tasks.a]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >"$root/proj/mise.toml"
 assert_succeed "mise -C proj unuse --no-prune dummy"
 damage "invalid"
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+
+# Nor with another version of it, when the task file breaks before the edit.
+setup 'tiny = "1.0.0"'
+printf '[task_config]\nincludes = ["tasks.toml"]\n[tools]\ndummy = "2.0.0"\n' >"$root/proj/mise.toml"
+printf '[a]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >"$root/proj/tasks.toml"
+assert_succeed "mise -C proj install"
+printf '[a\n' >"$root/proj/tasks.toml"
+assert_succeed "mise -C proj unuse --no-prune dummy"
 assert_succeed "mise -C other prune --yes"
 assert_directory_exists "$version"
 
