@@ -62,7 +62,35 @@ assert "grep -c '$warning' <<<'$output'" "1"
 # Still due.
 assert "jq '.entries[].remove_after' '$state'" "1"
 
+echo "=== several at once warn once ==="
+rm "$MISE_STATE_DIR/tool-purgatory.hidden-check"
+cat later.json >"$state"
+cat <<'EOF' >parallel.sh
+state="$MISE_STATE_DIR/tool-purgatory.json"
+cat due.json >"$state"
+for _ in 1 2 3 4 5 6 7 8; do mise current & done
+wait
+EOF
+output="$(eval "$restricted bash parallel.sh" 2>&1)"
+echo "$output"
+assert "grep -c '$warning' <<<'$output'" "1"
+assert "ls $install"
+
+echo "=== what an interrupted cleanup removed already is finished ==="
+# 1.0.1 is due as well, but still installed.
+other="$MISE_DATA_DIR/installs/dummy/1.0.1"
+jq --arg path "$other" '.entries.other = (.entries[] | .install_path = $path)' later.json >both.json
+cat both.json >"$state"
+jq '.entries[].remove_after = 1' both.json >due.json
+mv "$install" removed
+ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/dummy/1.0"
+eval "$restricted bash parallel.sh"
+assert "jq -r '.entries[].install_path' '$state'" "$other"
+assert "jq '.entries[].remove_after' '$state'" "1"
+assert "ls $other"
+assert "readlink '$MISE_DATA_DIR/installs/dummy/1.0'" "./1.0.1"
+
 # The first mise that sees every process removes the version.
 mise current >/dev/null
-assert_fail "ls $install"
+assert_fail "ls $other"
 assert_fail "test -f '$state'"
