@@ -175,4 +175,10 @@ test("label config examples while preserving CLI output and explicit languages",
     [output, config.replace("```", "```toml"), explicit].join("\n\n"),
   );
   assert.equal(labelConfigExamples(labeled), labeled);
+  const adjacent = output + '\n[tools]\nnode = "24"\n';
+  assert.equal(labelConfigExamples(adjacent), adjacent);
+  assert.equal(
+    labelConfigExamples(config.replaceAll("\n", "\r\n")),
+    config.replace("```", "```toml").replaceAll("\n", "\r\n"),
+  );
 });

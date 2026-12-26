@@ -112,13 +112,38 @@ const commands = computed(() =>
                 <span v-if="focused && plan.edges.get(focused)?.length">
                   after {{ plan.edges.get(focused)?.join(", ") }}</span
                 >
-                <template v-for="(command, i) in commands" :key="i">
-                  <div v-if="command !== null" class="command">
-                    {{ command }}
-                  </div>
-                  <p v-else>See the editor for this structured step.</p>
+                <p v-if="commands.file">
+                  Script file <code>{{ commands.file }}</code>
+                </p>
+                <template
+                  v-for="(steps, label) in {
+                    run: commands.run,
+                    run_windows: commands.windows,
+                  }"
+                  :key="label"
+                >
+                  <template v-if="steps?.length">
+                    <p v-if="commands.windows !== undefined">
+                      {{ label === "run" ? "Default" : "Windows" }}
+                    </p>
+                    <template v-for="(command, i) in steps" :key="i">
+                      <div v-if="command !== null" class="command">
+                        {{ command }}
+                      </div>
+                      <p v-else>See the editor for this structured step.</p>
+                    </template>
+                  </template>
                 </template>
-                <p v-if="!commands.length">No direct shell command.</p>
+                <p v-if="commands.windows?.length === 0">Skipped on Windows.</p>
+                <p
+                  v-if="
+                    !commands.run.length &&
+                    commands.windows === undefined &&
+                    !commands.file
+                  "
+                >
+                  No inline commands.
+                </p>
               </div>
               <p v-if="plan.edges.size > 1">
                 Select a task in the graph to inspect its commands.

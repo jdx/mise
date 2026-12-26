@@ -109,14 +109,26 @@ run = "echo Testing"
   "Blank file": "",
 };
 
-export function taskCommands(task: unknown) {
-  const run =
-    typeof task === "string" || Array.isArray(task)
-      ? task
-      : new Map(entries(task)).get("run");
+function scripts(run: unknown) {
   if (run === undefined) return [];
   // Preserve the position of structured steps even though we only show shell text.
   return (Array.isArray(run) ? run : [run]).map((item): string | null =>
     typeof item === "string" ? item : null,
   );
+}
+
+// Show declared fields, without guessing which platform will run the task.
+// An absent run_windows inherits run, while an empty list skips the task.
+export function taskCommands(task: unknown) {
+  const fields = new Map(entries(task));
+  const run =
+    typeof task === "string" || Array.isArray(task) ? task : fields.get("run");
+  const file = fields.get("file");
+  return {
+    run: scripts(run),
+    windows: fields.has("run_windows")
+      ? scripts(fields.get("run_windows"))
+      : undefined,
+    file: typeof file === "string" ? file : undefined,
+  };
 }

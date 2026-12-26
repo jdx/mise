@@ -211,28 +211,43 @@ test("playground examples preview commands without executing them", () => {
     ["test", "syntax"],
     ["check"],
   ]);
-  assert.deepEqual(taskCommands(python.tasks.get("test")), [
+  assert.deepEqual(taskCommands(python.tasks.get("test")).run, [
     "python -m unittest discover",
   ]);
   const tools = preview(playgroundExamples["Tool versions"]);
-  assert.deepEqual(taskCommands(tools.tasks.get("versions")), [
+  assert.deepEqual(taskCommands(tools.tasks.get("versions")).run, [
     "node --version",
     "go version",
     "rustc --version",
   ]);
-  assert.deepEqual(taskCommands("echo hello"), ["echo hello"]);
+  assert.deepEqual(taskCommands("echo hello").run, ["echo hello"]);
   const shorthand = preview('[tasks]\ncheck = ["node --version", "npm test"]');
-  assert.deepEqual(taskCommands(shorthand.tasks.get("check")), [
+  assert.deepEqual(taskCommands(shorthand.tasks.get("check")).run, [
     "node --version",
     "npm test",
   ]);
   const parallel = { parallel: ["cargo test", "cargo doc"] };
-  assert.deepEqual(taskCommands({ run: [parallel] }), [null]);
+  assert.deepEqual(taskCommands({ run: [parallel] }).run, [null]);
   assert.deepEqual(
-    taskCommands({ run: ["echo start", parallel, "echo done"] }),
+    taskCommands({ run: ["echo start", parallel, "echo done"] }).run,
     ["echo start", null, "echo done"],
   );
-  assert.deepEqual(taskCommands({ depends: ["test"] }), []);
+  assert.deepEqual(taskCommands({ depends: ["test"] }).run, []);
+  const dual = taskCommands({
+    run: "build.sh",
+    run_windows: ["build.cmd", parallel],
+  });
+  assert.deepEqual(dual.run, ["build.sh"]);
+  assert.deepEqual(dual.windows, ["build.cmd", null]);
+  assert.deepEqual(taskCommands({ run_windows: "test.cmd" }).windows, [
+    "test.cmd",
+  ]);
+  assert.deepEqual(taskCommands({ run_windows: [] }).windows, []);
+  assert.equal(taskCommands("test").windows, undefined);
+  assert.equal(
+    taskCommands({ file: "scripts/build.sh" }).file,
+    "scripts/build.sh",
+  );
   const broken = preview(playgroundExamples["Dependency cycle"]);
   assert.throws(() => graph(broken.tasks, "build"), /build → test → build/);
   assert.equal(preview(playgroundExamples["Blank file"]).tasks.size, 0);

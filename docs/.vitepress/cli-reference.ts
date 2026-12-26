@@ -1,5 +1,6 @@
 // Add mise-specific website navigation after usage generates docs/cli.
 // Command prose, arguments, flags, and visibility still come from mise.usage.kdl.
+import MarkdownIt from "markdown-it";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -332,11 +333,21 @@ export function guideForCommand(name: string): [string, string] {
 
 // usage turns indented help into unlabeled fences. Mark config blocks in the
 // Markdown itself so the site, the parser checks and the bundled docs agree.
+const markdown = new MarkdownIt();
 export function labelConfigExamples(page: string): string {
-  return page.replace(
-    /^```(?=\r?\n\[[\w.-]+\]\r?\n[ \t]*[\w.-]+[ \t]*=)/gm,
-    "```toml",
-  );
+  const lines = page.split("\n");
+  for (const fence of markdown.parse(page, {})) {
+    if (
+      fence.type === "fence" &&
+      fence.map &&
+      !fence.info.trim() &&
+      /^\[[\w.-]+\]\n[ \t]*[\w.-]+[ \t]*=/.test(fence.content)
+    ) {
+      const start = fence.map[0];
+      lines[start] = lines[start].replace(/^```(?=\s*$)/, "```toml");
+    }
+  }
+  return lines.join("\n");
 }
 
 export function rewriteSettingsLink(page: string): string {
