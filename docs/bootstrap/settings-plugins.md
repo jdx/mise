@@ -68,7 +68,9 @@ named `macos`, `git`, or `host`.
 Sections merge across config files key by key, and a more local file's value
 wins, as for the rest of `[bootstrap]`. `desk_plugin` and `desk-plugin` name
 the same plugin, so their sections merge too. `appearance = { blur = true }` and
-`"appearance.blur" = true` set the same key. When `mise bootstrap` reads several
+`"appearance.blur" = true` set the same key. A quoted key that continues another
+with a dot, such as `"com.example.overlay"` beside `"com.example"`, is a
+separate key. When `mise bootstrap` reads several
 independent config roots, they must not set a key to different values; mise
 refuses to apply settings when they do.
 

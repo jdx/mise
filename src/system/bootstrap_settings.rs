@@ -93,10 +93,7 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
         let mut root: Vec<(String, KeyedValues)> = merged
             .into_iter()
             .map(|(plugin, table)| {
-                let mut values = IndexMap::new();
-                flatten("", table, &mut values);
-                let values = values
-                    .into_iter()
+                let values = dotted_values(table)
                     .map(|(key, value)| (key.clone(), (key, value)))
                     .collect();
                 (plugin, values)
@@ -147,20 +144,11 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
     Ok(sections)
 }
 
-fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
-    for (key, value) in table {
-        let key = if prefix.is_empty() {
-            key
-        } else {
-            format!("{prefix}.{key}")
-        };
-        match value {
-            toml::Value::Table(table) => flatten(&key, table, out),
-            value => {
-                out.insert(key, toml_to_json(value));
-            }
-        }
-    }
+/// The values of a table `merge_settings_table` built, which is already keyed by dotted keys.
+fn dotted_values(table: toml::Table) -> impl Iterator<Item = (String, Json)> {
+    table
+        .into_iter()
+        .map(|(key, value)| (key, toml_to_json(value)))
 }
 
 /// Each value in a `[bootstrap.settings.git]` table with its path of TOML keys, which
@@ -682,8 +670,7 @@ mod tests {
         )
         .unwrap();
         mise_system::merge_settings_table(&mut base, higher);
-        let mut values = IndexMap::new();
-        flatten("", base, &mut values);
+        let values: IndexMap<_, _> = dotted_values(base).collect();
         assert_eq!(values["appearance.blur"], json!(true));
         assert_eq!(values["appearance.size"], json!(2));
         assert_eq!(values["monitors.list"], json!(["b", "c"]));
@@ -702,11 +689,25 @@ mod tests {
         let higher: toml::Table = toml::from_str("appearance = { blur = true }").unwrap();
         mise_system::merge_settings_table(&mut base, lower);
         mise_system::merge_settings_table(&mut base, higher);
-        let mut values = IndexMap::new();
-        flatten("", base, &mut values);
+        let values: IndexMap<_, _> = dotted_values(base).collect();
         assert_eq!(values["appearance.blur"], json!(true));
         assert_eq!(values["appearance.size"], json!(2));
         assert_eq!(values.len(), 2);
+    }
+
+    #[test]
+    fn a_key_and_its_dotted_continuation_are_both_kept() {
+        for keys in [
+            "\"com.example\" = true\n\"com.example.overlay\" = false",
+            "\"com.example.overlay\" = false\n\"com.example\" = true",
+        ] {
+            let mut base = toml::Table::new();
+            mise_system::merge_settings_table(&mut base, toml::from_str(keys).unwrap());
+            let values: IndexMap<_, _> = dotted_values(base).collect();
+            assert_eq!(values["com.example"], json!(true));
+            assert_eq!(values["com.example.overlay"], json!(false));
+            assert_eq!(values.len(), 2);
+        }
     }
 
     #[test]
