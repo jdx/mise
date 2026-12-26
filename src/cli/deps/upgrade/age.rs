@@ -75,6 +75,7 @@ impl ProjectLock {
         let mut cache = BTreeMap::new();
         execute(&cmd)?;
         let mut seen = BTreeSet::new();
+        let mut unlock = Vec::<String>::new();
         loop {
             if !candidate.symlink_metadata()?.is_file() {
                 bail!("invalid Cargo.lock candidate");
@@ -83,7 +84,10 @@ impl ProjectLock {
             let current = packages(&contents)?;
             let mut blocked = None;
             let mut advanced = false;
-            if !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>()) {
+            let mut stalled = Vec::new();
+            if unlock.is_empty()
+                && !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>())
+            {
                 bail!("could not satisfy release cutoff, Cargo repeated a previous resolution");
             }
             'packages: for pkg in current.difference(&old) {
@@ -133,15 +137,23 @@ impl ProjectLock {
                     };
                 // A young child can be pinned by another newly selected
                 // crate. Try the other candidates before giving up on it.
+                let spec = format!("{}@{}", pkg.name, pkg.version);
                 for version in versions {
                     let mut precise = cmd.clone();
                     precise.args = vec![
                         "update".into(),
                         "-p".into(),
-                        format!("{}@{}", pkg.name, pkg.version),
+                        spec.clone(),
                         "--precise".into(),
                         version,
                     ];
+                    // Cargo applies --precise to the first -p. Additional
+                    // packages can move with it in the same resolution.
+                    for other in &unlock {
+                        if other != &spec {
+                            precise.args.extend(["-p".into(), other.clone()]);
+                        }
+                    }
                     precise.description = format!("cargo {}", precise.args.join(" "));
                     if let Err(err) = execute(&precise) {
                         self.check_files()?;
@@ -156,8 +168,16 @@ impl ProjectLock {
                     advanced = true;
                     break 'packages;
                 }
+                stalled.push(spec);
             }
-            if !advanced {
+            if advanced {
+                unlock.clear();
+            } else if unlock.is_empty() && stalled.len() > 1 {
+                // Two parents can pin the same child exactly (web-sys and
+                // wasm-bindgen-futures both pin js-sys). If no single crate
+                // can move, retry this candidate once with those pins free.
+                unlock = stalled;
+            } else {
                 if let Some(err) = blocked {
                     return Err(err);
                 }
@@ -336,6 +356,64 @@ mod tests {
             std::fs::read_to_string(&lock.lockfile).unwrap(),
             entry("1.0.0")
         );
+    }
+
+    #[tokio::test]
+    async fn retries_stalled_crates_together_and_rechecks_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |name: &str, version: &str| {
+            format!(
+                "[[package]]\nname='{name}'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let original = "version=4\npackage=[]\n";
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, original).unwrap();
+        let pair = |version| entry("child", version) + &entry("parent", version);
+        let expected = pair("1.0.0") + &entry("new", "1.0.0");
+        let execute = |cmd: &DepsCommand| {
+            assert_eq!(std::fs::read_to_string(&lock.lockfile)?, original);
+            let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+            let data = match args.as_slice() {
+                ["update"] => pair("1.1.0"),
+                [
+                    "update",
+                    "-p",
+                    "child@1.1.0" | "parent@1.1.0",
+                    "--precise",
+                    "1.0.0",
+                ] => {
+                    bail!("locked to the other crate");
+                }
+                [
+                    "update",
+                    "-p",
+                    "child@1.1.0",
+                    "--precise",
+                    "1.0.0",
+                    "-p",
+                    "parent@1.1.0",
+                ] => pair("1.0.0") + &entry("new", "1.1.0"),
+                ["update", "-p", "new@1.1.0", "--precise", "1.0.0"] => expected.clone(),
+                _ => panic!("unexpected command: {args:?}"),
+            };
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], data)?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        lock.resolve_cargo(&lock.command, cutoff, None, execute, async |_| {
+            Ok([("1.0.0", "2025"), ("1.1.0", "2027")]
+                .map(|(version, year)| VersionInfo {
+                    version: version.into(),
+                    created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                    ..Default::default()
+                })
+                .to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), expected);
     }
 
     #[tokio::test]
