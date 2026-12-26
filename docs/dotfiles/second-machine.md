@@ -22,12 +22,13 @@ is shared. For real files, [review the entire history before connecting](/dotfil
 ## Make two temporary homes
 
 Use Bash on Linux or macOS with Git and mise on PATH. Run the following
-blocks in the same shell. The helper gives each machine its own `HOME`
-and points mise at an empty system config directory so host settings
-can't disable history. The repository stays on this computer.
+blocks in the same shell. The helper gives each machine its own `HOME`.
+It points mise at an empty system config directory and stops project
+config discovery at `$lab`. The repository stays on this computer.
 
 ```bash
 lab=$(mktemp -d) &&
+  lab=$(cd "$lab" && pwd -P) &&
   mkdir "$lab/laptop" "$lab/desktop" "$lab/system" &&
   git init --bare -b main "$lab/setup.git"
 
@@ -35,7 +36,7 @@ demo_home() (
   cd "$lab/$1" || exit 1
   shift
   env -i HOME="$PWD" PATH="$PATH" MISE_YES=1 \
-    MISE_SYSTEM_CONFIG_DIR="$lab/system" \
+    MISE_SYSTEM_CONFIG_DIR="$lab/system" MISE_CEILING_PATHS="$lab" \
     GIT_AUTHOR_NAME=Demo GIT_AUTHOR_EMAIL=demo@example.org \
     GIT_COMMITTER_NAME=Demo GIT_COMMITTER_EMAIL=demo@example.org "$@"
 )
