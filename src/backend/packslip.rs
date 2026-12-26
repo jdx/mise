@@ -3336,6 +3336,8 @@ impl Backend for PackslipBackend {
             ctx.pr.as_ref(),
         )
         .await?;
+        // The outage that kept a skill away can have kept a man page away too.
+        crate::packslip::install_man_pages(&install_path, &statement, artifact.as_ref())?;
         // The shared install flow runs the configured postinstall hook before
         // `verify_repaired_install`. A hook can provide the last declared
         // skill, so defer this check until after that hook just like a fresh
