@@ -10181,6 +10181,8 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     )?;
 
     std::fs::write(repo.join("unrelated.ttf"), "another font")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("fonts", repo.join("current"))?;
 
     // Use --initial-branch to avoid depending on the configured default branch name.
     let repo_str = repo.to_string_lossy().to_string();
@@ -10307,6 +10309,17 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         std::fs::read_to_string(stage.join("font.ttf"))?,
         "branch content"
     );
+
+    #[cfg(unix)]
+    {
+        let mut linked = cask;
+        linked.url_specs.only_path = Some("current/sample".into());
+        let stage = rt.block_on(fetch_git_clone_and_stage(&linked, None))?;
+        assert_eq!(
+            std::fs::read_to_string(stage.join("font.ttf"))?,
+            "branch content"
+        );
+    }
     Ok(())
 }
 

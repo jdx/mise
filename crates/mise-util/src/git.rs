@@ -324,6 +324,7 @@ impl Git {
         cmd.arg("--").arg(url).arg(&self.dir).execute()?;
 
         if let Some(path) = only_path {
+            let path = self.checkout_path(path)?;
             // Checkout lazily fetches the needed blobs. Treat metadata as a
             // literal filename even if it contains pathspec magic or globs.
             git_cmd!(
@@ -340,6 +341,31 @@ impl Git {
             self.checkout(revision)?;
         }
         Ok(())
+    }
+
+    // A pathspec cannot traverse a symlink or bring along its target. Use
+    // the full checkout for linked directories and let the caller validate
+    // the resolved path. ls-tree only reads trees, never the linked blobs.
+    fn checkout_path<'a>(&self, path: &'a Path) -> Result<&'a Path> {
+        for component in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            let entry = git_cmd!(
+                &self.dir,
+                "--literal-pathspecs",
+                "ls-tree",
+                "HEAD",
+                "--",
+                component
+            )
+            .read()?;
+            if entry.starts_with("120000 ") {
+                return Ok(Path::new("."));
+            }
+            // Git found this entry, so none of its parents can be links.
+            if !entry.is_empty() {
+                break;
+            }
+        }
+        Ok(path)
     }
 
     fn clone_with_gix(&self, url: &str, ref_name: Option<&str>) -> Result<()> {
