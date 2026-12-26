@@ -14,6 +14,8 @@ and documentation shipped with the mise on your `PATH`.
 
 The hook does not trust projects or install missing tools. Review the project
 config before trusting it. Run `mise install` to install its tools.
+If the project declares lazy tools, calling one through its shim can install
+it on first use, just as it can in an activated interactive shell.
 
 ## Development
 

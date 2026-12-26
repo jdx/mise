@@ -261,6 +261,14 @@ Retry failed test-tools with grace period for recent upstream releases
 - **`--grace-period`** — Ignore failures from tools whose upstream released &lt;7 days ago
 - **`--check-only`** — Skip retrying tools, only check grace period (use with --grace-period)
 
+## `test:agent-plugins`
+
+- Depends: build
+
+- **Usage:** `test:agent-plugins`
+
+test coding agent plugins with the built mise
+
 ## `test:build-perf-workspace`
 
 - **Usage:** `test:build-perf-workspace`

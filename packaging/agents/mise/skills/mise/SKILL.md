@@ -14,6 +14,12 @@ If `mise` is not found, try `~/.local/bin/mise`. If that is missing too, tell th
 
 If the command fails or lists no `mise` entry, this mise is too old to carry the skill or has `skills.builtin` turned off. Use `mise <command> --help` and <https://mise.jdx.dev/llms.txt>, which may describe a newer release.
 
-When mise reports that a config is not trusted, do not run `mise trust` yourself. Show the user the file and let them decide: a trusted config can run code.
+Before executing anything from the project, run `mise status`. If the config is untrusted or you cannot establish trust, stop and show the user the file. Never run `mise trust` yourself. A trusted config can run code.
 
-Run `mise status` to see what the project configures and `mise tasks` to find existing tasks. Prefer `mise run TASK` when a task already does the work. If your shell lacks mise activation, run project commands with `mise exec -- COMMAND` from the intended working directory. For shell expansion use `mise exec -- sh -c 'echo "$NODE_ENV"'`. Never dump the environment to check activation. Ask before installing missing tools.
+Set `__MISE_REQUIRE_EXPLICIT_TRUST=agent` and `MISE_AUTO_INSTALL=0` for project mise commands so a command cannot grant trust or request automatic tool installation. Ask before installing missing tools. Check `mise tasks` for an existing task before writing a new command. For example:
+
+```sh
+__MISE_REQUIRE_EXPLICIT_TRUST=agent MISE_AUTO_INSTALL=0 mise run test
+```
+
+If your shell lacks mise activation, use the same environment with `mise exec -- COMMAND` from the intended working directory. Never dump the environment to check activation.

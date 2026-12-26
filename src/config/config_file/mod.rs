@@ -1163,18 +1163,23 @@ pub fn untrusted_env_files() -> Vec<(PathBuf, Option<PathBuf>)> {
 /// The variable is inherited, so a `mise` a task starts follows it too.
 pub const REQUIRE_EXPLICIT_TRUST_ENV: &str = "__MISE_REQUIRE_EXPLICIT_TRUST";
 
-static REQUIRE_EXPLICIT_TRUST: Lazy<AtomicBool> = Lazy::new(|| {
-    AtomicBool::new(std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| !v.is_empty()))
+static REQUIRE_EXPLICIT_TRUST: Lazy<bool> =
+    Lazy::new(|| std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| !v.is_empty()));
+
+// The agent plugin passes "agent" to cover mise processes started by a trusted
+// template as well. Existing callers (e.g. run --at) keep their CI trust policy.
+static AGENT_TRUST: Lazy<AtomicBool> = Lazy::new(|| {
+    AtomicBool::new(std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| v == "agent"))
 });
 
-/// Require the same explicit trust for an agent's environment lookup as for an MCP child.
-pub fn require_explicit_trust() {
-    REQUIRE_EXPLICIT_TRUST.store(true, Ordering::Relaxed);
+/// Require prior trust even in CI for the agent's environment lookup.
+pub fn require_agent_trust() {
+    AGENT_TRUST.store(true, Ordering::Relaxed);
 }
 
 /// Whether this process trusts nothing on its own. See [`REQUIRE_EXPLICIT_TRUST_ENV`].
 pub fn requires_explicit_trust() -> bool {
-    REQUIRE_EXPLICIT_TRUST.load(Ordering::Relaxed)
+    *REQUIRE_EXPLICIT_TRUST || AGENT_TRUST.load(Ordering::Relaxed)
 }
 
 pub fn set_implicitly_trust_active_config(enabled: bool) {
@@ -1755,7 +1760,7 @@ fn is_trusted_without_config_paths(
             return false;
         }
     } else if mise_util::testing::in_tests()
-        || (*mise_util::env::IS_CI && !requires_explicit_trust())
+        || (*mise_util::env::IS_CI && !AGENT_TRUST.load(Ordering::Relaxed))
     {
         // CI alone cannot authorize a lookup on someone else's behalf.
         return true;

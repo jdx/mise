@@ -80,8 +80,7 @@ pub(crate) struct Env {
     #[usage(long)]
     paths: bool,
 
-    // The agent plugins pass this flag so older versions reject the lookup
-    // before loading a project that CI would otherwise trust automatically.
+    /// Require prior trust for agent environment lookups, even in CI
     #[usage(long, hide = true)]
     require_trust: bool,
 

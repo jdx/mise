@@ -58,6 +58,7 @@ test("OpenCode and Pi use the command directory and leave the parent alone", asy
     PATH: process.env.PATH,
     MISE_TRUSTED_CONFIG_PATHS: dir,
     MISE_OFFLINE: "1",
+    MISE_CD: dir,
   };
   execFileSync("mise", ["link", "http:probe@1.0.0", join(dir, "tool")], {
     cwd: dir,

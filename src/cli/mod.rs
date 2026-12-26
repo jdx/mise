@@ -1072,7 +1072,7 @@ fn init_miserc(args: &[String]) -> Result<()> {
     let (cd, require_trust) = early_config_flags(args);
     // Settings can cache a CI trust decision before the full parse.
     if require_trust {
-        config_file::require_explicit_trust();
+        config_file::require_agent_trust();
     }
     // Taken as written, like the later change of directory: no `~` expansion.
     let cd = cd.or_else(|| {
