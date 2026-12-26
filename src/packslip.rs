@@ -773,7 +773,11 @@ async fn fetch_files_inner(
                     continue;
                 };
                 let dest = base.join("repo").join(rel);
-                if dest.exists() || left_out.contains(rel) {
+                let in_skill = in_listed_skill(rel, &listed_skills);
+                // A directory is not the file, but is nothing to fetch over. In
+                // a listed skill it is still recorded below.
+                if dest.is_file() || left_out.contains(rel) || (dest.exists() && in_skill.is_none())
+                {
                     continue;
                 }
                 let Some((url, headers)) = repo_file_request(statement, rel)? else {
@@ -786,7 +790,7 @@ async fn fetch_files_inner(
                 // Agents read a skill's directory, so nothing goes into one that
                 // its signed list does not name. SKILL.md comes only with the
                 // whole skill, since it marks the skill as finished.
-                let expected = match in_listed_skill(rel, &listed_skills) {
+                let expected = match in_skill {
                     Some((_, None)) => {
                         warn!(
                             "{}: {rel} is in a skill's directory, but the packslip does not list it there",
@@ -836,7 +840,7 @@ async fn fetch_files_inner(
     // A file that arrived with its skill is not left out, whichever of the two
     // came first and whether it took a retry. The record then only depends on
     // the release, which a locked digest of the tree needs.
-    left_out.retain(|rel| !base.join("repo").join(rel).exists());
+    left_out.retain(|rel| !base.join("repo").join(rel).is_file());
     let left_out_file = base.join(LEFT_OUT_FILE);
     if left_out.is_empty() {
         file::remove_file_if_exists(&left_out_file)?;
@@ -3267,6 +3271,16 @@ mod tests {
             ("/repos/o/r/contents/skills/s?ref=abc", listing),
             ("/repos/o/r/contents/skills/s/SKILL.md?ref=abc", "skill"),
             ("/repos/o/r/contents/skills/s/a.md?ref=abc", "a"),
+            (
+                "/repos/o/r/contents/skills/d?ref=abc",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/d/SKILL.md?ref=abc", "skill"),
+            (
+                "/repos/o/r/contents/skills/d/refs?ref=abc",
+                r#"[{"name":"b.md","type":"file"}]"#,
+            ),
+            ("/repos/o/r/contents/skills/d/refs/b.md?ref=abc", "b"),
             ("/raw/o/r/abc/skills/s/a.md", "a"),
             ("/raw/o/r/abc/skills/s/extra.md", "extra"),
             ("/raw/o/r/abc/skills/sibling.md", "sibling"),
@@ -3373,6 +3387,30 @@ mod tests {
         let pr = crate::ui::progress_report::QuietReport::new();
         fetch_files(&tv, &statement, None, None, &pr).await.unwrap();
         assert!(!record.exists());
+
+        // A directory of the skill is not the file a resource names, whichever
+        // of the two comes first.
+        for resources in [
+            r#"[
+            {"kind":"doc","repo":"skills/d/refs"},
+            {"kind":"skill","name":"d","repo":"skills/d"}
+        ]"#,
+            r#"[
+            {"kind":"skill","name":"d","repo":"skills/d"},
+            {"kind":"doc","repo":"skills/d/refs"}
+        ]"#,
+        ] {
+            let files = [("SKILL.md", "skill"), ("refs/b.md", "b")];
+            let (root, _, fetched, present) = install(resources, &files).await;
+            fetched.unwrap();
+            assert!(present);
+            let resources = root.path().join(RESOURCES_DIR);
+            assert!(resources.join("repo/skills/d/refs/b.md").is_file());
+            assert_eq!(
+                file::read_to_string(resources.join(LEFT_OUT_FILE)).unwrap(),
+                r#"["skills/d/refs"]"#
+            );
+        }
 
         // Nor does it bring one with another digest, fetched before the skill.
         let (root, _, fetched, _) = install(
