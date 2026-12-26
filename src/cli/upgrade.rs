@@ -1912,6 +1912,7 @@ impl Upgrade {
             .collect::<Vec<_>>();
 
         let mut successful_versions = vec![];
+        let mut upgraded_tools = vec![];
         let mut install_errors = vec![];
         if !user_requests.is_empty() {
             let (installed, result) =
@@ -2095,14 +2096,23 @@ impl Upgrade {
                 let Ok(trs) = cf.to_tool_request_set() else {
                     continue;
                 };
-                if trs
+                let tools = trs
                     .tools
                     .keys()
-                    .any(|ba| backend_matches(&successful_backends, ba))
-                {
+                    .filter(|ba| backend_matches(&successful_backends, ba))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !tools.is_empty() {
                     upgraded_config_paths.insert(path.clone());
+                    upgraded_tools.push((path.clone(), tools));
                 }
             }
+            crate::toolset::replace_remembered_needs(
+                config,
+                &upgraded_tools,
+                &upgraded_config_paths,
+            )
+            .await;
             // Resolving every tracked config and stub is only worth doing when something is
             // actually up for removal — with --no-prune, or when every upgrade was in-place,
             // the answer would be discarded.
@@ -2122,15 +2132,6 @@ impl Upgrade {
                 // a project's request matches among them is what it uses now. Other
                 // projects' problems are not this upgrade's, so they are counted and
                 // summarized in one line rather than warned about one by one.
-                for (o, old) in &to_remove {
-                    let upgraded = successful_versions
-                        .iter()
-                        .any(|v| v.ba() == o.tool_version.ba());
-                    if let Some(path) = o.source.path().filter(|_| upgraded) {
-                        let old = ToolVersion::new(o.tool_version.request.clone(), old.clone());
-                        crate::toolset::forget_remembered_needs(path, &[], &[old]);
-                    }
-                }
                 let (result, skipped) = crate::config::with_quiet_tracked_config_errors(async {
                     let mut needed = get_versions_needed_by_tracked_configs_excluding_locks(
                         config,
@@ -2343,6 +2344,9 @@ impl Upgrade {
             }
         }
 
+        // The lockfile may have pinned the replaced versions until now. The rebuild records
+        // what is needed after it has updated the lockfile.
+        crate::toolset::forget_remembered_needs(&upgraded_tools);
         config::rebuild_shims_and_runtime_symlinks(
             config,
             ts,

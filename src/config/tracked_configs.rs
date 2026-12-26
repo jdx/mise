@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::discovery::config_path_is_ignored;
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
@@ -432,12 +433,13 @@ fn project_tool_aliases(
 /// The tasks are the config's inline ones and those its project's task includes add (see
 /// [`included_task_definitions`]). Each task is resolved the way `mise run` resolves it, with
 /// `extends` templates merged in. A tool that fails to parse is skipped without hiding the
-/// others.
+/// others. Without `with_includes`, only the inline tasks count.
 pub(crate) fn task_tool_requests(
     config: &Arc<Config>,
     tracked: &ConfigMap,
     cf: &Arc<dyn ConfigFile>,
     workspace_graphs: &mut WorkspaceGraphCache,
+    with_includes: bool,
 ) -> (Vec<crate::toolset::ToolRequest>, Vec<String>) {
     // Templates come from this project: the tracked configs under the same roots and the
     // directories above it, plus the global configs, never from the directory prune happens to
@@ -445,11 +447,16 @@ pub(crate) fn task_tool_requests(
     // load knows, so every one of them counts and the versions of all candidates are kept.
     let dir = config_file::config_root::config_root(cf.get_path());
     let layers = project_config_layers(config, tracked, cf);
+    let included = if with_includes {
+        included_task_definitions(cf, &dir, tracked)
+    } else {
+        vec![]
+    };
     let tasks = cf
         .tasks()
         .into_iter()
         .map(|task| (task.clone(), cf.get_path().to_path_buf()))
-        .chain(included_task_definitions(cf, &dir, tracked))
+        .chain(included)
         .collect::<Vec<_>>();
     // `[monorepo.task_defaults]` of a monorepo root above this project fill in what its tasks
     // leave unset, tools included.
@@ -923,7 +930,7 @@ impl std::fmt::Display for ReadProblem {
             Self::Invalid => write!(f, "invalid"),
             Self::Include => write!(f, "an include fails to load"),
             Self::Lockfile => write!(f, "its lockfile fails to load"),
-            Self::Tools => write!(f, "its tools fail to load"),
+            Self::Tools => write!(f, "some of its tools or tasks fail to load"),
             Self::UnknownField(field) => write!(f, "unknown field `{field}`"),
         }
     }
@@ -1007,9 +1014,18 @@ pub(crate) fn count_quiet_tracked_problem() -> bool {
     mise_util::quiet_problems::count()
 }
 
+static REPORTED_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many problems with tracked configs this process has come across, shown or not. A
+/// scan compares it to tell whether something of a config was left out.
+pub(crate) fn tracked_problems_reported() -> usize {
+    REPORTED_PROBLEMS.load(Ordering::Relaxed)
+}
+
 /// Warns about a problem with a tracked config or stub, or counts it and logs it at
 /// debug level inside [`with_quiet_tracked_config_errors`].
 pub(crate) fn report_tracked_problem(message: &str) {
+    REPORTED_PROBLEMS.fetch_add(1, Ordering::Relaxed);
     if count_quiet_tracked_problem() {
         debug!("{message}");
     } else {

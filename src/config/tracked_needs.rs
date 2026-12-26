@@ -10,6 +10,7 @@
 //! name it shares, and an older mise ignores it.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,17 +93,24 @@ fn read(dir: &Path, config: &Path) -> Option<Record> {
         .ok()
 }
 
-/// Replaces the record of `config` with what `change` makes of it. The record is read again
-/// under a lock, so that nothing another mise wrote meanwhile is lost.
-fn update(dir: &Path, config: &Path, change: impl Fn(&Record) -> Record) -> Result<()> {
-    let _lock = crate::lock_file::get(dir, false)?;
+/// Locks all records. The lock file is beside them, not in the cache directory, which
+/// processes sharing the records need not share.
+fn lock(dir: &Path) -> Result<fslock::LockFile> {
+    crate::lock_file::LockFile::at(&dir.with_extension("lock")).lock()
+}
+
+/// Replaces the record of `config` with what `change` makes of it, and returns that. The
+/// record is read under the lock, so that nothing another mise wrote meanwhile is lost.
+fn update(dir: &Path, config: &Path, change: impl Fn(&Record) -> Record) -> Result<Record> {
+    let _lock = lock(dir)?;
     let old = read(dir, config);
     let new = change(&old.clone().unwrap_or_default());
-    if old.as_ref() == Some(&new) {
-        return Ok(());
+    if old.as_ref() != Some(&new) {
+        file::create_dir_all(dir)?;
+        let path = dir.join(hash_to_str(&config));
+        file::write_atomic_unsynced(path, serde_json::to_string(&new)?)?;
     }
-    file::create_dir_all(dir)?;
-    file::write_atomic_unsynced(dir.join(hash_to_str(&config)), serde_json::to_string(&new)?)
+    Ok(new)
 }
 
 static PREVIEWS: AtomicUsize = AtomicUsize::new(0);
@@ -154,16 +162,17 @@ fn note_read_in(
     let (now, max_age) = (now(), Tracker::max_age());
     let old = read(dir, config);
     let change = |old: &Record| old.after_read(needs.clone(), complete, now, max_age);
-    let new = change(&old.clone().unwrap_or_default());
-    if save
-        && old.as_ref() != Some(&new)
-        && let Err(err) = update(dir, config, change)
-    {
-        // Only protects versions while the config cannot be read, so it is no reason to fail.
-        debug!(
-            "failed to remember what {} needs: {err:#}",
-            config.display()
-        );
+    let mut new = change(&old.clone().unwrap_or_default());
+    if save && old.as_ref() != Some(&new) {
+        match update(dir, config, change) {
+            Ok(written) => new = written,
+            // Only protects versions while the config cannot be read, so it is no reason
+            // to fail.
+            Err(err) => debug!(
+                "failed to remember what {} needs: {err:#}",
+                config.display()
+            ),
+        }
     }
     new.earlier_keys(now, max_age)
 }
@@ -182,16 +191,17 @@ pub(crate) fn of_unread(config: &Path) -> Option<BTreeSet<Key>> {
     Some(keys)
 }
 
-/// Drops `keys` from the record of `config`: the user replaced or removed them there.
-pub(crate) fn forget(config: &Path, keys: &BTreeSet<Key>) {
+/// Drops the keys that are `dropped` from the record of `config`: the user replaced or
+/// removed them there.
+pub(crate) fn forget(config: &Path, dropped: impl Fn(&Key) -> bool) {
     if read(&TRACKED_NEEDS, config).is_none() {
         return;
     }
     let change = |old: &Record| {
         let mut new = old.clone();
-        new.needs.retain(|key| !keys.contains(key));
+        new.needs.retain(|key| !dropped(key));
         new.earlier
-            .retain(|(tool, dir, _)| !keys.contains(&(tool.clone(), dir.clone())));
+            .retain(|(tool, dir, _)| !dropped(&(tool.clone(), dir.clone())));
         new
     };
     if let Err(err) = update(&TRACKED_NEEDS, config, change) {
@@ -210,20 +220,32 @@ fn clean_in(dir: &Path, tracked: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    let is_untracked = |name: &OsStr| {
+        fs::symlink_metadata(tracked.join(name))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    };
+    let untracked = entries
+        .flatten()
+        .map(|entry| entry.file_name())
         // Anything else is another mise's unfinished write.
-        let is_record = name
-            .to_str()
-            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_hexdigit()));
-        let untracked = fs::symlink_metadata(tracked.join(&name))
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        if is_record
-            && untracked
-            && let Err(err) = fs::remove_file(entry.path())
-        {
-            debug!("failed to remove {}: {err}", entry.path().display());
+        .filter(|name| {
+            name.to_str()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .filter(|name| is_untracked(name))
+        .collect::<Vec<_>>();
+    if untracked.is_empty() {
+        return;
+    }
+    let removed = lock(dir).and_then(|_lock| {
+        // Another mise tracks a config before it writes the record.
+        for name in untracked.iter().filter(|name| is_untracked(name)) {
+            fs::remove_file(dir.join(name))?;
         }
+        Ok(())
+    });
+    if let Err(err) = removed {
+        debug!("failed to remove records in {}: {err:#}", dir.display());
     }
 }
 
@@ -303,15 +325,20 @@ mod tests {
         let config = tmp.path().join("mise.toml");
         let dir = tmp.path().join("needs");
         let names = ["a", "b", "c", "d", "e", "f"];
-        std::thread::scope(|scope| {
-            for name in names {
-                scope.spawn(|| note_read_in(&dir, &config, keys(&[name]), false, true));
-            }
+        let protected = std::thread::scope(|scope| {
+            names
+                .map(|name| {
+                    let (dir, config) = (&dir, &config);
+                    scope.spawn(move || note_read_in(dir, config, keys(&[name]), false, true))
+                })
+                .map(|scan| scan.join().unwrap())
         });
         let record = read(&dir, &config).unwrap();
         let mut known = record.earlier_keys(now(), MAX_AGE);
         known.extend(record.needs);
         assert_eq!(known, keys(&names));
+        // The scan that wrote last protects what the others added after it started.
+        assert!(protected.iter().any(|keys| keys.len() == names.len() - 1));
     }
 
     #[test]
