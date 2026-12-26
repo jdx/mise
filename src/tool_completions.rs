@@ -97,10 +97,15 @@ pub(crate) async fn ensure_registry_not_gated(
         .iter()
         .find(|completion| completion.command == command && completion.covers(shell));
     // `command` may name the tool rather than one of its executables
-    if found.is_none() && backend.which(config, tv, command).await?.is_none() {
+    if found.is_none()
+        && backend
+            .which_spawnable(config, tv, command)
+            .await?
+            .is_none()
+    {
         for completion in listed.iter().filter(|completion| completion.covers(shell)) {
             if backend
-                .which(config, tv, completion.command)
+                .which_spawnable(config, tv, completion.command)
                 .await?
                 .is_some()
             {
@@ -490,17 +495,18 @@ pub(crate) async fn command_of(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
     tv: &ToolVersion,
+    named: &str,
     shell: &str,
 ) -> Result<Option<String>> {
     let declared = declared(config);
     // A command the config turns off has no completion to ask for, and none from the
     // registry either.
-    let mut names: Vec<String> = declared
+    let mut names: Vec<_> = declared
         .iter()
         .filter(|(_, declared)| {
             declared.decl.covers(shell) && !matches!(declared.decl, CompletionDecl::Off(_))
         })
-        .map(|(command, _)| command.clone())
+        .map(|(command, entry)| (command.as_str(), entry.decl.file(shell).is_some()))
         .collect();
     for completion in registry_defaults(tv) {
         if completion.covers(shell)
@@ -508,13 +514,26 @@ pub(crate) async fn command_of(
                 .get(completion.command)
                 .is_some_and(|declared| declared.decl.covers(shell))
         {
-            names.push(completion.command.to_string());
+            names.push((
+                completion.command,
+                matches!(completion.source, CompletionSource::File(_)),
+            ));
         }
     }
     let mut commands = vec![];
-    for name in names {
-        if backend.which(config, tv, &name).await?.is_some() {
-            commands.push(name);
+    for (name, file) in names {
+        // A file can sit beside an interpreter script on Windows. Keep the
+        // existing spawnable lookup for tool-name aliases of generators.
+        let path = if file {
+            backend.which(config, tv, name).await?
+        } else {
+            backend.which_spawnable(config, tv, name).await?
+        };
+        if path.is_some() {
+            if file && name == named {
+                return Ok(Some(name.to_owned()));
+            }
+            commands.push(name.to_owned());
         }
     }
     if commands.len() > 1 {

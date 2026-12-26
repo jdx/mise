@@ -25,4 +25,29 @@ powershell = "_probe.ps1"
             Pop-Location
         }
     }
+
+    It 'keeps the existing generator when the tool name matches an interpreter script' {
+        $bin = Join-Path $TestDrive 'generator'
+        New-Item -ItemType Directory -Path $bin -Force | Out-Null
+        Set-Content (Join-Path $bin 'node.ps1') 'throw "should not run"'
+        Set-Content (Join-Path $bin 'other.cmd') '@echo generated'
+        @'
+[settings]
+experimental = true
+
+[tools]
+node = "path:./generator"
+
+[completions]
+other = "other"
+'@ | Set-Content (Join-Path $TestDrive 'mise.toml')
+        Push-Location $TestDrive
+        try {
+            mise trust | Out-Null
+            mise completion powershell --tool node | Should -Be 'generated'
+            $LASTEXITCODE | Should -Be 0
+        } finally {
+            Pop-Location
+        }
+    }
 }

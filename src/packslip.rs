@@ -2206,11 +2206,9 @@ async fn find_completion(
     // declarations are keyed by command, so the second is resolved to the command they
     // have for that tool.
     let named = packslip::command_name(tool);
-    // The command being completed may be an interpreter script on Windows.
-    // Only a generator that mise runs must be directly spawnable.
-    let resolved = match backend.which(config, &tv, named).await? {
+    let resolved = match backend.which_spawnable(config, &tv, named).await? {
         Some(_) => None,
-        None => crate::tool_completions::command_of(config, &backend, &tv, shell).await?,
+        None => crate::tool_completions::command_of(config, &backend, &tv, named, shell).await?,
     };
     let command = resolved.as_deref().unwrap_or(named);
     // What `[completions]` declares for the command replaces what the release ships.
