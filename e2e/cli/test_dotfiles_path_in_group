@@ -360,3 +360,143 @@ EOF
 assert_succeed "mise dot apply --yes"
 assert_fail "mise dot apply --yes '~/linked/x'" 'is inside ~/linked, which mode = "symlink" deploys as one link'
 assert_fail "mise dot status '~/linked/x'" "use ~/linked instead"
+
+# --- a source that stops being a directory ---
+
+# what replaces it would take the place of the whole target
+mkdir -p swap ~/swapped
+echo a >swap/a
+echo keep >~/swapped/sibling
+echo file >swap-file
+cat <<EOF >mise.toml
+[dotfiles]
+"~/swapped" = { source = "$PWD/swap", mode = "copy", depends = ["$PWD/swap"] }
+"$PWD/swap" = { source = "$PWD/swap-file", mode = "copy" }
+EOF
+assert_fail "mise dot apply --dry-run --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
+assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
+assert "cat ~/swapped/sibling" "keep"
+assert "cat swap" "file"
+# also when nothing says that one entry needs the other
+rm swap
+mkdir swap
+echo a >swap/a
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/swap" = { source = "$PWD/swap-file", mode = "copy" }
+"~/swapped" = { source = "$PWD/swap", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no longer a directory"
+assert "cat ~/swapped/sibling" "keep"
+assert "cat swap/a" "a"
+
+# also when the two name the source differently: the target is not changed, and
+# keeps a link that an earlier symlink-each entry made
+mkdir -p real/linked
+echo a >real/linked/a
+ln -s real alias
+cat <<EOF >mise.toml
+[dotfiles]
+"~/aliased" = { source = "$PWD/alias/linked", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/real/linked" = { source = "$PWD/swap-file", mode = "copy" }
+"~/aliased" = { source = "$PWD/alias/linked", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/real/linked' '~/aliased/a'" "is no longer a directory"
+assert_succeed "test -L ~/aliased/a"
+# and when what the source is copied from is replaced
+mkdir -p base mid
+echo a >base/a
+echo b >mid/a
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/base" = { source = "$PWD/swap-file", mode = "copy" }
+"$PWD/mid" = { source = "$PWD/base", mode = "copy" }
+"~/aliased" = { source = "$PWD/mid", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/base' '$PWD/mid' '~/aliased/a'" "is no longer a directory"
+assert_succeed "test -L ~/aliased/a"
+
+# a source that is gone by then does not cost the target its link either
+mkdir -p leaving/linked
+echo a >leaving/linked/a
+ln -s leaving leaving-alias
+cat <<EOF >mise.toml
+[dotfiles]
+"~/left" = { source = "$PWD/leaving-alias/linked", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/leaving-alias" = { mode = "absent" }
+"~/left" = { source = "$PWD/leaving-alias/linked", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/leaving-alias' '~/left/a'" "is no longer a directory"
+assert_fail "test -L leaving-alias"
+assert_succeed "test -L ~/left/a"
+
+# nor does another entry that is applied in a directory above it
+mkdir -p outer inner/linked
+echo x >outer/x
+echo a >inner/linked/a
+ln -s inner inner-alias
+cat <<EOF >mise.toml
+[dotfiles]
+"~/nest" = { source = "$PWD/outer", mode = "symlink-each" }
+"~/nest/sub" = { source = "$PWD/inner-alias/linked", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/inner/linked" = { source = "$PWD/swap-file", mode = "copy" }
+"~/nest" = { source = "$PWD/outer", mode = "copy" }
+"~/nest/sub" = { source = "$PWD/inner-alias/linked", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/inner/linked' '~/nest/x' '~/nest/sub/a'" "is no longer a directory"
+assert_fail "test -L ~/nest/x"
+assert "cat ~/nest/x" "x"
+assert_succeed "test -L ~/nest/sub/a"
+
+# an entry beneath a link that mise made does not write through it, so it does
+# not replace a source that the link leads to
+mkdir -p ~/shared/linked staged
+echo a >~/shared/linked/a
+ln -s ~/shared staged/alias
+cat <<EOF >mise.toml
+[dotfiles]
+"~/staged" = { source = "$PWD/staged", mode = "copy" }
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"~/staged/alias/linked" = { content = "x" }
+"~/out" = { source = "~/shared/linked", mode = "copy" }
+EOF
+assert_succeed "mise dot apply --yes --force '~/staged/alias/linked' '~/out/a'"
+assert "cat ~/staged/alias/linked" "x"
+assert "cat ~/out/a" "a"
+assert "cat ~/shared/linked/a" "a"
+
+# an entry that leaves its target alone does not replace it
+mkdir kept
+echo a >kept/a
+ln -s kept stage
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/stage" = { content = "seed", create_if_missing = true }
+"~/kept" = { source = "$PWD/stage", mode = "copy", depends = ["$PWD/stage"] }
+EOF
+assert_succeed "mise dot apply --yes '$PWD/stage' '~/kept/a'"
+assert "cat ~/kept/a" "a"
+rm stage
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/stage" = { source = "$PWD/kept", mode = "symlink" }
+"~/through" = { source = "$PWD/stage", mode = "copy", depends = ["$PWD/stage"] }
+EOF
+ln -s kept stage
+assert_succeed "mise dot apply --yes --force '$PWD/stage' '~/through/a'"
+assert "cat ~/through/a" "a"

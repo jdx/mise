@@ -6846,6 +6846,21 @@ fn waits_for(from: usize, to: usize, edges: &[Vec<usize>]) -> bool {
     false
 }
 
+/// Whether the source of a narrowed request became a file since its paths were
+/// picked from a directory. That file would replace the whole target.
+fn narrowed_to_file(req: &FileRequest) -> bool {
+    !req.only.is_empty() && req.source.exists() && !req.source.is_dir()
+}
+
+fn narrowed_to_file_reason(req: &FileRequest) -> String {
+    format!(
+        "[dotfiles].\"{}\": {} is no longer a directory; apply {} as a whole",
+        req.target_raw,
+        req.source.display_user(),
+        req.target.display_user()
+    )
+}
+
 /// Whether `source` is a directory an earlier round creates, also as the parent
 /// of a target, or a path in one.
 fn pending_directory(source: &Path, pending: &[(PathBuf, bool)]) -> bool {
@@ -7215,6 +7230,37 @@ pub fn execute_apply(
     execute_layer(config, plan, opts, written, true)
 }
 
+/// Remove one of the links that reconciliation found stale.
+fn remove_reconciled_link(
+    link: &ManagedLink,
+    reconciliation: &SymlinkEachReconciliation,
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if link_points_to(&link.source, &link.target) {
+        crate::managed_files::refuse_untrusted_parent_as_root(&link.target)?;
+        let item = link.target.display_user().to_string();
+        // parents up to the entry target may be pruned once empty
+        let root = reconciliation
+            .targets
+            .iter()
+            .find(|target| link.target.starts_with(target));
+        let mut paths = vec![(link.target.clone(), Capture::Full)];
+        if let Some(root) = root {
+            paths.extend(
+                dirs_between(&link.target, root)
+                    .into_iter()
+                    .map(|dir| (dir, Capture::Shallow)),
+            );
+        }
+        let pending = journal::begin_changes_with(DOTFILES_PART, &item, paths)?;
+        // a junction or directory symlink is refused by `remove_file` on Windows
+        file::remove_symlink_or_junction(&link.target)?;
+        written.push(link.target.clone());
+        journal::commit_changes(pending);
+    }
+    Ok(())
+}
+
 /// [`execute_apply`]; `announce_noop` is whether a plan with nothing to do
 /// says so, which a dependency round that is not the last one does not.
 fn execute_layer(
@@ -7330,30 +7376,26 @@ fn execute_layer(
     // a walking entry's target is shared with the user's files, so what a later removal may take
     // with it is only what mise created there; what is there now is told apart before writing
     track_walking_targets(config, plan.requests)?;
-    for link in &plan.reconciliation.stale_links {
-        if link_points_to(&link.source, &link.target) {
-            crate::managed_files::refuse_untrusted_parent_as_root(&link.target)?;
-            let item = link.target.display_user().to_string();
-            // parents up to the entry target may be pruned once empty
-            let root = plan
-                .reconciliation
-                .targets
-                .iter()
-                .find(|target| link.target.starts_with(target));
-            let mut paths = vec![(link.target.clone(), Capture::Full)];
-            if let Some(root) = root {
-                paths.extend(
-                    dirs_between(&link.target, root)
-                        .into_iter()
-                        .map(|dir| (dir, Capture::Shallow)),
-                );
-            }
-            let pending = journal::begin_changes_with(DOTFILES_PART, &item, paths)?;
-            // a junction or directory symlink is refused by `remove_file` on Windows
-            file::remove_symlink_or_junction(&link.target)?;
-            written.push(link.target.clone());
-            journal::commit_changes(pending);
+    // those only a narrowed request needs gone stay until its source is checked
+    let overlaps = |link: &ManagedLink, req: &FileRequest| {
+        let meets = |path: &Path| link.target.starts_with(path) || path.starts_with(&link.target);
+        if req.only.is_empty() {
+            meets(&req.target)
+        } else {
+            req.only.iter().any(|path| meets(path))
         }
+    };
+    let (held, stale): (Vec<_>, Vec<_>) =
+        plan.reconciliation.stale_links.iter().partition(|link| {
+            let mut overlapping = plan
+                .todo
+                .iter()
+                .filter(|(req, _)| overlaps(link, req))
+                .peekable();
+            overlapping.peek().is_some() && overlapping.all(|(req, _)| !req.only.is_empty())
+        });
+    for link in stale {
+        remove_reconciled_link(link, &plan.reconciliation, written)?;
     }
     let mut removals = vec![];
     let mut done = vec![];
@@ -7365,6 +7407,17 @@ fn execute_layer(
             current = Some((*req, written.len()));
             recheck_removal(req, rendered.as_deref(), opts.force)?;
             refuse_untrusted_parents(req)?;
+            // its paths were picked from a directory, which may also be gone now
+            if !req.only.is_empty() && !req.source.is_dir() {
+                bail!("{}", narrowed_to_file_reason(req));
+            }
+            if !req.only.is_empty() {
+                for link in held.iter().filter(|link| overlaps(link, req)) {
+                    remove_reconciled_link(link, &plan.reconciliation, written)?;
+                }
+                // what was removed is not something this entry wrote
+                current = Some((*req, written.len()));
+            }
             // before anything changes, so a link that cannot be recorded is not made
             crate::copied_links::record(req)?;
             // a link to a source directory unfolded into a real one is a directory mise made
@@ -7580,7 +7633,7 @@ fn plan_apply_after<'a>(
     let mut record_templates = vec![];
     let mut prune_leftovers = vec![];
     let mut missing_permission_targets = vec![];
-    for req in requests {
+    for (index, req) in requests.iter().enumerate() {
         // a tracked file is never written: history captures it as it is
         if req.mode == FileMode::Track {
             continue;
@@ -7605,6 +7658,22 @@ fn plan_apply_after<'a>(
                 conflicts.extend(find_conflicts(req)?);
             }
             todo.push((req, None));
+            continue;
+        }
+        // what an earlier entry puts there is not written yet in a dry run, or
+        // when both are in this round. `execute_layer` checks the source again,
+        // for what paths as written do not tell
+        let replaced = || {
+            let source = lexical_normalize(&req.source);
+            let mut created = pending.to_vec();
+            add_created(&mut created, &requests[..index]);
+            created
+                .iter()
+                .rfind(|(target, _)| *target == source)
+                .is_some_and(|(_, walks)| !walks)
+        };
+        if !req.only.is_empty() && (replaced() || narrowed_to_file(req)) {
+            broken.push(format!("  {}", narrowed_to_file_reason(req)));
             continue;
         }
         if req.mode.has_source() && !req.source.exists() && !keeps_existing(req) {
