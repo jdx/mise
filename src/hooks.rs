@@ -996,7 +996,7 @@ async fn execute_task(
     // one, it must not trust the config it loads, so untrusted config fails it instead.
     env.insert(
         config_file::REQUIRE_EXPLICIT_TRUST_ENV.to_string(),
-        "1".to_string(),
+        config_file::child_trust_marker().to_string(),
     );
 
     cmd(

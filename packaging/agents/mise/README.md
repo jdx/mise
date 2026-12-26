@@ -2,7 +2,8 @@
 
 [Install the plugin for your agent](https://mise.jdx.dev/agents.html), then ask it
 which tools and tasks the project defines. The skill points to the instructions
-and documentation shipped with the mise on your `PATH`.
+and documentation shipped with the mise on your `PATH`. Use a trusted
+installation ahead of any checkout-controlled directory on `PATH`.
 
 - Codex, GitHub Copilot CLI and Cursor load the skill through `plugin.json`.
   It tells the agent how to use `mise run` and `mise exec`.

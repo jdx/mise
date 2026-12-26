@@ -6,7 +6,10 @@ socialDescription: "Give coding agents a project's mise tools without wrapping e
 # Coding agents
 
 Install the plugin for your agent after [installing mise](/installing-mise.html).
-Make sure the agent can find `mise` on its `PATH`, then start a new session.
+Start a new session with your trusted `mise` installation first on the agent's
+`PATH`. Keep the current directory and checkout-controlled directories out of
+the search path ahead of mise. Shell hooks run that executable before it can
+check whether you trust the project.
 Try asking **Which tools and tasks does this project define?**
 
 | Agent                                                                  | How project commands get tools and `[env]`                 |
@@ -23,7 +26,9 @@ Like your own shell, an agent running a project command can access secrets in
 
 An agent's shell may skip the interactive startup files where you put
 `mise activate`. Automatic activation uses the directory where the command
-starts. To switch projects inside one command, use `cd other && mise exec -- node -v`.
+starts. To switch projects, start a new command in the other directory so the
+hook checks that project's config. A `cd` inside a command keeps the original
+environment until the command ends.
 
 ## Claude Code {#claude-code}
 

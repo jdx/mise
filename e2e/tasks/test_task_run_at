@@ -44,6 +44,9 @@ run = "cat setup.txt"
 
 [tasks.holder-mode]
 run = "ls -ld .. | cut -c1-10"
+
+[tasks.check-trust]
+run = "mise -C pkg env --json"
 EOF
 # A hook kept in the repository, and a directory that is a symlink out of it.
 mkdir -p .githooks ../outside
@@ -84,6 +87,9 @@ assert "mise -C pkg run --at=HEAD~1 hi" "version-one"
 
 # A setup command runs first, in the worktree; its failure stops the run.
 assert "mise run --at HEAD~1 --at-setup 'echo setup-ran >setup.txt' setup-check" "setup-ran"
+
+# A nested mise in an agent task cannot use CI to trust another directory.
+assert_fail_contains "CI=true __MISE_REQUIRE_EXPLICIT_TRUST=agent mise run --at HEAD~1 --at-setup 'echo \"[env]\" >pkg/mise.toml; echo \"PROBE=true\" >>pkg/mise.toml' check-trust" "not trusted"
 
 # No hook runs: not one that REV keeps in the repository.
 assert_fail "test -e ../hook-ran"
