@@ -181,6 +181,9 @@ To use an unfree package from nixpkgs, allow it by name in your project's
 }
 ```
 
+nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
+branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
+
 ## Use a local flake {#flakes}
 
 mise can evaluate, build, run, and open development shells from a `flake.nix`
