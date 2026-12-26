@@ -72,11 +72,11 @@ or symlink at `~/.claude/skills` alone. To keep your global skills separate,
 set `skills.global_dirs = [".agents/skills"]` before the first global sync.
 Changing this setting leaves existing links in place. Any project that later
 writes to `~/.claude/skills` follows the link and shares its skills with
-agents that read `~/.agents/skills`. In that shared directory,
-`mise skills sync --global --prune` can remove project links absent from
-the global configuration. If you replace the symlink with a real directory,
+agents that read `~/.agents/skills`. A global sync can replace a project link
+with a global skill of the same name, and `mise skills sync --global --prune`
+can remove project links absent from the global configuration. If you replace the symlink with a real directory,
 run default global sync again before opting out so Git sees your files.
-Use `git check-ignore -v ~/.claude/skills` to check for a leftover rule.
+Use `git -C ~/.claude check-ignore -v skills` to check for a leftover rule.
 
 ### Link into several directories {#link-into-several-directories}
 

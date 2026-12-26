@@ -229,6 +229,11 @@ impl SkillsSync {
 /// their skills are not known now, so that a sync that started before this one
 /// does not remove them.
 fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBuf], start: u64) {
+    // A prior sync may have published the alias before Git's excludes
+    // were writable. Finish its registration even with no skills to link.
+    if let Err(err) = target.link_alias() {
+        warn!("could not update .claude/skills: {err}");
+    }
     if unknown.is_empty() && unread.is_empty() {
         return;
     }

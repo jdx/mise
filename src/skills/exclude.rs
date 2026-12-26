@@ -346,11 +346,20 @@ pub(super) fn create_alias(parent: &Path, alias: &Path, target: &Path, fresh: bo
         // reachable even if Git's exclude file cannot be updated.
         Err(err) if fresh => {
             let pending = pending_alias(&repo);
-            if let Err(save_err) = file::create_dir_all(pending.parent().unwrap())
-                .and_then(|()| file::write_atomic(&pending, identity(&path)?))
-            {
-                warn!("could not record the Claude link for a retry: {save_err}");
-            }
+            // The exclude lock itself may be unavailable. Serialize the
+            // fallback writers until the winning link is in place.
+            let save = || -> Result<_> {
+                file::create_dir_all(pending.parent().unwrap())?;
+                let mut lock = fslock::LockFile::open(&pending.with_extension("lock"))?;
+                lock.lock()?;
+                if alias.symlink_metadata().is_err() {
+                    file::write_atomic(&pending, identity(&path)?)?;
+                }
+                Ok(lock)
+            };
+            let _pending_lock = save().inspect_err(|err| {
+                warn!("could not record the Claude link for a retry: {err}");
+            });
             publish()?;
             return Err(err);
         }

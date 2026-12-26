@@ -1030,8 +1030,17 @@ async fn auto_sync_into(
         if found.is_empty() && !prune && !keeps {
             return Ok(SyncReport::default());
         }
-        sync_skills(
-            target,
+        // Each project can contribute a different pending alias to this
+        // shared directory. Recheck them after acquiring the sync lock.
+        let takes = |skill: &Skill| {
+            skill.dirs.is_empty()
+                || sharing.iter().any(|plan| {
+                    let other = &plan.sync.target;
+                    other.takes(&skill.dirs) && target.meets(other)
+                })
+        };
+        sync_into(
+            (dir, takes),
             &found,
             &unknown,
             &unread,
@@ -1397,7 +1406,27 @@ pub fn sync_skills(
     prune: bool,
     start: u64,
 ) -> Result<SyncReport> {
-    let dir = &target.dir;
+    let takes = |skill: &Skill| target.alias.is_none() || target.takes(&skill.dirs);
+    sync_into(
+        (&target.dir, takes),
+        skills,
+        unknown,
+        unread,
+        roots,
+        prune,
+        start,
+    )
+}
+
+fn sync_into(
+    (dir, takes): (&Path, impl Fn(&Skill) -> bool),
+    skills: &[Skill],
+    unknown: &[UnknownSkills],
+    unread: &[PathBuf],
+    roots: &[PathBuf],
+    prune: bool,
+    start: u64,
+) -> Result<SyncReport> {
     if prune {
         // Before looking for `dir`: a sync that makes it after that reads this,
         // and what one made before is pruned below.
@@ -1482,7 +1511,7 @@ pub fn sync_skills(
     for (name, skill) in &wanted {
         // The Claude link may have changed while we waited for the sync
         // lock. Keep the name wanted so pruning cannot delete it either.
-        if target.alias.is_some() && !target.takes(&skill.dirs) {
+        if !takes(skill) {
             report.skipped.push((
                 name.to_string(),
                 "skill destination changed during sync; retry sync".into(),

@@ -74,5 +74,32 @@ TOML
 mise skills sync
 assert "cat .claude/skills/mine/SKILL.md" "# mine"
 mv -f .claude/.git/info/exclude.saved .claude/.git/info/exclude
-mise skills sync
+# Retry even on the empty, non-pruning sync path.
+: >mise.toml
+assert_contains "mise skills sync 2>&1" "nothing to link"
 assert_succeed "git -C .claude check-ignore -q skills"
+
+# Each project has its own planned Claude link into one shared directory.
+cd .. || exit 1
+mkdir -p shared/agents
+cd shared || exit 1
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["packages/*"]
+[settings.skills]
+auto_sync = true
+TOML
+for project in first second; do
+  mkdir -p "packages/$project/mine"
+  ln -s ../../agents "packages/$project/.agents"
+  echo "# $project" >"packages/$project/mine/SKILL.md"
+  cat >"packages/$project/mise.toml" <<EOF2
+[skills.$project]
+source = "path:mine"
+dirs = [".claude/skills"]
+EOF2
+done
+assert_not_contains "MISE_EXPERIMENTAL=1 mise install --monorepo 2>&1" "skill destination changed"
+assert "cat packages/first/.claude/skills/first/SKILL.md" "# first"
+assert "cat packages/second/.claude/skills/second/SKILL.md" "# second"
