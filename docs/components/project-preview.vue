@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { graph, preview } from "./project-preview";
+import { computed, ref, watch } from "vue";
+import { graph, preview, taskCommands } from "./project-preview";
 const props = defineProps<{ text: string }>();
+defineEmits<{ back: [] }>();
 const selected = ref("");
 const project = computed(() => {
   try {
@@ -21,106 +22,283 @@ const plan = computed(() => {
   try {
     return graph(project.value.tasks, target.value);
   } catch (error) {
-    return { error: String(error) };
+    return { error: error instanceof Error ? error.message : String(error) };
   }
 });
+const inspected = ref<string>();
+watch(target, () => {
+  inspected.value = undefined;
+});
+const focused = computed(() => {
+  const current = plan.value;
+  if (!current || "error" in current) return;
+  return inspected.value && current.edges.has(inspected.value)
+    ? inspected.value
+    : target.value;
+});
+const commands = computed(() =>
+  taskCommands(project.value?.tasks.get(focused.value ?? "")),
+);
 </script>
 <template>
   <section class="preview" aria-label="Project preview">
-    <strong>Project preview</strong>
+    <div class="pane-heading">
+      <strong>Project preview</strong>
+      <button class="jump" type="button" @click="$emit('back')">
+        ↑ Editor
+      </button>
+      <span class="live">Live</span>
+    </div>
     <template v-if="project">
-      <dl>
-        <dt>mise install · requests</dt>
-        <dd>{{ project.tools.join(", ") || "No tools" }}</dd>
-        <dt>mise env · literal values</dt>
-        <dd>{{ project.variables.join(", ") || "No simple variables" }}</dd>
-      </dl>
-      <template v-if="plan">
-        <label
-          >mise run
-          <select
-            :value="target"
-            @change="selected = ($event.target as HTMLSelectElement).value"
-          >
-            <option v-for="name in project.tasks.keys()" :key="name">
-              {{ name }}
-            </option>
-          </select>
-        </label>
-        <div aria-live="polite">
-          <p v-if="'error' in plan">{{ plan.error }}</p>
-          <div v-else class="graph">
-            <div v-for="(level, i) in plan.levels" :key="i">
-              <div v-for="task in level" :key="task" class="node">
-                <b>{{ task }}</b>
-                <small v-if="plan.edges.get(task)?.length"
-                  >After {{ plan.edges.get(task)?.join(", ") }}</small
-                >
-              </div>
-            </div>
+      <div class="group">
+        <div class="label">Tools <span>{{ project.tools.length }}</span></div>
+        <div v-if="project.tools.length" class="chips">
+          <span v-for="tool in project.tools" :key="tool">{{ tool }}</span>
+        </div>
+        <p v-else>
+          Add a tool under <code>[tools]</code> to see its version request.
+        </p>
+      </div>
+      <div class="group">
+        <div class="label">
+          Environment <span>{{ project.variables.length }}</span>
+        </div>
+        <div v-if="project.variables.length" class="env">
+          <div v-for="variable in project.variables" :key="variable">
+            {{ variable.slice(0, variable.indexOf("="))
+            }}<span> = {{ variable.slice(variable.indexOf("=") + 1) }}</span>
           </div>
         </div>
-      </template>
-      <p v-else>No local tasks</p>
+        <p v-else>No literal variables in <code>[env]</code>.</p>
+      </div>
+      <div class="group">
+        <div class="label">Tasks <span>{{ project.tasks.size }}</span></div>
+        <template v-if="plan">
+          <label
+            ><span aria-hidden="true">$</span> mise run
+            <select
+              aria-label="Task to preview"
+              :value="target"
+              @change="selected = ($event.target as HTMLSelectElement).value"
+            >
+              <option
+                v-for="name in project.tasks.keys()"
+                :key="name"
+                :value="name"
+              >
+                {{ name }}
+              </option>
+            </select>
+          </label>
+          <div aria-live="polite">
+            <p v-if="'error' in plan" class="warning">{{ plan.error }}</p>
+            <template v-else>
+              <div class="graph" aria-label="Task dependencies">
+                <div v-for="(level, i) in plan.levels" :key="i" class="level">
+                  <button
+                    v-for="task in level"
+                    :key="task"
+                    type="button"
+                    class="node"
+                    :aria-pressed="focused === task"
+                    @click="inspected = task"
+                  >
+                    {{ task }}
+                  </button>
+                </div>
+              </div>
+              <div class="commands">
+                <b>{{ focused }}</b>
+                <span v-if="focused && plan.edges.get(focused)?.length">
+                  after {{ plan.edges.get(focused)?.join(", ") }}</span
+                >
+                <div v-for="(command, i) in commands" :key="i" class="command">
+                  {{ command }}
+                </div>
+                <p v-if="!commands.length">No direct shell command.</p>
+              </div>
+              <p v-if="plan.edges.size > 1">
+                Select a task in the graph to inspect its commands.
+              </p>
+              <p v-else>This task has no local prerequisites.</p>
+            </template>
+          </div>
+        </template>
+        <p v-else>
+          Define a task under <code>[tasks]</code> to see its dependencies.
+        </p>
+      </div>
     </template>
-    <p v-else>Complete the TOML to see the preview.</p>
+    <p v-else class="group">Finish the TOML to see the updated preview.</p>
   </section>
 </template>
 <style scoped>
 .preview {
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 10px;
-  padding: 16px;
-  margin: 16px 0;
   font-size: 14px;
   overflow-wrap: anywhere;
+  line-height: 1.55;
+  color: var(--vp-c-text-1);
 }
-dt,
-label {
-  font-family: var(--vp-font-family-mono);
+.group {
+  padding: 17px 22px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+.live {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vp-c-green-1);
+  font-size: 13px;
   font-weight: 600;
 }
-dt {
-  margin-top: 10px;
+.live:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
 }
-dd {
-  margin: 0 0 12px;
+.label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 10px;
+  font-weight: 650;
+  font-size: 15px;
+}
+.label span {
+  font: 12px/20px var(--vp-font-family-mono);
+  color: var(--vp-c-text-2);
+  background: var(--vp-c-default-soft);
+  padding: 0 6px;
+  border-radius: 6px;
+}
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.chips span,
+.env,
+.command,
+.graph,
+label,
+.commands b {
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+}
+.chips span {
+  background: var(--vp-c-indigo-soft);
+  color: var(--vp-c-indigo-1);
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-weight: 550;
+}
+.env span {
+  color: var(--vp-c-green-1);
+}
+label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 550;
+}
+label span {
+  color: var(--vp-c-brand-1);
 }
 select {
+  min-width: 0;
+  max-width: 55%;
   appearance: auto;
-  background: var(--vp-c-bg-soft);
+  cursor: pointer;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg);
+  padding: 5px 10px;
+  border-radius: 7px;
   color: inherit;
-  padding: 6px;
-  border-radius: 6px;
-  max-width: 100%;
 }
 .graph {
   display: flex;
+  gap: 30px;
   align-items: center;
-  gap: 20px;
-  margin-top: 12px;
   overflow: auto;
+  padding: 18px;
+  margin-top: 12px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px 10px 0 0;
+  background:
+    radial-gradient(var(--vp-c-divider) 0.8px, transparent 1px) 0 0 / 12px 12px,
+    var(--vp-c-bg-alt);
 }
-.graph > div {
+.level {
   position: relative;
-  min-width: 108px;
+  min-width: 90px;
   flex: 1;
+  display: grid;
+  gap: 8px;
 }
-.graph > div + div::before {
+.level + .level::before {
   content: "→";
   position: absolute;
   top: calc(50% - 12px);
-  left: -17px;
+  left: -21px;
+  color: var(--vp-c-text-2);
+  font-size: 18px;
+  line-height: 24px;
 }
 .node {
-  padding: 8px;
-  background: var(--vp-c-brand-soft);
+  padding: 8px 10px;
+  border: 1px solid var(--vp-c-border);
   border-radius: 8px;
   text-align: center;
-  margin: 4px 0;
+  background: var(--vp-c-bg);
+  font-weight: 600;
 }
-small {
-  display: block;
-  font-size: 12px;
+.node:hover,
+.node[aria-pressed="true"] {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+}
+.node[aria-pressed="true"] {
+  background:
+    linear-gradient(var(--vp-c-brand-soft), var(--vp-c-brand-soft)),
+    var(--vp-c-bg);
+}
+.commands {
+  padding: 12px 14px;
+  border: 1px solid var(--vp-c-divider);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+.commands b {
+  color: var(--vp-c-brand-1);
+}
+.command {
+  margin-top: 5px;
+  color: var(--vp-c-text-1);
+  white-space: pre-wrap;
+}
+.preview p {
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 10px 0 0;
+  color: var(--vp-c-text-2);
+}
+.preview .warning {
+  padding: 12px 14px;
+  color: var(--vp-c-danger-1);
+  background: var(--vp-c-danger-soft);
+  border-radius: 8px;
+}
+@media (max-width: 480px) {
+  .group {
+    padding: 14px;
+  }
+  .graph {
+    padding: 12px;
+  }
 }
 </style>

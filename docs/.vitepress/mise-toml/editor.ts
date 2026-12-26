@@ -258,6 +258,8 @@ export type EditorOptions = {
   /** The URL of the mise.toml reference page, for the link in each hover card. */
   reference?: string;
   onChange?: (doc: string) => void;
+  onStateFactory?: (create: (text: string) => EditorState) => void;
+  onProblems?: (problems: { from: number; message: string }[]) => void;
   onInspect?: (detail: HTMLElement | null) => void;
 };
 
@@ -304,7 +306,7 @@ export async function createEditor(
       },
       { hoverTime: 250 },
     ),
-    ...(options.readonly ? [] : editing(resolved)),
+    ...(options.readonly ? [] : editing(resolved, options.onProblems)),
     keymap.of([
       {
         key: "Mod-Enter",
@@ -335,20 +337,23 @@ export async function createEditor(
         ? []
         : [EditorView.contentAttributes.of({ tabindex: "0" })]),
     );
-  return new EditorView({
-    parent,
-    state: EditorState.create({ doc: options.doc, extensions }),
-  });
+  const createState = (doc: string) => EditorState.create({ doc, extensions });
+  options.onStateFactory?.(createState);
+  return new EditorView({ parent, state: createState(options.doc) });
 }
 
 /** What makes an editor editable: problems as you type and completions. A read-only one has neither. */
-function editing(resolved: MiseSchema): Extension[] {
+function editing(
+  resolved: MiseSchema,
+  onProblems: EditorOptions["onProblems"],
+): Extension[] {
   return [
     linter(
-      (view) =>
-        analysisOf(view.state.doc, resolved)
-          .problems()
-          .map((p) => ({ ...p, source: "mise" })),
+      (view) => {
+        const problems = analysisOf(view.state.doc, resolved).problems();
+        onProblems?.(problems);
+        return problems.map((p) => ({ ...p, source: "mise" }));
+      },
       {
         delay: 250,
       },

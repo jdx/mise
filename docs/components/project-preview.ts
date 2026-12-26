@@ -32,7 +32,12 @@ export function graph(tasks: Map<string, unknown>, target: string) {
   const visiting = new Set<string>();
   const edges = new Map<string, string[]>();
   function visit(name: string): number {
-    if (visiting.has(name)) throw new Error("Dependency cycle through " + name);
+    if (visiting.has(name)) {
+      const path = [...visiting, name];
+      throw new Error(
+        "Dependency cycle · " + path.slice(path.indexOf(name)).join(" → "),
+      );
+    }
     if (!tasks.has(name)) throw new Error("No local task named " + name);
     if (depth.has(name)) return depth.get(name)!;
     if (visiting.size >= 100) throw new Error("Preview limited to 100 levels");
@@ -61,4 +66,53 @@ export function graph(tasks: Map<string, unknown>, target: string) {
   }
   visit(target);
   return { levels, edges };
+}
+
+// Examples in the playground picker. The default stays in the Markdown page.
+export const playgroundExamples = {
+  "Python tests": `[tools]
+python = "3.14"
+
+[env]
+PYTHONWARNINGS = "default"
+
+[tasks.check]
+depends = ["test", "syntax"]
+
+[tasks.test]
+run = "python -m unittest discover"
+
+[tasks.syntax]
+run = "python -m compileall -q ."
+`,
+  "Tool versions": `[tools]
+node = "24"
+go = "1.25"
+rust = "1.92.0"
+
+[tasks.versions]
+run = [
+  "node --version",
+  "go version",
+  "rustc --version",
+]
+`,
+  "Dependency cycle": `# Remove either depends line to break the cycle.
+[tasks.build]
+depends = ["test"]
+run = "echo Building"
+
+[tasks.test]
+depends = ["build"]
+run = "echo Testing"
+`,
+  "Blank file": "",
+};
+
+export function taskCommands(task: unknown) {
+  const run =
+    typeof task === "string" ? task : new Map(entries(task)).get("run");
+  return (Array.isArray(run) ? run : [run]).filter(
+    (item): item is string => typeof item === "string",
+  );
 }

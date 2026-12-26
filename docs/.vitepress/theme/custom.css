@@ -660,3 +660,157 @@
     padding-inline: 6px;
   }
 }
+
+/* A wide editing surface on the playground, paired with the live preview. */
+.playground-page .VPDoc .container,
+.playground-page .VPDoc .content,
+.playground-page .VPDoc .content-container {
+  max-width: 1216px !important;
+}
+.playground-page .VPDoc .content {
+  min-width: 0;
+}
+.playground-page .VPDoc .vp-doc h1 {
+  font-size: clamp(34px, 4vw, 48px);
+}
+.playground-page .vp-doc > div > h1 + p {
+  margin: 10px 0 24px;
+  font-size: 17px;
+  line-height: 1.55;
+}
+.playground-page .vp-doc > div > p {
+  max-width: 84ch;
+}
+.playground-page .vp-doc > div > ul {
+  max-width: 86ch;
+}
+.playground-page .playground {
+  display: grid;
+  grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.playground .mise-toml-editor,
+.playground .preview-pane {
+  min-width: 0;
+  border-radius: 15px;
+  border: 1px solid var(--vp-c-border);
+  margin: 0;
+  background: var(--vp-c-bg);
+  box-shadow: 0 6px 20px -15px #1b122c55;
+  scroll-margin-top: 90px;
+}
+.playground .pane-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 50px;
+  padding: 10px 20px;
+  background: var(--vp-c-bg-alt);
+  border-radius: 14px 14px 0 0;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+.playground .pane-heading strong {
+  font-size: 15px;
+  color: var(--vp-c-text-1);
+}
+.playground .mise-toml-editor .pane-heading strong {
+  font: 600 14px var(--vp-font-family-mono);
+}
+.playground .pane-heading .checked {
+  color: var(--vp-c-green-1);
+}
+.playground .mise-toml-editor .mte-host .cm-editor,
+.playground .mise-toml-editor .mte-fallback {
+  border-radius: 0;
+  height: clamp(400px, 54vh, 600px);
+  max-height: none;
+  font-size: 14px;
+  border-top: 1px solid var(--vp-c-divider);
+  overflow: auto;
+}
+.playground .mise-toml-editor:focus-within {
+  border-color: var(--vp-c-brand-1);
+}
+.playground .mte-host .cm-editor.cm-focused {
+  outline: none;
+}
+.playground .mte-host .cm-editor .cm-gutters {
+  border-radius: 0;
+}
+.playground .mte-host .cm-editor .cm-content {
+  padding: 16px 0;
+}
+.playground .play-hints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--vp-c-text-2);
+  padding: 14px 18px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+.playground .issue {
+  color: var(--vp-c-danger-1);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.playground .play-hints .issue {
+  width: 100%;
+}
+.playground .issue:hover {
+  text-decoration: underline;
+}
+.playground .pinned {
+  position: relative;
+}
+.playground .pinned button {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 1;
+  font-size: 22px;
+  padding: 0 6px;
+  color: var(--vp-c-text-2);
+}
+.playground .pinned button:hover {
+  color: var(--vp-c-brand-1);
+}
+.playground .mte-detail {
+  max-height: 260px;
+  padding-right: 24px;
+  overflow: auto;
+  border-radius: 13px 13px 0 0;
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+.playground .mte-detail .mte-card {
+  padding: 16px;
+}
+.playground .jump {
+  display: none;
+  font-weight: 600;
+  color: var(--vp-c-brand-1);
+}
+@media (max-width: 820px) {
+  .playground-page .playground {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .playground .jump {
+    display: block;
+  }
+  .playground .mise-toml-editor .mte-host .cm-editor,
+  .playground .mise-toml-editor .mte-fallback {
+    height: clamp(265px, 45vh, 425px);
+  }
+  .playground .pane-heading {
+    padding: 10px 14px;
+  }
+  .playground .play-hints {
+    padding: 10px 14px;
+  }
+}

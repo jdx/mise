@@ -16,7 +16,12 @@ import {
   sectionFor,
   commandsFor,
 } from "../components/related-commands.ts";
-import { graph, preview } from "../components/project-preview.ts";
+import {
+  graph,
+  preview,
+  playgroundExamples,
+  taskCommands,
+} from "../components/project-preview.ts";
 
 function page(path: string) {
   return readFileSync(new URL("../" + path + ".md", import.meta.url), "utf8");
@@ -198,4 +203,25 @@ echo "<tag>"
   ]) {
     assert.equal(result.find((p) => p.text === text)?.kind, kind, text);
   }
+});
+
+test("playground examples preview commands without executing them", () => {
+  const python = preview(playgroundExamples["Python tests"]);
+  assert.deepEqual(graph(python.tasks, "check").levels, [
+    ["test", "syntax"],
+    ["check"],
+  ]);
+  assert.deepEqual(taskCommands(python.tasks.get("test")), [
+    "python -m unittest discover",
+  ]);
+  const tools = preview(playgroundExamples["Tool versions"]);
+  assert.deepEqual(taskCommands(tools.tasks.get("versions")), [
+    "node --version",
+    "go version",
+    "rustc --version",
+  ]);
+  assert.deepEqual(taskCommands("echo hello"), ["echo hello"]);
+  const broken = preview(playgroundExamples["Dependency cycle"]);
+  assert.throws(() => graph(broken.tasks, "build"), /build → test → build/);
+  assert.equal(preview(playgroundExamples["Blank file"]).tasks.size, 0);
 });

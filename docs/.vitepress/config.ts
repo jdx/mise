@@ -193,13 +193,15 @@ function miseTomlEditorFence(md: MarkdownIt) {
     }
     const code = md.utils.escapeHtml(tokens[idx].content);
     const readonly = explicit && !flags.includes("readonly") ? "" : " readonly";
-    const share = flags.includes("share") ? " share" : "";
+    const share = flags.includes("share");
+    if (share)
+      return `<div class="playground"><MiseTomlEditor code="${code}"${readonly} share /></div>\n`;
     const compact = explicit ? "" : " compact";
     const label = title ? ` title="${md.utils.escapeHtml(title)}"` : "";
     // VitePress's code groups show and hide their blocks by this wrapper's `language-*` and
     // `active` classes, so a config inside a group keeps them.
     const active = flags.includes("active") ? " active" : "";
-    return `<div class="language-toml${active}"><MiseTomlEditor code="${code}"${readonly}${share}${compact}${label} /></div>\n`;
+    return `<div class="language-toml${active}"><MiseTomlEditor code="${code}"${readonly}${compact}${label} /></div>\n`;
   };
 }
 
