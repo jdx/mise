@@ -201,11 +201,17 @@ pub(crate) fn publish_dependency_links(
             if runtime_symlink_target(&path).as_ref() == Some(&to) && !is_text_file_alias(&path) {
                 continue;
             }
-            if lock.is_none() {
-                eyre::bail!("another install is updating {}", path.display());
-            }
+            // A concrete sibling (e.g. 1.20 alongside 1.20.1) owns this
+            // name even while it is creating its directory. It is not a
+            // missing runtime link.
             if path.symlink_metadata().is_ok() && !is_runtime_symlink(&path) {
                 continue;
+            }
+            if lock.is_none() {
+                if install_state::is_incomplete(backend.ba(), &name) {
+                    continue;
+                }
+                eyre::bail!("another install is updating {}", path.display());
             }
             links.push((name, to));
         }
@@ -234,6 +240,9 @@ fn rebuild_symlinks_in_dir(
     if is_own_installs_dir(backend.ba(), installs_dir) {
         crate::install_layout::resolver::heal_links(backend.ba());
     }
+    // Keep a concurrent rebuild from writing an older snapshot over links
+    // just published for a dependent. Take this after catalog repair.
+    let _version_links = lock_version_links(installs_dir)?;
     let concrete_installs = concrete_installs_in_dir(backend, installs_dir);
     let symlinks = list_symlinks_for_dir(config, Some(ts), global, backend, installs_dir);
     let default_alias = Alias::default();
