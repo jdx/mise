@@ -3708,19 +3708,31 @@ pub trait Backend: Debug + Send + Sync {
         pr: &dyn SingleReport,
         dryrun: bool,
     ) -> eyre::Result<()> {
-        let state_version = tv.state_key();
-        let _identity_lock = if dryrun {
-            None
-        } else {
-            crate::install_layout::resolver::lock_install(&tv.install_path(), &|_| {})?
-        };
-        let _state_lock = if dryrun {
-            None
-        } else {
-            Some(install_state::lock_tool_version(tv.ba(), &state_version)?)
-        };
-        self.uninstall_version_unlocked(config, tv, pr, dryrun)
-            .await
+        if dryrun {
+            return self.uninstall_version_unlocked(config, tv, pr, true).await;
+        }
+        self.uninstall_version_if(config, tv, pr, &|| Ok(true))
+            .await?;
+        Ok(())
+    }
+    /// Removes `tv` if `wanted` still says so once its install locks are held, when no
+    /// install can change the answer any more. Returns whether it did.
+    async fn uninstall_version_if(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        pr: &dyn SingleReport,
+        wanted: &(dyn Fn() -> eyre::Result<bool> + Sync),
+    ) -> eyre::Result<bool> {
+        let _identity_lock =
+            crate::install_layout::resolver::lock_install(&tv.install_path(), &|_| {})?;
+        let _state_lock = install_state::lock_tool_version(tv.ba(), &tv.state_key())?;
+        if !wanted()? {
+            return Ok(false);
+        }
+        self.uninstall_version_unlocked(config, tv, pr, false)
+            .await?;
+        Ok(true)
     }
     async fn uninstall_version_unlocked(
         &self,

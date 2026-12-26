@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# A mise that has the state directory but not the installs directory, for example in a
+# container, knows nothing about the versions there. It must leave their removal to one
+# that does.
+
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "1h"
+EOF
+installs="$MISE_DATA_DIR/installs"
+state="$MISE_STATE_DIR/tool-purgatory.json"
+mise install dummy@1.0.0
+mise upgrade dummy
+jq '.entries[].remove_after = 1' "$state" >due.json
+cat due.json >"$state"
+
+mv "$installs" away
+assert_contains "mise current" "dummy 1.1.0"
+assert_fail "test -e '$installs'"
+mv away "$installs"
+assert "test -d '$installs/dummy/1.0.0'"
+assert "cmp due.json '$state'"
+
+assert_contains "mise current" "dummy 1.1.0"
+assert_fail "test -e '$installs/dummy/1.0.0'"
+assert_fail "test -e '$state'"
+
+# Only the tool's directory is missing, so the version is really gone.
+mise install dummy@1.0.0
+cat due.json >"$state"
+rm -r "$installs/dummy"
+mise install
+assert_fail "test -e '$state'"

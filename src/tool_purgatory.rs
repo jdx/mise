@@ -45,8 +45,17 @@ impl PurgatoryState {
         }
     }
 
+    /// The entries to look at now. Without its installs directory, for example in a
+    /// container that shares only the state directory, nothing is known about a version.
+    fn due(&self, now: u64) -> impl Iterator<Item = (&String, &PurgatoryEntry)> {
+        self.entries
+            .iter()
+            .filter(move |(_, entry)| entry.remove_after <= now)
+            .filter(|(_, entry)| !installs_root_is_missing(&entry.install_path))
+    }
+
     fn has_due(&self, now: u64) -> bool {
-        self.entries.values().any(|entry| entry.remove_after <= now)
+        self.due(now).next().is_some()
     }
 
     /// Applies the outcome of a pruning pass. Entries that changed since the
@@ -235,9 +244,7 @@ pub async fn auto_prune() -> Result<()> {
         let _lock = crate::lock_file::get(state_path(), false)?;
         let state = load_state()?;
         state
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.remove_after <= now)
+            .due(now)
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>()
     };
@@ -329,6 +336,25 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     let mut held = HashSet::new();
+    let python = BackendArg::from("python");
+    let due_envs = due
+        .iter()
+        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
+        .map(|(_, tv)| tv)
+        .filter(|tv| *tv.ba() != python)
+        .collect::<Vec<_>>();
+    // An environment that was installed again can run on another Python than before.
+    let still_runs_an_env = |tv: &ToolVersion| -> Result<bool> {
+        if *tv.ba() != python {
+            return Ok(false);
+        }
+        for env in due_envs.iter().filter(|env| !is_gone(&env.install_path())) {
+            if !crate::toolset::pythons_run_by(env, [tv])?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
 
     // Keep blocked versions out of both the hook batch and the removal
     // loop, and retry their receipts on the usual recheck interval.
@@ -410,16 +436,25 @@ pub async fn auto_prune() -> Result<()> {
         } else if let Some((backend, tv)) = prunable_by_path.get(install_path) {
             let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
-            match crate::tool_uninstall_hooks::uninstall_version(
+            // An install since the pass began, also by one of the hooks, cancels the removal.
+            let wanted =
+                || Ok(load_state()?.entries.get(&key) == Some(&entry) && !still_runs_an_env(tv)?);
+            match crate::tool_uninstall_hooks::uninstall_version_if(
                 backend,
                 &config,
                 tv,
                 pr.as_ref(),
-                false,
+                &wanted,
             )
             .await
             {
-                Ok(()) => {
+                Ok(false) => {
+                    pr.finish_with_message("kept, it is needed again".into());
+                    held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
+                    // Without effect on a receipt that is cancelled already.
+                    entries_to_recheck.push((key, entry));
+                }
+                Ok(true) => {
                     pr.finish();
                     // A `postuninstall` hook can put it straight back.
                     if !info.is_removed() {
@@ -586,13 +621,29 @@ fn tool_installs_dir(install_path: &Path) -> Option<PathBuf> {
     if crate::install_layout::resolver::is_primary_install(install_path) {
         return None;
     }
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
-    let roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
     let parent = install_path.parent()?;
-    roots
+    installs_roots()
         .iter()
         .any(|root| parent.starts_with(root) && parent != root)
         .then(|| parent.to_path_buf())
+}
+
+/// The user's and the system installs directory.
+fn installs_roots() -> [PathBuf; 2] {
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    [crate::dirs::INSTALLS.to_path_buf(), system_installs]
+}
+
+/// Whether the directory that holds all installations like the one at `install_path` is
+/// missing. False for a path that is in none.
+fn installs_root_is_missing(install_path: &Path) -> bool {
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        return install_path.parent().is_some_and(is_gone);
+    }
+    installs_roots()
+        .iter()
+        .find(|root| install_path.starts_with(root))
+        .is_some_and(|root| is_gone(root))
 }
 
 /// Removes the links to an installation that is gone. Returns false and changes nothing
