@@ -77,6 +77,7 @@ onMounted(async () => {
     const created = await createEditor(host.value!, {
       doc,
       readonly: props.readonly,
+      compact: props.compact,
       onInspect: (card) => {
         if (detail.value) detail.value.replaceChildren(...(card ? [card] : []));
       },

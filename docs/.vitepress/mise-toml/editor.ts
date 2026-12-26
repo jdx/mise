@@ -343,6 +343,8 @@ function card(hover: Hover, reference: string): HTMLElement {
 export type EditorOptions = {
   doc: string;
   readonly?: boolean;
+  /** Inline code fences already have a keyboard-accessible link to the playground. */
+  compact?: boolean;
   /** The URL of the mise.toml reference page, for the link in each hover card. */
   reference?: string;
   onChange?: (doc: string) => void;
@@ -419,7 +421,9 @@ export async function createEditor(
     extensions.push(
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
-      EditorView.contentAttributes.of({ tabindex: "0" }),
+      ...(options.compact
+        ? []
+        : [EditorView.contentAttributes.of({ tabindex: "0" })]),
     );
   return new EditorView({
     parent,
