@@ -11,7 +11,7 @@ export default async function mise() {
       );
     },
     async "shell.env"({ cwd }, { env }) {
-      Object.assign(env, miseEnv(cwd, { ...process.env, ...env }));
+      Object.assign(env, await miseEnv(cwd, { ...process.env, ...env }));
     },
   };
 }

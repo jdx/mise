@@ -1069,8 +1069,13 @@ fn init_miserc(args: &[String]) -> Result<()> {
         } else {
             &[]
         };
+    let (cd, require_trust) = early_config_flags(args);
+    // Settings can cache a CI trust decision before the full parse.
+    if require_trust {
+        config_file::require_explicit_trust();
+    }
     // Taken as written, like the later change of directory: no `~` expansion.
-    let cd = cd_flag(args).or_else(|| {
+    let cd = cd.or_else(|| {
         std::env::var_os("MISE_CD")
             .filter(|cd| !cd.is_empty())
             .map(PathBuf::from)
@@ -1078,16 +1083,17 @@ fn init_miserc(args: &[String]) -> Result<()> {
     crate::config::miserc::init(cd.as_deref())
 }
 
-/// The `--cd`/`-C` directory in `args`, read ahead of argument parsing: what
+/// Read `--cd`/`-C` and `env --require-trust` ahead of argument parsing: what
 /// `.miserc.toml` sets is needed before arguments can be parsed in full.
-fn cd_flag(args: &[String]) -> Option<PathBuf> {
+fn early_config_flags(args: &[String]) -> (Option<PathBuf>, bool) {
     // Most command lines have no such flag, and need no parsing for it.
-    let may_cd = args.iter().skip(1).any(|arg| {
-        arg.starts_with("--cd")
+    let may_have_flags = args.iter().skip(1).any(|arg| {
+        arg == "--require-trust"
+            || arg.starts_with("--cd")
             || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('C'))
     });
-    if !may_cd {
-        return None;
+    if !may_have_flags {
+        return (None, false);
     }
     // Rewritten as for the real parse, so a task's own `-C` stays the task's.
     let cmd = Cli::command();
@@ -1099,19 +1105,20 @@ fn cd_flag(args: &[String]) -> Option<PathBuf> {
         .collect::<Vec<_>>();
     let mut parser = usage_rs::Parser::new(cmd, &argv);
     let mut cd = None;
+    let mut require_trust = false;
     // An error is left for the real parse to report.
     while let Some(Ok(event)) = parser.next_event() {
-        if let usage_rs::Event::Flag {
-            flag,
-            value: Some(value),
-            ..
-        } = event
-            && flag.longs.contains(&"cd")
-        {
-            cd = std::str::from_utf8(value).ok().map(PathBuf::from);
+        if let usage_rs::Event::Flag { flag, value, .. } = event {
+            if flag.longs.contains(&"require-trust") {
+                require_trust = true;
+            } else if flag.longs.contains(&"cd")
+                && let Some(value) = value
+            {
+                cd = std::str::from_utf8(value).ok().map(PathBuf::from);
+            }
         }
     }
-    cd
+    (cd, require_trust)
 }
 
 /// Recognize the query path before configuration loading, even when query arguments are invalid.

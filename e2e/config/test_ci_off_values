@@ -20,3 +20,13 @@ done
 for on in 1 true; do
   assert_contains "CI=$on mise env -s bash </dev/null" "FROM_CONFIG=loaded"
 done
+
+# Agent environment lookups require trust even when a CI provider is detected.
+export GITHUB_ACTIONS=true CI=true MISE_YES=1
+assert_fail_contains "mise env --json --require-trust" "not trusted"
+assert_fail_contains "__MISE_REQUIRE_EXPLICIT_TRUST=1 mise env --json" "not trusted"
+cat <<'EOF_CONFIG' >mise.toml
+[env]
+FROM_CONFIG = "{{ env.CI }}"
+EOF_CONFIG
+assert "MISE_TRUSTED_CONFIG_PATHS='$PWD' mise env --json --require-trust | jq -r .FROM_CONFIG" "true"

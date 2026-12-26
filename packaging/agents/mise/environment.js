@@ -1,27 +1,23 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
 
 // Keep values (including secrets) out of command strings, logs and the agent's
 // own process environment. A failed lookup must leave the command usable.
-export function miseEnv(cwd, env) {
+export async function miseEnv(cwd, env, signal) {
   try {
-    // Require explicit trust as in mise's MCP server. Older versions
-    // can treat even CI=0 as consent, so omit CI from the lookup only.
-    const lookupEnv = {
-      ...env,
-      __MISE_REQUIRE_EXPLICIT_TRUST: "1",
-      MISE_YES: "0",
-      MISE_AUTO_INSTALL: "0",
-    };
-    delete lookupEnv.CI;
-    const json = execFileSync("mise", ["env", "--json"], {
+    const lookup = run("mise", ["env", "--json", "--require-trust"], {
       cwd,
-      env: lookupEnv,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...env, MISE_YES: "0", MISE_AUTO_INSTALL: "0" },
+      signal,
       timeout: 10000,
     });
-    return JSON.parse(json);
+    lookup.child.stdin.end();
+    const { stdout } = await lookup;
+    return JSON.parse(stdout);
   } catch {
+    signal?.throwIfAborted();
     return {};
   }
 }

@@ -225,7 +225,16 @@ run = "cargo insta test --all-features --accept --unreferenced delete"
 [test]
 description = "run all tests"
 alias = 't'
-run = ["mise tasks run test:unit", "mise tasks run test:e2e --all"]
+run = [
+  "mise tasks run test:unit",
+  "mise tasks run test:e2e --all",
+  "mise tasks run test:agent-plugins",
+]
+
+["test:agent-plugins"]
+description = "test coding agent plugins with the built mise"
+depends = ["build"]
+run = 'PATH="$PWD/target/debug:$PATH" node --test packaging/agents/plugins.test.mjs'
 
 ["test:unit"]
 description = "run unit tests"
@@ -239,6 +248,9 @@ description = "run unit tests with CI time limits"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+
+# Both unit jobs put the mise built from this checkout on PATH.
+node --test packaging/agents/plugins.test.mjs
 
 # Both commands select the whole workspace with the same features, so Cargo
 # resolves the features of every dependency once and compiles each crate once.

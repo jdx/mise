@@ -80,12 +80,23 @@ pub(crate) struct Env {
     #[usage(long)]
     paths: bool,
 
+    // The agent plugins pass this flag so older versions reject the lookup
+    // before loading a project that CI would otherwise trust automatically.
+    #[usage(long, hide = true)]
+    require_trust: bool,
+
     #[usage(flatten)]
     flake: crate::cli::flake_args::FlakeArgs,
 }
 
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
+        if self.require_trust {
+            eyre::ensure!(
+                crate::config::config_file::requires_explicit_trust(),
+                "failed to enable explicit trust"
+            );
+        }
         self.flake.check_next_word()?;
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()

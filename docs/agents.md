@@ -205,7 +205,9 @@ pi install ~/.local/share/mise-plugins/packaging/agents/mise
 This extension replaces Pi's Bash tool. Avoid combining it with another
 extension that replaces the same tool.
 
-OpenCode and Pi merge the result of `mise env --json` into each new command's
+OpenCode and Pi use `mise env --json --require-trust` to load only trusted
+config, even in CI. Older mise versions that reject this flag still provide
+the skill but skip automatic activation. The plugins merge the result into each command's
 environment. This adds or overrides variables, but cannot unset inherited ones.
 If mise is missing or the lookup fails, the command runs unchanged.
 

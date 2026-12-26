@@ -5,8 +5,8 @@ import { miseEnv } from "./environment.js";
 export default {
   id: "mise",
   async setup(ctx) {
-    await ctx.shell.hook("create.before", ({ cwd, env }) => {
-      Object.assign(env, miseEnv(cwd, { ...process.env, ...env }));
+    await ctx.shell.hook("create.before", async ({ cwd, env }) => {
+      Object.assign(env, await miseEnv(cwd, { ...process.env, ...env }));
     });
 
     const path = fileURLToPath(

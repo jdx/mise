@@ -51,6 +51,10 @@ test("OpenCode and Pi use the command directory and leave the parent alone", asy
   writeFileSync(join(sub, "mise.toml"), '[env]\nAGENT_PROBE = "sub"\n');
   const base = {
     HOME: dir,
+    MISE_DATA_DIR: join(dir, "data"),
+    MISE_CONFIG_DIR: join(dir, "config"),
+    MISE_CACHE_DIR: join(dir, "cache"),
+    MISE_STATE_DIR: join(dir, "state"),
     PATH: process.env.PATH,
     MISE_TRUSTED_CONFIG_PATHS: dir,
     MISE_OFFLINE: "1",
@@ -91,21 +95,24 @@ test("OpenCode and Pi use the command directory and leave the parent alone", asy
     const output = { env: { ...base } };
     await old["shell.env"]({ cwd }, output);
     assert.equal(output.env.AGENT_PROBE, value);
-    assert.equal(miseEnv(cwd, base).AGENT_PROBE, value);
+    assert.equal((await miseEnv(cwd, base)).AGENT_PROBE, value);
   }
   assert.equal(base.AGENT_PROBE, undefined);
   assert.equal(
-    miseEnv(dir, {
-      ...base,
-      CI: "true",
-      MISE_YES: "1",
-      MISE_TRUSTED_CONFIG_PATHS: "",
-    }).AGENT_PROBE,
+    (
+      await miseEnv(dir, {
+        ...base,
+        CI: "true",
+        GITHUB_ACTIONS: "true",
+        MISE_YES: "1",
+        MISE_TRUSTED_CONFIG_PATHS: "",
+      })
+    ).AGENT_PROBE,
     undefined,
   );
-  assert.deepEqual(miseEnv(dir, { PATH: dir }), {});
+  assert.deepEqual(await miseEnv(dir, { PATH: dir }), {});
   writeFileSync(join(dir, "mise"), "#!/bin/sh\necho secret >&2\nexit 1\n", {
     mode: 0o755,
   });
-  assert.deepEqual(miseEnv(dir, { PATH: dir }), {});
+  assert.deepEqual(await miseEnv(dir, { PATH: dir }), {});
 });
