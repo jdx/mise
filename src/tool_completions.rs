@@ -313,7 +313,7 @@ async fn read_script(
     let executable = backend
         .which_spawnable(config, tv, command)
         .await?
-        .ok_or_else(missing)?;
+        .ok_or_else(|| eyre::eyre!("cannot locate {command} in {}", tv.style()))?;
     // Only absence should retire the loader. Other I/O errors may clear
     // before the next Tab, so preserve the ordinary error status for them.
     let read_error = |err: std::io::Error| -> eyre::Report {

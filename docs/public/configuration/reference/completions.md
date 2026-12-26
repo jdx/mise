@@ -21,6 +21,8 @@ shell completions for commands that active tools provide, keyed by the command; 
 ### `completions`
 
 ```toml
+# Upgrade all readers before sharing file or files entries.
+# Remove those entries before rolling back to a run-only client.
 # each key names the command to complete
 [completions]
 kubectl = "kubectl completion {shell}"

@@ -954,6 +954,8 @@ args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
 `,
   completions: toml`
+# Upgrade all readers before sharing file or files entries.
+# Remove those entries before rolling back to a run-only client.
 # each key names the command to complete
 [completions]
 kubectl = "kubectl completion {shell}"

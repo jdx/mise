@@ -158,6 +158,8 @@ Before committing `file` or `files` to a shared mise.toml, upgrade every client
 that reads it. Older versions that support only `run` reject the whole config
 even with experimental completions off. For mixed versions, keep these entries
 in your own global config or use the registry default.
+Before rolling back to an older client, remove the file declarations from any
+config it reads or replace them with supported commands.
 
 For a tool that ships completion scripts in its archive, use `file`. mise
 replaces `{shell}` in the path with the shell name.
