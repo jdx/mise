@@ -443,9 +443,17 @@ impl BootstrapSettingsPlugin {
     async fn read(&self, declared: &IndexMap<String, Json>) -> Result<IndexMap<String, Json>> {
         match &self.backend {
             Backend::Plugin { plugin, env } => {
-                let keys = declared.keys().cloned().collect();
+                let ctx = SettingsReadContext {
+                    keys: declared.keys().cloned().collect(),
+                    // A value Lua would round is left out, so a hook never sees a wrong one.
+                    declared: declared
+                        .iter()
+                        .filter(|(_, value)| fits_in_lua(value))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                };
                 let response = Self::vfox(plugin, env)
-                    .settings_read(&plugin.name, SettingsReadContext { keys })
+                    .settings_read(&plugin.name, ctx)
                     .await?;
                 Ok(response.values)
             }

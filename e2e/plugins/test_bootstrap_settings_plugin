@@ -28,6 +28,11 @@ printf '[bootstrap-settings]\n' >"$plugin/mise.plugin.toml"
 cat >"$plugin/hooks/settings_read.lua" <<'LUA'
 function PLUGIN:SettingsRead(ctx)
   local json = require("json")
+  local declared = io.open(os.getenv("HOME") .. "/desk.declared", "w")
+  for _, key in ipairs(ctx.keys) do
+    declared:write(key .. "=" .. tostring(ctx.declared[key]) .. "\n")
+  end
+  declared:close()
   if io.open(os.getenv("HOME") .. "/desk.read-fails", "r") then error("desk is busy") end
   local f = io.open(os.getenv("HOME") .. "/desk.json", "r")
   if not f then return { values = {} } end
@@ -71,6 +76,8 @@ blur_strength = 4
 TOML
 
 assert_contains "mise bootstrap settings status" "appearance.blur_strength"
+assert "cat $HOME/desk.declared" "appearance.blur=true
+appearance.blur_strength=4"
 assert_fail "mise bootstrap settings status --missing"
 
 # A dry run changes nothing.
@@ -89,6 +96,8 @@ blur = true
 blur_strength = 8
 TOML
 assert_succeed "mise bootstrap settings apply"
+# The last read is the one after the write, which asks only about the written key.
+assert "cat $HOME/desk.declared" "appearance.blur_strength=8"
 assert "tail -n 1 $HOME/desk.log" "appearance.blur_strength"
 assert "wc -l <$HOME/desk.log | tr -d ' '" "3"
 
@@ -132,6 +141,7 @@ cat >mise.toml <<'TOML'
 blur_strength = 9007199254740993
 TOML
 assert_fail_contains "mise bootstrap settings apply" "an integer Lua cannot hold exactly"
+assert "cat $HOME/desk.declared" "appearance.blur_strength=nil"
 assert "wc -l <$HOME/desk.log | tr -d ' '" "3"
 
 # A section for a plugin made for another OS is skipped, and is not drift here.

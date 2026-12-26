@@ -112,6 +112,22 @@ write, when it holds only the keys that were written. Return the current value
 of each one in `ctx.keys` you know, in `values`. Leave a key out when it is
 unset.
 
+`ctx.declared` holds the value the config declares for each of those keys, so
+the value can say what to read. It leaves out a value holding an integer beyond
+2^53, which Lua would round. Older mise versions don't set `ctx.declared`.
+
+For example, this section lets users pick the names of the keys:
+
+```toml [mise.toml]
+[bootstrap.settings.android-config.off]
+Gmail = "com.google.android.gm"
+"Android Auto" = "com.google.android.projection.gearhead"
+```
+
+`SettingsRead` gets `ctx.declared["off.Gmail"] = "com.google.android.gm"`. It
+returns that same string for `off.Gmail` when the app is off, and something else,
+such as `""`, when it is on, so that mise calls `SettingsWrite`.
+
 ```lua [hooks/settings_read.lua]
 local cmd = require("cmd")
 local json = require("json")
