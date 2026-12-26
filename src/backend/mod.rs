@@ -4014,14 +4014,12 @@ pub trait Backend: Debug + Send + Sync {
             // version just removed (`latest`, `5`, `global`) leave the directory looking
             // empty. Drop them here: once the backend metadata below is gone, nothing
             // would visit this directory again, and they would stay forever.
-            let _ = crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(
+            let none_kept = crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(
                 installs_path,
                 &[&tv.install_path(), &installs_path.join(tv.state_key())],
             );
             // What is left names a version that another mise is installing.
-            if crate::runtime_symlinks::missing_symlinks_in_dir(installs_path)
-                .is_ok_and(|links| !links.is_empty())
-            {
+            if !matches!(none_kept, Ok(true)) {
                 return;
             }
             let _ = file::remove_file(installs_path.join(".mise.backend.toml"));

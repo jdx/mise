@@ -428,7 +428,7 @@ pub async fn auto_prune() -> Result<()> {
         }
         let remove_missing_links = |dir: &Option<PathBuf>| match dir {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
-            None => Ok(()),
+            None => Ok(true),
         };
         if held.contains(install_path) {
             debug!("keeping deferred {display} because an environment still runs on it");
@@ -463,7 +463,10 @@ pub async fn auto_prune() -> Result<()> {
                     uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
-                        Ok(()) => entries_awaiting_reconciliation.push((key, entry)),
+                        Ok(true) => entries_awaiting_reconciliation.push((key, entry)),
+                        Ok(false) => debug!(
+                            "keeping deferred {display} because a version beside it is being installed"
+                        ),
                         Err(err) => {
                             warn!(
                                 "failed to remove missing runtime symlinks for {display}: {err:#}"
@@ -489,7 +492,9 @@ pub async fn auto_prune() -> Result<()> {
                     install_state_changed = true;
                     entries_awaiting_reconciliation.push((key, entry));
                 }
-                Ok(false) => debug!("leaving deferred {display} because it is being installed"),
+                Ok(false) => debug!(
+                    "leaving deferred {display} because it or a version beside it is being installed"
+                ),
                 Err(err) => {
                     warn!("failed to remove missing runtime symlinks for {display}: {err:#}");
                 }
@@ -646,8 +651,9 @@ fn installs_root_is_missing(install_path: &Path) -> bool {
         .is_some_and(|root| is_gone(root))
 }
 
-/// Removes the links to an installation that is gone. Returns false and changes nothing
-/// if it is there again or being installed.
+/// Removes the links to an installation that is gone. Returns false, to be tried again
+/// later, if it is there again or being installed, or if links beside it were kept because
+/// what they name is being installed: that install may fail and leave them behind.
 fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> Result<bool> {
     let Some(_lock) = crate::toolset::install_state::try_lock_install_path(install_path)? else {
         return Ok(false);
@@ -657,14 +663,16 @@ fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> 
     }
     match installs_dir {
         Some(dir) => {
-            crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[install_path])?
+            crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[install_path])
         }
         // An identity-layout installation's tool directory is not known once its tool is
         // no longer listed; its version links are found by the installation they name
         // instead.
-        None => crate::install_layout::resolver::unlink_installation(install_path),
+        None => {
+            crate::install_layout::resolver::unlink_installation(install_path);
+            Ok(true)
+        }
     }
-    Ok(true)
 }
 
 /// Rebuilds the links and shims after `removed_paths` are gone.
@@ -774,10 +782,17 @@ mod tests {
         std::os::unix::fs::symlink("./2.0.0", &sibling).unwrap();
 
         let ba = BackendArg::from(tool.as_str());
-        let _installing = crate::toolset::install_state::lock_tool_version(&ba, "2.0.0").unwrap();
-        assert!(remove_links_to_missing(&installs_dir.join("1.0.0"), Some(&installs_dir)).unwrap());
+        let installing = crate::toolset::install_state::lock_tool_version(&ba, "2.0.0").unwrap();
+        let clean_up =
+            || remove_links_to_missing(&installs_dir.join("1.0.0"), Some(&installs_dir)).unwrap();
+        assert!(!clean_up());
         assert!(!gone.is_symlink());
         assert!(sibling.is_symlink());
+
+        // That install failed. The cleanup is still due, so the next one collects its link.
+        drop(installing);
+        assert!(clean_up());
+        assert!(!sibling.is_symlink());
     }
 
     #[test]

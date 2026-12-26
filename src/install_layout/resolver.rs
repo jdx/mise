@@ -927,6 +927,18 @@ fn listing_name(record: &IdentityRecord) -> String {
     identity.version.clone()
 }
 
+/// Where every tool's version `name` is, or would be, installed in the primary root. For a
+/// version link that is gone, so that nothing says which installation it named.
+pub(crate) fn installations_named(name: &str) -> Vec<PathBuf> {
+    let catalog = Catalog::new(dirs::INSTALLS.to_path_buf());
+    catalog
+        .records()
+        .iter()
+        .filter(|record| listing_name(record) == name)
+        .map(|record| catalog.install_dir(record))
+        .collect()
+}
+
 /// The complete identity-layout installations of a tool: `(listing name, directory)`.
 pub fn installs_of(ba: &crate::args::BackendArg) -> Vec<(String, PathBuf)> {
     if !enabled() {

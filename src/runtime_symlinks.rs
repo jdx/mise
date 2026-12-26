@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -233,6 +233,7 @@ fn rebuild_symlinks_in_dir(
     // just published for a dependent. Take this after catalog repair.
     let _version_links = lock_version_links(installs_dir)?;
     let concrete_installs = concrete_installs_in_dir(backend, installs_dir);
+    let global_was_ready = is_global_target_ready(backend, installs_dir);
     let symlinks = list_symlinks_for_dir(config, Some(ts), global, backend, installs_dir);
     let default_alias = Alias::default();
     let aliases = &config
@@ -247,13 +248,23 @@ fn rebuild_symlinks_in_dir(
     {
         // The root helper only creates, retargets and removes symlinks, so the
         // pruning below is computed here and sent along with the desired links.
-        let remove = stale_generated_symlinks(backend, installs_dir, &symlinks, &alias_names)?
+        let removable = || -> Result<Vec<PathBuf>> {
+            Ok(stale_generated_symlinks(
+                backend,
+                installs_dir,
+                &symlinks,
+                &alias_names,
+                global_was_ready,
+            )?
             .into_iter()
-            .chain(
-                missing_symlinks_in_dir(installs_dir)?
-                    .into_iter()
-                    .filter(|path| try_lock_link_target(installs_dir, path, &[]).is_some()),
-            )
+            .chain(missing_symlinks_in_dir(installs_dir)?)
+            .unique()
+            .collect())
+        };
+        // The locks are held until the helper is done with the links.
+        let (remove, _target_locks) = lock_removable_links(installs_dir, &[], removable)?;
+        let remove = remove
+            .into_iter()
             .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         // A real directory in a generated selector slot (`latest`, a version
@@ -316,7 +327,13 @@ fn rebuild_symlinks_in_dir(
         }
         write_runtime_link(to, &from)?;
     }
-    prune_stale_generated_symlinks(backend, installs_dir, &symlinks, &alias_names)?;
+    prune_stale_generated_symlinks(
+        backend,
+        installs_dir,
+        &symlinks,
+        &alias_names,
+        global_was_ready,
+    )?;
     remove_missing_symlinks_in_dir(installs_dir)?;
     Ok(())
 }
@@ -679,29 +696,58 @@ fn configured_alias_names(
 /// `sub-{sub}-{orig_version}` and so never occupies a generated name, which
 /// keeps another directory's pin out of reach of a rebuild that does not know
 /// about it.
+///
+/// Links to a version another mise is installing stay: it is ineligible only until
+/// that install finishes.
 fn prune_stale_generated_symlinks(
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
     desired: &IndexMap<String, PathBuf>,
     alias_names: &HashSet<String>,
+    global_was_ready: bool,
 ) -> Result<()> {
-    for path in stale_generated_symlinks(backend, installs_dir, desired, alias_names)? {
+    let (stale, _target_locks) = lock_removable_links(installs_dir, &[], || {
+        stale_generated_symlinks(
+            backend,
+            installs_dir,
+            desired,
+            alias_names,
+            global_was_ready,
+        )
+    })?;
+    for path in stale {
         trace!("Removing stale runtime symlink: {}", path.display());
         file::remove_dir_link(&path)?;
     }
     Ok(())
 }
 
+/// Whether the version the `global` link names is there and completely installed.
+fn is_global_target_ready(backend: &Arc<dyn Backend>, installs_dir: &Path) -> bool {
+    runtime_symlink_target(&installs_dir.join(GLOBAL_LINK))
+        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().to_string()))
+        .is_some_and(|v| {
+            installs_dir.join(&v).is_dir() && !is_install_incomplete(backend, installs_dir, &v)
+        })
+}
+
 /// Generated symlinks that point at a version no longer eligible for them.
+///
+/// `global_was_ready` is [`is_global_target_ready`] from before `desired` was computed. If
+/// the version was not ready then and is now, `desired` lacks `global` only because of that.
 fn stale_generated_symlinks(
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
     desired: &IndexMap<String, PathBuf>,
     alias_names: &HashSet<String>,
+    global_was_ready: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut stale = vec![];
     let global_link = installs_dir.join(GLOBAL_LINK);
-    if !desired.contains_key(GLOBAL_LINK) && is_runtime_symlink(&global_link) {
+    if !desired.contains_key(GLOBAL_LINK)
+        && is_runtime_symlink(&global_link)
+        && (global_was_ready || !is_global_target_ready(backend, installs_dir))
+    {
         stale.push(global_link);
     }
     let namespace = generated_symlink_namespace(installs_dir);
@@ -744,13 +790,14 @@ fn is_runtime_selector_label(v: &str) -> bool {
 }
 
 pub fn remove_missing_symlinks(backend: Arc<dyn Backend>) -> Result<()> {
-    remove_missing_symlinks_in_dir(backend.ba().installs_path())
+    remove_missing_symlinks_in_dir(backend.ba().installs_path())?;
+    Ok(())
 }
 
 /// Removes the runtime symlinks in `installs_dir` whose installation is gone. Keeps the
 /// links to one that another mise is installing: it is missing only until that install
-/// finishes.
-pub(crate) fn remove_missing_symlinks_in_dir(installs_dir: &Path) -> Result<()> {
+/// finishes. Returns whether none were kept.
+pub(crate) fn remove_missing_symlinks_in_dir(installs_dir: &Path) -> Result<bool> {
     remove_missing_symlinks_in_dir_holding(installs_dir, &[])
 }
 
@@ -759,59 +806,89 @@ pub(crate) fn remove_missing_symlinks_in_dir(installs_dir: &Path) -> Result<()> 
 pub(crate) fn remove_missing_symlinks_in_dir_holding(
     installs_dir: &Path,
     held: &[&Path],
-) -> Result<()> {
+) -> Result<bool> {
     if !installs_dir.exists() {
-        return Ok(());
+        return Ok(true);
     }
-    for path in missing_symlinks_in_dir(installs_dir)? {
-        let Some(_locks) = try_lock_link_target(installs_dir, &path, held) else {
-            trace!("Keeping missing symlink in use: {}", path.display());
-            continue;
-        };
-        // An install may have finished since the directory was read.
-        if !is_missing_symlink(installs_dir, &path) {
-            continue;
-        }
+    let (missing, target_locks) =
+        lock_removable_links(installs_dir, held, || missing_symlinks_in_dir(installs_dir))?;
+    for path in missing {
         trace!("Removing missing symlink: {}", path.display());
         file::remove_dir_link(&path)?;
     }
+    drop(target_locks);
+    let none_kept = missing_symlinks_in_dir(installs_dir)?.is_empty();
     // remove install dir if empty (ignore metadata)
     file::remove_dir_ignore(installs_dir, vec![".mise.backend.json", ".mise.backend"])?;
-    Ok(())
+    Ok(none_kept)
 }
 
-/// Takes the locks an install of what `link` names would hold, other than the `held`
-/// ones. Does not wait: `None` when one is taken, or cannot be.
-fn try_lock_link_target(
+/// The links `find` returns, less those to a version that another mise is installing or
+/// removing, with the locks that keep it that way. `held` are the install paths whose
+/// locks the caller has, which cannot be taken a second time.
+fn lock_removable_links(
     installs_dir: &Path,
-    link: &Path,
     held: &[&Path],
-) -> Option<Vec<fslock::LockFile>> {
+    find: impl Fn() -> Result<Vec<PathBuf>>,
+) -> Result<(Vec<PathBuf>, Vec<fslock::LockFile>)> {
+    let mut locks = vec![];
+    // Several links name one version, and its lock can be taken only once.
+    let mut free: HashMap<PathBuf, bool> = HashMap::new();
+    let mut links = find()?;
+    links.retain(|link| {
+        let unused = link_target_lock_paths(installs_dir, link)
+            .into_iter()
+            .filter(|path| !held.contains(&path.as_path()))
+            .all(|path| {
+                *free.entry(path).or_insert_with_key(|path| {
+                    match install_state::try_lock_install_path(path) {
+                        Ok(lock) => {
+                            let taken = lock.is_some();
+                            locks.extend(lock);
+                            taken
+                        }
+                        Err(err) => {
+                            debug!("could not lock {}: {err:#}", path.display());
+                            false
+                        }
+                    }
+                })
+            });
+        if !unused {
+            trace!("Keeping symlink in use: {}", link.display());
+        }
+        unused
+    });
+    if !links.is_empty() {
+        // An install may have finished before its lock was taken here.
+        let still = find()?.into_iter().collect::<HashSet<_>>();
+        links.retain(|link| still.contains(link));
+    }
+    Ok((links, locks))
+}
+
+/// The install paths that an install of what `link` names locks.
+fn link_target_lock_paths(installs_dir: &Path, link: &Path) -> Vec<PathBuf> {
     use crate::install_layout::resolver;
 
     // The version slot: what an alias (`1.0`, `latest`) names, or the link itself when
     // it is the slot of an identity-layout installation.
     let slot = runtime_symlink_target(link)
         .map_or_else(|| link.to_path_buf(), |target| installs_dir.join(target));
-    // An install in that layout locks its installation, not the version slot.
-    let installation = resolver::is_compat_link_shape(&slot)
-        .then(|| resolver::linked_path(&slot))
-        .flatten();
-    let mut locks = vec![];
-    for path in std::iter::once(slot).chain(installation) {
-        if held.contains(&path.as_path()) {
-            continue;
-        }
-        match install_state::try_lock_install_path(&path) {
-            Ok(Some(lock)) => locks.push(lock),
-            Ok(None) => return None,
-            Err(err) => {
-                debug!("could not lock {}: {err:#}", path.display());
-                return None;
-            }
-        }
-    }
-    Some(locks)
+    // An install in that layout locks its installation, not the version slot, and a
+    // reinstall takes the slot away until it is done.
+    let installations = if resolver::is_compat_link_shape(&slot) {
+        resolver::linked_path(&slot).into_iter().collect()
+    } else if slot.symlink_metadata().is_err()
+        && installs_dir.parent().is_some_and(resolver::is_primary_root)
+    {
+        slot.file_name()
+            .map(|name| resolver::installations_named(&name.to_string_lossy()))
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    std::iter::once(slot).chain(installations).collect()
 }
 
 /// Runtime symlinks whose target no longer exists.
@@ -1116,6 +1193,105 @@ mod tests {
         Ok(())
     }
 
+    /// A reinstall in the identity layout takes the version link away until it is done, so
+    /// the aliases name a slot that says nothing about the installation being installed.
+    #[test]
+    fn remove_missing_symlinks_in_dir_keeps_aliases_of_a_version_link_that_is_gone() -> Result<()> {
+        use crate::install_layout::{catalog::Catalog, identity::InstallIdentity, resolver};
+
+        let version = format!("1.0.{}", std::process::id());
+        let catalog = Catalog::new(dirs::INSTALLS.to_path_buf());
+        let record = catalog.allocate(&InstallIdentity {
+            backend: "aqua:test/alias-links".into(),
+            version: version.clone(),
+            platform: "linux-x64".into(),
+            ..Default::default()
+        })?;
+        let installs_dir = dirs::INSTALLS.join(format!("alias-links-test-{}", std::process::id()));
+        fs::create_dir_all(&installs_dir)?;
+        let target = PathBuf::from(".").join(&version);
+        make_symlink_or_file(&target, &installs_dir.join("1.0"))?;
+        make_symlink_or_file(&target, &installs_dir.join("latest"))?;
+
+        let installing = resolver::try_lock_install(&catalog.install_dir(&record))?
+            .expect("nothing else holds it");
+        assert!(!remove_missing_symlinks_in_dir(&installs_dir)?);
+        assert!(fs::symlink_metadata(installs_dir.join("1.0")).is_ok());
+        assert!(fs::symlink_metadata(installs_dir.join("latest")).is_ok());
+        drop(installing);
+
+        assert!(remove_missing_symlinks_in_dir(&installs_dir)?);
+        assert!(!installs_dir.exists());
+        Ok(())
+    }
+
+    /// While 2.0.0 is reinstalled its directory may be there again but incomplete, so
+    /// nothing asks for links to it, `global` included.
+    #[test]
+    fn prune_stale_generated_symlinks_keeps_links_to_a_version_being_installed() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = unique_backend(&temp_dir);
+        let installs_dir = backend.ba().installs_path().to_path_buf();
+        fs::create_dir_all(installs_dir.join("2.0.0"))?;
+        let names = ["2", "2.0", "global", "latest"];
+        for name in names {
+            make_symlink_or_file(Path::new("./2.0.0"), &installs_dir.join(name))?;
+        }
+        let links = || {
+            names
+                .into_iter()
+                .filter(|name| fs::symlink_metadata(installs_dir.join(name)).is_ok())
+                .collect_vec()
+        };
+        let prune = || {
+            prune_stale_generated_symlinks(
+                &backend,
+                &installs_dir,
+                &IndexMap::new(),
+                &HashSet::new(),
+                is_global_target_ready(&backend, &installs_dir),
+            )
+        };
+
+        let interrupted = interrupted_install(&backend, "2.0.0")?;
+        let installing = install_state::lock_tool_version(backend.ba(), "2.0.0")?;
+        prune()?;
+        assert_eq!(links(), names);
+
+        // The install failed.
+        drop(installing);
+        prune()?;
+        assert!(links().is_empty());
+        drop(interrupted);
+        Ok(())
+    }
+
+    /// 2.0.0 was incomplete when the wanted links were worked out, so `global` is not one of
+    /// them, and its install finished before the lock was taken.
+    #[test]
+    fn stale_generated_symlinks_keeps_global_to_a_version_installed_since() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = unique_backend(&temp_dir);
+        let installs_dir = temp_dir.path().join("installs").join("dummy");
+        fs::create_dir_all(installs_dir.join("2.0.0"))?;
+        let global = installs_dir.join(GLOBAL_LINK);
+        make_symlink_or_file(Path::new("./2.0.0"), &global)?;
+        let stale = |was_ready| {
+            stale_generated_symlinks(
+                &backend,
+                &installs_dir,
+                &IndexMap::new(),
+                &HashSet::new(),
+                was_ready,
+            )
+        };
+
+        assert!(stale(false)?.is_empty());
+        // It was installed all along, so `global` is just no longer wanted.
+        assert_eq!(stale(true)?, [global]);
+        Ok(())
+    }
+
     #[test]
     fn installed_versions_in_dir_skips_backend_prereleases() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -1165,7 +1341,13 @@ mod tests {
         make_symlink_or_file(Path::new("./2.1.0"), &installs_dir.join("2.1"))?;
         make_symlink_or_file(Path::new("./2.1.0"), &installs_dir.join("latest"))?;
 
-        prune_stale_generated_symlinks(&backend, &installs_dir, &IndexMap::new(), &HashSet::new())?;
+        prune_stale_generated_symlinks(
+            &backend,
+            &installs_dir,
+            &IndexMap::new(),
+            &HashSet::new(),
+            true,
+        )?;
 
         assert!(fs::symlink_metadata(installs_dir.join("2")).is_err());
         assert!(fs::symlink_metadata(installs_dir.join("2.1")).is_err());
@@ -1217,6 +1399,7 @@ mod tests {
             &installs_dir,
             &IndexMap::new(),
             &HashSet::new(),
+            true,
         )?;
 
         assert!(fs::symlink_metadata(installs_dir.join("1.3")).is_err());
@@ -1240,6 +1423,7 @@ mod tests {
             &installs_dir,
             &IndexMap::new(),
             &HashSet::new(),
+            true,
         )?;
 
         assert!(is_runtime_symlink(&installs_dir.join("2")));
@@ -1259,7 +1443,13 @@ mod tests {
         make_symlink_or_file(Path::new("./2.1.0"), &installs_dir.join("next"))?;
         make_symlink_or_file(Path::new("./2.1.0"), &installs_dir.join("latest"))?;
 
-        prune_stale_generated_symlinks(&backend, &installs_dir, &IndexMap::new(), &HashSet::new())?;
+        prune_stale_generated_symlinks(
+            &backend,
+            &installs_dir,
+            &IndexMap::new(),
+            &HashSet::new(),
+            true,
+        )?;
 
         assert!(is_runtime_symlink(&installs_dir.join("next")));
         assert!(fs::symlink_metadata(installs_dir.join("latest")).is_err());
@@ -1276,7 +1466,7 @@ mod tests {
         make_symlink_or_file(Path::new("./2.1.0"), &installs_dir.join("latest"))?;
         let desired = IndexMap::from([("latest".to_string(), PathBuf::from("./2.1.0"))]);
 
-        prune_stale_generated_symlinks(&backend, &installs_dir, &desired, &HashSet::new())?;
+        prune_stale_generated_symlinks(&backend, &installs_dir, &desired, &HashSet::new(), true)?;
 
         assert!(is_runtime_symlink(&installs_dir.join("latest")));
         Ok(())
@@ -1298,6 +1488,7 @@ mod tests {
             &installs_dir,
             &IndexMap::new(),
             &configured_alias_names(&aliases, &installs_dir),
+            true,
         )?;
 
         assert!(is_runtime_symlink(&installs_dir.join("2")));
@@ -1356,7 +1547,13 @@ mod tests {
         // generated name, but not a `./` link, so not mise's to touch
         make_symlink_or_file(&temp_dir.path().join("elsewhere"), &installs_dir.join("2"))?;
 
-        prune_stale_generated_symlinks(&backend, &installs_dir, &IndexMap::new(), &HashSet::new())?;
+        prune_stale_generated_symlinks(
+            &backend,
+            &installs_dir,
+            &IndexMap::new(),
+            &HashSet::new(),
+            true,
+        )?;
 
         assert!(fs::symlink_metadata(installs_dir.join("latest")).is_err());
         assert!(is_runtime_symlink(&installs_dir.join("mine")));
@@ -1379,7 +1576,13 @@ mod tests {
         make_symlink_or_file(Path::new("./19.0.0"), &installs_dir.join("sub-1-20"))?;
         make_symlink_or_file(Path::new("./19.0.0"), &installs_dir.join("latest"))?;
 
-        prune_stale_generated_symlinks(&backend, &installs_dir, &IndexMap::new(), &HashSet::new())?;
+        prune_stale_generated_symlinks(
+            &backend,
+            &installs_dir,
+            &IndexMap::new(),
+            &HashSet::new(),
+            true,
+        )?;
 
         assert!(is_runtime_symlink(&installs_dir.join("sub-1-20")));
         assert!(fs::symlink_metadata(installs_dir.join("latest")).is_err());
@@ -1438,7 +1641,13 @@ mod tests {
 
         // A link into an ineligible (incomplete) install is stale and removed;
         // the others stay.
-        prune_stale_generated_symlinks(&backend, &installs_dir, &IndexMap::new(), &HashSet::new())?;
+        prune_stale_generated_symlinks(
+            &backend,
+            &installs_dir,
+            &IndexMap::new(),
+            &HashSet::new(),
+            true,
+        )?;
         assert!(fs::symlink_metadata(installs_dir.join("1.3")).is_err());
         assert!(is_runtime_symlink(&installs_dir.join("1.2")));
         assert!(is_runtime_symlink(&installs_dir.join("latest")));
