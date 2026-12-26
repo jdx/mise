@@ -166,15 +166,17 @@ To use an unfree package from nixpkgs, allow it by name in your project's
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { nixpkgs, ... }: let
-    pkgs = import nixpkgs {
-      system = "x86_64-linux";
-      config.allowUnfreePredicate = pkg:
-        builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
-    };
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
   in {
-    devShells.x86_64-linux.default = pkgs.mkShell {
-      packages = [ pkgs.terraform ];
-    };
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate = pkg:
+          builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+      };
+    in {
+      default = pkgs.mkShell { packages = [ pkgs.terraform ]; };
+    });
   };
 }
 ```
