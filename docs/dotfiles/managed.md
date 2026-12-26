@@ -396,6 +396,11 @@ template writes its rendered content and gives the target the source file's
 permissions, or the ones [`permissions`](#permissions) sets. A later apply
 also repairs changed permissions.
 
+`exec()` finds the installed tools of your [`[tools]`](/dev-tools/) on `PATH`,
+even when the shell you run mise from has not activated them. It also gets the
+variables those tools set, such as `JAVA_HOME`, but not your `[env]`. A tool that is not
+installed yet is not there, and mise does not install it to render a template.
+
 `status`, `diff`, and `apply` render templates to compare their output. This
 runs any `exec()` calls in those templates with your trusted config. Secret
 values are redacted from diffs and other command output. With `--dry-run`,
@@ -548,7 +553,9 @@ fnox set --file ~/.npmrc
 `mise dot apply` runs `fnox get --file` for the target and writes the result
 with permissions `0600`, unless [`permissions`](#permissions) sets others.
 `mise dot edit ~/.npmrc` runs `fnox edit --file`, which stores your change in
-fnox; apply again to deploy it. mise needs `fnox` on `PATH`. When a variant
+fnox; apply again to deploy it. mise uses the `fnox` installed from `[tools]`,
+or else the one on `PATH`, and only the one on `PATH` in
+[safe mode](/security.html#safe-mode). When a variant
 selects another `target`, fnox looks the file up by that path, so store it
 there with `fnox set --file`. `mise dot add` does not capture fnox files,
 because it would copy the secret into your dotfiles repository.

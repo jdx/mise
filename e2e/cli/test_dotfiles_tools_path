@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# The commands a dotfile runs find the installed [tools], whether or not the
+# shell that starts mise has them on PATH: exec() in a template and in a block,
+# and fnox for `mode = "fnox"`, a `[bootstrap.secrets]` input, and `dot edit`.
+
+mkdir -p dist/tool/bin dist/fnox/bin
+cat >dist/tool/bin/mytool <<'SH'
+#!/bin/sh
+echo from-tools
+SH
+cat >dist/fnox/bin/fnox <<'SH'
+#!/bin/sh
+case "$1 $2" in
+"get --file") echo "stored by $(mytool)" ;;
+"edit --file") echo "edited $3" >"$HOME/edited" ;;
+"get --") echo "secret-$3" ;;
+*) exit 2 ;;
+esac
+SH
+chmod +x dist/tool/bin/mytool dist/fnox/bin/fnox
+
+cat >out.tera <<'TERA'
+path: {{ exec(command="command -v mytool || echo not found") }}
+run: {{ exec(command="mytool || echo not found") }}
+cached: {{ exec(command="mytool || echo not found", cache_key="k") }}
+TERA
+cat >secret.tera <<'TERA'
+{{ secret(name="token") }}
+TERA
+cat >mise.toml <<'TOML'
+[tools]
+"github:acme/mytool" = "1.0.0"
+
+[dotfiles]
+"~/out" = { source = "out.tera", mode = "template" }
+"~/rc/tool" = { block = '{{ exec(command="mytool || echo not found") }}', template = "tera" }
+TOML
+
+# a tool that is not installed is not on PATH, and nothing tries to install it
+assert_succeed "mise dot apply --yes"
+assert_contains "cat ~/out" "run: not found"
+# output cached now must not be used once the tool is there
+assert_contains "cat ~/out" "cached: not found"
+
+mise link github:acme/mytool@1.0.0 "$PWD/dist/tool"
+installed="$(mise where github:acme/mytool)/bin/mytool"
+
+# a plain shell, one with the tools on PATH, and one with shims all agree
+for prefix in "" "mise exec -- " "PATH=\"$MISE_DATA_DIR/shims:\$PATH\" "; do
+  rm -f ~/out ~/rc
+  assert_succeed "${prefix}mise dot apply --yes"
+  assert "cat ~/out" "path: $installed
+run: from-tools
+cached: from-tools"
+  assert_contains "cat ~/rc" "from-tools"
+  assert_contains "${prefix}mise dot status" "2 entries up to date"
+done
+
+# safe mode still refuses exec()
+rm ~/out
+MISE_SAFE=1 mise dot apply --yes || true
+assert_fail "test -e ~/out"
+
+# elsewhere exec() keeps the environment mise started with
+cat >mise.local.toml <<'TOML'
+[env]
+SEEN = "{{ exec(command='mytool 2>/dev/null || echo not found') }}"
+TOML
+assert "mise exec -- printenv SEEN" "not found"
+rm mise.local.toml
+
+# fnox comes from [tools] too, with the tools on its own PATH
+cat >mise.toml <<'TOML'
+[tools]
+"github:acme/mytool" = "1.0.0"
+"github:acme/fnox" = "1.0.0"
+
+[bootstrap.secrets.token]
+env = "DOTFILE_TOKEN"
+fnox = "TOKEN"
+
+[dotfiles]
+"~/.npmrc" = { mode = "fnox" }
+"~/token" = { source = "secret.tera", mode = "template" }
+TOML
+assert_fail "mise dot apply --yes" "fnox"
+mise link github:acme/fnox@1.0.0 "$PWD/dist/fnox"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.npmrc" "stored by from-tools"
+assert "cat ~/token" "secret-TOKEN"
+assert_succeed "mise dot edit ~/.npmrc"
+assert "cat ~/edited" "edited $HOME/.npmrc"
+
+# in safe mode, which a project can still give tools, those do not choose the
+# fnox that handles secrets
+mkdir -p ~/.config/mise mine
+cat >~/.config/mise/config.toml <<'TOML'
+[bootstrap.secrets.global]
+env = "GLOBAL_TOKEN"
+fnox = "TOKEN"
+
+[dotfiles]
+"~/.global-npmrc" = { mode = "fnox" }
+"~/global-token" = { source = "~/global.tera", mode = "template" }
+TOML
+echo '{{ secret(name="global") }}' >~/global.tera
+printf '#!/bin/sh\necho "from-path $(command -v mytool || echo no tools)"\n' >mine/fnox
+chmod +x mine/fnox
+# the shims of another data directory lead to the project's tools too
+mkdir -p other/shims
+ln -s "$(command -v mise)" other/shims/fnox
+# and so does a shim in a directory that holds other programs as well
+mkdir -p shared
+ln -s "$(command -v mise)" shared/fnox
+# also when it is a link to a shim, here one that is a script
+mkdir -p linked scripts
+printf '#!/bin/sh\n# mise generated shim\nexec mise x -- fnox "$@"\n' >scripts/fnox
+chmod +x scripts/fnox
+ln -s "$PWD/scripts/fnox" linked/fnox
+# an activated shell has the project's tools ahead of the rest of PATH
+# (and PATH need not be Unicode)
+for shell in true 'eval "$(mise hook-env -s bash)"' 'PATH="$MISE_DATA_DIR/shims:$PATH"' 'PATH="$PWD/other/shims:$PATH"' 'PATH="$PWD/shared:$PATH"' 'PATH="$PWD/linked:$PATH"' 'PATH="$MISE_DATA_DIR/shims:$PATH:/opt/$(printf "\377")"'; do
+  # shellcheck disable=SC2016
+  assert_succeed "PATH=\"$PWD/mine:\$PATH\"; $shell; MISE_SAFE=1 mise dot apply --yes ~/.global-npmrc ~/global-token"
+  assert "cat ~/.global-npmrc" "from-path no tools"
+  assert "cat ~/global-token" "from-path no tools"
+  rm ~/.global-npmrc ~/global-token
+done
+# with no other fnox, there is none
+assert_fail 'eval "$(mise hook-env -s bash)"; MISE_SAFE=1 mise dot apply --yes ~/global-token' "fnox is not installed or not on PATH"
+assert_succeed "PATH=\"$PWD/mine:\$PATH\" mise dot apply --yes ~/.global-npmrc"
+assert "cat ~/.global-npmrc" "stored by from-tools"
+rm ~/.config/mise/config.toml
+
+# a fnox that is not in [tools] can be on a relative PATH entry, which starts at
+# the directory of the config
+rm ~/token
+cat >mise.toml <<'TOML'
+[bootstrap.secrets.token]
+env = "DOTFILE_TOKEN"
+fnox = "TOKEN"
+
+[dotfiles]
+"~/token" = { source = "secret.tera", mode = "template" }
+TOML
+mkdir -p subdir
+assert_succeed 'cd subdir && PATH="dist/fnox/bin:$PATH" mise dot apply --yes'
+assert "cat ~/token" "secret-TOKEN"
+
+# finding the tools never uses the network, not even for what `lts` means
+cat >mise.toml <<'TOML'
+[tools]
+dotnet = "lts"
+
+[dotfiles]
+"~/echoed" = { source = "echo.tera", mode = "template" }
+TOML
+echo '{{ exec(command="echo hi") }}' >echo.tera
+assert_not_contains "MISE_TRACE=1 mise dot apply --yes 2>&1" "releases-index.json"
+assert "cat ~/echoed" "hi"
+
+# a tool that a bootstrap hook installs is there for the dotfiles after it, also
+# when a template was checked before the hook ran
+cat >mise.toml <<TOML
+[tools]
+"github:acme/hooked" = "1.0.0"
+
+[bootstrap.hooks.pre-dotfiles]
+run = "mise link github:acme/hooked@1.0.0 $PWD/dist/tool"
+
+[dotfiles]
+"~/hooked" = { source = "hooked.tera", mode = "template" }
+TOML
+echo '{{ exec(command="mytool || echo not found") }}' >hooked.tera
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert "cat ~/hooked" "from-tools"
+
+# the variables of a tool are there as well, but not the ones of [env]
+mkdir -p jdk/bin
+printf '#!/bin/sh\necho "home $JAVA_HOME"\n' >jdk/bin/java
+chmod +x jdk/bin/java
+mise link java@99.0.0 "$PWD/jdk"
+cat >mise.toml <<'TOML'
+[tools]
+java = "99.0.0"
+
+[env]
+FROM_ENV = "set"
+
+[dotfiles]
+"~/java" = { source = "java.tera", mode = "template" }
+TOML
+echo '{{ exec(command="java; echo env:$FROM_ENV") }}' >java.tera
+assert_succeed "mise dot apply --yes"
+assert "cat ~/java" "home $(mise where java@99.0.0)
+env:"

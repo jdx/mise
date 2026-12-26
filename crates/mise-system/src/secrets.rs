@@ -14,7 +14,7 @@ use crate::resources::ResourceOrigin;
 pub use mise_config::secrets::{SecretOptionsTomlConfig, SecretTomlConfig};
 use mise_util::env_diff::EnvMap;
 use mise_util::tera::{
-    BASE_CONTEXT, TeraEngine, get_tera, get_tera_for_oci, get_tera_v2, load_includes,
+    BASE_CONTEXT, TeraEngine, get_tera_for_oci, get_tera_v2, load_includes,
     refuse_includes_for_oci, render_str_v2,
 };
 
@@ -318,7 +318,7 @@ impl SecretValues {
         config_path: &Path,
         deferred: Option<DeferredCalls>,
     ) -> Result<String> {
-        let mut tera = get_tera(Some(base));
+        let mut tera = crate::tool_path::dotfile_tera(base);
         let used = match &mut tera {
             TeraEngine::V2(tera) => self.register_v2(tera, deferred),
             TeraEngine::V1(tera) => self.register_v1(tera, deferred),
@@ -684,12 +684,13 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
         .fnox
         .as_ref()
         .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
-    let mut cmd = std::process::Command::new("fnox");
+    let missing = || eyre::eyre!("fnox is not installed or not on PATH");
+    let mut cmd = crate::tool_path::command_in("fnox", &fnox.dir).ok_or_else(missing)?;
     cmd.arg("get");
     if let Some(profile) = &fnox.profile {
         cmd.arg("--profile").arg(profile);
     }
-    cmd.arg("--").arg(&fnox.key).current_dir(&fnox.dir);
+    cmd.arg("--").arg(&fnox.key);
     cmd.stdin(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped());
@@ -699,7 +700,7 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
     );
     let output = cmd.output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            eyre::eyre!("fnox is not installed or not on PATH")
+            missing()
         } else {
             eyre::eyre!("failed to run fnox: {err}")
         }

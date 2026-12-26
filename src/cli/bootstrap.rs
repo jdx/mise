@@ -2082,7 +2082,12 @@ async fn run_bootstrap_hooks(
         debug!("bootstrap: {phase} hooks disabled");
         return Ok(());
     }
-    hooks::run_phase(config, hooks, phase, dry_run).await
+    let result = hooks::run_phase(config, hooks, phase, dry_run).await;
+    if !dry_run && hooks.iter().any(|hook| hook.phase == phase) {
+        // a hook may have installed a tool, which this mise did not see
+        crate::toolset::install_state::reset_tools();
+    }
+    result
 }
 
 #[cfg(test)]
