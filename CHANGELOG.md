@@ -1,5 +1,22 @@
 # Changelog
 
+## [2026.12.20](https://github.com/jdx/mise/releases/tag/v2026.12.20) - 2026-12-26
+
+### 🐛 Bug Fixes
+
+- **(nix)** update jdix to 1.7.0 to install more packages by @jdx in [#17593](https://github.com/jdx/mise/pull/17593)
+- **(prune)** leave due versions to a mise that sees all processes by @jdx in [#17592](https://github.com/jdx/mise/pull/17592)
+- **(prune)** keep a due version that was installed again by @jdx in [#17599](https://github.com/jdx/mise/pull/17599)
+
+### 📚 Documentation
+
+- redesign the mise site and add interactive project guides by @jdx in [#17600](https://github.com/jdx/mise/pull/17600)
+
+### 📦️ Dependency Updates
+
+- update cargo-jdx dependencies by @jdx-aube-lock[bot] in [#17597](https://github.com/jdx/mise/pull/17597)
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17596](https://github.com/jdx/mise/pull/17596)
+
 ## [2026.12.19](https://github.com/jdx/mise/releases/tag/v2026.12.19) - 2026-12-26
 
 ### 🚀 Features
