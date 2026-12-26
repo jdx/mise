@@ -234,7 +234,8 @@ fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBu
     }
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    if let Err(err) = crate::skills::sync_skills(dir, &[], unknown, unread, &roots, false, start) {
+    if let Err(err) = crate::skills::sync_skills(target, &[], unknown, unread, &roots, false, start)
+    {
         debug!(
             "could not record the links in {}: {err:#}",
             display_path(dir)
@@ -253,7 +254,7 @@ fn sync_one(
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune, start)?;
+    let report = crate::skills::sync_skills(target, skills, unknown, unread, &roots, prune, start)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

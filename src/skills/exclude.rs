@@ -240,6 +240,14 @@ fn identity(path: &Path) -> Result<String> {
     Ok(format!("# link {id}"))
 }
 
+// If a fresh sync could not record ownership in Git, remember the staged
+// link in mise's state until the checkout is writable again.
+fn pending_alias(repo: &Repo) -> PathBuf {
+    crate::dirs::STATE
+        .join("skill-aliases")
+        .join(crate::hash::hash_to_str(&(&repo.exclude, &repo.prefix)))
+}
+
 /// Called under the exclude lock. Recheck the current entry before either
 /// removing a stale rule or finishing an interrupted publication.
 fn reconcile(repo: &Repo, alias: &Path) -> Result<()> {
@@ -258,21 +266,50 @@ fn reconcile(repo: &Repo, alias: &Path) -> Result<()> {
         update_block(repo, &old_begin, &old_end, &[])?;
     }
     let mut lines = text.lines().skip_while(|line| *line != begin);
-    if lines.next().is_none() {
+    let recorded = lines.nth(1);
+    let pending = pending_alias(repo);
+    let saved = std::fs::read_to_string(&pending).ok();
+    if recorded.is_none() && saved.is_none() {
         return Ok(());
     }
     let mut entries = vec![];
     if file::is_symlink_or_junction(alias) {
         let id = identity(alias)?;
-        if lines.next() == Some(&id) {
+        if recorded == Some(&id) || saved.as_deref() == Some(&id) {
             entries = vec![id, format!("{}/skills", repo.prefix)];
         }
     }
-    update_block(repo, &begin, &end, &entries)
+    update_block(repo, &begin, &end, &entries)?;
+    if saved.is_some() {
+        let _ = std::fs::remove_file(pending);
+    }
+    Ok(())
 }
 
 pub(super) fn reconcile_alias(parent: &Path, alias: &Path) -> Result<()> {
-    if let Some(repo) = repo_of(parent)? {
+    let Some(repo) = repo_of(parent)? else {
+        return Ok(());
+    };
+    if pending_alias(&repo).is_file() {
+        let _lock = lock_exclude(&repo)?;
+        return reconcile(&repo, alias);
+    }
+    // An existing path can be entirely user-owned. Only take a write lock
+    // if we can see a block to maintain, then recheck it under the lock.
+    if repo
+        .exclude
+        .parent()
+        .is_some_and(file::is_symlink_or_junction)
+        || !repo.exclude.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Ok(());
+    }
+    let Ok(text) = read_exclude(&repo) else {
+        return Ok(());
+    };
+    let (begin, _) = alias_markers(&repo);
+    let (old_begin, _) = markers(&repo.prefix);
+    if text.lines().any(|line| line == begin || line == old_begin) {
         let _lock = lock_exclude(&repo)?;
         reconcile(&repo, alias)?;
     }
@@ -308,6 +345,12 @@ pub(super) fn create_alias(parent: &Path, alias: &Path, target: &Path, fresh: bo
         // A fresh sync already wrote skills for both paths. Keep them
         // reachable even if Git's exclude file cannot be updated.
         Err(err) if fresh => {
+            let pending = pending_alias(&repo);
+            if let Err(save_err) = file::create_dir_all(pending.parent().unwrap())
+                .and_then(|()| file::write_atomic(&pending, identity(&path)?))
+            {
+                warn!("could not record the Claude link for a retry: {save_err}");
+            }
             publish()?;
             return Err(err);
         }
@@ -349,6 +392,19 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(alias).unwrap(), "mine");
         assert_eq!(exclude_of(root.path()), "");
+    }
+
+    #[test]
+    fn an_unmanaged_alias_does_not_need_a_writable_git_directory() {
+        let root = repo();
+        let parent = root.path().join("app/.claude");
+        std::fs::create_dir_all(&parent).unwrap();
+        let alias = parent.join("skills");
+        file::create_dir_link(&root.path().join("app/.agents/skills"), &alias).unwrap();
+        std::fs::create_dir_all(root.path().join(".git/info/exclude.mise-lock")).unwrap();
+        std::fs::write(root.path().join(".git/info/exclude"), "*.swp\n").unwrap();
+        reconcile_alias(&parent, &alias).unwrap();
+        assert_eq!(exclude_of(root.path()), "*.swp\n");
     }
 
     #[test]

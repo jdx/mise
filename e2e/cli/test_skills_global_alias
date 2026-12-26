@@ -73,3 +73,6 @@ dirs = [".claude/skills"]
 TOML
 mise skills sync
 assert "cat .claude/skills/mine/SKILL.md" "# mine"
+mv -f .claude/.git/info/exclude.saved .claude/.git/info/exclude
+mise skills sync
+assert_succeed "git -C .claude check-ignore -q skills"

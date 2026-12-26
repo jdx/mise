@@ -406,7 +406,16 @@ impl SkillsTarget {
         if alias.symlink_metadata().is_ok() {
             return exclude::reconcile_alias(parent, alias);
         }
-        if self.create_alias == AliasCreation::Never || !self.dir.is_dir() {
+        if self.create_alias == AliasCreation::Never {
+            return Ok(());
+        }
+        if !self.dir.is_dir() {
+            if self.create_alias == AliasCreation::BeforeSync {
+                eyre::bail!(
+                    "{} disappeared during sync; retry global sync",
+                    file::display_path(&self.dir)
+                );
+            }
             return Ok(());
         }
         file::create_dir_all(parent)?;
@@ -1021,7 +1030,15 @@ async fn auto_sync_into(
         if found.is_empty() && !prune && !keeps {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &found, &unknown, &unread, &link_roots(), prune, start)
+        sync_skills(
+            target,
+            &found,
+            &unknown,
+            &unread,
+            &link_roots(),
+            prune,
+            start,
+        )
     }
     .await;
     match result {
@@ -1372,7 +1389,7 @@ fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 /// knew more, so a link it wanted is neither replaced nor removed, and with
 /// pruning on, one it did not want is not made.
 pub fn sync_skills(
-    dir: &Path,
+    target: &SkillsTarget,
     skills: &[Skill],
     unknown: &[UnknownSkills],
     unread: &[PathBuf],
@@ -1380,6 +1397,7 @@ pub fn sync_skills(
     prune: bool,
     start: u64,
 ) -> Result<SyncReport> {
+    let dir = &target.dir;
     if prune {
         // Before looking for `dir`: a sync that makes it after that reads this,
         // and what one made before is pruned below.
@@ -1462,6 +1480,15 @@ pub fn sync_skills(
         current.pruned_at = Some(start);
     }
     for (name, skill) in &wanted {
+        // The Claude link may have changed while we waited for the sync
+        // lock. Keep the name wanted so pruning cannot delete it either.
+        if target.alias.is_some() && !target.takes(&skill.dirs) {
+            report.skipped.push((
+                name.to_string(),
+                "skill destination changed during sync; retry sync".into(),
+            ));
+            continue;
+        }
         let link = dir.join(name);
         // A `path:` source that already is what is at its name here, such as
         // one kept in `.agents/skills` and linked into other directories, has
@@ -1714,7 +1741,42 @@ mod tests {
         roots: &[PathBuf],
         prune: bool,
     ) -> Result<SyncReport> {
-        super::sync_skills(dir, skills, unknown, &[], roots, prune, sync_start())
+        super::sync_skills(
+            &SkillsTarget::at(dir.to_owned()),
+            skills,
+            unknown,
+            &[],
+            roots,
+            prune,
+            sync_start(),
+        )
+    }
+
+    #[test]
+    fn a_claude_only_skill_requires_the_alias_at_write_time() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".agents/skills");
+        let claude = home.path().join(".claude/skills");
+        std::fs::create_dir_all(&agents).unwrap();
+        let target = default_target(home.path(), SkillsScope::Global);
+        target.prepare_alias();
+        let skill = Skill {
+            name: "review".into(),
+            tool: "path:review".into(),
+            version: "local".into(),
+            path: home.path().join("review"),
+            local: true,
+            dirs: vec![claude.clone()],
+            excluded: vec![],
+        };
+        let selected = skills_for(&target, vec![skill]);
+        assert_eq!(selected.len(), 1);
+        file::remove_symlink_or_junction(&claude).unwrap();
+        std::fs::create_dir(&claude).unwrap();
+        let report =
+            super::sync_skills(&target, &selected, &[], &[], &[], true, sync_start()).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert!(agents.join("review").symlink_metadata().is_err());
     }
 
     #[test]
@@ -1856,8 +1918,16 @@ mod tests {
         let declared = skill("b", dir.path().join("own/b"), true);
         let skills = [other.clone(), declared];
         let unread = [installs.join("broken")];
-        let report =
-            super::sync_skills(&target, &skills, &[], &unread, &roots, true, sync_start()).unwrap();
+        let report = super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &skills,
+            &[],
+            &unread,
+            &roots,
+            true,
+            sync_start(),
+        )
+        .unwrap();
         assert_eq!(report.linked, ["b"]);
         assert_eq!(report.pruned, ["gone"]);
         assert_eq!(report.skipped.len(), 1);
@@ -1956,7 +2026,16 @@ mod tests {
             }
         };
         let sync = |skills: &[Skill], start: u64| {
-            super::sync_skills(&target, skills, &[], &[], roots, true, start).unwrap()
+            super::sync_skills(
+                &SkillsTarget::at(target.clone()),
+                skills,
+                &[],
+                &[],
+                roots,
+                true,
+                start,
+            )
+            .unwrap()
         };
         let older = [skill("a", "1"), skill("old", "1"), skill("both", "1")];
         let newer = [skill("a", "2"), skill("new", "2"), skill("both", "1")];
@@ -2064,7 +2143,16 @@ mod tests {
             skill("gone", "2"),
         ];
         let now = sync_start();
-        super::sync_skills(&target, &linked, &[], &[], roots, true, now - 30).unwrap();
+        super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &linked,
+            &[],
+            &[],
+            roots,
+            true,
+            now - 30,
+        )
+        .unwrap();
         // It cannot tell what install 1 ships, nor what is at `gone`.
         let unknown = [UnknownSkills {
             path: linked[2].path.clone(),
@@ -2075,10 +2163,28 @@ mod tests {
         }];
         let wanted = [skill("unread", "3")];
         let unread = [installs.join("1")];
-        super::sync_skills(&target, &wanted, &unknown, &unread, roots, true, now - 10).unwrap();
+        super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &wanted,
+            &unknown,
+            &unread,
+            roots,
+            true,
+            now - 10,
+        )
+        .unwrap();
         // One that started before it neither replaces nor prunes what it kept.
         let older = [skill("unread", "0")];
-        let report = super::sync_skills(&target, &older, &[], &[], roots, true, now - 20).unwrap();
+        let report = super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &older,
+            &[],
+            &[],
+            roots,
+            true,
+            now - 20,
+        )
+        .unwrap();
         assert_eq!((report.linked, report.pruned), (vec![], vec![]));
         for skill in &linked {
             assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));
