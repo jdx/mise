@@ -847,11 +847,11 @@ project that sets [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfil
 With an entry, mise fetches that commit and fails the install if the files do
 not match the digest. An entry stands while the config's `source`, `path`, `ref`
 and `version` stay as they were; after a change the skill is locked afresh. With
-[`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode), a declared skill
+[`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode), a declared skill
 with no entry is an error.
-[`locked_scopes`](/dev-tools/mise-lock.html#locking-selected-scopes) applies to
+[`locked_scopes`](/dev-tools/lock-ci.html#locking-selected-scopes) applies to
 skills by the config that declares them, and a directory that sets
-[`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
+[`tool_config.locked`](/dev-tools/lock-ci.html#locking-one-configuration-root)
 needs an entry for each of its skills.
 
 Every project that uses a skill at one commit links the same copy in mise's data
@@ -899,8 +899,8 @@ How upgrades behave:
   otherwise run `mise skills sync`, with `--global` for the global config's
   skills. A skill that cannot be upgraded fails the command after the others
   have moved.
-- [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode) keeps skills where
-  they are. [`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
+- [`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode) keeps skills where
+  they are. [`tool_config.locked`](/dev-tools/lock-ci.html#locking-one-configuration-root)
   holds back installs and lets upgrades move them when a lockfile records the
   move.
 - `mise lock --bump` moves skills in `mise.lock` without linking them, which is

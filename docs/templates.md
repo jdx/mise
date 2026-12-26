@@ -423,7 +423,7 @@ tag=b
 ### task_source_files() {#task-source-files}
 
 `task_source_files([only_changed])` returns the files matched by the task's
-[`sources`](/tasks/task-configuration.html#sources), with globs and templates
+[`sources`](/tasks/incremental-builds.html#sources), with globs and templates
 expanded. Patterns that match nothing are left out, and a task without sources
 gets an empty list.
 

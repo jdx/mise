@@ -6,6 +6,7 @@
 // leave the section out, and the page is what it was before the reel. Only
 // showreel.data.ts is imported here: it draws nothing, so it is safe to
 // server-render.
+import { guides, chapterUrl } from "./tour";
 import { withBase } from "vitepress";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { data as showreel } from "../showreel.data";
@@ -37,7 +38,12 @@ const runtime = computed(() =>
   chosen.value ? clock(chosen.value.seconds) : "",
 );
 const chapters = computed(() =>
-  (chosen.value?.chapters ?? []).map((c) => ({ ...c, at: clock(c.start) })),
+  (chosen.value?.chapters ?? []).map((c) => ({
+    ...c,
+    at: clock(c.start),
+    guide: guides[c.id],
+    text: c.text || guides[c.id]?.description,
+  })),
 );
 
 // The page is served with the 60 fps file, which plays everywhere. Once it is
@@ -54,6 +60,19 @@ const src = computed(() =>
     : (chosen.value?.src ?? ""),
 );
 let pendingSeek: number | undefined;
+const position = ref(0);
+const current = computed(() =>
+  chapters.value.findLast((c) => c.start <= position.value),
+);
+function updatePosition() {
+  if (player.value && pendingSeek === undefined && started.value)
+    position.value = player.value.currentTime;
+}
+function guideUrl(page: string) {
+  return withBase(
+    "/" + page.replace(/index\.md$/, "").replace(/\.md$/, ".html"),
+  );
+}
 
 // The native controls keep a fixed height while the video shrinks, so on a
 // phone they cover the poster's caption band. Until someone starts the reel,
@@ -68,6 +87,7 @@ function selectEdition(value: "tour" | "overview") {
   if (value === edition.value) return;
   player.value?.pause();
   pendingSeek = undefined;
+  position.value = 0;
   started.value = false;
   edition.value = value;
 }
@@ -75,8 +95,8 @@ function selectEdition(value: "tour" | "overview") {
 function seek(seconds: number) {
   const video = player.value;
   if (!video) return;
-  if (video.readyState > 0) video.currentTime = seconds;
-  else pendingSeek = seconds;
+  position.value = seconds;
+  pendingSeek = seconds;
   play();
 }
 /** Apply the chapter seek queued before this source loaded its metadata. */
@@ -90,16 +110,42 @@ function play() {
   started.value = true;
   const video = player.value;
   if (!video) return;
+  if (video.readyState > 0) loaded();
   // A failed start leaves the controls up to show it.
   video.play().catch(() => {});
   // The button is gone; keep keyboard focus on the player.
   void nextTick(() => video.focus({ preventScroll: true }));
 }
 
+function linkChapter(id: string, start: number) {
+  window.history.replaceState(
+    window.history.state,
+    "",
+    withBase(chapterUrl(id, edition.value === "overview")),
+  );
+  if (started.value) seek(start);
+  else {
+    position.value = start;
+    pendingSeek = start;
+  }
+  player.value?.scrollIntoView({ block: "center" });
+}
+
 // "Watch video tour" links here (/#showreel). The router scrolls; focus moves
 // to the play button, so Enter or Space starts the reel.
 function focusOnArrival() {
   if (location.hash !== "#showreel" || started.value) return;
+  const params = new URLSearchParams(location.search);
+  const id = params.get("chapter");
+  if (id) {
+    if (params.get("edition") === "overview" && showreel?.overview)
+      selectEdition("overview");
+    const chapter = chapters.value.find((c) => c.id === id);
+    if (chapter) {
+      position.value = chapter.start;
+      pendingSeek = chapter.start;
+    }
+  }
   void nextTick(() => button.value?.focus({ preventScroll: true }));
 }
 
@@ -177,6 +223,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           :aria-label="`mise ${edition === 'overview' ? 'overview' : 'tour'}, ${length}. Terminal output recorded from real runs. Chapters are listed below.`"
           @play="started = true"
           @loadedmetadata="loaded"
+          @timeupdate="updatePosition"
         >
           <!-- Generated from the reel's acts; see showreel/timeline.ts. -->
           <track
@@ -193,7 +240,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           ref="button"
           type="button"
           class="home-showreel-play"
-          :aria-label="`Play the mise showreel (${length})`"
+          :aria-label="`Play the mise showreel (${length}) from ${current?.label}`"
           @click="play"
         >
           <svg viewBox="0 0 64 64" aria-hidden="true">
@@ -205,7 +252,9 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           v-if="!started"
           class="home-showreel-runtime"
           aria-hidden="true"
-          >{{ runtime }}</span
+          >{{
+            current?.start ? `Play ${current.label} · ${current.at}` : runtime
+          }}</span
         >
       </div>
       <nav class="home-showreel-chapters" aria-label="Jump to a chapter">
@@ -213,17 +262,53 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           v-for="c in chapters"
           :key="c.id"
           type="button"
+          :aria-current="current?.id === c.id ? 'time' : undefined"
           @click="seek(c.start)"
           :aria-label="`Play ${c.label}, at ${spoken(c.start) || 'the beginning'}`"
         >
           <span>{{ c.at }}</span> {{ c.label }}
         </button>
       </nav>
-      <ol class="sr-only" aria-label="Showreel chapters">
-        <li v-for="c in chapters" :key="c.id">
-          {{ c.label }}, at {{ c.at }}{{ c.text ? `: ${c.text}` : "." }}
-        </li>
-      </ol>
+      <div class="now" v-if="current">
+        <strong>{{ current.at }} · {{ current.label }}</strong>
+        <a v-if="current.guide" :href="guideUrl(current.guide.page)"
+          >{{ current.guide.title }} →</a
+        >
+        <p v-if="started && current.text">{{ current.text }}</p>
+      </div>
+      <details class="transcript">
+        <summary>
+          Read the
+          {{ edition === "overview" ? "overview" : "full tour" }} transcript
+        </summary>
+        <ol aria-label="Showreel chapters">
+          <li
+            v-for="c in chapters"
+            :key="c.id"
+            :aria-current="current?.id === c.id ? 'time' : undefined"
+          >
+            <button
+              type="button"
+              @click="
+                seek(c.start);
+                player?.scrollIntoView({ block: 'center' });
+              "
+            >
+              ▶ {{ c.at }} · {{ c.label }}
+            </button>
+            <p>{{ c.text }}</p>
+            <a v-if="c.guide" :href="guideUrl(c.guide.page)"
+              >{{ c.guide.title }} →</a
+            >
+            <a
+              :href="withBase(chapterUrl(c.id, edition === 'overview'))"
+              :aria-label="'Link to ' + c.label"
+              @click.prevent="linkChapter(c.id, c.start)"
+              >Chapter link</a
+            >
+          </li>
+        </ol>
+      </details>
     </figure>
   </section>
 </template>
@@ -423,5 +508,59 @@ video:focus-visible,
   .home-showreel-play {
     border-radius: 8px;
   }
+}
+
+.now {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 16px;
+  padding: 14px 18px;
+  border-radius: 10px;
+  background: var(--vp-c-bg-soft);
+  font-size: 15px;
+}
+.now p {
+  flex-basis: 100%;
+  line-height: 1.6;
+}
+.now a,
+.transcript a,
+.transcript button {
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+.now a:hover,
+.transcript a:hover,
+.transcript button:hover {
+  text-decoration: underline;
+}
+.transcript {
+  font-size: 15px;
+  line-height: 1.65;
+  margin-top: 16px;
+}
+.transcript summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.transcript li {
+  padding: 14px 18px;
+  border-left: 3px solid var(--vp-c-divider);
+  margin-top: 12px;
+}
+.transcript p {
+  margin: 6px 0;
+}
+.transcript a {
+  margin-right: 18px;
+  font-size: 14px;
+}
+.transcript li[aria-current],
+.home-showreel-chapters button[aria-current] {
+  background: var(--vp-c-brand-soft);
+  border-color: var(--vp-c-brand-1);
 }
 </style>

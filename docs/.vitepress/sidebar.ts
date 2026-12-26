@@ -14,6 +14,8 @@ export const sidebar: SidebarItem[] = [
     text: "Learn",
     items: [
       { text: "Choose a starting point", link: "/learn/" },
+      { text: "Set up your project", link: "/learn/setup" },
+      { text: "Starter projects", link: "/learn/starters" },
       { text: "Join a project", link: "/learn/join" },
       { text: "Switch to mise", link: "/learn/migrate" },
     ],
@@ -117,6 +119,8 @@ export const sidebar: SidebarItem[] = [
         link: "/dev-tools/mise-lock",
         collapsed: true,
         items: [
+          { text: "Use lockfiles in CI", link: "/dev-tools/lock-ci" },
+          { text: "Verify installed tools", link: "/dev-tools/verify-tools" },
           {
             text: "mise.lock reference",
             link: "/dev-tools/mise-lock-reference",
@@ -165,6 +169,9 @@ export const sidebar: SidebarItem[] = [
     collapsed: true,
     items: [
       { text: "Overview", link: "/tasks/" },
+      { text: "Order tasks", link: "/tasks/dependency-order" },
+      { text: "Skip unchanged work", link: "/tasks/incremental-builds" },
+      { text: "Limit concurrent tasks", link: "/tasks/resource-locks" },
       { text: "TOML tasks", link: "/tasks/toml-tasks" },
       { text: "File tasks", link: "/tasks/file-tasks" },
       { text: "Task arguments", link: "/tasks/task-arguments" },
@@ -234,6 +241,14 @@ export const sidebar: SidebarItem[] = [
         link: "/bootstrap/remote",
         collapsed: true,
         items: [
+          {
+            text: "Provision a remote host",
+            link: "/bootstrap/remote-provisioning",
+          },
+          {
+            text: "Roll out to several hosts",
+            link: "/bootstrap/remote-fleet",
+          },
           { text: "GitHub relay (mise ssh)", link: "/bootstrap/github-relay" },
         ],
       },

@@ -6,6 +6,7 @@ outline: [2, 3]
 # Settings
 
 <script setup>
+import SettingsFinder from "/components/settings-finder.vue";
 import Settings from '/components/settings.vue';
 </script>
 
@@ -13,6 +14,8 @@ Settings change how mise itself behaves, such as how many jobs run at once, how
 downloads are verified and how tasks print output. Set them with
 `mise settings` or under `[settings]` in a config file. Variables for your
 own programs belong in [`[env]`](/environments/) instead.
+
+<SettingsFinder />
 
 ## Change a setting
 

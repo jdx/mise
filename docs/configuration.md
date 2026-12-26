@@ -687,7 +687,7 @@ node = "24"
 
 `locked` is the only policy. It requires this config root's tools to resolve and
 install from their lockfiles; see
-[strict lockfile mode](/dev-tools/mise-lock.html#strict-lockfile-mode).
+[strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode).
 
 ### `[plugins]` {#plugins}
 

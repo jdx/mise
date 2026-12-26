@@ -10,6 +10,8 @@ pages for the version that is installed, as a skill for coding agents:
 ## Learn
 
 - [Choose a starting point](https://mise.jdx.dev/learn/index.md): Choose a path through mise, from joining a team to building a development environment from scratch.
+- [Set up your project](https://mise.jdx.dev/learn/setup.md): Choose your OS, shell and languages to get installation steps and a downloadable mise.toml.
+- [Starter projects](https://mise.jdx.dev/learn/starters.md): Download a working Node.js, Python, Go, Rust or monorepo project and run its tests with mise.
 - [Join a project](https://mise.jdx.dev/learn/join.md): Go from a fresh checkout to the first successful task without rewriting the project's tool versions.
 - [Switch to mise](https://mise.jdx.dev/learn/migrate.md): Move from asdf, nvm, pyenv, direnv, Make or package scripts with a reversible first step.
 
@@ -88,6 +90,8 @@ pages for the version that is installed, as a skill for coding agents:
 - [Agent skills](https://mise.jdx.dev/dev-tools/skills.md): Manage agent skills from tools, Git repositories, npm packages, and local directories, and link them into your coding agents' skill directories.
 - [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
 - [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
+- [Use lockfiles in CI](https://mise.jdx.dev/dev-tools/lock-ci.md): Prepare lockfile entries for your build platforms and make CI fail when an entry is missing or stale.
+- [Verify installed tools](https://mise.jdx.dev/dev-tools/verify-tools.md): Check what a restored cache contains and verify installed tools against their locked artifacts.
 - [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
 - [Update pull requests (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
 - [Git provider tokens](https://mise.jdx.dev/dev-tools/github-tokens.md): Set GitHub, GitLab, and Forgejo tokens for private releases, self-hosted instances, and higher API rate limits.
@@ -110,6 +114,9 @@ pages for the version that is installed, as a skill for coding agents:
 ## Tasks
 
 - [Overview](https://mise.jdx.dev/tasks/index.md): Run builds, tests, and deployments with your project's tools and environment.
+- [Order tasks](https://mise.jdx.dev/tasks/dependency-order.md): Choose when a dependency runs, pass arguments to it, or wait for another task that is already scheduled.
+- [Skip unchanged work](https://mise.jdx.dev/tasks/incremental-builds.md): Use source files and outputs to avoid rebuilding a project when its inputs have not changed.
+- [Limit concurrent tasks](https://mise.jdx.dev/tasks/resource-locks.md): Give tasks that share a database, port or other resource a common lock to limit how many run at once.
 - [TOML tasks](https://mise.jdx.dev/tasks/toml-tasks.md): Define short commands and task groups in the [tasks] table of mise.toml.
 - [File tasks](https://mise.jdx.dev/tasks/file-tasks.md): Write tasks as executable scripts in a task directory and configure them with #MISE comments.
 - [Task arguments](https://mise.jdx.dev/tasks/task-arguments.md): Define task arguments and flags with a usage spec to get parsing, validation, --help, and completions.
@@ -145,6 +152,8 @@ pages for the version that is installed, as a skill for coding agents:
 - [Bootstrap from a repository](https://mise.jdx.dev/bootstrap/from-repository.md): Bootstrap a machine from a Git repository: a bootstrap project with --from, or global config and setup repositories with --adopt.
 - [Machine modules](https://mise.jdx.dev/bootstrap/modules.md): Group optional machine setup into config environments, choose the modules each machine loads, and remove a module's resources.
 - [Remote hosts](https://mise.jdx.dev/bootstrap/remote.md): Apply your bootstrap configuration to other machines over SSH, from an inventory or from ad-hoc hosts.
+- [Provision a remote host](https://mise.jdx.dev/bootstrap/remote-provisioning.md): Connect to a fresh server as root, hand off to a regular account and choose how to install mise on the host.
+- [Roll out to several hosts](https://mise.jdx.dev/bootstrap/remote-fleet.md): Select hosts from your inventory, forward sudo credentials and roll out changes in batches with health checks.
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.md): Lend a remote host read-only access to private GitHub repositories for one SSH session, without copying your token to it.
 - [Pull mode](https://mise.jdx.dev/bootstrap/pull.md): Keep a host converged with a configuration repository: a root service fetches it on a timer and applies only commits signed by allowed SSH keys.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/index.md): Declare machine-wide packages in mise.toml and install them with apt, Homebrew, WinGet, and other package managers.
@@ -286,7 +295,7 @@ pages for the version that is installed, as a skill for coding agents:
 
 ## Troubleshoot
 
-- [Guided diagnosis](https://mise.jdx.dev/diagnose.md): Diagnose a wrong runtime, a missing task or an installation failure one check at a time.
+- [Guided diagnosis](https://mise.jdx.dev/diagnose.md): Diagnose runtime, shell, configuration, CI, task and install problems one check at a time.
 - [Troubleshooting](https://mise.jdx.dev/troubleshooting.md): Diagnose problems with shell activation, tool versions, downloads, tasks, and Windows setups.
 - [Error messages](https://mise.jdx.dev/errors.md): Look up a mise error or warning message to find what caused it and how to fix it.
 - [FAQ](https://mise.jdx.dev/faq.md): Get short answers about mise commands, version requests, shell activation, config trust, and related tools.

@@ -62,7 +62,7 @@ when two configs define the same name.
 `depends`, `wait_for`, and `depends_post` accept task names, aliases, and
 patterns, and each entry can pass arguments and environment variables to the
 task it names. See
-[`depends`](/tasks/task-configuration.html#depends) in the task configuration
+[`depends`](/tasks/dependency-order.html#depends) in the task configuration
 reference for the full syntax.
 
 ### `depends`
@@ -92,7 +92,7 @@ run = "kubectl apply -f deployment.yaml"
 ```
 
 `cleanup`, `notify`, and their own dependencies run after `deploy` finishes,
-even if it failed. See [`depends_post`](/tasks/task-configuration.html#depends-post)
+even if it failed. See [`depends_post`](/tasks/dependency-order.html#depends-post)
 for what happens when `deploy`'s own dependencies fail.
 
 ### `wait_for` {#wait-for}
@@ -109,7 +109,7 @@ run = "npm run test:integration"
 `mise run integration-test` runs only `integration-test`.
 `mise run start-services ::: integration-test` runs `start-services` first. A
 name that matches no task is still an error unless the entry sets
-`optional = true`; see [`wait_for`](/tasks/task-configuration.html#wait-for).
+`optional = true`; see [`wait_for`](/tasks/dependency-order.html#wait-for).
 
 ### Run steps in order {#run-steps-in-order}
 

@@ -36,7 +36,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--all`** — Select every inventory host
 - **`--ask-sudo-password`** — Ask for each target's sudo password once, before anything changes there
 
-  mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See <https://mise.jdx.dev/bootstrap/remote.html#sudo>.
+  mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See <https://mise.jdx.dev/bootstrap/remote-fleet.html#sudo>.
 - **`--bootstrap-command <COMMAND>`** — Shell command, run on each target, that installs mise and puts it on PATH
 - **`--connect-timeout <SECONDS>`** — SSH connection timeout in seconds (default: 10)
 - **`--copy-link <PATH>`** — Copy the target of this source-relative symbolic link instead of the link; repeat for more
@@ -52,7 +52,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
   It still connects to each target, uploads the project, stages mise, and inspects the target.
 - **`--initial-user <USER>`** — Account to create the host's inventory user with, on a host that has only root
 
-  For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See <https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root>.
+  For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See <https://mise.jdx.dev/bootstrap/remote-provisioning.html#hosts-that-start-with-only-root>.
 - **`--install-mise[=PATH]`** — Install the provisioned mise on each host instead of only staging it
 
   Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
@@ -72,7 +72,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
   Targets start in inventory order. With more than one target, each output line starts with the target's name.
 - **`--rolling`** — Apply in batches and stop at the first batch with a failure or an unhealthy target
 
-  The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See <https://mise.jdx.dev/bootstrap/remote.html#rolling-apply>.
+  The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See <https://mise.jdx.dev/bootstrap/remote-fleet.html#rolling-apply>.
 - **`--no-rolling`** — Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
 
   Targets then run as without the table: one at a time, or as `--parallel` and `--max-failures` say.

@@ -317,7 +317,7 @@ This needs mise 2026.12.16 or later. Older versions reject the table form.
 
 Only the tasks resolved before the run starts, the tasks you name and their
 `depends`, start their daemons. A task called from `run = [{ task = "..." }]`
-does not. See the [`daemons` task option](/tasks/task-configuration.html#daemons)
+does not. See the [`daemons` task option](/tasks/dependency-order.html#daemons)
 for name resolution in monorepos, `--dry-run`, and safe mode, and run
 `mise tasks info <task>` to see a task's daemons.
 

@@ -312,7 +312,7 @@ checksum recorded in `mise.lock`.
 
 ### `<tool>@<version> is not in the lockfile` / `No lockfile URL found` {#not-in-lockfile}
 
-[Strict lockfile mode](/dev-tools/mise-lock.html#strict-lockfile-mode) is on,
+[Strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode) is on,
 through `--locked`, `MISE_LOCKED=1`, or the `locked` setting, and `mise.lock`
 does not cover this install:
 
@@ -323,7 +323,7 @@ does not cover this install:
 Run `mise lock`, as the `hint:` line under the message says, and commit the
 updated `mise.lock`. To add entries for other platforms, such as your CI
 runners, see
-[Preparing platform entries](/dev-tools/mise-lock.html#preparing-platform-entries).
+[Preparing platform entries](/dev-tools/lock-ci.html#preparing-platform-entries).
 
 ### `Paranoid mode is enabled, refusing to install community-developed plugin` {#paranoid-plugin}
 
@@ -410,7 +410,7 @@ instead; see [Dependencies and execution order](/tasks/architecture.html).
 ### `task <name> has sources defined but no matching files found` {#sources-no-match}
 
 This is a warning. The task lists
-[`sources`](/tasks/task-configuration.html#sources), and its patterns match no
+[`sources`](/tasks/incremental-builds.html#sources), and its patterns match no
 file, which usually means a pattern has a typo or resolves from another
 directory than you expect. Relative patterns resolve from the task's
 [`dir`](/tasks/task-configuration.html#dir), or from the project root when it

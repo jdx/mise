@@ -487,7 +487,7 @@ config's context, such as <code v-pre>{{ config_root }}</code>,
 These hooks run on the machine being bootstrapped, so in a
 [remote run](/bootstrap/remote.html) they run on each host. For commands that
 run on your own machine before and after a remote run, or around each host, see
-[`[bootstrap.remote.hooks]`](/bootstrap/remote.html#controller-hooks).
+[`[bootstrap.remote.hooks]`](/bootstrap/remote-fleet.html#controller-hooks).
 
 ## The bootstrap task
 

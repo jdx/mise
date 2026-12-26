@@ -194,8 +194,8 @@ run = "node scripts/build-docs.js"
 
 ### Sources and outputs
 
-With [`sources`](/tasks/task-configuration.html#sources) and
-[`outputs`](/tasks/task-configuration.html#outputs), mise skips the task while
+With [`sources`](/tasks/incremental-builds.html#sources) and
+[`outputs`](/tasks/incremental-builds.html#outputs), mise skips the task while
 its outputs are up to date. See
 [Skip tasks that are up to date](/tasks/running-tasks.html#skip-tasks-that-are-up-to-date)
 for an example, and [Task caching](/tasks/caching.html) for how the checks work.
@@ -229,7 +229,7 @@ Daemons require `experimental = true` under `[settings]`.
 Set `daemons = "postgres"` to start a
 [project daemon](/daemons.html#tasks-that-require-daemons) and wait until it is
 ready before the task runs. The daemon keeps running afterward. See
-[`daemons`](/tasks/task-configuration.html#daemons) for the accepted values.
+[`daemons`](/tasks/dependency-order.html#daemons) for the accepted values.
 
 ## Specifying a shell or an interpreter {#shell-shebang}
 

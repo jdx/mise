@@ -637,7 +637,7 @@ another entry, such as `^lib/**` or `^pyproject.toml`. An entry that matches
 nothing in a project adds nothing for it.
 
 `!^` excludes files from every upstream project, and as with other
-[exclusions](/tasks/task-configuration.html#excluding-sources) it applies to the
+[exclusions](/tasks/incremental-builds.html#excluding-sources) it applies to the
 entries before it:
 
 ```toml

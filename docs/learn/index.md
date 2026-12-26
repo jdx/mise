@@ -8,14 +8,16 @@ What brought you here?
 
 - **I cloned a repository with a `mise.toml`.** [Get the project's tools and run its tasks](/learn/join.html) without changing the team's configuration.
 - **I'm switching from another tool.** [Migrate one piece at a time](/learn/migrate.html), keeping your version files and scripts.
-- **I'm new to mise.** Follow the project below, or take the [quick tour](/getting-started.html) if you only have a few minutes.
+- **I'm new to mise.** [Get setup steps for my OS, shell and languages](/learn/setup.html) and a ready-to-use `mise.toml`.
+
+Prefer to start with code? [Download a starter project](/learn/starters.html) or take the [quick tour](/getting-started.html).
 
 ## Build a project from scratch
 
 Build a small greeting program called Hello. You'll start with an empty folder
 and end with a repository that runs the same tests locally and in CI. You need
 [mise installed](/installing-mise.html), a terminal and a text editor. Shell
-activation is optional. The file commands use a POSIX shell.
+activation is optional. The file commands use a POSIX shell. To pick up midway, unzip a chapter download and open its `hello/` directory. The archive preserves subdirectories and includes the sample local override. Generate the lockfile on your own machine in chapter 7.
 
 | Chapter                                         | What you'll be able to do                                |
 | ----------------------------------------------- | -------------------------------------------------------- |

@@ -27,6 +27,12 @@ watch(index, () => {
         :class="{ filled: i <= index }"
       ></a>
     </div>
+    <a
+      class="download"
+      :href="chapter.zip"
+      :download="`hello-chapter-${index + 1}.zip`"
+      >↓ Download chapter {{ index + 1 }} (.zip)</a
+    >
     <details v-if="index > 0">
       <summary>Hello files after this chapter</summary>
       <p v-if="index >= 6">
@@ -34,7 +40,7 @@ watch(index, () => {
         <a href="/learn/lock.html">chapter 7</a>.
       </p>
       <p v-if="index === 8">
-        Keep the machine setup file outside this repository.
+        The ZIP keeps machine/mise.toml outside the hello/ repository.
       </p>
       <label
         >File
@@ -88,6 +94,10 @@ summary {
   font-weight: 600;
   color: var(--vp-c-brand-1);
   cursor: pointer;
+}
+.download {
+  display: inline-block;
+  margin: 0 0 10px;
 }
 details {
   background: var(--vp-c-bg-soft);

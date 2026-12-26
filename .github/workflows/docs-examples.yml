@@ -1,0 +1,40 @@
+name: docs-examples
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/docs-examples.yml"
+      - "docs/learn/**"
+      - "docs/.vitepress/*.data.ts"
+      - "docs/.vitepress/project-archive.ts"
+      - "docs/.vitepress/run-examples.test.ts"
+      - "docs/components/setup-plan.ts"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  examples:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.15
+          install_args: aube node
+          github_token: ${{ github.token }}
+      - run: aube install
+      - run: node --test docs/.vitepress/run-examples.test.ts

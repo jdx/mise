@@ -235,7 +235,7 @@ its commands when you pass `--timeout`.
 The [`mise run` reference](/cli/run.html) lists the remaining flags. Among them
 are `--shell` for the shell that runs TOML tasks, `--no-deps` to skip
 [`[deps]` providers](/dev-tools/deps.html), `--lock-timeout` for tasks that
-wait on a [`lock`](/tasks/task-configuration.html#lock), and the flags for the
+wait on a [`lock`](/tasks/resource-locks.html#lock), and the flags for the
 [sandbox](/sandboxing.html), [secrets](/tasks/task-configuration.html#secrets),
 and the [artifact cache](/tasks/caching.html).
 
@@ -247,7 +247,7 @@ running (with SIGTERM on Unix) and starts no new tasks, except the
 cleanup of every task that already started, at any depth of the chain. That
 cleanup starts as usual and runs to its end, even when another task fails while
 it runs. A cleanup task still needs its own
-[`depends`](/tasks/task-configuration.html#depends-post) to succeed: if one of
+[`depends`](/tasks/dependency-order.html#depends-post) to succeed: if one of
 them fails, it is skipped. The run exits with the failed task's status.
 
 With `--continue-on-error`, running tasks finish and the remaining tasks still
@@ -331,7 +331,7 @@ combined with `--dry-run`.
 they started, followed by the tasks that never started.
 
 A task's `duration_ms` includes the time it waited for its
-[`lock`](/tasks/task-configuration.html#lock), and `lock_wait_ms` is that wait,
+[`lock`](/tasks/resource-locks.html#lock), and `lock_wait_ms` is that wait,
 so `duration_ms - lock_wait_ms` is the time it spent on everything else.
 `lock_wait_ms` is `0` for a task that did not wait, including one without a
 `lock`, and `null` for one that never started.
@@ -703,7 +703,7 @@ mise tasks info test --json | jq '.history | {median_ms, last_status}'
 
 A duration is the wall time from when the task was ready to start until it
 ended, including resolving its environment and waiting for a
-[`lock`](/tasks/task-configuration.html#lock). It does not include its
+[`lock`](/tasks/resource-locks.html#lock). It does not include its
 dependencies, which are recorded as runs of their own. A task with nothing to
 run, such as one that only lists `depends`, is not recorded.
 
@@ -843,7 +843,7 @@ plus these variables:
 | `MISE_AFFECTED_HEAD`        | The head revision that `--affected` compares. Set under `--affected`.                                                                                                                                  |
 | `MISE_TASK_COLOR`           | The ANSI sequence for the task's label color. Empty when colors are off, the task is quiet, or the output style shows no label (`interleave`, `silent`).                                               |
 | `MISE_TASK_MATRIX`          | The [matrix](/tasks/matrix.html) combination the task runs with, such as `node@20 pnpm@9`. Set only for a task with a matrix.                                                                          |
-| `MISE_TASK_LOCKS`           | The [locks](/tasks/task-configuration.html#lock) the task holds, comma-separated, including those inherited from a parent task. Set only when the task holds or inherits a lock.                       |
+| `MISE_TASK_LOCKS`           | The [locks](/tasks/resource-locks.html#lock) the task holds, comma-separated, including those inherited from a parent task. Set only when the task holds or inherits a lock.                           |
 | `MISE_ENV`                  | The active [config environments](/configuration/environments.html), comma-separated, when any are set.                                                                                                 |
 | `TRACEPARENT`, `TRACESTATE` | The task's trace context, when [OpenTelemetry](/tasks/opentelemetry.html#trace-propagation) export is on.                                                                                              |
 | `usage_*`                   | The values of the task's [arguments and flags](/tasks/task-arguments.html).                                                                                                                            |

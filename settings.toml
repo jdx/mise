@@ -771,7 +771,7 @@ both. A pinned checksum is always checked after the download, so pin one if the
 cache is shared. The cache holds up to
 [`download_cache_max_size`](#download_cache_max_size); the least recently used
 entries go first. Extracted files are not covered; see
-[Restored caches and installed tools](/dev-tools/mise-lock.html#restored-caches).
+[Restored caches and installed tools](/dev-tools/verify-tools.html#restored-caches).
 """
 env = "MISE_DOWNLOAD_CACHE"
 type = "Bool"
@@ -2330,7 +2330,7 @@ does not make installs offline: downloads, provenance checks and
 private-repository API downloads can still need network access and
 authentication. [`locked_scopes`](#locked_scopes) limits which config scopes it
 applies to. See
-[Strict lockfile mode](/dev-tools/mise-lock.html#strict-lockfile-mode).
+[Strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode).
 """
 env = "MISE_LOCKED"
 type = "Bool"
@@ -4981,7 +4981,7 @@ type = "Integer"
 [task.lock_pools]
 description = "How many slots each named task `lock` has, for locks that several runs hold at once."
 docs = """
-A [`lock`](/tasks/task-configuration.html#lock) is a pool of slots. Unset, a
+A [`lock`](/tasks/resource-locks.html#lock) is a pool of slots. Unset, a
 name has one slot, so one run holds it at a time. Give a name more to let that
 many runs hold it at once, or to let each task take a share of it with
 `lock = { name = "cpu", count = 4 }`. Values are whole numbers written as
@@ -5008,7 +5008,7 @@ type = "IndexMap<String, String>"
 [task.lock_timeout]
 description = "How long a task waits for a lock another run holds before it fails."
 docs = """
-Applies to tasks that set [`lock`](/tasks/task-configuration.html#lock). Unset,
+Applies to tasks that set [`lock`](/tasks/resource-locks.html#lock). Unset,
 a task waits until the lock is free. `mise run --lock-timeout` overrides this
 setting. The task's own [`timeout`](/tasks/task-configuration.html#timeout)
 starts only once it holds the lock.
@@ -5693,7 +5693,7 @@ Only tools whose install just unpacks a release artifact are covered: the
 `postinstall` hook are reported as not verified. Windows entries get a digest
 of their own, which an install on Windows and `mise lock` elsewhere agree on;
 `mise lock` on Windows records only those. See
-[Verifying installed tools](/dev-tools/mise-lock.html#verifying-installed-tools).
+[Verifying installed tools](/dev-tools/verify-tools.html#verifying-installed-tools).
 """
 env = "MISE_VERIFY_INSTALLS"
 type = "Bool"

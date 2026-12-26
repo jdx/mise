@@ -753,7 +753,7 @@ and `mise install-into` destinations always get their own copy.
 ::: warning The shared store is trusted as is
 mise does not re-check files already in `http-tarballs` against the lockfile
 checksum. Don't let untrusted jobs or users write to a shared or restored store.
-See [Restored caches and installed tools](/dev-tools/mise-lock.html#restored-caches).
+See [Restored caches and installed tools](/dev-tools/verify-tools.html#restored-caches).
 :::
 
 `mise prune`, `mise cache prune` and `mise cache clear` leave `http-tarballs`

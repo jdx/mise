@@ -44,7 +44,7 @@ use strum::IntoEnumIterator;
 /// records for it, without reinstalling anything. A tool whose files differ is
 /// a problem; one whose files differ from a digest from mise-versions that no
 /// install has confirmed is only a warning. See
-/// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+/// https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "dr",

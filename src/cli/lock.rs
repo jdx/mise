@@ -580,7 +580,7 @@ pub(crate) struct Lock {
     /// For each platform, downloads and unpacks the locked artifacts and records
     /// the digest of the files an install there would have, as `tree`. The same
     /// as the `verify_installs` setting, for this run; see
-    /// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+    /// https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
     /// Experimental: needs `experimental = true`.
     #[usage(long, verbatim_doc_comment)]
     pub verify: bool,

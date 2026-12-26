@@ -269,7 +269,7 @@ mix the two in one task.
 
 <span v-pre>`{{ usage.* }}`</span> also works in `depends`, `depends_post`, and
 `wait_for`, to pass the task's arguments on to its dependencies. See
-[Passing parent task arguments to dependencies](/tasks/task-configuration.html#passing-parent-task-arguments-to-dependencies).
+[Passing parent task arguments to dependencies](/tasks/dependency-order.html#passing-parent-task-arguments-to-dependencies).
 
 ### Inherited `usage_*` variables
 

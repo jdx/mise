@@ -35,6 +35,7 @@
     "@types/markdown-it": "^14.2.0",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
+    "fflate": "0.8",
     "js-toml": "^2.0.2",
     "markdown-it": "^15.1.0",
     "playwright-core": "^1.66.0",

@@ -1,5 +1,5 @@
 ---
-description: "Diagnose a wrong runtime, a missing task or an installation failure one check at a time."
+description: "Diagnose runtime, shell, configuration, CI, task and install problems one check at a time."
 ---
 
 # Guided diagnosis
@@ -12,6 +12,21 @@ Start in the directory where the problem happens. Choose the closest symptom.
 The checks run in your terminal. No output needs to be pasted here.
 
 <Diagnosis />
+
+## Check the runtime and project
+
+Run `mise ls --current` in the failing directory and compare the source
+column with `mise config`. Check for a local override, an unexpected
+[configuration environment](/configuration/environments.html) or a disabled
+[version file](/dev-tools/versions.html#idiomatic-version-files).
+
+Compare the runtime inside and outside mise. For example, use
+`mise exec -- python --version` and `python --version`. Go uses `go version`,
+Rust uses `rustc --version` and Java uses `java -version`.
+
+In CI, repeat the checks after checkout in the same working directory as
+the failing step. If a locked install fails, [check the lockfile for the
+runner's platform](/dev-tools/lock-ci.html#checking-the-lockfile).
 
 ## Check shell activation {#activation}
 

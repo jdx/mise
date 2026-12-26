@@ -27,17 +27,17 @@ experimental = true
 
 ## Task properties
 
-| Group                                                     | Properties                                                                                                                                                                                                                                                                           |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [Command](#command)                                       | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends)                                                       |
-| [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                                                                            |
-| [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                                                                                     |
-| [Environment and tools](#environment-and-tools)           | [`mise_env`](/tasks/task-configuration.html#mise-env), [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools), [`enable_tools`](/tasks/task-configuration.html#enable-tools), [`matrix`](/tasks/task-configuration.html#matrix) |
-| [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                                                                                |
-| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                                               |
-| [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                                                                          |
-| [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                                                                                  |
-| [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                                                                            |
+| Group                                                         | Properties                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Command](#command)                                           | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends)                                                       |
+| [Description and visibility](#description-and-visibility)     | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                                                                            |
+| [Ordering](/tasks/dependency-order.html#ordering)             | [`depends`](/tasks/dependency-order.html#depends), [`depends_post`](/tasks/dependency-order.html#depends-post), [`wait_for`](/tasks/dependency-order.html#wait-for), [`daemons`](/tasks/dependency-order.html#daemons)                                                               |
+| [Environment and tools](#environment-and-tools)               | [`mise_env`](/tasks/task-configuration.html#mise-env), [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools), [`enable_tools`](/tasks/task-configuration.html#enable-tools), [`matrix`](/tasks/task-configuration.html#matrix) |
+| [Skipping work](/tasks/incremental-builds.html#skipping-work) | [`skip_if`](/tasks/incremental-builds.html#skip-if), [`sources`](/tasks/incremental-builds.html#sources), [`outputs`](/tasks/incremental-builds.html#outputs), [`watch`](/tasks/incremental-builds.html#watch), [`cache`](/tasks/incremental-builds.html#cache)                      |
+| [Execution](#execution)                                       | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](/tasks/resource-locks.html#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                     |
+| [Output](#output-properties)                                  | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                                                                          |
+| [Sandbox](#sandbox)                                           | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                                                                                  |
+| [Deprecated](#deprecated)                                     | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                                                                            |
 
 The rest of the page covers [`[task_config]` options](#task-config-options),
 [related references](#related-reference), and [settings](#settings).
@@ -362,7 +362,7 @@ run = "echo my internal task"
 Type: `string | { message: string, default?: "yes" | "no", yes?: string, no?: string }`.
 
 A prompt shown before the task's own command runs, for tasks that are
-destructive or slow. The task's [`depends`](#depends) have already run by
+destructive or slow. The task's [`depends`](/tasks/dependency-order.html#depends) have already run by
 then. To ask first, put `confirm` on those tasks, or run them as
 `run = [{ task = "..." }]` steps, which come after the prompt.
 
@@ -391,201 +391,12 @@ confirm = "Deploy to {{ usage.environment }}?{% if usage.force %} (forced){% end
 run = "./deploy.sh ${usage_environment}"
 ```
 
-## Ordering
+## Order tasks
 
-For how mise schedules tasks, deduplicates shared prerequisites, and inspects
-the dependency graph, see
-[Dependencies and execution order](/tasks/architecture.html).
-
-### `depends`
-
-Type: `string | (string | string[] | { task?: string, tag?: string | string[], args?: string[], env?: { [key]: string }, optional?: bool })[]`
-(a table entry requires `task`, `tag`, or both).
-
-Tasks that must succeed before this task runs. Each entry is a task name, an
-alias, or a [pattern](/tasks/running-tasks.html#wildcards) such as `lint:*`,
-optionally with arguments. Write it as one string (`"build --release"`), as an
-array (`["build", "--release"]`), or as a table
-(`{ task = "build", args = ["--release"] }`). In a monorepo, use `//path:task`
-or `^task` names; see [Monorepo tasks](/tasks/monorepo.html) and
-[Upstream task dependencies](/tasks/workspace-graph.html#upstream-task-dependencies).
-
-```mise-toml
-[tasks.build]
-run = "cargo build"
-
-[tasks.test]
-depends = ["build", "lint:*"]
-run = "cargo test"
-```
-
-Two entries share a single run only when the task name, arguments, and `env` all
-match. To deduplicate across dependents, pass the same arguments to each
-reference (for example
-`depends = ['build {% if usage.release %}--release{% endif %}']`). See
-[How mise schedules a run](/tasks/architecture.html#how-mise-schedules-a-run).
-
-#### Passing environment variables to dependencies
-
-Set variables for one dependency with a `VAR=value` prefix or an `env` table.
-They apply only to that dependency, not to this task or its other
-dependencies:
-
-```mise-toml
-[tasks.test]
-depends = [
-  "NODE_ENV=test setup",
-  { task = "build", args = ["--release"], env = { RUSTFLAGS = "-C opt-level=3" } },
-]
-run = "npm test"
-```
-
-This task renders the templates in those values, and the dependency gets the
-result as text: a value such as <code v-pre>"{{ cwd }}"</code> stays the
-directory name even when the name looks like a template. The same holds for
-the `env` of a `run` entry and for the env a task passes to the tasks its
-`run` entries start. `$VAR` references in a `VAR=value` prefix or an entry's
-`env` table are expanded once, in the task that receives them.
-
-#### Passing parent task arguments to dependencies
-
-Forward this task's arguments to a dependency with
-<code v-pre>{{ usage.name }}</code> templates. Both tasks need a `usage` spec
-for the arguments they accept:
-
-```mise-toml
-[tasks.build]
-usage = 'arg "<app>"'
-run = 'echo "building {{ usage.app }}"'
-
-[tasks.deploy]
-usage = 'arg "<app>"'
-depends = [{ task = "build", args = ["{{ usage.app }}"] }]
-run = 'echo "deploying {{ usage.app }}"'
-```
-
-`mise run deploy myapp` passes `myapp` to both `deploy` and its `build`
-dependency. The string form works too
-(<code v-pre>depends = ["build {{ usage.app }}"]</code>), and so do flags
-(<code v-pre>args = ["--target", "{{ usage.target }}"]</code>). Each task in a
-chain can forward its own resolved arguments to its dependencies.
-
-#### Optional dependencies
-
-Set `optional = true` on a table entry to run the matching tasks when they
-exist, without failing when the name or pattern matches nothing. An invalid
-pattern is still an error.
-
-```toml
-[tasks.test]
-depends = [
-  { task = "//...:test", optional = true },
-  { task = "//...:test:*", optional = true },
-]
-```
-
-#### Dependencies by tag
-
-Use `tag` in a table entry to depend on every task in the loaded configs that
-has a [tag](#tags), whatever its name. It does not load other monorepo
-projects to look for tagged tasks. A remote task counts only when the tags are
-in its `mise.toml` entry, not in the `#MISE` header of the file. A list selects
-the tasks that have any of the tags.
-
-```toml
-[tasks.clippy]
-tags = "lint"
-run = "cargo clippy"
-
-[tasks.shellcheck]
-tags = "lint"
-run = "shellcheck scripts/*.sh"
-
-[tasks.ci]
-depends = [{ tag = "lint" }, { tag = ["test", "slow"] }]
-```
-
-With a `task` as well, the entry keeps only the matching tasks that have the
-tag, like `mise run --tag lint 'check:*'`. It fails when no task is selected,
-unless `optional = true`. A task never depends on itself, so a task tagged
-`lint` can sit in a `{ tag = "lint" }` entry of its own. `tag` also works in
-[`depends_post`](/tasks/task-configuration.html#depends-post) and [`wait_for`](/tasks/task-configuration.html#wait-for).
-
-### `depends_post`
-
-Type: same as [`depends`](#depends).
-
-Tasks that run after this task finishes, using the same entry forms (arguments,
-environment variables, tags, and `optional`) as [`depends`](#depends):
-
-```mise-toml
-[tasks.test]
-run = "npm test"
-depends_post = ["stop-services"]
-```
-
-Post-dependencies run whether this task succeeds or fails, as long as it
-started. If one of this task's `depends` fails first, they are skipped. Their
-own `depends` also wait for this task, and if one of those fails, that
-post-dependency is skipped unless `--continue-on-error` is set (see
-[When a task fails](/tasks/running-tasks.html#when-a-task-fails)). A task
-listed in both `depends` and `depends_post` runs twice, once before and once
-after. See [`depends_post`](/tasks/architecture.html#depends-post).
-
-### `wait_for`
-
-Type: same as [`depends`](#depends).
-
-Wait for the listed tasks to finish before running, without adding them to the
-run. Entries accept the same forms (`args`, `env`, `tag`, `optional`) as
-[`depends`](#depends). See [`wait_for`](/tasks/architecture.html#wait-for).
-
-```mise-toml
-[tasks.lint]
-wait_for = ["render"] # render writes JS files; if it is running, wait for it
-run = "eslint ."
-```
-
-Matching depends on what the entry specifies:
-
-- `wait_for = ["setup"]` matches `setup` by name, whatever its arguments or
-  environment (including a `setup` started by `depends = ["DEBUG=1 setup"]`).
-- `wait_for = ["setup arg1"]` or `wait_for = ["DEBUG=1 setup"]` matches only a
-  `setup` running with those exact arguments or environment variables.
-- Use `optional = true` to allow a name or pattern that matches no configured
-  task.
-
-### `daemons` <Badge type="warning" text="experimental" />
-
-Type: `bool | string | { name: string, stop?: "after" } | (string | { name: string, stop?: "after" })[]`.
-Default: `false`.
-
-[Project daemons](/daemons.html#tasks-that-require-daemons) that must be running
-and ready before the task starts. Requires pitchfork 2.25.0 or later. Pass one
-name (`"postgres"`), a list of names or `{ name, stop = "after" }` tables,
-`true` for all daemons in the project's config, or `false` for none:
-
-```mise-toml
-[daemons]
-postgres = "18"
-
-[tasks.test]
-daemons = "postgres"
-run = "npm test"
-```
-
-See [Start daemons before a task](/daemons.html#tasks-that-require-daemons) and
-[Stop a daemon after the run](/daemons.html#stop-after-the-run) for lifecycle
-rules and `stop = "after"` examples.
-
-Names must match `[daemons]` entries in the task's own project configuration
-hierarchy (or a [shared daemon](/daemons/sharing.html#use-a-daemon-from-another-project));
-in a monorepo, a dependency task in another project resolves its names there,
-not in the calling project's config, and an unknown name fails the run.
-`--skip-deps` and `task.skip_depends` skip daemon startup. `--dry-run` validates
-names and the experimental setting without starting daemons. Safe mode blocks
-task daemon startup. A subtask called through `run = [{ task = "..." }]` does
-not start its own `daemons`; declare them on the task you invoke.
+Use [`depends`](/tasks/dependency-order.html#depends) for prerequisites,
+[`depends_post`](/tasks/dependency-order.html#depends-post) for follow-up work
+and [`wait_for`](/tasks/dependency-order.html#wait-for) to wait for a task only
+if it is already scheduled. A task can also [start a daemon](/tasks/dependency-order.html#daemons).
 
 ## Environment and tools
 
@@ -618,7 +429,7 @@ from there) takes `env` and `vars` from the current directory's config, and its
 tools from its own.
 
 `mise_env` replaces any environment selected with `-E` or `MISE_ENV`. It applies
-only to the task that sets it: [`depends`](#depends) and other tasks keep their
+only to the task that sets it: [`depends`](/tasks/dependency-order.html#depends) and other tasks keep their
 own environment. It does not change which tasks exist or how they are defined,
 so tasks and `[settings]` in `mise.test.toml` are not applied.
 Neither is a [`[tool_alias]`](/dev-tools/aliases.html) `backend` there: which
@@ -795,243 +606,13 @@ matrix = { node = ["20", "22", "24"] }
 See [Matrix runs](/tasks/matrix.html) for how each combination runs, caching,
 and starting one CI job per combination.
 
-## Skipping work
+## Skip unchanged work
 
-### `skip_if`
-
-Type: `string`.
-
-A shell command mise runs before the task. If it exits 0, mise skips the task,
-prints `skip_if condition met, skipping`, and counts the task as successful;
-any other exit status runs the task. Use it for work that depends on state no
-file records, such as whether another tool is already set up:
-
-```mise-toml
-[tasks.setup]
-skip_if = "examplectl workspace show"
-run = "examplectl workspace init"
-```
-
-The command runs in the task's directory with the task's shell, environment,
-and sandbox, after its [`depends`](#depends) and before
-[`confirm`](#confirm). Its output is discarded and it gets no stdin, so it
-cannot prompt. It does not receive the task's [`secrets`](/tasks/task-configuration.html#secrets), which mise
-resolves only for a task that runs. A command that cannot start, times out (it
-shares the task's [`timeout`](#timeout)), or is killed by a signal fails the
-task. It supports Tera templates and the task's arguments, like `confirm`, and
-works in file tasks as `#MISE skip_if="..."`. `mise run --force` runs the task
-without checking, and `mise run --dry-run` prints the command without running
-it.
-
-A skipped task does not count as having done work, so a dependent task with
-fresh [`sources`](#sources) still skips. To make a task fail rather than skip
-when something is missing, check for it in `run`, for example
-`examplectl auth status || { echo "run examplectl login first" >&2; exit 1; }`.
-
-### `sources`
-
-Type: `string | string[]`.
-
-Paths or glob patterns for the files the task reads. Used by freshness checks,
-the [artifact cache](/tasks/caching.html), [`mise watch`](/cli/watch.html),
-[`mise run --affected`](/tasks/workspace-graph.html#affected-tasks), and
-[`task_source_files()`](/templates.html#task-source-files). See
-[What makes a task stale](/tasks/caching.html#what-makes-a-task-stale) for
-freshness rules, hash-based checks, and `--force`.
-
-```mise-toml
-[tasks.build]
-run = "cargo build"
-sources = ["Cargo.toml", "src/**/*.rs"]
-outputs = ["target/debug/mycli"]
-```
-
-Entries accept globs (`src/**/*.rs`) and brace alternatives (`src/**/*.{js,ts}`).
-When patterns match no files, mise prints a warning. Keep globs narrow so
-freshness checks do not scan large directories.
-
-Relative entries resolve from the task's [`dir`](#dir) (or config root when
-unset) and may use `..` to reach files above it:
-
-```mise-toml
-[tasks.build]
-dir = "packages/web"
-run = "npm run build"
-sources = ["src/**/*.ts", "../../node_modules/**"]
-outputs = ["dist"]
-```
-
-`sources` and `outputs` can use the task's parsed [`usage`](#usage) arguments,
-rendered before freshness or cache checks:
-
-```mise-toml
-[tasks.compile]
-usage = 'arg "<target>"'
-run = "compile {{ usage.target }} --output dist/{{ usage.target }}"
-sources = ["src/{{ usage.target }}/**"]
-outputs = ["dist/{{ usage.target }}"]
-```
-
-Entries can reference a named group with `@group:<name>`
-([`task_config.input_groups`](#task_config.input_groups)), and
-[`task_config.global_inputs`](#task_config.global_inputs) adds patterns to every
-task under a config root.
-
-#### Sources of upstream projects {#upstream-sources}
-
-In a [workspace project graph](/tasks/workspace-graph.html), prefix a glob with
-`^` (or exclude with `!^`) to apply it to every upstream project the task's
-project depends on. See
-[Upstream sources](/tasks/workspace-graph.html#upstream-sources).
-
-`mise run --affected` matches changed files against `sources` using gitignore
-rules: at the monorepo root, a bare name such as `go.mod` matches in any
-subdirectory, whereas `./go.mod` (or `../../go.mod` from a project) matches only
-that file.
-
-#### Excluding sources
-
-Entries in `sources` that start with `!` are excluded, following the convention
-of gitignore, watchexec, and rsync. Exclusions affect the freshness check,
-`task_source_files()`, and which files `mise watch` watches.
-
-```mise-toml
-[tasks.build]
-sources = ["src/**/*.ts", "!src/**/*.test.ts", "!src/**/*.spec.ts", "tsconfig.json"]
-run = "npm run build"
-```
-
-mise evaluates entries in order, and the last matching entry wins, so a later
-entry can include a file that an earlier `!` excluded. For example,
-`["src/**/*.ts", "!src/**/*.test.ts", "src/keep.test.ts"]` excludes every
-`*.test.ts` file except `src/keep.test.ts`. To match a literal path that starts
-with `!`, escape it as `\!` (`"\\!important.txt"` in a TOML basic string).
-
-To keep freshness checks fast, mise does not walk into a directory when no source
-can come from it. That covers a directory that fails a leading component of a
-pattern (`packages/*/node_modules` for `packages/*/src/**/*`), and one that a `!`
-entry ending in `/**` excludes (`!**/node_modules/**`) or that
-[`!@gitignore`](#excluding-files-git-ignores) drops. This is conservative: any
-positive entry after the `!` entry, even an unrelated one, turns that skipping
-off, and `task_source_files()` still walks excluded directories. An entry
-without the trailing `/**`, such as `!**/node_modules`, excludes only the paths it
-matches, so files below them can still be sources and mise still walks them.
-
-#### Excluding files git ignores
-
-The entry `!@gitignore` excludes the files git ignores from what the entries
-before it matched, such as installed dependencies, build output, and editor
-caches. Like a `!` pattern, it is evaluated in order, so a later entry can
-include an ignored path again. That matters when one task's ignored output is
-another task's input:
-
-```mise-toml
-[tasks.build]
-sources = ["pkg/**", "!@gitignore", "pkg/dist/**"]
-run = "npm run build"
-```
-
-Here a file under `pkg/` is a source unless git ignores it, and every file
-under `pkg/dist/` is a source even though `.gitignore` lists `dist/`. A file git
-tracks stays a source even when an ignore rule matches it. That includes a
-deleted file for [`--affected`](/tasks/running-tasks.html#affected-tasks): a
-task whose `sources` match it is still affected.
-
-mise reads the repository's own rules: every `.gitignore` in the work tree and
-`.git/info/exclude`. It leaves out your global excludes file
-(`core.excludesFile`), so the same files count as sources on every machine.
-Inside a submodule, that submodule's own rules and tracked files apply, as in
-git. A task that runs in a git worktree or a cloned repository uses that
-repository's rules, even when it sits in a folder an outer repository ignores.
-Files inside `.git` are always excluded. Outside a git work tree, the entry
-excludes nothing.
-
-When no positive entry follows `!@gitignore`, mise does not walk into a
-directory git ignores, the way `git ls-files` and ripgrep do not, so
-`["**/*.png", "!@gitignore"]` stays fast next to a large ignored `node_modules`.
-A directory that holds a file git tracks is not ignored and is still walked.
-With a positive entry after `!@gitignore`, mise walks ignored directories again
-and drops their files afterwards; add `!**/node_modules/**` to skip a large one.
-`mise watch` ignores what git ignores already; see [`watch`](#watch).
-
-#### Dependency invalidation
-
-When a dependency with `sources` runs or restores its outputs, every task that
-depends on it runs too; see [Dependencies](/tasks/caching.html#dependencies).
-
-### `outputs`
-
-Type: `string | string[] | { auto: true }`. Default: `{ auto = true }`.
-
-The files or directories the task creates, used by freshness checks and the
-[artifact cache](/tasks/caching.html). Entries accept globs, brace alternatives
-(`dist/{client,server}/**`), `!` exclusions evaluated in order, and `\!` to
-escape a leading `!`:
-
-```mise-toml
-[tasks.build]
-run = "npm run build"
-sources = ["src/**"]
-outputs = ["dist", "!dist/**/*.map", "!dist/.vite/**"]
-```
-
-Excluded files are ignored by freshness checks, omitted from artifact-cache
-entries, and left untouched on disk when mise restores a cached artifact. See
-[Outputs](/tasks/caching.html#outputs) for how `{ auto = true }`, explicit
-paths, and `outputs = []` behave, and
-[Requirements](/tasks/caching.html#requirements) for artifact-cache output
-rules.
-
-### `watch`
-
-Type: `{ no_vcs_ignore: bool }`. Default: `{ no_vcs_ignore = false }`.
-
-Options for running the task through [`mise watch`](/cli/watch.html). By
-default, `mise watch` respects VCS ignore files such as `.gitignore`, even for
-an ignored path listed in `sources`. Set `watch.no_vcs_ignore` for a task that
-watches generated files that are deliberately kept out of version control:
-
-```mise-toml
-[tasks.generate]
-run = "process generated/output.json"
-sources = ["generated/output.json"]
-watch = { no_vcs_ignore = true }
-```
-
-This is the same as passing `--no-vcs-ignore` to watchexec. watchexec applies
-ignore options to the whole watch process, so when you watch several tasks
-together and any of them sets this option, VCS ignores are off for all of them.
-Keep `sources` narrow: watching large build, distribution, or dependency
-directories without VCS ignores can add a lot of filesystem scanning.
-
-### `cache` <Badge type="warning" text="experimental" />
-
-Type: `{ enabled?: bool, audit?: bool, sandbox?: bool, env?: string[], command_inputs?: string[] }`.
-Default: [`task_config.cache`](#task_config.cache) if set, otherwise
-`{ enabled = false, audit = false, sandbox = false, env = [], command_inputs = [] }`.
-
-Cache a successful run's outputs and logs, and restore them when the same
-inputs come back. See [Task caching](/tasks/caching.html) for requirements,
-setup, and debugging, and [Remote task cache](/tasks/remote-cache.html) to
-share results between machines.
-
-- `enabled`: store and restore this task's results.
-- `env`: names of inherited environment variables whose values become part of
-  the cache key.
-- `command_inputs`: commands whose output becomes part of the cache key.
-- `audit`: on Linux with `strace`, report project files the task read or wrote
-  outside its declared sources and outputs.
-- `sandbox`: on Linux, run the task in a
-  [sandbox derived from its sources and outputs](/tasks/caching.html#cache-sandbox),
-  so that reads and writes outside them fail.
-
-```mise-toml
-[tasks.build]
-run = "npm run build"
-sources = ["src/**", "package.json", "pnpm-lock.yaml"]
-outputs = ["dist"]
-cache = { enabled = true, env = ["NODE_ENV"], command_inputs = ["node --version"] }
-```
+Use [`skip_if`](/tasks/incremental-builds.html#skip-if) for a condition
+or [`sources`](/tasks/incremental-builds.html#sources) and
+[`outputs`](/tasks/incremental-builds.html#outputs) to skip up-to-date builds.
+The [incremental build guide](/tasks/incremental-builds.html) covers exclusions,
+watch mode and caching.
 
 ## Execution
 
@@ -1085,7 +666,7 @@ A flaky task counts as passed, so its dependents run and the run succeeds.
 run, and `--retry 0` turns retries off.
 
 Each attempt runs every command of the task again, from the first, with the
-same environment, secrets, and [`lock`](#lock), and the task's
+same environment, secrets, and [`lock`](/tasks/resource-locks.html#lock), and the task's
 [`timeout`](#timeout) applies to each attempt's commands afresh: a command that
 times out is a failure that is retried. Tasks that depend on the task wait for
 its last attempt. The retries happen inside the run, so
@@ -1102,7 +683,7 @@ mise does not retry a task:
   `parallel` scripts by the `retry` of the task they belong to.
 
 [`raw`](#raw) tasks are retried; their output goes straight to the terminal. A
-task with [`cache`](/tasks/task-configuration.html#cache) stores its result when an attempt passes, with only
+task with [`cache`](/tasks/incremental-builds.html#cache) stores its result when an attempt passes, with only
 that attempt's output, as it would after a first-try pass; the run's
 [task log](/tasks/running-tasks.html#read-the-output-of-the-last-run) keeps the
 output of every attempt.
@@ -1112,7 +693,7 @@ output of every attempt.
 Type: `string | string[]`. Default: `[]`.
 
 The files [`mise run --shard K/N`](/tasks/running-tasks.html#sharding) splits
-between N CI jobs. The patterns are matched like [`sources`](#sources),
+between N CI jobs. The patterns are matched like [`sources`](/tasks/incremental-builds.html#sources),
 relative to the task's directory, and a pattern that starts with `!` excludes
 files. Each shard's task receives its files in `MISE_SHARD_FILES`, one per
 line:
@@ -1128,138 +709,11 @@ An unquoted `$MISE_SHARD_FILES` splits on spaces too; see
 [splitting a task across CI jobs](/tasks/running-tasks.html#sharding) for paths
 that can hold one.
 
-### `lock`
+### Limit concurrent tasks
 
-Type: `bool | string | { name, count?, if_pool? } | (string | { name, count?, if_pool? })[]`.
-Default: unset.
-
-Resources the task holds while its commands run. A run that needs a lock
-another run holds waits until it is free, so tasks that share something take
-turns instead of colliding. This matters most when several agents or terminals
-run the same tasks at once in separate worktrees.
-
-```mise-toml
-[tasks.test]
-run = "pytest"
-lock = "test-db"
-
-[tasks."e2e:ios"]
-run = "./scripts/e2e-ios.sh"
-lock = ["ios-simulator", "test-db"]
-
-[tasks.migrate]
-run = "./scripts/migrate.sh"
-lock = true
-```
-
-- A name is shared by every task on this machine that names it, in any project.
-  Pick a specific name, such as `shop-test-db` rather than `db`.
-- A name can use [templates](/templates.html), so <code v-pre>lock = "{{config_root}}/package-lock.json"</code>
-  is shared only by tasks of that project, not by every project on the machine.
-- `true` lets one run of the task at a time across every worktree of its
-  repository. Another repository with a task of the same name is not affected.
-- `{ name = "...", count = N }` takes N slots of a lock that has several, for a
-  resource that is limited rather than unique, such as the cores or memory of a
-  machine. See [Locks with several slots](#locks-with-several-slots).
-- `{ name = "...", if_pool = true }` takes the lock only on a machine whose
-  [`task.lock_pools`](/configuration/settings.html#task.lock_pools) declares that
-  name, and runs without it elsewhere. Use it to join a pool such as
-  `xcode = "2"` where a machine has one, without making every other machine
-  take turns on a single exclusive lock. It combines with `count`.
-- `false` or an empty list takes no lock, for example to turn off a lock a
-  template sets.
-
-A lock name cannot contain a comma or end in `:` and a number, because
-`MISE_TASK_LOCKS` joins names with commas and numbers a lock's slots that way.
-
-A task takes its locks after its dependencies finish and once mise has decided
-it must run: a task skipped by `skip_if` or fresh `sources`, or restored from
-the [cache](/tasks/task-configuration.html#cache), never waits. It holds them
-until its last command ends, including tasks its `run` entries start, and
-releases them however it ends. Several names are taken in sorted order. Two
-tasks in the same `mise run` that name the same lock also run one after the
-other.
-
-Locks are files under `$MISE_STATE_DIR/task-locks` held with an operating-system
-file lock, so a lock is released as soon as the mise process holding it exits,
-even if it is killed. A command the task left running in the background does
-not keep the lock.
-
-If each worktree can have its own copy of a resource, prefer that to a lock:
-[daemons](/daemons/worktrees.html) give each worktree its own ports and data.
-
-#### Waiting for a lock
-
-While a task waits, it gives up its `--jobs` slot so other tasks in the run keep
-going, and mise says who holds the lock:
-
-```text
-[test] waiting for lock test-db, held by test in ~/src/shop-pr-42 (pid 4121, for 2m10s)
-[test] got lock test-db after 3m02s
-```
-
-A task's [`timeout`](#timeout) starts once it holds its locks. To limit the
-wait, set [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout)
-or pass `mise run --lock-timeout 5m`; the task then fails and names the holder.
-
-A task holds its locks, its `--jobs` slot and its share of the terminal
-together, taking all of them or none, and keeps them until it ends. Tasks that
-its `{ task = ... }` and `{ tasks = [...] }` entries start run under that slot
-and do not take one of their own. This way a run that holds a lock never waits
-for something another task in the same run is holding while it waits for that
-lock. A locked task that is not [`interactive`](#interactive) shares the
-terminal with other tasks, so the tasks it starts cannot prompt for
-[secrets](/tasks/task-configuration.html#secrets), and an interactive task
-started from it fails; set `interactive = true` on the locked task instead.
-
-#### Locks in nested tasks
-
-The task's commands see the locks it holds in `MISE_TASK_LOCKS`. A task started
-under it, through a nested `mise run` or a `{ task = ... }` entry, already holds
-those locks and does not wait on its parent. It can add locks of its own only if
-they sort after the ones it inherits; otherwise it fails and asks you to add the
-lock to the parent, so two runs can never each hold a lock the other waits for.
-
-#### Locks with several slots
-
-A lock is a pool of slots. By default a name has one, so one run holds it at a
-time. Set [`task.lock_pools`](/configuration/settings.html#task.lock_pools) once
-per machine to give a name more, and let each task take the share it needs:
-
-```toml
-# ~/.config/mise/config.toml
-[settings.task.lock_pools]
-cpu = "8"
-```
-
-```toml
-[tasks.lint]
-run = "..."
-lock = "cpu" # one slot
-
-[tasks.test]
-run = "..."
-lock = [{ name = "cpu", count = 4 }, "test-db"]
-```
-
-Here `lint` and `test` run together while their shares fit in the 8 slots, and
-a run that does not fit waits. A task takes all `count` slots or none, so two
-waiters never each hold part of what the other needs, and a task that does not
-fit leaves room for a smaller one that does. A `count` above the pool's slots
-takes all of them. Waiting tasks are not queued, so a steady stream of small
-tasks can keep a large one waiting; give the large one the whole pool if that
-matters.
-
-`MISE_TASK_LOCKS` lists the slots a task holds, for example
-`cpu,cpu:2,cpu:5,cpu:6`: the first slot is the bare name and the others add
-`:N`. A task can use the numbers to pick a resource no other running task has,
-such as a test database or a port. A nested task that needs no more slots than
-its parent holds shares them; one that needs more fails, because two parents
-could each wait for the slots the other holds.
-
-Set the number of slots in one place per machine, normally the global config,
-not in each project: runs that disagree on how many slots a pool has can exceed
-the smaller number between them.
+Set [`lock`](/tasks/resource-locks.html#lock) to the same name on tasks that
+share a database, port or other resource. Use a [pool with several slots](/tasks/resource-locks.html#locks-with-several-slots)
+when more than one task can use the resource at once.
 
 ### `raw`
 
@@ -1363,7 +817,7 @@ allow_env = ["NODE_*"]
 through `deny_env`, `deny_all`, `allow_env`, or an equivalent CLI flag or
 setting. Use it for values such as short-lived credentials that must not affect
 the cache key, and not for values that change generated outputs or logs. Use
-[`cache.env`](/tasks/task-configuration.html#cache) when a change to a variable should invalidate the cache.
+[`cache.env`](/tasks/incremental-builds.html#cache) when a change to a variable should invalidate the cache.
 See
 [environment variables and cache keys](/tasks/caching.html#environment-variables-and-cache-keys).
 
@@ -1532,7 +986,7 @@ The closest config that sets `excludes` replaces inherited exclusions. See
 
 ### `task_config.cache` <Badge type="warning" text="experimental" /> {#task_config.cache}
 
-Type: same as [`cache`](/tasks/task-configuration.html#cache). Default: unset.
+Type: same as [`cache`](/tasks/incremental-builds.html#cache). Default: unset.
 
 The default artifact-cache configuration for tasks under this config root.
 Only cache-eligible tasks inherit it: tasks with sources and either explicit
@@ -1602,7 +1056,7 @@ nothing the task defines.
 Type: `string[]`. Default: `[]`.
 
 Names of inherited environment variables that mise adds to the cache key of
-every task under this config root that has a [`cache`](/tasks/task-configuration.html#cache) configuration.
+every task under this config root that has a [`cache`](/tasks/incremental-builds.html#cache) configuration.
 They add to each task's `cache.env` rather than replacing it.
 
 ```toml
@@ -1664,7 +1118,7 @@ defaults, and environment variables.
 | [`task.timings`](/configuration/settings.html#task.timings)                                                                                                                                                                                                           | Print each task's elapsed time when it finishes.                                      |
 | [`task.show_full_cmd`](/configuration/settings.html#task.show_full_cmd)                                                                                                                                                                                               | Print full command lines instead of truncating them.                                  |
 | [`task.timeout`](/configuration/settings.html#task.timeout)                                                                                                                                                                                                           | A time limit for a whole `mise run`.                                                  |
-| [`task.lock_pools`](/configuration/settings.html#task.lock_pools)                                                                                                                                                                                                     | How many slots each named [`lock`](#lock) has.                                        |
+| [`task.lock_pools`](/configuration/settings.html#task.lock_pools)                                                                                                                                                                                                     | How many slots each named [`lock`](/tasks/resource-locks.html#lock) has.              |
 | [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout)                                                                                                                                                                                                 | How long a task waits for a lock before it fails.                                     |
 | [`task.history`](/configuration/settings.html#task.history), [`task.history_limit`](/configuration/settings.html#task.history_limit)                                                                                                                                  | Record runs for [`mise tasks history`](/cli/tasks/history.html), and how many.        |
 | [`task.logs`](/configuration/settings.html#task.logs)                                                                                                                                                                                                                 | Keep the output of each task's last run for [`mise tasks log`](/cli/tasks/log.html).  |

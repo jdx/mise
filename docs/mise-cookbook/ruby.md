@@ -64,7 +64,7 @@ win. Because Rails reads `DATABASE_URL` in the test environment too,
 `tasks.test` overrides `DATABASE_URL` with `TEST_DATABASE_URL` (falling back to
 `app_test`) so test runs never touch `app_development`.
 
-`tasks.install` uses [`skip_if = "bundle check"`](/tasks/task-configuration.html#skip-if),
+`tasks.install` uses [`skip_if = "bundle check"`](/tasks/incremental-builds.html#skip-if),
 so `depends = ["install"]` skips `bundle install` whenever the active Ruby
 already has the locked gems installed. `tasks.server` sets
 [`interactive = true`](/tasks/task-configuration.html#interactive) so the Rails

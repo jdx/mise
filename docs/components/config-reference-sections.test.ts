@@ -59,11 +59,11 @@ test("every guide leads to a page and heading that exist", () => {
 test("a key's guide is the nearest one above it, then its section's", () => {
   assert.equal(
     guideFor("tasks.<name>.depends")?.link,
-    "/tasks/task-configuration.html#depends",
+    "/tasks/dependency-order.html#depends",
   );
   assert.equal(
     guideFor("tasks.<name>.depends.args")?.link,
-    "/tasks/task-configuration.html#depends",
+    "/tasks/dependency-order.html#depends",
   );
   assert.equal(
     guideFor("tools.<tool>.os")?.link,

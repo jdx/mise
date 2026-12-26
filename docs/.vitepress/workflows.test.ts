@@ -1,3 +1,6 @@
+import { strFromU8, unzipSync } from "fflate";
+import { namedFiles } from "./project-archive.ts";
+import { projectConfig, runtimes } from "../components/setup-plan.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -128,4 +131,36 @@ test("related commands and project sections exist", () => {
     for (const name of names) assert.ok(page("cli/" + name));
   assert.equal(sectionFor("cli/tasks/add.md"), "tasks");
   assert.ok(commandsFor("tasks.build.run").includes("run"));
+});
+
+test("course ZIPs keep the project tree separate from machine setup", () => {
+  for (const chapter of chapters()) {
+    const files = unzipSync(Buffer.from(chapter.zip.split(",")[1], "base64"));
+    assert.ok(files["README.md"]);
+    for (const [path, body] of Object.entries(chapter.files)) {
+      assert.equal(strFromU8(files["hello/" + path]), body);
+    }
+    assert.equal(
+      "machine/mise.toml" in files,
+      chapter.page === "learn/machine.md",
+    );
+    assert.ok(!("hello/mise.lock" in files));
+  }
+  assert.throws(() => namedFiles("```js [../app.js]\nunsafe\n```"));
+});
+
+test("all language combinations work in the playground", () => {
+  assert.equal(projectConfig([]), "");
+  for (let mask = 1; mask < 2 ** runtimes.length; mask++) {
+    const tools = runtimes.filter((_, i) => mask & (1 << i));
+    const config = projectConfig(tools.map((r) => r.tool));
+    const result = preview(config);
+    assert.deepEqual(
+      result.tools,
+      tools.map((r) => r.tool + "@" + r.version),
+    );
+    assert.ok(result.tasks.has("versions"));
+    for (const runtime of runtimes)
+      assert.equal(config.includes(runtime.check), tools.includes(runtime));
+  }
 });
