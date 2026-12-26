@@ -137,6 +137,11 @@ The installer places the binary at `~/.local/bin/mise`. If `~/.local/bin` is not
 on your `PATH` yet, run `~/.local/bin/mise` in place of `mise` until you
 activate mise in step 4.
 
+**Using a coding agent?** [Install the mise plugin for your agent](https://mise.jdx.dev/agents.html)
+before you start a session. It helps Claude Code, Codex, OpenCode, Pi, GitHub
+Copilot CLI and Cursor find the project's tools and tasks and use the docs
+for your installed mise version.
+
 ### 2. Run a tool without changing your shell
 
 ```sh

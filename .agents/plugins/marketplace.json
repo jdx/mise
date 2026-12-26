@@ -1,0 +1,12 @@
+{
+  "name": "mise",
+  "interface": { "displayName": "mise" },
+  "plugins": [
+    {
+      "name": "mise",
+      "source": { "source": "local", "path": "./packaging/agents/mise" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

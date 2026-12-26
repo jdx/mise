@@ -1,0 +1,24 @@
+# mise for coding agents
+
+[Install the plugin for your agent](https://mise.jdx.dev/agents.html), then ask it
+which tools and tasks the project defines. The skill points to the instructions
+and documentation shipped with the mise on your `PATH`.
+
+- Codex, GitHub Copilot CLI and Cursor load the skill through `plugin.json`.
+  It tells the agent how to use `mise run` and `mise exec`.
+- OpenCode 1 and 2 and Pi also load a shell hook. The hook runs
+  `mise env --json` in the command's directory and merges the result into
+  the child environment. This can expose secrets to commands and run scripts
+  from trusted configuration. If the lookup fails or times out after ten
+  seconds, the command keeps its original environment.
+
+The hook does not trust projects or install missing tools. Review the project
+config before trusting it. Run `mise install` to install its tools.
+
+## Development
+
+From the repository root, run `node --test packaging/agents/plugins.test.mjs`
+with mise on `PATH`. The tests check the three marketplace paths, both
+OpenCode adapters and the environment lookup shared with Pi. Test the package
+itself with `codex plugin marketplace add .`, `copilot plugin marketplace add .`
+or `pi install ./packaging/agents/mise` in a disposable profile.

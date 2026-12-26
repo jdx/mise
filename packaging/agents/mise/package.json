@@ -1,0 +1,14 @@
+{
+  "name": "mise-agent",
+  "private": true,
+  "type": "module",
+  "exports": "./opencode.js",
+  "pi": {
+    "extensions": [
+      "./pi.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}
