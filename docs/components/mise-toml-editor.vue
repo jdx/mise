@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { EditorState } from "@codemirror/state";
+import type { createEditor } from "../.vitepress/mise-toml/editor.ts";
 import TomlTokens from "./toml-tokens.vue";
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
@@ -31,7 +32,7 @@ function showDetail(card: HTMLElement | null) {
   }
 }
 function backToEditor() {
-  view?.focus();
+  editor?.view.focus();
   root.value?.scrollIntoView({ block: "start" });
 }
 function goToPreview() {
@@ -44,6 +45,7 @@ const problems = ref<{ from: number; message: string }[]>();
 const previewPane = ref<HTMLElement>();
 const sample = ref("Build pipeline");
 function jump(pos: number) {
+  const view = editor?.view;
   if (!view) return;
   view.dispatch({
     selection: { anchor: Math.min(pos, view.state.doc.length) },
@@ -54,17 +56,18 @@ function jump(pos: number) {
     root.value?.scrollIntoView({ block: "start" });
 }
 // Keep undo history, cursor and edits independent for each example.
-let createState: ((text: string) => EditorState) | undefined;
+let editor: Awaited<ReturnType<typeof createEditor>> | undefined;
 let drafts: Map<string, EditorState> | undefined;
 function replaceDoc(text: string, name: string) {
-  if (!view || !createState) return;
+  if (!editor) return;
+  const { view } = editor;
   drafts ??= new Map();
   drafts.set(sample.value, view.state);
   sample.value = name;
   problems.value = undefined;
   clearCopy();
   showDetail(null);
-  view.setState(drafts.get(name) ?? createState(text));
+  view.setState(drafts.get(name) ?? editor.createState(text));
   previewText.value = current = view.state.doc.toString();
   view.scrollDOM.scrollTop = 0;
 }
@@ -86,7 +89,6 @@ const root = ref<HTMLElement>();
 const ready = ref(false);
 const failed = ref(false);
 const copied = ref("");
-let view: import("@codemirror/view").EditorView | undefined;
 // Set when the page leaves while the editor is still loading, so it is not attached afterwards.
 let unmounted = false;
 // A fenced block ends with a newline that a code block hides but an editor shows as a last blank line.
@@ -140,11 +142,6 @@ onMounted(async () => {
       readonly: props.readonly,
       compact: props.compact,
       onInspect: showDetail,
-      onStateFactory: props.share
-        ? (create) => {
-            createState = create;
-          }
-        : undefined,
       onProblems: props.share
         ? (items) => {
             problems.value = items;
@@ -158,10 +155,10 @@ onMounted(async () => {
       },
     });
     if (unmounted) {
-      created.destroy();
+      created.view.destroy();
       return;
     }
-    view = created;
+    editor = created;
     ready.value = true;
   } catch (error) {
     failed.value = true;
@@ -172,7 +169,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true;
   stopObserving();
-  view?.destroy();
+  editor?.view.destroy();
 });
 
 // A delayed clipboard response belongs to the revision that requested it.
@@ -205,11 +202,8 @@ function openPlayground() {
   window.open(playgroundUrl(props.code ?? ""), "_blank", "noopener");
 }
 
-function reset(text = initial) {
-  if (!view) return;
-  view.dispatch({
-    changes: { from: 0, to: view.state.doc.length, insert: text },
-  });
+function reset(text?: string) {
+  editor?.reset(text);
 }
 </script>
 

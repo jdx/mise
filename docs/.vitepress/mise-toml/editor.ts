@@ -14,6 +14,7 @@ import {
   defaultKeymap,
   history,
   historyKeymap,
+  isolateHistory,
   indentWithTab,
 } from "@codemirror/commands";
 import {
@@ -258,7 +259,6 @@ export type EditorOptions = {
   /** The URL of the mise.toml reference page, for the link in each hover card. */
   reference?: string;
   onChange?: (doc: string) => void;
-  onStateFactory?: (create: (text: string) => EditorState) => void;
   onProblems?: (problems: { from: number; message: string }[]) => void;
   onInspect?: (detail: HTMLElement | null) => void;
 };
@@ -267,7 +267,7 @@ export type EditorOptions = {
 export async function createEditor(
   parent: HTMLElement,
   options: EditorOptions,
-): Promise<EditorView> {
+) {
   const resolved = await loadSchema();
   const reference = options.reference ?? "/configuration/reference.html";
   function inspect(view: EditorView, pos: number | null) {
@@ -338,8 +338,15 @@ export async function createEditor(
         : [EditorView.contentAttributes.of({ tabindex: "0" })]),
     );
   const createState = (doc: string) => EditorState.create({ doc, extensions });
-  options.onStateFactory?.(createState);
-  return new EditorView({ parent, state: createState(options.doc) });
+  const view = new EditorView({ parent, state: createState(options.doc) });
+  function reset(text = options.doc) {
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: text },
+      // Even an immediate reset must undo separately from adjacent typing.
+      annotations: isolateHistory.of("full"),
+    });
+  }
+  return { view, createState, reset };
 }
 
 /** What makes an editor editable: problems as you type and completions. A read-only one has neither. */
