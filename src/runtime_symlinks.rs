@@ -157,6 +157,53 @@ fn is_own_installs_dir(ba: &crate::args::BackendArg, installs_dir: &Path) -> boo
     installs_dir == dirs::INSTALLS.join(ba.tool_dir_name())
 }
 
+/// Publish version links before dependent installers run. Other installs can
+/// still be writing into this directory, so leave pruning and replacement of
+/// real directories to the end-of-batch rebuild.
+pub(crate) fn publish_dependency_links(
+    config: &Config,
+    tv: &crate::toolset::ToolVersion,
+) -> Result<()> {
+    let backend = tv.backend()?;
+    for dir in install_dirs_for(&backend) {
+        let Some(target) = pin_target(&backend, tv, &dir) else {
+            continue;
+        };
+        let Some(version) = target.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // Use the same targets as a normal rebuild, including when another
+        // installed version or a configured alias wins a prefix.
+        let desired = list_symlinks_for_dir(config, None, None, &backend, &dir);
+        let links = generated_names_for(version)
+            .into_iter()
+            .filter_map(|name| {
+                let to = desired.get(&name)?;
+                let path = dir.join(&name);
+                if path.symlink_metadata().is_ok() && !is_runtime_symlink(&path) {
+                    return None;
+                }
+                Some((name, to.clone()))
+            })
+            .collect_vec();
+        #[cfg(unix)]
+        if dir.parent() == Some(crate::config::Settings::get().system_installs_dir())
+            && crate::system_install::needs_elevation(&dir)
+        {
+            crate::system_install::links(&dir, links, vec![], vec![])?;
+            continue;
+        }
+        for (name, to) in links {
+            let path = dir.join(name);
+            if runtime_symlink_target(&path).as_ref() != Some(&to) || is_text_file_alias(&path) {
+                file::make_dir_link(&to, &path)?;
+            }
+        }
+    }
+    install_state::forget_installed_checks();
+    Ok(())
+}
+
 fn rebuild_symlinks_in_dir(
     config: &Config,
     ts: &Toolset,

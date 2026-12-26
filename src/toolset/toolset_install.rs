@@ -895,12 +895,12 @@ impl Toolset {
                             if !opts.dry_run
                                 && tv.install_satisfied != Some(true)
                                 && tool_deps.lock().await.has_dependents(&tr)
-                                && let Ok(backend) = tv.backend()
-                                && let Err(err) = runtime_symlinks::rebuild_for_backends(
-                                    config, &ts, [backend], &[tv.install_path()],
-                                ).await
+                                && let Err(err) = runtime_symlinks::publish_dependency_links(config, &tv)
                             {
-                                warn!("failed to rebuild runtime symlinks for {tv}: {err:#}");
+                                failed.push((tr.clone(), err.wrap_err(format!("failed to publish runtime links for {tv}"))));
+                                installed.push(tv);
+                                tool_deps.lock().await.complete_failure(&tr);
+                                continue;
                             }
                             installed.push(tv);
                             tool_deps.lock().await.complete_success(&tr);

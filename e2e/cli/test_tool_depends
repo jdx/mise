@@ -63,3 +63,19 @@ rm -rf "$MISE_DATA_DIR/installs/dummy"
 rm -rf "$MISE_DATA_DIR/installs/needs-dummy"
 assert_fail "mise install"
 assert_directory_not_exists "$MISE_DATA_DIR/installs/needs-dummy/1.0.0"
+
+# A prerequisite whose links cannot be created must not release dependents.
+# Root can still write to read-only directories.
+if [[ $(id -u) != 0 ]]; then
+  rm -rf "$MISE_DATA_DIR/installs/dummy"
+  cat <<EOF_CONFIG >mise.toml
+[tools]
+needs-dummy = { version = "1.0.0", depends = ["dummy"] }
+dummy = { version = "2.0.0", postinstall = 'chmod a-w "$MISE_DATA_DIR/installs/dummy"' }
+EOF_CONFIG
+  link_error=$(quiet_assert_fail "mise install 2>&1")
+  chmod u+w "$MISE_DATA_DIR/installs/dummy"
+  assert_contains_text "$link_error" "failed to publish runtime links"
+  assert_contains_text "$link_error" "Skipped due to failed dependency"
+  assert_directory_not_exists "$MISE_DATA_DIR/installs/needs-dummy/1.0.0"
+fi
