@@ -39,7 +39,8 @@ mise ls --current
 
 If the project commits a lockfile and requires exact versions, use
 `mise install --locked` in place of the install step. If it fails, [check the locked
-platform and request](/dev-tools/lock-ci.html). Check the source column
+platform and request](/dev-tools/lock-ci.html). If the tool comes from a global
+or system config, [check the lock scope](/dev-tools/lock-ci.html#locking-selected-scopes). Check the source column
 for the project's config. A parent or local file may also supply tools.
 If a tool is missing, check the source path and [diagnose the request](/diagnose.html)
 before installing a different version.

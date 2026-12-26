@@ -328,15 +328,24 @@ agent skills; see [Man pages, completions, and skills](/dev-tools/packslip-resou
 
 ## Diagnose an editor mismatch
 
-**My editor runs a different Node.** Run `mise which node` from the project
-root. Compare the path with the runtime in the debugger or language server
-log. The integrated terminal can use a different environment.
+**My editor uses a different runtime.** From the project root, ask mise
+which executable it selects. For Node, run `mise which node`. For Python,
+use `mise which python`. Compare the result with the debugger or language
+server log. The integrated terminal can use a different environment.
 
-- **Different paths.** Check the selected SDK and the editor's
-  [PATH](#adding-shims-to-path-default-shell). A fixed SDK path can override the project's choice.
-- **Same path.** Check the debugger's working directory. Run
-  `mise ls --current node` there to see which config applies. A shim can
-  select a different version in a subdirectory.
+- **The editor launches a shim.** A [shim](/dev-tools/shims.html) can
+  select different versions in different directories. Run `mise ls --current`
+  from the debugger's working directory and check the source file. The shim's
+  path can differ from the executable printed by `mise which` even when the
+  version is correct.
+- **The editor launches another executable directly.** Check the selected
+  SDK and the editor's [PATH](#adding-shims-to-path-default-shell). A fixed
+  SDK path can override the project's choice.
+- **The executable matches.** Compare working directories and environment
+  variables. For a toolchain manager such as [rustup](/lang/rust.html#version-files),
+  check which toolchain the process selected.
 
-Rerun the same debug configuration and compare `process.version` with
-`mise exec -- node --version` in the project root.
+Rerun the same debug configuration and compare its runtime version with
+the project's. For Node, compare `process.version` with
+`mise exec -- node --version`. For Python, compare `sys.executable` with
+`mise exec -- python -c "import sys; print(sys.executable)"`.

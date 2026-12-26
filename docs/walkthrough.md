@@ -85,8 +85,10 @@ overrides, such as a different version for testing or a local
 `.gitignore`:
 
 ```sh
-mise use --env local node@26
 echo 'mise.local.toml' >> .gitignore
+echo 'mise.local.lock' >> .gitignore
+echo '.mise/locks/mise.local/' >> .gitignore
+mise use --env local node@26
 ```
 
 mise merges the config files in the current directory and every parent
@@ -190,9 +192,11 @@ from subdirectories. See [Environment variables](/environments/) for more.
 
 ## Prove the change in a second checkout
 
-Review `git diff` and `git status --short`. Include the shared config,
-the ignore rule and any lockfile and `.mise/locks/` files you intend to keep.
-Leave `mise.local.toml` out. Commit this setup separately from application changes.
+Review `git diff --cached` and `git status --short`. Commit `mise.toml`
+and the ignore rules. If the team uses a lockfile, include `mise.lock`
+and its [shared sidecars](/dev-tools/mise-lock-reference.html#sidecar-locations).
+Keep `mise.local.toml`, `mise.local.lock` and `.mise/locks/mise.local/`
+out of Git. Commit the setup separately from application changes.
 
 In a fresh clone of that commit, [review and install the project](/learn/join.html).
 Repeat the original dependency install and test steps. For an npm project with

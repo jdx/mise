@@ -414,12 +414,16 @@ fn live_tool_stubs(
 /// Create or refresh lockfile versions, checksums, and download URLs
 ///
 /// Run `mise lock --dry-run` to preview changes, then `mise lock` to write
-/// the lockfile. Review the diff in `mise.lock`. To install the recorded
-/// versions, run `mise install --locked`.
+/// the project lockfile. Review the diff in `mise.lock`. This records
+/// versions for the current config root, including task tools, without
+/// installing them. Use `--bump` to resolve matching locked versions again.
 ///
-/// mise locks tools in the current config root, including tools declared by
-/// tasks. It keeps existing matching versions unless you pass `--bump` to
-/// resolve the requests again.
+/// Run `mise install --locked` to install from lockfiles. Add
+/// `--include-task-tools` to prepare task tools and `--include-lazy` for
+/// tools marked lazy. By default, locked installs also check global and
+/// system tools. If their entries are missing, lock those configs separately
+/// with `mise lock --global` or review the locked scopes at
+/// https://mise.jdx.dev/dev-tools/lock-ci.html#locking-selected-scopes
 ///
 /// `mise lock TOOL@VERSION` locks that exact version. When the version falls
 /// outside the configured request, such as `tiny@3.0.1` with `tiny = "2"`, mise

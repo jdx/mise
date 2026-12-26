@@ -74,9 +74,12 @@ it without touching the dated toolchain mise installed.
 ## Version files
 
 To use an existing `rust-toolchain.toml`, enable version files for Rust.
+If `mise.toml` also declares `rust`, align the two requests or remove the
+duplicate entry when the team switches to the toolchain file.
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools rust
+mise ls --current rust
 mise install
 mise exec -- rustup show active-toolchain
 ```
