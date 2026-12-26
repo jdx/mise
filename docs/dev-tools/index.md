@@ -295,8 +295,8 @@ includes versions that `mise upgrade` or `mise unuse` has replaced or removed. `
 lists what it keeps for such a config and why. To let those versions go, fix, trust or
 delete the file, or add it to
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths). What a config
-needs is remembered when a command installs tools in that project, and whenever `mise
-prune` or `mise upgrade` checks every recorded config.
+needs is remembered when a command installs tools in that project, and whenever mise checks
+every recorded config, as `mise prune`, `mise upgrade` and `mise unuse` do.
 
 A recorded file that is deleted stops protecting its versions straight away.
 That includes a project on a drive that is not mounted.

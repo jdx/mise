@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+
+# In the identity layout, prune learns the versions behind templates from what the last
+# command in the project noted. An install must leave that complete.
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+
+mkdir -p proj other
+cat >proj/mise.toml <<'EOF'
+[vars]
+o = "x"
+v = "1.0.0"
+[tools]
+dummy = [{ version = "2.0.0", note = "{{vars.o}}" }, "{{vars.v}}"]
+EOF
+# Any other command in the project would note the versions again, so none may run there.
+assert_succeed "mise -C proj install"
+assert_succeed "mise -C other prune --yes"
+assert "mise -C proj ls --json --installed dummy | jq -r '.[].version' | sort" "1.0.0
+2.0.0"

@@ -1303,6 +1303,9 @@ pub(crate) async fn remember_needs_of_loaded_configs(config: &Arc<Config>) {
     if Settings::safe_mode() {
         return;
     }
+    // This looks at one config at a time, so it must not replace what the command noted of
+    // the whole project.
+    let _suspended = crate::install_layout::snapshots::suspend();
     let files = &config.config_files;
     let stale_locks = HashSet::new();
     let mut scan = NeedsScan::new(config, files, true, true, &stale_locks, false);
