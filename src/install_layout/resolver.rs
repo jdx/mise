@@ -1607,6 +1607,7 @@ pub(crate) fn note_reuse(tv: &ToolVersion) -> Result<()> {
 /// mise; the compatibility path is just unavailable, with a warning.
 pub(crate) fn link(tv: &ToolVersion, dir: &Path) -> Result<()> {
     let tool_dir = tv.ba().installs_path().to_path_buf();
+    let _version_links = crate::runtime_symlinks::lock_version_links(&tool_dir)?;
     let slot = tool_dir.join(tv.tv_pathname());
     if let Ok(meta) = std::fs::symlink_metadata(&slot)
         && !meta.file_type().is_symlink()

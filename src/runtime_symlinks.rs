@@ -157,6 +157,13 @@ fn is_own_installs_dir(ba: &crate::args::BackendArg, installs_dir: &Path) -> boo
     installs_dir == dirs::INSTALLS.join(ba.tool_dir_name())
 }
 
+/// An identity install locks its hashed directory, not the version link it
+/// writes here. Serialize that write with the check and publication of runtime
+/// links, since a concrete version can also be another version's prefix.
+pub(crate) fn lock_version_links(dir: &Path) -> Result<fslock::LockFile> {
+    crate::lock_file::LockFile::new(&dir.join(".mise-version-links")).lock()
+}
+
 /// Publish version links before dependent installers run. Other installs can
 /// still be writing into this directory, so leave pruning and replacement of
 /// real directories to the end-of-batch rebuild.
@@ -169,24 +176,37 @@ pub(crate) fn publish_dependency_links(
         let Some(target) = pin_target(&backend, tv, &dir) else {
             continue;
         };
-        // Publish only the names this installation wins in a normal rebuild,
-        // including configured aliases. Global selection waits for the batch.
-        let mut links = Vec::new();
-        let mut locks = Vec::new();
-        for (name, to) in list_symlinks_for_dir(config, None, None, &backend, &dir) {
-            if name == GLOBAL_LINK || to != target {
-                continue;
+        let Some(version) = target.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        let _version_links = lock_version_links(&dir)?;
+        // A sibling may own a name before creating its directory. Take its
+        // lock before selecting targets, without waiting on an install hook
+        // that might itself be waiting on this process.
+        let mut locks = IndexMap::new();
+        for name in version_link_names(config, &backend, version) {
+            if name != GLOBAL_LINK && !locks.contains_key(&name) {
+                let lock = install_state::try_lock_install_path(&dir.join(&name))?;
+                locks.insert(name, lock);
             }
-            // A sibling may own this name even before it creates the directory.
-            // Hold its install lock through publication, including through sudo.
-            let path = dir.join(&name);
-            let Some(lock) = install_state::try_lock_install_path(&path)? else {
+        }
+        // A different installed version may win the same prefix. Publish
+        // exactly the target the normal rebuild would select.
+        let mut links = Vec::new();
+        for (name, to) in list_symlinks_for_dir(config, None, None, &backend, &dir) {
+            let Some(lock) = locks.get(&name) else {
                 continue;
             };
+            let path = dir.join(&name);
+            if runtime_symlink_target(&path).as_ref() == Some(&to) && !is_text_file_alias(&path) {
+                continue;
+            }
+            if lock.is_none() {
+                eyre::bail!("another install is updating {}", path.display());
+            }
             if path.symlink_metadata().is_ok() && !is_runtime_symlink(&path) {
                 continue;
             }
-            locks.push(lock);
             links.push((name, to));
         }
         #[cfg(unix)]
@@ -197,10 +217,7 @@ pub(crate) fn publish_dependency_links(
             continue;
         }
         for (name, to) in links {
-            let path = dir.join(name);
-            if runtime_symlink_target(&path).as_ref() != Some(&to) || is_text_file_alias(&path) {
-                write_runtime_link(&to, &path)?;
-            }
+            write_runtime_link(&to, &dir.join(name))?;
         }
     }
     install_state::forget_installed_checks();
@@ -319,6 +336,19 @@ fn write_runtime_link(to: &Path, from: &Path) -> Result<()> {
     Ok(())
 }
 
+fn version_link_names(config: &Config, backend: &Arc<dyn Backend>, v: &str) -> Vec<String> {
+    let mut names = generated_names_for(v);
+    if let Some(aliases) = config.all_aliases.get(&backend.ba().short) {
+        let (prefix, _) = split_version_prefix(v);
+        for (from, to) in &aliases.versions {
+            if !from.contains('/') && v.starts_with(to) {
+                names.push(format!("{prefix}{from}"));
+            }
+        }
+    }
+    names
+}
+
 /// Build symlinks for versions found in a specific install directory.
 fn list_symlinks_for_dir(
     config: &Config,
@@ -333,23 +363,8 @@ fn list_symlinks_for_dir(
         if is_runtime_selector_label(&v) {
             continue;
         }
-        let (prefix, _) = split_version_prefix(&v);
-        for from in generated_names_for(&v) {
+        for from in version_link_names(config, backend, &v) {
             symlinks.insert(from, rel_path(&v));
-        }
-        for (from, to) in &config
-            .all_aliases
-            .get(&backend.ba().short)
-            .unwrap_or(&Alias::default())
-            .versions
-        {
-            if from.contains('/') {
-                continue;
-            }
-            if !v.starts_with(to) {
-                continue;
-            }
-            symlinks.insert(format!("{prefix}{from}"), rel_path(&v));
         }
     }
     if let Some(ts) = ts {

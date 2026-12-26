@@ -47,6 +47,18 @@ assert_contains "mise ls --installed needs-dummy" "1.0.0"
 # of being silently treated as backend options.
 assert_fail "mise install 'needs-dummy[depends={ name = \"dummy\" }]@1.0.0'" "depends must be a string or array"
 
+# Restore a missing prefix using the same target as the final rebuild, even
+# when another installed version wins the prefix.
+rm -rf "$MISE_DATA_DIR/installs/dummy" "$MISE_DATA_DIR/installs/needs-dummy"
+assert "mise install dummy@1.1.0"
+rm "$MISE_DATA_DIR/installs/dummy/1"
+cat <<EOF >mise.toml
+[tools]
+needs-dummy = { version = "1.0.0", depends = ["dummy"], postinstall = 'test "$MISE_DATA_DIR/installs/dummy/1" -ef "$MISE_DATA_DIR/installs/dummy/1.1.0"' }
+dummy = "1.0.0"
+EOF
+assert "mise install"
+
 # Test that circular dependencies are detected
 cat <<EOF >mise.toml
 [tools]
