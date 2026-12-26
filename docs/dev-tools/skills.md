@@ -69,7 +69,10 @@ With no directory settings, global sync also creates the `~/.claude/skills`
 symlink when `~/.agents/skills` already exists, for example after
 `mise bootstrap` copies your dotfiles. It leaves any existing file, directory,
 or symlink at `~/.claude/skills` alone. To keep your global skills separate,
-set `skills.global_dirs = [".agents/skills"]`.
+set `skills.global_dirs = [".agents/skills"]` before the first global sync.
+Changing this setting leaves existing links in place. Any project that later
+writes to `~/.claude/skills` follows the link and shares its skills with
+agents that read `~/.agents/skills`.
 
 ### Link into several directories {#link-into-several-directories}
 

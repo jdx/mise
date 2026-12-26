@@ -404,12 +404,7 @@ impl SkillsTarget {
             return Ok(());
         }
         if alias.symlink_metadata().is_ok() {
-            // Somebody replaced the link with a real directory of their own
-            // (or it never was ours): stop hiding it from git.
-            if !file::is_symlink_or_junction(alias) {
-                exclude::exclude_links(parent, [], SYNC_STATE)?;
-            }
-            return Ok(());
+            return exclude::reconcile_alias(parent, alias);
         }
         if self.create_alias == AliasCreation::Never || !self.dir.is_dir() {
             return Ok(());
@@ -422,7 +417,12 @@ impl SkillsTarget {
         } else {
             PathBuf::from("../.agents/skills")
         };
-        exclude::create_alias(parent, alias, &target, SYNC_STATE)
+        exclude::create_alias(
+            parent,
+            alias,
+            &target,
+            self.create_alias == AliasCreation::AfterSync,
+        )
     }
 }
 
@@ -852,12 +852,12 @@ struct Plan {
 /// several projects of a monorepo share, such as an absolute `skills.dir`, is
 /// written once with the skills of all of them: a pass for each would prune the
 /// links of the one before. It is pruned only if each of them has
-/// `skills.prune` on, and `may_prune` accepts it: it may also belong to a
+/// `skills.prune` on, and `may_modify` accepts it: it may also belong to a
 /// project whose skills are not among these.
 async fn sync_plans(
     plans: Vec<Plan>,
     only: Option<&[PathBuf]>,
-    may_prune: impl Fn(&SkillsTarget) -> bool,
+    may_modify: impl Fn(&SkillsTarget) -> bool,
 ) {
     // whatever is synced below, a link made earlier shows this mise's skill
     builtin::refresh();
@@ -869,6 +869,7 @@ async fn sync_plans(
         .map(|plan| &plan.sync.target)
         .find(|target| target.create_alias == AliasCreation::BeforeSync)
         && let Some(alias) = &target.alias
+        && may_modify(&SkillsTarget::at(alias.clone()))
         && !plans
             .iter()
             .any(|plan| same_dir(&plan.sync.target.dir, alias))
@@ -883,7 +884,7 @@ async fn sync_plans(
         if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        if auto_sync_into(target, &sharing(&plans, plan), may_prune(target), only).await {
+        if auto_sync_into(target, &sharing(&plans, plan), may_modify(target), only).await {
             done.push(target.dir.clone());
         }
     }
