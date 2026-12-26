@@ -260,46 +260,41 @@ pub(super) fn cask_staging_dir(cask: &Cask, kind: &str) -> PathBuf {
         ))
 }
 
-pub(super) async fn fetch_and_stage(cask: &Cask, pr: Option<&dyn SingleReport>) -> Result<PathBuf> {
-    if cask.url.ends_with(".git") {
-        return fetch_git_clone_and_stage(cask, pr).await;
-    }
-    let archive = fetch_archive(cask, pr).await?;
-    extract_archive(cask, &archive, pr)
+fn git_only_path(cask: &Cask) -> Option<&Path> {
+    cask.url_specs
+        .only_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.components().any(|part| part != Component::CurDir))
 }
 
-pub(super) async fn fetch_git_clone_and_stage(
+pub(super) fn fetch_git_clone_and_stage(
     cask: &Cask,
     pr: Option<&dyn SingleReport>,
-) -> Result<PathBuf> {
-    let extract_dir = cask_staging_dir(cask, "cask-extract");
-    file::remove_all(&extract_dir)?;
-    file::create_dir_all(&extract_dir)?;
-    // A retry must never remove another install's checkout. Keep the
-    // temporary directory on the same filesystem as the staged files.
+) -> Result<tempfile::TempDir> {
+    // A retry must never remove another install's checkout or overwrite
+    // its staged files. Keep the stage alive until installation finishes.
+    let cache = mise_util::dirs::CACHE.join("system-brew");
+    file::create_dir_all(&cache)?;
     let workspace = tempfile::Builder::new()
         .prefix("cask-git-clone-")
-        .tempdir_in(mise_util::dirs::CACHE.join("system-brew"))?;
+        .tempdir_in(&cache)?;
     let clone_dir = workspace.path().join("checkout");
     clone_cask(cask, &clone_dir, pr)?;
-    if let Some(only_path) = &cask.url_specs.only_path {
-        let source = git_only_path_source(cask, &clone_dir, Path::new(only_path))?;
-        for entry in std::fs::read_dir(&source)? {
-            let entry = entry?;
-            let dest = extract_dir.join(entry.file_name());
-            file::rename(entry.path(), &dest)?;
-        }
-    } else {
-        for entry in std::fs::read_dir(&clone_dir)? {
-            let entry = entry?;
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            let dest = extract_dir.join(entry.file_name());
-            file::rename(entry.path(), &dest)?;
+    let source = match git_only_path(cask) {
+        Some(path) => git_only_path_source(cask, &clone_dir, path)?,
+        None => clone_dir,
+    };
+    let stage = tempfile::Builder::new()
+        .prefix("cask-git-stage-")
+        .tempdir_in(cache)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_name() != ".git" {
+            file::rename(entry.path(), stage.path().join(entry.file_name()))?;
         }
     }
-    Ok(extract_dir)
+    Ok(stage)
 }
 
 pub(super) fn clone_cask(
@@ -314,7 +309,7 @@ pub(super) fn clone_cask(
     if let Some(pr) = pr {
         clone_opts = clone_opts.pr(pr);
     }
-    if let Some(path) = cask.url_specs.only_path.as_deref().map(Path::new) {
+    if let Some(path) = git_only_path(cask) {
         validate_git_only_path(cask, path)?;
         // Older clients can reject --filter, and some servers accept the
         // initial clone but refuse the subsequent requests for missing blobs.

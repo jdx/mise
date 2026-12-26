@@ -294,14 +294,18 @@ impl Git {
                 .arg("-c")
                 .arg(github_credential_config("github.com"))
                 .arg("-c")
-                .arg(github_credential_config("github.com:443"))
-                .arg("clone")
-                .arg("-q")
-                .arg("-o")
-                .arg("origin")
-                .arg("-c")
-                .arg("core.autocrlf=false"),
+                .arg(github_credential_config("github.com:443")),
         );
+        if options.disable_hooks {
+            cmd = cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        }
+        cmd = cmd
+            .arg("clone")
+            .arg("-q")
+            .arg("-o")
+            .arg("origin")
+            .arg("-c")
+            .arg("core.autocrlf=false");
         // `--depth 1` is incompatible with checking out an arbitrary revision
         // later, so do a full clone when the caller supplied one.
         if revision.is_none() {
@@ -330,10 +334,26 @@ impl Git {
             let path = self.checkout_path(path)?;
             // Populate the index so checkout can apply .gitattributes from
             // parent directories without materializing the whole worktree.
-            git_cmd!(&self.dir, "read-tree", "HEAD").run()?;
+            git_cmd!(
+                &self.dir,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "read-tree",
+                "HEAD"
+            )
+            .run()?;
             // Checkout lazily fetches the needed blobs. Treat metadata as a
             // literal filename even if it contains pathspec magic or globs.
-            git_cmd!(&self.dir, "--literal-pathspecs", "checkout", "--", path).run()?;
+            git_cmd!(
+                &self.dir,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "--literal-pathspecs",
+                "checkout",
+                "--",
+                path
+            )
+            .run()?;
         }
         if let Some(revision) = revision {
             self.checkout(revision)?;

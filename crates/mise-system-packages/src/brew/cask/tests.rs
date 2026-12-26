@@ -10306,10 +10306,8 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         "{objects}"
     );
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let stage = rt.block_on(fetch_git_clone_and_stage(&cask, None))?;
+    let staged = fetch_git_clone_and_stage(&cask, None)?;
+    let stage = staged.path();
 
     assert!(stage.join("font.ttf").is_file());
     assert!(stage.join("font-bold.ttf").is_file());
@@ -10324,12 +10322,21 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
     {
         let mut linked = cask.clone();
         linked.url_specs.only_path = Some("current/sample/".into());
-        let stage = rt.block_on(fetch_git_clone_and_stage(&linked, None))?;
+        let linked_stage = fetch_git_clone_and_stage(&linked, None)?;
+        let stage = linked_stage.path();
+        assert_ne!(stage, staged.path());
         assert_eq!(
             std::fs::read_to_string(stage.join("font.ttf"))?,
             "branch content"
         );
     }
+
+    let mut root = cask.clone();
+    root.url_specs.only_path = Some(String::new());
+    let root_stage = fetch_git_clone_and_stage(&root, None)?;
+    assert!(root_stage.path().join("fonts/sample/font.ttf").is_file());
+    assert!(!root_stage.path().join(".git").exists());
+    assert!(stage.join("font.ttf").is_file());
 
     // A server can advertise filtering but reject the requested filter.
     run(&[

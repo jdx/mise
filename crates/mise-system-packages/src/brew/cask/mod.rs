@@ -804,9 +804,17 @@ impl BrewCaskManager {
         // Held until the install ends, however it ends: dropping it removes the
         // tree and releases its lock.
         let prestaged = ancestry.prestaged.take(&cask);
+        let git_stage;
         let stage = match &prestaged {
             Some(prestaged) => prestaged.path().to_path_buf(),
-            None => fetch_and_stage(&cask, pr).await?,
+            None if cask.url.ends_with(".git") => {
+                git_stage = fetch_git_clone_and_stage(&cask, pr)?;
+                git_stage.path().to_owned()
+            }
+            None => {
+                let archive = fetch_archive(&cask, pr).await?;
+                extract_archive(&cask, &archive, pr)?
+            }
         };
         // Keyed by the requested name, not `cask.token`. The two differ for a
         // tap-qualified name, a trusted alias, or an old token, and the request
