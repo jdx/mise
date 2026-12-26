@@ -68,6 +68,11 @@ depends = ["docs:setup"]
 # llms-full.txt: the same files mise's own skill holds (build/agent_docs).
 run = "aube run docs:build"
 
+["docs:examples"]
+description = 'Install and test the downloadable documentation projects'
+depends = ["docs:setup"]
+run = "node --test docs/.vitepress/run-examples.test.ts"
+
 ["docs:showreel-test"]
 description = 'Type-check and test the landing-page showreel'
 depends = ["docs:setup"]

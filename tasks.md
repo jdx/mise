@@ -47,6 +47,14 @@ Build the documentation site
 
 Create recordings with vhs
 
+## `docs:examples`
+
+- Depends: docs:setup
+
+- **Usage:** `docs:examples`
+
+Install and test the downloadable documentation projects
+
 ## `docs:preview`
 
 - Depends: docs:build

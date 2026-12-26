@@ -36,5 +36,4 @@ jobs:
           version: 2026.12.15
           install_args: aube node
           github_token: ${{ github.token }}
-      - run: aube install
-      - run: node --test docs/.vitepress/run-examples.test.ts
+      - run: mise run --skip-tools docs:examples
