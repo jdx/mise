@@ -6391,15 +6391,6 @@ fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(
         .collect()
 }
 
-/// `path` with the links in its parent followed, but not one that it is itself.
-fn real_place(path: &Path) -> PathBuf {
-    let path = lexical_normalize(path);
-    match (path.parent().map(Path::canonicalize), path.file_name()) {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => path,
-    }
-}
-
 /// Whether the source of a narrowed request became a file since its paths were
 /// picked from a directory. That file would replace the whole target.
 fn narrowed_to_file(req: &FileRequest) -> bool {
@@ -6785,6 +6776,37 @@ pub fn execute_apply(
     execute_layer(config, plan, opts, written, true)
 }
 
+/// Remove one of the links that reconciliation found stale.
+fn remove_reconciled_link(
+    link: &ManagedLink,
+    reconciliation: &SymlinkEachReconciliation,
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if link_points_to(&link.source, &link.target) {
+        crate::managed_files::refuse_untrusted_parent_as_root(&link.target)?;
+        let item = link.target.display_user().to_string();
+        // parents up to the entry target may be pruned once empty
+        let root = reconciliation
+            .targets
+            .iter()
+            .find(|target| link.target.starts_with(target));
+        let mut paths = vec![(link.target.clone(), Capture::Full)];
+        if let Some(root) = root {
+            paths.extend(
+                dirs_between(&link.target, root)
+                    .into_iter()
+                    .map(|dir| (dir, Capture::Shallow)),
+            );
+        }
+        let pending = journal::begin_changes_with(DOTFILES_PART, &item, paths)?;
+        // a junction or directory symlink is refused by `remove_file` on Windows
+        file::remove_symlink_or_junction(&link.target)?;
+        written.push(link.target.clone());
+        journal::commit_changes(pending);
+    }
+    Ok(())
+}
+
 /// [`execute_apply`]; `announce_noop` is whether a plan with nothing to do
 /// says so, which a dependency round that is not the last one does not.
 fn execute_layer(
@@ -6900,30 +6922,21 @@ fn execute_layer(
     // a walking entry's target is shared with the user's files, so what a later removal may take
     // with it is only what mise created there; what is there now is told apart before writing
     track_walking_targets(config, plan.requests)?;
-    for link in &plan.reconciliation.stale_links {
-        if link_points_to(&link.source, &link.target) {
-            crate::managed_files::refuse_untrusted_parent_as_root(&link.target)?;
-            let item = link.target.display_user().to_string();
-            // parents up to the entry target may be pruned once empty
-            let root = plan
-                .reconciliation
-                .targets
+    // those only a narrowed request needs gone stay until its source is checked
+    let overlaps = |link: &ManagedLink, req: &FileRequest| {
+        link.target.starts_with(&req.target) || req.target.starts_with(&link.target)
+    };
+    let (held, stale): (Vec<_>, Vec<_>) =
+        plan.reconciliation.stale_links.iter().partition(|link| {
+            let mut overlapping = plan
+                .todo
                 .iter()
-                .find(|target| link.target.starts_with(target));
-            let mut paths = vec![(link.target.clone(), Capture::Full)];
-            if let Some(root) = root {
-                paths.extend(
-                    dirs_between(&link.target, root)
-                        .into_iter()
-                        .map(|dir| (dir, Capture::Shallow)),
-                );
-            }
-            let pending = journal::begin_changes_with(DOTFILES_PART, &item, paths)?;
-            // a junction or directory symlink is refused by `remove_file` on Windows
-            file::remove_symlink_or_junction(&link.target)?;
-            written.push(link.target.clone());
-            journal::commit_changes(pending);
-        }
+                .filter(|(req, _)| overlaps(link, req))
+                .peekable();
+            overlapping.peek().is_some() && overlapping.all(|(req, _)| !req.only.is_empty())
+        });
+    for link in stale {
+        remove_reconciled_link(link, &plan.reconciliation, written)?;
     }
     let mut removals = vec![];
     let mut done = vec![];
@@ -6937,6 +6950,13 @@ fn execute_layer(
             refuse_untrusted_parents(req)?;
             if narrowed_to_file(req) {
                 bail!("{}", narrowed_to_file_reason(req));
+            }
+            if !req.only.is_empty() {
+                for link in held.iter().filter(|link| overlaps(link, req)) {
+                    remove_reconciled_link(link, &plan.reconciliation, written)?;
+                }
+                // what was removed is not something this entry wrote
+                current = Some((*req, written.len()));
             }
             // before anything changes, so a link that cannot be recorded is not made
             crate::copied_links::record(req)?;
@@ -7181,18 +7201,15 @@ fn plan_apply_after<'a>(
             continue;
         }
         // what an earlier entry puts there is not written yet in a dry run, or
-        // when both are in this round
+        // when both are in this round. `execute_layer` checks the source again,
+        // for what paths as written do not tell
         let replaced = || {
-            // the same place can be named through a link to a directory
-            let source = [
-                Some(real_place(&req.source)),
-                req.source.canonicalize().ok(),
-            ];
+            let source = lexical_normalize(&req.source);
             pending
                 .iter()
                 .cloned()
                 .chain(created_paths(&requests[..index], pending))
-                .rfind(|(target, _)| source.contains(&Some(real_place(target))))
+                .rfind(|(target, _)| *target == source)
                 .is_some_and(|(_, walks)| !walks)
         };
         if !req.only.is_empty() && (replaced() || narrowed_to_file(req)) {
