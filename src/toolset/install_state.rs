@@ -1676,6 +1676,24 @@ fn tool_version_lock_identity(ba: &BackendArg, v: &str) -> PathBuf {
     ba.cache_path().join(v).join("incomplete")
 }
 
+/// Takes the lock that installs and removals of `install_path` hold, for an
+/// installation whose tool may not be listed any more. Does not wait: `None` when it is
+/// held, possibly by the install whose hook started this process.
+pub(crate) fn try_lock_install_path(install_path: &Path) -> Result<Option<fslock::LockFile>> {
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        return crate::install_layout::resolver::try_lock_install(install_path);
+    }
+    let (Some(tool_dir), Some(version)) = (
+        install_path.parent().and_then(Path::file_name),
+        install_path.file_name(),
+    ) else {
+        return Ok(None);
+    };
+    // As in `tool_version_lock`: a tool's cache and installs directories share a name.
+    let identity = dirs::CACHE.join(tool_dir).join(version).join("incomplete");
+    LockFile::new(&identity).with_pid().try_lock()
+}
+
 /// Acquires the transaction lock for one logical tool version.
 ///
 /// The incomplete marker is shared by local, shared, and system install paths,

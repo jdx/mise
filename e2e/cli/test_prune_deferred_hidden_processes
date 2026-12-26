@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# A mise that cannot see all processes, here in a sandbox, cannot tell whether a
+# replaced version is still in use. It must leave the version to the next mise that
+# can, however often it comes first itself.
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "skipping: uses a Landlock sandbox"
+  exit 0
+fi
+
+install="$MISE_DATA_DIR/installs/dummy/1.0.0"
+state="$MISE_STATE_DIR/tool-purgatory.json"
+warning="not pruning: some of your running processes are hidden from mise"
+
+restricted="mise exec --allow-write='$HOME' --allow-write='$MISE_DATA_DIR' --allow-write='$MISE_STATE_DIR' --allow-write='$MISE_CACHE_DIR' --"
+if ! eval "$restricted true"; then
+  echo "skipping: this kernel cannot restrict writes"
+  exit 0
+fi
+
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[settings]
+upgrade.prune_after = "1h"
+EOF
+mise install dummy@1.0.0
+mise upgrade dummy
+assert "test -f '$state'"
+
+# The version becomes due inside the sandbox, because the mise that sets the sandbox
+# up still sees every process and would remove it.
+cat <<'EOF' >sandboxed.sh
+state="$MISE_STATE_DIR/tool-purgatory.json"
+jq '.entries[].remove_after = 1' "$state" >due.json
+cat due.json >"$state"
+for _ in 1 2 3; do mise current; done
+EOF
+
+echo "=== a version that a config still needs causes no warning ==="
+mkdir other
+echo 'tools.dummy = "1.0.0"' >other/mise.toml
+(cd other && mise install)
+# Unused, but not due.
+mise install dummy@1.0.1
+output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
+assert "grep -c 'not pruning' <<<'$output' || true" "0"
+assert "jq '.entries[].remove_after' '$state'" "1"
+# The configs are not looked at again today.
+assert "test -f '$MISE_STATE_DIR/tool-purgatory.hidden-check'"
+
+echo "=== an unneeded one is left alone, with one warning ==="
+rm -r other "$MISE_STATE_DIR/tool-purgatory.hidden-check"
+# Not due for the mise that sets the sandbox up.
+jq '.entries[].remove_after = 9999999999' "$state" >later.json
+cat later.json >"$state"
+output="$(eval "$restricted bash sandboxed.sh" 2>&1)"
+echo "$output"
+assert "ls $install"
+assert "grep -c '$warning' <<<'$output'" "1"
+# Still due.
+assert "jq '.entries[].remove_after' '$state'" "1"
+
+echo "=== several at once warn once ==="
+rm "$MISE_STATE_DIR/tool-purgatory.hidden-check"
+cat later.json >"$state"
+cat <<'EOF' >parallel.sh
+state="$MISE_STATE_DIR/tool-purgatory.json"
+cat due.json >"$state"
+for _ in 1 2 3 4 5 6 7 8; do mise current & done
+wait
+EOF
+output="$(eval "$restricted bash parallel.sh" 2>&1)"
+echo "$output"
+assert "grep -c '$warning' <<<'$output'" "1"
+assert "ls $install"
+
+echo "=== what an interrupted cleanup removed already is finished ==="
+# 1.0.1 is due as well, but still installed.
+other="$MISE_DATA_DIR/installs/dummy/1.0.1"
+jq --arg path "$other" '.entries.other = (.entries[] | .install_path = $path)' later.json >both.json
+cat both.json >"$state"
+jq '.entries[].remove_after = 1' both.json >due.json
+mv "$install" removed
+ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/dummy/1.0"
+eval "$restricted bash parallel.sh"
+assert "jq -r '.entries[].install_path' '$state'" "$other"
+assert "jq '.entries[].remove_after' '$state'" "1"
+assert "ls $other"
+assert "readlink '$MISE_DATA_DIR/installs/dummy/1.0'" "./1.0.1"
+
+if [[ $(id -u) != 0 ]]; then
+  echo "=== one that fails does not hold up the others ==="
+  # The links in this directory cannot be listed. It is below a tool's directory, so
+  # that listing the installed tools still works. Its entry comes first.
+  broken="$MISE_DATA_DIR/installs/broken/links"
+  mkdir -p "$broken"
+  chmod 333 "$broken"
+  jq --arg broken "$broken/1.0.0" --arg gone "$install" \
+    '.entries = {"0": (.entries.other | .install_path = $broken), "1": (.entries.other | .install_path = $gone), other: .entries.other}' \
+    both.json >later.json
+  cat later.json >"$state"
+  jq '.entries[].remove_after = 1' later.json >due.json
+  ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/dummy/1.0"
+  eval "$restricted bash parallel.sh"
+  assert "jq -c '.entries | keys' '$state'" '["0","other"]'
+  assert "readlink '$MISE_DATA_DIR/installs/dummy/1.0'" "./1.0.1"
+  chmod 755 "$broken"
+fi
+
+# The first mise that sees every process removes the version.
+mise current >/dev/null
+assert_fail "ls $other"
+assert_fail "test -f '$state'"

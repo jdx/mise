@@ -20,6 +20,10 @@ const STATE_SCHEMA_VERSION: u8 = 1;
 /// every command while a tracked config keeps referencing the version.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long an invocation that cannot see all processes waits before it checks again
+/// whether to warn about that.
+const HIDDEN_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, Deserialize, Serialize)]
 struct PurgatoryState {
     schema_version: u8,
@@ -205,17 +209,25 @@ pub async fn auto_prune() -> Result<()> {
     // taking either lock. Saves are atomic renames, so an unlocked read sees
     // a complete state. A failed read falls through to the locked path.
     let now = now_epoch_seconds()?;
-    if load_state().is_ok_and(|state| !state.has_due(now)) {
+    let due = load_state().map(|state| state.has_due(now));
+    if matches!(due, Ok(false)) {
         return Ok(());
     }
+    let hidden = due.is_ok() && crate::toolset::hides_processes();
     // Config resolution below may execute trusted templates. If one of those
     // templates invokes mise, the child reaches auto-prune before the parent
     // has removed the due receipt. Serialize the whole cleanup separately
     // from the short state-file lock so nested and concurrent invocations can
     // skip it without blocking commands that legitimately update the state.
     let cleanup_lock_path = state_path().with_extension("auto-prune");
-    let Some(_cleanup_lock) = crate::lock_file::LockFile::new(&cleanup_lock_path).try_lock()?
-    else {
+    let cleanup_lock = crate::lock_file::LockFile::new(&cleanup_lock_path).try_lock();
+    let cleanup_lock = if hidden {
+        // A sandbox that cannot create the lock would fail on every command.
+        cleanup_lock.unwrap_or_default()
+    } else {
+        cleanup_lock?
+    };
+    let Some(_cleanup_lock) = cleanup_lock else {
         debug!("skipping deferred pruning because another invocation is handling it");
         return Ok(());
     };
@@ -231,6 +243,9 @@ pub async fn auto_prune() -> Result<()> {
     };
     if due.is_empty() {
         return Ok(());
+    }
+    if hidden {
+        return prune_with_hidden_processes(due, now).await;
     }
 
     // This cleanup builds the current directory's toolset from whatever
@@ -291,9 +306,6 @@ pub async fn auto_prune() -> Result<()> {
         .collect::<HashSet<_>>();
     // Uninstalling runs the user's hooks, which may use the network.
     drop(offline);
-
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
-    let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
 
     // Environments go before Pythons, so a failure partway leaves none of them
     // without its interpreter.
@@ -359,12 +371,8 @@ pub async fn auto_prune() -> Result<()> {
             prunable_by_path
                 .get(install_path)
                 .map(|(_, tv)| tv.ba().installs_path().to_path_buf())
-        } else if let Some(installs_dir) = install_path.parent().filter(|parent| {
-            installs_roots
-                .iter()
-                .any(|root| parent.starts_with(root) && parent != root)
-        }) {
-            Some(installs_dir.to_path_buf())
+        } else if let Some(installs_dir) = tool_installs_dir(install_path) {
+            Some(installs_dir)
         } else {
             warn!(
                 "ignoring tool purgatory entry outside the user and system installs directories: {}",
@@ -437,19 +445,16 @@ pub async fn auto_prune() -> Result<()> {
                     }
                 }
             }
-        } else if !install_path.exists() {
+        } else if is_gone(install_path) {
             // A missing version is already gone, but backend discovery may no
             // longer find its install directory. Retry that cleanup directly
             // from the receipt before allowing reconciliation to clear it.
-            install_state_changed = true;
-            // An identity-layout installation's tool directory is not known once
-            // its tool is no longer listed; its version links are found by the
-            // installation they name instead.
-            if layout_install && installs_dir.is_none() {
-                crate::install_layout::resolver::unlink_installation(install_path);
-            }
-            match remove_missing_links(&installs_dir) {
-                Ok(()) => entries_awaiting_reconciliation.push((key, entry)),
+            match remove_links_to_missing(install_path, installs_dir.as_deref()) {
+                Ok(true) => {
+                    install_state_changed = true;
+                    entries_awaiting_reconciliation.push((key, entry));
+                }
+                Ok(false) => debug!("leaving deferred {display} because it is being installed"),
                 Err(err) => {
                     warn!("failed to remove missing runtime symlinks for {display}: {err:#}");
                 }
@@ -478,28 +483,7 @@ pub async fn auto_prune() -> Result<()> {
             .iter()
             .map(|(_, entry)| entry.install_path.clone())
             .collect::<Vec<_>>();
-        let reconcile = async {
-            // Also for the reload, which would fetch remote includes a second time. The
-            // command goes on with this config, and its copies are from the first load.
-            let _offline = mise_util::network::suspend();
-            let config = Config::reset().await?;
-            // Resolved here and not through `get_toolset`, which would cache a
-            // toolset on the config that nothing recorded, and the rest of the
-            // command would reuse it instead of resolving (and recording) its own.
-            let mut ts =
-                crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
-            crate::config::with_quiet_tracked_config_errors(async {
-                ts.resolve_with_opts(&config, &offline_resolve_options())
-                    .await?;
-                // Removing a replaced version changes nothing a lockfile records.
-                crate::config::rebuild_links_and_shims(&config, &ts, &removed_paths, &removed_paths)
-                    .await
-            })
-            .await
-            .0
-        }
-        .await;
-        match reconcile {
+        match reconcile(&removed_paths).await {
             Ok(()) => {
                 entries_to_remove.extend(entries_awaiting_reconciliation);
             }
@@ -517,6 +501,149 @@ pub async fn auto_prune() -> Result<()> {
         finish_pass(entries_to_remove, entries_to_recheck)?;
     }
     Ok(())
+}
+
+/// The part of [`auto_prune`] for an invocation that cannot see every process, for
+/// example inside a sandbox. It cannot show that a version is unused, so it leaves the
+/// receipts of installed versions as they are, for the next one that can. What an
+/// interrupted pass removed already still gets its links and shims cleaned up.
+async fn prune_with_hidden_processes(due: Vec<(String, PurgatoryEntry)>, now: u64) -> Result<()> {
+    let (gone, installed): (Vec<_>, Vec<_>) = due
+        .into_iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .partition(|(_, entry)| is_gone(&entry.install_path));
+    // As for the full pass.
+    let _suspended = crate::install_layout::snapshots::suspend();
+    // The sandbox may not allow it, and then it would fail on every command.
+    if let Err(err) = finish_removals(gone).await {
+        debug!("failed to finish deferred pruning: {err:#}");
+    }
+    if installed.is_empty()
+        || !claim_hidden_check(&state_path().with_extension("hidden-check"), now)
+    {
+        return Ok(());
+    }
+    // Warn if hidden processes are what keeps one of them. One that a config still needs
+    // stays anyway.
+    let paths = installed
+        .into_iter()
+        .map(|(_, entry)| entry.install_path)
+        .collect::<HashSet<_>>();
+    let config = Config::get().await?;
+    let _offline = mise_util::network::suspend();
+    let (result, skipped) = crate::config::with_quiet_tracked_config_errors(
+        crate::toolset::warn_if_hidden_processes_keep(&config, &paths),
+    )
+    .await;
+    crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
+    result
+}
+
+/// Cleans up after versions that are gone already, and drops their receipts. What fails
+/// is only logged: a sandbox may not allow it, and then it would warn on every command.
+async fn finish_removals(gone: Vec<(String, PurgatoryEntry)>) -> Result<()> {
+    let mut finished = vec![];
+    for (key, entry) in gone {
+        let path = &entry.install_path;
+        let installs_dir = tool_installs_dir(path);
+        let known =
+            installs_dir.is_some() || crate::install_layout::resolver::is_primary_install(path);
+        if !known {
+            continue;
+        }
+        // One that fails stays due and must not keep the others from being finished.
+        match remove_links_to_missing(path, installs_dir.as_deref()) {
+            Ok(true) => finished.push((key, entry)),
+            Ok(false) => {}
+            Err(err) => debug!(
+                "failed to remove missing runtime symlinks for {}: {err:#}",
+                entry.display
+            ),
+        }
+    }
+    if finished.is_empty() {
+        return Ok(());
+    }
+    // Before the offline reload, so the command gets its remote includes refreshed.
+    Config::get().await?;
+    let paths = finished
+        .iter()
+        .map(|(_, entry)| entry.install_path.clone())
+        .collect::<Vec<_>>();
+    reconcile(&paths).await?;
+    finish_pass(finished, vec![])
+}
+
+/// Whether there is no installation at `path`. One that may not be looked at is not known
+/// to be gone.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// The directory of the tool that `<tool>/<version>` belongs to, in the user's or the
+/// system installs directory. `None` for a path elsewhere or in the identity layout.
+fn tool_installs_dir(install_path: &Path) -> Option<PathBuf> {
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        return None;
+    }
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
+    let parent = install_path.parent()?;
+    roots
+        .iter()
+        .any(|root| parent.starts_with(root) && parent != root)
+        .then(|| parent.to_path_buf())
+}
+
+/// Removes the links to an installation that is gone. Returns false and changes nothing
+/// if it is there again or being installed.
+fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> Result<bool> {
+    let Some(_lock) = crate::toolset::install_state::try_lock_install_path(install_path)? else {
+        return Ok(false);
+    };
+    if !is_gone(install_path) {
+        return Ok(false);
+    }
+    match installs_dir {
+        Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir)?,
+        // An identity-layout installation's tool directory is not known once its tool is
+        // no longer listed; its version links are found by the installation they name
+        // instead.
+        None => crate::install_layout::resolver::unlink_installation(install_path),
+    }
+    Ok(true)
+}
+
+/// Rebuilds the links and shims after `removed_paths` are gone.
+async fn reconcile(removed_paths: &[PathBuf]) -> Result<()> {
+    // Also for the reload, which would fetch remote includes a second time. The
+    // command goes on with this config, and its copies are from the first load.
+    let _offline = mise_util::network::suspend();
+    let config = Config::reset().await?;
+    // Resolved here and not through `get_toolset`, which would cache a
+    // toolset on the config that nothing recorded, and the rest of the
+    // command would reuse it instead of resolving (and recording) its own.
+    let mut ts = crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
+    crate::config::with_quiet_tracked_config_errors(async {
+        ts.resolve_with_opts(&config, &offline_resolve_options())
+            .await?;
+        // Removing a replaced version changes nothing a lockfile records.
+        crate::config::rebuild_links_and_shims(&config, &ts, removed_paths, removed_paths).await
+    })
+    .await
+    .0
+}
+
+/// Whether to check now, which loads every tracked config. `stamp` records when that
+/// was last the case. If it cannot be written, every command would check and warn
+/// again, so none does.
+fn claim_hidden_check(stamp: &Path, now: u64) -> bool {
+    let last = std::fs::read_to_string(stamp)
+        .ok()
+        .and_then(|last| last.trim().parse::<u64>().ok());
+    // A time in the future is from before the clock was set back.
+    let quiet = |last| last <= now && now - last < HIDDEN_CHECK_INTERVAL.as_secs();
+    !last.is_some_and(quiet) && crate::file::write_atomic(stamp, now.to_string()).is_ok()
 }
 
 /// Drops the receipts in `removed` and looks at the ones in `kept` again in a day.
@@ -550,6 +677,55 @@ mod tests {
                 remove_after,
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleans_up_after_a_missing_version_only_while_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = format!("purgatory-test-{}", std::process::id());
+        let installs_dir = dir.path().join(&tool);
+        let install_path = installs_dir.join("1.0.0");
+        let link = installs_dir.join("1.0");
+        std::fs::create_dir_all(installs_dir.join("2.0.0")).unwrap();
+        std::os::unix::fs::symlink("./1.0.0", &link).unwrap();
+        let clean_up = || remove_links_to_missing(&install_path, Some(&installs_dir)).unwrap();
+
+        // Another mise is installing it again.
+        let ba = BackendArg::from(tool.as_str());
+        let installing = crate::toolset::install_state::lock_tool_version(&ba, "1.0.0").unwrap();
+        assert!(!clean_up());
+        assert!(link.is_symlink());
+        drop(installing);
+
+        // It is there again.
+        std::fs::create_dir(&install_path).unwrap();
+        assert!(!clean_up());
+        assert!(link.exists() && install_path.exists());
+
+        std::fs::remove_dir(&install_path).unwrap();
+        assert!(clean_up());
+        assert!(!link.is_symlink());
+        assert!(installs_dir.join("2.0.0").exists());
+    }
+
+    #[test]
+    fn checks_for_a_warning_about_hidden_processes_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("stamp");
+        let day = HIDDEN_CHECK_INTERVAL.as_secs();
+        let now = 10 * day;
+        assert!(claim_hidden_check(&stamp, now));
+        assert!(!claim_hidden_check(&stamp, now));
+        assert!(!claim_hidden_check(&stamp, now + day - 1));
+        assert!(claim_hidden_check(&stamp, now + day));
+        // The clock was set back.
+        assert!(claim_hidden_check(&stamp, now));
+        std::fs::write(&stamp, "not a time").unwrap();
+        assert!(claim_hidden_check(&stamp, now));
+
+        let missing = dir.path().join("missing/stamp");
+        assert!(!claim_hidden_check(&missing, now));
     }
 
     #[test]

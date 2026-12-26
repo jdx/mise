@@ -43,6 +43,10 @@ pub(super) fn list() -> Listing {
     listing
 }
 
+pub(super) fn hides_processes() -> bool {
+    list().incomplete
+}
+
 fn pids() -> Vec<libc::pid_t> {
     // `proc_listallpids` takes a buffer size in bytes but returns a number of
     // pids. A null buffer asks for the number needed.
