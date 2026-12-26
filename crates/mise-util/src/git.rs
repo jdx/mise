@@ -1040,7 +1040,7 @@ fn gix_checkout_differs_from_fetch(
 /// `ensure_pinned_commit_checked_out`. Abbreviated SHAs are intentionally not
 /// matched — they are ambiguous with short branch names and need server-side
 /// resolution before they can be checked out.
-fn looks_like_sha(s: &str) -> bool {
+pub fn looks_like_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

@@ -17,7 +17,7 @@ use mise_util::lock_file::LockFile;
 
 use super::{Cask, cask_staging_dir, extract_archive_into, fetch_archive};
 
-/// A cask extracted ahead of its install. Dropping it removes the tree, since
+/// A cask staged for installation. Dropping it removes the tree, since
 /// nothing else would: the serial pass extracts elsewhere, so a retry after a
 /// failed install might never come back to this directory.
 pub(super) struct Stage {
@@ -28,6 +28,21 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    /// Reuse an interrupted Git install's directory, skipping slots that
+    /// another install still owns. The lock covers cleanup and consumption.
+    pub(super) fn git(cask: &Cask, kind: &str) -> Result<Self> {
+        let mut slot = 0;
+        loop {
+            let path = cask_staging_dir(cask, &format!("{kind}-{slot}"));
+            if let Some(lock) = LockFile::new(&path).try_lock()? {
+                file::remove_all(&path)?;
+                file::create_dir_all(&path)?;
+                return Ok(Self { path, _lock: lock });
+            }
+            slot += 1;
+        }
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

@@ -271,23 +271,15 @@ fn git_only_path(cask: &Cask) -> Option<&Path> {
 pub(super) fn fetch_git_clone_and_stage(
     cask: &Cask,
     pr: Option<&dyn SingleReport>,
-) -> Result<tempfile::TempDir> {
-    // A retry must never remove another install's checkout or overwrite
-    // its staged files. Keep the stage alive until installation finishes.
-    let cache = mise_util::dirs::CACHE.join("system-brew");
-    file::create_dir_all(&cache)?;
-    let workspace = tempfile::Builder::new()
-        .prefix("cask-git-clone-")
-        .tempdir_in(&cache)?;
+) -> Result<Stage> {
+    let stage = Stage::git(cask, "cask-git-stage")?;
+    let workspace = Stage::git(cask, "cask-git-clone")?;
     let clone_dir = workspace.path().join("checkout");
     clone_cask(cask, &clone_dir, pr)?;
     let source = match git_only_path(cask) {
         Some(path) => git_only_path_source(cask, &clone_dir, path)?,
         None => clone_dir,
     };
-    let stage = tempfile::Builder::new()
-        .prefix("cask-git-stage-")
-        .tempdir_in(cache)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         if entry.file_name() != ".git" {
@@ -309,8 +301,17 @@ pub(super) fn clone_cask(
     if let Some(pr) = pr {
         clone_opts = clone_opts.pr(pr);
     }
-    if let Some(path) = git_only_path(cask) {
+    let only_path = git_only_path(cask);
+    if let Some(path) = only_path {
         validate_git_only_path(cask, path)?;
+    }
+    if let Some(path) = only_path
+        && !cask
+            .url_specs
+            .branch
+            .as_deref()
+            .is_some_and(mise_util::git::looks_like_sha)
+    {
         // Older clients can reject --filter, and some servers accept the
         // initial clone but refuse the subsequent requests for missing blobs.
         match Git::new(clone_dir).clone(&cask.url, clone_opts.clone().only_path(path)) {
