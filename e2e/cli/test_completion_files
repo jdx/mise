@@ -66,3 +66,19 @@ chmod -x 3/release/hyperfine
 assert 'mise -C project-3 completion bash --tool hyperfine 2>/dev/null; echo $?' "1"
 chmod +x 3/release/hyperfine
 assert 'mise -C project-3 completion bash --tool hyperfine' 'complete -W restored hyperfine'
+
+# The file limit matches generated scripts. Do not print a truncated script.
+dd if=/dev/zero bs=1048576 count=4 >>1/release/custom.bash 2>/dev/null
+assert_fail 'mise -C project-1 completion bash --tool hyperfine' 'exceeds 4194304 bytes'
+
+# An opt-out for a tool name must survive alias resolution.
+mkdir alias
+cat >alias/mise.toml <<'EOF_CONFIG'
+[tools]
+node = "path:../1"
+
+[completions]
+node = false
+hyperfine = { file = "autocomplete/hyperfine.bash", shells = ["bash"] }
+EOF_CONFIG
+assert_fail 'mise -C alias completion bash --tool node' 'turns off completions for node'

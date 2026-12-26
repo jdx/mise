@@ -30,7 +30,7 @@ powershell = "_probe.ps1"
         $bin = Join-Path $TestDrive 'generator'
         New-Item -ItemType Directory -Path $bin -Force | Out-Null
         Set-Content (Join-Path $bin 'node.ps1') 'throw "should not run"'
-        Set-Content (Join-Path $bin 'other.cmd') '@echo generated'
+        Set-Content (Join-Path $bin 'other.cmd') '@echo generated-%1'
         @'
 [settings]
 experimental = true
@@ -39,12 +39,19 @@ experimental = true
 node = "path:./generator"
 
 [completions]
-other = "other"
+other = "other fallback"
 '@ | Set-Content (Join-Path $TestDrive 'mise.toml')
         Push-Location $TestDrive
         try {
             mise trust | Out-Null
-            mise completion powershell --tool node | Should -Be 'generated'
+            mise completion powershell --tool node | Should -Be 'generated-fallback'
+            $LASTEXITCODE | Should -Be 0
+
+            # Explicit declarations take priority, even when only their
+            # generator can be launched directly.
+            Add-Content mise.toml 'node = "other exact"'
+            mise trust | Out-Null
+            mise completion powershell --tool node | Should -Be 'generated-exact'
             $LASTEXITCODE | Should -Be 0
         } finally {
             Pop-Location

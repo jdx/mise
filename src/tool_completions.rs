@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +76,16 @@ fn registry_defaults(tv: &ToolVersion) -> &'static [RegistryCompletion] {
         .unwrap_or_default()
 }
 
+/// An exact declaration, including an opt-out or a shell restriction,
+/// prevents a tool alias from selecting an unrelated command.
+pub(crate) fn has_declaration(config: &Config, tv: &ToolVersion, name: &str) -> bool {
+    declared(config).contains_key(name)
+        || tv
+            .ba()
+            .registry_tool()
+            .is_some_and(|tool| tool.completions.iter().any(|entry| entry.command == name))
+}
+
 /// Fails where the registry says how to complete `command`, or the tool that `command`
 /// names, and only `experimental` being off keeps mise from using it. Asked once nothing
 /// else has a script to give, so that the message says what to change.
@@ -84,6 +95,7 @@ pub(crate) async fn ensure_registry_not_gated(
     tv: &ToolVersion,
     command: &str,
     shell: &str,
+    alias: bool,
 ) -> Result<()> {
     if Settings::get().experimental_enabled(&mise_config::experimental::COMPLETIONS) {
         return Ok(());
@@ -97,15 +109,10 @@ pub(crate) async fn ensure_registry_not_gated(
         .iter()
         .find(|completion| completion.command == command && completion.covers(shell));
     // `command` may name the tool rather than one of its executables
-    if found.is_none()
-        && backend
-            .which_spawnable(config, tv, command)
-            .await?
-            .is_none()
-    {
+    if found.is_none() && alias {
         for completion in listed.iter().filter(|completion| completion.covers(shell)) {
             if backend
-                .which_spawnable(config, tv, completion.command)
+                .which(config, tv, completion.command)
                 .await?
                 .is_some()
             {
@@ -325,8 +332,8 @@ async fn read_script(
             ))
         }
     };
-    let root = tv.install_path().canonicalize().map_err(read_error)?;
-    let executable = executable.canonicalize().map_err(read_error)?;
+    let root = tv.install_path().canonicalize()?;
+    let executable = executable.canonicalize()?;
     let relative = Path::new(&name);
     if !executable.starts_with(&root)
         || relative.has_root()
@@ -343,10 +350,20 @@ async fn read_script(
         .join(relative)
         .canonicalize()
         .map_err(read_error)?;
-    if !path.starts_with(root) || !path.metadata().map_err(read_error)?.is_file() {
+    if !path.starts_with(root) || !path.metadata()?.is_file() {
         return Err(missing().into());
     }
-    let script = std::fs::read_to_string(path).map_err(read_error)?;
+    // The file may grow after the metadata check. Never hand a truncated
+    // script to the shell, even if its prefix looks like a valid completion.
+    let limit = crate::packslip::MAX_RESOURCE_BYTES;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(NoScript(format!("completion for {command} exceeds {limit} bytes")).into());
+    }
+    let script = String::from_utf8(bytes)?;
     if script.trim().is_empty() {
         return Err(missing().into());
     }
@@ -495,18 +512,17 @@ pub(crate) async fn command_of(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
     tv: &ToolVersion,
-    named: &str,
     shell: &str,
 ) -> Result<Option<String>> {
     let declared = declared(config);
     // A command the config turns off has no completion to ask for, and none from the
     // registry either.
-    let mut names: Vec<_> = declared
+    let mut names: Vec<String> = declared
         .iter()
         .filter(|(_, declared)| {
             declared.decl.covers(shell) && !matches!(declared.decl, CompletionDecl::Off(_))
         })
-        .map(|(command, entry)| (command.as_str(), entry.decl.file(shell).is_some()))
+        .map(|(command, _)| command.clone())
         .collect();
     for completion in registry_defaults(tv) {
         if completion.covers(shell)
@@ -514,26 +530,13 @@ pub(crate) async fn command_of(
                 .get(completion.command)
                 .is_some_and(|declared| declared.decl.covers(shell))
         {
-            names.push((
-                completion.command,
-                matches!(completion.source, CompletionSource::File(_)),
-            ));
+            names.push(completion.command.to_string());
         }
     }
     let mut commands = vec![];
-    for (name, file) in names {
-        // A file can sit beside an interpreter script on Windows. Keep the
-        // existing spawnable lookup for tool-name aliases of generators.
-        let path = if file {
-            backend.which(config, tv, name).await?
-        } else {
-            backend.which_spawnable(config, tv, name).await?
-        };
-        if path.is_some() {
-            if file && name == named {
-                return Ok(Some(name.to_owned()));
-            }
-            commands.push(name.to_owned());
+    for name in names {
+        if backend.which(config, tv, &name).await?.is_some() {
+            commands.push(name);
         }
     }
     if commands.len() > 1 {
