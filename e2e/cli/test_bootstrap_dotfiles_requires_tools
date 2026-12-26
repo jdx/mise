@@ -246,6 +246,24 @@ assert_succeed "mise bootstrap --only dotfiles,tools --yes"
 assert "cat ~/flipped" "x"
 rm ~/.config/mise/conf.d/flipped.toml
 
+# the edits of a group wait with what the group depends on
+mkdir -p grouped
+cat >mise.toml <<TOML
+[dotfiles]
+"~/.key" = { content = "key", requires_tools = true }
+
+[dotfile_groups.grouped]
+root = "$PWD/grouped"
+mode = "copy"
+depends = ["~/.key"]
+
+[dotfile_groups.grouped.entries]
+"~/.reads-key/block" = { block = '{{ read_file(path="~/.key") }}', template = "tera" }
+TOML
+sed -i "s|path=\"~|path=\"$HOME|" mise.toml
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert_contains "cat ~/.reads-key" "key"
+
 # a dry run cannot run the command a var needs once configuration changes, so it
 # skips an entry whose path reads that var and previews the others
 mkdir -p dyn && cd dyn

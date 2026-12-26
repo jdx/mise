@@ -225,6 +225,9 @@ pub struct EditRequest {
     pub group: Option<String>,
     /// `mise bootstrap` applies the edit after it installs `[tools]`
     pub requires_tools: bool,
+    /// what the edit's group depends on. Edits come after all whole files, so
+    /// it matters only when one of those waits for `[tools]`
+    pub depends: Vec<String>,
 }
 
 impl EditRequest {
@@ -287,6 +290,7 @@ pub fn edits_from_config(config: &Config) -> Result<Vec<EditRequest>> {
                 if edit_requests_match(config, existing, &request) {
                     // either declaration can say that the edit needs the tools
                     existing.requires_tools |= request.requires_tools;
+                    existing.depends.extend(request.depends);
                     continue;
                 }
                 bail!(
@@ -598,6 +602,7 @@ fn resolve_entry(
             origin,
             group: None,
             requires_tools: entry.requires_tools,
+            depends: vec![],
         });
     }
     if entry.format.is_some() {
@@ -692,6 +697,7 @@ fn resolve_entry(
         origin,
         group: None,
         requires_tools: entry.requires_tools,
+        depends: vec![],
     })
 }
 
@@ -3001,6 +3007,7 @@ mod tests {
             },
             group: None,
             requires_tools: false,
+            depends: vec![],
         };
 
         // a writable file is recorded and edited
@@ -3055,6 +3062,7 @@ mod tests {
             },
             group: None,
             requires_tools: false,
+            depends: vec![],
         };
         let mut written = vec![];
         let err = apply_one(&req, Some("[app]\nk = 1\n"), None, None, &mut written).unwrap_err();

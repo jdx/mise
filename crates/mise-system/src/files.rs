@@ -6484,7 +6484,8 @@ pub struct SplitByTools {
 /// Splits what `mise bootstrap` applies before it installs `[tools]` from what
 /// waits for them: the entries with `requires_tools`, what depends on one of
 /// those, the permissions of what only they create, the edits of a file that
-/// such an entry writes, and all edits of a file that has one that waits.
+/// such an entry writes or of a group that depends on one, and all edits of a
+/// file that has one that waits.
 pub fn split_by_tools(
     files: Vec<FileRequest>,
     edits: Vec<crate::edits::EditRequest>,
@@ -6548,6 +6549,11 @@ pub fn split_by_tools(
         .iter()
         .map(|edit| {
             edit.requires_tools
+                || edit
+                    .depends
+                    .iter()
+                    .flat_map(|dep| dependency_matches(dep, &files))
+                    .any(|i| waits[i])
                 || writers
                     .as_ref()
                     .is_some_and(|writers| writers.any_writes(|i| waits[i], &edit.path))
@@ -11252,6 +11258,7 @@ variants = [{{ {field} = "linux" }}]"#
             origin: absent_req(Path::new("/h")).origin,
             group: None,
             requires_tools: false,
+            depends: vec![],
         };
         let late = || {
             let tree = FileRequest {
@@ -11329,6 +11336,7 @@ variants = [{{ {field} = "linux" }}]"#
                 origin: absent_req(Path::new("/h")).origin,
                 group: None,
                 requires_tools: false,
+                depends: vec![],
             };
             let late = FileRequest {
                 requires_tools: true,
@@ -11421,6 +11429,7 @@ variants = [{{ {field} = "linux" }}]"#
             origin: absent_req(Path::new("/h")).origin,
             group: None,
             requires_tools,
+            depends: vec![],
         };
         let split = split_by_tools(
             vec![],
@@ -11763,6 +11772,7 @@ source = "oldrc""#,
             origin: origin.clone(),
             group: None,
             requires_tools: false,
+            depends: vec![],
         };
         let err =
             validate_absent_edit_targets(&[absent_req(&target)], &[edit(&target)]).unwrap_err();

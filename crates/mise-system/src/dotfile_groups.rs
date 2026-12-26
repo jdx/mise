@@ -585,6 +585,7 @@ fn expand_group(
             .into_iter()
             .map(|edit| EditRequest {
                 requires_tools: edit.request.requires_tools || group.requires_tools,
+                depends: group.depends.clone(),
                 ..edit.request
             })
             .collect(),
