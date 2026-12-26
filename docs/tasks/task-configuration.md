@@ -692,7 +692,7 @@ output of every attempt.
 
 Type: `string | string[]`. Default: `[]`.
 
-The files [`mise run --shard K/N`](/tasks/running-tasks.html#sharding) splits
+The files [`mise run --shard K/N`](/tasks/ci.html#sharding) splits
 between N CI jobs. The patterns are matched like [`sources`](/tasks/incremental-builds.html#sources),
 relative to the task's directory, and a pattern that starts with `!` excludes
 files. Each shard's task receives its files in `MISE_SHARD_FILES`, one per
@@ -706,7 +706,7 @@ run = "vitest run $MISE_SHARD_FILES"
 
 Without `--shard` the task runs as usual and `MISE_SHARD_FILES` is not set.
 An unquoted `$MISE_SHARD_FILES` splits on spaces too; see
-[splitting a task across CI jobs](/tasks/running-tasks.html#sharding) for paths
+[splitting a task across CI jobs](/tasks/ci.html#sharding) for paths
 that can hold one.
 
 ### Limit concurrent tasks

@@ -46,7 +46,7 @@ import ProjectSwitchDiagram from "./.vitepress/theme/ProjectSwitchDiagram.vue";
     <div>
       <p class="landing-kicker">From laptop to CI</p>
       <h2>Share your setup</h2>
-      <p>Commit <code>mise.toml</code> so teammates can install the tools and run the tests in a fresh checkout. Add a <a href="/dev-tools/mise-lock.html">lockfile</a> to pin exact versions and <a href="/security.html#download-verification">verify downloads</a> across platforms.</p>
+      <p>Commit <code>mise.toml</code> so teammates can install the tools and run the tests in a fresh checkout. Add a <a href="/dev-tools/mise-lock.html">lockfile</a> to pin exact versions and <a href="/security/verification.html#download-verification">verify downloads</a> across platforms.</p>
       <a class="landing-link" href="/learn/run.html">Build your first project →</a>
     </div>
     <nav class="landing-paths" aria-label="More guides">

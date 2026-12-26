@@ -31,6 +31,9 @@ daemon looks like this in the primary checkout and in a linked worktree:
 | URL            | `https://api.shop.localhost`  | `https://api.shop-pr-42.shop.localhost` |
 | State and data | Its own directory             | Its own directory                       |
 
+[Run a web app and API together](/tasks/web-api.html#ports) to see how two
+servers in one project use separate port ranges.
+
 ## Namespaces
 
 A daemon's full ID is `<namespace>/<name>`. Unless the project sets a namespace

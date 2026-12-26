@@ -19,7 +19,7 @@ mise skills ls --json
 
 The list also has `mise`, [mise's own skill](/agents.html#mise-skill), which is
 built into the binary and belongs to no tool. mise's releases
-[declare that skill too](/agents.html#mise-skill-packslip), so where mise is
+[declare that skill too](/agents/skill.html#mise-skill-packslip), so where mise is
 installed as a tool, the release's copy is listed in its place.
 
 Link active skills where your agent reads them:
@@ -912,7 +912,7 @@ How upgrades behave:
 
 #### Release age and security
 
-[`minimum_release_age`](/security.html#minimum-release-age) (24 hours by
+[`minimum_release_age`](/security/release-age.html#minimum-release-age) (24 hours by
 default) holds back new releases for `version` by publish date, and new commits
 of a branch or the default branch by committer date:
 

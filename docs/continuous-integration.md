@@ -24,7 +24,8 @@ For backends that record download URLs, the entry also needs a URL for the
 current platform; see
 [strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode). Pin the mise
 version separately if the pipeline also needs to control updates to mise
-itself.
+itself. If only one runner fails, [check its working directory and
+platform](/dev-tools/lock-ci.html) before changing the lockfile.
 
 ## GitHub Actions {#github-actions}
 

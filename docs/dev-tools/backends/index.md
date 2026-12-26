@@ -4,11 +4,16 @@ description: "Choose a tool's backend, write backend identifiers, and control wh
 
 # Backends
 
-A backend is the source mise installs a tool from. It lists the tool's
-versions, downloads or builds the version you ask for, and tells mise where the
-executables are. A registry short name such as `ripgrep` picks a backend for
-you; write an identifier such as `github:BurntSushi/ripgrep` to pick one
-yourself.
+Start with a [registry](/registry.html) name if one exists. For example,
+`mise use ripgrep@15` records the request and lets the registry pick the
+backend and options. Check the result with `mise exec -- rg --version`.
+
+The backend lists versions, downloads or builds the release and locates
+its executables. Name one explicitly when a tool
+[has no registry entry](/errors.html#not-in-registry), you need a particular
+source, or you want to [select a release asset](/dev-tools/backends/github.html#asset-autodetection).
+For example, to require GitHub releases, use the following form in place
+of the short name.
 
 ## Backend identifiers {#identifiers}
 

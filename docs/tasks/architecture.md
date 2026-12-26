@@ -4,51 +4,11 @@ description: "Order tasks with depends, wait_for, depends_post and run steps, an
 
 # Dependencies and execution order
 
-When you run a task, mise builds a graph of that task and everything it depends
-on, then starts each task as soon as its prerequisites succeed, up to the job
-limit. Use this page to choose a dependency type and to debug ordering problems.
-
-## How mise schedules a run
-
-When you run `mise run deploy`, mise loads tasks from every active config, finds
-`deploy` by name or alias (or expands a [wildcard pattern](/tasks/running-tasks.html#wildcards)),
-adds its dependencies to a graph, rejects cycles, and then starts each task once
-its prerequisites have succeeded. In this graph, arrows point from prerequisite
-to dependent:
-
-```mermaid
-graph TD
-    A[lint] --> D[test]
-    B[format] --> D[test]
-    C[build] --> D[test]
-    D[test] --> E[package]
-    F[docs] --> E[package]
-    E[package] --> G[deploy]
-```
-
-`lint`, `format`, `build`, and `docs` start together. `test` starts when `lint`,
-`format`, and `build` have succeeded, and `package` starts when `test` and
-`docs` have. The scheduling rules are:
-
-- A task starts only after all of its prerequisites succeed.
-- Tasks with no path between them run in parallel, up to `--jobs` (the
-  [`jobs`](/configuration/settings.html#jobs) setting).
-- A task that several others depend on runs once, as long as they request it
-  with the same arguments and `env`. `build` and `build --release` are separate
-  runs.
-- A graph with a cycle is rejected before any task runs.
-- A failed task stops the run, so its dependents do not start, unless you pass
-  `--continue-on-error`. See
-  [When a task fails](/tasks/running-tasks.html#when-a-task-fails).
-
-mise matches task names exactly, by alias, by wildcard pattern, or without an
-extension, so `mise run build` finds the file task `build.sh`. It does not match
-partial names: `mise run bui` fails with `no task bui found` even when `build`
-exists.
-
-[Task discovery and precedence](/tasks/task-discovery.html) explains where mise
-finds tasks and [which definition wins](/tasks/task-discovery.html#which-definition-wins)
-when two configs define the same name.
+Should `mise run test` also start `build`? Use `depends = ["build"]`
+if tests need a successful build. Use `wait_for = ["build"]` if tests
+can run alone but must wait when both tasks are scheduled. Run
+`mise tasks deps test` to see which prerequisites `test` brings into
+the run.
 
 ## Choose a dependency type
 
@@ -64,6 +24,8 @@ patterns, and each entry can pass arguments and environment variables to the
 task it names. See
 [`depends`](/tasks/dependency-order.html#depends) in the task configuration
 reference for the full syntax.
+
+See [how a web app and API share one build](/tasks/web-api.html) for a working example.
 
 ### `depends`
 
@@ -145,6 +107,48 @@ Run steps belong to this task, not to the graph, so
 in each step still run with their own `depends`. A step can pass arguments and
 environment variables, such as `{ task = "build", args = ["--release"] }`; see
 [`run`](/tasks/task-configuration.html#run).
+
+## How mise schedules a run
+
+When you run `mise run deploy`, mise loads tasks from every active config, finds
+`deploy` by name or alias (or expands a [wildcard pattern](/tasks/running-tasks.html#wildcards)),
+adds its dependencies to a graph, rejects cycles, and then starts each task once
+its prerequisites have succeeded. In this graph, arrows point from prerequisite
+to dependent:
+
+```mermaid
+graph TD
+    A[lint] --> D[test]
+    B[format] --> D[test]
+    C[build] --> D[test]
+    D[test] --> E[package]
+    F[docs] --> E[package]
+    E[package] --> G[deploy]
+```
+
+`lint`, `format`, `build`, and `docs` start together. `test` starts when `lint`,
+`format`, and `build` have succeeded, and `package` starts when `test` and
+`docs` have. The scheduling rules are:
+
+- A task starts only after all of its prerequisites succeed.
+- Tasks with no path between them run in parallel, up to `--jobs` (the
+  [`jobs`](/configuration/settings.html#jobs) setting).
+- A task that several others depend on runs once, as long as they request it
+  with the same arguments and `env`. `build` and `build --release` are separate
+  runs.
+- A graph with a cycle is rejected before any task runs.
+- A failed task stops the run, so its dependents do not start, unless you pass
+  `--continue-on-error`. See
+  [When a task fails](/tasks/running-tasks.html#when-a-task-fails).
+
+mise matches task names exactly, by alias, by wildcard pattern, or without an
+extension, so `mise run build` finds the file task `build.sh`. It does not match
+partial names: `mise run bui` fails with `no task bui found` even when `build`
+exists.
+
+[Task discovery and precedence](/tasks/task-discovery.html) explains where mise
+finds tasks and [which definition wins](/tasks/task-discovery.html#which-definition-wins)
+when two configs define the same name.
 
 ## Run a task from a script
 

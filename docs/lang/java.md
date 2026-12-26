@@ -9,6 +9,10 @@ project selects.
 
 ## Quick start
 
+Already have Java in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current java`. Save `mise use`
+for adding or changing the request.
+
 Select a JDK vendor and release for the current project:
 
 ```sh
@@ -34,14 +38,17 @@ run = "./gradlew test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which java` from the project root.
 
 Compare the JVM in `mise exec -- ./gradlew --version` with your IDE’s Gradle JVM. A Gradle toolchain can select a different compiler.
 
 ## Choosing a vendor and version {#choosing-a-version}
 
-| Request                  | Selects                                                                                   |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request                  | Fresh lookup                                                                              |
 | ------------------------ | ----------------------------------------------------------------------------------------- |
 | `java@temurin-25`        | The newest Temurin 25 build                                                               |
 | `java@temurin`           | The newest Temurin build of any major                                                     |
@@ -81,7 +88,8 @@ mise ls-remote java temurin-25
 
 ## Version files
 
-mise can read `.java-version` and `.sdkmanrc`. Enable them for Java:
+To read `.java-version` and `.sdkmanrc`,
+enable version files for Java:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools java

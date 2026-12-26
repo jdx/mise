@@ -6,8 +6,8 @@ outline: [2, 3]
 
 # FAQ
 
-If a command fails, see [Troubleshooting](/troubleshooting.html), or look up
-the message in [Error messages](/errors.html).
+Compare commands and settings here. If something went wrong,
+[follow a symptom](/diagnose.html) or [look up the exact message](/errors.html).
 
 ## Daily commands
 
@@ -50,25 +50,17 @@ lists the config files mise loads in the current directory.
 
 ### Does `node@20` use the newest Node 20 release? {#does-node20-mean-the-newest-available-version-of-node}
 
-Not automatically. When a project asks for `node = "20"`, mise uses the newest
-Node 20 release you already have installed. It picks from the available
-releases only when no 20.x is installed, or when you run
-`mise install node@20` or `mise upgrade node`:
-
-```sh
-mise latest --installed node@20  # the installed 20.x that mise uses
-mise latest node@20              # the newest 20.x available
-mise upgrade node                # install that release and use it
-```
-
-With a [lockfile](/dev-tools/mise-lock.html), mise uses the version recorded
-there. See [How a request resolves](/dev-tools/versions.html#how-requests-resolve).
+An installed Node 20 can satisfy `node = "20"` even after a newer release
+appears. A matching lockfile entry takes precedence. Compare
+`mise ls --current node` with `mise latest node@20` to see the selected
+version and the newest available match. See
+[how requests resolve](/dev-tools/versions.html#how-requests-resolve)
+before [upgrading](/dev-tools/#upgrade-tools).
 
 ### Does `latest` mean the newest release? {#does-latest-mean-the-newest-remote-version}
 
-Not in a config file. `node = "latest"` uses the newest version you have
-installed, so a new upstream release does not change your environment until you
-run `mise upgrade node`. On the command line, `mise install node@latest`,
+In config, `node = "latest"` can reuse a locked or installed version.
+Run `mise upgrade node` to update it. On the command line, `mise install node@latest`,
 `mise exec node@latest -- node -v`, and `mise latest node` ask the backend for
 its newest release.
 

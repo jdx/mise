@@ -179,7 +179,7 @@ entries; elsewhere it sees the environment mise started with, without the
 changes mise itself made to it. The tools and shims that `mise activate` or
 `mise exec` put on `PATH` are therefore not there: call a tool from `[tools]` as
 `mise exec -- <command>`. Templates in
-[`[dotfiles]`](/dotfiles/managed.html#templates) are the exception and find
+[`[dotfiles]`](/dotfiles/content.html#templates) are the exception and find
 installed tools on `PATH`.
 
 ```toml
@@ -488,7 +488,7 @@ defaults to `us-east-1`. String arguments use quotes; pass an expression in
 braces, such as `region={vars.region}`.
 
 Define a component in the same template string that calls it. Only
-[dotfile templates](/dotfiles/managed.html#template-includes) can share
+[dotfile templates](/dotfiles/content.html#template-includes) can share
 components, by including the file that defines them. A component defined in
 `[vars]` is rendered when the config loads, not when the task runs (see
 [when vars are resolved](/configuration/vars.html#when-vars-are-resolved)). To

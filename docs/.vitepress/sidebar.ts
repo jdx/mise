@@ -50,7 +50,16 @@ export const sidebar: SidebarItem[] = [
       { text: "Editors and IDEs", link: "/ide-integration" },
       { text: "Continuous integration", link: "/continuous-integration" },
       { text: "Docker", link: "/mise-cookbook/docker" },
-      { text: "Coding agents", link: "/agents" },
+      {
+        text: "Coding agents",
+        link: "/agents",
+        collapsed: true,
+        items: [
+          { text: "Agent shell setup", link: "/agents/shells" },
+          { text: "The bundled mise skill", link: "/agents/skill" },
+          { text: "Sandbox setup and worktrees", link: "/agents/sandbox" },
+        ],
+      },
       { text: "AI assistants (MCP)", link: "/mcp" },
     ],
   },
@@ -130,6 +139,21 @@ export const sidebar: SidebarItem[] = [
       {
         text: "Update pull requests (experimental)",
         link: "/dev-tools/upgrade-prs",
+        collapsed: true,
+        items: [
+          {
+            text: "Update groups and release age",
+            link: "/dev-tools/update-groups",
+          },
+          {
+            text: "Automate review and fixes",
+            link: "/dev-tools/update-automation",
+          },
+          {
+            text: "Migrate from Renovate or Dependabot",
+            link: "/dev-tools/update-migration",
+          },
+        ],
       },
       { text: "Git provider tokens", link: "/dev-tools/github-tokens" },
       { text: "System installs", link: "/dev-tools/system-installs" },
@@ -169,15 +193,24 @@ export const sidebar: SidebarItem[] = [
     collapsed: true,
     items: [
       { text: "Overview", link: "/tasks/" },
-      { text: "Order tasks", link: "/tasks/dependency-order" },
+      { text: "Task dependency fields", link: "/tasks/dependency-order" },
       { text: "Skip unchanged work", link: "/tasks/incremental-builds" },
       { text: "Limit concurrent tasks", link: "/tasks/resource-locks" },
       { text: "TOML tasks", link: "/tasks/toml-tasks" },
       { text: "File tasks", link: "/tasks/file-tasks" },
       { text: "Task arguments", link: "/tasks/task-arguments" },
-      { text: "Running tasks", link: "/tasks/running-tasks" },
+      {
+        text: "Running tasks",
+        link: "/tasks/running-tasks",
+        collapsed: true,
+        items: [
+          { text: "Select and split CI work", link: "/tasks/ci" },
+          { text: "Test another Git revision", link: "/tasks/revisions" },
+        ],
+      },
       { text: "Task discovery and precedence", link: "/tasks/task-discovery" },
       { text: "Dependencies and execution order", link: "/tasks/architecture" },
+      { text: "Web app and API", link: "/tasks/web-api" },
       { text: "Task templates", link: "/tasks/templates" },
       { text: "Built-in shell (experimental)", link: "/tasks/builtin-shell" },
       { text: "Matrix runs (experimental)", link: "/tasks/matrix" },
@@ -337,7 +370,16 @@ export const sidebar: SidebarItem[] = [
     collapsed: true,
     items: [
       { text: "Overview", link: "/dotfiles" },
-      { text: "Managed files", link: "/dotfiles/managed" },
+      {
+        text: "Managed files",
+        link: "/dotfiles/managed",
+        collapsed: true,
+        items: [
+          { text: "Templates and file contents", link: "/dotfiles/content" },
+          { text: "Directories and target paths", link: "/dotfiles/targets" },
+          { text: "Permissions and removal", link: "/dotfiles/lifecycle" },
+        ],
+      },
       { text: "Groups", link: "/dotfiles/groups" },
       { text: "Edit part of a file", link: "/dotfiles/edits" },
       {
@@ -410,7 +452,16 @@ export const sidebar: SidebarItem[] = [
     text: "Security",
     collapsed: true,
     items: [
-      { text: "Security overview", link: "/security" },
+      {
+        text: "Security overview",
+        link: "/security",
+        collapsed: true,
+        items: [
+          { text: "Verify downloads", link: "/security/verification" },
+          { text: "Inventory project tools", link: "/security/inventory" },
+          { text: "Delay new releases", link: "/security/release-age" },
+        ],
+      },
       { text: "Paranoid mode", link: "/paranoid" },
       { text: "Sandboxing", link: "/sandboxing" },
     ],

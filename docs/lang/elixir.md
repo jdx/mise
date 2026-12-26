@@ -9,6 +9,10 @@ so install [Erlang](/lang/erlang.html) as well.
 
 ## Quick start
 
+Already have Elixir in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current elixir`. Save `mise use`
+for adding or changing the request.
+
 Declare Erlang and an Elixir build compiled for the same OTP major:
 
 ```sh
@@ -39,17 +43,20 @@ run = "mix test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which elixir` from the project root.
 
 Compare the OTP release in `mise exec -- elixir --version` with the OTP suffix of your Elixir build.
 
 ## Choosing a version
 
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
 Hex publishes each Elixir release compiled for several Erlang/OTP majors, as
 `X.Y.Z-otp-NN`. Pick the build whose suffix matches your Erlang major:
 
-| Request                | Selects                                                     |
+| Request                | Fresh lookup                                                |
 | ---------------------- | ----------------------------------------------------------- |
 | `elixir@1.20.4-otp-28` | Elixir 1.20.4 compiled for OTP 28                           |
 | `elixir@1.20.4`        | The Elixir 1.20.4 build without an OTP suffix               |
@@ -63,7 +70,8 @@ the builds with `mise ls-remote elixir 1.20`.
 
 ## Version files
 
-mise can read `.exenv-version`. Enable it for Elixir:
+To read `.exenv-version`,
+enable version files for Elixir:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools elixir

@@ -18,6 +18,9 @@ inputs, for example after you switch back to a branch you already built.
 To share artifact cache results between CI and developer machines, see
 [Remote task cache](/tasks/remote-cache.html).
 
+Try [a shared build](/tasks/web-api.html) to see how changing one source
+reruns a build that two other tasks depend on.
+
 ## Skip up-to-date tasks
 
 Give a task `sources` and `outputs`:

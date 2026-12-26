@@ -4,6 +4,9 @@ description: "Go from a fresh checkout to the first successful task without rewr
 
 # Join a project that uses mise
 
+Use the versions the team chose. Save `mise use` for when you intend to
+[change those choices](/walkthrough.html).
+
 [Install mise](/installing-mise.html) and open the repository root.
 Before running project commands, check which configurations mise finds
 here and in parent directories.
@@ -35,9 +38,11 @@ mise ls --current
 ```
 
 If the project commits a lockfile and requires exact versions, use
-`mise install --locked` in place of the install step. Check the source column
+`mise install --locked` in place of the install step. If it fails, [check the locked
+platform and request](/dev-tools/lock-ci.html). Check the source column
 for the project's config. A parent or local file may also supply tools.
-`mise use` edits configuration, so save it for when you intend to change the project.
+If a tool is missing, check the source path and [diagnose the request](/diagnose.html)
+before installing a different version.
 
 ## Find the first command
 

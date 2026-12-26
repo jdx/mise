@@ -5,155 +5,25 @@ socialDescription: "Give coding agents a project's mise tools without wrapping e
 
 # Coding agents
 
-A coding agent such as Claude Code or Codex runs each command in a
-non-interactive shell. `mise activate` in your `.zshrc` or `.bashrc` never runs
-there, so the agent does not get the project's tools or `[env]` unless it wraps
-the command in [`mise x --`](/cli/exec.html) or the shell finds
-[shims](/dev-tools/shims.html) on `PATH`.
-
-Both work, but they have costs. Wrapping every command is noisy and agents
-forget to do it. Shims resolve a tool from the directory the command runs in, so
-a tool that the current directory's config does not select fails with
-`No version is set for shim`.
-
-mise has no separate activation for agents. The pieces it already has are
-enough: `mise hook-env` is what `mise activate` runs before each prompt, and it
-works without a prompt. Running it before each command gives the agent the same
-`PATH` and variables that an activated interactive shell has.
-
-## Claude Code {#claude-code}
-
-### Install the plugin {#claude-code-plugin}
-
-The `mise` plugin sets up Claude Code for every project on the machine. In a
-Claude Code session, add mise's marketplace and install the plugin from it:
-
-```text
-/plugin marketplace add https://mise.jdx.dev/claude-code/marketplace.json
-/plugin install mise@mise
-```
-
-In a terminal, run `claude plugin` with the same arguments. Start a new session
-afterwards, because the hook runs when a session starts.
-
-The plugin has two parts, and both use the mise you have installed:
-
-- The hook from [the next section](#claude-code-hook), for bash and zsh. It does
-  nothing when `mise` is not on the `PATH` of Claude's shell. In that case add
-  mise's directory to `PATH`, or set up the hook by hand with an absolute path.
-- A short skill that sends Claude to [the skill inside mise](#mise-skill), so
-  the instructions match your version. If your global config puts another skill
-  named `mise` in its place, Claude reads that one. You do not need
-  `mise skills sync` for Claude Code as well.
-
-The plugin does not install mise or a project's tools, and does not trust
-config. Remove the hook from your `settings.json` if you added it by hand. On
-Windows, the hook needs Git Bash.
-
-Claude Code does not update plugins from this marketplace by itself unless you
-turn on auto-update for it in `/plugin`. `claude plugin update mise@mise`
-updates it by hand.
-
-### Use the plugin in cloud sessions {#claude-code-cloud}
-
-[Cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web) load
-plugins from your claude.ai account, not from your machine or from a
-marketplace in the repository's `.claude/settings.json`:
-
-1. On [claude.ai](https://claude.ai/customize/plugins), add `jdx/mise` as a
-   marketplace, then add the `mise` plugin from it. The address above does not
-   work here: claude.ai takes a repository, and `mise.jdx.dev` is not one of the
-   domains a cloud environment allows by default.
-2. In the cloud environment's setup script, install mise:
-
-   ```sh
-   npm install -g mise
-   ```
-
-3. Start a new session, and ask Claude to run `mise trust` if the project's
-   config [needs trust](/security.html#configuration-trust). Until then,
-   commands such as `node` can fail with a trust error.
-
-### Set up the hook by hand {#claude-code-hook}
-
-Claude Code sources the file named by `$CLAUDE_ENV_FILE` before each Bash
-command it runs. Only `SessionStart`, `Setup`, `CwdChanged` and `FileChanged`
-hooks can write to it. Add this to
-`~/.claude/settings.json`, or to a project's `.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ -n \"$CLAUDE_ENV_FILE\" ] && echo 'eval \"$(mise hook-env -s bash)\"' >> \"$CLAUDE_ENV_FILE\"; true"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-The hook appends one line:
+If a project command works in your terminal but fails in a coding agent,
+check the working directory and executable in both places. For a trusted
+Node project, run these commands from the project root in each session.
 
 ```sh
-eval "$(mise hook-env -s bash)"
+mise ls --current node
+mise which node
+node -p process.execPath
+mise exec -- node -p process.execPath
 ```
 
-Use `-s zsh` if Claude Code runs commands in zsh. The line runs before every
-command, so it follows the directory the agent is in when a command starts:
-after the agent runs `cd subproject`, its next command gets that project's
-tools, and leaving removes them. It does not refresh in the middle of one
-command, so in `cd subproject && node --version` the `node` is still the
-parent project's. When nothing changed since the last command, `hook-env`
-prints nothing and costs a few milliseconds.
+Compare the selected version and config file first. If those differ,
+[trace the config](/diagnose.html). If only the direct `node` command
+fails or prints a different path, the agent's shell may start without your
+interactive profile. Try `mise exec -- node --version` or a project task. Repeat the original command in a new agent shell to check the fix.
 
-The line must be able to find `mise`. The installer can leave `~/.local/bin` off
-the `PATH` of a shell that does not run `mise activate`, which includes the
-agent's. If `command -v mise` fails there, write the absolute path into the
-hook instead, for example `eval "$(~/.local/bin/mise hook-env -s bash)"`.
-
-If you prefer a fixed environment for the whole session, write the output of
-[`mise env`](/cli/env.html) once instead. It is evaluated at session start, in
-the directory the session started in, and does not follow `cd`:
-
-```sh
-mise env -s bash >> "$CLAUDE_ENV_FILE"
-```
-
-Either way, the agent can then run `node`, `cargo` or `python` directly, and
-the project's `[env]` variables are set.
-
-mise does not install missing tools on its own here. Run
-[`mise install`](/cli/install.html) in the project first, or have the agent do
-so. A config that mise does not [trust](/cli/trust.html) is not loaded.
-
-## Codex {#codex}
-
-Codex runs commands through your login shell by default, so the tools in your
-login profile apply. Add [shims to your login profile](/dev-tools/shims.html#how-to-add-mise-shims-to-path)
-and run `mise install` in the project. Shims are weaker than the Claude Code
-setup: they put a project's `[env]` variables only on the tool they launch and
-its children, so `echo "$FOO"` in the shell still sees nothing, and a tool the
-current directory's config does not select fails with `No version is set for
-shim`. Check
-Codex's own documentation for how it selects the shell, because mise cannot
-change that. This setup has not been tested here the way the Claude Code hook
-has.
-
-## Other agents
-
-Any agent that sources a file before each command, or lets you point its shell
-at an rc file, can use the same line. A command that only runs once at session
-start is not enough on its own, because it changes just that process and its
-children, and later commands do not inherit it. That is why the Claude Code
-hook writes to a file instead of running `hook-env` itself. If the agent offers
-neither, the fallback is [shims on `PATH`](/ide-integration.html#adding-shims-to-path-default-shell)
-in the login profile, with the limits described above.
+- [Set up the agent's shell](/agents/shells.html) to load the environment on each command.
+- [Prepare a sandbox or worktree](/agents/sandbox.html) when the agent starts from a fresh checkout.
+- [Give the agent the built-in docs](#mise-skill) for your installed version.
 
 ## What mise covers in a project {#mise-status}
 
@@ -229,167 +99,10 @@ line appears once. An agent that loads skills gets the same guidance from the
 
 ## The mise skill {#mise-skill}
 
-mise carries an agent skill named `mise` for the version that is running. Its
-`SKILL.md` tells an agent to ask mise for the merged configuration instead of
-parsing `mise.toml`, and lists the rules that are easy to guess wrong, such as
-that a `[vars]` value is never a table of your own keys and that an unknown
-section only warns. Next to it, `docs/` holds every page of this documentation
-as Markdown, with an index and the
-[`mise.toml` reference](/configuration/reference.html) as one file for each
-section, so the agent can look up a key, a setting, or a command without a
-network. The skill is compiled into the binary, so it matches your mise however
-you installed it:
-
-```sh
-mise skills ls
-```
-
-```text
-Skill  Tool  Version    Path
-mise   mise  2026.12.9  ~/.local/share/mise/builtin-skills/mise
-```
-
-Link it under your home directory, where an agent finds it in every project:
-
-```sh
-mise skills sync --global
-```
-
-This links the skill into `~/.agents/skills`, into `~/.claude/skills` when only
-that exists, or into the directories you
-[chose](/dev-tools/skills.html#choose-a-skill-directory). To put it
-in one project instead, name the directory: `mise skills sync --dir .agents/skills`.
-A plain `mise skills sync` links only the skills of the project's own tools, as
-it does for the skills of global tools. With
-[`skills.auto_sync`](/configuration/settings.html#skills.auto_sync) on, mise
-makes the home directory's link after the next install.
-
-The link points at a directory mise rewrites in place, so it survives an
-upgrade of mise. mise brings the files up to date the next time it lists skills
-or installs a tool.
-
-A skill named `mise` that [`[skills]`](/dev-tools/skills.html#declared-skills)
-declares or an active tool ships is used in place of the built-in one. Set
-[`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
-leave the built-in skill out.
-
-### The skill in mise's releases {#mise-skill-packslip}
-
-mise's [packslip](/dev-tools/backends/packslip.html) declares the same skill, as
-a separate signed archive named `mise.skill.tar.gz` on the GitHub release.
-Anything that reads the packslip can link the skill without running the binary
-it came with.
-
-That includes mise installing mise:
-
-```toml [mise.toml]
-[tools]
-"packslip:github.com/jdx/mise" = "latest"
-```
-
-Where that tool is active, `mise skills ls` lists one `mise` skill, the
-installed release's, under that tool. It describes that version, which need not
-be the mise you are running. `skills.builtin = false` does not leave it out,
-since it is the tool's. [`skills = false`](/dev-tools/skills.html#leave-out-a-tools-skills)
-on the tool does, and the built-in skill is listed again. It is also what you
-get with a release that has no `mise.skill.tar.gz`.
-
-## Read the docs as Markdown {#docs-as-markdown}
-
-An agent without the skill can read the same pages from the site. Every page
-has a Markdown copy at its own address with `.md` in place of `.html`, such as
-<https://mise.jdx.dev/configuration.md>, and a section's first page is its
-`index.md`, such as <https://mise.jdx.dev/tasks/index.md>. The copies have no
-scripts to run: settings and the `mise.toml` reference are written out in full.
-
-- <https://mise.jdx.dev/llms.txt> lists the pages with a one-line description
-  of each. The command pages are linked from the CLI overview it lists.
-- <https://mise.jdx.dev/llms-full.txt> is every page in one file, about 4 MB.
-
-The site describes the newest release. The skill describes the mise you have.
-
-## Provision a sandbox {#sandbox-provisioning}
-
-Review the checkout and its mise configuration before running provisioning
-commands. Config can load scripts, evaluate templates, and run hooks.
-Use [explicit trust](/cli/trust.html) to approve reviewed config files when
-needed. In normal mode, `CI=1` and `--yes` can allow mise to trust config
-automatically, even during an install preview. They are not a way to inspect an
-unreviewed checkout. [Paranoid config mode](/paranoid.html) requires
-content-bound trust and does not inherit trust from the main worktree.
-
-With a reviewed checkout and a committed lockfile that covers the sandbox
-platform, run the appropriate chain from the project directory. Each chain
-stops at the first failure, so later checks cannot mask a failed install.
-
-For a project without configured monorepo roots:
-
-```sh
-mise install --locked --include-lazy &&
-  mise doctor --json &&
-  mise doctor project --json
-```
-
-This provisions both eager and lazy tools declared in `[tools]`. For a
-sandbox that requires all tool versions to be pinned, declare every required
-tool there, including tools used by tasks, and avoid task overrides that
-select different versions. Check the sandbox's
-[global override files](/configuration.html#override-file) too: an override
-can replace a project pin and is exempt from `--locked`. Use a sandbox config
-without overrides for the tools that must match the project's lockfile.
-Without a lockfile, omit `--locked`.
-
-For a configured monorepo, run this chain instead from the monorepo root:
-
-```sh
-mise install --locked --include-lazy &&
-  mise install --locked --include-lazy --monorepo &&
-  mise doctor --json &&
-  mise doctor project --json
-```
-
-[`--monorepo`](/cli/install.html) installs the effective tools for each declared
-config root. If a child replaces a root tool and no other child inherits it,
-the monorepo install alone can leave the root version missing.
-
-If you also want to install tools declared only in `[tasks.<name>.tools]`,
-add [`--include-task-tools`](/cli/install.html). This installs those tools
-without running the tasks, but even with `--locked`, a task-only tool can
-resolve without a matching lockfile entry. Do not use that option as a
-substitute for declaring required tools in `[tools]`.
-
-Each check answers a different question:
-
-- [`mise install --dry-run-code`](/cli/install.html) with the same install flags
-  previews pending installs; status 1 can mean work is needed or the command
-  failed. It does not verify that existing executables still work.
-- [`mise doctor --json`](/cli/doctor.html) reports mise diagnostics, including
-  missing installations. A populated install directory can still be missing
-  its executable. Likewise, [`--locked`](/dev-tools/verify-tools.html#restored-caches)
-  checks downloads, not files already present in the install directory.
-- [`mise doctor project --json`](/configuration/project-diagnostics.html)
-  runs the checks you declare. For tools the agent relies on, check the
-  expected executable and version, not just whether a same-named command on
-  `PATH` succeeds. Add checks for prerequisites such as system libraries or
-  services. These checks run project code and are not sandboxed by mise.
-
-If a specific install is damaged, prefer a clean sandbox or a fresh private
-install directory. A forced reinstall can remove the old version before the new
-one has succeeded. Use [`mise reshim`](/cli/reshim.html) for stale shims, not
-for missing binaries. Don't automatically run `mise prune` to repair a shared
-store: [`mise ls --prunable --json`](/cli/ls.html) lists unused versions based on
-tracked configurations and running processes, not just the current checkout.
-
-## Worktrees {#worktrees}
-
-Agents often work in a git worktree, such as `.claude/worktrees/<name>`. The
-`hook-env` line needs nothing per worktree, because it reads the config of
-whichever directory the command runs in. Shims are the likelier trap here: a
-worktree is often where `No version is set for shim` appears, since the shim
-resolves tools from the worktree's own config.
-
-Installed tools live in mise's data directory, not in the worktree, so a new
-worktree does not reinstall them.
+Run `mise skills ls` to find the bundled `mise` skill. It contains instructions
+for working with a project and a local copy of the docs. See
+[the bundled skill](/agents/skill.html) for installation, release artifacts
+and reading a specific page as Markdown.
 
 ## What mise changes under an agent {#agent-detection}
 

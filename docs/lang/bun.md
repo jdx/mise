@@ -9,6 +9,10 @@ selects a version per project.
 
 ## Quick start
 
+Already have Bun in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current bun`. Save `mise use`
+for adding or changing the request.
+
 Install Bun for the current project and check the selected executable:
 
 ```sh
@@ -38,13 +42,15 @@ run = "bun test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which bun` from the project root.
 
 Check that your editor runs Bun for tests. An npm script can still launch Node through a shebang.
 
 ## Choosing a version
 
+During normal project use, a [locked or installed match](/dev-tools/versions.html#how-requests-resolve)
+can satisfy the request. On a fresh lookup,
 `bun@1` selects the newest 1.x release, `bun@1.3.14` selects that release, and
 `bun@latest` selects the newest release. List the available versions with
 `mise ls-remote bun`. See [version requests](/dev-tools/versions.html) for the
@@ -52,8 +58,8 @@ full syntax.
 
 ## Version files
 
-mise can read `.bun-version` and the version declarations in `package.json`.
-Enable them for Bun:
+To read `.bun-version` and the version declarations in `package.json`,
+enable version files for Bun.
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools bun

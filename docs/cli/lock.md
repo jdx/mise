@@ -11,10 +11,13 @@ description: "Create or refresh lockfile versions, checksums, and download URLs"
 
 Create or refresh lockfile versions, checksums, and download URLs
 
-Operates on the current config root, including tools declared by tasks.
-Existing matching locked versions are preserved unless `--bump` re-resolves
-their requests. This command does not install tools; `--dry-run` previews
-changes.
+Run `mise lock --dry-run` to preview changes, then `mise lock` to write
+the lockfile. Review the diff in `mise.lock`. To install the recorded
+versions, run `mise install --locked`.
+
+mise locks tools in the current config root, including tools declared by
+tasks. It keeps existing matching versions unless you pass `--bump` to
+resolve the requests again.
 
 `mise lock TOOL@VERSION` locks that exact version. When the version falls
 outside the configured request, such as `tiny@3.0.1` with `tiny = "2"`, mise

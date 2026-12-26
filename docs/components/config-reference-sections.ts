@@ -366,31 +366,31 @@ const keyGuides: Record<string, Guide> = {
   },
   "upgrade_prs.minimum_release_age": {
     text: "Release age",
-    link: "/dev-tools/upgrade-prs.html#release-age",
+    link: "/dev-tools/update-groups.html#release-age",
   },
   "upgrade_prs.commit_message": {
     text: "Commit messages",
-    link: "/dev-tools/upgrade-prs.html#commit-messages",
+    link: "/dev-tools/update-automation.html#commit-messages",
   },
   "upgrade_prs.fixup_authors": {
     text: "Let a CI job fix a pull request",
-    link: "/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request",
+    link: "/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request",
   },
   "upgrade_prs.automerge": {
     text: "Auto-merge",
-    link: "/dev-tools/upgrade-prs.html#auto-merge",
+    link: "/dev-tools/update-automation.html#auto-merge",
   },
   "upgrade_prs.groups.<key>.minimum_release_age": {
     text: "Release age",
-    link: "/dev-tools/upgrade-prs.html#release-age",
+    link: "/dev-tools/update-groups.html#release-age",
   },
   "upgrade_prs.groups.<key>.commit_message": {
     text: "Commit messages",
-    link: "/dev-tools/upgrade-prs.html#commit-messages",
+    link: "/dev-tools/update-automation.html#commit-messages",
   },
   "upgrade_prs.groups.<key>.automerge": {
     text: "Auto-merge",
-    link: "/dev-tools/upgrade-prs.html#auto-merge",
+    link: "/dev-tools/update-automation.html#auto-merge",
   },
 };
 

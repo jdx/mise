@@ -1,16 +1,26 @@
 ---
-description: "Choose when a dependency runs, pass arguments to it, or wait for another task that is already scheduled."
+description: "Look up the accepted forms, defaults and failure behavior of depends, depends_post and wait_for."
 ---
 
-# Order tasks
+# Task dependency fields {#order-tasks}
 
-Choose when a dependency runs, pass arguments to it, or wait for another task that is already scheduled.
+Use this reference when writing a task definition. To decide which field
+fits, [compare ordering options](/tasks/architecture.html#choose-a-dependency-type).
 
 ## Ordering
 
-For how mise schedules tasks, deduplicates shared prerequisites, and inspects
-the dependency graph, see
-[Dependencies and execution order](/tasks/architecture.html).
+All three fields default to an empty list. Each accepts a single string or
+a list of entries. A missing task is an error unless the entry sets
+`optional = true`.
+
+| Field                                                       | Example                      | Effect                                           |
+| ----------------------------------------------------------- | ---------------------------- | ------------------------------------------------ |
+| [`depends`](#depends)                                       | `depends = "build"`          | Require a successful build first.                |
+| [`wait_for`](/tasks/dependency-order.html#wait-for)         | `wait_for = ["build"]`       | Wait only if the run already includes the build. |
+| [`depends_post`](/tasks/dependency-order.html#depends-post) | `depends_post = ["cleanup"]` | Schedule cleanup after this task finishes.       |
+
+For arguments, distinguish two dependencies (`depends = ["build", "test"]`)
+from a single command with an argument (`depends = [["build", "--release"]]`).
 
 ### `depends`
 

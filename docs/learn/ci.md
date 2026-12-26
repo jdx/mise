@@ -30,6 +30,7 @@ repository with Actions enabled, look for one passing test under **Hello**.
 
 **Try it.** Add a step with `run: mise run hello`. Predict which name the
 worker prints. Use the clean clone from chapter 5 to check your prediction
-locally if you don't use GitHub.
+locally if you don't use GitHub. The worker gets `world` from the committed
+`mise.toml`. If the value surprises you, [compare the two checkouts](/concepts/).
 
 [Next · Lock the runtime](/learn/lock.html)

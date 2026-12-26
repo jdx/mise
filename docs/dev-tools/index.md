@@ -4,38 +4,32 @@ description: "Install tools such as Node.js and Python, pick their versions per 
 
 # Dev tools
 
-mise installs tools such as Node.js, Python, and Go, and selects their versions
-for each project. Declare the versions a project uses in `mise.toml`, and mise
-puts them on `PATH` while you work in that directory.
+**Does the project already specify Node?** After you [review the checkout](/learn/join.html),
+run `mise install` to install its tools. Use `mise install --locked` if the
+team requires a [locked install](/dev-tools/lock-ci.html). Check
+`mise ls --current node` for the selected version and its source file.
 
 ## Add a tool to a project {#add-a-tool-to-a-project}
 
-From the project directory:
-
-```sh
-mise use node@24 python@3.14
-```
-
-This installs both tools and records the version requests in the project's
-config:
+To add Node, run `mise use node@24` in the project directory. This installs
+a matching release if needed and records the request in your config.
+Review the diff before committing. In a new project the file looks like this.
 
 ```toml [mise.toml]
 [tools]
 node = "24"
-python = "3.14"
 ```
 
-Run a command with those tools:
+In either case, check the executable without changing your shell.
 
 ```sh
 mise exec -- node --version
 # v24.x.x
 ```
 
-With [shell activation](/shell-setup.html), you can run `node --version`
-directly, and mise switches versions as you move between projects. After you
-clone a repository or edit its `mise.toml`, run `mise install` to install the
-tools it declares.
+If `node --version` by itself prints a different version,
+[check activation and PATH](/diagnose.html#activation). If both commands
+agree but you expected a newer release, [trace the request](/dev-tools/versions.html#how-requests-resolve).
 
 ## Everyday commands {#choose-the-right-command}
 
@@ -211,9 +205,9 @@ python = { version = "3.13", auto_update = false }
 ```
 
 ::: tip A 24h delay can mean up to 48h
-Updates respect [`minimum_release_age`](/security.html#minimum-release-age),
+Updates respect [`minimum_release_age`](/security/release-age.html#minimum-release-age),
 which defaults to `24h` for
-[every backend](/security.html#which-backends-have-a-default). A release becomes
+[every backend](/security/release-age.html#which-backends-have-a-default). A release becomes
 eligible 24 hours after publishing, and mise only notices it at the next check,
 so an update lands 24 to 48 hours after a release if you launch the tool at
 least once per check interval, and later if you don't. This holds only for a

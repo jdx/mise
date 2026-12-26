@@ -11,6 +11,10 @@ create and activate a project virtualenv, with or without uv.
 
 ## Quick start
 
+Already have Python in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current python`. Save `mise use`
+for adding or changing the request.
+
 Select Python for the current project and check the interpreter:
 
 ```sh
@@ -39,7 +43,7 @@ run = "python -m unittest discover -s tests"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which python` from the project root.
 
 Compare `mise exec -- python -c "import sys; print(sys.executable)"` with your editor interpreter. With a virtualenv, select its Python executable in the editor.
@@ -57,7 +61,10 @@ in isolation, see [the PyPI backend](/dev-tools/backends/pypi.html).
 
 ## Choosing a version
 
-| Request             | Selects                                            |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request             | Fresh lookup                                       |
 | ------------------- | -------------------------------------------------- |
 | `python@3.14`       | The newest 3.14.x release                          |
 | `python@3.14.8`     | That release                                       |
@@ -81,7 +88,8 @@ mise exec -- python3.14 --version # the versioned executable, 3.14.x
 
 ## Version files
 
-mise can read `.python-version` and `.python-versions`. Enable them for Python:
+To read `.python-version` and `.python-versions`,
+enable version files for Python:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools python

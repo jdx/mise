@@ -11,9 +11,10 @@ description: "Run a command with mise's tools and environment"
 
 Run a command with mise's tools and environment
 
-Loads the tools and [env] from your config into one child process without
-changing the current shell. Use it in scripts and CI, or to run a tool that is
-not in the config.
+Run `mise exec -- node --version` in a project that declares Node to
+print its selected version. The command gets the project's tools and
+`[env]` values even if you haven't activated mise. Your shell keeps
+its current environment.
 
 TOOL@VERSION arguments add tools or override the configured version of that
 tool only: with `node = "24"` in mise.toml, `mise exec python@3.13 -- python -V`

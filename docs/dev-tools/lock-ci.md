@@ -6,6 +6,13 @@ description: "Prepare lockfile entries for your build platforms and make CI fail
 
 Prepare lockfile entries for your build platforms and make CI fail when an entry is missing or stale.
 
+**The install works locally but fails on the runner.** Run `mise config`
+in the failing step after checkout. If the expected project file is
+missing, correct the working directory. If it is present, compare the
+[lockfile entries](#checking-the-lockfile) with the runner's platform.
+After fixing the [missing entry or URL](/errors.html#not-in-lockfile),
+retry `mise install --locked` on that runner.
+
 ## Strict lockfile mode {#strict-lockfile-mode}
 
 `mise install --locked` fails instead of resolving a version when the lockfile

@@ -9,6 +9,10 @@ per project.
 
 ## Quick start
 
+Already have Deno in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current deno`. Save `mise use`
+for adding or changing the request.
+
 Install Deno for the current project and check the selected executable:
 
 ```sh
@@ -37,13 +41,15 @@ run = "deno test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which deno` from the project root.
 
 If the test needs permissions, grant only the required paths or hosts in the test command.
 
 ## Choosing a version
 
+During normal project use, a [locked or installed match](/dev-tools/versions.html#how-requests-resolve)
+can satisfy the request. On a fresh lookup,
 `deno@2` selects the newest 2.x release, `deno@2.9.7` selects that release, and
 `deno@latest` selects the newest release. List the available versions with
 `mise ls-remote deno`. See [version requests](/dev-tools/versions.html) for the
@@ -51,8 +57,9 @@ full syntax.
 
 ## Version files
 
-mise can read `.deno-version` and the `devEngines.runtime` field of
-`package.json`. Enable them for Deno:
+To read `.deno-version` and the `devEngines.runtime` field of
+`package.json`,
+enable version files for Deno:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools deno

@@ -328,16 +328,15 @@ agent skills; see [Man pages, completions, and skills](/dev-tools/packslip-resou
 
 ## Diagnose an editor mismatch
 
-From the project directory, compare the selected executable with what the editor
-uses:
+**My editor runs a different Node.** Run `mise which node` from the project
+root. Compare the path with the runtime in the debugger or language server
+log. The integrated terminal can use a different environment.
 
-```sh
-mise which node
-mise exec -- node --version
-```
+- **Different paths.** Check the selected SDK and the editor's
+  [PATH](#adding-shims-to-path-default-shell). A fixed SDK path can override the project's choice.
+- **Same path.** Check the debugger's working directory. Run
+  `mise ls --current node` there to see which config applies. A shim can
+  select a different version in a subdirectory.
 
-Check the language server or debugger log for its executable path and working
-directory. If these commands work but the editor selects another version,
-correct that process's SDK setting, `PATH` or working directory. A working
-integrated terminal does not show that a language extension uses the same
-environment.
+Rerun the same debug configuration and compare `process.version` with
+`mise exec -- node --version` in the project root.

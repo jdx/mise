@@ -65,8 +65,13 @@ process that never runs that hook keeps the environment it started with:
   [Add shims to PATH](/dev-tools/shims.html#how-to-add-mise-shims-to-path).
 - Editors and other GUI programs read a login profile at most once, when they
   start. Put the shims on their `PATH` as above, then restart the editor. See
-  [Editors and IDEs](/ide-integration.html). Shims
-  [do not cover everything activation does](/dev-tools/shims.html#shims-vs-path).
+  [Diagnose an editor mismatch](/ide-integration.html#diagnose-an-editor-mismatch).
+
+Run `node --version` again in the same project and compare it with
+`mise exec -- node --version`. If both now agree but the release is older
+than expected, [check the request and lockfile](/dev-tools/versions.html#how-requests-resolve). Shims
+[do not cover everything activation does](/dev-tools/shims.html#shims-vs-path).
+
 - Scripts and CI jobs never show a prompt. Run commands with
   `mise exec -- <command>` or `mise run <task>`, which compute the environment
   for that command. Keep the script in the project directory so mise finds its
@@ -134,7 +139,11 @@ tool directories ahead of `PATH` entries added after activation, such as a later
 line in your startup file. A prompt hook that runs after mise's can still
 change the order at each prompt; move that hook before `mise activate`, or use
 `mise exec -- <command>`. For a problem that happens only in an editor, see
-[Editors and IDEs](/ide-integration.html).
+[Diagnose an editor mismatch](/ide-integration.html#diagnose-an-editor-mismatch).
+
+Run `node --version` again in the same project and compare it with
+`mise exec -- node --version`. If both now agree but the release is older
+than expected, [check the request and lockfile](/dev-tools/versions.html#how-requests-resolve).
 
 ### Shell prompts are slow {#slow-shell-prompts}
 
@@ -173,7 +182,7 @@ run tools. See [Performance](/dev-tools/shims.html#performance).
 
 Three things can hide a release from the last day:
 
-- The [minimum release age](/security.html#minimum-release-age). For most
+- The [minimum release age](/security/release-age.html#minimum-release-age). For most
   backends, mise does not list a release, or pick it for a prefix or `latest`,
   until it is 24 hours old. `mise ls-remote` then warns
   `1 newer node release hidden by minimum_release_age`. To install the release

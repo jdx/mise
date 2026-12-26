@@ -308,8 +308,8 @@ and verification tasks.
 See [Automated update pull requests](/dev-tools/upgrade-prs.html) for the full
 guide, including [groups](/dev-tools/upgrade-prs.html#split-updates-into-groups),
 [tokens and permissions](/dev-tools/upgrade-prs.html#tokens-and-permissions),
-[rebasing](/dev-tools/upgrade-prs.html#rebase-a-pull-request), and
-[single-PR mode](/dev-tools/upgrade-prs.html#single-pull-request).
+[rebasing](/dev-tools/update-automation.html#rebase-a-pull-request), and
+[single-PR mode](/dev-tools/update-automation.html#single-pull-request).
 
 ### Pinning a locked version
 
@@ -503,7 +503,7 @@ signed-list policy.
 ## Minimum release age
 
 A version recorded in `mise.lock` installs even when it is newer than
-[`minimum_release_age`](/security.html#minimum-release-age); the cutoff applies
+[`minimum_release_age`](/security/release-age.html#minimum-release-age); the cutoff applies
 only when mise selects a new version. npm and PyPI tools also apply it when they
 resolve transitive dependencies that the lockfile does not record.
 

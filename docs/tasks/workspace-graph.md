@@ -323,7 +323,7 @@ root below the monorepo root, when a file in it changes.
 
 Outside a monorepo root, `--affected` has no projects to select, so it selects
 tasks by their `sources` instead. See
-[Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
+[Run the tasks a change affects](/tasks/ci.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
 selected (`changed path`, `workspace-global path`, `lockfile change`,

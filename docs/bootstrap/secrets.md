@@ -83,7 +83,7 @@ the run later and earlier changes stay:
 - A `merge = "missing"` template needs a secret only for a key the target lacks,
   which is known when apply reaches that entry.
 - A template with
-  [`requires_tools = true`](/dotfiles/managed.html#requires-tools) is rendered
+  [`requires_tools = true`](/dotfiles/lifecycle.html#requires-tools) is rendered
   after `[tools]` are installed.
 
 A dry run changes nothing, so `mise bootstrap --dry-run` and
@@ -130,7 +130,7 @@ renders most templates before it changes anything, so install fnox before you
 run it. The exception is a `merge = "missing"` template, whose secrets mise
 resolves when it applies that entry, so an earlier bootstrap phase can install
 fnox. A dotfile with
-[`requires_tools = true`](/dotfiles/managed.html#requires-tools) is not rendered
+[`requires_tools = true`](/dotfiles/lifecycle.html#requires-tools) is not rendered
 until `[tools]` are installed, so its secrets can come from an fnox that the
 same run installs.
 

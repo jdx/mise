@@ -610,7 +610,7 @@ and for installations whose packager disabled self-update.
 
 `mise self-update` and automatic updates skip releases younger than
 [`self_update.minimum_release_age`](/configuration/settings.html#self_update.minimum_release_age),
-which falls back to [`minimum_release_age`](/security.html#minimum-release-age).
+which falls back to [`minimum_release_age`](/security/release-age.html#minimum-release-age).
 `mise self-update 2026.10.4` installs a named release without that delay. Before
 replacing the binary, mise verifies the release's signatures; see
 [packslip verification](/dev-tools/packslip-verification.html#self-update) for

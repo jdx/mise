@@ -2,13 +2,19 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { unzipSync } from "fflate";
 import { starters } from "./starters.data.ts";
 import { projectConfig, runtimes } from "../components/setup-plan.ts";
-import { archive } from "./project-archive.ts";
+import { archive, namedFiles } from "./project-archive.ts";
 import { chapters } from "./course.data.ts";
 
 function extract(t: TestContext, zip: string) {
@@ -21,7 +27,7 @@ function extract(t: TestContext, zip: string) {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, body);
   }
-  return (dir: string, ...args: string[]) =>
+  const run = (dir: string, ...args: string[]) =>
     execFileSync("mise", args, {
       cwd: join(root, dir),
       encoding: "utf8",
@@ -33,6 +39,7 @@ function extract(t: TestContext, zip: string) {
         MISE_YES: "1",
       },
     }).trim();
+  return Object.assign(run, { root });
 }
 for (const [name, { zip }] of Object.entries(starters())) {
   test("check the " + name + " starter", (t) => {
@@ -48,6 +55,37 @@ test("Hello from a chapter download", (t) => {
   mise("hello", "run", "check");
   assert.match(mise("hello", "run", "hello"), /Hello, Ada!/);
   assert.match(mise("hello", "run", "//site:preview"), /Site on v24\./);
+});
+
+test("Hello in a clean checkout", (t) => {
+  const { files } = chapters().find(({ page }) => page === "learn/team.md")!;
+  const shared = { ...files };
+  delete shared["mise.local.toml"];
+  const mise = extract(t, archive(shared));
+  mise(".", "install");
+  mise(".", "run", "check");
+  assert.match(mise(".", "run", "hello"), /Hello, world!/);
+});
+
+test("the web app and API share a generated module", (t) => {
+  const source = readFileSync(
+    new URL("../tasks/web-api.md", import.meta.url),
+    "utf8",
+  );
+  const files = namedFiles(source);
+  const mise = extract(t, archive(files));
+  mise(".", "install");
+  for (const status of ["passed", "skipped"]) {
+    mise(".", "run", "--report-file", "report.json", "check");
+    const report = JSON.parse(
+      readFileSync(join(mise.root, "report.json"), "utf8"),
+    );
+    const builds = report.tasks.filter(
+      (task: { name: string }) => task.name === "build",
+    );
+    assert.equal(builds.length, 1);
+    assert.equal(builds[0].status, status);
+  }
 });
 
 test("run all versions from the setup planner", (t) => {
