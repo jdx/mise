@@ -56,11 +56,10 @@ function jump(pos: number) {
 // Keep undo history, cursor and edits independent for each example.
 let createState: ((text: string) => EditorState) | undefined;
 let drafts: Map<string, EditorState> | undefined;
-function replaceDoc(text: string, name: string, reset: boolean) {
+function replaceDoc(text: string, name: string) {
   if (!view || !createState) return;
   drafts ??= new Map();
   drafts.set(sample.value, view.state);
-  if (reset) drafts.delete(name);
   sample.value = name;
   problems.value = undefined;
   clearCopy();
@@ -182,11 +181,11 @@ function clearCopy() {
   copyRequest++;
   copied.value = "";
 }
-async function copy(text: string, what: string) {
+async function copy(text: string, what: "link" | "config") {
   clearCopy();
   const request = copyRequest;
   const ok = await copyText(text);
-  if (request === copyRequest) copied.value = ok ? what : "failed";
+  if (request === copyRequest) copied.value = ok ? what : what + "-failed";
 }
 
 function copyConfig() {
@@ -206,10 +205,10 @@ function openPlayground() {
   window.open(playgroundUrl(props.code ?? ""), "_blank", "noopener");
 }
 
-function reset() {
+function reset(text = initial) {
   if (!view) return;
   view.dispatch({
-    changes: { from: 0, to: view.state.doc.length, insert: props.code ?? "" },
+    changes: { from: 0, to: view.state.doc.length, insert: text },
   });
 }
 </script>
@@ -223,6 +222,7 @@ function reset() {
     :sample="sample"
     :copied="copied"
     @replace="replaceDoc"
+    @reset="reset"
     @copy="copyConfig"
     @share="copyLink"
   />
@@ -313,7 +313,7 @@ function reset() {
         <button type="button" @click="copyConfig">
           {{ copied === "config" ? "Copied" : "Copy" }}
         </button>
-        <button v-if="!readonly" type="button" @click="reset">Reset</button>
+        <button v-if="!readonly" type="button" @click="reset()">Reset</button>
       </span>
     </div>
     <div v-if="!share" ref="detail" class="mte-detail" aria-live="polite" />

@@ -9,7 +9,8 @@ const props = defineProps<{
   copied: string;
 }>();
 const emit = defineEmits<{
-  replace: [text: string, name: string, reset: boolean];
+  replace: [text: string, name: string];
+  reset: [text: string];
   copy: [];
   share: [];
 }>();
@@ -23,8 +24,8 @@ const samples = computed(
         : []),
     ]),
 );
-function choose(name: string, reset = false) {
-  emit("replace", samples.value.get(name)!, name, reset);
+function choose(name: string) {
+  emit("replace", samples.value.get(name)!, name);
 }
 </script>
 <template>
@@ -41,7 +42,7 @@ function choose(name: string, reset = false) {
     <div class="play-actions">
       <button
         type="button"
-        @click="choose(sample, true)"
+        @click="emit('reset', samples.get(sample)!)"
         title="Restore the current example"
       >
         <svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6" /></svg
@@ -72,8 +73,11 @@ function choose(name: string, reset = false) {
         >Download</a
       >
     </div>
-    <span v-if="copied === 'failed'" role="status"
-      >Copy failed. Select the text or URL to copy it manually.</span
+    <span v-if="copied === 'config-failed'" role="status"
+      >Copy failed. Select and copy the text in the editor.</span
+    >
+    <span v-else-if="copied === 'link-failed'" role="status"
+      >Copy failed. Copy the link from your address bar.</span
     >
   </div>
 </template>
