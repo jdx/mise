@@ -41,10 +41,21 @@ impl Config {
     /// The tracked configs, and the ones this process could not read. See
     /// [`TrackedConfigFiles::unread`].
     pub async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
-        config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
+        config_file::with_global_ignored_config_paths(self.load_tracked_config_files(true)).await
     }
 
-    async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
+    /// Like [`Self::get_tracked_config_files_and_unread`], for a command that is not about
+    /// other projects: problems in their configs are only logged at debug level. A later
+    /// scan in this process that does report them still does.
+    pub async fn get_tracked_config_files_quietly(&self) -> Result<TrackedConfigFiles> {
+        let load = self.load_tracked_config_files(false);
+        let (tracked, _) =
+            with_quiet_tracked_config_errors(config_file::with_global_ignored_config_paths(load))
+                .await;
+        tracked
+    }
+
+    async fn load_tracked_config_files(&self, report: bool) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
         let mut unread = vec![];
         let mut idiomatic_settings_by_root =
@@ -154,15 +165,29 @@ impl Config {
             // The stamp covers the file alone, so a config that merged fragments (or
             // failed to) is read again next time: an edit to a fragment must not go unseen.
             let mut uncacheable = false;
+            // Loading the current config has warned about its own files already.
+            let report_unknown = report && !self.config_files.contains_key(&path);
             let mut parsed = match cached {
                 Some(parsed) => parsed,
-                None => match config_file::parse_detected(&path, detection).await {
+                None => match load_reporting(
+                    report_unknown,
+                    config_file::parse_detected(&path, detection),
+                    &mut uncacheable,
+                )
+                .await
+                {
                     // Its `include`d fragments are part of the config, as they are wherever
                     // else the config loads (see `parse_config_file`): a tool only a
                     // fragment declares is still needed.
-                    Ok(cf) => match remote_include::apply(cf.clone(), None).await {
+                    Ok(cf) => match load_reporting(
+                        report_unknown,
+                        remote_include::apply(cf.clone(), None),
+                        &mut uncacheable,
+                    )
+                    .await
+                    {
                         Ok(merged) => {
-                            uncacheable = !merged.included_paths().is_empty();
+                            uncacheable |= !merged.included_paths().is_empty();
                             Ok(merged)
                         }
                         // The deferred cleanup may not fetch a fragment, and must not
@@ -173,10 +198,11 @@ impl Config {
                         Err(err) => {
                             uncacheable = true;
                             // The include is tried again on every read, the warning is not.
-                            if REPORTED_INCLUDE_FAILURES
-                                .lock()
-                                .unwrap()
-                                .insert(path.clone())
+                            if report
+                                && REPORTED_INCLUDE_FAILURES
+                                    .lock()
+                                    .unwrap()
+                                    .insert(path.clone())
                             {
                                 report_tracked_config_error(&path, &err);
                             } else {
@@ -199,7 +225,7 @@ impl Config {
                 // Reported once per process, however often it is read: warned
                 // about, or counted into a quiet scan's summary, which points at
                 // `mise prune --dry-run` to name it.
-                Err(failure) if failure.reported => {
+                Err(failure) if failure.reported || !report => {
                     debug!("{}", failure.message);
                     skip_unread(&path);
                 }
@@ -900,6 +926,22 @@ pub(crate) fn forget_tracked_parses() {
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 
+/// Runs `load`, a step of loading one tracked config. Without `report`, problems that do not
+/// stop it from loading are only logged at debug level, and set `uncacheable`: a scan that
+/// reports them has to load it again.
+async fn load_reporting<T>(
+    report: bool,
+    load: impl std::future::Future<Output = T>,
+    uncacheable: &mut bool,
+) -> T {
+    if report {
+        return load.await;
+    }
+    let (loaded, problems) = with_quiet_tracked_config_errors(load).await;
+    *uncacheable |= problems > 0;
+    loaded
+}
+
 /// Runs `future` with problems in tracked configs and stubs demoted to debug output.
 /// Returns its result and how many problems there were. A command uses it while it
 /// scans every tracked config for something the user did not ask about directly
@@ -953,6 +995,42 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    /// A quiet read must leave problems to a later scan in this process that reports them.
+    #[tokio::test]
+    async fn a_quiet_read_does_not_count_as_reported() -> Result<()> {
+        let config = Config::get().await?;
+        let temp = tempfile::tempdir()?;
+        let broken = temp.path().join("broken/mise.toml");
+        let unknown = temp.path().join("unknown/mise.toml");
+        for (path, body) in [(&broken, "[tools"), (&unknown, "[brand_new]\nx = 1\n")] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+            config_file::trust(path)?;
+            Tracker::track(path)?;
+        }
+        // `Some(true)` once a problem that stops the file from loading was reported.
+        let cached = |path: &PathBuf| {
+            let parses = TRACKED_PARSES.lock().unwrap();
+            parses
+                .get(path)
+                .map(|(_, parsed)| matches!(parsed, Err(failure) if failure.reported))
+        };
+
+        let read = config.get_tracked_config_files_quietly().await?;
+        assert!(read.unread.contains(&broken) && read.files.contains_key(&unknown));
+        assert_eq!(cached(&broken), Some(false));
+        // Only parsing it again finds the unknown field again.
+        assert_eq!(cached(&unknown), None);
+
+        let (read, problems) =
+            with_quiet_tracked_config_errors(config.get_tracked_config_files()).await;
+        read?;
+        assert!(problems >= 2, "{problems}");
+        assert_eq!(cached(&broken), Some(true));
+        assert_eq!(cached(&unknown), Some(false));
+        Ok(())
+    }
 
     #[test]
     fn tracked_projects_reach_the_configs_at_and_above_a_project() -> Result<()> {
