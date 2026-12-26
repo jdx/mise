@@ -90,6 +90,25 @@ assert "jq '.entries[].remove_after' '$state'" "1"
 assert "ls $other"
 assert "readlink '$MISE_DATA_DIR/installs/dummy/1.0'" "./1.0.1"
 
+if [[ $(id -u) != 0 ]]; then
+  echo "=== one that fails does not hold up the others ==="
+  # The links in this directory cannot be listed. It is below a tool's directory, so
+  # that listing the installed tools still works. Its entry comes first.
+  broken="$MISE_DATA_DIR/installs/broken/links"
+  mkdir -p "$broken"
+  chmod 333 "$broken"
+  jq --arg broken "$broken/1.0.0" --arg gone "$install" \
+    '.entries = {"0": (.entries.other | .install_path = $broken), "1": (.entries.other | .install_path = $gone), other: .entries.other}' \
+    both.json >later.json
+  cat later.json >"$state"
+  jq '.entries[].remove_after = 1' later.json >due.json
+  ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/dummy/1.0"
+  eval "$restricted bash parallel.sh"
+  assert "jq -c '.entries | keys' '$state'" '["0","other"]'
+  assert "readlink '$MISE_DATA_DIR/installs/dummy/1.0'" "./1.0.1"
+  chmod 755 "$broken"
+fi
+
 # The first mise that sees every process removes the version.
 mise current >/dev/null
 assert_fail "ls $other"

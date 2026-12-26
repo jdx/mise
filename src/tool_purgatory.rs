@@ -539,7 +539,8 @@ async fn prune_with_hidden_processes(due: Vec<(String, PurgatoryEntry)>, now: u6
     result
 }
 
-/// Cleans up after versions that are gone already, and drops their receipts.
+/// Cleans up after versions that are gone already, and drops their receipts. What fails
+/// is only logged: a sandbox may not allow it, and then it would warn on every command.
 async fn finish_removals(gone: Vec<(String, PurgatoryEntry)>) -> Result<()> {
     let mut finished = vec![];
     for (key, entry) in gone {
@@ -547,8 +548,17 @@ async fn finish_removals(gone: Vec<(String, PurgatoryEntry)>) -> Result<()> {
         let installs_dir = tool_installs_dir(path);
         let known =
             installs_dir.is_some() || crate::install_layout::resolver::is_primary_install(path);
-        if known && remove_links_to_missing(path, installs_dir.as_deref())? {
-            finished.push((key, entry));
+        if !known {
+            continue;
+        }
+        // One that fails stays due and must not keep the others from being finished.
+        match remove_links_to_missing(path, installs_dir.as_deref()) {
+            Ok(true) => finished.push((key, entry)),
+            Ok(false) => {}
+            Err(err) => debug!(
+                "failed to remove missing runtime symlinks for {}: {err:#}",
+                entry.display
+            ),
         }
     }
     if finished.is_empty() {
