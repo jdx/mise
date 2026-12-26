@@ -390,6 +390,25 @@ assert_fail "mise dot apply --yes --force '$PWD/swap' '~/swapped/a'" "is no long
 assert "cat ~/swapped/sibling" "keep"
 assert "cat swap/a" "a"
 
+# also when the two name the source differently: nothing is changed, not even a
+# link that an earlier symlink-each entry made
+mkdir -p real/linked
+echo a >real/linked/a
+ln -s real alias
+cat <<EOF >mise.toml
+[dotfiles]
+"~/aliased" = { source = "$PWD/alias/linked", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/real/linked" = { source = "$PWD/swap-file", mode = "copy" }
+"~/aliased" = { source = "$PWD/alias/linked", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes --force '$PWD/real/linked' '~/aliased/a'" "is no longer a directory"
+assert_succeed "test -L ~/aliased/a"
+assert "cat real/linked/a" "a"
+
 # an entry that leaves its target alone does not replace it
 mkdir kept
 echo a >kept/a
@@ -401,3 +420,12 @@ cat <<EOF >mise.toml
 EOF
 assert_succeed "mise dot apply --yes '$PWD/stage' '~/kept/a'"
 assert "cat ~/kept/a" "a"
+rm stage
+cat <<EOF >mise.toml
+[dotfiles]
+"$PWD/stage" = { source = "$PWD/kept", mode = "symlink" }
+"~/through" = { source = "$PWD/stage", mode = "copy", depends = ["$PWD/stage"] }
+EOF
+ln -s kept stage
+assert_succeed "mise dot apply --yes --force '$PWD/stage' '~/through/a'"
+assert "cat ~/through/a" "a"

@@ -6391,6 +6391,15 @@ fn created_paths(requests: &[FileRequest], pending: &[(PathBuf, bool)]) -> Vec<(
         .collect()
 }
 
+/// `path` with the links in its parent followed, but not one that it is itself.
+fn real_place(path: &Path) -> PathBuf {
+    let path = lexical_normalize(path);
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path,
+    }
+}
+
 /// Whether the source of a narrowed request became a file since its paths were
 /// picked from a directory. That file would replace the whole target.
 fn narrowed_to_file(req: &FileRequest) -> bool {
@@ -7174,12 +7183,16 @@ fn plan_apply_after<'a>(
         // what an earlier entry puts there is not written yet in a dry run, or
         // when both are in this round
         let replaced = || {
-            let source = lexical_normalize(&req.source);
+            // the same place can be named through a link to a directory
+            let source = [
+                Some(real_place(&req.source)),
+                req.source.canonicalize().ok(),
+            ];
             pending
                 .iter()
                 .cloned()
                 .chain(created_paths(&requests[..index], pending))
-                .rfind(|(target, _)| *target == source)
+                .rfind(|(target, _)| source.contains(&Some(real_place(target))))
                 .is_some_and(|(_, walks)| !walks)
         };
         if !req.only.is_empty() && (replaced() || narrowed_to_file(req)) {
