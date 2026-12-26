@@ -5,10 +5,18 @@
 # installed on disk — simulating a real runtime dependency like pipx:ruff needing python.
 
 # With depends, needs-dummy waits for dummy even though it is listed first.
+# Its hook must also be able to use the minor-version link and alias in the same install.
 cat <<EOF >mise.toml
-[tools]
-needs-dummy = { version = "1.0.0", depends = ["dummy"] }
-dummy = "2.0.0"
+[tools.needs-dummy]
+version = "1.0.0"
+depends = ["dummy"]
+postinstall = 'test -x "$MISE_DATA_DIR/installs/dummy/2.0/bin/dummy" && test -x "$MISE_DATA_DIR/installs/dummy/managed/bin/dummy"'
+
+[tools.dummy]
+version = "managed"
+
+[tool_alias.dummy.versions]
+managed = "2.0"
 EOF
 
 rm -rf "$MISE_DATA_DIR/installs/dummy"
@@ -39,6 +47,18 @@ assert_contains "mise ls --installed needs-dummy" "1.0.0"
 # of being silently treated as backend options.
 assert_fail "mise install 'needs-dummy[depends={ name = \"dummy\" }]@1.0.0'" "depends must be a string or array"
 
+# Restore a missing prefix using the same target as the final rebuild, even
+# when another installed version wins the prefix.
+rm -rf "$MISE_DATA_DIR/installs/dummy" "$MISE_DATA_DIR/installs/needs-dummy"
+assert "mise install dummy@1.1.0"
+rm "$MISE_DATA_DIR/installs/dummy/1"
+cat <<EOF >mise.toml
+[tools]
+needs-dummy = { version = "1.0.0", depends = ["dummy"], postinstall = 'test "$MISE_DATA_DIR/installs/dummy/1" -ef "$MISE_DATA_DIR/installs/dummy/1.1.0"' }
+dummy = "1.0.0"
+EOF
+assert "mise install"
+
 # Test that circular dependencies are detected
 cat <<EOF >mise.toml
 [tools]
@@ -62,3 +82,19 @@ rm -rf "$MISE_DATA_DIR/installs/dummy"
 rm -rf "$MISE_DATA_DIR/installs/needs-dummy"
 assert_fail "mise install"
 assert_directory_not_exists "$MISE_DATA_DIR/installs/needs-dummy/1.0.0"
+
+# A prerequisite whose links cannot be created must not release dependents.
+# Root can still write to read-only directories.
+if [[ $(id -u) != 0 ]]; then
+  rm -rf "$MISE_DATA_DIR/installs/dummy"
+  cat <<EOF_CONFIG >mise.toml
+[tools]
+needs-dummy = { version = "1.0.0", depends = ["dummy"] }
+dummy = { version = "2.0.0", postinstall = 'chmod a-w "$MISE_DATA_DIR/installs/dummy"' }
+EOF_CONFIG
+  link_error=$(quiet_assert_fail "mise install 2>&1")
+  chmod u+w "$MISE_DATA_DIR/installs/dummy"
+  assert_contains_text "$link_error" "failed to publish runtime links"
+  assert_contains_text "$link_error" "Skipped due to failed dependency"
+  assert_directory_not_exists "$MISE_DATA_DIR/installs/needs-dummy/1.0.0"
+fi

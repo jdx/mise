@@ -184,6 +184,10 @@ impl ToolDeps {
         self.inner.subscribe()
     }
 
+    pub(super) fn has_dependents(&self, tr: &ToolRequest) -> bool {
+        self.inner.has_dependents(&graph_key(tr))
+    }
+
     /// Mark a tool as successfully installed and emit any newly-ready tools.
     pub(super) fn complete_success(&mut self, tr: &ToolRequest) {
         self.inner.complete_success(&graph_key(tr));

@@ -1622,6 +1622,7 @@ pub(crate) fn link(tv: &ToolVersion, dir: &Path) -> Result<()> {
     if file::resolve_symlink(&slot)?.is_some_and(|current| same_link_target(&slot, &current, dir)) {
         return Ok(());
     }
+    let _version_links = crate::runtime_symlinks::lock_version_links(&tool_dir)?;
     if let Err(err) = file::make_dir_link(&target, &slot) {
         if cfg!(windows) {
             warn!(

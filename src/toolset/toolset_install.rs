@@ -889,6 +889,19 @@ impl Toolset {
                     match result {
                         Ok((tr, Ok(tv))) => {
                             mpr.footer_inc(1);
+                            // A dependent installer can persist a path like python/3.14 in
+                            // a virtualenv. Publish the links before releasing it, while
+                            // leaving unrelated tools to the normal end-of-batch rebuild.
+                            if !opts.dry_run
+                                && tv.install_satisfied != Some(true)
+                                && tool_deps.lock().await.has_dependents(&tr)
+                                && let Err(err) = runtime_symlinks::publish_dependency_links(config, &tv)
+                            {
+                                failed.push((tr.clone(), err.wrap_err(format!("failed to publish runtime links for {tv}"))));
+                                installed.push(tv);
+                                tool_deps.lock().await.complete_failure(&tr);
+                                continue;
+                            }
                             installed.push(tv);
                             tool_deps.lock().await.complete_success(&tr);
                         }
