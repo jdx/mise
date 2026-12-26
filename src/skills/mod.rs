@@ -852,10 +852,18 @@ async fn sync_plans(
 fn sharing<'a>(plans: &'a [Plan], plan: &'a Plan) -> Vec<&'a Plan> {
     let mut sharing = vec![plan];
     for other in plans {
-        let known = sharing.iter().any(|known| {
+        if !other.sync.target.meets(&plan.sync.target) {
+            continue;
+        }
+        if let Some(known) = sharing.iter_mut().find(|known| {
             known.sync.scope == other.sync.scope && Arc::ptr_eq(&known.config, &other.config)
-        });
-        if !known && other.sync.target.meets(&plan.sync.target) {
+        }) {
+            // When home is also a project, both plans list the active skills.
+            // Keep the one that also creates the missing Claude link.
+            if other.sync.target.create_alias && !known.sync.target.create_alias {
+                *known = other;
+            }
+        } else {
             sharing.push(other);
         }
     }

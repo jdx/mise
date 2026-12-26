@@ -187,6 +187,10 @@ impl SkillsSync {
             }
             for (target, _, unknown, unread, start) in &collected {
                 keep_links(target, unknown, unread, *start);
+                // Dotfiles can supply all the skills in the home directory.
+                if self.global {
+                    link_alias(target);
+                }
             }
             return Ok(());
         }
@@ -241,6 +245,12 @@ fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBu
     }
 }
 
+fn link_alias(target: &SkillsTarget) {
+    if let Err(err) = target.link_alias() {
+        warn!("could not update .claude/skills: {err}");
+    }
+}
+
 /// Link `skills` into one directory and say what changed.
 fn sync_one(
     target: &SkillsTarget,
@@ -253,9 +263,7 @@ fn sync_one(
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
     let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune, start)?;
-    if let Err(err) = target.link_alias() {
-        warn!("could not update .claude/skills: {err}");
-    }
+    link_alias(target);
     for name in &report.linked {
         let skill = skills.iter().find(|s| &s.name == name);
         miseprintln!(

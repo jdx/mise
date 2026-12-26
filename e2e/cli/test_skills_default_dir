@@ -121,9 +121,18 @@ mkdir -p "$HOME/.agents/skills/mine"
 echo "# mine" >"$HOME/.agents/skills/mine/SKILL.md"
 MISE_SKILLS_GLOBAL_DIRS=.agents/skills mise skills sync --global
 assert_fail "test -L $HOME/.claude/skills"
-mise skills sync --global
+MISE_SKILLS_BUILTIN=0 mise skills sync --global
 assert "readlink $HOME/.claude/skills" "../.agents/skills"
 assert "cat $HOME/.claude/skills/mine/SKILL.md" "# mine"
+
+# When home is also a project, auto-sync still creates the global link.
+rm "$HOME/.claude/skills"
+cd "$HOME" || exit 1
+mkdir -p mise
+echo '[tools]
+skilled = "1.0.0"' >mise/config.toml
+MISE_SKILLS_AUTO_SYNC=1 mise install
+assert "readlink $HOME/.claude/skills" "../.agents/skills"
 
 # Global sync leaves even a dangling link alone, as well as a real directory.
 rm "$HOME/.claude/skills"
