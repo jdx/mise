@@ -96,6 +96,8 @@ blur = true
 blur_strength = 8
 TOML
 assert_succeed "mise bootstrap settings apply"
+# The last read is the one after the write, which asks only about the written key.
+assert "cat $HOME/desk.declared" "appearance.blur_strength=8"
 assert "tail -n 1 $HOME/desk.log" "appearance.blur_strength"
 assert "wc -l <$HOME/desk.log | tr -d ' '" "3"
 
