@@ -221,6 +221,11 @@ test("playground examples preview commands without executing them", () => {
     "rustc --version",
   ]);
   assert.deepEqual(taskCommands("echo hello"), ["echo hello"]);
+  const shorthand = preview('[tasks]\ncheck = ["node --version", "npm test"]');
+  assert.deepEqual(taskCommands(shorthand.tasks.get("check")), [
+    "node --version",
+    "npm test",
+  ]);
   const broken = preview(playgroundExamples["Dependency cycle"]);
   assert.throws(() => graph(broken.tasks, "build"), /build → test → build/);
   assert.equal(preview(playgroundExamples["Blank file"]).tasks.size, 0);

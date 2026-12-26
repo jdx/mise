@@ -111,7 +111,9 @@ run = "echo Testing"
 
 export function taskCommands(task: unknown) {
   const run =
-    typeof task === "string" ? task : new Map(entries(task)).get("run");
+    typeof task === "string" || Array.isArray(task)
+      ? task
+      : new Map(entries(task)).get("run");
   return (Array.isArray(run) ? run : [run]).filter(
     (item): item is string => typeof item === "string",
   );

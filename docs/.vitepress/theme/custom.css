@@ -690,6 +690,9 @@
   gap: 16px;
   align-items: start;
 }
+.playground .mise-toml-editor:not(.ready) {
+  grid-column: 1 / -1;
+}
 .playground .mise-toml-editor,
 .playground .preview-pane {
   min-width: 0;

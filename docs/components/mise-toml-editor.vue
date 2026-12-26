@@ -4,7 +4,13 @@ import TomlTokens from "./toml-tokens.vue";
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
 // page, so until then, and without scripts, the highlighted example stays visible.
-import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from "vue";
 import { copyText } from "./clipboard";
 import { PARAM, decode, encode, playgroundUrl } from "./playground-url";
 
@@ -19,6 +25,10 @@ const inspecting = ref(false);
 function showDetail(card: HTMLElement | null) {
   inspecting.value = !!card;
   detail.value?.replaceChildren(...(card ? [card] : []));
+  if (card && props.share && window.matchMedia("(max-width: 820px)").matches) {
+    // The preview stacks below the editor. Reveal the card without taking focus.
+    void nextTick(() => detail.value?.scrollIntoView({ block: "nearest" }));
+  }
 }
 function backToEditor() {
   view?.focus();
@@ -53,7 +63,7 @@ function replaceDoc(text: string, name: string, reset: boolean) {
   if (reset) drafts.delete(name);
   sample.value = name;
   problems.value = undefined;
-  copied.value = "";
+  clearCopy();
   showDetail(null);
   view.setState(drafts.get(name) ?? createState(text));
   previewText.value = current = view.state.doc.toString();
@@ -145,7 +155,7 @@ onMounted(async () => {
         problems.value = undefined;
         if (props.share) previewText.value = text;
         current = text;
-        copied.value = "";
+        clearCopy();
       },
     });
     if (unmounted) {
@@ -166,8 +176,17 @@ onBeforeUnmount(() => {
   view?.destroy();
 });
 
+// A delayed clipboard response belongs to the revision that requested it.
+let copyRequest = 0;
+function clearCopy() {
+  copyRequest++;
+  copied.value = "";
+}
 async function copy(text: string, what: string) {
-  copied.value = (await copyText(text)) ? what : "failed";
+  clearCopy();
+  const request = copyRequest;
+  const ok = await copyText(text);
+  if (request === copyRequest) copied.value = ok ? what : "failed";
 }
 
 function copyConfig() {

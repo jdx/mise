@@ -1,4 +1,7 @@
 ---
+aside: false
+sidebar: false
+pageClass: playground-page
 description: "Toggle sample config files and compare version requests, environment variables, PATH and locked installs."
 ---
 
@@ -8,9 +11,8 @@ description: "Toggle sample config files and compare version requests, environme
 import ProjectExplorer from '/components/project-explorer.vue'
 </script>
 
-This model follows one Node project with the default config search order,
-two installed releases and an optional lockfile. Change directories or
-disable a file to see what changes. It runs entirely in the browser.
+Turn off `mise.local.toml` to see which Node version wins. Then switch to
+`~/app/site` and watch where `GUEST` comes from. This example runs in your browser.
 
 <ProjectExplorer />
 
