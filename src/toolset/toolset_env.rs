@@ -857,6 +857,18 @@ impl Toolset {
             .collect()
     }
 
+    /// The variables and `PATH` directories of the installed tools alone, without those of
+    /// `[env]`.
+    pub(crate) async fn env_of_tools(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, Vec<PathBuf>)> {
+        let entries = self.env_from_tools(config).await;
+        let (mut paths, below) = self.added_paths(config, &entries);
+        paths.extend(self.list_paths_with(config, &below).await);
+        Ok((self.compose_tool_env(config, &entries)?, paths))
+    }
+
     /// The variables of `entries` from [Self::env_from_tools], where the first tool to set
     /// one wins. A project's flake shell goes between the project's tools and the others.
     fn compose_tool_env(

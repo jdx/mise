@@ -397,7 +397,8 @@ permissions, or the ones [`permissions`](#permissions) sets. A later apply
 also repairs changed permissions.
 
 `exec()` finds the installed tools of your [`[tools]`](/dev-tools/) on `PATH`,
-even when the shell you run mise from has not activated them. A tool that is not
+even when the shell you run mise from has not activated them. It also gets the
+variables those tools set, such as `JAVA_HOME`, but not your `[env]`. A tool that is not
 installed yet is not there, and mise does not install it to render a template.
 
 `status`, `diff`, and `apply` render templates to compare their output. This

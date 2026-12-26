@@ -174,3 +174,23 @@ TOML
 echo '{{ exec(command="mytool || echo not found") }}' >hooked.tera
 assert_succeed "mise bootstrap --only dotfiles --yes"
 assert "cat ~/hooked" "from-tools"
+
+# the variables of a tool are there as well, but not the ones of [env]
+mkdir -p jdk/bin
+printf '#!/bin/sh\necho "home $JAVA_HOME"\n' >jdk/bin/java
+chmod +x jdk/bin/java
+mise link java@99.0.0 "$PWD/jdk"
+cat >mise.toml <<'TOML'
+[tools]
+java = "99.0.0"
+
+[env]
+FROM_ENV = "set"
+
+[dotfiles]
+"~/java" = { source = "java.tera", mode = "template" }
+TOML
+echo '{{ exec(command="java; echo env:$FROM_ENV") }}' >java.tera
+assert_succeed "mise dot apply --yes"
+assert "cat ~/java" "home $(mise where java@99.0.0)
+env:"

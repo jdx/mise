@@ -17,7 +17,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{self, Config, Settings, SettingsExt};
-use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
+use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host, InstalledTools};
 use crate::toolset::{ResolveOptions, Toolset, install_state};
 
 /// A loaded config file, seen through the narrow interface the system modules use.
@@ -184,45 +184,45 @@ impl BootstrapConfig for Config {
     }
 }
 
-/// What [`installed_tool_paths`] found, and what it was found for.
+/// What [`installed_tools`] found, and what it was found for.
 struct FoundTools {
     config: Weak<Config>,
     generation: u64,
-    paths: Vec<PathBuf>,
+    tools: InstalledTools,
 }
 
-/// The `PATH` directories of the installed tools the loaded config selects, looked up once per
+/// The environment of the installed tools the loaded config selects, looked up once per
 /// loaded config until a tool is installed. A tool that is not installed is left out, and nothing
 /// is fetched to find out what a selector like `latest` means now.
-fn installed_tool_paths() -> Vec<PathBuf> {
+fn installed_tools() -> InstalledTools {
     static FOUND: Mutex<Option<FoundTools>> = Mutex::new(None);
     let Some(config) = Config::maybe_get() else {
-        return vec![];
+        return Default::default();
     };
     let generation = install_state::generation();
     if let Some(found) = FOUND.lock().unwrap().as_ref()
         && found.config.as_ptr() == Arc::as_ptr(&config)
         && found.generation == generation
     {
-        return found.paths.clone();
+        return found.tools.clone();
     }
     // the dotfiles modules are synchronous; `block_in_place` needs the multi-threaded runtime
     // that `main` starts
     let Ok(runtime) = Handle::try_current() else {
-        return vec![];
+        return Default::default();
     };
     if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
-        return vec![];
+        return Default::default();
     }
     // `ResolveOptions::offline` does not reach the aliases a backend looks up, such as `lts`
     let _offline = mise_util::network::hold_offline();
-    let paths = tokio::task::block_in_place(|| {
+    let tools = tokio::task::block_in_place(|| {
         runtime.block_on(Box::pin(async {
             let mut toolset = match config.get_tool_request_set().await {
                 Ok(requests) => Toolset::from(requests.clone()),
                 Err(err) => {
                     warn!("dotfiles: failed to load [tools] for PATH: {err:#}");
-                    return vec![];
+                    return Default::default();
                 }
             };
             let opts = ResolveOptions {
@@ -232,15 +232,21 @@ fn installed_tool_paths() -> Vec<PathBuf> {
             if let Err(err) = toolset.resolve_with_opts(&config, &opts).await {
                 warn!("dotfiles: failed to resolve [tools] for PATH: {err:#}");
             }
-            toolset.list_paths(&config).await
+            match toolset.env_of_tools(&config).await {
+                Ok((env, paths)) => InstalledTools { paths, env },
+                Err(err) => {
+                    warn!("dotfiles: failed to load the environment of [tools]: {err:#}");
+                    Default::default()
+                }
+            }
         }))
     });
     *FOUND.lock().unwrap() = Some(FoundTools {
         config: Arc::downgrade(&config),
         generation,
-        paths: paths.clone(),
+        tools: tools.clone(),
     });
-    paths
+    tools
 }
 
 pub fn register() {
@@ -269,7 +275,7 @@ pub fn register() {
         },
         mise_env_with_auto: || &crate::env::MISE_ENV_WITH_AUTO,
         mise_env_for_child: crate::env::mise_env_for_child,
-        installed_tool_paths,
+        installed_tools,
         leads_to_shim: crate::shims::leads_to_shim,
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)
