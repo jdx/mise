@@ -147,7 +147,7 @@ pub(crate) fn skipped_files() -> Vec<PathBuf> {
 }
 
 fn opens(path: &Path) -> bool {
-    path.is_file() && std::fs::File::open(path).is_ok()
+    path.is_file() && file::open_regular_file(path).is_ok()
 }
 
 /// Whether an include of [`skipped_files`] can be read now. Its links are followed only after they

@@ -254,8 +254,8 @@ echo "[tools]" >tools/locked.toml
 chmod 000 tools/locked.toml
 # The include, how it becomes readable and MISE_ENV_CACHE.
 while IFS='|' read -r name create cache; do
-  # root reads the file whatever its mode
-  [[ $name == locked && $(id -u) == 0 ]] && continue
+  # root reads the file whatever its mode, and Git Bash on Windows may not apply it
+  [[ $name == locked ]] && [[ $(id -u) == 0 || $(uname -s) =~ ^(MINGW|MSYS|CYGWIN) ]] && continue
   include "\"tools/$name.toml\""
   rm -f tools/later.toml
   ln -sfn later.toml tools/link.toml
