@@ -992,57 +992,40 @@ mod tests {
     fn a_save_does_not_look_at_graph_folders_on_a_share() {
         let temp = tempfile::tempdir().unwrap();
         let _safe = crate::test::SafeMode::on();
-        let project = temp.path().join("project");
-        let path = project.join("mise.lock");
-        let root = project.join(".mise/locks");
-        let shared = temp.path().join("shared/locks/pypi-fixture/1.0.0");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&shared).unwrap();
-        for (name, text) in uv().files().unwrap() {
-            std::fs::write(shared.join(name), text).unwrap();
-        }
-        // A share of this machine, so that following the link would find the graph.
-        let share = temp
-            .path()
-            .join("shared")
-            .to_string_lossy()
-            .replacen(':', "$", 1);
-        let share = format!(r"\\localhost\{share}");
+        let project = temp.path();
+        // No such server, so following the link would find nothing.
+        let share = r"\\mise-test.invalid\share";
         if std::os::windows::fs::symlink_dir(share, project.join(".mise")).is_err() {
             return; // this account may not create symlinks
         }
+        let root = project.join(".mise/locks");
         let dir = root.join("pypi-fixture/1.0.0");
-        let inline = GraphRef::Inline {
-            graph: uv(),
-            dir: None,
-            digest: OnceLock::new(),
-        };
         let recorded: GraphRef<UvLock> = GraphRef::Sidecar {
             dir: dir.clone(),
-            base: project.clone(),
+            base: project.to_path_buf(),
             digest: "sha256:0".into(),
             cell: OnceLock::new(),
         };
-        let prepare = |sidecars: &mut SidecarWrites, graph: &GraphRef<UvLock>| {
-            let options = BTreeMap::new();
-            sidecars.prepare(graph, "pypi:fixture", "1.0.0", None, &options)
+        // Each of these asks whether the folder is on a share before it looks at it.
+        let is_checked_by = |save: &dyn Fn(&mut SidecarWrites)| {
+            crate::config::clear_safe_mode_skipped_source();
+            let mut sidecars = SidecarWrites::with_root(&project.join("mise.lock"), root.clone());
+            save(&mut sidecars);
+            assert!(sidecars.files.is_empty());
+            crate::config::safe_mode_skipped_source().is_some()
         };
-
-        let mut sidecars = SidecarWrites::with_root(&path, root.clone());
-        sidecars.reserve(&recorded);
-        assert!(sidecars.physical.is_empty());
-        // The recorded graph stays as it is.
-        let kept = prepare(&mut sidecars, &recorded).unwrap();
-        assert_eq!(kept.dir(), Some(dir.as_path()));
-        assert!(sidecars.files.is_empty());
-
-        // A new one does not see that its files are there already, and is not written.
-        let mut sidecars = SidecarWrites::with_root(&path, root);
-        sidecars.unread_neighbour = true;
-        let new = prepare(&mut sidecars, &inline).unwrap();
-        assert_eq!(new.dir(), Some(dir.as_path()));
-        assert_eq!(sidecars.files.len(), uv().files().unwrap().len());
-        assert!(sidecars.publish_files().is_err());
+        let checked = [
+            is_checked_by(&|sidecars| sidecars.reserve(&recorded)),
+            is_checked_by(&|sidecars| assert!(!sidecars.is_taken(&dir))),
+            is_checked_by(&|sidecars| {
+                let options = BTreeMap::new();
+                let kept = sidecars
+                    .prepare(&recorded, "pypi:fixture", "1.0.0", None, &options)
+                    .unwrap();
+                assert_eq!(kept.dir(), Some(dir.as_path()));
+            }),
+        ];
+        assert_eq!(checked, [true; 3]);
     }
     #[test]
     fn missing_sidecar_is_preserved_without_writes() {
