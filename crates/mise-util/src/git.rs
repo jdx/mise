@@ -1221,14 +1221,14 @@ fn may_be_sparse_checkout_with(dir: &Path, env_config: bool) -> bool {
             .filter(|sparse| *sparse || shared.worktree_config && !env_config),
     ];
     if settings == [None, None] {
-        return index_may_leave_out_files(root, &gitdir);
+        return index_may_leave_out_files(root, &gitdir, shared.object_hash);
     }
     settings.contains(&Some(true))
 }
 
 /// Whether the index in `gitdir` marks a file as left out of the checkout `root` that is not there,
-/// or cannot be read.
-fn index_may_leave_out_files(root: &Path, gitdir: &Path) -> bool {
+/// or cannot be read. `hash` is the one the repository names its objects by.
+fn index_may_leave_out_files(root: &Path, gitdir: &Path, hash: gix::hash::Kind) -> bool {
     use gix::index::{File, entry::Flags};
     use std::io::Read;
     /// Longer than the index of a repository with millions of files.
@@ -1264,27 +1264,40 @@ fn index_may_leave_out_files(root: &Path, gitdir: &Path) -> bool {
     if file.metadata().is_ok_and(|meta| meta.len() > INDEX_LIMIT) {
         return true;
     }
-    let Ok(index) = File::at(path, gix::hash::Kind::Sha1, false, Default::default()) else {
+    let Ok(index) = File::at(path, hash, false, Default::default()) else {
         return true;
     };
     index.entries().iter().any(|entry| {
-        // One marked by hand can still be there.
-        entry.flags.contains(Flags::SKIP_WORKTREE) && {
-            gix::path::from_bstr(entry.path(&index)).map_or(true, |path| {
-                let file = root.join(path);
-                off_limits(&file) || !is_there(&file)
-            })
-        }
+        // A sparse index has one entry for a folder of which every file is left out. The folder can
+        // be there all the same, with files that git does not track.
+        entry.flags.contains(Flags::SKIP_WORKTREE)
+            && (entry.mode.is_sparse()
+                // One marked by hand can still be there.
+                || gix::path::from_bstr(entry.path(&index)).map_or(true, |path| {
+                    let file = root.join(path);
+                    off_limits(&file) || !is_there(&file)
+                }))
     })
 }
 
 /// What one config file of a repository says about [`may_be_sparse_checkout`].
-#[derive(Default)]
 struct SparseSetting {
     /// `None` when it says nothing about it.
     sparse: Option<bool>,
     /// Whether it makes git read `config.worktree` too.
     worktree_config: bool,
+    /// What the repository names its objects by, and so how its index is written.
+    object_hash: gix::hash::Kind,
+}
+
+impl Default for SparseSetting {
+    fn default() -> Self {
+        Self {
+            sparse: None,
+            worktree_config: false,
+            object_hash: gix::hash::Kind::Sha1,
+        }
+    }
 }
 
 impl SparseSetting {
@@ -1294,7 +1307,7 @@ impl SparseSetting {
         const CONFIG_LIMIT: u64 = 1024 * 1024;
         let unknown = Self {
             sparse: Some(true),
-            worktree_config: false,
+            ..Default::default()
         };
         if off_limits(path) {
             return unknown;
@@ -1338,10 +1351,17 @@ impl SparseSetting {
                 }
                 setting.sparse = Some(false);
             }
-            if name.eq_ignore_ascii_case("extensions")
-                && let Some(on) = is_on("worktreeConfig")
-            {
-                setting.worktree_config = on;
+            if name.eq_ignore_ascii_case("extensions") {
+                if let Some(on) = is_on("worktreeConfig") {
+                    setting.worktree_config = on;
+                }
+                if let Some(format) = section.value("objectFormat") {
+                    // Git does not work in a repository with a format it does not know.
+                    let Ok(hash) = format.to_string().parse() else {
+                        return unknown;
+                    };
+                    setting.object_hash = hash;
+                }
             }
         }
         setting

@@ -578,8 +578,24 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
 
 /// Writes an index with the file `left-out`, marked as left out of the checkout if `skipped`.
 fn write_index(gitdir: &Path, skipped: bool) {
+    use gix::index::entry::Mode;
+    write_index_entry(
+        gitdir,
+        gix::hash::Kind::Sha1,
+        "left-out",
+        Mode::FILE,
+        skipped,
+    );
+}
+
+fn write_index_entry(
+    gitdir: &Path,
+    hash: gix::hash::Kind,
+    path: &str,
+    mode: gix::index::entry::Mode,
+    skipped: bool,
+) {
     use gix::index::{File, State, entry};
-    let hash = gix::hash::Kind::Sha1;
     let mut state = State::new(hash);
     let flags = match skipped {
         true => entry::Flags::EXTENDED | entry::Flags::SKIP_WORKTREE,
@@ -589,12 +605,46 @@ fn write_index(gitdir: &Path, skipped: bool) {
         Default::default(),
         hash.empty_blob(),
         flags,
-        entry::Mode::FILE,
-        "left-out".into(),
+        mode,
+        path.into(),
     );
     File::from_state(state, gitdir.join("index"))
         .write(Default::default(), Default::default())
         .unwrap();
+}
+
+#[test]
+fn a_folder_left_out_of_a_sparse_index_counts_when_it_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    // The folder still holds a file that git does not track.
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/untracked"), "").unwrap();
+    let mode = gix::index::entry::Mode::DIR;
+    write_index_entry(&git, gix::hash::Kind::Sha1, "sub/", mode, true);
+    assert!(may_be_sparse_checkout_with(root, false));
+}
+
+#[test]
+fn the_index_of_a_sha256_repository_is_read() {
+    use gix::{hash::Kind, index::entry::Mode};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[extensions]\n\tobjectFormat = sha256\n",
+    )
+    .unwrap();
+    write_index_entry(&git, Kind::Sha256, "left-out", Mode::FILE, true);
+    assert_eq!(std::fs::read(git.join("index")).unwrap()[7], 3);
+    assert!(may_be_sparse_checkout_with(root, false));
+    // This tells that it was read: one that cannot be counts as sparse.
+    std::fs::write(root.join("left-out"), "").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, false));
 }
 
 #[test]
