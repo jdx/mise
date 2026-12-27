@@ -467,8 +467,9 @@ Key behavior differences to keep in mind:
   kept, without building again. It downloads only a flake input that a local
   build needs and that is no longer cached. The earlier copy stays in place. If
   a local build can't be relocated again, because an original is missing or
-  there is too little space, mise warns and prints the earlier path. A disk with
-  no room even for a new folder is still an error.
+  there is too little space, mise warns and prints the earlier path, after
+  checking that this copy hasn't changed. If mise finds that an original is
+  damaged, or the disk has no room even for a new folder, it stops with an error.
 - `mise nix run` runs the app on the host with your permissions in the current
   directory. On Linux, pass `--sandbox` to run it inside Bubblewrap with
   original `/nix/store` paths and no checkout, host environment, or network

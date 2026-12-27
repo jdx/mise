@@ -2,7 +2,7 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use eyre::{Result, ensure};
+use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -328,7 +328,10 @@ impl Entry {
             pending.write_all(digest)?;
             pending.write_all(&version.to_le_bytes())?;
             pending.as_file().sync_all()?;
-            pending.persist(self.transform_path())?;
+            let path = self.transform_path();
+            pending
+                .persist(&path)
+                .wrap_err_with(|| format!("could not write {}", path.display()))?;
         }
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o600))?;

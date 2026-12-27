@@ -589,6 +589,10 @@ fn a_build_that_another_version_relocated_is_relocated_again_once() -> Result<()
     fs::create_dir_all(blocked.join("entry"))?;
     let err = format!("{:#}", case.offline(local).unwrap_err());
     assert!(err.contains(&format!("delete {}", pin.display())), "{err}");
+    assert!(
+        err.contains(&format!("could not write {}", blocked.display())),
+        "{err}"
+    );
     assert_eq!(copies()?, before);
     fs::remove_dir_all(blocked)?;
     // A damaged one, or one that no trusted key signed, is an error.
