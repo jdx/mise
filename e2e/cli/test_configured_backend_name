@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# A tool configured by its full backend is found by its registry name, and the
+# other way round (https://github.com/jdx/mise/issues/17629).
+full="vfox:jdx/vfox-tiny"
+cat >mise.toml <<'TOML'
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+TOML
+mise install "$full@1.0.0"
+dir=$(mise where "$full")
+
+assert "mise where tiny" "$dir"
+assert "mise where tiny@1.0.0" "$dir"
+assert "mise where tiny 1.0.0" "$dir"
+assert_contains "mise outdated tiny" "$full"
+assert_contains "mise upgrade tiny -n" "Would install $full@1.1.0"
+assert_not_contains "mise upgrade -x tiny -n 2>&1" "Would install"
+
+# the config's own entry moves, and no second one is added
+mise upgrade tiny --bump
+assert_contains "cat mise.toml" "\"$full\" = \"3\""
+assert "mise ls --installed --json | jq 'has(\"tiny\")'" "false"
+
+mise uninstall "$full" --all
+cat >mise.toml <<'TOML'
+[tools]
+tiny = "1"
+TOML
+mise install tiny@1.0.0
+assert "mise where $full" "$(mise where tiny)"
+assert_contains "mise outdated $full" "tiny"
+assert_contains "mise upgrade $full -n" "Would install tiny@1.1.0"
+
+# A tool that nothing configures is not reported as up to date.
+for cmd in outdated upgrade; do
+  assert_contains "mise $cmd dummy 2>&1" "dummy is not configured here"
+  assert_not_contains "mise $cmd dummy 2>&1" "All tools are up to date"
+done

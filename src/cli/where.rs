@@ -1,9 +1,15 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use eyre::Result;
 
+use super::configured_args::sole_configured;
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::errors::Error;
-use crate::toolset::ToolsetBuilder;
+use crate::toolset::{
+    ToolRequestSet, ToolVersion, ToolsetBuilder, apply_config_options_to_runtime_arg,
+};
 
 /// Show the install directory of a tool version
 ///
@@ -42,51 +48,82 @@ impl Where {
         let config = Config::get().await?;
         // A version named on the command line carries no install options.
         let named_here = self.tool.tvr.is_some() || self.asdf_version.is_some();
-        // The options a configuration sets for the tool apply to a version named
-        // here too (as `tool@version` or `tool version`), as they do for
-        // `mise x tool@version`.
-        let named = match (self.tool.tvr.clone(), &self.asdf_version) {
-            (Some(tvr), _) => Some(tvr),
-            (None, Some(version)) => self.tool.clone().with_version(version).tvr,
-            (None, None) => None,
+        if named_here {
+            let tool = match (self.tool.tvr.is_some(), &self.asdf_version) {
+                (false, Some(version)) => self.tool.with_version(version),
+                _ => self.tool,
+            };
+            return where_version(&config, tool).await;
+        }
+        let ts = ToolsetBuilder::new().build(&config).await?;
+        let configured = ts.versions.keys().map(|ba| ba.as_ref());
+        let tool = sole_configured(configured, &self.tool)?.unwrap_or(self.tool);
+        let tvr = match ts.versions.get(tool.ba.as_ref()) {
+            Some(tvl) => tvl
+                .os_supported_requests()
+                .next()
+                .cloned()
+                .ok_or_else(|| eyre::eyre!("{} does not have an active version", tool.ba))?,
+            None => tool.with_version("latest").tvr.unwrap(),
         };
-        let tvr = match named {
-            Some(tvr) => crate::toolset::apply_config_options_to_runtime_arg(
-                config.get_tool_request_set().await?,
-                tvr,
-            ),
-            None => {
-                let ts = ToolsetBuilder::new().build(&config).await?;
-                match ts.versions.get(self.tool.ba.as_ref()) {
-                    Some(tvl) => tvl.os_supported_requests().next().cloned().ok_or_else(|| {
-                        eyre::eyre!("{} does not have an active version", self.tool.ba)
-                    })?,
-                    None => self.tool.with_version("latest").tvr.unwrap(),
-                }
-            }
-        };
-
         let tv = tvr.resolve(&config, &Default::default()).await?;
+        if !tv.backend()?.is_version_installed(&config, &tv, true) {
+            return Err(not_installed(&tv));
+        }
+        miseprintln!("{}", tv.install_path().to_string_lossy());
+        Ok(())
+    }
+}
 
-        if tv.backend()?.is_version_installed(&config, &tv, true) {
-            miseprintln!("{}", tv.install_path().to_string_lossy());
-            Ok(())
-        } else if let Some(dir) = (named_here && !tv.resolved_from_lockfile())
-            .then(|| installed_variant(&tv))
-            .transpose()?
-            .flatten()
-        {
-            // The version was installed with options a configuration sets; the one
-            // named here carries none.
+/// Prints where the version named on the command line is installed: under the name
+/// given, or else under the name the configuration has for the same tool.
+async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
+    let trs = config.get_tool_request_set().await?;
+    let tv = resolve_named(config, trs, &tool).await?;
+    if let Some(dir) = named_install_dir(config, &tv)? {
+        miseprintln!("{}", dir.to_string_lossy());
+        return Ok(());
+    }
+    if let Some(configured) = sole_configured(trs.tools.keys().map(|ba| ba.as_ref()), &tool)?
+        && configured.ba != tool.ba
+    {
+        let tv = resolve_named(config, trs, &configured).await?;
+        if let Some(dir) = named_install_dir(config, &tv)? {
             miseprintln!("{}", dir.to_string_lossy());
-            Ok(())
-        } else {
-            Err(Error::VersionNotInstalled(
-                Box::new(tv.ba().clone()),
-                tv.version,
-            ))?
+            return Ok(());
         }
     }
+    Err(not_installed(&tv))
+}
+
+/// The options a configuration sets for the tool apply to a version named on the
+/// command line too (as `tool@version` or `tool version`), as they do for
+/// `mise x tool@version`.
+async fn resolve_named(
+    config: &Arc<Config>,
+    trs: &ToolRequestSet,
+    tool: &ToolArg,
+) -> Result<ToolVersion> {
+    let tvr = tool.tvr.clone().expect("a version was named");
+    apply_config_options_to_runtime_arg(trs, tvr)
+        .resolve(config, &Default::default())
+        .await
+}
+
+fn named_install_dir(config: &Arc<Config>, tv: &ToolVersion) -> Result<Option<PathBuf>> {
+    if tv.backend()?.is_version_installed(config, tv, true) {
+        return Ok(Some(tv.install_path()));
+    }
+    if tv.resolved_from_lockfile() {
+        return Ok(None);
+    }
+    // The version was installed with options a configuration sets; the one named
+    // here carries none.
+    installed_variant(tv)
+}
+
+fn not_installed(tv: &ToolVersion) -> eyre::Report {
+    Error::VersionNotInstalled(Box::new(tv.ba().clone()), tv.version.clone()).into()
 }
 
 /// The installation of `tv`'s tool and version made with install options, when the
@@ -94,7 +131,7 @@ impl Where {
 /// several, which one is meant depends on options the command line did not give,
 /// so it is an error that lists them rather than a guess (the version link names
 /// only the most recent one).
-fn installed_variant(tv: &crate::toolset::ToolVersion) -> Result<Option<std::path::PathBuf>> {
+fn installed_variant(tv: &ToolVersion) -> Result<Option<PathBuf>> {
     let mut variants = crate::install_layout::resolver::variants_of(tv);
     if variants.len() > 1 {
         let list = variants

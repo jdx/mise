@@ -38,6 +38,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 
+use super::configured_args::{ConfiguredArgs, backend_args_match};
 use super::deps::upgrade as deps_upgrade;
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
@@ -860,14 +861,39 @@ impl Upgrade {
             Config::get().await?
         };
         let mut explicit_config_bumps = Vec::new();
-        if self.bump && !self.tool.is_empty() {
-            let effective = self.toolset_builder().build_unresolved(&config)?;
+        let mut all_named_configured = true;
+        // A group leaves tools out by their configured names, and another name of
+        // the same backend is a tool it may still take.
+        let exclude_other_names = !self.exclude.is_empty() && !self.fail_unchecked;
+        let effective = (!self.tool.is_empty() || exclude_other_names)
+            .then(|| self.toolset_builder().build_unresolved(&config))
+            .transpose()?;
+        if let Some(effective) = &effective {
+            let configured = || effective.versions.keys().map(|ba| ba.as_ref());
+            let named = ConfiguredArgs::new(configured(), &self.tool, self.inactive)?;
+            named.warn_unmatched(configured());
+            all_named_configured = named.all_matched();
+            self.tool = named.tools;
+            if exclude_other_names {
+                // Only the name of an excluded tool counts, not a version.
+                for tool in &mut self.exclude {
+                    tool.version = None;
+                    tool.tvr = None;
+                }
+                self.exclude =
+                    ConfiguredArgs::new(configured(), &self.exclude, self.inactive)?.tools;
+            }
+        }
+        if self.bump
+            && !self.tool.is_empty()
+            && let Some(effective) = &effective
+        {
             for tool in &self.tool {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
                 let Some((configured_ba, configured_request)) =
-                    effective_persistable_request(&effective, &tool.ba)
+                    effective_persistable_request(effective, &tool.ba)
                 else {
                     if let Some((_, versions)) = effective
                         .versions
@@ -1367,7 +1393,7 @@ impl Upgrade {
             };
             if bump_outdated.is_empty() && !has_explicit_config_bumps {
                 // A tool whose check failed may still be out of date.
-                if checked.unchecked.is_empty() {
+                if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
             } else if !bump_outdated.is_empty() {
@@ -2659,12 +2685,6 @@ fn writable_source(source: &ToolSource) -> bool {
         source,
         ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
     )
-}
-
-fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {
-    let left = left.all_fulls();
-    let right = right.all_fulls();
-    left.iter().any(|identity| right.contains(identity))
 }
 
 fn explicit_bump_is_installed(
