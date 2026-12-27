@@ -318,6 +318,34 @@ fn a_graph_folder_linked_to_a_share_is_not_looked_at() {
 }
 
 #[test]
+fn a_file_on_a_share_in_the_main_checkout_stands_for_none_in_a_worktree() {
+    use mise_util::git::main_checkout_equivalent;
+    let Some(tmp) = project() else { return };
+    let base = tmp.path().canonicalize().unwrap();
+    let (main, worktree) = (base.join("main"), base.join("wt"));
+    let private = main.join(".git/worktrees/wt");
+    for dir in [&private, &worktree] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(private.join("commondir"), "../..\n").unwrap();
+    fs::write(private.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+    let dotgit = worktree.join(".git");
+    fs::write(private.join("gitdir"), format!("{}\n", dotgit.display())).unwrap();
+    fs::write(&dotgit, format!("gitdir: {}\n", private.display())).unwrap();
+    symlink_dir(SHARE, main.join("sub")).unwrap();
+
+    let _safe = SafeMode::on();
+    let equivalent = |path: &str| main_checkout_equivalent(&worktree.join(path));
+    assert_eq!(
+        equivalent("other/mise.toml"),
+        Some(main.join("other/mise.toml"))
+    );
+    // The share does not exist, so one that was looked for there would be taken for missing.
+    assert_eq!(equivalent("sub/mise.toml"), None);
+}
+
+#[test]
 fn a_git_link_to_a_share_is_a_repository_of_its_own() {
     use mise_util::git::{
         checkout_of, has_dot_git, in_linked_worktree, linked_worktrees, main_checkout_equivalent,

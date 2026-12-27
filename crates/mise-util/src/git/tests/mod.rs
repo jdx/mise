@@ -627,6 +627,25 @@ fn a_folder_left_out_of_a_sparse_index_counts_when_it_is_there() {
     assert!(may_be_sparse_checkout_with(root, false));
 }
 
+/// Its index can be a split one, with the entries in a file whose name is not known.
+#[cfg(unix)]
+#[test]
+fn a_git_folder_that_cannot_be_listed_may_be_sparse() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    write_index(&git, false);
+    assert!(!may_be_sparse_checkout_with(root, false));
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // root can list any folder
+    let unreadable = std::fs::read_dir(&git).is_err();
+    let sparse = may_be_sparse_checkout_with(root, false);
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(sparse, unreadable);
+}
+
 #[test]
 fn the_index_of_a_sha256_repository_is_read() {
     use gix::{hash::Kind, index::entry::Mode};

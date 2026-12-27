@@ -1233,15 +1233,24 @@ fn index_may_leave_out_files(root: &Path, gitdir: &Path, hash: gix::hash::Kind) 
     use std::io::Read;
     /// Longer than the index of a repository with millions of files.
     const INDEX_LIMIT: u64 = 1024 * 1024 * 1024;
-    // The entries of a split index are in another file, which these name.
-    let is_split = |entry: std::fs::DirEntry| {
-        entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("sharedindex.")
+    // The entries of a split index are in another file, which these name. A folder that cannot be
+    // listed may hold one, unless it is not there.
+    let is_not_split = |entry: std::io::Result<std::fs::DirEntry>| {
+        entry.is_ok_and(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+        })
     };
-    if std::fs::read_dir(gitdir).is_ok_and(|entries| entries.flatten().any(is_split)) {
-        return true;
+    match std::fs::read_dir(gitdir) {
+        Ok(mut entries) => {
+            if !entries.all(is_not_split) {
+                return true;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
     }
     let path = gitdir.join("index");
     if off_limits(&path) {
@@ -1419,7 +1428,7 @@ pub fn main_checkout_equivalent(path: &Path) -> Option<PathBuf> {
                 // as the global config or a project trusted earlier. A path
                 // that does not exist in the main checkout still maps; the
                 // caller refuses it on its own.
-                if equiv.canonicalize().is_ok_and(|real| real != equiv) {
+                if off_limits(&equiv) || equiv.canonicalize().is_ok_and(|real| real != equiv) {
                     return None;
                 }
                 return (equiv != path).then_some(equiv);
