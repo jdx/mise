@@ -106,3 +106,38 @@ finally:
     except ProcessLookupError:
         pass
 PY
+
+# A command started by a template's exec() does not outlive mise when only mise is signalled.
+cat >mise.toml <<'TOML'
+[doctor.checks.template]
+run = "{{ exec(command='touch exec-started; sleep 3; touch exec-finished; echo touch run-started') }}"
+TOML
+python3 - <<'PY'
+import os
+import signal
+import subprocess
+import time
+
+for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+    for file in ("exec-started", "exec-finished"):
+        if os.path.exists(file):
+            os.unlink(file)
+    child = subprocess.Popen(
+        ["mise", "doctor", "project"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not os.path.exists("exec-started"):
+            assert child.poll() is None, child.returncode
+            assert time.monotonic() < deadline, "template failed to start"
+            time.sleep(.05)
+        child.send_signal(sig)
+        assert child.wait(timeout=15) == code, child.returncode
+        assert os.path.exists("exec-finished"), "mise exited before the template's command"
+        assert not os.path.exists("run-started"), "the check ran after the signal"
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY

@@ -436,10 +436,28 @@ async fn run_check(
 
 /// Render a command off the async thread, since a template's `exec` blocks and would hold up
 /// the checks running alongside this one.
+///
+/// Dropping the future, as a shutdown signal does, waits for the render: nothing else would
+/// stop the command `exec` started, and it must not outlive mise.
 async fn render_command(config_file: &Arc<dyn ConfigFile>, command: &str) -> Result<String> {
     let config_file = config_file.clone();
     let command = command.to_string();
-    tokio::task::spawn_blocking(move || config_file.render_doctor_command(&command)).await?
+    let (rendering, finished) = std::sync::mpsc::channel::<()>();
+    let _wait = WaitOnDrop(finished);
+    tokio::task::spawn_blocking(move || {
+        let _rendering = rendering;
+        config_file.render_doctor_command(&command)
+    })
+    .await?
+}
+
+/// Blocks when dropped until the sending half is gone.
+struct WaitOnDrop(std::sync::mpsc::Receiver<()>);
+
+impl Drop for WaitOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.recv();
+    }
 }
 
 /// Run one of the check's commands with its shell, directory and timeout.

@@ -227,7 +227,9 @@ why a check failed, run its command yourself:
 mise exec -- pkg-config --exists openssl
 ```
 
-Interrupting `mise doctor project` stops every running check.
+Interrupting `mise doctor project` stops every running check. If a check's
+template is running a command with `exec()`, mise waits for that command to end
+before it exits.
 
 A passing report says that this machine meets the declared requirements. It
 does not make the environment reproducible; keep tool and application
