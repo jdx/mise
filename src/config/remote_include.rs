@@ -98,25 +98,17 @@ async fn apply_in_safe_mode(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFil
 async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFile>> {
     let parent = cf.get_path();
     let mut fragments = vec![];
-    let mut total = 0;
-    // Counted apart from `total`, since a file that is no valid include is fetched as well.
-    let fetchable = AtomicU64::new(SAFE_MODE_TOTAL_LIMIT);
+    let allowance = AtomicU64::new(SAFE_MODE_TOTAL_LIMIT);
     for reference in cf.unrendered_includes() {
         let loaded = match SafeInclude::of(parent, reference) {
-            Some(include) => include.load(parent, reference, &fetchable).await?,
+            Some(include) => include.load(parent, reference, &allowance).await?,
             None => {
                 debug!("safe mode skips the config include {reference}");
                 None
             }
         };
         match loaded {
-            Some(fragment) => {
-                total += fragment.1.len() as u64;
-                if total > SAFE_MODE_TOTAL_LIMIT {
-                    return Err(includes_too_large(parent));
-                }
-                fragments.push(fragment);
-            }
+            Some(fragment) => fragments.push(fragment),
             None => record_safe_mode_skip(|| {
                 format!(
                     "the config include `{reference}` of {}",
@@ -131,13 +123,46 @@ async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFi
     merge(cf, fragments)
 }
 
+/// The local includes of `cf` that safe mode skips because there is no such file. Outside safe
+/// mode a missing one fails the command.
+pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
+    let parent = cf.get_path();
+    if !Settings::safe_mode() || is_global_config(parent) {
+        return vec![];
+    }
+    cf.unrendered_includes()
+        .iter()
+        .filter_map(|reference| match SafeInclude::of(parent, reference) {
+            Some(SafeInclude::Local { path, resolved }) if !resolved.is_file() => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Takes the size of `body` from the bytes that the includes of `parent` may still hold.
+fn charge(allowance: &AtomicU64, body: &str, parent: &Path) -> Result<()> {
+    let left = allowance
+        .load(Ordering::Relaxed)
+        .checked_sub(body.len() as u64)
+        .ok_or_else(|| includes_too_large(parent))?;
+    allowance.store(left, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Fails the command, where another problem with a fetch only skips the include.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the config includes of {parent} are larger than {} MiB together, the most mise reads in safe \
+     mode",
+    SAFE_MODE_TOTAL_LIMIT / 1024 / 1024
+)]
+struct IncludesTooLarge {
+    parent: String,
+}
+
 fn includes_too_large(parent: &Path) -> eyre::Report {
-    eyre!(
-        "the config includes of {} are larger than {} MiB together, the most mise reads in safe \
-         mode",
-        file::display_path(parent),
-        SAFE_MODE_TOTAL_LIMIT / 1024 / 1024
-    )
+    let parent = file::display_path(parent);
+    IncludesTooLarge { parent }.into()
 }
 
 /// An include that safe mode reads for project config. Reading it runs no code, takes no
@@ -182,12 +207,13 @@ impl SafeInclude {
 
     /// The fragment, or `None` when it cannot be had here, such as a private repository
     /// without a token or a file the checkout lacks. Safe mode goes on without it then, as
-    /// without one it does not read. `fetchable` is how many bytes may still be fetched.
+    /// without one it does not read. `allowance` is how many bytes may still be read or fetched,
+    /// and goes down by what this took, also for a fetched file that is no valid include.
     async fn load(
         self,
         parent: &Path,
         reference: &str,
-        fetchable: &AtomicU64,
+        allowance: &AtomicU64,
     ) -> Result<Option<(PathBuf, String)>> {
         match self {
             Self::Local { path, resolved } => {
@@ -200,27 +226,52 @@ impl SafeInclude {
                     return Ok(None);
                 }
                 // The path that was checked is the one read.
-                let body = file::read_config_to_string(&resolved)?;
+                let body = match file::read_config_to_string(&resolved) {
+                    Ok(body) => body,
+                    // Such as a file this user may not read. One that is too large or is not
+                    // text is broken, and fails like one with a syntax error.
+                    Err(err)
+                        if err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|err| err.kind() != std::io::ErrorKind::InvalidData) =>
+                    {
+                        warn_once!(
+                            "skipping the config include {reference} of {}: {err:#}",
+                            file::display_path(parent)
+                        );
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                };
+                charge(allowance, &body, parent)?;
                 check_fragment(&body, parent, reference)?;
                 Ok(Some((path, body)))
             }
-            Self::GitHub(source) => match load(parent, reference, Some((&source, fetchable))).await
-            {
-                Ok(fragment) => Ok(Some(fragment)),
-                Err(err) if BodyTooLarge::is_cause_of(&err) => Err(includes_too_large(parent)),
-                // The deferred cleanup may not fetch, which is nothing to warn about.
-                Err(err) if mise_util::network::is_suspended() => {
-                    debug!("safe mode skips the config include {reference}: {err:#}");
-                    Ok(None)
+            Self::GitHub(source) => {
+                let before = allowance.load(Ordering::Relaxed);
+                match load(parent, reference, Some((&source, allowance))).await {
+                    Ok(fragment) => {
+                        // A cached copy was not fetched, so nothing has counted it yet.
+                        if allowance.load(Ordering::Relaxed) == before {
+                            charge(allowance, &fragment.1, parent)?;
+                        }
+                        Ok(Some(fragment))
+                    }
+                    Err(err) if err.is::<IncludesTooLarge>() => Err(err),
+                    // The deferred cleanup may not fetch, which is nothing to warn about.
+                    Err(err) if mise_util::network::is_suspended() => {
+                        debug!("safe mode skips the config include {reference}: {err:#}");
+                        Ok(None)
+                    }
+                    Err(err) => {
+                        warn_once!(
+                            "skipping the config include {reference} of {}: {err:#}",
+                            file::display_path(parent)
+                        );
+                        Ok(None)
+                    }
                 }
-                Err(err) => {
-                    warn_once!(
-                        "skipping the config include {reference} of {}: {err:#}",
-                        file::display_path(parent)
-                    );
-                    Ok(None)
-                }
-            },
+            }
         }
     }
 }
@@ -256,18 +307,26 @@ impl GitHubFile {
     /// Boxed, as every config load holds the future of [`load`], which would otherwise be
     /// too large for the stack.
     ///
-    /// Fails once the file is larger than `fetchable`, which goes down by its size otherwise.
+    /// Fails with [`IncludesTooLarge`] once the file is larger than `allowance`, which goes
+    /// down by its size otherwise.
     fn fetch<'a>(
         &'a self,
-        fetchable: &'a AtomicU64,
+        allowance: &'a AtomicU64,
+        parent: &'a Path,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
-            let limit = fetchable.load(Ordering::Relaxed);
+            let limit = allowance.load(Ordering::Relaxed);
             let body = mise_util::untrusted_hosts::with_untrusted_url_scope(
                 crate::packslip::fetch_github_config(&self.repo, &self.commit, &self.path, limit),
             )
-            .await?;
-            fetchable.store(limit.saturating_sub(body.len() as u64), Ordering::Relaxed);
+            .await
+            .map_err(|err| match BodyTooLarge::is_cause_of(&err) {
+                true => includes_too_large(parent),
+                false => err,
+            })?;
+            // The download was limited before it was decoded, which makes bytes that are not
+            // UTF-8 longer.
+            charge(allowance, &body, parent)?;
             Ok(body)
         })
     }
@@ -333,7 +392,7 @@ async fn load(
     // A body is only cached once it is known to load, so a bad edit upstream
     // can never replace a copy that works.
     let fetched = match github {
-        Some((source, fetchable)) => match source.fetch(fetchable).await {
+        Some((source, allowance)) => match source.fetch(allowance, parent).await {
             // Not the parser's message: it quotes the file, which only the operator's
             // token may be able to read, and the project's author may see this output.
             Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(eyre!(

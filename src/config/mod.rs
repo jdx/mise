@@ -823,6 +823,21 @@ impl Config {
             })
     }
 
+    /// The includes that safe mode skipped as missing, as patterns, so that `hook-env` notices
+    /// when one is created.
+    pub fn missing_include_watches(&self) -> impl Iterator<Item = WatchFilePattern> {
+        self.config_files
+            .values()
+            .flat_map(|cf| remote_include::missing_in_safe_mode(cf.as_ref()))
+            .filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy();
+                Some(WatchFilePattern {
+                    patterns: vec![glob::Pattern::escape(&name)],
+                    root: Some(path.parent()?.to_path_buf()),
+                })
+            })
+    }
+
     fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {
         let Ok(set) = self.daemons() else {
             return vec![];
@@ -1461,6 +1476,7 @@ impl Config {
                     .map(WatchFilePattern::from),
             )
             .chain(self.daemon_label_watches())
+            .chain(self.missing_include_watches())
             .collect())
     }
 
