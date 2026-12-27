@@ -360,8 +360,9 @@ pub(super) fn config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
         // Only regular files are config. A checkout can ship a config name
         // that links to a device or is a pipe, and reading one of those whole
         // never ends. `is_file` follows symlinks, so a link to a real file
-        // still loads.
-        .filter(|path| path.is_file())
+        // still loads. The matches are cached, so one may lead to a network
+        // share by now.
+        .filter(|path| !skip_config_on_share(path) && path.is_file())
         .filter(|path| {
             if path.parent().is_some_and(is_conf_d_file) {
                 return is_conf_d_folder_file(path);
