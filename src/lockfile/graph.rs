@@ -877,8 +877,9 @@ impl SidecarWrites {
             let target = dir.join(name);
             let contents = normalize_newlines(&contents).into_owned();
             // Compare normalized text so a CRLF working copy of an unchanged
-            // sidecar is left exactly as git checked it out. A link to a share is replaced
-            // without a look at the file there.
+            // sidecar is left exactly as git checked it out. A link to a share counts as changed
+            // without a look at the file there: `mise lock` then refuses it, as it does any linked
+            // graph that changed, and a save outside a transaction replaces the link.
             let on_disk = (!on_share && !skip_config_on_share(&target))
                 .then(|| std::fs::read_to_string(&target).ok())
                 .flatten()
@@ -1065,7 +1066,7 @@ mod tests {
         save.prepare(&graph, "pypi:fixture", "1.0.0", None, &BTreeMap::new())
             .unwrap();
         assert!(is_checked());
-        // The link is replaced, and not what it leads to.
+        // Outside a transaction the link is replaced, and not what it leads to.
         save.publish_files().unwrap();
         assert!(!dir.join("uv.lock").is_symlink());
     }
