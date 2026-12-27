@@ -313,7 +313,7 @@ fn config_roots_report_a_folder_that_cannot_be_listed() -> Result<()> {
         assert_eq!(avoiding, plain?, "{pattern}");
         if !pattern.starts_with("absent") {
             assert_eq!(avoiding.0, [root.join("apps/open/web")], "{pattern}");
-            assert_eq!(avoiding.1, [locked.clone()], "{pattern}");
+            assert_eq!(avoiding.1, std::slice::from_ref(&locked), "{pattern}");
         }
     }
     Ok(())
