@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::includes::{TASK_DIR_ENTRY_LIMIT, is_task_path_excluded_as_written};
 use super::trust::{record_safe_mode_skip, skip_task_file_outside};
+use crate::config::config_file::config_root::is_link;
 use crate::config::discovery::{glob, glob_literal_parent};
 use crate::config::windows_share::{leads_to_network_share, tree_reaches_network_share};
 
@@ -387,9 +388,7 @@ impl<'a> TaskGlobWalker<'a> {
     /// may exclude it by where it resolves). Only a link leaves the folder it is in, and the
     /// walk is inside the bounds.
     fn enters(&mut self, path: &Path) -> bool {
-        let is_link = path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let is_link = is_link(path);
         // Asked before anything follows the link.
         let on_share = is_link && leads_to_network_share(path);
         if !on_share && !path.is_dir() {

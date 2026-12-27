@@ -6,50 +6,78 @@
 //! here before it looks at a path the project chose. Everything here is `false` on other
 //! systems, where a path names no server.
 
+use crate::config::config_file::config_root::is_link;
 use crate::dirs;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
 use std::sync::LazyLock;
 
-/// Whether `path` is on a network share that this process is not already working on.
-fn names_network_share(path: &Path) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
-        // a drive mounted in a folder has no letter
-        Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
-        _ => share_of(path).is_none_or(|share| !current_shares().contains(&share)),
-    }
+/// What a path on a network share starts with.
+#[derive(Debug, PartialEq, Eq)]
+enum Share {
+    /// `\\server\share`, in one spelling.
+    Unc(OsString, OsString),
+    /// A drive letter the user mapped to a share.
+    Drive(u8),
+    /// Another device, such as `\\.\pipe`, which can also name a server.
+    Device,
 }
 
-/// The server and share `path` is on, in one spelling.
-fn share_of(path: &Path) -> Option<(OsString, OsString)> {
+/// Whether `path` is on a network share that this process is not already working on.
+fn names_network_share(path: &Path) -> bool {
+    share_of(path, is_remote_drive)
+        .is_some_and(|share| share == Share::Device || !current_shares().contains(&share))
+}
+
+/// The share `path` is on, if any. `is_remote` tells a mapped drive from a local one.
+fn share_of(path: &Path, is_remote: impl Fn(u8) -> bool) -> Option<Share> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return None;
     };
     match prefix.kind() {
-        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            Some((server.to_ascii_lowercase(), share.to_ascii_lowercase()))
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            let letter = letter.to_ascii_uppercase();
+            is_remote(letter).then_some(Share::Drive(letter))
         }
-        _ => None,
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(Share::Unc(
+            server.to_ascii_lowercase(),
+            share.to_ascii_lowercase(),
+        )),
+        // a drive mounted in a folder has no letter
+        Prefix::Verbatim(name) if name.to_string_lossy().starts_with("Volume{") => None,
+        _ => Some(Share::Device),
     }
+}
+
+/// Whether the drive `letter` is mapped to a share, from what Windows knows of its drives.
+#[cfg(windows)]
+fn is_remote_drive(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // `DRIVE_REMOTE`, which windows-sys keeps behind another feature
+    const DRIVE_REMOTE: u32 = 4;
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a wide string that ends in a zero and outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_remote_drive(_letter: u8) -> bool {
+    false
 }
 
 /// The share the current directory is on, as written and behind a mapped drive. A project can be
 /// on a share itself, such as `\\wsl.localhost\Ubuntu`; the user then uses that one already, and
 /// a path that stays on it contacts nobody new.
-fn current_shares() -> &'static [(OsString, OsString)] {
-    static SHARES: LazyLock<Vec<(OsString, OsString)>> = LazyLock::new(|| {
+fn current_shares() -> &'static [Share] {
+    static SHARES: LazyLock<Vec<Share>> = LazyLock::new(|| {
         let Some(cwd) = dirs::CWD.as_ref() else {
             return vec![];
         };
         let resolved = cwd.canonicalize().ok();
         std::iter::once(cwd)
             .chain(&resolved)
-            .filter_map(|dir| share_of(dir))
+            .filter_map(|dir| share_of(dir, is_remote_drive))
             .collect()
     });
     &SHARES
@@ -79,7 +107,7 @@ pub(super) fn leads_to_network_share(path: &Path) -> bool {
         let mut followed = None;
         while let Some(component) = components.next() {
             walked.push(component);
-            if !matches!(component, Component::Normal(_)) || !walked.is_symlink() {
+            if !matches!(component, Component::Normal(_)) || !is_link(&walked) {
                 continue;
             }
             let (Ok(target), Some(dir)) = (std::fs::read_link(&walked), walked.parent()) else {
@@ -119,7 +147,8 @@ pub(super) fn tree_reaches_network_share(path: &Path, depth: usize, limit: usize
         if !seen.insert((resolved, depth)) {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&folder).max_depth(depth) {
+        let mut walk = walkdir::WalkDir::new(&folder).max_depth(depth).into_iter();
+        while let Some(entry) = walk.next() {
             let Ok(entry) = entry else {
                 return true;
             };
@@ -130,7 +159,11 @@ pub(super) fn tree_reaches_network_share(path: &Path, depth: usize, limit: usize
             if visited > limit {
                 return true;
             }
-            if entry.path_is_symlink() {
+            if is_link(entry.path()) {
+                if entry.file_type().is_dir() {
+                    // a junction that is taken for a plain folder
+                    walk.skip_current_dir();
+                }
                 if leads_to_network_share(entry.path()) {
                     return true;
                 }
@@ -165,11 +198,41 @@ mod tests {
 
     #[test]
     fn a_share_has_one_spelling() {
-        let share = share_of(Path::new(r"\\Server\Share\a"));
+        let of = |path: &str| share_of(Path::new(path), |letter| letter == b'Z');
+        let share = of(r"\\Server\Share\a");
         assert!(share.is_some());
-        assert_eq!(share, share_of(Path::new(r"\\?\UNC\server\share\b")));
-        assert_ne!(share, share_of(Path::new(r"\\server\other\a")));
-        assert_eq!(share_of(Path::new(r"C:\a")), None);
+        assert_eq!(share, of(r"\\?\UNC\server\share\b"));
+        assert_ne!(share, of(r"\\server\other\a"));
+        assert_eq!(of(r"C:\a"), None);
+        assert_eq!(of(r"z:\a"), Some(Share::Drive(b'Z')));
+        assert_eq!(of(r"\\?\Z:\a"), Some(Share::Drive(b'Z')));
+        assert_eq!(of(r"\\?\GLOBALROOT\Device\Mup\server"), Some(Share::Device));
+    }
+
+    #[test]
+    fn a_junction_on_the_way_to_a_network_share_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::create_dir(root.join("tasks")).unwrap();
+        for junction in ["junction", r"tasks\junction"] {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(root.join(junction))
+                .arg(root.join("real"))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink /J failed");
+        }
+        let tasks = root.join("tasks");
+        assert!(!leads_to_network_share(&root.join(r"junction\share")));
+        assert!(!tree_reaches_network_share(&tasks, usize::MAX, 100));
+        if symlink_dir(r"\\mise-test.invalid\share", root.join(r"real\share")).is_err() {
+            return; // this account may not create symlinks
+        }
+        assert!(leads_to_network_share(&root.join(r"junction\share")));
+        assert!(leads_to_network_share(&root.join(r"junction\share\a")));
+        assert!(tree_reaches_network_share(&tasks, usize::MAX, 100));
     }
 
     #[test]

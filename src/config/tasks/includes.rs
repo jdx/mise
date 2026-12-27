@@ -1,4 +1,5 @@
 use crate::config::config_file::ConfigFile;
+use crate::config::config_file::config_root::is_link;
 use crate::config::settings::{Settings, SettingsExt};
 use crate::file::display_path;
 use crate::remote_source::RemoteSource;
@@ -281,10 +282,10 @@ fn collect_bounded_task_files(
     // `root`, then every link to a directory
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let walk = WalkDir::new(&dir).into_iter().filter_entry(|entry| {
+        let mut walk = WalkDir::new(&dir).into_iter().filter_entry(|entry| {
             entry.depth() == 0 || !task_walk_skips_entry(entry.path(), false, excludes, bounds)
         });
-        for entry in walk {
+        while let Some(entry) = walk.next() {
             if visited >= limit {
                 bail!(
                     "task directory {} has more than {limit} entries; check it for symlinks that reach the same directories many times",
@@ -305,11 +306,15 @@ fn collect_bounded_task_files(
                 Err(err) => return Err(err.into()),
             };
             let path = entry.path();
-            if entry.depth() == 0 || !entry.path_is_symlink() {
+            if entry.depth() == 0 || !is_link(path) {
                 if entry.file_type().is_file() {
                     files.push(path.to_path_buf());
                 }
                 continue;
+            }
+            if entry.file_type().is_dir() {
+                // a junction that is taken for a plain folder
+                walk.skip_current_dir();
             }
             if leads_to_network_share(path) {
                 skip_task_file_outside(path, bounds);
@@ -467,9 +472,7 @@ pub(super) fn task_include_selects_script(
         };
         entry.push(name);
         let is_dir = i + 1 < components.len();
-        let is_link = entry
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let is_link = is_link(&entry);
         if task_walk_skips_entry(&entry, is_link && is_dir, &excludes, bounds) {
             return false;
         }
