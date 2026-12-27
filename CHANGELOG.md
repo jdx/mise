@@ -1,5 +1,49 @@
 # Changelog
 
+## [2026.12.20](https://github.com/jdx/mise/releases/tag/v2026.12.20) - 2026-12-27
+
+### 🚀 Features
+
+- **(completions)** load completion files shipped with the active tool by @jdx in [#17602](https://github.com/jdx/mise/pull/17602)
+- add mise plugins for OpenCode, Pi, Codex, GitHub Copilot CLI and Cursor by @jdx in [#17618](https://github.com/jdx/mise/pull/17618)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** retry service checks while systemd re-executes by @jdx in [#17612](https://github.com/jdx/mise/pull/17612)
+- **(install)** create version prefix links before installing dependent tools by @jdx in [#17604](https://github.com/jdx/mise/pull/17604)
+- **(nix)** update jdix to 1.7.0 to install more packages by @jdx in [#17593](https://github.com/jdx/mise/pull/17593)
+- **(nix)** lock the other platforms when one has a different version by @jdx in [#17621](https://github.com/jdx/mise/pull/17621)
+- **(prune)** leave due versions to a mise that sees all processes by @jdx in [#17592](https://github.com/jdx/mise/pull/17592)
+- **(prune)** keep a due version that was installed again by @jdx in [#17599](https://github.com/jdx/mise/pull/17599)
+- **(prune)** keep links to a version that is being installed by @jdx in [#17617](https://github.com/jdx/mise/pull/17617)
+- **(prune)** keep the versions of a config that can't be read by @jdx in [#17615](https://github.com/jdx/mise/pull/17615)
+- **(shims)** do not warn about the configs of other projects by @jdx in [#17605](https://github.com/jdx/mise/pull/17605)
+- **(skills)** link Claude to existing global skills during sync by @jdx in [#17601](https://github.com/jdx/mise/pull/17601)
+- **(task)** keep shared daemons running until the last run finishes by @jdx in [#17622](https://github.com/jdx/mise/pull/17622)
+- **(task)** inherit the active environment for cwd tasks in subdirectories by @jdx in [#17623](https://github.com/jdx/mise/pull/17623)
+
+### 📚 Documentation
+
+- **(nix)** explain why unfree packages are refused by @jdx in [#17611](https://github.com/jdx/mise/pull/17611)
+- redesign the mise site and add interactive project guides by @jdx in [#17600](https://github.com/jdx/mise/pull/17600)
+- add a setup planner, downloadable projects and a searchable settings reference by @jdx in [#17608](https://github.com/jdx/mise/pull/17608)
+- highlight TOML examples and show a live task graph beside the playground editor by @jdx in [#17613](https://github.com/jdx/mise/pull/17613)
+- showcase automated update PRs and guide teams from setup to CI by @jdx in [#17616](https://github.com/jdx/mise/pull/17616)
+
+### ⚡ Performance
+
+- **(bootstrap)** avoid downloading unrelated files for Git casks with only_path by @jdx in [#17610](https://github.com/jdx/mise/pull/17610)
+
+### 🧪 Testing
+
+- **(bootstrap)** wait for a launched macOS app before checking that it is running by @jdx in [#17614](https://github.com/jdx/mise/pull/17614)
+
+### 📦️ Dependency Updates
+
+- update cargo-jdx dependencies by @jdx-aube-lock[bot] in [#17597](https://github.com/jdx/mise/pull/17597)
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17596](https://github.com/jdx/mise/pull/17596)
+- resolve linked Cargo updates together under a release cutoff by @jdx in [#17606](https://github.com/jdx/mise/pull/17606)
+
 ## [2026.12.19](https://github.com/jdx/mise/releases/tag/v2026.12.19) - 2026-12-26
 
 ### 🚀 Features
