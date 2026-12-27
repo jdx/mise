@@ -1142,8 +1142,9 @@ struct WrongSkillFile {
 /// other is removed. So are the directories this leaves empty, which not every
 /// source of the files shows: what is left depends on the lists alone.
 ///
-/// With `required`, the skills inside all have to be there; otherwise one whose
-/// directory is missing is passed over.
+/// With `required`, the skills inside all have to be there. Otherwise one with no
+/// SKILL.md may miss files: it is still to be fetched, and its directory can be
+/// there for a file that is a resource of its own.
 fn check_signed_skills(
     dir: &Path,
     rel: &str,
@@ -1161,7 +1162,6 @@ fn check_signed_skills(
             let files = files.iter().map(|f| (root.join(&f.path), f)).collect();
             Some((root, files))
         })
-        .filter(|(root, _)| required || root.is_dir())
         .collect();
     // Whether the innermost list that applies to a path has it, if one applies.
     let listed = |path: &Path| {
@@ -1171,14 +1171,18 @@ fn check_signed_skills(
             .max_by_key(|(root, _)| root.components().count())
             .map(|(_, files)| files.contains_key(path))
     };
-    for (path, file) in lists.iter().flat_map(|(_, files)| files) {
-        if listed(path) != Some(true) {
-            continue;
+    for (root, files) in &lists {
+        let whole = required || root == dir || root.join("SKILL.md").is_file();
+        for (path, file) in files {
+            if listed(path) != Some(true) {
+                continue;
+            }
+            if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                check_skill_file(path, file)?;
+            } else if whole {
+                bail!("the packslip lists {}, which was not found", file.path);
+            }
         }
-        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            bail!("the packslip lists {}, which was not found", file.path);
-        }
-        check_skill_file(path, file)?;
     }
     for entry in walkdir::WalkDir::new(dir).min_depth(1).contents_first(true) {
         let entry = entry?;
@@ -3458,11 +3462,15 @@ mod tests {
 
     #[test]
     fn a_missing_inner_skill_fails_only_where_it_is_required() {
-        let files = [ResourceFile::new("SKILL.md", b"skill")];
+        let outer = [ResourceFile::new("SKILL.md", b"skill")];
+        let inner = [
+            ResourceFile::new("SKILL.md", b"skill"),
+            ResourceFile::new("a.md", b"a"),
+        ];
         let skills = [
-            ("skills/s", &files[..]),
-            ("skills/s/inner", &files[..]),
-            ("skills/other", &files[..]),
+            ("skills/s", &outer[..]),
+            ("skills/s/inner", &inner[..]),
+            ("skills/other", &outer[..]),
         ];
         let dir = tempfile::tempdir().unwrap();
         let check = |required| check_signed_skills(dir.path(), "skills/s", &skills, required);
@@ -3471,15 +3479,31 @@ mod tests {
         check(false).unwrap();
         assert!(check(true).is_err());
 
-        let skill_md = dir.path().join("inner/SKILL.md");
+        // A file of it that was fetched by itself is not the skill, and stays.
+        let a = dir.path().join("inner/a.md");
         file::create_dir_all(dir.path().join("inner")).unwrap();
-        assert!(check(false).is_err());
+        file::write(&a, "a").unwrap();
+        check(false).unwrap();
+        assert!(a.is_file());
+        assert!(check(true).is_err());
+        // Unless the outer skill lists what is missing.
+        let both = [
+            ResourceFile::new("SKILL.md", b"skill"),
+            ResourceFile::new("inner/SKILL.md", b"skill"),
+        ];
+        let skills = [("skills/s", &both[..]), ("skills/s/inner", &inner[..])];
+        assert!(check_signed_skills(dir.path(), "skills/s", &skills, false).is_err());
+
+        let skill_md = dir.path().join("inner/SKILL.md");
         file::write(&skill_md, "skill").unwrap();
         check(false).unwrap();
         check(true).unwrap();
         file::write(&skill_md, "changed").unwrap();
         assert!(check(false).unwrap_err().is::<WrongSkillFile>());
         assert!(check(true).is_err());
+        file::write(&skill_md, "skill").unwrap();
+        file::remove_file(&a).unwrap();
+        assert!(check(false).is_err());
     }
 
     #[test]
