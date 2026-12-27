@@ -21,7 +21,9 @@ use super::global_config::{
     is_project_link_to_global_config, override_config_files, system_config_files,
 };
 use super::tasks::include_glob::is_glob_pattern;
-use super::windows_share::{avoids_network_shares, skip_config_on_share, skip_on_share};
+use super::windows_share::{
+    avoids_network_shares, note_off_share, skip_config_on_share, skip_on_share,
+};
 use super::{config_file, settings};
 
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -203,8 +205,14 @@ fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         // The folders above are off the share, so this looks at no server, and only a link can
         // lead to one.
         current.retain(|path| {
-            path.symlink_metadata()
-                .is_ok_and(|_| !is_link(path) || !skip_on_share(path))
+            if path.symlink_metadata().is_err() {
+                return false;
+            }
+            if is_link(path) {
+                return !skip_on_share(path);
+            }
+            note_off_share(path);
+            true
         });
     }
     if pattern.ends_with(std::path::is_separator) {

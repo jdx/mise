@@ -6,9 +6,9 @@
 
 use super::*;
 use crate::config::miserc::find_miserc_files;
-use crate::config::safe_mode_skipped_source;
+use crate::config::{moved_to_share, safe_mode_skipped_source};
 use crate::file::display_path;
-use crate::hook_env::{HookEnvSession, files_on_share, files_with_config};
+use crate::hook_env::{HookEnvSession, files_on_share};
 use crate::lockfile::{
     GraphRef, Lockfile, UvLock, lockfile_exists, retain_sources_inside_monorepo,
 };
@@ -227,29 +227,38 @@ fn a_loaded_file_that_became_a_link_to_a_share_counts_as_changed() {
 }
 
 #[test]
-fn a_project_file_on_a_share_is_not_recorded_as_one_that_always_was() {
+fn only_a_file_that_moved_to_a_share_is_left_out_of_the_session() {
     let Some(tmp) = project() else { return };
     let _safe = SafeMode::on();
     let root = tmp.path();
-    let project_file = root.join(".mise.toml");
-    let include = root.join("include.toml");
+    let names = ["mise.toml", ".mise.toml", ".tool-versions", "mise.lock"];
+    let files = names.map(|name| root.join(name));
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    // Looked for by a wildcard, by name, and as a lockfile.
+    assert_eq!(
+        project_glob_in_dir(root, "mise.tom?").unwrap(),
+        [files[0].clone()]
+    );
+    let found = [".mise.toml", ".tool-versions"].map(String::from);
+    assert_eq!(config_paths_in_dir_with_filenames(root, &found).len(), 2);
+    assert!(lockfile_exists(&files[3]));
+    assert!(files_on_share(files.iter()).is_empty());
+
+    // mise never looked for this one as config, such as a template or a cached include.
     let named_by_user = root.join("template");
-    let mut files = vec![
-        project_file.clone(),
-        include.clone(),
-        root.join("mise.lock"),
-        named_by_user.clone(),
-    ];
-    for link in &files {
+    for link in files.iter().chain([&named_by_user]) {
+        let _ = fs::remove_file(link);
         symlink_file(format!(r"{SHARE}\x"), link).unwrap();
     }
-    files.push(root.join("mise.toml"));
-    // The project's own files were links to no share when they loaded, so they moved since.
-    let project_files = files_with_config(&project_file, vec![include]).collect();
-    assert_eq!(
-        files_on_share(files.iter(), &project_files),
-        [named_by_user]
-    );
+    assert!(files.iter().all(|file| moved_to_share(file)));
+    // Config that was on the share when it loaded, before the global `safe` setting was read.
+    let loaded_from_share = root.join("mise.local.toml");
+    symlink_file(format!(r"{SHARE}\x"), &loaded_from_share).unwrap();
+    assert!(skip_config_on_share(&loaded_from_share));
+    let on_share = [named_by_user, loaded_from_share];
+    assert_eq!(files_on_share(files.iter().chain(&on_share)), on_share);
 }
 
 #[test]

@@ -161,7 +161,7 @@ pub use trust::{
 };
 pub use warnings::warn_use_toml_disabled;
 use warnings::{warn_if_auto_env_files_exist, warn_if_use_toml_loads_home_tool_versions};
-pub use windows_share::{config_is_on_share, skip_config_on_share};
+pub use windows_share::{config_is_on_share, moved_to_share, skip_config_on_share};
 pub use write_target::{
     ALL_TOML_CONFIG_FILES, ConfigPathOptions, GlobalWriteSection, global_config_path,
     global_section_write_path, global_shared_config_path, local_toml_config_path,

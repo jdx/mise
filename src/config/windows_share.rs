@@ -190,7 +190,11 @@ pub fn config_is_on_share(path: &Path) -> bool {
 /// [`skip_config_on_share`] for a caller that knows [`avoids_network_shares`]. This asks for no
 /// settings, so it can run under a lock that loading them takes.
 pub(super) fn skip_on_share(path: &Path) -> bool {
-    if is_spelled_as_global(path) || !leads_to_network_share(path) {
+    if is_spelled_as_global(path) {
+        return false;
+    }
+    if !leads_to_network_share(path) {
+        note_off_share(path);
         return false;
     }
     // The link itself, so that a linked `.mise` is reported once and not for each file mise
@@ -207,6 +211,24 @@ pub(super) fn skip_on_share(path: &Path) -> bool {
         display_path(link)
     ));
     true
+}
+
+/// The paths of config this process found to lead to no share before it looked at them.
+static FOUND_OFF_SHARE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Keeps for [`moved_to_share`] that `path` leads to no share. Does nothing on other systems.
+pub(super) fn note_off_share(path: &Path) {
+    if cfg!(windows) {
+        FOUND_OFF_SHARE.lock().unwrap().insert(path.to_path_buf());
+    }
+}
+
+/// Whether safe mode must not look at `path` because it became a link to a network share since
+/// this process looked for config there, say through a checkout. A file that was on a share
+/// already has not moved: one the user put there, or config loaded before the global `safe`
+/// setting was read.
+pub fn moved_to_share(path: &Path) -> bool {
+    config_is_on_share(path) && FOUND_OFF_SHARE.lock().unwrap().contains(path)
 }
 
 /// Whether `path` is global or system config or a lockfile of it, by its spelling, or a folder on
