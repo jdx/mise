@@ -126,7 +126,7 @@ Repositories that share a preset such as
 same way. Translate the preset into one file, for example `upgrade-prs.toml` in
 the same repository:
 
-```toml [upgrade-prs.toml in myorg/renovate-config]
+```toml [upgrade-prs.toml]
 [upgrade_prs]
 minimum_release_age = "7d"
 automerge = true

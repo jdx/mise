@@ -87,10 +87,10 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 
 ### Share groups across repositories {#extends}
 
-To keep one set of rules for many repositories, put them in a file of their own
-and name it with `extends`:
+To keep one set of rules for many repositories, put them in a file of their own,
+here `upgrade-prs.toml` in the repository `myorg/shared`:
 
-```toml [upgrade-prs.toml in myorg/shared]
+```toml [upgrade-prs.toml]
 [upgrade_prs]
 minimum_release_age = "7d"
 automerge = true
@@ -111,7 +111,9 @@ bump = true
 breaking = "separate"
 ```
 
-```toml [mise.toml of each repository]
+Then name it with `extends` in the `mise.toml` of each repository:
+
+```toml [mise.toml]
 [settings]
 experimental = true
 
