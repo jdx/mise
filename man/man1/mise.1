@@ -15413,6 +15413,9 @@ defaults, or `\-\-env` to write `mise.ENV.toml` in the current directory (an
 existing `.mise.ENV.toml` is used instead). If you pass more than one, the
 last one wins.
 
+If one of several tools fails to install, mise saves the others and exits with an
+error. `\-\-remove` then removes nothing.
+
 See https://mise.jdx.dev/configuration.html#target\-file\-for\-write\-operations
 for filename overrides and config precedence. The change takes effect in an
 activated shell at its next prompt, and immediately in `mise exec` commands.

@@ -115,3 +115,11 @@ EOF2
 mise -C both install
 assert_contains "mise -C both ls node --current --json" '"version": "20.12.2"'
 assert_contains "mise -C both x -- node --version" "v20.12.2"
+
+# When the Node of an npm: tool fails to install, `mise use` still saves the
+# Node that was asked for.
+mkdir private-node
+touch private-node/mise.toml
+assert_fail "mise use --path private-node/mise.toml node@20.11.1 'npm:cowsay[node=999.0.0]@1.6.0'"
+assert "cat private-node/mise.toml" '[tools]
+node = "20.11.1"'
