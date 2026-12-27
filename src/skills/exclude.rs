@@ -237,7 +237,10 @@ fn identity(path: &Path) -> Result<String> {
         use std::os::windows::fs::MetadataExt;
         // The times alone can match: on ReFS, two links made right after each
         // other often have the same ones.
-        let (volume, index) = file::windows_file_id(path, false).unwrap_or_default();
+        // An unknown ID is an error, so that our link isn't taken for another.
+        let Some((volume, index)) = file::windows_file_id(path, false) else {
+            bail!("could not read the file ID of {}", path.display());
+        };
         format!(
             "{volume}:{index}:{}:{}",
             meta.creation_time(),
