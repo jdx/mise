@@ -42,6 +42,14 @@ assert_contains "$upgrade" "types: [edited]"
 assert_contains "$upgrade" "github.event.comment.user.id == github.event.issue.user.id"
 assert_contains "$upgrade" "contains(github.event.comment.body, '- [x] <!-- mise rebase -->')"
 
+# A push to the default branch redoes the pull requests it left with conflicts.
+assert_contains "$upgrade" "  push:
+    branches: ['main']"
+git update-ref refs/remotes/origin/trunk "$(git commit-tree -m x "$(git hash-object -t tree -w /dev/null)")"
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+assert_contains "$upgrade" "    branches: ['trunk']"
+git symbolic-ref --delete refs/remotes/origin/HEAD
+
 # --token-secret names the secret to publish with, and leaves the workflow's own
 # token, which the action gives the tools, read-only.
 assert "$(inputs "$upgrade --token-secret UPGRADE_TOKEN")" '        with:

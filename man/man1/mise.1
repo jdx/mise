@@ -15311,6 +15311,11 @@ This is what ticking the rebase box mise comments on an upgrade pull request ask
 \fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
 A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it
 .TP
+\fB\-\-pr\-conflicts\fR
+With \-\-pr, only redo open pull requests that have merge conflicts
+
+Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github\-action \-\-upgrade\-pr` writes runs this after each push to the default branch.
+.TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]
 .TP

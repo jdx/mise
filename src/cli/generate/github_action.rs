@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use eyre::bail;
 use mise_config::upgrade_prs::DEFAULT_BRANCH_PREFIX;
 use xx::file;
@@ -241,6 +243,7 @@ jobs:
             inputs.push(("branch_prefix", quote(prefix)));
         }
         let ticked = format!("- [x] {REBASE_MARKER}");
+        let branch = default_branch();
         let cron = if self.daily_group.is_empty() {
             WEEKLY
         } else {
@@ -279,6 +282,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "{cron}"
+  # Merging one upgrade pull request can leave others with conflicts, which a
+  # push to the default branch redoes.
+  push:
+    branches: ['{branch}']
   # Someone ticked the rebase box mise commented on an upgrade pull request.
   # A comment starts this even while the pull request has merge conflicts.
   issue_comment:
@@ -288,9 +295,10 @@ permissions: {{}}
 
 concurrency:
   # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting.
+  # cannot replace a rebase that is waiting. Nor can a push replace a schedule.
   group: >-
-    ${{{{ github.workflow }}}}-${{{{ github.event_name != 'issue_comment' && 'schedule' ||
+    ${{{{ github.workflow }}}}-${{{{ github.event_name == 'push' && 'push' ||
+    github.event_name != 'issue_comment' && 'schedule' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '{ticked}') &&
     !contains(github.event.changes.body.from, '{ticked}') && github.event.issue.number ||
@@ -321,6 +329,24 @@ jobs:
 "#
         ))
     }
+}
+
+/// The remote's default branch as the clone recorded it, or else `main`.
+fn default_branch() -> String {
+    Command::new("git")
+        .args([
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|name| name.trim().strip_prefix("origin/").map(str::to_string))
+        .filter(|name| !name.is_empty() && !name.contains('\''))
+        .unwrap_or_else(|| "main".to_string())
 }
 
 /// `text` as a YAML string in single quotes.

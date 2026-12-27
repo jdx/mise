@@ -29,6 +29,8 @@ import urllib.parse
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
+# The pull requests, at their base and head, whose conflicts were asked for.
+MERGE_CHECKS = set()
 # Pull request comments. Their writes are logged apart from the rest.
 COMMENTS = []
 BOT = {"login": "mise-bot", "type": "Bot"}
@@ -36,6 +38,24 @@ API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
 GRAPHQL = "/api/graphql"
 COMPARE = "/api/v3/repos/acme/app/compare/"
+
+
+def show(pull):
+    """A pull request as GitHub shows one, with its head and base in full."""
+    base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+    head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+    return dict(pull, head=head, base={"ref": base})
+
+
+def mergeable(pull):
+    """Whether a pull request merges, or None the first time, as GitHub does."""
+    bare = ["git", "-C", f"{GIT_ROOT}/acme/app.git"]
+    refs = [f"refs/heads/{show(pull)[side]['ref']}" for side in ("base", "head")]
+    commits = subprocess.run([*bare, "rev-parse", *refs], capture_output=True, text=True).stdout
+    if (pull["number"], commits) not in MERGE_CHECKS:
+        MERGE_CHECKS.add((pull["number"], commits))
+        return None
+    return subprocess.run([*bare, "merge-tree", "--write-tree", *refs], capture_output=True).returncode == 0
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -111,8 +131,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, [c for c in COMMENTS if first and c["number"] == int(number[0])])
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
-            head = query["head"][0].partition(":")[2]
             base = query.get("base", [None])[0]
+            if "head" not in query:
+                pulls = [show(p) for p in PULLS if p["state"] == "open"]
+                return self.send(200, [p for p in pulls if p["base"]["ref"] == base])
+            head = query["head"][0].partition(":")[2]
             return self.send(
                 200,
                 [
@@ -149,10 +172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
             ).stdout.strip()
-            shown = dict(pull, commits=int(count or 0))
-            shown["head"] = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
-            shown["base"] = {"ref": base}
-            return self.send(200, shown)
+            return self.send(200, dict(show(pull), commits=int(count or 0), mergeable=mergeable(pull)))
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
@@ -956,3 +976,58 @@ AUTOMERGE_RUN=5 mise upgrade --pr --group rebar >../ahead.out 2>&1
 assert_contains "cat ../ahead.out" "left for review"
 rebar_pull=$(grep -o 'updating pull request #[0-9]*' ../ahead.out | grep -o '[0-9]*$')
 assert_contains "cat ../ahead.out" "turned off auto-merge for pull request #$rebar_pull"
+
+# Once one pull request merges, --pr-conflicts redoes the open ones it left
+# with merge conflicts, here in a group's dir, and leaves the others alone.
+cat >mise.toml <<'TOML'
+[deps.apart.upgrade]
+files = ["apart.lock"]
+run = 'echo "${APART:-2}" >apart.lock'
+
+[upgrade_prs.groups.apart]
+apart = ["*"]
+
+[upgrade_prs.groups.one]
+dir = "sub"
+one = ["*"]
+
+[upgrade_prs.groups.two]
+dir = "sub"
+two = ["*"]
+TOML
+cat >sub/mise.toml <<'TOML'
+[deps.one.upgrade]
+files = ["shared.lock"]
+run = 'sed "s/^one 1$/one 2/" shared.lock >new && mv new shared.lock'
+
+[deps.two.upgrade]
+files = ["shared.lock"]
+run = 'sed "s/^two 1$/two 2/" shared.lock >new && mv new shared.lock'
+TOML
+rm -rf other
+echo 1 >apart.lock
+printf 'one 1\ntwo 1\n' >sub/shared.lock
+git add -A
+git commit -qm "two groups that change one file"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr >/dev/null
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts 2>&1" "no pull request of these upgrade groups has merge conflicts"
+apart_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-apart)
+one_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-one)
+git fetch -q "$REMOTE" mise/upgrade-one
+git reset -q --hard FETCH_HEAD
+git push -q "$REMOTE" HEAD:main
+assert_fail "mise upgrade --pr --pr-conflicts --pr-rebase 1"
+assert_fail "mise upgrade --pr-conflicts"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts --group apart 2>&1" "no pull request of these upgrade groups has merge conflicts"
+opened=$(grep -c '"POST"' "$API_LOG")
+APART=3 MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts >../conflicts.out 2>&1
+assert_contains "cat ../conflicts.out" "redoing the pull requests with merge conflicts: mise/upgrade-two"
+assert "git -C \"$REMOTE\" show mise/upgrade-two:sub/shared.lock" "one 2
+two 2"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-two^" "$(git rev-parse HEAD)"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-apart" "$apart_tip"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-one" "$one_tip"
+assert "grep -c '\"POST\"' \"$API_LOG\"" "$opened"
+assert_empty "git status --porcelain"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts 2>&1" "no pull request of these upgrade groups has merge conflicts"

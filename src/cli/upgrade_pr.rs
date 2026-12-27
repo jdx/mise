@@ -829,6 +829,38 @@ impl RebaseRequest {
     }
 }
 
+/// The branches that `wanted` accepts whose open pull requests to `base`, or
+/// without one to the current branch, mise opened and have merge conflicts.
+pub(super) async fn conflicting(
+    base: Option<&str>,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let root = crate::git::Git::get_root()
+        .wrap_err("`mise upgrade --pr-conflicts` runs in a git repository")?;
+    let git = GitRepo::new(root, true)?;
+    let base = match base {
+        Some(base) => base.to_string(),
+        None => git.current_branch()?.ok_or_else(|| {
+            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
+        })?,
+    };
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+    git.check_push_urls(&repo)?;
+    if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
+        bail!(
+            "--pr-conflicts needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            repo.host
+        );
+    }
+    let mut branches = BTreeSet::new();
+    for (number, branch) in repo.open_mise_pulls(&base).await? {
+        if wanted(&branch) && repo.has_conflicts(number).await? {
+            branches.insert(branch);
+        }
+    }
+    Ok(branches)
+}
+
 /// The branches on the remote whose names start with `prefix`.
 pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
     let root = crate::git::Git::get_root()?;
@@ -3166,6 +3198,78 @@ impl GithubRepo {
             .append_pair("base", base);
         let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
         Ok(open.into_iter().next())
+    }
+
+    /// The number and branch of each open pull request to `base` that mise
+    /// opened from a branch of this repository.
+    async fn open_mise_pulls(&self, base: &str) -> Result<Vec<(u64, String)>> {
+        #[derive(Deserialize)]
+        struct Pull {
+            number: u64,
+            body: Option<String>,
+            head: PullHead,
+        }
+        #[derive(Deserialize)]
+        struct PullHead {
+            #[serde(rename = "ref")]
+            branch: String,
+            /// None once a fork is deleted.
+            repo: Option<HeadRepo>,
+        }
+        #[derive(Deserialize)]
+        struct HeadRepo {
+            full_name: String,
+        }
+        let ours = format!("{}/{}", self.owner, self.name);
+        let mut found = vec![];
+        for page in 1.. {
+            let mut url = self.url("pulls")?;
+            url.query_pairs_mut()
+                .append_pair("state", "open")
+                .append_pair("base", base)
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let pulls: Vec<Pull> = self.request(Method::GET, url, None).await?;
+            let last = pulls.len() < 100;
+            found.extend(
+                pulls
+                    .into_iter()
+                    .filter(|pull| {
+                        let repo = pull.head.repo.as_ref();
+                        repo.is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&ours))
+                            && pull
+                                .body
+                                .as_deref()
+                                .is_some_and(|b| b.contains(BODY_MARKER))
+                    })
+                    .map(|pull| (pull.number, pull.head.branch)),
+            );
+            if last {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether pull request `number` has merge conflicts. GitHub works that
+    /// out in the background after a push to either branch and says null
+    /// until then. One it doesn't settle counts as having none: the next run
+    /// looks again.
+    async fn has_conflicts(&self, number: u64) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Pull {
+            mergeable: Option<bool>,
+        }
+        for wait in [1, 2, 4, 8, 16, 0] {
+            let url = self.url(&format!("pulls/{number}"))?;
+            let pull: Pull = self.request(Method::GET, url, None).await?;
+            if let Some(mergeable) = pull.mergeable {
+                return Ok(!mergeable);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
+        warn!("GitHub has not worked out whether pull request #{number} has merge conflicts");
+        Ok(false)
     }
 
     /// Whether `commit` is `base` or one of its ancestors, as GitHub sees

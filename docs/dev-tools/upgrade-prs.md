@@ -133,6 +133,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
+  # Merging one upgrade pull request can leave others with conflicts, which a
+  # push to the default branch redoes.
+  push:
+    branches: ['main']
   # Someone ticked the rebase box mise commented on an upgrade pull request.
   # A comment starts this even while the pull request has merge conflicts.
   issue_comment:
@@ -142,9 +146,10 @@ permissions: {}
 
 concurrency:
   # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting.
+  # cannot replace a rebase that is waiting. Nor can a push replace a schedule.
   group: >-
-    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
+    ${{ github.workflow }}-${{ github.event_name == 'push' && 'push' ||
+    github.event_name != 'issue_comment' && 'schedule' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
     !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||

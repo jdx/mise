@@ -219,6 +219,8 @@ pub(super) struct Args {
     /// Handed down by the run that started this one in a group's `dir`: the
     /// file to write once this run has finished the request.
     pub rebase_report: Option<PathBuf>,
+    /// `--pr-conflicts`: only update the open pull requests with conflicts.
+    pub conflicts: bool,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -749,6 +751,9 @@ struct Context<'a> {
     /// With `--pr-rebase`, the pull request to redo: its branch is the only
     /// one this run updates.
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
+    /// With `--pr-conflicts`, the branches whose pull requests have merge
+    /// conflicts, which are the only ones this run updates.
+    conflicting: Option<BTreeSet<String>>,
     /// Set once the pull request to redo is published.
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
     /// The actions any group here excludes, which no group here updates.
@@ -756,6 +761,18 @@ struct Context<'a> {
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
+}
+
+impl Context<'_> {
+    /// Whether this run may update `branch`: a rebase updates its own pull
+    /// request and no other, and `--pr-conflicts` those with conflicts.
+    fn wants(&self, branch: &str) -> bool {
+        self.rebase.is_none_or(|rebase| rebase.branch == branch)
+            && self
+                .conflicting
+                .as_ref()
+                .is_none_or(|branches| branches.contains(branch))
+    }
 }
 
 /// The actions and reusable workflows that a group taking github-actions
@@ -844,6 +861,30 @@ async fn run_groups(
         Some(request) => vec![owning_group(&config, &request.branch)?],
         None => select(config.groups.keys(), &args.groups)?,
     };
+    let mut conflicting = None;
+    if args.conflicts {
+        let owner = |branch: &str| {
+            owning_group(&config, branch)
+                .ok()
+                .filter(|name| selected.contains(name))
+        };
+        let branches =
+            super::upgrade_pr::conflicting(args.base.as_deref(), |b| owner(b).is_some()).await?;
+        let owners = branches
+            .iter()
+            .filter_map(|b| owner(b))
+            .collect::<BTreeSet<_>>();
+        selected.retain(|name| owners.contains(name));
+        if selected.is_empty() {
+            info!("no pull request of these upgrade groups has merge conflicts");
+        } else {
+            info!(
+                "redoing the pull requests with merge conflicts: {}",
+                branches.iter().join(", ")
+            );
+        }
+        conflicting = Some(branches);
+    }
     // GitHub refuses a push that changes a workflow with the token it gives a
     // workflow, whatever that is allowed. mise's own groups would fail on each
     // run, so they leave workflows out; a group the project wrote says so itself.
@@ -909,6 +950,7 @@ async fn run_groups(
         skills_group: None,
         skill_names: vec![],
         rebase: request,
+        conflicting,
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
         built_in,
@@ -1236,6 +1278,7 @@ async fn run_group(
                     && !job.skills
                     && job.tools.is_empty()
                     && job.packages.is_empty())
+                    && ctx.wants(&job.branch)
             })
             .map(|(_, job)| Report {
                 group: name.to_string(),
@@ -1256,15 +1299,13 @@ async fn run_group(
     let mut published = vec![];
     let mut failed = vec![];
     let mut left_alone = false;
-    // A rebase updates its own pull request and no other.
-    let wanted = |branch: &str| ctx.rebase.is_none_or(|rebase| rebase.branch == branch);
     if let Some(rebase) = ctx.rebase.map(|rebase| &rebase.branch)
         && !live.contains(rebase)
         && !super::upgrade_pr::remote_branches(rebase)?.contains(rebase)
     {
         info!("upgrade group {name} has nothing on {rebase} to redo");
     }
-    for job in jobs.into_iter().filter(|job| wanted(&job.branch)) {
+    for job in jobs.into_iter().filter(|job| ctx.wants(&job.branch)) {
         let job_branch = job.branch.clone();
         match publish(ctx, name, group, job, false, false, vec![]).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
@@ -1285,7 +1326,7 @@ async fn run_group(
     let retire = failed.is_empty() && !left_alone;
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
-        if live.contains(&stale) || !wanted(&stale) {
+        if live.contains(&stale) || !ctx.wants(&stale) {
             continue;
         }
         let job = Job {
@@ -1707,6 +1748,9 @@ fn run_child(
             cmd.args(["--group", name]);
             if let Some(base) = &args.base {
                 cmd.args(["--pr-base", base]);
+            }
+            if args.conflicts {
+                cmd.arg("--pr-conflicts");
             }
         }
     }
