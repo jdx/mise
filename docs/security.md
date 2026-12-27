@@ -666,9 +666,11 @@ These are skipped without an error, so resolution commands keep working:
   [`packslip.stampers`](/configuration/settings.html#packslip.stampers) you
   require. This applies to a tool named on the command line too.
 - `include` entries in project config, local and remote, so the tools and other
-  config they declare are missing. `mise lock` then removes no tool or version
-  from `mise.lock`, and `mise prune` removes no tool, since the include may
-  still need them. `mise lock --bump` does not update those tools.
+  config they declare are missing. `mise lock` then prunes no tool or version
+  from `mise.lock` as unused, and `mise prune` removes no tool, since the include
+  may still need them. `mise lock --bump` does not update tools that only an
+  include declares. A tool the project's own config requests still updates, which
+  can replace its old locked version.
 - Remote `task_config.includes` (`git::…`, `oci::…`, `zip::…`) in project config
   (not fetched; those tasks are not listed). Remote task files
   (`file = "https://…"`, `git::…`) in project config are listed from their TOML
@@ -676,8 +678,8 @@ These are skipped without an error, so resolution commands keep working:
 - Project task files resolving outside the project (via `~`, an absolute path,
   `..`, or a link); mise warns about each one, while task files elsewhere in the
   same git checkout or monorepo still load. After skipping either kind of task
-  file, `mise lock` removes no tool or version from `mise.lock`, since it cannot
-  tell which ones those tasks use.
+  file, `mise lock` prunes no tool or version from `mise.lock` as unused, since it
+  cannot tell which ones those tasks use.
 - Project `[deps]` (global and system providers still run), project `[oci]`
   (`mise oci` names skipped files; `--from`, `--copy`, and global `[oci]` with
   `--include-global` still apply), and project daemon declarations (daemons also
