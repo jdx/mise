@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, bail};
 
 use super::add::DotfilesAdd;
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
@@ -91,7 +91,7 @@ impl DotfilesEdit {
             return Ok(());
         }
 
-        if !self.yes && console::user_attended_stderr() {
+        if prompt::should_ask(self.yes) {
             let ok = prompt::confirm_or_fail(
                 format!("dotfiles: add {}?", self.target),
                 "mise dot edit",
@@ -100,7 +100,7 @@ impl DotfilesEdit {
                 info!("dotfiles: skipped");
                 return Ok(());
             }
-        } else if !self.yes {
+        } else if !self.yes && !Settings::get().yes {
             bail!("{} is not managed by [dotfiles]", self.target);
         }
 

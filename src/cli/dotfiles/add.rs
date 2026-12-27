@@ -555,11 +555,7 @@ impl DotfilesAdd {
             let mut apply_requests = vec![];
             for (index, item) in planned.iter().enumerate() {
                 if item.target.exists() && !same_file(&item.target, &item.source) {
-                    if item.source.exists()
-                        && !self.force
-                        && !self.yes
-                        && console::user_attended_stderr()
-                    {
+                    if item.source.exists() && !self.force && prompt::should_ask(self.yes) {
                         let ok = prompt::confirm(format!(
                             "dotfiles: overwrite source {} from {}?",
                             item.source.display_user(),

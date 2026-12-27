@@ -1692,8 +1692,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         .filter(|plan| plan.action != ResourceAction::Noop)
         .count();
     if changes > 0
-        && !yes
-        && console::user_attended_stderr()
+        && mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!("ssh: apply {changes} change(s)?"))?.is_yes()
     {
         info!("ssh: skipped");

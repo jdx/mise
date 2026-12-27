@@ -796,8 +796,7 @@ pub fn apply(request: &FirewallRequest, dry_run: bool, yes: bool) -> Result<()> 
         || plan
             .iter()
             .any(|resource| resource.action == ResourceAction::Remove);
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!(
             "firewall: apply {changes} change(s){}?",
             if destructive {

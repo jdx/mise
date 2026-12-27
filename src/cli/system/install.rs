@@ -219,7 +219,7 @@ pub(crate) async fn apply_defaults_with_report(
         return Ok(Default::default());
     }
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("defaults: write {}?", list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("defaults: skipped");
@@ -319,7 +319,7 @@ pub(crate) async fn apply_login_items(
             _ => format!("add {}", s.path.display()),
         })
         .collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("login items: {}?", list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("login items: skipped");
@@ -387,10 +387,7 @@ pub(crate) fn apply_login_shell_with_report(
     }
     let needs_follow_up = status.state != LoginShellState::Set;
     // an unresolved name skips the prompt so `apply` reports the error
-    if !dry_run
-        && !yes
-        && status.state != LoginShellState::Unresolved
-        && console::user_attended_stderr()
+    if !dry_run && crate::ui::prompt::should_ask(yes) && status.state != LoginShellState::Unresolved
     {
         let msg = format!("login_shell: run `chsh -s {shell}`?");
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
@@ -537,7 +534,7 @@ async fn mutate_repos(
         .iter()
         .map(|s| s.request.to_string())
         .collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("repos: {} {}?", mutation.prompt_verb, list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("repos: skipped");
@@ -610,7 +607,7 @@ pub(crate) async fn apply_launchd_with_report(
         return Ok(BootstrapApplyReport::default());
     }
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("launchd: install/load {}?", list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("launchd: skipped");
@@ -678,7 +675,7 @@ pub(crate) async fn apply_launchd_daemons_with_report(
         .iter()
         .map(|s| s.request.to_string())
         .collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("launchd: install/load daemons {}?", list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("launchd: skipped");
@@ -736,7 +733,7 @@ pub(crate) async fn apply_systemd_with_report(
         return Ok(BootstrapApplyReport::default());
     }
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && crate::ui::prompt::should_ask(yes) {
         let msg = format!("systemd: apply {}?", list.join(", "));
         if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("systemd: skipped");

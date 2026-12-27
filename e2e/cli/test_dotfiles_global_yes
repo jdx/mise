@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# The global --yes flag and MISE_YES answer the confirmation prompts of `mise dot` and
+# `mise bootstrap` like the --yes flag of the subcommand does. The prompts are only drawn when
+# stderr is a terminal, so each command runs in a pty with an empty stdin: a prompt that is
+# still drawn reads EOF and the work is skipped.
+
+require_cmd script
+
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+in_pty() {
+  timeout 30 script -qec "$1 </dev/null" /dev/null </dev/null 2>&1
+}
+
+mkdir -p src
+echo "hello" >src/t
+git init -q origin
+git -C origin -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+cat >mise.toml <<EOF
+[dotfiles]
+"~/.t" = { source = "src/t", mode = "template" }
+"~/.rc/managed" = { line = "managed" }
+
+[bootstrap.repos]
+"~/cloned" = { url = "file://$PWD/origin" }
+EOF
+
+# without an answer the prompt is still drawn, and nothing is written
+output="$(in_pty "MISE_YES=0 mise dot apply")" || true
+assert_contains_text "$output" "files: apply ~/.t?"
+assert_fail "test -e ~/.t"
+
+for cmd in "MISE_YES=0 mise --yes dot" "MISE_YES=0 mise -y dot" "MISE_YES=1 mise dot"; do
+  output="$(in_pty "$cmd apply")" || fail "$cmd apply failed: $output"
+  assert_not_contains_text "$output" "apply ~/.t?"
+  assert "cat ~/.t" "hello"
+  assert "cat ~/.rc" "managed"
+
+  output="$(in_pty "$cmd unapply --force")" || fail "$cmd unapply failed: $output"
+  assert_not_contains_text "$output" "unapply 1 file"
+  assert_fail "test -e ~/.t"
+done
+
+output="$(in_pty "MISE_YES=0 mise bootstrap repos apply")" || true
+assert_contains_text "$output" "repos: "
+assert_fail "test -e ~/cloned"
+output="$(in_pty "MISE_YES=0 mise --yes bootstrap repos apply")" || fail "bootstrap repos apply failed: $output"
+assert_succeed "test -d ~/cloned/.git"

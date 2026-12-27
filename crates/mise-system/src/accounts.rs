@@ -1564,8 +1564,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         info!("accounts: already converged");
         return Ok(true);
     }
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!("accounts: apply {} change(s)?", actions.len()))?
             .is_yes()
     {
