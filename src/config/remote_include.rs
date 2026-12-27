@@ -123,10 +123,8 @@ async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFi
     merge(cf, fragments)
 }
 
-/// The local includes of `cf` that safe mode skips because there is no such file. Outside safe
-/// mode a missing one fails the command. For a link without a target, it is the target. One
-/// that is again such a link is left out: `hook-env` would find the link at every prompt and
-/// take it for a file that is gone.
+/// The local includes of `cf` that safe mode skips because there is no such file, for
+/// `hook-env` to look for at each prompt. Outside safe mode a missing one fails the command.
 pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     let parent = cf.get_path();
     if !Settings::safe_mode() || is_global_config(parent) {
@@ -135,14 +133,16 @@ pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     cf.unrendered_includes()
         .iter()
         .filter_map(|reference| match SafeInclude::of(parent, reference) {
-            Some(SafeInclude::Local { resolved, .. })
-                if !resolved.is_file() && !resolved.is_symlink() =>
-            {
-                Some(dunce::simplified(&resolved).to_path_buf())
-            }
+            Some(SafeInclude::Local { path, .. }) if !path.is_file() => Some(path),
             _ => None,
         })
         .collect()
+}
+
+/// Whether an include that was missing is a file now. Its links are followed only after they
+/// are known to lead to no network share, since one may have changed since the config loaded.
+pub(crate) fn exists_now(path: &Path) -> bool {
+    !leads_to_network_share(path) && path.is_file()
 }
 
 /// Takes the size of `body` from the bytes that the includes of `parent` may still hold.
