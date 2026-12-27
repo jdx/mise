@@ -745,3 +745,22 @@ fn automatic_discovery_does_not_go_through_a_junction() {
     // With the linked file found, the ignore files would not be respected.
     assert!(discovered(root).is_empty());
 }
+
+#[test]
+fn a_git_head_linked_to_a_share_is_not_looked_at() {
+    use mise_util::git::in_linked_worktree;
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let private = root.join("store/worktrees/wt");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(root.join(".git"), "gitdir: store/worktrees/wt\n").unwrap();
+    fs::write(private.join("commondir"), "../..\n").unwrap();
+    let head = root.join("store/HEAD");
+    // Following the link would take seconds, as the server is not there.
+    symlink_file(format!(r"{SHARE}\x"), &head).unwrap();
+    assert!(!in_linked_worktree(root));
+    fs::remove_file(&head).unwrap();
+    fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    assert!(in_linked_worktree(root));
+}

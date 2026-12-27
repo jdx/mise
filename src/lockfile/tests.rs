@@ -8343,6 +8343,9 @@ fn a_tool_stub_on_a_share_keeps_its_reference_and_bindings() {
         return; // this account may not create symlinks
     }
     let _safe = crate::test::SafeMode::on();
+    // Nor does it look for a lockfile in a folder on a share.
+    let far = read_parsed_lockfile(&project.join("far/mise.lock")).unwrap();
+    assert!(far.tool_stubs().is_empty());
     let legacy_path = project.join("mise.lock");
     fs::write(&legacy_path, "tool-stubs = ['bin/gone', 'far/x']\n").unwrap();
     let path = root.join("mise.lock");

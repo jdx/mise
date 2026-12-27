@@ -1511,7 +1511,14 @@ fn worktree_common_dir(gitdir: &Path) -> Option<PathBuf> {
     // `HEAD` marks a git common dir, present both in an ordinary `.git` and at
     // the top of a bare repository. Requiring it stops an arbitrary existing
     // directory from passing as the repository a worktree belongs to.
-    common.join("HEAD").is_file().then_some(common)
+    has_head(&common).then_some(common)
+}
+
+/// Whether `dir` holds a `HEAD` file, as a git dir does. Not when that must not be looked at (see
+/// [`set_off_limits`]).
+fn has_head(dir: &Path) -> bool {
+    let head = dir.join("HEAD");
+    !off_limits(&head) && head.is_file()
 }
 
 /// Whether a `.git` file names a submodule's git dir.
@@ -1536,7 +1543,7 @@ fn is_submodule_gitdir(dotgit_file: &Path) -> bool {
     // the container `.git/modules` and wrongly conclude this is not a submodule.
     let mut dir = gitdir.as_path();
     while let Some(parent) = dir.parent() {
-        if dir.file_name() == Some(OsStr::new("modules")) && parent.join("HEAD").is_file() {
+        if dir.file_name() == Some(OsStr::new("modules")) && has_head(parent) {
             return true;
         }
         dir = parent;
@@ -1739,7 +1746,7 @@ pub fn repository_path(path: &Path) -> Option<RepositoryPath> {
                 .entry(root.to_path_buf())
                 .or_insert_with(|| {
                     let common = dotgit.canonicalize().ok()?;
-                    common.join("HEAD").is_file().then_some(common)
+                    has_head(&common).then_some(common)
                 })
                 .clone()
         } else if meta.is_file() {

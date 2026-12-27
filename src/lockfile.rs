@@ -814,8 +814,10 @@ fn read_parsed_lockfile_in(
         let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         (cache.clears, cache.files.get(path).cloned())
     };
-    let stamp = fs::symlink_metadata(path)
-        .ok()
+    // Asked first, as a folder on the way can be a link to a network share. `parse` asks again.
+    let stamp = (!skip_config_on_share(path))
+        .then(|| fs::symlink_metadata(path).ok())
+        .flatten()
         .filter(|meta| meta.is_file())
         .map(|meta| (meta.modified().ok(), meta.len()));
     let Some(stamp) = stamp else {

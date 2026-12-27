@@ -392,16 +392,19 @@ fn live_tool_stubs(
         }
     };
     lockfile.retain_live_tool_stubs(lockfile_path);
-    if !lockfile.tool_stubs().is_empty() {
-        for path in config_paths {
-            trust_check(path)?;
-        }
-    }
-    lockfile
+    let stubs = lockfile
         .tool_stubs()
         .iter()
         .map(|reference| lockfile::tool_stub_path(lockfile_path, reference))
         .filter(|path| !skip_config_on_share(path))
+        .collect_vec();
+    if !stubs.is_empty() {
+        for path in config_paths {
+            trust_check(path)?;
+        }
+    }
+    stubs
+        .into_iter()
         .map(|path| {
             if Settings::get().paranoid.config() {
                 trust_check(&path)?;
