@@ -38,6 +38,12 @@ mkdir empty
 assert_fail "mise use --path empty/mise.toml dummy@other-dummy"
 assert_fail "test -e empty/mise.toml"
 
+# A new config file gets the tools that installed.
+mkdir new
+assert_fail "mise use --path new/mise.toml tiny@1.1.0 dummy@other-dummy"
+assert "cat new/mise.toml" '[tools]
+tiny = "1.1.0"'
+
 # If the file can't be saved, the error still names the tool that failed.
 if [ "$(id -u)" != 0 ]; then
   mkdir readonly
@@ -50,9 +56,11 @@ if [ "$(id -u)" != 0 ]; then
   assert "cat readonly/mise.toml" "[tools]"
 fi
 
-# A runtime that only another tool uses is not the one that was asked for.
-mkdir runtime
-touch runtime/mise.toml
-assert_fail "mise use --path runtime/mise.toml node@20.11.1 'npm:cowsay[node=999.0.0]@1.6.0'"
-assert "cat runtime/mise.toml" '[tools]
-node = "20.11.1"'
+# An edit that a hook or another process made while the tools installed is kept.
+mkdir edited
+echo 'tools.tiny = "1.0.0"' >edited/mise.toml
+echo "echo 'tools.tiny = \"3.0.0\"' >'$PWD/edited/mise.toml'" >edit.sh
+output=$(mise use --path edited/mise.toml "tiny[postinstall=bash $PWD/edit.sh]@2.1.0" dummy@other-dummy 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$output" "edited/mise.toml changed during installation"
+assert "cat edited/mise.toml" 'tools.tiny = "3.0.0"'

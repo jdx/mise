@@ -319,6 +319,7 @@ impl Use {
             .build(&config)
             .await?;
         let mut cf = self.get_config_file(&config).await?;
+        let content_before = std::fs::read(cf.get_path()).ok();
         if self.tools.iter().any(|target| target.postinstall.is_some())
             && !matches!(cf.source(), ToolSource::MiseToml(_))
         {
@@ -486,6 +487,13 @@ impl Use {
                 None
             } else {
                 let (lock, latest_cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
+                // After a failure, don't write over what a hook or another process has saved.
+                if failure.is_err() && std::fs::read(cf.get_path()).ok() != content_before {
+                    bail!(
+                        "{} changed during installation, so the tools that installed were not saved",
+                        display_path(cf.get_path())
+                    );
+                }
                 cf = latest_cf;
                 // The templates the file has are written back only if they render as they did above.
                 if let Some(view) = &target_view {
@@ -613,9 +621,10 @@ impl Use {
         else {
             return vec![];
         };
-        if failed_installations
-            .iter()
-            .any(|(_, err)| Error::is_sigint(err) || err.is::<ChangedDuringInstall>())
+        if mise_util::cancel::is_cancelled()
+            || failed_installations
+                .iter()
+                .any(|(_, err)| Error::is_sigint(err) || err.is::<ChangedDuringInstall>())
         {
             return vec![];
         }

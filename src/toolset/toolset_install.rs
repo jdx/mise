@@ -730,6 +730,7 @@ impl Toolset {
         &self,
         versions: &mut Vec<ToolRequest>,
     ) -> Result<HashSet<String>> {
+        let requested: HashSet<String> = versions.iter().map(graph_key).collect();
         let mut private_dependency_keys = HashSet::new();
         let mut next = 0;
         while next < versions.len() {
@@ -749,7 +750,11 @@ impl Toolset {
             self.init_request_options(&mut dependencies);
             for dependency in dependencies {
                 if !versions.contains(&dependency) {
-                    private_dependency_keys.insert(graph_key(&dependency));
+                    // A key leaves out some options, such as `os`.
+                    let key = graph_key(&dependency);
+                    if !requested.contains(&key) {
+                        private_dependency_keys.insert(key);
+                    }
                     versions.push(dependency);
                 }
             }
