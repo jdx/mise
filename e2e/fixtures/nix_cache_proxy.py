@@ -1,0 +1,62 @@
+"""Stand in for the binary cache behind an HTTPS proxy, without a network.
+
+Usage: nix_cache_proxy.py CERT KEY DIR. Writes the port to DIR/port. Each
+request gets the status in DIR/status, or a page that is no narinfo for 200.
+Every requested path is added to DIR/requests. Nothing accepts connections on
+the port in DIR/silent-port, as if the network dropped the packets.
+"""
+
+import socket
+import socketserver
+import ssl
+import sys
+from pathlib import Path
+
+cert, key, folder = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(cert, key)
+
+
+def head(stream):
+    lines = []
+    while (line := stream.readline().strip()) != b"":
+        lines.append(line)
+    return lines
+
+
+class Proxy(socketserver.BaseRequestHandler):
+    def handle(self):
+        # Unbuffered, so nothing of the TLS handshake is read here.
+        head(self.request.makefile("rb", buffering=0))
+        self.request.sendall(b"HTTP/1.1 200 Connected\r\n\r\n")
+        with context.wrap_socket(self.request, server_side=True) as tls:
+            stream = tls.makefile("rb")
+            while lines := head(stream):
+                with open(folder / "requests", "a") as requests:
+                    requests.write(lines[0].decode() + "\n")
+                status = (folder / "status").read_text().strip()
+                body = b"<html>Log in to this network</html>"
+                tls.sendall(
+                    f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+silent = socket.create_server(("127.0.0.1", 0), backlog=0)
+# These fill its queue. Linux ignores further ones.
+waiting = [socket.socket() for _ in range(3)]
+for connection in waiting:
+    connection.setblocking(False)
+    connection.connect_ex(silent.getsockname())
+(folder / "silent-port").write_text(str(silent.getsockname()[1]))
+with Server(("127.0.0.1", 0), Proxy) as server:
+    (folder / "port.new").write_text(str(server.server_address[1]))
+    (folder / "port.new").rename(folder / "port")
+    server.serve_forever()

@@ -804,3 +804,64 @@ fn exercise_wrong_pin(recipe: &str) -> Result<()> {
     // A missing file doesn't hide it.
     without(shell.path(), refused)?
 }
+
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn a_finished_build_is_used_while_the_cache_gives_no_answer() -> Result<()> {
+    let case = Fixture::new(true, r#"[ "out" ]"#, None, false)?;
+    let local = case.local(None);
+    let requests = AtomicUsize::new(0);
+    let status = |code| {
+        let code = reqwest::StatusCode::from_u16(code).unwrap();
+        io::Error::other(super::super::super::super::install::HttpStatus(code))
+    };
+    let answers = |local, code: u16| {
+        requests.store(0, Ordering::Relaxed);
+        realize(
+            &case.pkg,
+            &case.name,
+            case.root.path(),
+            &case.client,
+            false,
+            local,
+            |_| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                Err::<io::Empty, _>(status(code))
+            },
+        )
+    };
+    let refused = |local, code| format!("{:#}", answers(local, code).unwrap_err());
+    // Nothing is finished yet, and an outage must not start a build.
+    let error = refused(Some(local), 503);
+    assert!(
+        error.contains("503") && !error.contains("finished"),
+        "{error}"
+    );
+
+    let path = case.build(local)?;
+    for code in [408, 429, 500, 503] {
+        assert_eq!(answers(Some(local), code)?, path);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        // --no-build
+        assert!(refused(None, code).contains(&code.to_string()));
+    }
+    for code in [302, 400, 401, 403] {
+        let error = refused(Some(local), code);
+        assert!(error.contains(&code.to_string()) && !error.contains("finished"));
+    }
+    // One that is not signed as it has to be.
+    let unsigned = case.online(local, |_| Ok(&b"<html>"[..]));
+    assert!(!format!("{:#}", unsigned.unwrap_err()).contains("finished"));
+
+    // Also from the receipt and the store, which are checked in full.
+    forget_retained_build(case.data.path())?;
+    let path = answers(Some(local), 503)?;
+    assert_eq!(fs::read_to_string(&path)?, case.expected);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    fs::write(&path, "changed")?;
+    let error = refused(Some(local), 503);
+    for part in ["503", "can't be used instead", "was modified"] {
+        assert!(error.contains(part), "{error}");
+    }
+    Ok(())
+}

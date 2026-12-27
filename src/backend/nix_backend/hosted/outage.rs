@@ -80,6 +80,65 @@ pub(in crate::backend::nix_backend) fn is_outage(error: &io::Error) -> bool {
     false
 }
 
+/// Whether asking a server came to nothing: it could not be reached, the connection ended
+/// before the answer, no more of it came in time, or the server says that it can't answer
+/// now. A wrong certificate, a refused login and an answer that ends early are none of these.
+/// [is_outage] is narrower, as it lets mise choose another source.
+pub(in crate::backend::nix_backend) fn got_no_answer(error: &io::Error) -> bool {
+    let Some(cause) = error.get_ref() else {
+        return false;
+    };
+    if let Some(status) = cause.downcast_ref::<HttpStatus>() {
+        return matches!(status.0.as_u16(), 408 | 429 | 500..=599);
+    }
+    if let Some(inner) = cause.downcast_ref::<io::Error>() {
+        return got_no_answer(inner);
+    }
+    let Some(request) = cause.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    if request.is_timeout() || request.is_dns() {
+        return true;
+    }
+    // The answer began.
+    if !request.is_connect() && !request.is_request() {
+        return false;
+    }
+    let mut next = request.source();
+    while let Some(source) = next {
+        if let Some(socket) = source.downcast_ref::<io::Error>() {
+            use io::ErrorKind::*;
+            // A TLS error is an InvalidData or Other. OpenSSL also has its own type for a
+            // connection that ends within the handshake, so that counts as one, too.
+            if matches!(
+                socket.kind(),
+                ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | NotConnected
+                    | BrokenPipe
+                    | HostUnreachable
+                    | NetworkUnreachable
+                    | NetworkDown
+                    | TimedOut
+                    | UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        // Types that reqwest doesn't expose. The proxy did not connect, or the server
+        // closed the connection. Neither says anything about what was asked for.
+        let said = source.to_string();
+        if said.starts_with("tunnel error: ")
+            || said == "connection closed before message completed"
+        {
+            return true;
+        }
+        next = source.source();
+    }
+    false
+}
+
 // Prefetch before first bootstrap. A failed connection must not strand an
 // empty checkpoint that looks like damaged state on the next lookup.
 // Client::refresh still validates this exact pointer against the live floor.
@@ -221,5 +280,101 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// The error of asking a server on this machine that does `serve` with each connection.
+    async fn asking(
+        scheme: &str,
+        proxied: bool,
+        serve: impl Fn(std::net::TcpStream) + Send + 'static,
+    ) -> io::Error {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                // A close without reading all of it would be a reset.
+                let _ = stream.read(&mut [0; 4096]);
+                serve(stream);
+            }
+        });
+        let mut http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(500));
+        if proxied {
+            http = http.proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap());
+        }
+        let http = http.build().unwrap();
+        let answer = http.get(format!("{scheme}://{address}/")).send().await;
+        let error = match answer {
+            Ok(answer) => answer.bytes().await.unwrap_err(),
+            Err(error) => error,
+        };
+        io::Error::other(error)
+    }
+
+    #[tokio::test]
+    async fn only_a_connection_without_an_answer_got_none() -> Result<()> {
+        use std::io::Write;
+        use std::net::TcpStream;
+        fn send(mut stream: TcpStream, text: &str) -> TcpStream {
+            stream.write_all(text.as_bytes()).unwrap();
+            stream
+        }
+        const BEGUN: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf";
+        for error in [
+            asking("http", false, drop).await,
+            asking("http", false, |stream| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(stream);
+            })
+            .await,
+            // The answer began and stalls.
+            asking("http", false, |stream| {
+                let stream = send(stream, BEGUN);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(stream);
+            })
+            .await,
+            // The proxy does not connect.
+            asking("https", true, |stream| {
+                send(stream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            })
+            .await,
+        ] {
+            assert!(got_no_answer(&error), "{error:?}");
+        }
+        for error in [
+            asking("http", false, |stream| drop(send(stream, BEGUN))).await,
+            asking("http", false, |stream| {
+                drop(send(stream, "no HTTP\r\n\r\n"))
+            })
+            .await,
+            asking("https", false, |stream| {
+                drop(send(stream, "no TLS\r\n\r\n"))
+            })
+            .await,
+        ] {
+            assert!(!got_no_answer(&error), "{error:?}");
+        }
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let refused = http.get(format!("http://{closed}/")).send().await;
+        assert!(got_no_answer(&io::Error::other(refused.unwrap_err())));
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_server_gave_no_answer_and_a_refusal_is_one() {
+        for code in 300..600 {
+            let status = HttpStatus(StatusCode::from_u16(code).unwrap());
+            let expected = matches!(code, 408 | 429 | 500..);
+            assert_eq!(got_no_answer(&io::Error::other(status)), expected, "{code}");
+        }
+        // Without a request, such an error is about something on this machine.
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::NotFound] {
+            assert!(!got_no_answer(&kind.into()));
+        }
     }
 }

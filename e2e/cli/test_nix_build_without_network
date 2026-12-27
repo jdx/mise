@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+
+# What `mise nix build` and `mise nix run` built before still works while the
+# signed cache can't be reached. Only the first build needs a network, for the
+# static BusyBox that nixpkgs starts from (89 kB). Then a local proxy answers
+# for the cache.
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+require_cmd openssl
+export MISE_EXPERIMENTAL=1
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+chmod 700 "$MISE_DATA_DIR"
+
+mkdir proxy project
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=cache" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(echo "subjectAltName=DNS:cache.nixos.org") -out proxy/cert 2>/dev/null
+python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+export MISE_EXTRA_CA_CERTS
+up="http://127.0.0.1:$(cat proxy/port)"
+answers() {
+  export HTTPS_PROXY="$up"
+  echo "$1" >../proxy/status
+}
+unreachable() {
+  # Nothing listens there.
+  export HTTPS_PROXY="http://127.0.0.1:1"
+}
+
+cd project || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+# That BusyBox has no chmod, but it can unpack an executable file.
+touch tool
+chmod +x tool
+tar -cf tool.tar tool
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      system = "x86_64-linux";
+      sh = derivation {
+        inherit system;
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+      make = script: { inherit system; builder = sh; args = [ "sh" "-c" script ]; };
+      # The sandbox takes its /bin/sh from here.
+      stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
+      package = name: derivation (make ''
+        ${sh} mkdir $out
+        ${sh} tar -xf ${self}/tool.tar -C $out
+        echo '#!${sh} sh' > $out/tool
+        echo 'echo it ran' >> $out/tool
+      '' // { inherit name stdenv; });
+    in {
+      packages.x86_64-linux = {
+        default = package "mise-e2e-first";
+        never = package "mise-e2e-never";
+      };
+      apps.x86_64-linux.default = {
+        type = "app";
+        program = "${package "mise-e2e-first"}/tool";
+      };
+    };
+}
+NIX
+
+built=$(mise nix build)
+assert "'$built/tool'" "it ran"
+assert "mise nix run" "it ran"
+assert "mise nix run --sandbox" "it ran"
+
+# Its output, and the warning that names the package.
+works() {
+  local command expected said
+  while IFS='|' read -r command expected; do
+    assert "$command 2>../said" "$expected"
+    said=$(<../said)
+    [[ $said == *"using the finished build of /nix/store/"*"-mise-e2e-first: "* ]] ||
+      fail "[$command] did not say what it used: $said"
+  done <<CASES
+mise nix build|$built
+mise nix run|it ran
+mise nix run --sandbox|it ran
+CASES
+}
+unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
+unreachable
+works
+answers 503
+works
+# A network that drops the packets.
+HTTPS_PROXY="http://127.0.0.1:$(cat ../proxy/silent-port)"
+MISE_HTTP_TIMEOUT=1s assert "timeout 20 mise nix build" "$built"
+# The cache still doesn't have it: nothing to say.
+answers 404
+assert "mise nix build 2>&1" "$built"
+answers 503
+# One request asks, and the build that is used needs none.
+: >../proxy/requests
+assert "mise nix build" "$built"
+assert "wc -l <../proxy/requests | tr -d ' '" "1"
+
+# What isn't built is not built now, and --no-build still wants a signed one.
+stops() {
+  local command said
+  for command in "mise nix build" "mise nix run" "mise nix run --sandbox"; do
+    said=$($command 2>&1) && fail "[$command] worked"
+    [[ $said == *"$1"* && $said != *"finished build"* ]] || fail "[$command] said: $said"
+  done
+}
+for down in unreachable "answers 503"; do
+  $down
+  said=$(mise nix build '.#never' 2>&1) && fail "it was built"
+  [[ $said != *"in the sandbox"* && $said != *"finished build"* ]] || fail "it said: $said"
+  assert_fail "mise nix build --no-build"
+  assert_fail "MISE_NIX_LOCAL_BUILDS=0 mise nix run"
+done
+# An answer that refuses or is no narinfo is not a missing network.
+answers 401
+stops "401"
+answers 403
+stops "403"
+answers 200
+stops "binary cache"
+# Nor is a server that nobody vouches for.
+answers 503
+export MISE_EXTRA_CA_CERTS=
+stops "certificate"
+export MISE_EXTRA_CA_CERTS="$PWD/../proxy/ca.pem"
+
+# The build is checked as always.
+unreachable
+chmod u+w "$built/tool"
+echo changed >"$built/tool"
+said=$(mise nix build 2>&1) && fail "a changed build was used"
+[[ $said == *"can't be used instead"*"was modified"* ]] || fail "it said: $said"
