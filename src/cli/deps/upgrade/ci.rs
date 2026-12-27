@@ -15,7 +15,7 @@ fn workflow(path: &Path) -> bool {
         )
 }
 
-fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+pub(super) fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(|entry| {

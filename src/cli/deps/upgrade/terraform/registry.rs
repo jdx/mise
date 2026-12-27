@@ -510,7 +510,7 @@ impl Download {
             .get_bytes(self.follow(&self.shasums_signature_url)?)
             .await?;
         let keys = keys.iter().map(|key| key.ascii_armor.as_str());
-        crate::gpg::verify_with_armored_keys(keys, sums.as_bytes(), signature.as_ref())
+        mise_util::gpg::verify_with_armored_keys(keys, sums.as_bytes(), signature.as_ref())
             .wrap_err_with(|| format!("verifying {}", self.shasums_url))?;
         let sums = checksums(&sums);
         ensure!(
@@ -545,12 +545,15 @@ fn package_hash(path: &Path) -> Result<String> {
             continue;
         }
         let mut hash = Sha256::new();
-        let mut limited = std::io::Read::take(&mut file, left + 1);
-        let size = std::io::copy(&mut limited, &mut HashWriter(&mut hash))?;
+        let size = {
+            let mut limited = std::io::Read::take(&mut file, left + 1);
+            std::io::copy(&mut limited, &mut HashWriter(&mut hash))?
+        };
         left = left
             .checked_sub(size)
             .ok_or_else(|| eyre!("the package unpacks to too much"))?;
-        files.insert(file.name().to_owned(), hex::encode(hash.finalize()));
+        let name = file.name()?.into_owned();
+        files.insert(name, hex::encode(hash.finalize()));
     }
     let mut all = Sha256::new();
     for (name, hash) in files {
