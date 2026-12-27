@@ -590,7 +590,7 @@ impl<'de> Deserialize<'de> for TaskRustCacheConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskDaemonStop {
-    /// when the run ends, if this run started it
+    /// after the last overlapping run, if started for automatic cleanup
     After,
 }
 
@@ -600,7 +600,7 @@ pub enum TaskDaemonStop {
 pub struct TaskDaemonOptions {
     /// name of a daemon declared in [daemons]
     pub name: String,
-    /// stop the daemon when the run ends, if this run started it
+    /// stop the daemon after the last overlapping run, if started for automatic cleanup
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<TaskDaemonStop>,
 }

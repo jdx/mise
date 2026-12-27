@@ -12,6 +12,7 @@ use crate::task::Task;
 use crate::ui::ctrlc;
 use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -132,16 +133,77 @@ async fn spare_dependencies(
     Ok(())
 }
 
-/// Daemons this run started for a `stop = "after"` requirement, to be stopped
-/// when it ends. The run holds this, so that it outlives a run cancelled by
-/// `--timeout`.
+/// One shared file lock per run, scoped to the owning project and pitchfork
+/// id. The project lock serializes joining and leaving, including the status
+/// check and the actual stop. Only the shared lock lives across task execution.
+/// No live lock means no ownership, even if a killed run left the file behind.
+struct Lease {
+    id: String,
+    file: File,
+}
+
+impl Lease {
+    fn path(root: &Path, id: &str) -> PathBuf {
+        let key = mise_util::hash::hash_to_str(&id);
+        super::state_dir(root).join(format!("stop-after-{key}.lock"))
+    }
+
+    fn exclusive(file: &File) -> Result<bool> {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    // A one-byte file permits cleanup. A persistent requirement truncates it
+    // for every participant, even if that run finishes before the others.
+    fn managed(root: &Path, id: &str) -> Result<bool> {
+        let path = Self::path(root, id);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let file = File::options().read(true).write(true).open(path)?;
+        Ok(file.metadata()?.len() != 0 && !Self::exclusive(&file)?)
+    }
+
+    fn keep(root: &Path, id: &str) -> Result<()> {
+        let path = Self::path(root, id);
+        if path.try_exists()? {
+            File::options().write(true).open(path)?.set_len(0)?;
+        }
+        Ok(())
+    }
+
+    fn acquire(root: &Path, id: String) -> Result<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Self::path(root, &id))?;
+        if Self::exclusive(&file)? {
+            file.set_len(1)?;
+            file.unlock()?;
+        }
+        file.lock_shared()?;
+        Ok(Self { id, file })
+    }
+
+    fn last(self) -> Result<Option<String>> {
+        self.file.unlock()?;
+        Ok((Self::exclusive(&self.file)? && self.file.metadata()?.len() != 0).then_some(self.id))
+    }
+}
+
+/// The run holds these leases so they outlive cancellation by `--timeout`.
 #[derive(Default)]
 pub struct StopAfter(Mutex<Vec<Started>>);
 
 struct Started {
     rt: Arc<runtime::Runtime>,
     root: PathBuf,
-    ids: Vec<String>,
+    leases: Vec<Lease>,
     quiet: bool,
 }
 
@@ -157,10 +219,28 @@ impl StopAfter {
         for Started {
             rt,
             root,
-            ids,
+            leases,
             quiet,
         } in started.into_iter().rev()
         {
+            let _lock = match super::ProjectLock::acquire(&root) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    warn!("cannot lock {} for daemon cleanup: {err}", root.display());
+                    continue;
+                }
+            };
+            let mut ids = vec![];
+            for lease in leases {
+                match lease.last() {
+                    Ok(Some(id)) => ids.push(id),
+                    Ok(None) => {}
+                    Err(err) => warn!("cannot check daemon lease: {err}"),
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
             match rt.stop(&root, &ids).await {
                 Ok(()) if !quiet => info!("stopped daemon {}", ids.join(", ")),
                 Ok(()) => {}
@@ -469,8 +549,7 @@ pub async fn start(
             })
             .cloned()
             .collect();
-        // Asked under the project lock, before anything is started: only a
-        // daemon that is down now is this run's to stop.
+        // A running daemon is ours only if another run still holds it.
         let mut ours = vec![];
         if let Some(names) = stopping.get(&root) {
             for id in &ids {
@@ -480,6 +559,7 @@ pub async fn start(
                 }
                 match rt.is_up(&root, id).await {
                     Some(false) => ours.push(id.clone()),
+                    Some(true) if Lease::managed(&root, id)? => ours.push(id.clone()),
                     Some(true) => {}
                     None => warn!(
                         "cannot tell whether daemon {id} is already running, so it will not be stopped after the run"
@@ -508,11 +588,16 @@ pub async fn start(
         })
         .collect();
     spare_dependencies(config, &wanted, &mut stopping).await?;
-    for (_, root, .., ours, _) in &mut pending {
+    for (_, root, _, checked, _, ours, _) in &mut pending {
         ours.retain(|id| {
             let name = id.rsplit('/').next().unwrap_or(id);
             stopping.get(root).is_some_and(|names| names.contains(name))
         });
+        for id in checked {
+            if !ours.contains(id) {
+                Lease::keep(root, id)?;
+            }
+        }
     }
     // `--quiet` and `--silent` hide mise's own messages; the supervisor's
     // startup log lines belong with them.
@@ -561,7 +646,10 @@ pub async fn start(
                 stop_after.0.lock().unwrap().push(Started {
                     rt: rt.clone(),
                     root: root.clone(),
-                    ids: now,
+                    leases: now
+                        .into_iter()
+                        .map(|id| Lease::acquire(root, id))
+                        .collect::<Result<_>>()?,
                     quiet: hush,
                 });
             }

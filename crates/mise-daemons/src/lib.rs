@@ -262,7 +262,7 @@ pub struct ProjectLock {
 
 impl ProjectLock {
     /// Waits for both locks. Used by `prepare()`, which must not give up.
-    pub(crate) fn acquire(root: &Path) -> Result<Self> {
+    pub fn acquire(root: &Path) -> Result<Self> {
         let dir = state_dir(root);
         Ok(Self {
             _sibling: mise_util::lock_file::LockFile::at(&lock_file_for_state_dir(&dir)).lock()?,

@@ -4473,11 +4473,11 @@
                       "description": "name of a daemon declared in [daemons]"
                     },
                     "stop": {
-                      "description": "stop the daemon when the run ends, if this run started it",
+                      "description": "stop the daemon after the last overlapping run, if started for automatic cleanup",
                       "oneOf": [
                         {
                           "type": "string",
-                          "description": "when the run ends, if this run started it",
+                          "description": "after the last overlapping run, if started for automatic cleanup",
                           "const": "after"
                         }
                       ]
@@ -4505,11 +4505,11 @@
                         "description": "name of a daemon declared in [daemons]"
                       },
                       "stop": {
-                        "description": "stop the daemon when the run ends, if this run started it",
+                        "description": "stop the daemon after the last overlapping run, if started for automatic cleanup",
                         "oneOf": [
                           {
                             "type": "string",
-                            "description": "when the run ends, if this run started it",
+                            "description": "after the last overlapping run, if started for automatic cleanup",
                             "const": "after"
                           }
                         ]
