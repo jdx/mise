@@ -559,6 +559,10 @@ impl ConfigFile for MiseToml {
         &self.tool_config
     }
 
+    fn unrendered_includes(&self) -> &[String] {
+        &self.include
+    }
+
     fn remote_includes(&self, cwd: Option<&Path>) -> eyre::Result<Vec<String>> {
         let context = match cwd {
             // As when mise loads this file there: no vars are resolved yet, and those of

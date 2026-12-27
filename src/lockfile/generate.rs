@@ -1118,10 +1118,10 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
-    /// `tools` lacks some requests, because safe mode skipped a task file or a
-    /// monorepo config root is not checked out: every tool keeps its entries
-    /// at versions `tools` does not lock. The same holds below wherever a task
-    /// file is said to be skipped
+    /// `tools` lacks some requests, because safe mode skipped a task file or
+    /// a config `include`, or a monorepo config root is not checked out: every
+    /// tool keeps its entries at versions `tools` does not lock. The same holds
+    /// below wherever a task file is said to be skipped
     pub task_file_skipped: bool,
     /// The revision the generated lockfile is written at, when it is not the
     /// one read (`mise lock --upgrade` raises it after generating). Below

@@ -21,6 +21,7 @@ use eyre::{Result, WrapErr, bail};
 
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
+use crate::config::tasks::trust::record_safe_mode_skip;
 use crate::config::{Settings, SettingsExt, is_global_config};
 use crate::file;
 use crate::remote_source::RemoteSource;
@@ -42,6 +43,16 @@ pub async fn apply(cf: Arc<dyn ConfigFile>, cwd: Option<&Path>) -> Result<Arc<dy
     // the references are rendered, since a template is code an untrusted
     // config must not get to run either.
     if Settings::safe_mode() && !is_global_config(cf.get_path()) {
+        // What the fragment declares is unknown, so `mise lock` and `mise prune` must not
+        // remove a tool for being undeclared.
+        if let Some(include) = cf.unrendered_includes().first() {
+            record_safe_mode_skip(|| {
+                format!(
+                    "the config include `{include}` of {}",
+                    file::display_path(cf.get_path())
+                )
+            });
+        }
         return Ok(cf);
     }
     let references = cf.remote_includes(cwd)?;
