@@ -1,0 +1,148 @@
+use std::ffi::{CStr, c_int};
+
+use mlua::{Error, Lua, Result, Value, ffi};
+
+const DELIBERATE_ERROR_KEY: &CStr = c"mise_deliberate_error";
+const TRACEBACK: &str = "\nstack traceback:";
+
+/// Replaces the global `error` with one that remembers the last value raised
+/// with level 0, for [`deliberate_message`].
+///
+/// mlua appends a stack trace to every error, and afterwards nothing tells
+/// `error(message, 0)` from a failure inside a C function, which has no
+/// position either. It has to be a C function: a Lua wrapper would lose the
+/// position in `return error(message)`, whose tail call drops the caller's frame.
+pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
+    // SAFETY: `raise` follows the calling convention of a Lua C function.
+    let error = unsafe { lua.create_c_function(raise)? };
+    lua.globals().set("error", error)
+}
+
+/// Lua 5.1's `luaB_error`, plus the note about level 0.
+///
+/// `lua_error` unwinds past this frame, so nothing here may need dropping.
+unsafe extern "C-unwind" fn raise(state: *mut ffi::lua_State) -> c_int {
+    // SAFETY: Lua calls this with a valid state and at least `LUA_MINSTACK` free
+    // slots. `lua_settop` makes sure index 1 exists.
+    unsafe {
+        let level = ffi::luaL_optinteger(state, 2, 1);
+        ffi::lua_settop(state, 1);
+        if level == 0 {
+            ffi::lua_pushvalue(state, 1);
+            ffi::lua_setfield(state, ffi::LUA_REGISTRYINDEX, DELIBERATE_ERROR_KEY.as_ptr());
+        } else if level > 0 && ffi::lua_isstring(state, 1) != 0 {
+            ffi::luaL_where(state, c_int::try_from(level).unwrap_or(c_int::MAX));
+            ffi::lua_pushvalue(state, 1);
+            ffi::lua_concat(state, 2);
+        }
+        ffi::lua_error(state)
+    }
+}
+
+/// The message of `err` without its stack trace, if a plugin raised it with
+/// `error(message, 0)`. `None` for every other error.
+pub(crate) fn deliberate_message(lua: &Lua, err: &Error) -> Option<String> {
+    let raised: Value = lua
+        .named_registry_value(DELIBERATE_ERROR_KEY.to_str().ok()?)
+        .ok()?;
+    if raised.is_nil() {
+        return None;
+    }
+    // An error a plugin caught earlier may still be recorded, so it has to be this one.
+    let raised = raised.to_string().ok()?;
+    let is_raised = match err {
+        Error::RuntimeError(text) => text
+            .strip_prefix(&raised)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(TRACEBACK)),
+        err => err.to_string() == raised,
+    };
+    if !is_raised {
+        return None;
+    }
+    // A caught error of a module function, such as `cmd.exec`, brings its own trace.
+    let message = raised.split(TRACEBACK).next().unwrap_or_default();
+    Some(message.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn message(code: &str) -> (Option<String>, String) {
+        let lua = Lua::new();
+        crate::lua_mod::pcall(&lua).unwrap();
+        mod_error(&lua).unwrap();
+        let fail = lua
+            .create_function(|_, ()| Err::<(), _>(Error::RuntimeError("no device".into())))
+            .unwrap();
+        lua.globals().set("fail", fail).unwrap();
+        let err = lua
+            .load(code)
+            .set_name("=hook")
+            .exec_async()
+            .await
+            .unwrap_err();
+        (deliberate_message(&lua, &err), err.to_string())
+    }
+
+    #[tokio::test]
+    async fn level_zero_is_only_the_message() {
+        let (msg, full) = message("error('no answer\\nis it on?', 0)").await;
+        assert_eq!(msg.as_deref(), Some("no answer\nis it on?"));
+        assert!(full.contains("stack traceback:"), "{full}");
+    }
+
+    #[tokio::test]
+    async fn rethrown_errors_are_only_the_message() {
+        for code in [
+            "local _, err = pcall(fail); error(err, 0)",
+            "local _, err = pcall(fail); error(tostring(err), 0)",
+        ] {
+            let (msg, _) = message(code).await;
+            assert_eq!(msg.as_deref(), Some("runtime error: no device"), "{code}");
+        }
+        let (msg, _) = message("local _, err = pcall(error, 'x', 0); error(err, 0)").await;
+        assert_eq!(msg.as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn other_errors_keep_their_trace() {
+        for (code, text) in [
+            ("error('boom')", "hook:1: boom"),
+            ("return error('boom')", "hook:1: boom"),
+            (
+                "local function f() error('boom', 2) end\nf()",
+                "hook:2: boom",
+            ),
+            ("local t; t.x = 1", "attempt to index"),
+            ("table.sort({1, 'a'})", "attempt to compare"),
+            ("fail()", "no device"),
+            ("error()", "nil"),
+            ("error(nil, 0)", "nil"),
+            ("pcall(error, 'caught', 0); fail()", "no device"),
+        ] {
+            let (msg, full) = message(code).await;
+            assert_eq!(msg, None, "{code}");
+            assert!(full.contains(text), "{code}: {full}");
+            assert!(full.contains("stack traceback:"), "{code}: {full}");
+        }
+    }
+
+    #[test]
+    fn raises_values_like_the_native_error() {
+        let lua = Lua::new();
+        mod_error(&lua).unwrap();
+        let (code, msg): (i64, String) = lua
+            .load(
+                r#"
+                local _, a = pcall(error, { code = 7 })
+                local _, b = pcall(error, { code = 1 }, 0)
+                local _, c = pcall(error, "plain", 0)
+                return a.code + b.code, c
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!((code, msg.as_str()), (8, "plain"));
+    }
+}

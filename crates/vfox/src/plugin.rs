@@ -316,7 +316,10 @@ impl Plugin {
     pub(crate) async fn exec_async(&self, chunk: impl AsChunk) -> Result<()> {
         self.load()?;
         let chunk = self.lua.load(chunk);
-        chunk.exec_async().await?;
+        chunk
+            .exec_async()
+            .await
+            .map_err(|err| self.lua_error(err))?;
         Ok(())
     }
 
@@ -326,13 +329,29 @@ impl Plugin {
     {
         self.load()?;
         let chunk = self.lua.load(chunk);
-        let result = chunk.eval_async().await?;
+        let result = chunk
+            .eval_async()
+            .await
+            .map_err(|err| self.lua_error(err))?;
         Ok(result)
+    }
+
+    /// Converts an error from running the plugin's Lua. One it raised with
+    /// `error(message, 0)` is only its message, as in a plain Lua program; the
+    /// stack trace goes to the debug log.
+    fn lua_error(&self, err: mlua::Error) -> VfoxError {
+        match lua_mod::deliberate_message(&self.lua, &err) {
+            Some(message) => {
+                debug!("[{self}] {err}");
+                VfoxError::PluginError(message)
+            }
+            None => err.into(),
+        }
     }
 
     // Backend plugin methods
     fn load(&self) -> Result<&Metadata> {
-        self.metadata.get_or_try_init(|| {
+        let metadata = self.metadata.get_or_try_init(|| {
             debug!("[vfox] Getting metadata for {self}");
 
             // Replace Lua's default search paths for every plugin: the defaults start
@@ -352,6 +371,7 @@ impl Plugin {
 
             // Plugins wrap async calls such as http.get in pcall
             lua_mod::pcall(&self.lua)?;
+            lua_mod::error(&self.lua)?;
 
             // Load standard Lua modules (http, json, etc.) FIRST
             // These must be available before loading embedded lib files
@@ -395,6 +415,10 @@ impl Plugin {
             };
 
             Ok(metadata)
+        });
+        metadata.map_err(|err| match err {
+            VfoxError::LuaError(err) => self.lua_error(err),
+            err => err,
         })
     }
 
