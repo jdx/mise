@@ -50,6 +50,7 @@ pub(crate) mod provenance;
 mod rebuild;
 mod remote_include;
 pub use remote_include::apply as apply_includes;
+pub(crate) use remote_include::exists_now as include_exists_now;
 pub mod schema;
 pub mod settings;
 mod tasks;
@@ -125,6 +126,8 @@ pub use tasks::includes::{
     task_includes_and_bounds_for_dir, task_includes_for_dir, use_cached_remote_task_includes,
 };
 pub use tasks::load_tasks_in_dir;
+#[cfg(all(test, windows))]
+pub(crate) use tasks::trust::clear_safe_mode_skipped_source;
 pub(crate) use tasks::trust::{
     default_task_dirs_trusted_from, ensure_remote_task_source_pinned,
     global_task_include_dir_spellings, has_default_task_dir, holds_project_task_dir,
@@ -822,6 +825,14 @@ impl Config {
                 root: Some(dir),
                 patterns: vec![name.to_string()],
             })
+    }
+
+    /// The includes that safe mode skipped as missing.
+    pub(crate) fn missing_includes(&self) -> Vec<PathBuf> {
+        self.config_files
+            .values()
+            .flat_map(|cf| remote_include::missing_in_safe_mode(cf.as_ref()))
+            .collect()
     }
 
     fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {

@@ -164,6 +164,38 @@ pub(crate) fn project_glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathB
     }
 }
 
+/// The paths below `dir` that match `pattern`, without those that lead to a network share, which
+/// are warned about. A folder that could not be listed is an error among them.
+pub(super) fn glob_off_shares_with_errors(
+    dir: &Path,
+    pattern: &str,
+) -> Result<Vec<Result<PathBuf, UnlistedDir>>> {
+    let mut unlisted = vec![];
+    let paths = glob_off_shares_noting(dir, pattern, skip_on_share, |dir, err| {
+        unlisted.push(Err(UnlistedDir { dir, err }));
+    })?;
+    unlisted.extend(paths.into_iter().map(Ok));
+    Ok(unlisted)
+}
+
+/// A folder that a glob could not list.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot list `{}`: {err}", dir.display())]
+pub(super) struct UnlistedDir {
+    pub(super) dir: PathBuf,
+    err: std::io::Error,
+}
+
+impl From<glob::GlobError> for UnlistedDir {
+    fn from(err: glob::GlobError) -> Self {
+        let dir = err.path().to_path_buf();
+        Self {
+            dir,
+            err: err.into(),
+        }
+    }
+}
+
 /// The files below `root` that the `[[watch_files]]` pattern `pattern` matches, without those
 /// that lead to a network share. Nothing says that one was left out: this runs at every prompt,
 /// and safe mode runs none of the hooks the files are watched for.
@@ -190,6 +222,16 @@ pub(crate) fn watch_glob_off_shares(root: &Path, pattern: &str) -> Vec<PathBuf> 
 /// config filename has no `**`, and `.` and `..`, which only `glob::glob` matches for a wildcard
 /// that starts with a dot, are not config.
 fn glob_off_shares(dir: &Path, pattern: &str, skip: fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
+    glob_off_shares_noting(dir, pattern, skip, |_, _| {})
+}
+
+/// [`glob_off_shares`] that calls `unlisted` with each folder that is there and cannot be listed.
+fn glob_off_shares_noting(
+    dir: &Path,
+    pattern: &str,
+    skip: fn(&Path) -> bool,
+    mut unlisted: impl FnMut(PathBuf, std::io::Error),
+) -> Result<Vec<PathBuf>> {
     if skip(dir) {
         return Ok(vec![]);
     }
@@ -208,7 +250,16 @@ fn glob_off_shares(dir: &Path, pattern: &str, skip: fn(&Path) -> bool) -> Result
             let matcher = glob::Pattern::new(&name)?;
             current = current
                 .iter()
-                .filter_map(|base| Some((base, std::fs::read_dir(base).ok()?)))
+                .filter_map(|base| match std::fs::read_dir(base) {
+                    Ok(entries) => Some((base, entries)),
+                    Err(err) => {
+                        use std::io::ErrorKind::{NotADirectory, NotFound};
+                        if !matches!(err.kind(), NotFound | NotADirectory) {
+                            unlisted(base.clone(), err);
+                        }
+                        None
+                    }
+                })
                 .flat_map(|(base, entries)| {
                     entries
                         .flatten()
@@ -239,19 +290,27 @@ fn glob_off_shares(dir: &Path, pattern: &str, skip: fn(&Path) -> bool) -> Result
 
 /// Whether [`glob_in_dir`] leaves `pattern` to `glob::glob`, which follows every link it lists to
 /// find out what it is: one that is not a plain path below the folder, has `**`, or has a
-/// wildcard that starts with a dot. `glob::glob` also matches `.` and `..` for the last, which a
-/// directory listing never returns.
+/// wildcard that [`matches_dot_dirs`].
 pub(super) fn needs_glob_crate(pattern: &str) -> bool {
     Path::new(pattern)
         .components()
         .any(|component| match component {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                name.contains("**") || (name.starts_with('.') && name.contains(['*', '?', '[']))
+                name.contains("**") || matches_dot_dirs(&name)
             }
             Component::CurDir => false,
             _ => true,
         })
+}
+
+/// Whether the wildcard `name` matches `.` or `..`, as `.*` does and `.foo*` does not.
+/// `glob::glob` tries both for one that starts with a dot; a directory listing never returns them.
+pub(super) fn matches_dot_dirs(name: &str) -> bool {
+    name.starts_with('.')
+        && name.contains(['*', '?', '['])
+        && glob::Pattern::new(name)
+            .is_ok_and(|pattern| pattern.matches(".") || pattern.matches(".."))
 }
 
 /// Whether the directory spelled out by `pattern` before its first wildcard

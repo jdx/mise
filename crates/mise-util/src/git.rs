@@ -1097,17 +1097,24 @@ fn looks_like_abbreviated_sha(s: &str) -> bool {
     (7..40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-static OFF_LIMITS: OnceLock<fn(&Path) -> bool> = OnceLock::new();
+static OFF_LIMITS: OnceLock<OffLimits> = OnceLock::new();
+
+struct OffLimits {
+    /// Whether any path is off limits at all.
+    active: fn() -> bool,
+    includes: fn(&Path) -> bool,
+}
 
 /// Register which paths must not be looked at. A `.git`, and the files in it that name other
 /// directories, can lead anywhere, and on Windows only asking whether a path on a network share
-/// exists signs in to the server, which mise's safe mode rules out.
-pub fn set_off_limits(f: fn(&Path) -> bool) {
-    let _ = OFF_LIMITS.set(f);
+/// exists signs in to the server, which mise's safe mode rules out. `active` tells whether that
+/// holds at all, and `includes` whether it does for a path.
+pub fn set_off_limits(active: fn() -> bool, includes: fn(&Path) -> bool) {
+    let _ = OFF_LIMITS.set(OffLimits { active, includes });
 }
 
 fn off_limits(path: &Path) -> bool {
-    OFF_LIMITS.get().is_some_and(|f| f(path))
+    OFF_LIMITS.get().is_some_and(|off| (off.includes)(path))
 }
 
 /// Whether `dotgit` is a directory. One that must not be looked at counts as one: the checkout
@@ -1123,29 +1130,51 @@ pub fn has_dot_git(dir: &Path) -> bool {
 }
 
 /// Whether git would look at a path that must not be looked at (see [`set_off_limits`]) when
-/// run in `dir`: the `.git` it finds, the git directory a `.git` file names, or the one that
-/// `commondir` names there.
+/// run in `dir`: a `.git` there or above, the git directory a `.git` file names, or the one that
+/// `commondir` names there. Also `true` when one of those files is there and mise cannot tell
+/// what it names, since git may still follow it: it reads files that [`read_pointer_file`] finds
+/// too long.
 pub fn repository_is_off_limits(dir: &Path) -> bool {
-    let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
+    if !OFF_LIMITS.get().is_some_and(|off| (off.active)()) {
         return false;
-    };
-    let dotgit = root.join(".git");
-    if off_limits(&dotgit) {
+    }
+    // Git goes on to the folders above a `.git` that is no repository.
+    dir.ancestors().any(|dir| {
+        let dotgit = dir.join(".git");
+        if off_limits(&dotgit) {
+            return true;
+        }
+        if dotgit.is_dir() {
+            return common_dir_is_off_limits(&dotgit);
+        }
+        if !is_there(&dotgit) {
+            return false;
+        }
+        gitdir_pointer(&dotgit)
+            .is_none_or(|gitdir| off_limits(&gitdir) || common_dir_is_off_limits(&gitdir))
+    })
+}
+
+/// [`repository_is_off_limits`] for the directory that `commondir` names in `gitdir`, which may
+/// be looked at.
+fn common_dir_is_off_limits(gitdir: &Path) -> bool {
+    let commondir = gitdir.join("commondir");
+    if off_limits(&commondir) {
         return true;
     }
-    let gitdir = if dotgit.is_dir() {
-        dotgit
-    } else {
-        match gitdir_pointer(&dotgit) {
-            Some(gitdir) => gitdir,
-            None => return false,
-        }
-    };
-    let commondir = gitdir.join("commondir");
-    off_limits(&gitdir)
-        || off_limits(&commondir)
-        || read_pointer_file(&commondir)
-            .is_some_and(|common| off_limits(&gitdir.join(common.trim())))
+    match read_pointer_file(&commondir) {
+        Some(common) => off_limits(&gitdir.join(common.trim())),
+        None => is_there(&commondir),
+    }
+}
+
+/// Whether something is at `path`, also a link that leads nowhere or what cannot be looked at.
+fn is_there(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind(), NotFound | NotADirectory),
+    }
 }
 
 /// If `path` is inside a linked git worktree, returns the equivalent path in

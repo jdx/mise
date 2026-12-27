@@ -212,7 +212,7 @@ pub(super) fn skip_on_share(path: &Path) -> bool {
 /// Whether `path` is global or system config or a lockfile of it, by its spelling, or a folder on
 /// the way there. The user chose where those lead, and finding out by resolving `path` is what
 /// must not happen. A folder deeper in the global config folder can be a checkout, so only what
-/// discovery reads there counts.
+/// discovery reads there counts, and nothing that a `..` can take out of there again.
 fn is_spelled_as_global(path: &Path) -> bool {
     if [
         &*env::MISE_GLOBAL_CONFIG_FILE,
@@ -228,9 +228,11 @@ fn is_spelled_as_global(path: &Path) -> bool {
         .into_iter()
         .any(|global| {
             global.starts_with(path)
-                || path
-                    .strip_prefix(global)
-                    .is_ok_and(|rest| rest.components().count() == 1 || rest.starts_with("conf.d"))
+                || path.strip_prefix(global).is_ok_and(|rest| {
+                    rest.components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                        && (rest.components().count() == 1 || rest.starts_with("conf.d"))
+                })
         })
 }
 
@@ -498,6 +500,36 @@ mod tests {
         ] {
             assert!(!leads_to_network_share(&root.join(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn a_link_opened_by_name_is_found_without_the_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("inner")).unwrap();
+        let share = r"\\mise-test.invalid\share";
+        if symlink_dir(share, root.join("inner").join("remote")).is_err() {
+            return; // this account may not create symlinks
+        }
+        // Nothing that is listed counts, as in folders that cannot be listed.
+        let reaches = |opened: [&str; 2]| {
+            walk_reaches_network_share(
+                root,
+                100,
+                |names| {
+                    let next = opened.get(names.len());
+                    next.map(|name| name.to_string()).into_iter().collect()
+                },
+                |names| match names.iter().zip(opened).all(|(name, open)| name == open) {
+                    true => Visit::Enter(()),
+                    false => Visit::Skip,
+                },
+            )
+        };
+        // Windows lists neither of these spellings.
+        assert!(reaches(["INNER", "REMOTE"]));
+        assert!(!reaches(["INNER", "other"]));
+        assert!(!reaches(["other", "REMOTE"]));
     }
 
     #[test]

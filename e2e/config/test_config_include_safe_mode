@@ -21,6 +21,8 @@ FILES = {
     "mise.toml": '[tools]\njq = "1.7.1"\n',
     "broken.toml": "token = s3cr3t\n",
     "link.toml": '[tools]\njq = "1.6"\n',
+    # 6 MiB that are not UTF-8, and 18 MiB once decoded
+    "bytes.toml": "#" + "\udcff" * (6 * 1024 * 1024),
     "huge.toml": "#" * (16 * 1024 * 1024 + 1),
     "junk.toml": "x" * (1024 * 1024),
     "page.toml": "<!DOCTYPE html>" + "x" * (1024 * 1024),
@@ -42,12 +44,18 @@ class Handler(TestHandler):
                 for n in FILES
             ]
             return self.reply(200, entries)
+        if name == "many":
+            entries = [{"name": f"{i}.txt", "type": "file"} for i in range(999)]
+            entries.append({"name": "mise.toml", "type": "file"})
+            return self.reply(200, entries)
+        if name == "many/mise.toml":
+            return self.reply(200, FILES["mise.toml"])
         if name in FILES:
             return self.reply(200, FILES[name])
         return self.reply(404, {"message": "Not Found"})
 
     def reply(self, status, body):
-        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        data = (body if isinstance(body, str) else json.dumps(body)).encode(errors="surrogateescape")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -120,6 +128,11 @@ assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
 assert_contains "cat mise.lock" 'version = "1.7.1"'
 assert_not_contains "cat $REQUEST_LOG" "contents"
 
+echo "=== a folder with more files than GitHub lists does not keep a listed one from loading ==="
+include "\"git::https://github.com/org/shared.git//many/mise.toml?ref=$sha\""
+declares 1.7.1
+: >"$REQUEST_LOG"
+
 echo "=== includes that are not safe to read are skipped, and nothing is fetched ==="
 cp mise.lock expected.lock
 echo '[tools]' >tools/none.toml
@@ -165,6 +178,15 @@ include '"tools/absent.toml"'
 assert_contains "MISE_SAFE=1 mise lock --platform linux-x64 2>&1" "is not a file"
 assert_succeed "diff expected.lock mise.lock"
 
+# root can read every file
+if [[ $(id -u) != 0 ]]; then
+  printf '[tools]\njq = "1.6"\n' >tools/unreadable.toml
+  chmod 000 tools/unreadable.toml
+  include '"tools/unreadable.toml"'
+  assert_contains "MISE_SAFE=1 mise lock --platform linux-x64 2>&1" "skipping the config include"
+  assert_succeed "diff expected.lock mise.lock"
+fi
+
 echo "=== a copy that git fetched is not used: the operator's credentials may have read it ==="
 git init -q ../private
 printf '[tools]\njq = "1.6"\n' >../private/mise.toml
@@ -187,17 +209,24 @@ include '"tools/big.toml", "tools/big.toml"'
 declares 1.7.1
 include "$(printf '"tools/big.toml", %.0s' {1..40})"
 assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
-rm tools/big.toml
 # what is fetched counts too, also when it is no valid include
-include "\"git::https://github.com/org/shared.git//huge.toml?ref=$sha\""
-assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+for file in huge.toml bytes.toml; do
+  include "\"git::https://github.com/org/shared.git//$file?ref=$sha\""
+  assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+done
 for file in junk.toml page.toml; do
   junk="\"git::https://github.com/org/shared.git//$file?ref=$sha\""
   include "$junk, $junk"
   assert_contains "MISE_SAFE=1 mise ls 2>&1" "not a valid config include"
   include "$(printf "%s, " "$junk"{,,,,,,,,,,,,,,,,})"
   assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+  # together with local files, in either order
+  include "$(printf "%s, " "$junk"{,,,,,,,,,})$(printf '"tools/big.toml", %.0s' {1..10})"
+  assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+  include "$(printf '"tools/big.toml", %.0s' {1..10})$(printf "%s, " "$junk"{,,,,,,,,,})"
+  assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
 done
+rm tools/big.toml
 
 echo "=== the deferred cleanup removes no tool, and finishes a removal ==="
 include "\"git::https://github.com/org/shared.git//missing.toml?ref=$sha\""
@@ -217,6 +246,34 @@ EOF
 assert_not_contains "MISE_SAFE=1 mise config 2>&1" "s3cr3t"
 assert_directory_exists "$installs/1.0.0"
 assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
+
+echo "=== hook-env notices a missing include that is created ==="
+ln -s later.toml tools/link.toml
+ln -s link.toml tools/chain.toml
+# The include, how it appears and MISE_ENV_CACHE.
+while IFS='|' read -r name create cache; do
+  include "\"tools/$name.toml\""
+  rm -f tools/later.toml
+  ln -sfn later.toml tools/link.toml
+  assert_succeed "bash -c '
+    export MISE_SAFE=1 MISE_ENV_CACHE=$cache
+    eval \"\$(mise activate bash 2>/dev/null)\"
+    eval \"\$(mise hook-env -s bash 2>/dev/null)\"
+    [[ -z \$(mise hook-env -s bash 2>/dev/null) ]] || exit 1 # settled
+    $create
+    output=\$(mise hook-env -s bash 2>/dev/null)
+    [[ -n \$output ]] || exit 1 # noticed
+    eval \"\$output\"
+    [[ -z \$(mise hook-env -s bash 2>/dev/null) ]]'"
+done <<'CASES'
+later|echo "[tools]" >tools/later.toml|0
+later|echo "[tools]" >tools/later.toml|1
+link|echo "[tools]" >tools/later.toml|0
+link|echo "[tools]" >tools/later.toml|1
+chain|echo "[tools]" >tools/later.toml|0
+link|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
+chain|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
+CASES
 
 echo "=== what an include declares is restricted like the project's own config ==="
 cat <<'EOF' >tools/shared.toml

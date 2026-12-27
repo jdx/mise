@@ -8,6 +8,7 @@ use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
 use crate::config::settings::SettingsPartial;
+use crate::file::display_path;
 use crate::hook_env::HookEnvSession;
 use crate::hook_env::{WatchFilePattern, get_watch_files};
 use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
@@ -63,6 +64,25 @@ fn found(root: &Path) -> Vec<String> {
     paths
 }
 
+/// `path` through the administrative share of its drive, which is on this machine.
+fn admin_share(path: &Path) -> PathBuf {
+    let path = path
+        .to_string_lossy()
+        .replacen(':', "$", 1)
+        .replace('/', r"\");
+    PathBuf::from(format!(r"\\localhost\{path}"))
+}
+
+/// [`SafeMode::on`] cleared the record, so it comes from this test.
+fn assert_skip_recorded_in(root: &Path) {
+    let skipped = safe_mode_skipped_source().unwrap();
+    assert!(skipped.contains(&display_path(root)), "{skipped}");
+    assert!(
+        skipped.ends_with(", which leads to a network share"),
+        "{skipped}"
+    );
+}
+
 #[test]
 fn a_config_file_linked_to_a_share_is_skipped() {
     let Some(tmp) = project() else { return };
@@ -82,11 +102,7 @@ fn a_config_file_linked_to_a_share_is_skipped() {
         symlink_file(format!(r"{SHARE}\x"), root.join(name)).unwrap();
     }
     assert_eq!(found(root), [".mise/conf.d/real.toml", "mise.toml"]);
-    let skipped = safe_mode_skipped_source().unwrap();
-    assert!(
-        skipped.ends_with(", which leads to a network share"),
-        "{skipped}"
-    );
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -100,7 +116,7 @@ fn a_conf_d_linked_to_a_share_is_skipped() {
     symlink_dir(SHARE, root.join(".mise/conf.d/folder")).unwrap();
     symlink_dir(SHARE, root.join("mise")).unwrap();
     assert_eq!(found(root), [".mise/conf.d/real.toml", "mise.toml"]);
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -113,7 +129,7 @@ fn a_miserc_linked_to_a_share_is_skipped() {
     let files = find_miserc_files(Some(root));
     assert!(files.contains(&root.join(".miserc.local.toml")));
     assert!(!files.contains(&root.join(".miserc.toml")));
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -128,7 +144,7 @@ fn a_version_file_linked_to_a_share_is_skipped() {
         config_paths_in_dir_with_filenames(root, &names),
         [root.join(".node-version")]
     );
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -175,6 +191,15 @@ fn global_config_and_other_modes_are_left_alone() {
     assert!(skip_config_on_share(&linked));
     // Judged by its spelling, before anything is looked at.
     assert!(!skip_config_on_share(&dirs::CONFIG.join("config.toml")));
+    // Not when `..` leads out of there again.
+    let global = dirs::CONFIG.to_string_lossy();
+    let up = r"..\".repeat(dirs::CONFIG.components().count());
+    let project = tmp.path().components().skip(2).collect::<PathBuf>();
+    let same_drive = dirs::CONFIG.components().next() == tmp.path().components().next();
+    for start in [r"conf.d\..", ".."].iter().filter(|_| same_drive) {
+        let around = format!(r"{global}\{start}\{up}{}\.mise.toml", project.display());
+        assert!(skip_config_on_share(Path::new(&around)), "{around}");
+    }
 
     load_settings(None);
     assert!(!skip_config_on_share(&linked));
@@ -283,6 +308,20 @@ fn a_git_file_that_names_a_share_is_not_followed() {
     fs::write(private.join("commondir"), SHARE).unwrap();
     assert!(repository_is_off_limits(root));
     assert!(!in_linked_worktree(root));
+
+    // Git reads a file that is too long for mise to, and then follows it.
+    let padding = "\n".repeat(20 * 1024);
+    fs::write(private.join("commondir"), format!("..{padding}")).unwrap();
+    assert!(repository_is_off_limits(root));
+    fs::remove_file(private.join("commondir")).unwrap();
+    assert!(!repository_is_off_limits(root));
+    fs::write(&git, format!("gitdir: {SHARE}{padding}")).unwrap();
+    assert!(repository_is_off_limits(root));
+
+    // Git goes on to the folder above a `.git` that is no repository.
+    fs::write(&git, format!("gitdir: {SHARE}\n")).unwrap();
+    fs::create_dir_all(root.join("sub/.git")).unwrap();
+    assert!(repository_is_off_limits(&root.join("sub")));
 }
 
 #[test]
@@ -363,23 +402,78 @@ fn a_config_root_on_a_share_is_skipped() {
 }
 
 #[test]
+fn a_config_root_is_not_told_by_what_leads_to_a_share() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    for dir in ["config", "tasks", "both"] {
+        fs::create_dir_all(root.join("apps").join(dir)).unwrap();
+    }
+    // Links whose targets are there, as one to a missing server is dropped either way.
+    fs::create_dir(root.join("real")).unwrap();
+    fs::write(root.join("real/mise.toml"), "").unwrap();
+    if !admin_share(&root.join("real/mise.toml")).is_file() {
+        return; // no administrative shares, or this account may not use them
+    }
+    let [config, tasks] = ["real/mise.toml", "real"].map(|path| admin_share(&root.join(path)));
+    symlink_file(&config, root.join("apps/config/mise.toml")).unwrap();
+    symlink_dir(&tasks, root.join("apps/tasks/mise-tasks")).unwrap();
+    symlink_file(&config, root.join("apps/both/mise.toml")).unwrap();
+    fs::create_dir(root.join("apps/both/mise-tasks")).unwrap();
+    let filenames = ["mise.toml".to_string()];
+    let is_root = |dir: &str| {
+        crate::config::config_roots::has_mise_config_with_filenames(
+            &root.join("apps").join(dir),
+            &filenames,
+        )
+    };
+    assert!(!is_root("config"));
+    assert_skip_recorded_in(root);
+    assert!(!is_root("tasks"));
+    assert!(is_root("both"));
+}
+
+#[test]
+fn a_config_root_folder_that_cannot_be_listed_is_reported() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let closed = root.join("apps/closed");
+    fs::create_dir_all(closed.join("web")).unwrap();
+    let icacls = |args: &[&str]| {
+        let mut command = std::process::Command::new("icacls");
+        let output = command.arg(&closed).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    // Everyone may not list it. This binds administrators too.
+    icacls(&["/deny", "*S-1-1-0:(RD)"]);
+    let listed = fs::read_dir(&closed).is_ok();
+    let readable = |pattern: &str| {
+        crate::config::config_roots::check_config_root_readable(root, pattern)
+            .map_err(|err| err.to_string())
+    };
+    let [below, absent] = ["apps/*/*", "absent/*/*"].map(readable);
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert!(!listed);
+    let err = below.unwrap_err();
+    assert!(err.contains("cannot read"), "{err}");
+    assert!(err.contains("closed"), "{err}");
+    absent.unwrap();
+}
+
+#[test]
 fn an_env_file_linked_to_a_share_is_looked_up_only_by_its_full_path() {
     let Some(tmp) = project() else { return };
     let _guard = SettingsGuard::lock();
     let root = tmp.path();
     fs::create_dir(root.join("real")).unwrap();
     fs::write(root.join("real/env"), "A=1").unwrap();
-    // Links whose targets are there, as one to a missing server is dropped either way. The
-    // administrative share of the drive is on this machine.
-    let share = |path: &Path| {
-        let path = path.to_string_lossy().replacen(':', "$", 1);
-        PathBuf::from(format!(r"\\localhost\{path}"))
-    };
-    if !share(&root.join("real/env")).is_file() {
+    // Links whose targets are there, as one to a missing server is dropped either way.
+    if !admin_share(&root.join("real/env")).is_file() {
         return; // no administrative shares, or this account may not use them
     }
     let env = root.join(".env");
-    symlink_file(share(&root.join("real/env")), &env).unwrap();
+    symlink_file(admin_share(&root.join("real/env")), &env).unwrap();
     fs::write(root.join(".env.local"), "B=1").unwrap();
     let files = |safe: bool, names: &[&Path]| {
         let mut partial = SettingsPartial::empty();
