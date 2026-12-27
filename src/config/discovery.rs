@@ -73,7 +73,12 @@ fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<Path
     let mut results = GLOB_RESULTS.lock().unwrap();
     let key = (dir.to_path_buf(), pattern.to_string(), avoid_shares);
     if let Some(glob) = results.get(&key) {
-        return Ok(glob.clone());
+        let mut paths = glob.clone();
+        if avoid_shares {
+            // One may have become a link to a share since it was found.
+            paths.retain(|path| !skip_on_share(path));
+        }
+        return Ok(paths);
     }
     // `dir` is a literal directory, so escape any glob metacharacters in it:
     // only `pattern` is meant to match.
@@ -360,9 +365,8 @@ pub(super) fn config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
         // Only regular files are config. A checkout can ship a config name
         // that links to a device or is a pipe, and reading one of those whole
         // never ends. `is_file` follows symlinks, so a link to a real file
-        // still loads. The matches are cached, so one may lead to a network
-        // share by now.
-        .filter(|path| !skip_config_on_share(path) && path.is_file())
+        // still loads.
+        .filter(|path| path.is_file())
         .filter(|path| {
             if path.parent().is_some_and(is_conf_d_file) {
                 return is_conf_d_folder_file(path);
