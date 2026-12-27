@@ -503,11 +503,11 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     modified
 }
 
-/// Whether an include that safe mode skipped as missing or unreadable can be read now, also
-/// through a link that was changed.
+/// Whether an include that safe mode skipped can be read now, also through a link that was
+/// changed.
 fn skipped_include_readable() -> bool {
     PREV_SESSION
-        .unreadable_includes
+        .skipped_includes
         .iter()
         .any(|path| crate::config::include_is_readable_now(path))
 }
@@ -603,9 +603,9 @@ pub struct HookEnvSession {
     /// without comparing directory mtimes that unrelated files would also change.
     #[serde(default)]
     pub watch_patterns: Vec<WatchPattern>,
-    /// The includes that safe mode skipped because they were missing or could not be read.
+    /// The local includes that safe mode skipped, whose files may still appear.
     #[serde(default, with = "session_paths")]
-    unreadable_includes: Vec<PathBuf>,
+    skipped_includes: Vec<PathBuf>,
     /// The sources of the `auto = true` deps providers that the staleness
     /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
@@ -923,7 +923,7 @@ pub async fn build_session(
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
-        unreadable_includes: config.unreadable_includes(),
+        skipped_includes: crate::config::skipped_include_files(),
         deps_reminder_at: deps_sources
             .remind_after
             .map(|after| mtime_to_millis(SystemTime::now()).saturating_add(after.as_millis())),
