@@ -33,7 +33,7 @@ git config --file .gitmodules submodule.tagged.url https://git.example/tagged
 git config --file .gitmodules submodule.followed.path lib/followed
 git config --file .gitmodules submodule.followed.url https://git.example/followed
 git config --file .gitmodules submodule.followed.branch next
-git config "url.file://$remotes/.insteadOf" https://git.example/
+git config --global "url.file://$remotes/.insteadOf" https://git.example/
 git add mise.toml .gitmodules
 for repo in branch tagged followed; do
   git update-index --add --cacheinfo "160000,$(at $repo main),lib/$repo"

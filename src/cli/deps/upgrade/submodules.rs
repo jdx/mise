@@ -643,8 +643,9 @@ impl Origin {
                 break;
             }
         }
-        // `https:` or a host is all that is left of an address that went too far.
-        if base.is_empty() || base.ends_with(['/', ':']) {
+        // It must not get to another host by going up past this one.
+        let scheme = origin.find("://").map_or(0, |at| at + "://".len());
+        if base.len() <= scheme {
             bail!("{url} leads out of the origin remote");
         }
         Ok(format!("{base}{separator}{}", rest.trim_end_matches('/')))
@@ -1053,7 +1054,9 @@ mod tests {
                 "{origin} {url}"
             );
         }
-        assert_eq!(resolve("https://h/a.git", "../../../../c.git"), None);
+        for url in ["../../c.git", "../../../c.git", "../../../../c.git"] {
+            assert_eq!(resolve("https://h/a.git", url), None, "{url}");
+        }
         assert!(Origin(None).resolve("../c.git").is_err());
     }
 

@@ -519,7 +519,7 @@ cd submodules || exit 1
 git config user.email test@example.com
 git config user.name Test
 git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
-git config "url.file://$HOME/dep.insteadOf" https://git.example/dep
+git config --global "url.file://$HOME/dep.insteadOf" https://git.example/dep
 export GIT_ALLOW_PROTOCOL=file:http
 for name in here absent; do
   git config --file .gitmodules submodule.$name.path $name
