@@ -63,6 +63,7 @@ pub(super) struct Output {
     identity: String,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct CatalogVersions {
     pub(super) versions: Vec<String>,
     pub(super) preferred: Option<String>,
