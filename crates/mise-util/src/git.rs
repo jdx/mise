@@ -1189,8 +1189,8 @@ fn gitdir_of(dotgit: PathBuf) -> Option<PathBuf> {
 
 /// Whether the repository of `dir` may be a sparse checkout, from its own config files and
 /// without running git: they turn it on, include another file that could, or cannot be read. The
-/// user's own config can turn it on too, so without a setting there, this goes by whether there is
-/// a list of what to check out, without which git leaves nothing out. Git looks at any path the
+/// user's own config can turn it on too, so without a setting there, this goes by whether the index
+/// says that a file was left out. Git looks at any path the
 /// repository's config names, so this answers for one nobody has reviewed. The caller has to rule
 /// out [`repository_is_off_limits`].
 pub fn may_be_sparse_checkout(dir: &Path) -> bool {
@@ -1221,10 +1221,61 @@ fn may_be_sparse_checkout_with(dir: &Path, env_config: bool) -> bool {
             .filter(|sparse| *sparse || shared.worktree_config && !env_config),
     ];
     if settings == [None, None] {
-        let list = gitdir.join("info/sparse-checkout");
-        return off_limits(&list) || is_there(&list);
+        return index_may_leave_out_files(root, &gitdir);
     }
     settings.contains(&Some(true))
+}
+
+/// Whether the index in `gitdir` marks a file as left out of the checkout `root` that is not there,
+/// or cannot be read.
+fn index_may_leave_out_files(root: &Path, gitdir: &Path) -> bool {
+    use gix::index::{File, entry::Flags};
+    use std::io::Read;
+    /// Longer than the index of a repository with millions of files.
+    const INDEX_LIMIT: u64 = 1024 * 1024 * 1024;
+    // The entries of a split index are in another file, which these name.
+    let is_split = |entry: std::fs::DirEntry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sharedindex.")
+    };
+    if std::fs::read_dir(gitdir).is_ok_and(|entries| entries.flatten().any(is_split)) {
+        return true;
+    }
+    let path = gitdir.join("index");
+    if off_limits(&path) {
+        return true;
+    }
+    if !is_there(&path) {
+        return false;
+    }
+    let Ok(mut file) = crate::file::open_regular_file(&path) else {
+        return true;
+    };
+    let mut header = [0; 8];
+    if file.read_exact(&mut header).is_err() {
+        return true;
+    }
+    // The usual version, which cannot mark a file as left out.
+    if &header == b"DIRC\0\0\0\x02" {
+        return false;
+    }
+    if file.metadata().is_ok_and(|meta| meta.len() > INDEX_LIMIT) {
+        return true;
+    }
+    let Ok(index) = File::at(path, gix::hash::Kind::Sha1, false, Default::default()) else {
+        return true;
+    };
+    index.entries().iter().any(|entry| {
+        // One marked by hand can still be there.
+        entry.flags.contains(Flags::SKIP_WORKTREE) && {
+            gix::path::from_bstr(entry.path(&index)).map_or(true, |path| {
+                let file = root.join(path);
+                off_limits(&file) || !is_there(&file)
+            })
+        }
+    })
 }
 
 /// What one config file of a repository says about [`may_be_sparse_checkout`].

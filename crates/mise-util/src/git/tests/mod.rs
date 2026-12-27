@@ -576,8 +576,29 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
     }
 }
 
+/// Writes an index with the file `left-out`, marked as left out of the checkout if `skipped`.
+fn write_index(gitdir: &Path, skipped: bool) {
+    use gix::index::{File, State, entry};
+    let hash = gix::hash::Kind::Sha1;
+    let mut state = State::new(hash);
+    let flags = match skipped {
+        true => entry::Flags::EXTENDED | entry::Flags::SKIP_WORKTREE,
+        false => entry::Flags::empty(),
+    };
+    state.dangerously_push_entry(
+        Default::default(),
+        hash.empty_blob(),
+        flags,
+        entry::Mode::FILE,
+        "left-out".into(),
+    );
+    File::from_state(state, gitdir.join("index"))
+        .write(Default::default(), Default::default())
+        .unwrap();
+}
+
 #[test]
-fn a_sparse_checkout_is_told_from_the_config_files() {
+fn a_sparse_checkout_is_told_from_the_config_files_and_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     assert!(!may_be_sparse_checkout(root));
@@ -602,10 +623,9 @@ fn a_sparse_checkout_is_told_from_the_config_files() {
         assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
     }
 
-    // The user's config can turn it on, which matters once there is a list, unless the
-    // repository turns it off, as `git sparse-checkout disable` does and leaves the list.
-    std::fs::create_dir(git.join("info")).unwrap();
-    std::fs::write(git.join("info/sparse-checkout"), "/*\n").unwrap();
+    // The user's config can turn it on, which matters once the index leaves out a file, unless the
+    // repository turns it off.
+    write_index(&git, true);
     for (config, sparse) in [
         ("[core]\n\tbare = false\n", true),
         ("[core]\n\tsparseCheckout = false\n", false),
@@ -634,7 +654,19 @@ fn a_sparse_checkout_is_told_from_the_config_files() {
     std::fs::write(git.join("config"), "[core]\n\tsparseCheckout = false\n").unwrap();
     assert!(!may_be_sparse_checkout_with(root, false));
     assert!(may_be_sparse_checkout_with(root, true));
-    std::fs::remove_file(git.join("info/sparse-checkout")).unwrap();
+    // One that is there, marked by hand, does not count.
+    std::fs::write(root.join("left-out"), "").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(root.join("left-out")).unwrap();
+    // Nor does a deleted file that is not marked.
+    write_index(&git, false);
+    assert!(!may_be_sparse_checkout_with(root, true));
+    std::fs::write(git.join("sharedindex.0123"), "").unwrap();
+    assert!(may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(git.join("sharedindex.0123")).unwrap();
+    std::fs::write(git.join("index"), "not an index").unwrap();
+    assert!(may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(git.join("index")).unwrap();
     assert!(!may_be_sparse_checkout_with(root, true));
 
     // `git sparse-checkout` writes the setting to a file of the worktree.
