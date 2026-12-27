@@ -1194,6 +1194,16 @@ fn gitdir_of(dotgit: PathBuf) -> Option<PathBuf> {
 /// repository's config names, so this answers for one nobody has reviewed. The caller has to rule
 /// out [`repository_is_off_limits`].
 pub fn may_be_sparse_checkout(dir: &Path) -> bool {
+    // `git -c` and its callers pass settings to git this way, which win over any config file.
+    let env_config = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    may_be_sparse_checkout_with(dir, env_config)
+}
+
+/// [`may_be_sparse_checkout`], where `env_config` says that the environment has git config, so
+/// that the repository's cannot rule it out.
+fn may_be_sparse_checkout_with(dir: &Path, env_config: bool) -> bool {
     let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
         return false;
     };
@@ -1205,10 +1215,10 @@ pub fn may_be_sparse_checkout(dir: &Path) -> bool {
     let shared = SparseSetting::read(&common.join("config"));
     let own = SparseSetting::read(&gitdir.join("config.worktree"));
     let settings = [
-        shared.sparse,
+        shared.sparse.filter(|sparse| *sparse || !env_config),
         // Without the extension git does not read this file, so it turns nothing off.
         own.sparse
-            .filter(|sparse| *sparse || shared.worktree_config),
+            .filter(|sparse| *sparse || shared.worktree_config && !env_config),
     ];
     if settings == [None, None] {
         let list = gitdir.join("info/sparse-checkout");

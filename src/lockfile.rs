@@ -5763,6 +5763,10 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
 fn retain_sources_inside_monorepo(sources: &mut IndexSet<PathBuf>, monorepo_root: &Path) {
     let canonical_root = monorepo_root.canonicalize().ok();
     sources.retain(|source| {
+        // Left alone and not resolved, as that would contact the server.
+        if skip_config_on_share(source) {
+            return false;
+        }
         // A source that is there is judged by the file it resolves to; one
         // that is not yet (or a dangling link) by its directory.
         let resolved = if fs::symlink_metadata(source).is_ok() {

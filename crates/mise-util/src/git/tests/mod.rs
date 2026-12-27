@@ -628,8 +628,14 @@ fn a_sparse_checkout_is_told_from_the_config_files() {
         std::fs::write(git.join("config"), config).unwrap();
         assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
     }
+    // Config in the environment wins over both files.
+    assert!(may_be_sparse_checkout_with(root, true));
     std::fs::remove_file(git.join("config.worktree")).unwrap();
+    std::fs::write(git.join("config"), "[core]\n\tsparseCheckout = false\n").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, false));
+    assert!(may_be_sparse_checkout_with(root, true));
     std::fs::remove_file(git.join("info/sparse-checkout")).unwrap();
+    assert!(!may_be_sparse_checkout_with(root, true));
 
     // `git sparse-checkout` writes the setting to a file of the worktree.
     std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
