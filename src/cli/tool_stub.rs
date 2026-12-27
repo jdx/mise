@@ -77,7 +77,8 @@ impl BinPathCache {
             let monorepo_root = monorepo_root.as_deref();
             let (lockfile, _) =
                 crate::lockfile::lockfile_path_for_config(&config_path, monorepo_root);
-            if lockfile.is_file()
+            if crate::lockfile::lockfile_exists(&lockfile)
+                && lockfile.is_file()
                 && let Ok(lock) = file::read_config_to_string(&lockfile)
             {
                 hasher.update([0]);

@@ -16,7 +16,10 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
-use crate::config::{Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file};
+use crate::config::{
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share, moved_to_share,
+    skip_config_on_share,
+};
 use crate::env::PATH_KEY;
 use crate::env_diff::{
     ENV_STATE_VERSION, EnvDiffOperation, EnvDiffPatches, EnvMap, hash_env_value,
@@ -341,12 +344,7 @@ pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
 fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     // A stale file must not skip the new-match check below, or a file moved in
     // at the same time would never be recorded for its hook.
-    let stale = session_files().any(|path| match path.metadata() {
-        Ok(metadata) => metadata
-            .modified()
-            .is_ok_and(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update),
-        Err(_) => !path.exists(),
-    });
+    let stale = session_files().any(|path| PREV_SESSION.file_changed(path));
     if !PREV_SESSION.watch_patterns.is_empty() {
         let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
         let new_matches: Vec<PathBuf> = PREV_SESSION
@@ -478,13 +476,24 @@ pub(crate) fn dir_change() -> Option<(Option<PathBuf>, PathBuf)> {
 }
 
 fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
-    if let Some(p) = PREV_SESSION.loaded_configs.iter().find(|p| !p.exists()) {
+    if let Some(p) = PREV_SESSION
+        .loaded_configs
+        .iter()
+        .find(|p| PREV_SESSION.moved_to_share(p) || !p.exists())
+    {
         trace!("config deleted: {}", p.display());
         return true;
     }
     // check the files to see if they've been altered
     let mut modified = false;
     for fp in &watch_files {
+        // Gone, as far as safe mode is concerned, and looking at it would contact the server.
+        if PREV_SESSION.moved_to_share(fp) {
+            trace!("file moved to a network share: {:?}", fp);
+            modified = true;
+            watch_files::add_modified_file(fp.clone());
+            continue;
+        }
         if let Ok(mtime) = fp.metadata().and_then(|m| m.modified()) {
             if mtime_to_millis(mtime) > PREV_SESSION.latest_update {
                 trace!("file modified: {:?}", fp);
@@ -598,6 +607,10 @@ pub struct HookEnvSession {
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
     pub watch_files: Vec<PathBuf>,
+    /// Which of the files above led to a network share when the session was written, in safe
+    /// mode on Windows. See [`HookEnvSession::moved_to_share`].
+    #[serde(default, with = "session_paths", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) on_share: Vec<PathBuf>,
     /// The [[watch_files]] patterns behind `watch_files`. The fast path matches
     /// them again, so a file created later is noticed wherever it appears,
     /// without comparing directory mtimes that unrelated files would also change.
@@ -631,6 +644,27 @@ pub struct HookEnvSession {
     hook_env_shortcuts_unset: bool,
 }
 
+impl HookEnvSession {
+    /// Whether `path`, one of the files the session was built from, was edited or removed since.
+    fn file_changed(&self, path: &Path) -> bool {
+        self.moved_to_share(path)
+            || match path.metadata() {
+                Ok(metadata) => metadata
+                    .modified()
+                    .is_ok_and(|modified| mtime_to_millis(modified) > self.latest_update),
+                Err(_) => !path.exists(),
+            }
+    }
+
+    /// Whether safe mode must not look at `path` because it became a link to a network share
+    /// since the session was written, say by a checkout. That is a change like any other: the
+    /// full run it leads to skips the file. A file that was on a share already is one the
+    /// user's own config names, and counting it would make every prompt run in full.
+    pub(crate) fn moved_to_share(&self, path: &Path) -> bool {
+        config_is_on_share(path) && !self.on_share.iter().any(|known| known == path)
+    }
+}
+
 /// Deps sources as configured, which stay few however many files they cover,
 /// and a fingerprint of the files they covered when the session was written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,7 +692,8 @@ impl WatchPattern {
                 .unwrap_or_default(),
             None => {
                 let path = PathBuf::from(&self.pattern);
-                if path.exists() && !known.contains(&path) {
+                // A known path is not looked at: it can lead to a network share by now.
+                if !known.contains(&path) && path.exists() {
                     vec![path]
                 } else {
                     Vec::new()
@@ -787,6 +822,9 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
             // is noticed here. The names for the active environments are finite,
             // so stat them rather than scanning the directory.
             for path in crate::lockfile::active_lockfile_paths_in_dir(&dir) {
+                if skip_config_on_share(&path) {
+                    continue;
+                }
                 if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
                     mtimes.push(modified);
                 }
@@ -801,11 +839,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                 // The names are glob patterns (literal names are glob-escaped),
                 // so a name with metacharacters is matched, not statted.
                 let matches: Vec<PathBuf> = if name.contains(['*', '?', '[']) {
-                    crate::config::glob_in_dir(&dir, name).unwrap_or_default()
+                    crate::config::project_glob_in_dir(&dir, name).unwrap_or_default()
                 } else {
                     vec![dir.join(name)]
                 };
                 for path in matches {
+                    if skip_config_on_share(&path) {
+                        continue;
+                    }
                     if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
                         mtimes.push(modified);
                     }
@@ -818,11 +859,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                 // `conf.d/*` names the folder fragments: a file added to one
                 // changes that folder's mtime, not conf.d's.
                 let check_dirs = if subdir.contains(['*', '?', '[']) {
-                    crate::config::glob_in_dir(&dir, subdir).unwrap_or_default()
+                    crate::config::project_glob_in_dir(&dir, subdir).unwrap_or_default()
                 } else {
                     vec![dir.join(subdir)]
                 };
                 for check_dir in check_dirs {
+                    if skip_config_on_share(&check_dir) {
+                        continue;
+                    }
                     if let Ok(Ok(modified)) = check_dir.metadata().map(|m| m.modified()) {
                         mtimes.push(modified);
                     }
@@ -853,7 +897,11 @@ pub async fn build_session(
         })
         .collect();
     let resolved_watch_files = get_watch_files(watch_files)?;
-    for cf in &resolved_watch_files {
+    // A checkout can turn a file mise loaded into a link while mise runs, see `moved_to_share`.
+    for cf in resolved_watch_files
+        .iter()
+        .filter(|path| !moved_to_share(path))
+    {
         if let Ok(Ok(modified)) = cf.metadata().map(|m| m.modified()) {
             max_modtime = std::cmp::max(modified, max_modtime);
         }
@@ -886,7 +934,7 @@ pub async fn build_session(
     // refreshes. It is checked on every prompt like any loaded config, so
     // latest_update has to cover it or one refresh would make every later
     // prompt run in full.
-    for path in &included_paths {
+    for path in included_paths.iter().filter(|path| !moved_to_share(path)) {
         if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
             max_modtime = std::cmp::max(modified, max_modtime);
         }
@@ -912,8 +960,16 @@ pub async fn build_session(
         write_last_full_check(now);
     }
 
+    let on_share = files_on_share(
+        loaded_configs
+            .iter()
+            .chain(&config.tera_files)
+            .chain(&resolved_watch_files),
+    );
+
     Ok(HookEnvSession {
         v: ENV_STATE_VERSION,
+        on_share,
         dir: dirs::CWD.clone(),
         env_var_hash: get_mise_env_vars_hashed(),
         env: env
@@ -941,6 +997,15 @@ pub async fn build_session(
         latest_update: mtime_to_millis(max_modtime),
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
+}
+
+/// Which of `files` a session records as being on a share. One that moved there after it was
+/// loaded is left out, so that it counts as changed at the next prompt instead of being looked at.
+pub(crate) fn files_on_share<'a>(files: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    files
+        .filter(|path| config_is_on_share(path) && !moved_to_share(path))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn get_watch_files(
@@ -1454,13 +1519,13 @@ mod tests {
             .unwrap()
             .flatten()
             .collect();
-            let mut actual = crate::config::glob_in_dir(&dir, pattern).unwrap();
+            let mut actual = crate::config::project_glob_in_dir(&dir, pattern).unwrap();
             expected.sort();
             actual.sort();
             assert_eq!(actual, expected, "{pattern}");
         }
         assert_eq!(
-            crate::config::glob_in_dir(&dir, ".config/mise/conf.d/*")
+            crate::config::project_glob_in_dir(&dir, ".config/mise/conf.d/*")
                 .unwrap()
                 .len(),
             3
@@ -1473,7 +1538,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::create_dir_all(dir.join("config[dev]").join("nested")).unwrap();
-        let found = crate::config::glob_in_dir(dir, "config[[]dev]\\nested").unwrap();
+        let found = crate::config::project_glob_in_dir(dir, "config[[]dev]\\nested").unwrap();
         assert_eq!(found, vec![dir.join("config[dev]").join("nested")]);
     }
 

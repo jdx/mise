@@ -17,7 +17,7 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::conda::CondaBackend;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, Backend};
-use crate::config::{Config, ConfigMap, Settings, SettingsExt};
+use crate::config::{Config, ConfigMap, Settings, SettingsExt, skip_config_on_share};
 use crate::env;
 use crate::file;
 use crate::file::display_path;
@@ -916,7 +916,7 @@ pub fn warn_outdated_lockfiles(config: &Config) {
     let mut seen = HashSet::new();
     for (root, global) in roots {
         for candidate in active_lockfile_paths_in_dir(&root) {
-            if !seen.insert(candidate.clone()) || !candidate.exists() {
+            if !seen.insert(candidate.clone()) || !lockfile_exists(&candidate) {
                 continue;
             }
             let remedy = match (targets.get(&candidate), global) {
@@ -933,7 +933,7 @@ pub fn warn_outdated_lockfiles(config: &Config) {
         }
     }
     for candidate in &discovery.legacy_lockfiles {
-        if !seen.insert(candidate.clone()) || !candidate.exists() {
+        if !seen.insert(candidate.clone()) || !lockfile_exists(candidate) {
             continue;
         }
         warn_outdated_lockfile(candidate, "run `mise lock --upgrade` at the monorepo root");
@@ -1002,6 +1002,24 @@ fn lockfile_version_at(path: &Path) -> Result<u32> {
 
 pub(crate) fn active_lockfile_paths_in_dir(root: &Path) -> Vec<PathBuf> {
     lockfile_paths_in_dir_for(root, &env::MISE_ENV, &env::AUTO_ENV_NAMES)
+}
+
+/// Whether there is a lockfile at `path`. In safe mode one that leads to a network share does
+/// not count, and is not looked at.
+pub fn lockfile_exists(path: &Path) -> bool {
+    !skip_config_on_share(path) && path.exists()
+}
+
+/// Fails when safe mode keeps mise from looking at the lockfile at `path` because it leads to a
+/// network share. Writing it would follow the link.
+fn ensure_off_network_share(path: &Path) -> Result<()> {
+    if skip_config_on_share(path) {
+        bail!(
+            "refusing to write lockfile {}: it leads to a network share and safe mode (MISE_SAFE=1) is on",
+            display_path_escaped(path)
+        );
+    }
+    Ok(())
 }
 
 /// [`active_lockfile_paths_in_dir`] with `environments` as the selected ones and `auto` as
@@ -1311,7 +1329,10 @@ impl Lockfile {
                 files: T::SIDECAR_FILES,
                 dir: dir.to_path_buf(),
                 digest: graph.identity(),
-                exists: dir.join(T::GRAPH_FILE).is_file(),
+                exists: {
+                    let file = dir.join(T::GRAPH_FILE);
+                    !graph.skip_on_share(&file) && file.is_file()
+                },
             })
         }
         self.tools
@@ -3418,6 +3439,9 @@ impl Lockfile {
 
     fn read_if_present<P: AsRef<Path>>(path: P) -> Result<Option<Self>> {
         let path = path.as_ref();
+        if skip_config_on_share(path) {
+            return Ok(None);
+        }
         // A lockfile name that is a pipe or links to a device is not a
         // lockfile, and reading one whole would never end.
         match fs::metadata(path) {
@@ -3637,6 +3661,7 @@ impl Lockfile {
 
     pub fn prepare_write(&self, path: &Path) -> Result<Option<PreparedWrite>> {
         self.ensure_no_credential_queries()?;
+        ensure_off_network_share(path)?;
         // Checked before the lockfile's own link is followed: below a directory link that leaves
         // the project, a lockfile that is itself a link to a file beside it stays in its own
         // directory and would pass the check on that link.
@@ -5358,7 +5383,7 @@ pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathB
             let inactive = extract_env_from_config_path(&source.with_extension("toml"))
                 .is_some_and(|name| !env::MISE_ENV_WITH_AUTO.contains(&name));
             if (Settings::safe_mode() || inactive)
-                && source.exists()
+                && lockfile_exists(&source)
                 && Lockfile::read(&source).is_ok_and(|lock| !lock.native_packages.is_empty())
             {
                 return None;
@@ -5485,7 +5510,7 @@ fn migrate_monorepo_lockfiles_inner(
         }
     };
     for (source, target) in migration_paths {
-        if !source.exists() {
+        if !lockfile_exists(source) {
             continue;
         }
         if transaction::write_target(source)? == transaction::write_target(target)? {
@@ -5712,10 +5737,17 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
 /// resolve inside the monorepo, the same test `config_roots` pass. The roots
 /// themselves are contained, but a directory below one, such as `mise` or
 /// `.config/mise`, or the lockfile itself can be a symlink that leads out of
-/// the checkout.
-fn retain_sources_inside_monorepo(sources: &mut IndexSet<PathBuf>, monorepo_root: &Path) {
+/// the checkout. Resolving one that leads to a network share would contact it,
+/// so safe mode drops those first.
+pub(crate) fn retain_sources_inside_monorepo(
+    sources: &mut IndexSet<PathBuf>,
+    monorepo_root: &Path,
+) {
     let canonical_root = monorepo_root.canonicalize().ok();
     sources.retain(|source| {
+        if skip_config_on_share(source) {
+            return false;
+        }
         // A source that is there is judged by the file it resolves to; one
         // that is not yet (or a dangling link) by its directory.
         let resolved = if fs::symlink_metadata(source).is_ok() {
@@ -5739,7 +5771,7 @@ fn retain_sources_inside_monorepo(sources: &mut IndexSet<PathBuf>, monorepo_root
 pub(crate) fn lockfile_variant_paths_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut paths = IndexSet::new();
 
-    for path in crate::config::glob(dir, "mise*.lock").unwrap_or_default() {
+    for path in crate::config::project_glob(dir, "mise*.lock").unwrap_or_default() {
         paths.insert(path);
     }
     for env_name in env::MISE_ENV.iter().chain(env::AUTO_ENV_NAMES.iter()) {
@@ -6143,7 +6175,7 @@ pub(crate) async fn update_lockfiles(
         // already created. An explicit `lockfile = true` opts into project
         // lockfile creation too; global lockfiles remain explicit via the
         // `mise lock --global` command.
-        if !lockfile_path.exists() {
+        if !lockfile_exists(&lockfile_path) {
             let source_maps_to_lockfile = |source: &ToolSource| {
                 lockfile_path_for_tool_source(config, source)
                     .is_some_and(|(path, _)| path == lockfile_path)
@@ -6953,7 +6985,7 @@ pub(crate) fn snapshot_pre_install_platforms(
         if result.contains_key(&lockfile_path) {
             continue;
         }
-        let keys = if lockfile_path.exists() {
+        let keys = if lockfile_exists(&lockfile_path) {
             Lockfile::read(&lockfile_path)
                 .map(|lf| lf.all_platform_keys())
                 .unwrap_or_default()
@@ -7243,7 +7275,7 @@ pub(crate) async fn auto_lock_new_versions(
     let writers = config_paths_by_lockfile(config);
     for (lockfile_path, versions) in candidate_versions_by_lockfile {
         // Only update existing lockfiles (consistent with update_lockfiles)
-        if !lockfile_path.exists() || tool_config_locked.contains(&lockfile_path) {
+        if !lockfile_exists(&lockfile_path) || tool_config_locked.contains(&lockfile_path) {
             continue;
         }
 
@@ -8414,7 +8446,7 @@ fn read_lockfiles_by_precedence(config: &Config) -> Arc<Vec<Arc<Lockfile>>> {
 }
 
 fn push_existing_lockfile(config: &Config, lockfiles: &mut Vec<Arc<Lockfile>>, path: &Path) {
-    if !path.exists() {
+    if !lockfile_exists(path) {
         return;
     }
     match read_parsed_lockfile(path) {
@@ -8963,7 +8995,7 @@ pub(crate) fn read_lockfile_with_task_view(
     let sources = || -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for (source, target) in monorepo_lockfile_migration_paths(config) {
-            if target == path && source.try_exists()? {
+            if target == path && !skip_config_on_share(&source) && source.try_exists()? {
                 paths.push(source);
             }
         }
@@ -9021,7 +9053,7 @@ fn read_lockfile_at(
         return Arc::clone(cached);
     }
 
-    let primary_exists = lockfile_path.exists();
+    let primary_exists = lockfile_exists(&lockfile_path);
     let mut lockfile = read_parsed_lockfile(&lockfile_path)
         .unwrap_or_else(|err| Arc::new(handle_lockfile_read_error(err, &lockfile_path)));
     if let Some(legacy_path) = &legacy_path

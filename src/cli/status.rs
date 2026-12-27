@@ -252,7 +252,7 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         .iter()
         .filter(|cf| !cf.global && (cf.loaded || load_order.contains(&cf.path)))
         .map(|cf| crate::lockfile::lockfile_path_for_config(&cf.path, monorepo_root.as_deref()).0)
-        .filter(|lockfile| lockfile.is_file())
+        .filter(|lockfile| crate::lockfile::lockfile_exists(lockfile) && lockfile.is_file())
         .unique()
         .collect();
 

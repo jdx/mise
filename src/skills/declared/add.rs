@@ -653,6 +653,14 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
     if declaration.held_by_locked_mode() {
         bail!("`locked` is on, so skill {name} cannot be added");
     }
+    if let Some(lockfile) = &declaration.lockfile
+        && crate::config::config_is_on_share(lockfile)
+    {
+        bail!(
+            "skill {name} cannot be locked: {} leads to a network share and safe mode (MISE_SAFE=1) is on",
+            display_path(lockfile)
+        );
+    }
     if declaration.in_locked_root {
         let Some(lockfile) = declaration.maintained_lockfile(config) else {
             bail!(
@@ -661,7 +669,8 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
             );
         };
         ensure!(
-            !lockfile.exists() || Lockfile::read(lockfile)?.can_record_skills(),
+            !crate::lockfile::lockfile_exists(lockfile)
+                || Lockfile::read(lockfile)?.can_record_skills(),
             "`tool_config.locked` needs a lock entry for skill {name}, and {} cannot record \
              skills in its revision. Run `mise lock --upgrade` first",
             display_path(lockfile)

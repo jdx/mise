@@ -672,7 +672,7 @@ impl Toolset {
         for p in config.config_files.keys() {
             if let Some(parent) = p.parent() {
                 let lockfile = parent.join("mise.lock");
-                if lockfile.exists() {
+                if crate::lockfile::lockfile_exists(&lockfile) {
                     watch_files.push(lockfile);
                 }
             }
@@ -746,6 +746,9 @@ impl Toolset {
             .keys()
             .filter_map(|p| {
                 let lockfile = p.parent()?.join("mise.lock");
+                if !crate::lockfile::lockfile_exists(&lockfile) {
+                    return None;
+                }
                 let mtime = get_file_mtime(&lockfile)?;
                 Some((lockfile, mtime))
             })

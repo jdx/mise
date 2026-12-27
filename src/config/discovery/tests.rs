@@ -249,3 +249,34 @@ fn test_glob_treats_directory_as_literal() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn glob_off_shares_matches_like_glob_in_dir() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("we[ir]d dir");
+    for sub in ["conf.d/b", "conf.d/a", "conf.d/.hidden"] {
+        fs::create_dir_all(dir.join(".config/mise").join(sub))?;
+        fs::write(dir.join(".config/mise").join(sub).join("mise.toml"), "")?;
+    }
+    fs::write(dir.join(".config/mise/conf.d/c.toml"), "")?;
+    fs::write(dir.join(".mise.dev.toml"), "")?;
+    std::os::unix::fs::symlink("missing", dir.join(".mise.toml"))?;
+    for pattern in [
+        ".config/mise/conf.d/*.toml",
+        ".config/mise/conf.d/*/mise.toml",
+        ".config/mise/conf.d/*/mise.*.toml",
+        ".config/nothing/*.toml",
+        ".config/mise/conf.d/*/",
+        ".mise.*.toml",
+        ".mise.toml",
+        "./.mise[.]dev.toml",
+        "mise.toml",
+    ] {
+        assert_eq!(
+            glob_off_shares(&dir, pattern)?,
+            glob_in_dir(&dir, pattern)?,
+            "{pattern}"
+        );
+    }
+    Ok(())
+}

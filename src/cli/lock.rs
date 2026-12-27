@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mise_util::redactions::{redact_json, redact_output, redact_url_credentials_in_arg};
 
 use crate::config::config_file::trust_check;
-use crate::config::{Config, ConfigMap, LockedProjects, SettingsExt};
+use crate::config::{Config, ConfigMap, LockedProjects, SettingsExt, skip_config_on_share};
 use crate::file::display_path;
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::lockfile::generate::PlatformSelection;
@@ -880,6 +880,10 @@ pub(super) fn snapshot_task_declarations<'a>(
 }
 
 pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    // In safe mode a lockfile that leads to a network share counts as missing.
+    if skip_config_on_share(path) {
+        return Ok(None);
+    }
     match fs::read(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -1760,7 +1764,7 @@ impl Lock {
                         tv.strip_install_path_identity();
                     }
                 }
-                if tools.is_empty() && !lockfile_path.exists() {
+                if tools.is_empty() && !lockfile::lockfile_exists(lockfile_path) {
                     continue;
                 }
             }
@@ -2961,7 +2965,7 @@ impl Lock {
         let scoped = self.config_paths_in_lock_scope(config, config_files);
         let targets = self.get_lockfile_targets(config, config_files, &scoped);
         for lockfile_path in targets.keys() {
-            if !lockfile_path.exists() {
+            if !lockfile::lockfile_exists(lockfile_path) {
                 continue;
             }
             let sidecars = Lockfile::read(lockfile_path)?
@@ -3018,7 +3022,10 @@ impl Lock {
         lockfile: &Lockfile,
         dry_run: bool,
     ) -> Result<()> {
-        if !path.exists() || !lockfile.needs_upgrade() || !self.show_human_status() {
+        if !lockfile::lockfile_exists(path)
+            || !lockfile.needs_upgrade()
+            || !self.show_human_status()
+        {
             return Ok(());
         }
         if self.upgrade {
@@ -3045,7 +3052,7 @@ impl Lock {
     }
 
     fn prepare_lockfile_format(&self, path: &Path, lockfile: &mut Lockfile) -> bool {
-        if path.exists() && lockfile.needs_upgrade() && self.upgrade {
+        if lockfile::lockfile_exists(path) && lockfile.needs_upgrade() && self.upgrade {
             lockfile.upgrade();
             true
         } else {

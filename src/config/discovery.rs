@@ -1,4 +1,5 @@
 use super::settings::{Settings, SettingsExt};
+use crate::config::config_file::config_root::is_link;
 use crate::config::config_file::config_trust_root;
 use crate::env::{MISE_DEFAULT_CONFIG_FILENAME, MISE_DEFAULT_TOOL_VERSIONS_FILENAME};
 use crate::file::display_path;
@@ -20,6 +21,9 @@ use super::global_config::{
     is_project_link_to_global_config, override_config_files, system_config_files,
 };
 use super::tasks::include_glob::is_glob_pattern;
+use super::windows_share::{
+    avoids_network_shares, note_off_share, skip_config_on_share, skip_on_share,
+};
 use super::{config_file, settings};
 
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -30,7 +34,8 @@ use super::{config_file, settings};
 //         .collect()
 // });
 
-type GlobResults = HashMap<(PathBuf, String), Vec<PathBuf>>;
+/// By directory, pattern and whether [`project_glob`] left out what is on a network share.
+type GlobResults = HashMap<(PathBuf, String, bool), Vec<PathBuf>>;
 
 /// Work to do whenever the configuration is reloaded, registered by modules above the config
 /// layer (such as the dotfiles declarations) that cache what they read from it.
@@ -52,8 +57,19 @@ pub fn clear_config_glob_cache() {
 }
 
 pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    cached_glob(dir, pattern, false)
+}
+
+/// [`glob`] for config files and lockfiles in `dir`, which a project can hold: in safe mode it
+/// leaves out what leads to a network share, without contacting the server (see
+/// [`skip_config_on_share`]).
+pub(crate) fn project_glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    cached_glob(dir, pattern, avoids_network_shares())
+}
+
+fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<PathBuf>> {
     let mut results = GLOB_RESULTS.lock().unwrap();
-    let key = (dir.to_path_buf(), pattern.to_string());
+    let key = (dir.to_path_buf(), pattern.to_string(), avoid_shares);
     if let Some(glob) = results.get(&key) {
         return Ok(glob.clone());
     }
@@ -64,7 +80,9 @@ pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // Reject a malformed pattern, as `glob::glob` would, so callers can report
     // it, also when its directory is missing.
     glob::Pattern::new(full_pattern.as_ref())?;
-    let paths = if glob_parent_exists(dir, pattern) {
+    let paths = if avoid_shares {
+        glob_off_shares(dir, pattern)?
+    } else if glob_parent_exists(dir, pattern) {
         glob_in_dir(dir, pattern)?
     } else {
         vec![]
@@ -84,7 +102,7 @@ pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
 /// This starts at `dir`: one lookup per literal component and one listing per
 /// directory a wildcard is matched in. `**`, `..` and absolute patterns are
 /// left to `glob::glob`.
-pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     let crate_glob = || -> Result<Vec<PathBuf>> {
         let escaped_dir = glob::Pattern::escape(&dir.to_string_lossy());
         Ok(
@@ -132,6 +150,73 @@ pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // A trailing separator matches directories only, as with `glob::glob`.
     if pattern.ends_with(std::path::is_separator) {
         current.retain(|p| p.is_dir());
+    }
+    Ok(current)
+}
+
+/// [`glob_in_dir`] for config files in `dir`, as [`project_glob`] but not cached.
+pub(crate) fn project_glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    if avoids_network_shares() {
+        glob_off_shares(dir, pattern)
+    } else {
+        glob_in_dir(dir, pattern)
+    }
+}
+
+/// [`glob_in_dir`] that leaves out each path [`skip_on_share`] does, and looks at none
+/// before asking. Nothing is left to `glob::glob`, which follows every link it comes to: a
+/// config filename has no `**`, and `.` and `..`, which only `glob::glob` matches for a wildcard
+/// that starts with a dot, are not config.
+fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    if skip_on_share(dir) {
+        return Ok(vec![]);
+    }
+    let mut current = vec![dir.to_path_buf()];
+    for component in Path::new(pattern).components() {
+        let name = component.as_os_str().to_string_lossy();
+        if !matches!(component, Component::Normal(_)) {
+            // It can lead anywhere, also when it is no link.
+            for base in &mut current {
+                base.push(component);
+            }
+            current.retain(|path| !skip_on_share(path));
+            continue;
+        }
+        if name.contains(['*', '?', '[']) {
+            let matcher = glob::Pattern::new(&name)?;
+            current = current
+                .iter()
+                .filter_map(|base| Some((base, std::fs::read_dir(base).ok()?)))
+                .flat_map(|(base, entries)| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name())
+                        .filter(|name| name.to_str().is_some_and(|name| matcher.matches(name)))
+                        .sorted()
+                        .map(|name| base.join(name))
+                        .collect_vec()
+                })
+                .collect();
+        } else {
+            for base in &mut current {
+                base.push(component);
+            }
+        }
+        // The folders above are off the share, so this looks at no server, and only a link can
+        // lead to one.
+        current.retain(|path| {
+            if path.symlink_metadata().is_err() {
+                return false;
+            }
+            if is_link(path) {
+                return !skip_on_share(path);
+            }
+            note_off_share(path);
+            true
+        });
+    }
+    if pattern.ends_with(std::path::is_separator) {
+        current.retain(|path| path.is_dir());
     }
     Ok(current)
 }
@@ -192,7 +277,7 @@ pub(super) fn glob_literal_parent(pattern: &str) -> PathBuf {
 pub(super) fn config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     // Match global/system conf.d discovery: editor backups and other hidden
     // files are not configuration fragments.
-    glob(dir, pattern)
+    project_glob(dir, pattern)
         .unwrap_or_default()
         .into_iter()
         // Only regular files are config. A checkout can ship a config name
@@ -397,7 +482,11 @@ pub fn config_paths_in_dir_with_filenames(dir: &Path, filenames: &[String]) -> V
             } else {
                 let path = dir.join(f);
                 // Same regular-file rule as `config_glob`.
-                if path.is_file() { vec![path] } else { vec![] }
+                if !skip_config_on_share(&path) && path.is_file() {
+                    vec![path]
+                } else {
+                    vec![]
+                }
             }
         })
         .collect();
@@ -553,7 +642,7 @@ pub(super) fn nearest_local_config_file(start: &Path, filenames: &[String]) -> O
         }
         let files: IndexSet<PathBuf> = filenames
             .iter()
-            .flat_map(|f| glob(&dir, f).unwrap_or_default())
+            .flat_map(|f| project_glob(&dir, f).unwrap_or_default())
             .filter(|p| !config_path_is_ignored(p, false))
             .unique_by(|p| file::desymlink_path(p))
             .collect();
@@ -814,3 +903,6 @@ pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests;

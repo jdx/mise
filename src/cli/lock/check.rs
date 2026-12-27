@@ -424,7 +424,7 @@ impl Lock {
                         || request.tool_config_locked(config, true))
             })
             .collect();
-        if !lockfile_path.exists() {
+        if !lockfile::lockfile_exists(lockfile_path) {
             // System and path versions need no entry.
             if requests.iter().any(|request| {
                 !matches!(

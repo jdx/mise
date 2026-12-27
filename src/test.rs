@@ -53,6 +53,39 @@ impl Drop for SettingsGuard {
     }
 }
 
+#[cfg(windows)]
+/// Safe mode until this is dropped, with no skipped source recorded yet.
+pub(crate) struct SafeMode {
+    _settings: SettingsGuard,
+}
+
+#[cfg(windows)]
+impl SafeMode {
+    pub(crate) fn on() -> Self {
+        let guard = SettingsGuard::lock();
+        crate::config::clear_safe_mode_skipped_source();
+        let mut partial = <crate::config::settings::SettingsPartial as confique::Layer>::empty();
+        partial.safe = Some(true);
+        load_settings(Some(partial));
+        assert!(Settings::safe_mode());
+        Self { _settings: guard }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SafeMode {
+    fn drop(&mut self) {
+        load_settings(None);
+    }
+}
+
+#[cfg(windows)]
+/// Until settings are loaded, `Settings::safe_mode` goes by the last ones that were.
+pub(crate) fn load_settings(cli: Option<crate::config::settings::SettingsPartial>) {
+    Settings::reset(cli);
+    Settings::get();
+}
+
 pub(crate) fn replace_path(input: &str) -> String {
     let path = join_paths(&*env::PATH)
         .unwrap()

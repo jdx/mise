@@ -27,6 +27,7 @@ fn location(path: &Path) -> PathBuf {
 }
 
 pub fn write_target(path: &Path) -> Result<PathBuf> {
+    super::ensure_off_network_share(path)?;
     match fs::canonicalize(path) {
         Ok(target) => Ok(target),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(location(path)),

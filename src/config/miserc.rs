@@ -17,6 +17,7 @@ use tera::Context;
 
 use crate::config::config_file::diagnostic::toml_parse_error;
 use crate::config::settings::{MisercSettings, warn_while_loading_settings};
+use crate::config::windows_share::skip_config_on_share;
 use crate::dirs;
 use crate::env;
 use crate::env_diff::EnvMap;
@@ -98,7 +99,7 @@ pub(crate) fn invocation_cwd() -> Option<&'static Path> {
 
 /// The directory this run counts as started in: the one `--cd` or `MISE_CD`
 /// names, or else the one mise was invoked from.
-fn startup_dir() -> Option<&'static Path> {
+pub(super) fn startup_dir() -> Option<&'static Path> {
     STARTUP_DIR
         .get()
         .map(PathBuf::as_path)
@@ -867,7 +868,7 @@ fn merge_settings(target: &mut MisercSettings, source: MisercSettings) {
 
 /// Find all miserc.toml files a run from `cwd` reads, in order of precedence
 /// (highest first).
-fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let ceiling_paths = env_ceiling_paths();
 
@@ -882,7 +883,7 @@ fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
             }
             for name in [".miserc.local.toml", ".miserc.toml"] {
                 let path = dir.join(name);
-                if path.is_file() {
+                if !skip_config_on_share(&path) && path.is_file() {
                     files.push(path);
                 }
             }
@@ -891,7 +892,7 @@ fn find_miserc_files(cwd: Option<&Path>) -> Vec<PathBuf> {
                 break;
             }
             let path = dir.join(".config").join("miserc.toml");
-            if path.is_file() {
+            if !skip_config_on_share(&path) && path.is_file() {
                 files.push(path);
             }
         }

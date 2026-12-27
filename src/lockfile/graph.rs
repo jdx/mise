@@ -1,6 +1,9 @@
 //! Lazy native dependency graphs and per-lockfile sidecar storage.
 use super::{AubeLock, UvLock, hash_canonical_toml};
+use crate::config::config_file::config_root::is_link;
+use crate::config::skip_config_on_share;
 use eyre::{Result, bail, eyre};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -109,7 +112,8 @@ impl<T: NativeGraph> GraphRef<T> {
     pub(crate) fn warn_if_missing(&self) {
         if let Some(dir) = self.dir() {
             let path = dir.join(T::GRAPH_FILE);
-            if let Err(error) = std::fs::metadata(&path)
+            if !self.skip_on_share(&path)
+                && let Err(error) = std::fs::metadata(&path)
                 && error.kind() == std::io::ErrorKind::NotFound
             {
                 warn!(
@@ -117,6 +121,18 @@ impl<T: NativeGraph> GraphRef<T> {
                     path.display()
                 );
             }
+        }
+    }
+
+    /// Whether safe mode keeps mise from looking at `file` of this graph because it leads to a
+    /// network share. The lockfile was read from its folder, so that can only be so when there is
+    /// a link below it. One that stays on the drive can have another behind it.
+    pub(crate) fn skip_on_share(&self, file: &Path) -> bool {
+        match self {
+            Self::Sidecar { base, .. } => {
+                first_below(base, file, is_link).is_some() && skip_config_on_share(file)
+            }
+            Self::Inline { .. } => skip_config_on_share(file),
         }
     }
 
@@ -265,9 +281,22 @@ impl<'de, T: NativeGraph> Deserialize<'de> for GraphRef<T> {
 /// any. Everything below a lockfile's directory comes with the working tree,
 /// so a link there can lead anywhere on the machine.
 pub fn symlink_below<'a>(base: &Path, path: &'a Path) -> Option<&'a Path> {
+    first_below(base, path, Path::is_symlink)
+}
+
+/// The first path on the way down from `base` (exclusive) to `path` that `matches`.
+fn first_below<'a>(
+    base: &Path,
+    path: &'a Path,
+    matches: impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    // From the top, so that nothing is looked at through a link.
     path.ancestors()
         .take_while(|p| *p != base && p.starts_with(base))
-        .find(|p| p.is_symlink())
+        .collect_vec()
+        .into_iter()
+        .rev()
+        .find(|p| matches(p))
 }
 
 pub(crate) fn absolute(path: &Path) -> PathBuf {
@@ -413,7 +442,10 @@ fn kept_by_another(lockfile: &Path, candidate: &Path) -> bool {
         .into_iter()
         .filter(|layout| layout_root(lockfile, layout) == candidate)
         .filter_map(|layout| dir.join(layout).parent().map(|other| other.join(name)))
-        .any(|other| other.is_file() && sidecar_root(&other) == candidate)
+        .any(|other| {
+            // One that safe mode does not look at may keep them there.
+            skip_config_on_share(&other) || other.is_file() && sidecar_root(&other) == candidate
+        })
 }
 
 pub(crate) fn variant_suffix(
@@ -659,6 +691,9 @@ pub(super) struct SidecarWrites {
     /// A graph recorded through a symlink, such as a linked `.mise/locks`
     /// leading into `locks/`, can be the same directory as one in the root.
     physical: std::collections::BTreeSet<PathBuf>,
+    /// Whether safe mode kept mise from reading a lockfile that may keep graphs in this root, so
+    /// that any graph there can be one of its.
+    unread_neighbour: bool,
 }
 
 /// The sidecar directories each lockfile prepared in this process uses. A
@@ -690,6 +725,7 @@ impl SidecarWrites {
     /// prepared in this run uses it.
     fn is_taken(&self, dir: &Path) -> bool {
         self.referenced.contains(dir)
+            || self.unread_neighbour && dir.is_dir()
             || dunce::canonicalize(dir).is_ok_and(|dir| self.physical.contains(&dir))
             || CLAIMED
                 .lock()
@@ -735,9 +771,16 @@ impl SidecarWrites {
             .flat_map(|dir| [Some(dir), dir.parent()])
             .flatten()
             .map(|dir| dir.join(name))
-            .filter(|other| *other != this && other.is_file())
+            .filter(|other| *other != this)
             .collect::<Vec<_>>();
         for other in neighbours {
+            if skip_config_on_share(&other) {
+                self.unread_neighbour = true;
+                continue;
+            }
+            if !other.is_file() {
+                continue;
+            }
             let Ok(other) = super::Lockfile::read(&other) else {
                 continue;
             };
@@ -1162,6 +1205,51 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
             dir.join("mise/locks")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn graphs_a_skipped_neighbour_may_use_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.lock");
+        let neighbour = tmp.path().join(".mise/mise.lock");
+        let theirs = tmp.path().join(".mise/locks/pypi-other/1.0.0");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("uv.lock"), "version = 1\n").unwrap();
+        let share = r"\\mise-test.invalid\share\mise.lock";
+        if std::os::windows::fs::symlink_file(share, &neighbour).is_err() {
+            return; // this account may not create symlinks
+        }
+        let _safe = crate::test::SafeMode::on();
+        let mut lock = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        tool.uv = Some(uv().into());
+        lock.tools.insert("pypi:fixture".into(), vec![tool]);
+        lock.save(&path).unwrap();
+        assert!(theirs.is_dir());
+
+        // Without the neighbour nobody uses them.
+        std::fs::remove_file(&neighbour).unwrap();
+        lock.save(&path).unwrap();
+        assert!(!theirs.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_below_stops_at_the_topmost_link() {
+        // The lower link is only reached through the upper one, which can lead anywhere.
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink("x", outside.join("graph")).unwrap();
+        let base = tmp.path().join("project");
+        std::fs::create_dir_all(&base).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("locks")).unwrap();
+        assert_eq!(
+            symlink_below(&base, &base.join("locks/graph")),
+            Some(base.join("locks").as_path())
+        );
+        assert_eq!(symlink_below(&base, &base), None);
     }
 
     #[cfg(unix)]

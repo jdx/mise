@@ -6,13 +6,17 @@
 //! here before it looks at a path the project chose. Everything here is `false` on other
 //! systems, where a path names no server.
 
-use crate::config::config_file::config_root::is_link;
-use crate::dirs;
-use std::collections::HashSet;
+use super::config_file::config_root::is_link;
+use super::miserc::startup_dir;
+use super::settings::{Settings, SettingsExt, warn_while_loading_settings};
+use super::tasks::trust::record_safe_mode_skip;
+use crate::file::display_path;
+use crate::{dirs, env};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// What a path on a network share starts with.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,7 +32,7 @@ enum Share {
 /// The network share `path` is on, unless this process is already working on it.
 fn other_share(path: &Path) -> Option<Share> {
     share_of(path, is_remote_drive)
-        .filter(|share| *share == Share::Device || !current_shares().contains(share))
+        .filter(|share| *share == Share::Device || !is_current_share(share))
 }
 
 /// The share `path` is on, if any. `is_remote` tells a mapped drive from a local one.
@@ -72,21 +76,37 @@ fn is_remote_drive(_letter: u8) -> bool {
     false
 }
 
-/// The share the current directory is on, as written and behind a mapped drive. A project can be
-/// on a share itself, such as `\\wsl.localhost\Ubuntu`; the user then uses that one already, and
-/// a path that stays on it contacts nobody new.
-fn current_shares() -> &'static [Share] {
-    static SHARES: LazyLock<Vec<Share>> = LazyLock::new(|| {
-        let Some(cwd) = dirs::CWD.as_ref() else {
-            return vec![];
-        };
-        let resolved = cwd.canonicalize().ok();
-        std::iter::once(cwd)
-            .chain(&resolved)
-            .filter_map(|dir| share_of(dir, is_remote_drive))
-            .collect()
-    });
-    &SHARES
+/// Whether `share` is one the current directory is on, as written or behind a mapped drive. A
+/// project can be on a share itself, such as `\\wsl.localhost\Ubuntu`; the user then uses that one
+/// already, and a path that stays on it contacts nobody new. `.miserc.toml` is looked for in the
+/// directory `--cd` or `MISE_CD` names before mise changes to it, so that one counts too. This
+/// must not read `dirs::CWD`, which would stay at the directory before the change.
+fn is_current_share(share: &Share) -> bool {
+    let dirs = [
+        startup_dir().map(Path::to_path_buf),
+        std::env::current_dir().ok(),
+    ];
+    is_share_of_any(share, dirs.iter().flatten())
+}
+
+fn is_share_of_any<'a>(share: &Share, dirs: impl Iterator<Item = &'a PathBuf> + Clone) -> bool {
+    static RESOLVED: LazyLock<Mutex<HashMap<PathBuf, Option<Share>>>> =
+        LazyLock::new(Default::default);
+    let share_of = |dir: &Path| share_of(dir, is_remote_drive);
+    if dirs
+        .clone()
+        .any(|dir| share_of(dir).as_ref() == Some(share))
+    {
+        return true;
+    }
+    let mut resolved = RESOLVED.lock().unwrap();
+    dirs.into_iter().any(|dir| {
+        resolved
+            .entry(dir.clone())
+            .or_insert_with(|| dir.canonicalize().ok().and_then(|dir| share_of(&dir)))
+            .as_ref()
+            == Some(share)
+    })
 }
 
 /// Whether opening `path` on Windows would reach a network share, by its own spelling or
@@ -145,6 +165,104 @@ fn share_led_to(path: &Path) -> Option<Share> {
         path = followed?;
     }
     Some(Share::Device)
+}
+
+/// Whether config discovery has to ask [`skip_config_on_share`] about the paths it looks for.
+pub(super) fn avoids_network_shares() -> bool {
+    cfg!(windows) && Settings::safe_mode()
+}
+
+/// Whether safe mode keeps mise from looking at `path`, where it would find a config file, a
+/// lockfile or a folder of them, because that leads to a network share. Callers ask this before
+/// they look at `path`. What the path holds is then unknown, so nothing may be removed as unused
+/// (see [`super::safe_mode_skipped_source`]). Always `false` outside safe mode and for global
+/// config.
+pub fn skip_config_on_share(path: &Path) -> bool {
+    avoids_network_shares() && skip_on_share(path)
+}
+
+/// The answer of [`skip_config_on_share`] without a warning or a record of the skip, for a path
+/// that was found earlier and is only checked for changes.
+pub fn config_is_on_share(path: &Path) -> bool {
+    avoids_network_shares() && !is_spelled_as_global(path) && leads_to_network_share(path)
+}
+
+/// [`skip_config_on_share`] for a caller that knows [`avoids_network_shares`]. This asks for no
+/// settings, so it can run under a lock that loading them takes.
+pub(super) fn skip_on_share(path: &Path) -> bool {
+    if is_spelled_as_global(path) {
+        return false;
+    }
+    if !leads_to_network_share(path) {
+        note_off_share(path);
+        return false;
+    }
+    // The link itself, so that a linked `.mise` is reported once and not for each file mise
+    // looks for in it.
+    let link = path
+        .ancestors()
+        .take_while(|dir| leads_to_network_share(dir))
+        .last()
+        .unwrap_or(path);
+    record_safe_mode_skip(|| format!("{}, which leads to a network share", display_path(link)));
+    // Discovery also runs before the logger is up.
+    warn_while_loading_settings(format!(
+        "ignoring {}: it leads to a network share and safe mode (MISE_SAFE=1) is on; replace the link with the files to use them in safe mode",
+        display_path(link)
+    ));
+    true
+}
+
+/// The paths of config this process found to lead to no share before it looked at them.
+static FOUND_OFF_SHARE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Keeps for [`moved_to_share`] that `path` leads to no share. Does nothing on other systems.
+pub(super) fn note_off_share(path: &Path) {
+    if cfg!(windows) {
+        FOUND_OFF_SHARE.lock().unwrap().insert(path.to_path_buf());
+    }
+}
+
+/// Whether safe mode must not look at `path` because it became a link to a network share since
+/// this process looked for config there, say through a checkout. A file that was on a share
+/// already has not moved: one the user put there, or config loaded before the global `safe`
+/// setting was read.
+pub fn moved_to_share(path: &Path) -> bool {
+    config_is_on_share(path) && FOUND_OFF_SHARE.lock().unwrap().contains(path)
+}
+
+/// Whether `path` is global or system config or a lockfile of it, by its spelling, or a folder on
+/// the way there. The user chose where those lead, and finding out by resolving `path` is what
+/// must not happen. A folder deeper in the global config folder can be a checkout, so only what
+/// discovery reads there counts.
+fn is_spelled_as_global(path: &Path) -> bool {
+    if [
+        &*env::MISE_GLOBAL_CONFIG_FILE,
+        &*env::MISE_SYSTEM_CONFIG_FILE,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|file| file.starts_with(path) || is_lockfile_beside(path, file))
+    {
+        return true;
+    }
+    [*dirs::CONFIG, *dirs::SYSTEM_CONFIG]
+        .into_iter()
+        .any(|global| {
+            global.starts_with(path)
+                || path
+                    .strip_prefix(global)
+                    .is_ok_and(|rest| rest.components().count() == 1 || rest.starts_with("conf.d"))
+        })
+}
+
+/// Whether `path` is named like a lockfile (`mise.lock`, `mise.staging.lock`) next to `config`.
+fn is_lockfile_beside(path: &Path, config: &Path) -> bool {
+    path.parent() == config.parent()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("mise.") && name.ends_with(".lock"))
 }
 
 /// What a walk does with an entry, see [`walk_reaches_network_share`].
@@ -260,6 +378,49 @@ mod tests {
         assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
         assert!(!names_network_share(Path::new(r"\\?\Volume{0-1}\a.toml")));
         assert!(!names_network_share(Path::new("shared/a.toml")));
+    }
+
+    #[test]
+    fn the_share_of_any_directory_in_use_is_allowed() {
+        let of = |path: &str| share_of(Path::new(path), |_| false).unwrap();
+        // the directory mise was started in, and the one `--cd` names
+        let dirs = [std::env::temp_dir(), r"\\server\share\project".into()];
+        assert!(is_share_of_any(&of(r"\\Server\share\other"), dirs.iter()));
+        assert!(!is_share_of_any(&of(r"\\server\private"), dirs[..1].iter()));
+    }
+
+    #[test]
+    fn a_lockfile_beside_a_named_global_config_is_global() {
+        let config = Path::new(r"\\server\share\config.toml");
+        for name in ["mise.lock", "mise.local.lock", "mise.staging.lock"] {
+            assert!(is_lockfile_beside(&config.with_file_name(name), config));
+        }
+        for other in [
+            r"\\server\share\mise.toml",
+            r"\\server\share\sub\mise.lock",
+            r"C:\project\mise.lock",
+        ] {
+            assert!(!is_lockfile_beside(Path::new(other), config), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_link_target_with_parent_folders_is_followed_like_windows_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        if symlink_dir(r"\\mise-test.invalid\share", root.join("share")).is_err() {
+            return; // this account may not create symlinks
+        }
+        let spelled = root.to_string_lossy();
+        for (name, target) in [
+            ("absolute", format!(r"{spelled}\real\..\share\x")),
+            ("relative", r"real\..\share\x".to_string()),
+            ("verbatim", format!(r"\\?\{spelled}\real\..\share\x")),
+        ] {
+            symlink_file(target, root.join(name)).unwrap();
+            assert!(leads_to_network_share(&root.join(name)), "{name}");
+        }
     }
 
     #[test]

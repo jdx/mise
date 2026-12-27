@@ -141,7 +141,7 @@ impl PluginPin {
         replace: bool,
     ) -> Result<Written> {
         if Settings::get().locked
-            || !(self.lockfile.exists()
+            || !(crate::lockfile::lockfile_exists(&self.lockfile)
                 || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
         {
             return Ok(Written::NotKept);
