@@ -1758,11 +1758,18 @@ where
     // it on. GitHub answers whether the checkout is behind, since a shallow
     // clone's history may not reach it; a base or commit it can't compare
     // counts as one the checkout is ahead of.
-    if let Some(open) = repo
-        .open_target_pull(target, opts.only)
-        .await?
-        .filter(|pull| pull.is_mise() && pull.merges_automatically())
+    let last = repo.open_target_pull(target, opts.only).await?;
+    if let Some(number) = opts.only
+        && last.is_none()
     {
+        // Another one on the branch may merge automatically, so don't push.
+        info!(
+            "pull request #{number} was closed during the run, so nothing was pushed to {}",
+            target.branch
+        );
+        return Ok(None);
+    }
+    if let Some(open) = last.filter(|pull| pull.is_mise() && pull.merges_automatically()) {
         let behind = match git.remote_tip(repo, &target.base)? {
             Some(base) if base == start.head.commit => true,
             Some(base) => repo

@@ -48,9 +48,11 @@ assert_contains "$upgrade" "&& 'upgrade' ||"
 assert_contains "$upgrade" "  queue: max"
 assert_contains "$upgrade" "  push:
     branches: ['main']"
+assert_contains "$upgrade 2>&1 >/dev/null" "git remote set-head origin --auto"
 git update-ref refs/remotes/origin/trunk "$(git commit-tree -m x "$(git hash-object -t tree -w /dev/null)")"
 git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
 assert_contains "$upgrade" "    branches: ['trunk']"
+assert_not_contains "$upgrade 2>&1" "set-head"
 # A local branch of that name makes the short form of the ref ambiguous.
 git update-ref refs/heads/origin/trunk refs/remotes/origin/trunk
 assert_contains "$upgrade" "    branches: ['trunk']"

@@ -345,7 +345,12 @@ fn default_branch() -> String {
                 .map(str::to_string)
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "main".to_string())
+        .unwrap_or_else(|| {
+            warn!(
+                "the clone does not record origin's default branch, so the workflow runs on pushes to main. If that is not the default branch, run `git remote set-head origin --auto` and generate it again"
+            );
+            "main".to_string()
+        })
 }
 
 /// `branch` as a workflow's branch filter that matches only it.
