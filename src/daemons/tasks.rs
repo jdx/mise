@@ -156,21 +156,22 @@ impl Lease {
         }
     }
 
-    // A one-byte file permits cleanup. A persistent requirement truncates it
-    // for every participant, even if that run finishes before the others.
+    // Keep the cleanup marker separate: on Windows a shared lock can prevent
+    // another process from writing the locked file. The project lock guards
+    // the marker, and only a live lease gives it meaning.
     fn managed(root: &Path, id: &str) -> Result<bool> {
         let path = Self::path(root, id);
-        if !path.try_exists()? {
+        if !path.with_extension("after").try_exists()? {
             return Ok(false);
         }
         let file = File::options().read(true).write(true).open(path)?;
-        Ok(file.metadata()?.len() != 0 && !Self::exclusive(&file)?)
+        Ok(!Self::exclusive(&file)?)
     }
 
     fn keep(root: &Path, id: &str) -> Result<()> {
-        let path = Self::path(root, id);
-        if path.try_exists()? {
-            File::options().write(true).open(path)?.set_len(0)?;
+        let marker = Self::path(root, id).with_extension("after");
+        if marker.try_exists()? {
+            std::fs::remove_file(marker)?;
         }
         Ok(())
     }
@@ -183,16 +184,24 @@ impl Lease {
             .truncate(false)
             .open(Self::path(root, &id))?;
         if Self::exclusive(&file)? {
-            file.set_len(1)?;
+            File::create(Self::path(root, &id).with_extension("after"))?;
             file.unlock()?;
         }
         file.lock_shared()?;
         Ok(Self { id, file })
     }
 
-    fn last(self) -> Result<Option<String>> {
+    fn last(self, root: &Path) -> Result<Option<String>> {
         self.file.unlock()?;
-        Ok((Self::exclusive(&self.file)? && self.file.metadata()?.len() != 0).then_some(self.id))
+        if !Self::exclusive(&self.file)? {
+            return Ok(None);
+        }
+        let marker = Self::path(root, &self.id).with_extension("after");
+        if !marker.try_exists()? {
+            return Ok(None);
+        }
+        std::fs::remove_file(marker)?;
+        Ok(Some(self.id))
     }
 }
 
@@ -232,7 +241,7 @@ impl StopAfter {
             };
             let mut ids = vec![];
             for lease in leases {
-                match lease.last() {
+                match lease.last(&root) {
                     Ok(Some(id)) => ids.push(id),
                     Ok(None) => {}
                     Err(err) => warn!("cannot check daemon lease: {err}"),
@@ -673,6 +682,27 @@ mod tests {
     use crate::daemons::Daemon;
     use crate::task::TaskDaemons;
     use mise_config::task::{TaskDaemon, TaskDaemonOptions, TaskDaemonStop};
+
+    #[test]
+    fn persistent_requirement_cancels_shared_cleanup() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let _lock = super::super::ProjectLock::acquire(root)?;
+        let acquire = || Lease::acquire(root, "api".into());
+        let first = acquire()?;
+        let second = acquire()?;
+        assert!(Lease::managed(root, "api")?);
+        Lease::keep(root, "api")?;
+        assert!(!Lease::managed(root, "api")?);
+        assert_eq!(first.last(root)?, None);
+        assert_eq!(second.last(root)?, None);
+
+        // An abandoned marker alone never claims a running daemon.
+        drop(acquire()?);
+        assert!(!Lease::managed(root, "api")?);
+        assert_eq!(acquire()?.last(root)?.as_deref(), Some("api"));
+        Ok(())
+    }
 
     fn task(name: &str, daemons: Option<TaskDaemons>) -> Task {
         Task {
