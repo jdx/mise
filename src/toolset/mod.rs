@@ -2021,13 +2021,13 @@ async fn find_prunable_tools(
     });
     add_remembered(&mut needed, remembered_keys);
 
-    // Safe mode left out a task file, so the tools its tasks name are missing from
-    // `needed`, and any candidate may be one of them.
-    if let Some(skipped) = crate::config::safe_mode_skipped_task_source()
+    // Safe mode left out a task file or a config include, so the tools it names are missing
+    // from `needed`, and any candidate may be one of them.
+    if let Some(skipped) = crate::config::safe_mode_skipped_source()
         && !to_delete.is_empty()
     {
         warn!(
-            "not pruning: safe mode (MISE_SAFE=1) skipped {skipped}, so the tools its tasks need are unknown"
+            "not pruning: safe mode (MISE_SAFE=1) skipped {skipped}, so the tools it needs are unknown"
         );
         to_delete.clear();
     }

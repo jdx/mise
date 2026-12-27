@@ -296,11 +296,13 @@ fn dir_spellings(dir: &Path) -> Vec<PathBuf> {
     spellings
 }
 
-/// The first task source safe mode kept this process from reading, described for a message.
-static SAFE_MODE_SKIPPED_TASK_FILE: Mutex<Option<String>> = Mutex::new(None);
+/// The first config or task source safe mode kept this process from reading, described for a
+/// message.
+static SAFE_MODE_SKIPPED_SOURCE: Mutex<Option<String>> = Mutex::new(None);
 
-pub(super) fn record_safe_mode_skip(what: impl FnOnce() -> String) {
-    let mut skipped = SAFE_MODE_SKIPPED_TASK_FILE
+/// Records a source for [`safe_mode_skipped_source`], unless one already is.
+pub(in crate::config) fn record_safe_mode_skip(what: impl FnOnce() -> String) {
+    let mut skipped = SAFE_MODE_SKIPPED_SOURCE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     if skipped.is_none() {
@@ -308,18 +310,13 @@ pub(super) fn record_safe_mode_skip(what: impl FnOnce() -> String) {
     }
 }
 
-/// Whether safe mode has kept this process from reading a task file a config includes:
-/// one outside its project (see [`skip_task_file_outside`]) or a remote one. The tasks
-/// of that file, and the tools and versions they name, are then missing from what this
-/// process saw.
-pub fn safe_mode_skipped_task_file() -> bool {
-    safe_mode_skipped_task_source().is_some()
-}
-
-/// What [`safe_mode_skipped_task_file`] skipped first, as a phrase for a message: "the
-/// task file X, which resolves outside its project" or "the remote task include `URL`".
-pub fn safe_mode_skipped_task_source() -> Option<String> {
-    SAFE_MODE_SKIPPED_TASK_FILE
+/// What safe mode kept this process from reading first, if anything: a task file outside its
+/// project (see [`skip_task_file_outside`]), a remote task include, or an `include` of project
+/// config. The tools and versions it names are then missing from what this process saw, so
+/// nothing may be removed as unused. It is a phrase for a message, such as "the task file X,
+/// which resolves outside its project" or "the remote task include `URL`".
+pub fn safe_mode_skipped_source() -> Option<String> {
+    SAFE_MODE_SKIPPED_SOURCE
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone()

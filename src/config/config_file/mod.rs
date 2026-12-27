@@ -450,6 +450,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(self.task_config().includes.clone())
     }
 
+    /// This file's `include` as written, with no template rendered.
+    fn unrendered_includes(&self) -> &[String] {
+        &[]
+    }
+
     /// The remote config fragments this file's `include` names. `cwd` is the directory whose
     /// config this file is loaded for, `None` for the current one.
     fn remote_includes(&self, _cwd: Option<&Path>) -> eyre::Result<Vec<String>> {

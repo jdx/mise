@@ -131,8 +131,8 @@ pub(crate) use tasks::trust::{
     safe_mode_outside_project, trust_check_remote_task_file,
 };
 pub use tasks::trust::{
-    run_only_trusted_tasks, safe_mode_skipped_task_file, safe_mode_skipped_task_source,
-    skip_task_file_outside, task_is_trusted, untrusted_task_reached,
+    run_only_trusted_tasks, safe_mode_skipped_source, skip_task_file_outside, task_is_trusted,
+    untrusted_task_reached,
 };
 pub use tracked_configs::{
     ReadProblem, TrackedConfigFiles, warn_quiet_tracked_problems, with_quiet_tracked_config_errors,

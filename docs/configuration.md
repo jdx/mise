@@ -799,7 +799,7 @@ as `[dotfiles]` and `[daemons]`.
 
 An include uses the including file's trust. An untrusted project cannot make
 mise fetch a URL when you `cd` into it, and
-[safe mode](/security.html#safe-mode) never fetches includes for project config.
+[safe mode](/security.html#safe-mode) never reads includes for project config.
 Once you trust the file, the included content runs with that trust, as a
 `mise.toml` that changes on `git pull` does. In
 [paranoid mode](/paranoid.html#remote-includes), an include must be pinned to a

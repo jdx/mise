@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+
+# Safe mode does not read a project's `include`, so the tools it declares are
+# unknown there. `mise lock` and `mise prune` must not take them for unused.
+# https://github.com/jdx/mise/issues/17625
+
+export MISE_LOCKFILE=1
+
+mkdir -p proj/tools other
+cat <<'EOF' >proj/mise.toml
+include = ["tools/shared.toml"]
+[tools]
+shellcheck = "0.10.0"
+EOF
+cat <<'EOF' >proj/tools/shared.toml
+[tools]
+jq = "1.8.1"
+EOF
+assert_succeed "mise -C proj lock --platform linux-x64"
+assert_contains "cat proj/mise.lock" "[[tools.jq]]"
+assert_contains "cat proj/mise.lock" "[[tools.shellcheck]]"
+cp proj/mise.lock expected.lock
+
+echo "=== the include's tools stay locked ==="
+assert_contains "MISE_SAFE=1 mise -C proj lock --platform linux-x64 2>&1" \
+  'safe mode skipped the config include `tools/shared.toml`'
+assert_succeed "diff expected.lock proj/mise.lock"
+
+echo "=== also when the config's own tool moves to another version ==="
+sed -i.bak 's/0\.10\.0/0.9.0/' proj/mise.toml
+assert_succeed "MISE_SAFE=1 mise -C proj lock --platform linux-x64"
+assert_contains "cat proj/mise.lock" 'version = "0.9.0"'
+assert_contains "cat proj/mise.lock" 'version = "1.8.1"'
+
+echo "=== and when the include is all the config has, remote or not ==="
+for include in "tools/shared.toml" "git::https://example.invalid/shared.git//mise.toml?ref=main"; do
+  echo "include = [\"$include\"]" >proj/mise.toml
+  cp expected.lock proj/mise.lock
+  assert_succeed "MISE_SAFE=1 mise -C proj lock --platform linux-x64"
+  assert_succeed "diff expected.lock proj/mise.lock"
+done
+
+echo "=== an empty include hides nothing, so safe mode still prunes ==="
+cat <<'EOF' >proj/mise.toml
+include = []
+[tools]
+shellcheck = "0.10.0"
+EOF
+assert_succeed "MISE_SAFE=1 mise -C proj lock --platform linux-x64"
+assert_not_contains "cat proj/mise.lock" "[[tools.jq]]"
+
+echo "=== mise prune keeps every version while a tracked project's include is skipped ==="
+echo 'include = ["tools/shared.toml"]' >proj/mise.toml
+printf '[tools]\ndummy = "1.0.0"\n' >proj/tools/shared.toml
+assert_succeed "mise install dummy@1.0.0"
+assert_succeed "mise -C proj ls"
+assert_contains "MISE_SAFE=1 mise -C other prune --dry-run 2>&1" \
+  'not pruning: safe mode (MISE_SAFE=1) skipped the config include `tools/shared.toml`'
+assert_not_contains "MISE_SAFE=1 mise -C other prune --dry-run 2>&1" "dummy@1.0.0"

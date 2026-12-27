@@ -665,10 +665,14 @@ These are skipped without an error, so resolution commands keep working:
   repository cannot exempt a release from the
   [`packslip.stampers`](/configuration/settings.html#packslip.stampers) you
   require. This applies to a tool named on the command line too.
-- Remote `include` entries and remote `task_config.includes` (`git::…`,
-  `oci::…`, `zip::…`) in project config (not fetched; those tasks are not
-  listed). Remote task files (`file = "https://…"`, `git::…`) in project config
-  are listed from their TOML alone.
+- `include` entries in project config, local and remote, so the tools and other
+  config they declare are missing. `mise lock` then removes no tool or version
+  from `mise.lock`, and `mise prune` removes no tool, since the include may
+  still need them. `mise lock --bump` does not update those tools.
+- Remote `task_config.includes` (`git::…`, `oci::…`, `zip::…`) in project config
+  (not fetched; those tasks are not listed). Remote task files
+  (`file = "https://…"`, `git::…`) in project config are listed from their TOML
+  alone.
 - Project task files resolving outside the project (via `~`, an absolute path,
   `..`, or a link); mise warns about each one, while task files elsewhere in the
   same git checkout or monorepo still load. After skipping either kind of task
