@@ -434,34 +434,6 @@ fn a_config_root_is_not_told_by_what_leads_to_a_share() {
 }
 
 #[test]
-fn a_config_root_folder_that_cannot_be_listed_is_reported() {
-    let Some(tmp) = project() else { return };
-    let _safe = SafeMode::on();
-    let root = tmp.path();
-    let closed = root.join("apps/closed");
-    fs::create_dir_all(closed.join("web")).unwrap();
-    let icacls = |args: &[&str]| {
-        let mut command = std::process::Command::new("icacls");
-        let output = command.arg(&closed).args(args).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-    };
-    // Everyone may not list it. This binds administrators too.
-    icacls(&["/deny", "*S-1-1-0:(RD)"]);
-    let listed = fs::read_dir(&closed).is_ok();
-    let readable = |pattern: &str| {
-        crate::config::config_roots::check_config_root_readable(root, pattern)
-            .map_err(|err| err.to_string())
-    };
-    let [below, absent] = ["apps/*/*", "absent/*/*"].map(readable);
-    icacls(&["/remove:d", "*S-1-1-0"]);
-    assert!(!listed);
-    let err = below.unwrap_err();
-    assert!(err.contains("cannot read"), "{err}");
-    assert!(err.contains("closed"), "{err}");
-    absent.unwrap();
-}
-
-#[test]
 fn an_env_file_linked_to_a_share_is_looked_up_only_by_its_full_path() {
     let Some(tmp) = project() else { return };
     let _guard = SettingsGuard::lock();

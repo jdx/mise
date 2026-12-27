@@ -104,7 +104,7 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
 /// What the `config_roots` glob `pattern` matches in `root`. With `avoid_shares`, as for project
 /// config in safe mode, without what leads to a network share, such as a linked `.git`, which is
 /// not looked at. A folder that cannot be listed is an error among the matches.
-fn glob_config_roots(
+pub(super) fn glob_config_roots(
     root: &Path,
     pattern: &str,
     avoid_shares: bool,

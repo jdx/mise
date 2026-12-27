@@ -253,8 +253,8 @@ fn glob_off_shares_noting(
                 .filter_map(|base| match std::fs::read_dir(base) {
                     Ok(entries) => Some((base, entries)),
                     Err(err) => {
-                        use std::io::ErrorKind::{NotADirectory, NotFound};
-                        if !matches!(err.kind(), NotFound | NotADirectory) {
+                        // `glob::glob` lists only folders too.
+                        if base.is_dir() {
                             unlisted(base.clone(), err);
                         }
                         None
