@@ -147,7 +147,7 @@ A file that a hook creates in root's checkout goes to the account with the next
 part, whatever its mode, so keep what only root may read elsewhere. A relative [repository](/bootstrap/repos.html) cloned into the directory,
 or a mise config that a dotfile edits there, stays as it is for the rest of the
 run and is cloned or edited again on the next run. Tools that only a dotfile
-with [`requires_tools`](/dotfiles/managed.html#requires-tools) adds to a config there are not
+with [`requires_tools`](/dotfiles/lifecycle.html#requires-tools) adds to a config there are not
 installed, because each run writes that dotfile after the tools. Dotfiles linked
 from the repository link into that copy. A dry run previews from a separate
 copy, so it leaves existing links alone but lists every linked dotfile as

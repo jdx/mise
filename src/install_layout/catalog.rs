@@ -145,6 +145,15 @@ impl Catalog {
         records
     }
 
+    /// Every record of every backend.
+    pub(crate) fn records(&self) -> Vec<IdentityRecord> {
+        file::dir_subdirs(&self.identities_dir())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|bucket| read_dir_records(&self.identities_dir().join(bucket)))
+            .collect()
+    }
+
     /// The record for `identity`, allocating a directory name first if this is
     /// a new identity. Concurrent callers for one identity get one directory;
     /// colliding identities get separate directories.

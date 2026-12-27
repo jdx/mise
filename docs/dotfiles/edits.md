@@ -252,7 +252,7 @@ suits a file you seed with placeholders and then fill in, such as a token:
 The first apply creates the file from the source at `0600`. Later applies add
 only the keys it lacks, so the token you type stays, and a deleted file is
 created again. To keep an existing file's mode too, add a
-[permissions-only entry](/dotfiles/managed.html#permissions) for the same path.
+[permissions-only entry](/dotfiles/lifecycle.html#permissions) for the same path.
 Merge entries for one file that declare different modes are refused, and
 `permissions` is ignored with a warning on Windows. Block and line edits do not
 take `permissions`.
@@ -300,7 +300,7 @@ Edits apply without `--force`. mise reports an error when a block's markers
 are damaged, or when the target is a symlink; point the edit at the real file
 you want to change instead. A `[dotfiles]` edit to a root-owned file, such as
 `/etc/hosts`, requires running mise as root; see
-[Files outside your home directory](/dotfiles/managed.html#root-owned-files).
+[Files outside your home directory](/dotfiles/targets.html#root-owned-files).
 To keep a block in such a file as a normal user, declare it under
 [`[bootstrap.files]`](/bootstrap/files.html#blocks), which makes the change
 with root privileges when the filesystem refuses it.

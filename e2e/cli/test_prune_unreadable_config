@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+
+# The versions a project needs stay installed while mise can't read its config, or not
+# with certainty, because mise remembers what the config needed when it last read it.
+
+# The test runner trusts every config; these must be trusted one by one.
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+root="$PWD"
+needs="$MISE_STATE_DIR/tracked-needs"
+purgatory="$MISE_STATE_DIR/tool-purgatory.json"
+version="$MISE_DATA_DIR/installs/dummy/1.0.0"
+
+setup() {
+  chmod 755 "$root/proj" 2>/dev/null || true
+  rm -rf "$root/proj" "$root/other"
+  mkdir -p "$root/proj" "$root/other"
+  cat >"$root/proj/mise.toml" <<'EOF'
+[tools]
+dummy = "1.0.0"
+EOF
+  cat >"$root/other/mise.toml" <<EOF
+[tools]
+$1
+EOF
+  mise trust -q "$root/proj/mise.toml"
+  mise trust -q "$root/other/mise.toml"
+  mise -C "$root/proj" install -q
+  mise -C "$root/other" install -q
+  assert_directory_exists "$version"
+}
+
+damage() {
+  local config="$root/proj/mise.toml"
+  case $1 in
+    invalid) printf '[tools\ndummy = "1.0.0"\n' >"$config" ;;
+    "not trusted")
+      printf '[env]\nA = "{{ 1 }}"\n[tools]\ndummy = "1.0.0"\n' >"$config"
+      mise trust -q --untrust "$config"
+      ;;
+    "not accessible") chmod 000 "$root/proj" ;;
+    'unknown field `tool`') printf '[tool]\ndummy = "1.0.0"\n' >"$config" ;;
+  esac
+}
+
+# Makes the deferred removal of dummy@1.0.0 due.
+schedule() {
+  local key
+  key="$(printf %s "$version" | sha256sum | cut -d' ' -f1)"
+  cat >"$purgatory" <<EOF
+{"schema_version":1,"entries":{"$key":{"install_path":"$version","display":"dummy@1.0.0","remove_after":1}}}
+EOF
+}
+
+kinds=("invalid" "not trusted" 'unknown field `tool`')
+# Root can access every directory.
+[[ $(id -u) == 0 ]] || kinds+=("not accessible")
+
+for kind in "${kinds[@]}"; do
+  setup 'tiny = "1.0.0"'
+  damage "$kind"
+  cd "$root/other"
+  # What the preview, the list and the real run say is the same.
+  output="$(mise prune --dry-run 2>&1)"
+  assert_contains "echo '$output'" "dummy@1.0.0 is kept: needed before by ~/workdir/proj/mise.toml ($kind)"
+  assert_not_contains "echo '$output'" "dummy@1.0.0 [dryrun]"
+  assert_not_contains "mise ls --prunable 2>/dev/null" "1.0.0"
+  assert_contains "mise prune --yes 2>&1" "dummy@1.0.0 is kept"
+  assert_directory_exists "$version"
+
+  schedule
+  assert_succeed "mise current"
+  assert_directory_exists "$version"
+  rm -f "$purgatory"
+  cd "$root"
+
+  setup 'dummy = "1"'
+  damage "$kind"
+  cd "$root/other"
+  assert_succeed "mise upgrade --prune"
+  assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+  assert_directory_exists "$version"
+  cd "$root"
+done
+
+# A config that can be read again says itself what it needs.
+setup 'tiny = "1.0.0"'
+damage "invalid"
+printf '[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+mise trust -q "$root/proj/mise.toml"
+assert_succeed "mise -C other prune --yes"
+assert_directory_not_exists "$version"
+
+# While it has an unknown field, new tools join the remembered ones.
+setup 'tiny = "1.0.0"'
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ndummy = "2.0.0"\n' >"$root/proj/mise.toml"
+mise install -q dummy@2.0.0 dummy@1.1.0
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
+assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+
+# With certainty about what a config needs, unuse and upgrade delete right away.
+setup 'tiny = "1.0.0"'
+assert_succeed "mise -C proj unuse dummy"
+assert_directory_not_exists "$version"
+setup 'tiny = "1.0.0"'
+mise uninstall -q dummy@1.1.0 # so that there is something to upgrade
+printf '[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C proj upgrade --prune"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+assert_directory_not_exists "$version"
+
+# Without it, what they remove or replace stays until the config reads cleanly.
+for args in "unuse dummy" "upgrade --prune" "upgrade --prune dummy@1"; do
+  setup 'tiny = "1.0.0"'
+  mise uninstall -q dummy@1.1.0
+  printf '[brand_new]\nx = 1\n[tools]\ndummy = "1"\n' >"$root/proj/mise.toml"
+  assert_succeed "mise -C proj $args"
+  assert_contains "mise -C other prune --yes 2>&1" "dummy@1.0.0 is kept"
+  assert_directory_exists "$version"
+  printf '[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+  assert_succeed "mise -C other prune --yes"
+  assert_directory_not_exists "$version"
+done
+
+# So does what is only removed from the config, if it breaks before the next prune.
+setup 'tiny = "1.0.0"'
+assert_succeed "mise -C proj unuse --no-prune dummy"
+damage "invalid"
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+
+# An upgrade leaves alone what another config of the project needed.
+setup 'dummy = "1.0.0"'
+mise uninstall -q dummy@1.1.0 2>/dev/null || true
+mkdir "$root/other/child"
+printf '[tools]\ndummy = "1"\n' >"$root/other/child/mise.toml"
+mise trust -q "$root/other/child/mise.toml"
+rm -rf "$root/proj"
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ndummy = "2.0.0"\n' >"$root/other/mise.toml"
+mise install -q dummy@2.0.0
+assert_succeed "mise -C other/child upgrade --prune"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+assert_directory_exists "$version"
+# The upgraded config is remembered with its new version.
+printf '[tools\n' >"$root/other/child/mise.toml"
+assert_succeed "mise -C '$HOME' prune --yes"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.1.0"
+
+# What a task still needs is not forgotten with the tool of the project.
+setup 'tiny = "1.0.0"'
+printf '[tools]\ndummy = "1.0.0"\n[tasks.a]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C proj unuse --no-prune dummy"
+damage "invalid"
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+
+# Nor with another version of it, when the task file breaks before the edit.
+setup 'tiny = "1.0.0"'
+printf '[task_config]\nincludes = ["tasks.toml"]\n[tools]\ndummy = "2.0.0"\n' >"$root/proj/mise.toml"
+printf '[a]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >"$root/proj/tasks.toml"
+assert_succeed "mise -C proj install"
+printf '[a\n' >"$root/proj/tasks.toml"
+assert_succeed "mise -C proj unuse --no-prune dummy"
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+
+# A task file that cannot be read leaves open what its tasks need.
+setup 'tiny = "1.0.0"'
+printf '[task_config]\nincludes = ["tasks.toml"]\n' >"$root/proj/mise.toml"
+printf '[a]\nrun = "true"\ntools = { dummy = "1.0.0" }\n' >"$root/proj/tasks.toml"
+assert_succeed "mise -C other prune --yes"
+assert_directory_exists "$version"
+printf '[a\n' >"$root/proj/tasks.toml"
+assert_contains "mise -C other prune --yes 2>&1" "dummy@1.0.0 is kept"
+assert_directory_exists "$version"
+
+# A tool that is not removed from the config keeps its protection.
+setup 'tiny = "1.0.0"'
+printf '[tool]\ndummy = "1.0.0"\n[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C proj unuse tiny dummy"
+assert_directory_exists "$version"
+
+# A deleted project protects nothing.
+setup 'tiny = "1.0.0"'
+damage "invalid"
+rm -rf "$root/proj"
+assert_succeed "mise -C other prune --yes"
+assert_directory_not_exists "$version"
+assert "find '$needs' -type f | wc -l | tr -d ' '" "$(find "$MISE_STATE_DIR/tracked-configs" -type l | wc -l | tr -d ' ')"
+
+# Without a record, the version goes as before, but not silently.
+setup 'tiny = "1.0.0"'
+damage "not trusted"
+rm -rf "$needs"
+assert_contains "mise -C other prune --yes 2>&1" "tool versions needed by configs that mise cannot read are not protected: ~/workdir/proj/mise.toml (not trusted)"
+assert_directory_not_exists "$version"
+
+# Reading a config again does not write its record again, and using a tool writes none.
+setup 'tiny = "1.0.0"'
+assert_succeed "mise -C other prune --yes"
+sleep 1
+touch "$TMPDIR/before"
+# A preview writes none either, even when there is something new.
+printf '[tools]\ntiny = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C other prune --dry-run"
+assert_succeed "mise -C other ls --prunable"
+assert_empty "find '$needs' -newer '$TMPDIR/before'"
+printf '[tools]\ndummy = "1.0.0"\n' >"$root/proj/mise.toml"
+assert_succeed "mise -C other prune --yes"
+assert_empty "find '$needs' -newer '$TMPDIR/before'"
+rm -rf "$needs"
+assert_succeed "mise -C proj current"
+assert_succeed "mise -C proj x -- true"
+assert_fail "test -e '$needs'"

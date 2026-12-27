@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::config::tracking::Tracker;
-use crate::config::{Config, Settings};
+use crate::config::{Config, ReadProblem, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
@@ -108,6 +108,9 @@ impl Prune {
         // started in, including when it rebuilds shims afterwards; none of that is
         // a use of the project, so it must not replace the project's snapshots.
         let _suspended = crate::install_layout::snapshots::suspend();
+        let _preview = self
+            .is_dry_run()
+            .then(crate::config::tracked_needs::preview);
         let mut config = Config::get().await?;
         let tools_only = self.tools || self.system;
         if self.configs || !tools_only {
@@ -128,8 +131,10 @@ impl Prune {
                 mut to_delete,
                 needed,
                 running,
+                remembered,
             } = scan_prunable(&config, tools, scope).await?;
             keep_unremovable(&mut to_delete);
+            explain_remembered(&remembered);
             explain_running(&running);
             let has_work = !to_delete.is_empty();
             if self.system && has_work {
@@ -195,8 +200,9 @@ pub(super) async fn prune_scoped(
         .collect::<Vec<_>>();
     let PrunableTools {
         mut to_delete,
-        needed,
+        mut needed,
         running,
+        remembered,
     } = scan_prunable(config, scanned, PruneScope::User).await?;
     let selected = versions.iter().map(needed_key).collect::<BTreeSet<_>>();
     let mut left_out = vec![];
@@ -209,11 +215,20 @@ pub(super) async fn prune_scoped(
     });
     keep_pythons_of_kept(&left_out, &mut to_delete)?;
     keep_unremovable(&mut to_delete);
-    // A running process only matters for what this call could have removed.
+    // These only matter for what this call could have removed.
+    let asked = |tv: &ToolVersion| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv));
     let running = running
         .into_iter()
-        .filter(|(tv, _)| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv)))
+        .filter(|(tv, _)| asked(tv))
         .collect::<Vec<_>>();
+    let remembered = remembered
+        .into_iter()
+        .filter(|(tv, _)| asked(tv))
+        .collect::<Vec<_>>();
+    for (tv, _) in &remembered {
+        needed.remove(&needed_key(tv));
+    }
+    explain_remembered(&remembered);
     explain_kept(&versions, &needed);
     explain_running(&running);
     delete(
@@ -407,6 +422,21 @@ pub(crate) fn removal_key(tv: &ToolVersion) -> String {
         // Variants of one version are separate rows.
         Some(dir) => format!("{}@{}#{dir}", tv.ba().short, tv.version),
         None => format!("{}@{}", tv.ba().short, tv.version),
+    }
+}
+
+/// Say which versions are kept for a config that does not say now that it needs them.
+fn explain_remembered(remembered: &[(ToolVersion, BTreeMap<PathBuf, ReadProblem>)]) {
+    for (tv, sources) in remembered {
+        let sources = sources
+            .iter()
+            .map(|(path, problem)| format!("{} ({problem})", display_path(path)))
+            .collect::<Vec<_>>();
+        info!(
+            "{} is kept: needed before by {}",
+            tv.style(),
+            sources.join(", ")
+        );
     }
 }
 

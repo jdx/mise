@@ -4,38 +4,32 @@ description: "Install tools such as Node.js and Python, pick their versions per 
 
 # Dev tools
 
-mise installs tools such as Node.js, Python, and Go, and selects their versions
-for each project. Declare the versions a project uses in `mise.toml`, and mise
-puts them on `PATH` while you work in that directory.
+**Does the project already specify Node?** After you [review the checkout](/learn/join.html),
+run `mise install` to install its tools. Use `mise install --locked` if the
+team requires a [locked install](/dev-tools/lock-ci.html). Check
+`mise ls --current node` for the selected version and its source file.
 
 ## Add a tool to a project {#add-a-tool-to-a-project}
 
-From the project directory:
-
-```sh
-mise use node@24 python@3.14
-```
-
-This installs both tools and records the version requests in the project's
-config:
+To add Node, run `mise use node@24` in the project directory. This installs
+a matching release if needed and records the request in your config.
+Review the diff before committing. In a new project the file looks like this.
 
 ```toml [mise.toml]
 [tools]
 node = "24"
-python = "3.14"
 ```
 
-Run a command with those tools:
+In either case, check the executable without changing your shell.
 
 ```sh
 mise exec -- node --version
 # v24.x.x
 ```
 
-With [shell activation](/shell-setup.html), you can run `node --version`
-directly, and mise switches versions as you move between projects. After you
-clone a repository or edit its `mise.toml`, run `mise install` to install the
-tools it declares.
+If `node --version` by itself prints a different version,
+[check activation and PATH](/diagnose.html#activation). If both commands
+agree but you expected a newer release, [trace the request](/dev-tools/versions.html#how-requests-resolve).
 
 ## Everyday commands {#choose-the-right-command}
 
@@ -154,10 +148,10 @@ or `--no-prune` to keep it; set
 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) to
 `false` to keep replaced versions by default.
 
-To keep a repository's tools, `mise.lock`, and project dependencies current
-with scheduled GitHub pull requests in place of Renovate or Dependabot, use
-`mise upgrade --pr`; see
-[Automated update pull requests](/dev-tools/upgrade-prs.html).
+For scheduled updates on GitHub, [preview automated pull requests](/dev-tools/upgrade-prs.html)
+with `mise upgrade --pr --dry-run` (experimental). Already using Renovate
+or Dependabot? [Compare one update group](/dev-tools/update-migration.html#pilot)
+before switching.
 
 ## Automatic tool updates {#automatic-tool-updates}
 
@@ -211,9 +205,9 @@ python = { version = "3.13", auto_update = false }
 ```
 
 ::: tip A 24h delay can mean up to 48h
-Updates respect [`minimum_release_age`](/security.html#minimum-release-age),
+Updates respect [`minimum_release_age`](/security/release-age.html#minimum-release-age),
 which defaults to `24h` for
-[every backend](/security.html#which-backends-have-a-default). A release becomes
+[every backend](/security/release-age.html#which-backends-have-a-default). A release becomes
 eligible 24 hours after publishing, and mise only notices it at the next check,
 so an update lands 24 to 48 hours after a release if you launch the tool at
 least once per check interval, and later if you don't. This holds only for a
@@ -287,7 +281,19 @@ such as under `mise exec --deny-write` on Linux and macOS or `mise exec --deny-e
 macOS, it deletes nothing. Run `mise ls --prunable` or
 `mise prune --dry-run` to see what it would delete.
 
+When mise can't read a recorded config, because it is invalid, not trusted or not
+accessible, it keeps the versions the config needed when mise last read it. It does the
+same for tools that are missing from a config with an unknown top-level field, such as
+`[tool]` for `[tools]`, or with a task file that fails to load. In such a config, that
+includes versions that `mise upgrade` or `mise unuse` has replaced or removed. `mise prune`
+lists what it keeps for such a config and why. To let those versions go, fix, trust or
+delete the file, or add it to
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths). What a config
+needs is remembered when a command installs tools in that project, and whenever mise checks
+every recorded config, as `mise prune`, `mise upgrade` and `mise unuse` do.
+
 A recorded file that is deleted stops protecting its versions straight away.
+That includes a project on a drive that is not mounted.
 mise forgets it a week later unless it comes back, or at once when you run
 `mise prune`. mise also forgets a file that no mise command has loaded or run
 for

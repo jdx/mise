@@ -16,9 +16,14 @@ mise run check
 ```
 
 Inspect `mise.lock` for a concrete Node version and the platform downloads.
-Commit it alongside `mise.toml`. Also commit `.mise/locks/` if created.
+Commit it alongside `mise.toml`. Include any shared files created in
+`.mise/locks/`. [Keep personal locks](/dev-tools/mise-lock.html#local-lockfiles)
+such as `mise.local.lock` and `.mise/locks/mise.local/` out of Git.
 The [GitHub Action](/continuous-integration.html#github-actions) detects a
 committed lockfile and installs with `--locked` automatically.
+
+[Review a real Node update](/dev-tools/review-lock.html) to see which
+lines should change and how to try the old version again.
 
 **Try it.** Run `mise lock --bump node` and inspect `git diff -- mise.lock`.
 An empty diff is normal when the lock is current. After a change, repeat the

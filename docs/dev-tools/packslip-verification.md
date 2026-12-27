@@ -207,7 +207,7 @@ not disappear, under the new one.
 
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
 applies to packslip tools as to other backends; see
-[Minimum release age](/security.html#minimum-release-age) for the setting
+[Minimum release age](/security/release-age.html#minimum-release-age) for the setting
 itself. Discovery timestamps filter candidates first. Before downloading an
 artifact, mise checks the verified transparency-log timestamp against the
 cutoff; only an explicitly allowed unlogged bundle uses the signed publication

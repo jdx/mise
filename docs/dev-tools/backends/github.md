@@ -53,6 +53,20 @@ mise writes the options into the tool's entry in `mise.toml`. Public releases
 need no token. For private repositories, GitHub Enterprise Server or rate-limit
 errors, see [GitHub tokens](/dev-tools/github-tokens.html).
 
+### When one archive is missing a feature
+
+Suppose Ollama installs on Linux x64 but you need its separate ROCm files.
+The base archive alone lacks them. Use
+[`additional_asset_patterns`](#additional-asset-patterns) to extract
+`ollama-linux-amd64-rocm.tar.zst` alongside the base archive on that platform.
+Keep the primary archive so you still get the executable.
+
+After adding [the platform-specific entry](#additional-asset-patterns),
+run `mise install` and
+inspect the directory printed by `mise where github:ollama/ollama` for the
+extra libraries. For an existing installation, check
+[how changing options affects it](#changing-options).
+
 ## How mise picks an asset {#asset-autodetection}
 
 For each install, mise downloads one release asset:

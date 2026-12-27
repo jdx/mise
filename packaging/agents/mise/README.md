@@ -1,6 +1,6 @@
 # mise for coding agents
 
-[Install the plugin for your agent](https://mise.jdx.dev/agents.html), then ask it
+[Install the plugin for your agent](https://mise.jdx.dev/agents/shells.html), then ask it
 which tools and tasks the project defines. The skill points to the instructions
 and documentation shipped with the mise on your `PATH`. Use a trusted
 installation ahead of any checkout-controlled directory on `PATH`.

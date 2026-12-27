@@ -6,11 +6,16 @@ description: "Install .NET SDKs and runtimes with mise, selected by global.json 
 
 mise installs .NET SDKs, or only a .NET runtime, with Microsoft's
 `dotnet-install` script. By default all SDKs share one `DOTNET_ROOT`, and .NET
-picks an SDK using the project's `global.json`.
+picks an SDK using the project's `global.json`. To have mise read that file
+when installing SDKs, [enable version files](#version-files).
 
 ## Quick start
 
-Install the newest .NET 10 SDK for the current project and check which SDK
+Already have .NET in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current dotnet`. Save `mise use`
+for adding or changing the request.
+
+Request a .NET 10 SDK for the current project and check which SDK
 .NET selects:
 
 ```sh
@@ -49,14 +54,17 @@ run = "dotnet test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which dotnet` from the project root.
 
 If the SDK differs, run `mise exec -- dotnet --info` in the solution directory and check `global.json`.
 
 ## Choosing a version
 
-| Request                             | Installs                             |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request                             | Fresh lookup                         |
 | ----------------------------------- | ------------------------------------ |
 | `dotnet@10`                         | The newest .NET 10 SDK               |
 | `dotnet@lts`                        | The newest SDK in the current LTS    |
@@ -80,7 +88,8 @@ Microsoft's release metadata when `use_versions_host` is off. List them with
 
 ## Version files
 
-mise can read the SDK version from `global.json`. Enable it for .NET.
+To read the SDK version from `global.json`,
+enable version files for .NET.
 `settings add` appends to any tools already enabled:
 
 ```sh

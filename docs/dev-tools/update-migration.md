@@ -1,0 +1,137 @@
+---
+description: "Map Renovate or Dependabot rules to mise and compare the planned groups before switching schedulers."
+---
+
+# Migrate from Renovate or Dependabot
+
+Start with one update that you understand. Keep your current scheduler in
+place while you compare local previews. Turn off overlapping rules before
+letting mise publish.
+
+Update PRs are experimental and publishing requires GitHub. The
+[generated workflow](/dev-tools/upgrade-prs.html#generated-workflow)
+runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
+
+## Decide what to hand over
+
+| What you rely on today                        | What to check before switching                                                                                                                            |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                        |
+| Shared presets or custom extraction rules     | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
+| A dashboard or non-GitHub PRs                 | Keep a service for these. The JSON preview reports groups locally.                                                                                        |
+| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs. |
+| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                    |
+
+## Try one group without publishing {#pilot}
+
+Suppose your Renovate policy groups Node updates under `runtime`, waits
+seven days and leaves major upgrades for manual review. The project has
+`node = "24"` under `[tools]`, a committed `mise.lock` and no `[skills]`.
+In a trusted, dedicated checkout, merge the following into `mise.toml`.
+Reuse an existing `[settings]` table if you have one.
+
+```toml
+[settings]
+experimental = true
+
+[upgrade_prs.groups.runtime]
+tools = ["node"]
+minimum_release_age = "7d"
+bump = false
+automerge = false
+```
+
+**Custom groups replace all built-in groups.** In this project, the
+pilot keeps the Node request at `24` and can update the locked release
+within that line. Keep your current bot responsible for npm packages,
+actions, images and any other updates until you explicitly move them.
+
+```sh
+mise upgrade --pr --dry-run --group runtime
+```
+
+```text
+mise/upgrade-runtime (group runtime, in .)
+  tool node
+```
+
+This confirms the branch, group, directory and tool. It doesn't promise
+that a new release is eligible.
+
+**Check for a `skills` line below `tool node`.** If your project declares
+[agent skills](/dev-tools/skills.html#declared-skills), the first group
+that selects a tool also handles skill updates. Here that group is
+`runtime`. Even with `bump = false`, its PR can update remote skills.
+If you want to try Node alone, choose a project without declared skills.
+
+Run `mise upgrade --pr --dry-run --json`
+without the filter to see **every** group that a scheduled run will use.
+If the list is shorter than you expected, check the working directory,
+provider names and [matching rules](/dev-tools/update-groups.html#how-groups-match-tools-and-packages).
+
+## Switch one update at a time
+
+1. List the files changed by the last few Renovate or Dependabot PRs.
+   Assign each file to one updater. Include shared lockfiles in that list.
+2. Exclude the pilot's updates from the old scheduler. Follow
+   [the first-run instructions](/dev-tools/upgrade-prs.html#schedule-the-first-run-on-github-com)
+   to review the workflow and publishing identity before enabling it.
+3. Run the workflow manually. On the first eligible update, check that
+   `mise/upgrade-runtime` changes only the agreed files, stays on Node 24
+   and starts the required CI jobs. [Read the lockfile diff](/dev-tools/review-lock.html).
+4. Move another group only after its preview matches your plan. Retire
+   the old configuration when every update has an owner.
+
+To roll back, disable the mise workflow, check for pending branches and
+restore the previous scheduler's rules. Keep a copy of those rules until
+you have seen a successful scheduled run.
+
+## Coming from Renovate
+
+Use the table to translate individual rules. mise reads the policy from
+`mise.toml`. It doesn't import `renovate.json`.
+
+| Renovate                                 | mise                                                                                                                                          |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                          |
+| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                              |
+| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                                   |
+| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools`                            |
+| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions, and images                                         |
+| `vulnerabilityAlerts`                    | On by default for Cargo and npm: [a fix skips the release age](/dev-tools/update-groups.html#security-fixes), on the workflow's schedule      |
+| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                                 |
+| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                          |
+| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                            |
+| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                                                          |
+| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                                      |
+| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                                                   |
+| `branchPrefix`                           | `branch_prefix` under `[upgrade_prs]` (default `"mise/upgrade-"`)                                                                             |
+| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                     |
+| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                       |
+| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                  |
+| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; a split-off breaking update is never merged automatically        |
+| The rebase checkbox                      | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                  |
+| Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                |
+| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) |
+| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                           |
+
+## Coming from Dependabot
+
+Start with a single `package-ecosystem` and `directory`. Compare its
+schedule with the generated workflow, then [preview the corresponding
+group](#pilot) before removing that entry from `dependabot.yml`.
+
+| Dependabot                      | mise                                                                                                                    |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `package-ecosystem`             | The provider key of a group, such as `npm = ["*"]`                                                                      |
+| `directory`                     | `dir`, the directory a group runs in                                                                                    |
+| `schedule.interval`             | The workflow's `cron`                                                                                                   |
+| `groups`                        | Groups under `[upgrade_prs.groups]`                                                                                     |
+| `ignore`                        | `exclude_tools`, or `exclude_packages` for actions and images                                                           |
+| `cooldown`                      | `minimum_release_age`                                                                                                   |
+| `versioning-strategy: increase` | `bump = true`                                                                                                           |
+| `commit-message.prefix`         | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code>                                               |
+| Closing a pull request          | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until a newer version is published |
+| `[dependabot skip]` in a commit | A `Mise-Upgrade-Fixup: <branch>` trailer                                                                                |
+
+Return to [automated updates](/dev-tools/upgrade-prs.html).

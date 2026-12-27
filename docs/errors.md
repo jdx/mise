@@ -5,11 +5,10 @@ outline: [2, 3]
 
 # Error messages
 
-No error message? [Diagnose a symptom](/diagnose.html).
-
-Look up a message that mise printed to see what causes it and how to fix it.
-Problems without a clear message, such as the wrong tool version running, are
-in [Troubleshooting](/troubleshooting.html).
+Find the most specific line in the output and search this page for its
+wording. After applying the fix, repeat the original command from the
+same directory. If the result is unexpected without an error, start with
+[guided diagnosis](/diagnose.html).
 
 ## How mise reports an error {#reading-errors}
 
@@ -205,7 +204,7 @@ The URL in the message does not exist. Common causes:
   tries to download it as written, so `node = "99"` fails with a 404 for
   `node-v99.tar.gz`. Check the available versions with `mise ls-remote <tool>`.
 - Every release that matches a prefix is newer than the
-  [minimum release age](/security.html#minimum-release-age). For a day after
+  [minimum release age](/security/release-age.html#minimum-release-age). For a day after
   Node.js 26.11.0 comes out, `node = "26.11"` fails with a 404 for
   `node-v26.11.tar.gz`, and `mise ls-remote node` warns that a newer release
   is hidden. Name the exact version, such as `node@26.11.0`, to install it now,
@@ -234,7 +233,7 @@ The backend listed no version that matches a `latest` or `prefix:` request.
 A plain prefix such as `node = "26"` that matches nothing is tried as written
 instead, which usually fails with a [404](#http-404). When the message goes on
 `matching minimum_release_age`, every matching release is newer than the
-[minimum release age](/security.html#minimum-release-age), 24 hours by
+[minimum release age](/security/release-age.html#minimum-release-age), 24 hours by
 default. The message names the newest hidden release; install it explicitly as
 the message suggests, such as `mise use node@24.11.1`, or lower
 `minimum_release_age`.

@@ -41,6 +41,9 @@ flowchart TB
     remote <-->|Push / fetch| desktop
 ```
 
+[Rehearse a conflict between two temporary homes](/dotfiles/second-machine.html)
+before connecting your own repository.
+
 ## Before you connect {#before-you-connect}
 
 Automatic sync needs the [watcher](/dotfiles/history.html#automatic-saves) on

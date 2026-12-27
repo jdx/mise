@@ -9,6 +9,10 @@ mise installs the official [Go](https://go.dev/) distributions and sets
 
 ## Quick start
 
+Already have Go in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current go`. Save `mise use`
+for adding or changing the request.
+
 Select a Go release series for the current project:
 
 ```sh
@@ -33,14 +37,17 @@ run = "go test ./..."
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which go` from the project root.
 
 Compare `mise exec -- go env GOROOT GOTOOLCHAIN` with the module requirements. [Go can select a second toolchain](#go-toolchain-selection).
 
 ## Choosing a version
 
-| Request          | Selects                                |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request          | Fresh lookup                           |
 | ---------------- | -------------------------------------- |
 | `go@1.27`        | The newest 1.27.x release              |
 | `go@1.27.1`      | That release                           |
@@ -62,8 +69,8 @@ the newest 1.21.x. Betas and release candidates are not listed. Run
 
 ## Version files {#go-version-file-support}
 
-mise can select Go from `.go-version`, `go.mod` or `go.work`. Enable them for
-Go:
+To select Go from `.go-version`, `go.mod` or `go.work`,
+enable version files for Go:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools go

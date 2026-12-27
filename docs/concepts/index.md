@@ -4,38 +4,78 @@ description: "Follow a command from config discovery through version selection, 
 
 # How mise works
 
-Imagine running `mise run test` in a checkout. The directory you start in,
-the files mise reads and the process it launches each affect the result.
-[Experiment with a sample project](/concepts/explore.html) or follow the
-same steps in a repository you trust.
+Why does Hello greet Ada on my laptop and world in CI? Both runs start with
+`mise run hello` and the same commit. Follow the command through the two
+copies from [Share the project](/learn/team.html), or
+[explore config precedence in your browser](/concepts/explore.html).
 
 ## 1. Find the inputs
 
-`mise config` shows the files in play. Project files can inherit tools
-from parent directories. A personal `mise.local.toml` can change a shared
-value. [Config environments](/configuration/environments.html) introduce
-another file at each level. See [precedence](/configuration.html#configuration-hierarchy)
-and [trust](/security.html#configuration-trust) for the rules.
+The repository contains a default from [chapter 3](/learn/env.html).
+
+```toml [mise.toml]
+[tools]
+node = "24"
+
+[env]
+GUEST = "world"
+```
+
+Only your working copy has this second file.
+
+```toml [mise.local.toml]
+[env]
+GUEST = "Ada"
+```
+
+Run `mise config` at the root of each checkout. Both should list `mise.toml`.
+Only the original should list `mise.local.toml`, which takes
+[precedence](/configuration.html#configuration-hierarchy) for `GUEST`.
+If you see other files, check parent directories and the active
+[config environment](/configuration/environments.html). Review any unfamiliar
+file before [trusting it](/security.html#configuration-trust).
 
 ## 2. Select tools
 
-A request like `node = "24"` leaves room for updates. The
-[backend](/dev-tools/backends/) interprets the [request](/dev-tools/versions.html).
-A [lockfile](/dev-tools/mise-lock.html) can record the concrete release.
-Compare the request, source and installed version with `mise ls --current`.
+Run `mise ls --current node` in each copy. Both request `24` from the shared
+file. The [Node backend](/lang/node.html) can select different installed
+releases that satisfy [that request](/dev-tools/versions.html#how-requests-resolve).
+A [lockfile](/dev-tools/mise-lock.html) can pin the release. To find
+where the name comes from, follow the task into `main.mjs`.
 
 ## 3. Construct the environment
 
-The executable your shell finds depends on PATH order. An activated shell
-receives updates at the prompt. A [shim](/dev-tools/shims.html) dispatches
-a command when you call it. `mise exec` supplies the environment to one
-process tree. See [environment variables](/environments/) and
-[template evaluation](/templates.html) for values beyond PATH.
+mise puts the selected Node on the task's `PATH` and passes the winning
+`[env]` value to the process. This line in `main.mjs` reads it.
+
+```js
+console.log(greet(process.env.GUEST))
+```
+
+Moving `GUEST` to `[vars]` would make it available to
+[templates](/templates.html) without exporting it to Node. Keep it in
+[`[env]`](/environments/) for the application to read.
+
+Run `mise run hello` in each directory. The task runs `node main.mjs`, so
+`hello` prints `Hello, Ada!` in the original and `Hello, world!` in the clean
+clone. You can check the same result with `mise exec -- node main.mjs`
+even in a shell without [activation](/shell-setup.html) or [shims](/dev-tools/shims.html).
 
 ## 4. Schedule work
 
-[Task discovery](/tasks/task-discovery.html) determines which definition
-of `test` applies. Its dependencies form a [graph](/tasks/architecture.html).
-Independent tasks can overlap, and [caching](/tasks/caching.html) can skip
-work. Inspect a definition with `mise tasks info test` before running it.
-Try editing dependencies in the [playground](/configuration/playground.html).
+Now run `mise run check` in both copies. Inspect the
+[task definition](/tasks/task-discovery.html) with `mise tasks info check`.
+Its two [dependencies](/tasks/architecture.html) can run together.
+`syntax` checks `main.mjs` without executing it. `test` runs the
+[chapter 4 test](/learn/tasks.html), which supplies its own argument.
+
+```js
+assert.equal(greet("Ada"), "Hello, Ada!")
+```
+
+Both checks pass because neither depends on the name in the environment.
+Commit the shared default and ignore `mise.local.toml`. For credentials,
+use a [secret provider](/environments/secrets/).
+
+Next, [run the check in CI](/learn/ci.html) or change the dependencies in
+the [playground](/configuration/playground.html).

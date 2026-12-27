@@ -48,7 +48,7 @@ Tracked template sources can be encrypted too:
 ```
 
 The rendered output is not encrypted. Set its
-[permissions](/dotfiles/managed.html#permissions), and track it, separately.
+[permissions](/dotfiles/lifecycle.html#permissions), and track it, separately.
 
 ## What encryption covers {#what-encryption-covers}
 

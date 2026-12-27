@@ -10,7 +10,11 @@ your config selects.
 
 ## Quick start
 
-Install the newest stable Rust for the current project and check it:
+Already have Rust in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current rust`. Save `mise use`
+for adding or changing the request.
+
+Request stable Rust for the current project and check it:
 
 ```sh
 mise use rust
@@ -36,14 +40,17 @@ run = "cargo test --workspace"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which rustc` from the project root.
 
 Check `mise exec -- rustup show active-toolchain` and the toolchain your language server uses. A rustup proxy path alone cannot identify the active toolchain.
 
 ## Choosing a version
 
-| Request                   | Selects                                                        |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request                   | Fresh lookup                                                   |
 | ------------------------- | -------------------------------------------------------------- |
 | `rust` or `rust@latest`   | The newest stable release, such as `1.99.0`                    |
 | `rust@1.99`               | The newest 1.99.x release                                      |
@@ -66,11 +73,13 @@ it without touching the dated toolchain mise installed.
 
 ## Version files
 
-If the project has a `rust-toolchain.toml`, let mise read it instead of
-repeating the version in `mise.toml`:
+To use an existing `rust-toolchain.toml`, enable version files for Rust.
+If `mise.toml` also declares `rust`, align the two requests or remove the
+duplicate entry when the team switches to the toolchain file.
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools rust
+mise ls --current rust
 mise install
 mise exec -- rustup show active-toolchain
 ```

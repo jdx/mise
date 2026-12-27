@@ -18,7 +18,7 @@ elsewhere that mise doesn't manage. mise then reports the old version, offers
 an update that is already installed, and can't verify the files against the
 lockfile. Updating through mise avoids all of that, and the update follows
 the user's version request,
-[`minimum_release_age`](/security.html#minimum-release-age), and `locked`
+[`minimum_release_age`](/security/release-age.html#minimum-release-age), and `locked`
 setting.
 
 Users who want mise to update tools on its own can set

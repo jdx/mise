@@ -401,7 +401,7 @@ A digest of a downloaded file, such as a SHA-256 hash, that mise compares with
 an expected value. A match shows that the bytes are the expected ones, not who
 published them. A [lockfile](#lockfile) records checksums so that later
 installs get the same bytes. See
-[Download verification](/security.html#download-verification).
+[Download verification](/security/verification.html#download-verification).
 
 ### Provenance {#provenance}
 
@@ -410,14 +410,14 @@ produced it: SLSA provenance, Cosign and Minisign signatures, and GitHub
 artifact attestations. Which of these mise verifies depends on the backend and
 on what the project publishes. A lockfile records the provenance mise verified,
 and later installs reuse that result. See
-[Download verification](/security.html#download-verification).
+[Download verification](/security/verification.html#download-verification).
 
 ### Attestation {#attestation}
 
 A GitHub artifact attestation, one kind of [provenance](#provenance). The
 `aqua:` and `github:` backends and precompiled Ruby and Python verify one when
 a release publishes it, and mise requires it to name the artifact's repository.
-See [Download verification](/security.html#download-verification).
+See [Download verification](/security/verification.html#download-verification).
 
 ### Minimum release age {#minimum-release-age}
 
@@ -426,7 +426,7 @@ request such as `node@24` or `latest`. It gives a compromised release time to
 be noticed. It does not hold back an exact version or one recorded in
 `mise.lock`. Change it with
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age). See
-[Minimum release age](/security.html#minimum-release-age).
+[Minimum release age](/security/release-age.html#minimum-release-age).
 
 ## Machine setup {#machine-setup}
 

@@ -74,7 +74,7 @@ the definition from `config.gpg.toml`.
 
 To deploy a dotfile only while another module is also selected, give its entry a
 `profile` variant; see
-[Deploy an entry only for a profile](/dotfiles/managed.html#only-for-a-profile).
+[Deploy an entry only for a profile](/dotfiles/targets.html#only-for-a-profile).
 
 `mise config` lists the files that loaded. `mise bootstrap plan --json`
 includes `origin.config` and `origin.environment` for each managed file and

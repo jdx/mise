@@ -35,6 +35,24 @@ struct PurgatoryEntry {
     install_path: PathBuf,
     display: String,
     remove_after: u64,
+    /// The tool directory with the links to it, for an identity-layout installation, whose
+    /// path does not say it. A receipt an older mise wrote has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installs_dir: Option<PathBuf>,
+}
+
+impl PurgatoryEntry {
+    /// The directory of the tool it belongs to, in the user's or the system installs
+    /// directory, if known.
+    fn tool_installs_dir(&self) -> Option<PathBuf> {
+        tool_installs_dir(&self.install_path).or_else(|| {
+            self.installs_dir.clone().filter(|dir| {
+                installs_roots()
+                    .iter()
+                    .any(|root| dir.parent() == Some(root))
+            })
+        })
+    }
 }
 
 impl PurgatoryState {
@@ -146,12 +164,15 @@ pub fn schedule(tv: &ToolVersion, after: Duration) -> Result<()> {
     let _lock = crate::lock_file::get(state_path(), false)?;
     let mut state = load_state()?;
     let install_path = tv.install_path();
+    let installs_dir = crate::install_layout::resolver::is_primary_install(&install_path)
+        .then(|| tv.ba().installs_path().to_path_buf());
     state.entries.insert(
         entry_key(&install_path),
         PurgatoryEntry {
             install_path,
             display: tv.to_string(),
             remove_after: now_epoch_seconds()?.saturating_add(after.as_secs()),
+            installs_dir,
         },
     );
     save_state(&state)
@@ -385,6 +406,9 @@ pub async fn auto_prune() -> Result<()> {
     let mpr = MultiProgressReport::get();
     let mut install_state_changed = false;
     let mut entries_awaiting_reconciliation = vec![];
+    // They say which install roots lost a version, so a system version's shims are rebuilt
+    // as well as the user's.
+    let mut removed_paths = vec![];
     let mut entries_to_remove = vec![];
     for (key, entry) in due {
         let install_path = &entry.install_path;
@@ -397,7 +421,8 @@ pub async fn auto_prune() -> Result<()> {
             prunable_by_path
                 .get(install_path)
                 .map(|(_, tv)| tv.ba().installs_path().to_path_buf())
-        } else if let Some(installs_dir) = tool_installs_dir(install_path) {
+                .or_else(|| entry.tool_installs_dir())
+        } else if let Some(installs_dir) = entry.tool_installs_dir() {
             Some(installs_dir)
         } else {
             warn!(
@@ -428,7 +453,7 @@ pub async fn auto_prune() -> Result<()> {
         }
         let remove_missing_links = |dir: &Option<PathBuf>| match dir {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
-            None => Ok(()),
+            None => Ok(true),
         };
         if held.contains(install_path) {
             debug!("keeping deferred {display} because an environment still runs on it");
@@ -462,8 +487,13 @@ pub async fn auto_prune() -> Result<()> {
                     }
                     uninstalled.push(info);
                     install_state_changed = true;
+                    // Its shims are due now, also when links beside it have to wait.
+                    removed_paths.push(install_path.clone());
                     match remove_missing_links(&installs_dir) {
-                        Ok(()) => entries_awaiting_reconciliation.push((key, entry)),
+                        Ok(true) => entries_awaiting_reconciliation.push((key, entry)),
+                        Ok(false) => debug!(
+                            "keeping deferred {display} because a version beside it is being installed"
+                        ),
                         Err(err) => {
                             warn!(
                                 "failed to remove missing runtime symlinks for {display}: {err:#}"
@@ -487,9 +517,12 @@ pub async fn auto_prune() -> Result<()> {
             match remove_links_to_missing(install_path, installs_dir.as_deref()) {
                 Ok(true) => {
                     install_state_changed = true;
+                    removed_paths.push(install_path.clone());
                     entries_awaiting_reconciliation.push((key, entry));
                 }
-                Ok(false) => debug!("leaving deferred {display} because it is being installed"),
+                Ok(false) => debug!(
+                    "leaving deferred {display} because it or a version beside it is being installed"
+                ),
                 Err(err) => {
                     warn!("failed to remove missing runtime symlinks for {display}: {err:#}");
                 }
@@ -512,12 +545,6 @@ pub async fn auto_prune() -> Result<()> {
     mpr.finish_progress();
     hooks::run_uninstall_hooks(&config, Hooks::Postuninstall, &uninstalled, false).await;
     if install_state_changed {
-        // The removed paths say which install roots lost a version, so a system
-        // version's shims are rebuilt as well as the user's.
-        let removed_paths = entries_awaiting_reconciliation
-            .iter()
-            .map(|(_, entry)| entry.install_path.clone())
-            .collect::<Vec<_>>();
         match reconcile(&removed_paths).await {
             Ok(()) => {
                 entries_to_remove.extend(entries_awaiting_reconciliation);
@@ -580,7 +607,7 @@ async fn finish_removals(gone: Vec<(String, PurgatoryEntry)>) -> Result<()> {
     let mut finished = vec![];
     for (key, entry) in gone {
         let path = &entry.install_path;
-        let installs_dir = tool_installs_dir(path);
+        let installs_dir = entry.tool_installs_dir();
         let known =
             installs_dir.is_some() || crate::install_layout::resolver::is_primary_install(path);
         if !known {
@@ -646,8 +673,9 @@ fn installs_root_is_missing(install_path: &Path) -> bool {
         .is_some_and(|root| is_gone(root))
 }
 
-/// Removes the links to an installation that is gone. Returns false and changes nothing
-/// if it is there again or being installed.
+/// Removes the links to an installation that is gone. Returns false, to be tried again
+/// later, if it is there again or being installed, or if links beside it were kept because
+/// what they name is being installed: that install may fail and leave them behind.
 fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> Result<bool> {
     let Some(_lock) = crate::toolset::install_state::try_lock_install_path(install_path)? else {
         return Ok(false);
@@ -655,14 +683,17 @@ fn remove_links_to_missing(install_path: &Path, installs_dir: Option<&Path>) -> 
     if !is_gone(install_path) {
         return Ok(false);
     }
-    match installs_dir {
-        Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir)?,
-        // An identity-layout installation's tool directory is not known once its tool is
-        // no longer listed; its version links are found by the installation they name
-        // instead.
-        None => crate::install_layout::resolver::unlink_installation(install_path),
+    // Several tool directories can link an identity-layout installation, so its version
+    // links are found by the installation they name.
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        crate::install_layout::resolver::unlink_installation(install_path);
     }
-    Ok(true)
+    match installs_dir {
+        Some(dir) => {
+            crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(dir, &[install_path])
+        }
+        None => Ok(true),
+    }
 }
 
 /// Rebuilds the links and shims after `removed_paths` are gone.
@@ -726,6 +757,7 @@ mod tests {
                 install_path: PathBuf::from(path),
                 display: path.to_string(),
                 remove_after,
+                installs_dir: None,
             },
         )
     }
@@ -758,6 +790,53 @@ mod tests {
         assert!(clean_up());
         assert!(!link.is_symlink());
         assert!(installs_dir.join("2.0.0").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleaning_up_after_a_missing_version_keeps_links_to_one_being_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = format!("purgatory-sibling-test-{}", std::process::id());
+        let installs_dir = dir.path().join(&tool);
+        std::fs::create_dir(&installs_dir).unwrap();
+        let (gone, sibling) = (installs_dir.join("1.0"), installs_dir.join("2.0"));
+        std::os::unix::fs::symlink("./1.0.0", &gone).unwrap();
+        std::os::unix::fs::symlink("./2.0.0", &sibling).unwrap();
+
+        let ba = BackendArg::from(tool.as_str());
+        let installing = crate::toolset::install_state::lock_tool_version(&ba, "2.0.0").unwrap();
+        let clean_up =
+            || remove_links_to_missing(&installs_dir.join("1.0.0"), Some(&installs_dir)).unwrap();
+        assert!(!clean_up());
+        assert!(!gone.is_symlink());
+        assert!(sibling.is_symlink());
+
+        // That install failed. The cleanup is still due, so the next one collects its link.
+        drop(installing);
+        assert!(clean_up());
+        assert!(!sibling.is_symlink());
+    }
+
+    #[test]
+    fn knows_the_tool_directory_of_an_identity_layout_installation() {
+        let installs = crate::dirs::INSTALLS.to_path_buf();
+        // As an older mise wrote it.
+        let mut entry: PurgatoryEntry = serde_json::from_value(serde_json::json!({
+            "install_path": installs.join("0123456789abcdef"),
+            "display": "node@22.0.0",
+            "remove_after": 1,
+        }))
+        .unwrap();
+        assert_eq!(entry.installs_dir, None);
+
+        entry.installs_dir = Some(installs.join("node"));
+        assert_eq!(entry.tool_installs_dir(), Some(installs.join("node")));
+        // Only a tool directory is cleaned up.
+        entry.installs_dir = Some(installs.join("node/22.0.0"));
+        assert_eq!(entry.tool_installs_dir(), None);
+
+        let (_, legacy) = self::entry(installs.join("node/22.0.0").to_str().unwrap(), 1);
+        assert_eq!(legacy.tool_installs_dir(), Some(installs.join("node")));
     }
 
     #[test]

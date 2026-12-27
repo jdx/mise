@@ -12,7 +12,12 @@ description: "Install a tool and add it to configuration"
 
 Install a tool and add it to configuration
 
-Installs missing tool versions and records the requests in a config file.
+Run `mise use node@24` to select Node 24 for a project. mise installs a
+matching version if needed and records the request in a config file.
+Check `mise ls --current node` for the selected version and the file
+that supplied it. If the project already declares its tools, run
+`mise install` to install them without changing the requests.
+
 By default, mise selects the nearest directory with a supported config and
 writes to its lowest-precedence file, such as `mise.toml` rather than
 `mise.local.toml`. If no project config exists, it creates one in the current

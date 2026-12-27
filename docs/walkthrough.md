@@ -5,14 +5,14 @@ socialDescription: "Adopt mise in an existing repository and share the setup wit
 
 # Use mise in an existing project
 
-Bring mise into a project you already work on: declare its tools, keep personal
-settings out of the shared config, share the setup with your team, and run the
-project's commands through mise. If you have not installed mise yet, start with
-[Getting started](/getting-started.html).
+Start with a small change a teammate can verify in a clean clone. Pick one
+command the team already runs, such as `npm test`. Record the runtime version
+and test result before you change anything.
 
-The examples use `mise exec` and `mise run`, so shell activation is optional.
-With [activation](/getting-started.html#activate-mise), the selected tools also
-run directly at your prompt.
+Keep the existing setup working during the trial. [Install mise](/installing-mise.html)
+if needed. The examples use `mise exec` and `mise run` so you can leave shell
+startup files alone. If the team has already adopted mise,
+[follow the checkout guide](/learn/join.html).
 
 ## Declare the project's tools {#installing-dev-tools}
 
@@ -85,8 +85,10 @@ overrides, such as a different version for testing or a local
 `.gitignore`:
 
 ```sh
-mise use --env local node@26
 echo 'mise.local.toml' >> .gitignore
+echo 'mise.local.lock' >> .gitignore
+echo '.mise/locks/mise.local/' >> .gitignore
+mise use --env local node@26
 ```
 
 mise merges the config files in the current directory and every parent
@@ -107,13 +109,9 @@ Git. Keep secrets out of committed config, and use a
 
 ## Share the setup {#share-the-setup}
 
-Commit `mise.toml`. To record the exact versions and download checksums that the
-requests resolved to, create a lockfile and commit it too:
-
-```sh
-mise lock
-git add mise.toml mise.lock
-```
+If your team wants to record exact versions and download checksums,
+run `mise lock`. You'll commit the resulting `mise.lock` with the final
+config after adding tasks.
 
 See [Lockfile](/dev-tools/mise-lock.html) for updating and enforcing it. If the
 config uses a feature from a recent mise release, require that release with
@@ -187,6 +185,28 @@ _.path = "./node_modules/.bin"
 
 The path is relative to the directory that holds `mise.toml`, so it also works
 from subdirectories. See [Environment variables](/environments/) for more.
+
+## Prove the change in a second checkout
+
+Stage the finished `mise.toml`, the ignore rules and any task files you
+added. If the team uses a lockfile, run `mise lock` again to include task
+tools, then stage `mise.lock` and its
+[shared sidecars](/dev-tools/mise-lock-reference.html#sidecar-locations).
+
+Review `git diff --cached` and `git status --short`. Check that your last
+task edits are staged and that `mise.local.toml`, `mise.local.lock` and
+`.mise/locks/mise.local/` stay out of Git. Commit the setup separately
+from application changes.
+
+In a fresh clone of that commit, [review and install the project](/learn/join.html).
+Repeat the original dependency install and test steps. For an npm project with
+a committed `package-lock.json` and a test script, for example, run
+`mise exec -- npm ci` and `mise exec -- npm test`. Compare the result with
+your baseline. [Check PATH and the selected runtime](/diagnose.html) if they differ.
+
+Keep the original instructions until the trial works for the team and in CI.
+To back out, revert the setup commit and run the original commands again.
+A revert leaves installed tools and personal config on your machine.
 
 ## Keep tools current {#upgrading-dev-tools}
 

@@ -9,14 +9,15 @@ you install tools from [nixpkgs](https://search.nixos.org/packages) and work
 with local Nix flakes without installing Nix, creating `/nix`, running a daemon,
 or using root.
 
-This covers two workflows:
+Check [platform support](#requirements) and enable experimental features
+below before choosing a path.
 
-- Install command-line tools from nixpkgs with `nix:<attr>` in `[tools]`. mise
-  downloads prebuilt packages from `cache.nixos.org`, verifies their signatures
-  and NAR hashes, and relocates them into a private user store.
-- Use a local project's [Nix flake](#flakes): load its development shell when you
-  enter the project with [`[flake]`](#project-flake), layer it into one command
-  with `--flake`, or work with it directly through `mise nix`.
+- **I need one package.** [Install jq](#install-tools) from nixpkgs on
+  Linux x64 or Apple Silicon macOS. You don't need a flake.
+- **Our repository has a flake.** [Try its development shell](#try-flake)
+  for one command before making it part of the project environment.
+- **A binary refers to `/nix/store`.** See how [jdix relocates packages](#private-store)
+  and when a [system store](#system-store) is useful.
 
 To manage packages inside an existing Nix installation's user profile or export
 a NixOS module, use the [`nix` package manager](/bootstrap/packages/nix.html) of
@@ -222,6 +223,23 @@ Before running any flake command in a local directory:
    [paranoid mode](/paranoid.html#config) for `config`, trusting a directory is
    not enough: add a `mise.toml` to the project and trust that file instead.
    See [Nix flake trust](/security.html#flakes) for full trust rules.
+
+### Try the project's shell once {#try-flake}
+
+In a reviewed checkout with a committed `flake.lock` and Node in the default
+development shell, start at the directory containing `flake.nix`.
+
+```sh
+mise nix lock --check
+mise exec --flake -- node -p process.execPath
+```
+
+The first command checks the inputs without rewriting the lock. If it
+fails, [review the input changes](#flake-lock) before proceeding. The
+second prints the Node executable in the combined environment. The flake
+applies to this invocation only. For a named shell, use
+[`--flake=.#ci`](#flake-layer). To load it every time, configure
+[`[flake]`](#project-flake).
 
 ### Lock and update flake inputs {#flake-lock}
 

@@ -221,7 +221,7 @@ These [`mise run`](/cli/run.html) flags change how a run proceeds:
 | `-c`, `--continue-on-error`   | Keep running after a task fails. See [When a task fails](#when-a-task-fails).                                                                                                                                       |
 | `--skip-deps`                 | Run only the named tasks, without their dependencies.                                                                                                                                                               |
 | `--timeout <DURATION>`        | Stop the whole run after a duration such as `30s` or `5m`. Overrides the [`task.timeout`](/configuration/settings.html#task.timeout) setting.                                                                       |
-| `--shard <K/N>`               | Run slice K of N of each task's [`shard`](/tasks/task-configuration.html#shard) files. See [Split a task across CI jobs](#sharding). Experimental.                                                                  |
+| `--shard <K/N>`               | Run slice K of N of each task's [`shard`](/tasks/task-configuration.html#shard) files. See [Split a task across CI jobs](/tasks/ci.html#sharding). Experimental.                                                    |
 | `--retry <N>`                 | Run a failed task's commands again, up to N more times, in place of each task's own [`retry`](/tasks/task-configuration.html#retry). Experimental.                                                                  |
 | `--report-file <PATH>`        | Write a JSON report of every task's result when the run ends. See [Run report](#run-report).                                                                                                                        |
 | `-C`, `--cd <DIR>`            | Run as if mise started in another directory.                                                                                                                                                                        |
@@ -510,8 +510,9 @@ and [`raw`](/tasks/task-configuration.html#raw).
 
 ## Skip tasks that are up to date
 
-Give a task `sources` and `outputs`, and mise skips it while its outputs are up
-to date:
+**Why did my build finish without running?** Inspect `mise tasks info build`.
+If it has `sources` and `outputs`, compare the changed file with the source
+patterns. For example, this task watches Rust files and the manifest.
 
 ```mise-toml [mise.toml]
 [tasks.build]
@@ -525,146 +526,17 @@ While the outputs are newer than the sources and nothing has changed since the
 last successful run, mise prints `[build] sources up-to-date, skipping` instead
 of running the task.
 [What makes a task stale](/tasks/caching.html#what-makes-a-task-stale) lists the
-exact checks. Use `mise run --force build` to run it anyway.
+exact checks. If an input is missing, add it to `sources` and repeat
+`mise run build` after changing that input. If freshness doesn't explain the
+skip, look for a `skip_if` condition and check the [run report](#run-report).
+Use `mise run --force build` to bypass the freshness check once.
 [Task caching](/tasks/caching.html) also covers the artifact cache, which can
 restore deleted outputs.
 
-## Run the tasks a change affects {#affected-tasks}
+## Compare runs in CI and Git
 
-`mise run --affected` runs only the matching tasks whose `sources` include a
-file changed in Git:
-
-```mise-toml [mise.toml]
-[tasks."test:unit"]
-sources = ["src/**"]
-run = "cargo test"
-
-[tasks."test:docs"]
-sources = ["docs/**"]
-run = "vale docs"
-```
-
-```sh
-# After a commit that touches src/lib.rs, runs test:unit but not test:docs
-mise run --affected 'test:*'
-
-# Show why each task was or was not selected, without running anything
-mise run --affected --affected-explain --dry-run 'test:*'
-```
-
-A task is also affected when a changed file is the config file that defines it
-or the script its `file` names. A task without `sources` might read any file,
-so mise runs it whenever anything changed. When nothing changed, `--affected`
-runs nothing. Dependencies of a selected task still run, and the usual
-[up-to-date check](#skip-tasks-that-are-up-to-date) still applies to every task;
-add `--force` to run them regardless.
-
-mise counts the same changes as in a monorepo: the commits between
-`--affected-base` (default `HEAD~1`) and `--affected-head` (default `HEAD`),
-plus uncommitted and untracked files when the head is checked out. The
-`--affected-committed`, `--affected-uncommitted`, and `--affected-untracked`
-flags narrow that, and `--affected-json` prints the selected tasks with their
-reasons (`changed-source`, `task-config`, `task-file`, `no-sources`, or `argument-sources`
-for sources that use <span v-pre>`{{ usage.* }}`</span>) and the `dependencies`
-each one also runs. See
-[Run affected tasks](/tasks/workspace-graph.html#affected-tasks) for how mise
-picks the revisions in CI.
-
-Under a monorepo root (`monorepo_root = true`), `--affected` selects
-[projects](/tasks/workspace-graph.html#affected-tasks) instead, and runs the
-matching tasks in every affected project.
-
-### Symlinks and submodules in `sources` {#affected-symlinks-and-submodules}
-
-Symlinks in the task directory and in the leading directories of a task's
-`sources` are followed, as Git reports each file by its own path. A literal
-source that is a symlink matches its target too, but a glob that matches a link
-matches only the link's name; list the target, or the link literally, to catch
-edits to the target.
-
-A changed submodule counts as the files that changed in it, under its path, so
-`sources` match inside submodules like any other directory. mise can only look
-inside an initialized submodule: for one that is not checked out, Git reports
-just its path, so add that path itself (such as `sub`) to `sources` to catch
-the change. mise compares the commit the parent records for the submodule at
-the merge base with the one at the head, and adds the submodule's working tree
-only when it is checked out at that head; untracked files in such a submodule
-count even when its recorded commit did not change.
-
-Run from inside a submodule, `--affected` compares that submodule's own
-history. A separate checkout nested in the project, such as an ignored clone,
-counts its own changes.
-
-## Split a task across CI jobs {#sharding}
-
-<Badge type="warning" text="experimental" />
-
-A test suite too slow for one CI job can be spread over several. List the
-files to split in the task's [`shard`](/tasks/task-configuration.html#shard),
-and pass each job its slice with `--shard K/N`:
-
-```mise-toml [mise.toml]
-[settings]
-experimental = true
-
-[tasks.test]
-shard = ["tests/**/*_test.py"]
-run = "pytest $MISE_SHARD_FILES"
-```
-
-```yaml
-# .github/workflows/test.yml
-jobs:
-  test:
-    strategy:
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v3
-      - run: mise run --shard ${{ matrix.shard }}/4 test
-```
-
-```console
-$ mise run --shard 2/4 test
-[test] shard 2/4: 12 of 47 files
-[test] $ pytest $MISE_SHARD_FILES
-```
-
-The task receives its slice in `MISE_SHARD_FILES`, one path per line, relative
-to the task's directory, and the shard in `MISE_SHARD` (`2/4`). mise does not
-look inside the files or run the tests itself: the task decides what to do with
-its list. The shards together list every file exactly once. An unquoted
-`$MISE_SHARD_FILES` splits on spaces too; if a path can hold one, split the list
-on newlines instead:
-
-```sh
-printf '%s\n' "$MISE_SHARD_FILES" | tr '\n' '\0' | xargs -0 pytest
-```
-
-mise sorts the files by path and deals them out in turn, so the slices hold the
-same number of files, give or take one, and every job computes the same slices
-from the same checkout. They do not account for how long each file takes:
-mise records how long a task ran, not each file in it, and the timings of one
-job are not available to the others. A file added or removed moves other files
-between shards.
-
-- A shard with no files skips the task instead of running it with an empty
-  list, which many test runners would take as "run everything". When the
-  task's `shard` patterns match no files at all, the run fails instead, so a
-  mistyped pattern does not make every job pass.
-- Tasks that do not list `shard` files, such as the task's dependencies, run in
-  full in every shard. When no task of the run lists any, mise warns.
-- A shard run does not skip the task for
-  [up-to-date sources](#skip-tasks-that-are-up-to-date), does not use the
-  [artifact cache](/tasks/caching.html), and marks the task's sources as out of
-  date, so the next run without `--shard` runs every file even if the shard
-  wrote newer outputs: each shard runs different files.
-
-`--shard` composes with [`--affected`](#affected-tasks): `--affected` decides
-whether the task runs at all, and `--shard` picks its slice of the full list.
-`mise run --affected --shard 2/4 test` runs nothing when `test` is not affected,
-and the second of four slices of all its files when it is.
+- [Select tasks affected by a change or split a run across CI jobs](/tasks/ci.html).
+- [Test another revision](/tasks/revisions.html) to check whether a failure also occurs on the base branch.
 
 ## See how long tasks take
 
@@ -763,66 +635,6 @@ mise's own `--env` and `--quiet`:
 ```sh
 mise watch -E dev --watchexec-env LOG_LEVEL=debug build
 ```
-
-## Run tasks at another revision
-
-`--at REV` runs tasks as they are at another git commit, without touching your
-checkout. It answers questions like "does this test fail on `main` too?":
-
-```sh
-mise run --at main test
-mise run --at HEAD~1 bench > before.txt
-```
-
-mise checks REV out into a detached
-[`git worktree`](https://git-scm.com/docs/git-worktree) under its state
-directory, runs the tasks there with that revision's own config, tasks and
-tools, and removes the worktree afterwards, also when a task fails, the tasks
-time out (`--timeout`) or you press Ctrl-C. The run exits with the tasks'
-status. Uncommitted changes in your checkout play no part: REV is a commit.
-
-- The tasks run in the same directory, relative to the repository root, as
-  the one you ran mise from. The worktree directory has your checkout's name.
-- Submodules are initialized at REV, using your clones of them as a reference,
-  so only objects they lack are fetched. They are initialized only when the
-  directory you run from, or one above it in the repository, is trusted in
-  your checkout, or a config REV has there is, such as a `conf.d` folder,
-  since their URLs are REV's to choose. In paranoid mode they are not
-  initialized, not even for config trusted by `trusted_config_paths`. Git hooks do not run, neither your checkout's nor any
-  that REV keeps in the repository.
-- Ignored files are not there: a fresh worktree has no `target/`,
-  `node_modules/` or `.env`. Pass `--at-setup CMD` to prepare them. It runs in
-  the worktree's copy of the directory you ran mise from (not a task's `dir`)
-  before the tasks start, as a plain shell command outside
-  mise's environment, with `MISE_RUN_AT_SOURCE` set to your checkout and
-  `MISE_RUN_AT_REV` to the commit. The tasks get both variables too:
-
-  ```sh
-  mise run --at main --at-setup 'cp -R "$MISE_RUN_AT_SOURCE/node_modules" .' test
-  ```
-
-  With `--dry-run`, mise prints the setup command instead of running it.
-  `--timeout` limits only the tasks, not the setup command.
-
-- A `mise run --at` inside a `--at` run (where `MISE_RUN_AT_REV` is set) is
-  refused.
-
-- Config is looked up from the worktree and no further up, so a `mise.toml` in
-  a directory above your checkout or above the worktree (other than the global
-  config) does not apply. The worktree's directory can be read only by you.
-
-- [Daemons](/daemons.html) that the tasks require keep running after the run,
-  as they do after any `mise run`, but their project is gone with the worktree.
-  `mise daemons prune` stops them and removes their state.
-
-The config at REV is the config of the same project, at another commit, so it
-shares the [trust](/cli/trust.html) of the repository's main checkout, as any
-linked worktree does. If the main checkout is not trusted, `--at` refuses to
-run before anything starts. It never trusts the config at REV on its own: not
-by a prompt, not with `--yes`, and not the way `mise run` trusts the config of
-the directory you run it in. In [paranoid mode](/paranoid.html), which ties
-trust to a file's path and contents, a config at REV is never trusted, because
-the worktree is a new path on every run.
 
 ## Task environment {#task-environment}
 

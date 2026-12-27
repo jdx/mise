@@ -10,6 +10,10 @@ RubyInstaller2 builds.
 
 ## Quick start
 
+Already have Ruby in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current ruby`. Save `mise use`
+for adding or changing the request.
+
 Select Ruby for the current project and check its executable:
 
 ```sh
@@ -37,14 +41,17 @@ run = "bundle exec rake test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which ruby` from the project root.
 
 Compare `mise exec -- bundle exec ruby -v` with the Ruby constraint in the Gemfile. Use `mise exec -- bundle install` when the selected Ruby has no bundle yet.
 
 ## Choosing a version
 
-| Request            | Selects                  |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request            | Fresh lookup             |
 | ------------------ | ------------------------ |
 | `ruby@4.0`         | The newest 4.0.x release |
 | `ruby@4.0.7`       | That release             |
@@ -58,8 +65,8 @@ always install through ruby-build (or ruby-install). List every version with
 
 ## Version files
 
-mise can read `.ruby-version` and the Ruby version in a `Gemfile`. Enable them
-for Ruby:
+To read `.ruby-version` and the Ruby version in a `Gemfile`,
+enable version files for Ruby.
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools ruby

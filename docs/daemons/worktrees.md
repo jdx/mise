@@ -31,6 +31,9 @@ daemon looks like this in the primary checkout and in a linked worktree:
 | URL            | `https://api.shop.localhost`  | `https://api.shop-pr-42.shop.localhost` |
 | State and data | Its own directory             | Its own directory                       |
 
+[Run a web app and API together](/tasks/web-api.html#ports) to see how two
+servers in one project use separate port ranges.
+
 ## Namespaces
 
 A daemon's full ID is `<namespace>/<name>`. Unless the project sets a namespace
@@ -302,6 +305,8 @@ DB_PORT = "{{ env.STACK_DB_PORT }}"
 Named ports take part in the same collision checks as on a preset.
 
 ### Automatic ports
+
+For a project you can run in two checkouts, [give each worktree a port](/mise-cookbook/services.html#ports).
 
 Use `port = "auto"` to run the same daemon in the primary checkout and in
 linked worktrees without assigning ports by hand:

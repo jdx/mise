@@ -759,7 +759,7 @@ const UNLOCKED_SCRATCH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The folder this process stages its downloads in, created on first use. Creating it
 /// also deletes what dead processes left, so the sweep costs nothing for commands that
 /// download nothing.
-fn invocation_scratch() -> Result<PathBuf> {
+pub fn invocation_scratch() -> Result<PathBuf> {
     scratch_in(
         &mut INVOCATION_SCRATCH.lock().unwrap(),
         &invocation_downloads_root(),

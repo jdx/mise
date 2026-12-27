@@ -4820,9 +4820,10 @@ cmd exec help="Run a command with mise's tools and environment" {
     long_help #"""
 Run a command with mise's tools and environment
 
-Loads the tools and [env] from your config into one child process without
-changing the current shell. Use it in scripts and CI, or to run a tool that is
-not in the config.
+Run `mise exec -- node --version` in a project that declares Node to
+print its selected version. The command gets the project's tools and
+`[env]` values even if you haven't activated mise. Your shell keeps
+its current environment.
 
 TOOL@VERSION arguments add tools or override the configured version of that
 tool only: with `node = "24"` in mise.toml, `mise exec python@3.13 -- python -V`
@@ -5600,13 +5601,15 @@ cmd install help="Install the tools in your config, or specific tool versions" e
     long_help #"""
 Install the tools in your config, or specific tool versions
 
-With no arguments, installs every tool version your config requests that is not
-installed yet. With TOOL@VERSION arguments, installs those versions; a bare tool
-name installs the version your config requests for it.
+In a checkout you trust, run `mise install` to install missing tools from
+the loaded config. Check `mise ls --current` for the versions and their
+source files. Use `mise install --locked` when the project requires an
+exact match with its lockfile.
 
-Installing does not add a tool to your config, so a tool you have not configured
-is not on PATH. Use `mise use` to install a tool and add it to mise.toml, or
-`mise exec <TOOL>@<VERSION> -- <COMMAND>` to run it once.
+`mise install node` installs the configured Node version. An explicit
+request such as `mise install node@24` installs a matching release without
+adding it to your config. Use `mise use node@24` to select it for the
+project, or `mise exec node@24 -- node --version` to try it once.
 
 Versions install in parallel (see --jobs) under the mise data directory, by
 default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
@@ -5914,10 +5917,18 @@ cmd lock help="Create or refresh lockfile versions, checksums, and download URLs
     long_help #"""
 Create or refresh lockfile versions, checksums, and download URLs
 
-Operates on the current config root, including tools declared by tasks.
-Existing matching locked versions are preserved unless `--bump` re-resolves
-their requests. This command does not install tools; `--dry-run` previews
-changes.
+Run `mise lock --dry-run` to preview changes, then `mise lock` to write
+the project lockfile. Review the diff in `mise.lock`. This records
+versions for the current config root, including task tools, without
+installing them. Use `--bump` to resolve matching locked versions again.
+
+Run `mise install --locked` to install from lockfiles. Add
+`--include-task-tools` to prepare task tools and `--include-lazy` for
+tools marked lazy. Locked installs also check inherited tools by default.
+If a parent project supplies a tool from a separate config root, run
+`mise lock` in that root too. Use `mise lock --global` only for global
+and system configs. To choose which scopes must be locked, see
+https://mise.jdx.dev/dev-tools/lock-ci.html#locking-selected-scopes
 
 `mise lock TOOL@VERSION` locks that exact version. When the version falls
 outside the configured request, such as `tiny@3.0.1` with `tiny = "2"`, mise
@@ -7694,7 +7705,9 @@ cmd run disable_help_flag=#true restart_token=::: help="Run tasks and their depe
     long_help #"""
 Run tasks and their dependencies
 
-Run one task with `mise run TASK [ARGS...]`, or several with `:::` between them. Put mise flags before the task name; everything after it goes to the task. With no task, mise runs the `default` task if there is one, or opens a task picker in an interactive terminal.
+Run `mise run test` to run the project's `test` task and its prerequisites. Use `mise tasks deps test` to see its declared dependencies first. To run several tasks, separate them with `:::` as in `mise run lint ::: test`.
+
+Put mise flags before the task name. Everything after the name goes to the task. With no task, mise runs the `default` task if there is one, or opens a task picker in an interactive terminal.
 
 Tasks come from `[tasks]` in `mise.toml` and from task directories such as `mise-tasks/`. A task with `sources` and `outputs` is skipped while its outputs are up to date; `--force` runs it anyway. For example:
 
@@ -10375,10 +10388,13 @@ cmd upgrade help="Upgrade outdated tools" effect=write {
     long_help #"""
 Upgrade outdated tools
 
-By default, keeps the range in mise.toml: with `node = "20"`, it installs the
-newest 20.x release. Use `--bump` to upgrade to the newest release overall
-and update the version in mise.toml. Also updates mise.lock when lockfiles
-are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
+Run `mise upgrade --dry-run` to preview updates. With `node = "24"` in
+mise.toml, `mise upgrade node` installs the newest eligible 24.x release
+and keeps the request. Check the result with `mise ls --current node`.
+
+Use `--bump` to upgrade to the newest release overall and update the
+request in mise.toml. mise also updates mise.lock when lockfiles are
+enabled. See https://mise.jdx.dev/dev-tools/mise-lock.html
 
 A run that names no tools also moves the skills `[skills]` declares to what
 their `ref` or `version` names now, unless it is `--interactive` or
@@ -10594,7 +10610,12 @@ cmd use help="Install a tool and add it to configuration" effect=write {
     long_help #"""
 Install a tool and add it to configuration
 
-Installs missing tool versions and records the requests in a config file.
+Run `mise use node@24` to select Node 24 for a project. mise installs a
+matching version if needed and records the request in a config file.
+Check `mise ls --current node` for the selected version and the file
+that supplied it. If the project already declares its tools, run
+`mise install` to install them without changing the requests.
+
 By default, mise selects the nearest directory with a supported config and
 writes to its lowest-precedence file, such as `mise.toml` rather than
 `mise.local.toml`. If no project config exists, it creates one in the current
