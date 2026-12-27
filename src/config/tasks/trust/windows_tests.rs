@@ -35,6 +35,8 @@ fn project() -> Result<Option<(TempDir, PathBuf)>> {
 
 #[test]
 fn a_share_path_is_outside_the_project() {
+    // `SafeMode::on` clears the record that this reads.
+    let _settings = crate::test::SettingsGuard::lock();
     let tmp = TempDir::new().unwrap();
     let root = file::desymlink_path(tmp.path());
     // Even with the share itself as a bound, it is refused before it is resolved.

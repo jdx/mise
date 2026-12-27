@@ -7,6 +7,7 @@
 use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
+use crate::file::display_path;
 use crate::hook_env::HookEnvSession;
 use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
 use crate::test::{SafeMode, load_settings};
@@ -60,6 +61,16 @@ fn found(root: &Path) -> Vec<String> {
     paths
 }
 
+/// [`SafeMode::on`] cleared the record, so it comes from this test.
+fn assert_skip_recorded_in(root: &Path) {
+    let skipped = safe_mode_skipped_source().unwrap();
+    assert!(skipped.contains(&display_path(root)), "{skipped}");
+    assert!(
+        skipped.ends_with(", which leads to a network share"),
+        "{skipped}"
+    );
+}
+
 #[test]
 fn a_config_file_linked_to_a_share_is_skipped() {
     let Some(tmp) = project() else { return };
@@ -79,11 +90,7 @@ fn a_config_file_linked_to_a_share_is_skipped() {
         symlink_file(format!(r"{SHARE}\x"), root.join(name)).unwrap();
     }
     assert_eq!(found(root), [".mise/conf.d/real.toml", "mise.toml"]);
-    let skipped = safe_mode_skipped_source().unwrap();
-    assert!(
-        skipped.ends_with(", which leads to a network share"),
-        "{skipped}"
-    );
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -97,7 +104,7 @@ fn a_conf_d_linked_to_a_share_is_skipped() {
     symlink_dir(SHARE, root.join(".mise/conf.d/folder")).unwrap();
     symlink_dir(SHARE, root.join("mise")).unwrap();
     assert_eq!(found(root), [".mise/conf.d/real.toml", "mise.toml"]);
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -110,7 +117,7 @@ fn a_miserc_linked_to_a_share_is_skipped() {
     let files = find_miserc_files(Some(root));
     assert!(files.contains(&root.join(".miserc.local.toml")));
     assert!(!files.contains(&root.join(".miserc.toml")));
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]
@@ -125,7 +132,7 @@ fn a_version_file_linked_to_a_share_is_skipped() {
         config_paths_in_dir_with_filenames(root, &names),
         [root.join(".node-version")]
     );
-    assert!(safe_mode_skipped_source().is_some());
+    assert_skip_recorded_in(root);
 }
 
 #[test]

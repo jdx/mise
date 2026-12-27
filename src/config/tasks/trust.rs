@@ -331,6 +331,15 @@ pub fn safe_mode_skipped_source() -> Option<String> {
         .clone()
 }
 
+/// Forgets the recorded source, for a test that checks what is recorded next. The caller holds
+/// the settings lock.
+#[cfg(all(test, windows))]
+pub(crate) fn clear_safe_mode_skipped_source() {
+    *SAFE_MODE_SKIPPED_SOURCE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = None;
+}
+
 /// Records that safe mode skips `include`, a remote task include, when `bounds` says the
 /// config that declared it is limited (see [`safe_mode_task_include_bounds`]). Code that
 /// lists only local task files drops remote includes without fetching them, and must
