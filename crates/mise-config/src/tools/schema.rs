@@ -198,7 +198,7 @@ const BACKENDS: &[Backend] = &[
 
 /// Options every tool takes that mise also reads per platform, so each platform table
 /// accepts them whatever its backend.
-const SHARED_PLATFORM_KEYS: &[&str] = &["skills"];
+const SHARED_PLATFORM_KEYS: &[&str] = &["skills", "exclude_bins"];
 
 const PLATFORM_TABLES: &[PlatformTable] = &[
     PlatformTable {

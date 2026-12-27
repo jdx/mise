@@ -70,3 +70,48 @@ mise env >/dev/null
 assert_fail "test -f '$shim_dir/dummy'"
 # a lazy bin that is not excluded is still bootstrapped
 assert_succeed "test -f '$shim_dir/dummy-lazy'"
+
+# exclude_bins on a tool does the same for that tool's commands only
+rm -f mise.toml
+mkdir -p excluder other
+cat >excluder/mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", exclude_bins = ["dummy"] }
+TOML
+mise trust -q excluder/mise.toml
+mise -C excluder install
+mise -C excluder reshim
+assert_fail "test -f '$shim_dir/dummy'"
+assert_succeed "test -f '$shim_dir/dummy-exec-tiny'"
+assert_contains "mise -C excluder x -- dummy" "This is Dummy 1.0.0!"
+# a full rebuild agrees, wherever it runs
+mise reshim --force
+assert_fail "test -f '$shim_dir/dummy'"
+
+# the shims directory is shared: a project that does not exclude the command keeps its shim
+cat >other/mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+mise trust -q other/mise.toml
+mise -C other install
+mise -C other reshim
+assert_succeed "test -f '$shim_dir/dummy'"
+mise -C excluder reshim
+assert_succeed "test -f '$shim_dir/dummy'"
+
+# once every config excludes it, the shim goes
+cp excluder/mise.toml other/mise.toml
+mise -C excluder reshim
+assert_fail "test -f '$shim_dir/dummy'"
+
+# lazy bootstrap shims honor the option
+rm -r excluder other
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "2.0.0", lazy = true, lazy_bins = ["dummy", "dummy-lazy"], exclude_bins = ["dummy"] }
+TOML
+mise reshim
+mise env >/dev/null
+assert_fail "test -f '$shim_dir/dummy'"
+assert_succeed "test -f '$shim_dir/dummy-lazy'"

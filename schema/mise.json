@@ -5557,6 +5557,9 @@
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
+          },
+          "exclude_bins": {
+            "$ref": "#/$defs/tool_options/properties/exclude_bins"
           }
         }
       }
@@ -5950,6 +5953,9 @@
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
+          },
+          "exclude_bins": {
+            "$ref": "#/$defs/tool_options/properties/exclude_bins"
           },
           "url": {
             "description": "direct download url for this platform, tera templated; skips release asset selection",
@@ -6448,6 +6454,9 @@
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
+          },
+          "exclude_bins": {
+            "$ref": "#/$defs/tool_options/properties/exclude_bins"
           }
         }
       }
@@ -6608,6 +6617,20 @@
         "skills": {
           "description": "false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`",
           "$ref": "#/$defs/tool_bool"
+        },
+        "exclude_bins": {
+          "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -7092,6 +7115,9 @@
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
+          },
+          "exclude_bins": {
+            "$ref": "#/$defs/tool_options/properties/exclude_bins"
           }
         }
       }
@@ -7238,6 +7264,9 @@
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
+          },
+          "exclude_bins": {
+            "$ref": "#/$defs/tool_options/properties/exclude_bins"
           }
         }
       }

@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_overrides_accept_the_shared_skills_option() {
+    fn platform_overrides_accept_the_shared_options() {
         for (spec, backend) in [
             (
                 OptionSpec::with_platforms(&["tool_http_options"], &["tool_http_platforms"]),
@@ -392,7 +392,8 @@ mod tests {
         ] {
             let mut o = opts("platform_linux_x64_skills=false");
             let platform: toml::Table =
-                toml::from_str("[linux-x64]\nskills = false\nnonsense = 1").unwrap();
+                toml::from_str("[linux-x64]\nskills = false\nexclude_bins = [\"a\"]\nnonsense = 1")
+                    .unwrap();
             o.opts
                 .insert("platforms".into(), toml::Value::Table(platform));
             assert_eq!(
