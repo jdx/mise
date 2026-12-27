@@ -686,13 +686,18 @@ async fn fetch_files_inner(
                         // Only a skill whose files are signed can be checked.
                         let checked: Option<SkillCheck> =
                             listed.is_some().then_some(&check_mirrored as SkillCheck);
-                        let built = fetch_skill_dir(source, rel, &staging, pr, checked)
-                            .await
-                            .and_then(|()| check(&staging))
+                        let built = match fetch_skill_dir(source, rel, &staging, pr, checked).await
+                        {
+                            // Not checked again: a skill inside this one can
+                            // leave out a file that this one lists, and it is
+                            // gone by now.
+                            Ok(SkillFiles::Checked) => Ok(()),
                             // This replaces the skills inside it too.
-                            .and_then(|()| {
+                            Ok(SkillFiles::Unchecked) => check(&staging).and_then(|()| {
                                 check_inner_skills(&staging, rel, &listed_skills, false)
-                            });
+                            }),
+                            Err(err) => Err(err),
+                        };
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
@@ -1262,6 +1267,15 @@ impl NoSkillMd {
 /// from somewhere other than where the files came from.
 pub(crate) type SkillCheck<'a> = &'a (dyn Fn(&Path) -> Result<()> + Sync);
 
+/// What [`fetch_skill_dir`] did about the files it fetched.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SkillFiles {
+    /// They are from mise-versions, and the check accepted them.
+    Checked,
+    /// They are from GitHub, and are the caller's to check.
+    Unchecked,
+}
+
 /// Fetch the skill directory `rel` as [`fetch_repo_dir`] does, but with a
 /// `check` ask mise-versions for the whole skill first, which takes one request
 /// and none to raw.githubusercontent.com. Agents follow what a skill says, so
@@ -1274,12 +1288,12 @@ pub(crate) async fn fetch_skill_dir(
     dest: &Path,
     pr: &dyn SingleReport,
     check: Option<SkillCheck<'_>>,
-) -> Result<()> {
+) -> Result<SkillFiles> {
     if let Some(check) = check {
         pr.set_message(format!("fetch {}", shown_dir(source.repo, rel)));
         // Boxed: callers' futures are deep enough already.
         match Box::pin(fetch_mirrored_skill(source, rel, dest, check)).await {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Ok(SkillFiles::Checked),
             Ok(false) => {}
             Err(err) => {
                 debug!(
@@ -1294,7 +1308,8 @@ pub(crate) async fn fetch_skill_dir(
             }
         }
     }
-    fetch_repo_dir(source, rel, dest, pr).await
+    fetch_repo_dir(source, rel, dest, pr).await?;
+    Ok(SkillFiles::Unchecked)
 }
 
 /// Write the skill mise-versions has for `rel` into `dest` and `check` it.
@@ -3832,7 +3847,7 @@ mod tests {
             let pr = crate::ui::progress_report::QuietReport::new();
             fetch_skill_dir(RepoCommit::github("o/r", COMMIT), dir, &dest, &pr, check).await
         };
-        let from_github = |fetched: Result<()>| {
+        let from_github = |fetched: Result<SkillFiles>| {
             let err = fetched.unwrap_err();
             assert!(err.is::<NoSkillMd>(), "{err:#}");
             // nothing mise-versions sent is left
@@ -3843,7 +3858,8 @@ mod tests {
             assert_eq!(file::read_to_string(dir.join("SKILL.md"))?, "skill");
             Ok(())
         };
-        fetch("skills/s", Some(&wanted)).await.unwrap();
+        let fetched = fetch("skills/s", Some(&wanted)).await.unwrap();
+        assert_eq!(fetched, SkillFiles::Checked);
         let notes = dest.join("refs/deep/notes.md");
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
         let written = walkdir::WalkDir::new(root.path())
@@ -3880,6 +3896,82 @@ mod tests {
         for mock in asked {
             mock.assert_async().await;
         }
+    }
+
+    /// A skill around another lists a file that the inner one's list leaves out,
+    /// so checking the outer one again after that file is gone would fail.
+    #[tokio::test]
+    async fn a_skill_from_mise_versions_is_checked_once() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use base64::prelude::*;
+        use confique::Layer;
+        const COMMIT: &str = "0fcd81954543cce79e4777fda01ad3d32872efcf";
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(0);
+        settings.use_versions_host = Some(true);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://mise-versions.jdx.dev".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        let files = [
+            ("SKILL.md", "outer"),
+            ("inner/SKILL.md", "inner"),
+            ("inner/draft.md", "draft"),
+        ];
+        let bundle: Vec<_> = files
+            .iter()
+            .map(|(path, text)| {
+                serde_json::json!({"path": path, "content": BASE64_STANDARD.encode(text)})
+            })
+            .collect();
+        let mirror = server
+            .mock(
+                "GET",
+                format!("/api/github/repos/o/r/skill/{COMMIT}/skills/s").as_str(),
+            )
+            .with_body(serde_json::json!({ "files": bundle }).to_string())
+            .create_async()
+            .await;
+        let mut statement = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"skill","name":"inner","repo":"skills/s/inner"}
+        ]"#,
+        );
+        statement.predicate.source = Some(packslip::Source {
+            repo: "https://github.com/o/r".into(),
+            commit: Some(COMMIT.into()),
+            tag: None,
+        });
+        let mut payload = serde_json::to_value(&statement).unwrap();
+        let listed = files.map(|(path, text)| ResourceFile::new(path, text.as_bytes()));
+        payload["predicate"]["resources"][0]["files"] = serde_json::json!(listed);
+        payload["predicate"]["resources"][1]["files"] =
+            serde_json::json!([ResourceFile::new("SKILL.md", b"inner")]);
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/o/r"),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        tv.install_path = Some(root.path().to_path_buf());
+        fetch_files(
+            &tv,
+            &statement,
+            Some(&serde_json::to_vec(&payload).unwrap()),
+            None,
+            &crate::ui::progress_report::QuietReport::new(),
+        )
+        .await
+        .unwrap();
+        let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
+        assert!(skill.join("SKILL.md").is_file());
+        assert!(skill.join("inner/SKILL.md").is_file());
+        assert!(!skill.join("inner/draft.md").exists());
+        mirror.assert_async().await;
     }
 
     #[tokio::test]
