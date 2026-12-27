@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.15
+          version: 2026.12.20
           install_args: aube node
           github_token: ${{ github.token }}
       - run: mise run --skip-tools docs:examples
@@ -115,7 +115,7 @@ jobs:
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.15
+          version: 2026.12.20
           install_args: aube node
           github_token: ${{ github.token }}
       - run: aube install
@@ -302,7 +302,7 @@ jobs:
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.15
+          version: 2026.12.20
           install_args: aube node
           github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,

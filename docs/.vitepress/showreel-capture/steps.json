@@ -335,7 +335,7 @@
           "pty": "mise use hk@{{hk_old}}",
           "cwd": "~/work/api",
           "log": "hint",
-          "expect": "mise hint the active tools ship agent skills"
+          "expect": "mise hint agent skills are available"
         },
         {
           "note": "the packslip statement mise saved with each hk install, for the slip"
