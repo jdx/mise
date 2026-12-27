@@ -250,25 +250,30 @@ assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
 echo "=== hook-env notices a missing include that is created ==="
 ln -s later.toml tools/link.toml
 ln -s link.toml tools/chain.toml
-for case in "later 0" "later 1" "link 0" "link 1"; do
-  read -r name cache <<<"$case"
+# The include, how it appears and MISE_ENV_CACHE.
+while IFS='|' read -r name create cache; do
   include "\"tools/$name.toml\""
   rm -f tools/later.toml
+  ln -sfn later.toml tools/link.toml
   assert_succeed "bash -c '
     export MISE_SAFE=1 MISE_ENV_CACHE=$cache
     eval \"\$(mise activate bash 2>/dev/null)\"
     eval \"\$(mise hook-env -s bash 2>/dev/null)\"
     [[ -z \$(mise hook-env -s bash 2>/dev/null) ]] || exit 1 # settled
-    echo \"[tools]\" >tools/later.toml
-    [[ -n \$(mise hook-env -s bash 2>/dev/null) ]]'"
-done
-rm tools/later.toml
-include '"tools/chain.toml"'
-assert_succeed "bash -c '
-  export MISE_SAFE=1
-  eval \"\$(mise activate bash 2>/dev/null)\"
-  eval \"\$(mise hook-env -s bash 2>/dev/null)\"
-  [[ -z \$(mise hook-env -s bash 2>/dev/null) ]]'"
+    $create
+    output=\$(mise hook-env -s bash 2>/dev/null)
+    [[ -n \$output ]] || exit 1 # noticed
+    eval \"\$output\"
+    [[ -z \$(mise hook-env -s bash 2>/dev/null) ]]'"
+done <<'CASES'
+later|echo "[tools]" >tools/later.toml|0
+later|echo "[tools]" >tools/later.toml|1
+link|echo "[tools]" >tools/later.toml|0
+link|echo "[tools]" >tools/later.toml|1
+chain|echo "[tools]" >tools/later.toml|0
+link|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
+chain|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
+CASES
 
 echo "=== what an include declares is restricted like the project's own config ==="
 cat <<'EOF' >tools/shared.toml
