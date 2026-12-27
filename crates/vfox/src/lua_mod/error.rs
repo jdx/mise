@@ -4,6 +4,8 @@ use mlua::{Error, Lua, Result, Value, ffi};
 
 const DELIBERATE_ERROR: &str = "mise_deliberate_error";
 const DELIBERATE_ERROR_KEY: &CStr = c"mise_deliberate_error";
+const NATIVE_XPCALL: &str = "mise_native_xpcall";
+const NATIVE_XPCALL_KEY: &CStr = c"mise_native_xpcall";
 const TRACEBACK: &str = "\nstack traceback:";
 
 /// Replaces the global `error` with one that remembers the last value raised
@@ -14,13 +16,20 @@ const TRACEBACK: &str = "\nstack traceback:";
 /// position either. It has to be a C function: a Lua wrapper would lose the
 /// position in `return error(message)`, whose tail call drops the caller's frame.
 ///
-/// Also wraps every function that can catch an error, so that a caught one is
+/// Also replaces every function that can catch an error, so that a caught one is
 /// forgotten and a later failure with the same text keeps its trace. Call this
 /// after [`super::pcall`], which replaces the global `pcall`.
 pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
     // SAFETY: `raise` follows the calling convention of a Lua C function.
     let error = unsafe { lua.create_c_function(raise)? };
     lua.globals().set("error", error)?;
+    // `pcall` and `coroutine.resume` run the function on its own stack, so a Lua
+    // wrapper does not change the levels it sees. `xpcall` uses the caller's.
+    let native: Value = lua.globals().get("xpcall")?;
+    lua.set_named_registry_value(NATIVE_XPCALL, native)?;
+    // SAFETY: `xpcall` follows the calling convention of a Lua C function.
+    let xpcall = unsafe { lua.create_c_function(xpcall)? };
+    lua.globals().set("xpcall", xpcall)?;
     let forget = lua.create_function(|lua, ()| lua.unset_named_registry_value(DELIBERATE_ERROR))?;
     lua.load(
         r#"
@@ -35,7 +44,6 @@ pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
             end
         end
         pcall = forgetting(pcall)
-        xpcall = forgetting(xpcall)
         coroutine.resume = forgetting(coroutine.resume)
         "#,
     )
@@ -61,6 +69,29 @@ unsafe extern "C-unwind" fn raise(state: *mut ffi::lua_State) -> c_int {
             ffi::lua_concat(state, 2);
         }
         ffi::lua_error(state)
+    }
+}
+
+/// The native `xpcall`, which also forgets the error it caught. It runs the native
+/// function in its own frame, because another one would shift the position that
+/// `error(message, level)` reports.
+unsafe extern "C-unwind" fn xpcall(state: *mut ffi::lua_State) -> c_int {
+    // SAFETY: Lua calls this with a valid state and at least `LUA_MINSTACK` free
+    // slots. The native function finds its own arguments on the stack, needs no
+    // upvalues, and leaves its results on top, the first of them a boolean.
+    unsafe {
+        ffi::lua_getfield(state, ffi::LUA_REGISTRYINDEX, NATIVE_XPCALL_KEY.as_ptr());
+        let native = ffi::lua_tocfunction(state, -1);
+        ffi::lua_settop(state, -2);
+        let Some(native) = native else {
+            return ffi::luaL_error(state, c"xpcall is not available".as_ptr());
+        };
+        let results = native(state);
+        if ffi::lua_toboolean(state, -results) == 0 {
+            ffi::lua_pushnil(state);
+            ffi::lua_setfield(state, ffi::LUA_REGISTRYINDEX, DELIBERATE_ERROR_KEY.as_ptr());
+        }
+        results
     }
 }
 
@@ -195,6 +226,33 @@ mod tests {
             assert!(full.contains(text), "{code}: {full}");
             assert!(full.contains("stack traceback:"), "{code}: {full}");
         }
+    }
+
+    #[test]
+    fn xpcall_behaves_like_the_native_one() {
+        let code = r#"
+            local function fail() error("boom", 3) end
+            local function invoke()
+                local ok, err = xpcall(fail, function(e) return e end)
+                return tostring(ok) .. " " .. err
+            end
+            local function tail() return xpcall(fail, function(e) return e end) end
+            local _, tail_err = tail()
+            local a, b, c = xpcall(function() return 1, nil, 3 end, tostring)
+            local d, e = pcall(xpcall)
+            return table.concat({
+                invoke(), tail_err, tostring(a), b, tostring(c), tostring(d), tostring(e),
+            }, "|")
+        "#;
+        let run = |lua: &Lua| -> String { lua.load(code).set_name("=hook").eval().unwrap() };
+        let native = run(&Lua::new());
+        assert!(
+            native.starts_with("false hook:4: boom|hook:7: boom|true|1|"),
+            "{native}"
+        );
+        let lua = Lua::new();
+        mod_error(&lua).unwrap();
+        assert_eq!(run(&lua), native);
     }
 
     #[test]
