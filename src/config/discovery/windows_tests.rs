@@ -244,6 +244,10 @@ fn a_graph_folder_linked_to_a_share_is_not_looked_at() {
     symlink_dir(SHARE, base.join("locks")).unwrap();
     assert!(graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
     fs::remove_dir(base.join("locks")).unwrap();
-    fs::create_dir(base.join("locks")).unwrap();
+    // a link that stays in the project, first without and then with one to a share behind it
+    fs::create_dir(base.join("real")).unwrap();
+    symlink_dir("real", base.join("locks")).unwrap();
     assert!(!graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
+    symlink_dir(SHARE, base.join("real/a")).unwrap();
+    assert!(graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
 }

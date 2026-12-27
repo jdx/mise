@@ -1,5 +1,6 @@
 //! Lazy native dependency graphs and per-lockfile sidecar storage.
 use super::{AubeLock, UvLock, hash_canonical_toml};
+use crate::config::config_file::config_root::is_link;
 use crate::config::skip_config_on_share;
 use eyre::{Result, bail, eyre};
 use itertools::Itertools;
@@ -124,11 +125,12 @@ impl<T: NativeGraph> GraphRef<T> {
     }
 
     /// Whether safe mode keeps mise from looking at `file` of this graph because it leads to a
-    /// network share. The lockfile was read from its folder, so only a link below that counts.
+    /// network share. The lockfile was read from its folder, so that can only be so when there is
+    /// a link below it. One that stays on the drive can have another behind it.
     pub(crate) fn skip_on_share(&self, file: &Path) -> bool {
         match self {
             Self::Sidecar { base, .. } => {
-                symlink_below(base, file).is_some_and(skip_config_on_share)
+                first_below(base, file, is_link).is_some() && skip_config_on_share(file)
             }
             Self::Inline { .. } => skip_config_on_share(file),
         }
@@ -279,13 +281,22 @@ impl<'de, T: NativeGraph> Deserialize<'de> for GraphRef<T> {
 /// any. Everything below a lockfile's directory comes with the working tree,
 /// so a link there can lead anywhere on the machine.
 pub fn symlink_below<'a>(base: &Path, path: &'a Path) -> Option<&'a Path> {
+    first_below(base, path, Path::is_symlink)
+}
+
+/// The first path on the way down from `base` (exclusive) to `path` that `matches`.
+fn first_below<'a>(
+    base: &Path,
+    path: &'a Path,
+    matches: impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
     // From the top, so that nothing is looked at through a link.
     path.ancestors()
         .take_while(|p| *p != base && p.starts_with(base))
         .collect_vec()
         .into_iter()
         .rev()
-        .find(|p| p.is_symlink())
+        .find(|p| matches(p))
 }
 
 pub(crate) fn absolute(path: &Path) -> PathBuf {
