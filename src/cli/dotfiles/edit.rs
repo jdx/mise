@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, bail};
 
 use super::add::DotfilesAdd;
-use crate::config::{Config, Settings};
+use crate::config::Config;
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
@@ -91,6 +91,11 @@ impl DotfilesEdit {
             return Ok(());
         }
 
+        // The global yes answers the question, but with no terminal to ask on only the flag of
+        // this command turns editing an unmanaged file into adding it.
+        if !self.yes && !console::user_attended_stderr() {
+            bail!("{} is not managed by [dotfiles]", self.target);
+        }
         if prompt::should_ask(self.yes) {
             let ok = prompt::confirm_or_fail(
                 format!("dotfiles: add {}?", self.target),
@@ -100,8 +105,6 @@ impl DotfilesEdit {
                 info!("dotfiles: skipped");
                 return Ok(());
             }
-        } else if !self.yes && !Settings::get().yes {
-            bail!("{} is not managed by [dotfiles]", self.target);
         }
 
         DotfilesAdd {
