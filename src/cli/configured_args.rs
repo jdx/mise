@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use eyre::{Result, bail};
 use itertools::Itertools;
 
-use crate::args::{BackendArg, ToolArg};
+use crate::args::{BackendArg, ToolArg, strip_opts};
 use crate::toolset::install_state;
 
 /// Whether two names can mean the same tool: one backend, or two backends of one
@@ -18,6 +18,26 @@ pub(super) fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool 
     let left = left.all_fulls();
     let right = right.all_fulls();
     left.iter().any(|identity| right.contains(identity))
+}
+
+/// Whether `named` means the backend `configured` installs from.
+///
+/// Options written into a backend, such as an alias of
+/// `github:owner/repo[rename_exe=tool]`, are ignored: someone naming the backend need
+/// not repeat them. The name of an alias is not an identity either: one called `fzf`
+/// can install something else. The name of an installed plugin is, since nothing else
+/// ties `vfox:tiny` to the registry entry it came from.
+fn names_backend_of(named: &BackendArg, configured: &BackendArg) -> bool {
+    let identities = |ba: &BackendArg| -> HashSet<String> {
+        let full = ba.full();
+        BackendArg::new(full.clone(), Some(full))
+            .all_fulls()
+            .iter()
+            .map(|full| strip_opts(full))
+            .chain(ba.is_provided_by_plugin().then(|| ba.short.clone()))
+            .collect()
+    };
+    !identities(named).is_disjoint(&identities(configured))
 }
 
 /// Tools named on the command line, under the names the config gives them.
@@ -122,7 +142,7 @@ fn matching_names(configured: &[&BackendArg], wanted: &BackendArg) -> Vec<String
     }
     configured
         .iter()
-        .filter(|ba| backend_args_match(ba, wanted))
+        .filter(|ba| names_backend_of(wanted, ba))
         .map(|ba| ba.short.clone())
         .collect()
 }
@@ -205,6 +225,33 @@ mod tests {
         assert_eq!(names(&resolve(&configured, "dust").unwrap()), configured);
         let err = resolve(&configured, "dust@1.2.7").unwrap_err().to_string();
         assert!(err.contains("aqua:bootandy/dust, cargo:du-dust"), "{err}");
+    }
+
+    #[test]
+    fn options_in_the_configured_backend_are_ignored() {
+        let configured =
+            BackendArg::new("kz".into(), Some("aqua:junegunn/fzf[rename_exe=kz]".into()));
+        for arg in ["aqua:junegunn/fzf", "fzf"] {
+            let found = ConfiguredArgs::new([&configured], &[arg.parse().unwrap()], false).unwrap();
+            assert_eq!(names(&found), ["kz"]);
+        }
+    }
+
+    #[test]
+    fn an_alias_named_like_another_tool_is_not_that_tool() {
+        let configured = BackendArg::new("fzf".into(), Some("aqua:jqlang/jq".into()));
+        let resolve =
+            |arg: &str| ConfiguredArgs::new([&configured], &[arg.parse().unwrap()], false).unwrap();
+        assert!(!resolve("aqua:junegunn/fzf").all_matched());
+        assert_eq!(names(&resolve("jq")), ["fzf"]);
+    }
+
+    #[test]
+    fn registry_name_and_backend_match() {
+        let short = BackendArg::from("tflint");
+        let full = BackendArg::from("aqua:terraform-linters/tflint");
+        assert!(backend_args_match(&short, &full));
+        assert!(names_backend_of(&full, &short));
     }
 
     #[test]

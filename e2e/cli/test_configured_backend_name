@@ -13,6 +13,7 @@ dir=$(mise where "$full")
 assert "mise where tiny" "$dir"
 assert "mise where tiny@1.0.0" "$dir"
 assert "mise where tiny 1.0.0" "$dir"
+assert "MISE_OFFLINE=1 mise where tiny@latest" "$dir"
 assert_contains "mise outdated tiny" "$full"
 assert_contains "mise upgrade tiny -n" "Would install $full@1.1.0"
 assert_not_contains "mise upgrade -x tiny -n 2>&1" "Would install"
@@ -31,6 +32,49 @@ mise install tiny@1.0.0
 assert "mise where $full" "$(mise where tiny)"
 assert_contains "mise outdated $full" "tiny"
 assert_contains "mise upgrade $full -n" "Would install tiny@1.1.0"
+
+# An alias whose backend carries options is found by the backend alone.
+mise uninstall tiny --all
+cat >mise.toml <<'TOML'
+[tool_alias]
+kz = "github:jdx/tiny[rename_exe=my-tiny]"
+
+[tools]
+kz = "latest"
+TOML
+mise install kz@1.0.0
+assert "mise where github:jdx/tiny@1.0.0" "$(mise where kz@1.0.0)"
+assert_contains "mise outdated github:jdx/tiny" "kz"
+assert_contains "mise upgrade github:jdx/tiny -n" "Would install kz@"
+assert_not_contains "mise upgrade -x github:jdx/tiny -n 2>&1" "Would install"
+
+# An installation under the name given wins over the configured one, so MCP's
+# install_tool reports the one it made.
+cat >mise.toml <<'TOML'
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+TOML
+mise install "$full@1.0.0" tiny@latest
+assert "mise where tiny" "$MISE_DATA_DIR/installs/tiny/$(mise latest tiny)"
+mise uninstall tiny --all
+
+# Two names of one backend each keep their own requirement when pinned.
+cat >mise.toml <<'TOML'
+[tool_alias]
+one = "vfox:jdx/vfox-tiny"
+two = "vfox:jdx/vfox-tiny"
+
+[tools]
+one = "1"
+two = "1"
+TOML
+mise install one@1.0.0 two@1.0.0
+mise upgrade "$full" --bump --pin
+assert_contains "cat mise.toml" 'one = "3.1.0"'
+assert_contains "cat mise.toml" 'two = "3.1.0"'
+mise upgrade two@2.1.0 --bump
+assert_contains "cat mise.toml" 'one = "3.1.0"'
+assert_contains "cat mise.toml" 'two = "2.1.0"'
 
 # A tool that nothing configures is not reported as up to date.
 for cmd in outdated upgrade; do

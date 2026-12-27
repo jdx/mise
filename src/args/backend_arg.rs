@@ -278,7 +278,7 @@ pub(crate) fn split_bracketed_opts_with_suffix(s: &str) -> Option<(&str, &str, &
 }
 
 /// Strip trailing `[...]` opts from a string, e.g. `"foo[a=1]"` → `"foo"`.
-pub(crate) fn strip_opts(s: &str) -> String {
+pub fn strip_opts(s: &str) -> String {
     split_bracketed_opts(s)
         .map(|(name, _)| name.to_string())
         .unwrap_or_else(|| s.to_string())
@@ -1488,6 +1488,12 @@ impl BackendArg {
             return rt.is_supported_os_on(os);
         }
         true
+    }
+
+    /// Whether an installed plugin of this name provides the tool. Its backend is then
+    /// written as the plugin (`vfox:tiny`), not as the registry entry's.
+    pub fn is_provided_by_plugin(&self) -> bool {
+        self.tool_alias().is_none() && self.uses_plugin()
     }
 
     pub(crate) fn uses_plugin(&self) -> bool {
