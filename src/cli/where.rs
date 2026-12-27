@@ -8,7 +8,8 @@ use crate::args::{BackendArg, ToolArg};
 use crate::config::Config;
 use crate::errors::Error;
 use crate::toolset::{
-    ResolveOptions, ToolVersion, Toolset, ToolsetBuilder, apply_config_options_to_runtime_arg,
+    ResolveOptions, ToolRequest, ToolVersion, Toolset, ToolsetBuilder,
+    apply_config_options_to_runtime_arg,
 };
 
 /// Show the install directory of a tool version
@@ -115,20 +116,17 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
         Ok(Some(configured)) if configured.ba == tool.ba => Ok(None),
         other => other,
     };
-    if !matches!(other, Ok(None))
-        && let Some(dir) = local_install_dir(config, &tool).await?
-    {
-        miseprintln!("{}", dir.to_string_lossy());
-        return Ok(());
+    // A version relative to the releases, such as `sub-1:latest`, means nothing by what
+    // is installed: a link an earlier install left for it may name an old release.
+    let relative = matches!(tool.tvr, Some(ToolRequest::Sub { .. }));
+    if !relative && !matches!(other, Ok(None)) {
+        for tool in std::iter::once(&tool).chain(other.iter().flatten()) {
+            if let Some(dir) = local_install_dir(config, tool).await? {
+                miseprintln!("{}", dir.to_string_lossy());
+                return Ok(());
+            }
+        }
     }
-    let other = other?;
-    if let Some(other) = &other
-        && let Some(dir) = local_install_dir(config, other).await?
-    {
-        miseprintln!("{}", dir.to_string_lossy());
-        return Ok(());
-    }
-    // Some versions, such as `sub-1:latest`, only mean something next to the releases.
     let named = resolve_named(config, &tool, &Default::default()).await;
     if let Ok(tv) = &named
         && let Some(dir) = named_install_dir(config, tv)?
@@ -136,7 +134,8 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
         miseprintln!("{}", dir.to_string_lossy());
         return Ok(());
     }
-    if let Some(other) = &other
+    // Several configured names are only a problem once the name given has none.
+    if let Some(other) = &other?
         && let Ok(tv) = resolve_named(config, other, &Default::default()).await
         && let Some(dir) = named_install_dir(config, &tv)?
     {

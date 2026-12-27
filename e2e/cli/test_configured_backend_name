@@ -88,6 +88,12 @@ mise upgrade two@2.1.0 --bump
 assert_contains "cat mise.toml" 'one = "3.1.0"'
 assert_contains "cat mise.toml" 'two = "2.1.0"'
 
+# Which of the two is meant only matters when the name given has no installation.
+mise uninstall "$full" --all
+assert_fail_contains "mise where $full@1.0.0" "matches several configured tools: one, two"
+mise install "$full@sub-1:latest"
+assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
+
 # A tool that nothing configures is not reported as up to date.
 for cmd in outdated upgrade; do
   assert_contains "mise $cmd dummy 2>&1" "dummy is not configured here"
