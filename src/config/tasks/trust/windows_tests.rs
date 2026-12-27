@@ -8,14 +8,18 @@ use crate::config::tasks::include_glob::{
     expand_bounded_task_include, task_glob_reaches_network_share,
 };
 use crate::config::tasks::includes::{collect_task_files_within, may_follow_to_compare};
+use crate::test::SettingsGuard;
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use tempfile::TempDir;
 
 const SHARE: &str = r"\\mise-test.invalid\share";
 
-/// A project with links to the share, or `None` when this account may not create symlinks.
-fn project() -> Result<Option<(TempDir, PathBuf)>> {
+/// A project with links to the share, or `None` when this account may not create symlinks. The
+/// first part is to be kept: the folder, and the lock of the tests that read what was skipped,
+/// since looking at the project records that.
+fn project() -> Result<Option<((TempDir, SettingsGuard), PathBuf)>> {
+    let settings = SettingsGuard::lock();
     let tmp = TempDir::new()?;
     let root = file::desymlink_path(tmp.path());
     fs::create_dir_all(root.join("tasks/sub/deep"))?;
@@ -30,13 +34,13 @@ fn project() -> Result<Option<(TempDir, PathBuf)>> {
     symlink_dir(SHARE, root.join("tasks/dir"))?;
     symlink_dir(root.join("shared"), root.join("tasks/inside"))?;
     symlink_dir(root.join("tasks"), root.join("shared/back"))?;
-    Ok(Some((tmp, root)))
+    Ok(Some(((tmp, settings), root)))
 }
 
 #[test]
 fn a_share_path_is_outside_the_project() {
     // `SafeMode::on` clears the record that this reads.
-    let _settings = crate::test::SettingsGuard::lock();
+    let _settings = SettingsGuard::lock();
     let tmp = TempDir::new().unwrap();
     let root = file::desymlink_path(tmp.path());
     // Even with the share itself as a bound, it is refused before it is resolved.
@@ -125,6 +129,8 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     assert!(task_glob_reaches_network_share(&root, "tasks/sub/.*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/.foo*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/*"));
+    // `glob` refuses this one, so nothing is gone through for it.
+    assert!(!task_glob_reaches_network_share(&root, "tasks/**["));
     // A link counts only where `glob` follows it: these end at the link, or do not match it.
     assert!(!task_glob_reaches_network_share(&root, "tasks/*"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/s*/x"));

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::ConfigMap;
-use super::discovery::{load_config_glob, project_glob_in_dir};
+use super::discovery::{UnlistedDir, glob_off_shares_with_errors, load_config_glob};
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
 use super::global_config::is_global_config;
 use super::monorepo::find_monorepo_config;
@@ -95,7 +95,7 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
         for entry in entries {
             match entry {
                 Ok(dir) => readable(&dir)?,
-                Err(err) => readable(err.path())?,
+                Err(err) => readable(&err.dir)?,
             }
         }
     }
@@ -104,17 +104,18 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
 
 /// What the `config_roots` glob `pattern` matches in `root`. With `avoid_shares`, as for project
 /// config in safe mode, without what leads to a network share, such as a linked `.git`, which is
-/// not looked at.
-fn glob_config_roots(
+/// not looked at. A folder that cannot be listed is an error among the matches.
+pub(super) fn glob_config_roots(
     root: &Path,
     pattern: &str,
     avoid_shares: bool,
-) -> Result<Vec<glob::GlobResult>> {
+) -> Result<Vec<Result<PathBuf, UnlistedDir>>> {
     if avoid_shares {
-        let paths = project_glob_in_dir(root, pattern)?;
-        return Ok(paths.into_iter().map(Ok).collect());
+        return glob_off_shares_with_errors(root, pattern);
     }
-    Ok(glob::glob(&root.join(pattern).to_string_lossy())?.collect())
+    Ok(glob::glob(&root.join(pattern).to_string_lossy())?
+        .map(|entry| entry.map_err(UnlistedDir::from))
+        .collect())
 }
 
 /// Where `path` leads, following each link in turn for as long as they can be
@@ -483,7 +484,7 @@ fn expand_config_roots_inner_for(
                                 }
                                 if canonical.is_dir()
                                     && filenames.is_none_or(|filenames| {
-                                        has_mise_config_with_filenames(&canonical, filenames)
+                                        has_mise_config_with_filenames(&path, filenames)
                                     })
                                 {
                                     subdirs.push(if canonicalize_results {
@@ -525,7 +526,7 @@ fn expand_config_roots_inner_for(
             }
             if canonical.is_dir() {
                 if filenames
-                    .is_none_or(|filenames| has_mise_config_with_filenames(&canonical, filenames))
+                    .is_none_or(|filenames| has_mise_config_with_filenames(&path, filenames))
                 {
                     subdirs.push(if canonicalize_results {
                         canonical
@@ -559,7 +560,9 @@ fn expand_config_roots_inner_for(
     Ok(subdirs)
 }
 
-fn has_mise_config_with_filenames(dir: &Path, filenames: &[String]) -> bool {
+/// Whether `dir` has a config file named like one of `filenames`, or tasks. In safe mode, what
+/// leads to a network share does not count and is not looked at.
+pub(super) fn has_mise_config_with_filenames(dir: &Path, filenames: &[String]) -> bool {
     has_config_file_with_filenames(dir, filenames)
         || [".mise/tasks", "mise-tasks"].iter().any(|tasks| {
             let tasks = dir.join(tasks);
@@ -572,8 +575,8 @@ pub(super) fn has_config_file_with_filenames(dir: &Path, filenames: &[String]) -
         if is_glob_pattern(f) {
             !load_config_glob(dir, f).is_empty()
         } else {
-            let path = dir.join(f);
-            !skip_config_on_share(&path) && path.is_file()
+            let file = dir.join(f);
+            !skip_config_on_share(&file) && file.is_file()
         }
     })
 }
@@ -640,10 +643,10 @@ pub(super) fn discover_monorepo_subdirs(
     );
     const DEFAULT_IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist", "build"];
     let has_task_includes = |dir: &Path| {
-        default_task_includes()
-            .into_iter()
-            .map(|include| dir.join(include))
-            .any(|include| !skip_config_on_share(&include) && include.exists())
+        default_task_includes().into_iter().any(|include| {
+            let include = dir.join(include);
+            !skip_config_on_share(&include) && include.exists()
+        })
     };
 
     let mut subdirs = Vec::new();

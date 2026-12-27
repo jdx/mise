@@ -602,6 +602,19 @@ fn a_sparse_checkout_is_told_from_the_config_files() {
         assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
     }
 
+    // The user's config can turn it on, which matters once there is a list, unless the
+    // repository turns it off, as `git sparse-checkout disable` does and leaves the list.
+    std::fs::create_dir(git.join("info")).unwrap();
+    std::fs::write(git.join("info/sparse-checkout"), "/*\n").unwrap();
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", true),
+        ("[core]\n\tsparseCheckout = false\n", false),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+    std::fs::remove_file(git.join("info/sparse-checkout")).unwrap();
+
     // `git sparse-checkout` writes the setting to a file of the worktree.
     std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
     let private = git.join("worktrees/wt");

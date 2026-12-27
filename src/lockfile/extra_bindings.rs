@@ -7,7 +7,7 @@ use super::{
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
 use crate::backend::pipx::SelectedPython;
-use crate::config::Config;
+use crate::config::{Config, skip_config_on_share};
 use crate::file::display_path;
 use crate::task::{TaskToolValue, TaskToolValueExt};
 use crate::tera::contains_template_syntax;
@@ -80,6 +80,7 @@ pub(super) fn for_install(
     let stubs = stub_requests(lockfile_path, lockfile);
     let mut bindings = task_tool_bindings(config, configs, lockfile);
     retain_request_bindings(&mut bindings, &stubs, lockfile);
+    retain_unread_stub_bindings(&mut bindings, lockfile_path, lockfile);
     for request in versions
         .values()
         .flatten()
@@ -128,7 +129,7 @@ fn stub_requests(lockfile_path: &Path, lockfile: &Lockfile) -> Vec<ToolRequest> 
         .filter_map(|reference| {
             let path = tool_stub_path(lockfile_path, reference);
             // A stub that moved to another lockfile selects nothing here.
-            if crate::config::skip_config_on_share(&path)
+            if skip_config_on_share(&path)
                 || !path.is_file()
                 || !lockfile_path_for_tool_stub(&path)
                     .is_some_and(|(stub_lockfile, _)| same_file_path(&stub_lockfile, lockfile_path))
@@ -243,6 +244,30 @@ fn retain_task_python(
         && let Ok(Some(python)) = crate::backend::pipx::selected_python_dependency(&request)
     {
         retain_request_bindings(bindings, &[python], lockfile);
+    }
+}
+
+/// Keep every existing request binding when safe mode does not look at one of the tool stubs: what
+/// it requests is then unknown, so each can be its.
+pub(super) fn retain_unread_stub_bindings(
+    bindings: &mut HashMap<String, HashSet<ExtraBinding>>,
+    lockfile_path: &Path,
+    lockfile: &Lockfile,
+) {
+    if !lockfile
+        .tool_stubs()
+        .iter()
+        .any(|reference| skip_config_on_share(&tool_stub_path(lockfile_path, reference)))
+    {
+        return;
+    }
+    for (short, rows) in &lockfile.tools {
+        let kept = bindings.entry(state_short(short).into_owned()).or_default();
+        for row in rows {
+            for selector in &row.specifiers {
+                kept.insert((selector.clone(), row.options.clone()));
+            }
+        }
     }
 }
 

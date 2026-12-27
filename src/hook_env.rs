@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
 use crate::config::{
-    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share,
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share, is_global_config,
     skip_config_on_share,
 };
 use crate::env::PATH_KEY;
@@ -484,6 +484,13 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     // check the files to see if they've been altered
     let mut modified = false;
     for fp in &watch_files {
+        // Gone, as far as safe mode is concerned, and looking at it would contact the server.
+        if PREV_SESSION.moved_to_share(fp) {
+            trace!("file moved to a network share: {:?}", fp);
+            modified = true;
+            watch_files::add_modified_file(fp.clone());
+            continue;
+        }
         if let Ok(mtime) = fp.metadata().and_then(|m| m.modified()) {
             if mtime_to_millis(mtime) > PREV_SESSION.latest_update {
                 trace!("file modified: {:?}", fp);
@@ -886,7 +893,13 @@ pub async fn build_session(
         })
         .collect();
     let resolved_watch_files = get_watch_files(watch_files)?;
-    for cf in &resolved_watch_files {
+    let project_files = project_config_files(config);
+    // A checkout can turn one of these into a link while mise runs.
+    let moved_to_share = |path: &PathBuf| project_files.contains(path) && config_is_on_share(path);
+    for cf in resolved_watch_files
+        .iter()
+        .filter(|path| !moved_to_share(path))
+    {
         if let Ok(Ok(modified)) = cf.metadata().map(|m| m.modified()) {
             max_modtime = std::cmp::max(modified, max_modtime);
         }
@@ -919,7 +932,7 @@ pub async fn build_session(
     // refreshes. It is checked on every prompt like any loaded config, so
     // latest_update has to cover it or one refresh would make every later
     // prompt run in full.
-    for path in &included_paths {
+    for path in included_paths.iter().filter(|path| !moved_to_share(path)) {
         if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
             max_modtime = std::cmp::max(modified, max_modtime);
         }
@@ -945,13 +958,13 @@ pub async fn build_session(
         write_last_full_check(now);
     }
 
-    let on_share = loaded_configs
-        .iter()
-        .chain(&config.tera_files)
-        .chain(&resolved_watch_files)
-        .filter(|path| config_is_on_share(path))
-        .cloned()
-        .collect();
+    let on_share = files_on_share(
+        loaded_configs
+            .iter()
+            .chain(&config.tera_files)
+            .chain(&resolved_watch_files),
+        &project_files,
+    );
 
     Ok(HookEnvSession {
         v: ENV_STATE_VERSION,
@@ -983,6 +996,29 @@ pub async fn build_session(
         latest_update: mtime_to_millis(max_modtime),
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
+}
+
+/// The config files of projects, and what they include.
+fn project_config_files(config: &Config) -> HashSet<PathBuf> {
+    config
+        .config_files
+        .iter()
+        .filter(|(path, _)| !is_global_config(path))
+        .flat_map(|(path, cf)| std::iter::once(path.clone()).chain(cf.included_paths()))
+        .collect()
+}
+
+/// Which of `files` a session records as being on a share. Safe mode loads none of
+/// `project_files` from one, so such a file moved there after it was loaded. Left out here, it
+/// counts as changed at the next prompt instead of being looked at.
+pub(crate) fn files_on_share<'a>(
+    files: impl Iterator<Item = &'a PathBuf>,
+    project_files: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    files
+        .filter(|path| !project_files.contains(*path) && config_is_on_share(path))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn get_watch_files(

@@ -280,3 +280,41 @@ fn glob_off_shares_matches_like_glob_in_dir() -> Result<()> {
     }
     Ok(())
 }
+
+/// Safe mode on Windows goes without `glob::glob`, and a folder that cannot be listed is an error
+/// there too.
+#[test]
+fn config_roots_report_a_folder_that_cannot_be_listed() -> Result<()> {
+    use crate::config::config_roots::glob_config_roots;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    let locked = root.join("apps/locked");
+    fs::create_dir_all(locked.join("web"))?;
+    fs::create_dir_all(root.join("apps/open/web"))?;
+    fs::write(root.join("apps/file"), "")?;
+    let found = |pattern: &str, avoid_shares: bool| -> Result<_> {
+        let (found, unlisted): (Vec<_>, Vec<_>) = glob_config_roots(root, pattern, avoid_shares)?
+            .into_iter()
+            .partition_result();
+        Ok((found, unlisted.into_iter().map(|err| err.dir).collect_vec()))
+    };
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    // root can list any folder
+    let unreadable = fs::read_dir(&locked).is_err();
+    let patterns = ["apps/*/*", "*/*/w*", "absent/*/*"];
+    let results = patterns.map(|pattern| (found(pattern, true), found(pattern, false)));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    if !unreadable {
+        return Ok(());
+    }
+    for (pattern, (avoiding, plain)) in patterns.iter().zip(results) {
+        let avoiding = avoiding?;
+        assert_eq!(avoiding, plain?, "{pattern}");
+        if !pattern.starts_with("absent") {
+            assert_eq!(avoiding.0, [root.join("apps/open/web")], "{pattern}");
+            assert_eq!(avoiding.1, std::slice::from_ref(&locked), "{pattern}");
+        }
+    }
+    Ok(())
+}

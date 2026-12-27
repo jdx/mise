@@ -706,7 +706,8 @@ These are skipped without an error, so resolution commands keep working:
   folder of them such as `.mise` or `.mise/conf.d`, when it is a link that leads
   to a network share. mise warns about each link and does not contact the server,
   unless the current directory is on that share. `mise lock` and `mise prune`
-  then remove nothing as unused, and writing such a lockfile is an error. This
+  then remove nothing as unused, and writing such a lockfile is an error.
+  `mise lock --check` does not check what only a skipped file requests. This
   needs `MISE_SAFE=1`: with only `safe = true` in global config, mise looks for
   project config before it has read that setting.
 - On Windows, a `.git` that is a link to a network share, or a `.git` file that
@@ -715,7 +716,8 @@ These are skipped without an error, so resolution commands keep working:
   checkout to ask, since the repository's own config can name a network share. It
   reads that config itself, and when it turns on a sparse checkout or includes
   another file, `mise lock` removes nothing from `mise.lock` as unused where that
-  matters. On other systems mise runs Git there for monorepo lockfiles and tool
+  matters. The same goes for a repository with an `info/sparse-checkout` file
+  whose config does not say, as your own Git config may turn it on. On other systems mise runs Git there for monorepo lockfiles and tool
   stubs, and settings inside a `.git` directory apply. `git clone` never copies
   those settings, but an unpacked archive can bring its own `.git`, so do not run
   mise in one.

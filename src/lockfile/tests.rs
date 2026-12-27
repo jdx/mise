@@ -8327,3 +8327,61 @@ fn untrusted_lockfile_explains_only_the_graph_it_ignored() {
         .is_none()
     );
 }
+
+/// Safe mode does not look at the stub, so the shared lockfile takes over what the project's own
+/// one says about it, and an install keeps every binding, as the stub may request it.
+#[cfg(windows)]
+#[test]
+fn a_tool_stub_on_a_share_keeps_its_reference_and_bindings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("apps/a");
+    fs::create_dir_all(&project).unwrap();
+    // no such server: contacting it would take seconds
+    let share = r"\\mise-test.invalid\share";
+    if std::os::windows::fs::symlink_dir(share, project.join("far")).is_err() {
+        return; // this account may not create symlinks
+    }
+    let _safe = crate::test::SafeMode::on();
+    let legacy_path = project.join("mise.lock");
+    fs::write(&legacy_path, "tool-stubs = ['bin/gone', 'far/x']\n").unwrap();
+    let path = root.join("mise.lock");
+    for primary_exists in [true, false] {
+        let mut lockfile = Arc::new(Lockfile::default());
+        merge_legacy_lockfile_if_present(
+            &mut lockfile,
+            &path,
+            &legacy_path,
+            primary_exists,
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(lockfile.tool_stubs().iter().collect_vec(), ["apps/a/far/x"]);
+    }
+
+    let mut lockfile = Lockfile::read(&legacy_path).unwrap();
+    lockfile.tools.insert(
+        "node".to_string(),
+        vec![LockfileTool {
+            version: "20.1.0".to_string(),
+            backend: Some("core:node".to_string()),
+            specifiers: ["20".to_string()].into(),
+            options: BTreeMap::new(),
+            platforms: BTreeMap::new(),
+            aube: None,
+            uv: None,
+            provenance: None,
+            unsupported_platforms: Default::default(),
+        }],
+    );
+    let mut bindings = HashMap::new();
+    extra_bindings::retain_unread_stub_bindings(&mut bindings, &legacy_path, &lockfile);
+    assert_eq!(
+        bindings["node"],
+        HashSet::from([("20".to_string(), BTreeMap::new())])
+    );
+    lockfile.tool_stubs.remove("far/x");
+    bindings.clear();
+    extra_bindings::retain_unread_stub_bindings(&mut bindings, &legacy_path, &lockfile);
+    assert!(bindings.is_empty());
+}

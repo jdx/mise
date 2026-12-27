@@ -17,7 +17,9 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::conda::CondaBackend;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, Backend};
-use crate::config::{Config, ConfigMap, Settings, SettingsExt, skip_config_on_share};
+use crate::config::{
+    Config, ConfigMap, Settings, SettingsExt, config_is_on_share, skip_config_on_share,
+};
 use crate::env;
 use crate::file;
 use crate::file::display_path;
@@ -5137,7 +5139,7 @@ pub fn tool_stub_not_checked_out(lockfile_path: &Path) -> Option<PathBuf> {
 fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {
     let dir = lockfile_path.parent().unwrap_or(Path::new("."));
     let dir = fs::canonicalize(dir)?;
-    let stub = fs::canonicalize(stub)?;
+    let stub = resolve_off_share(stub)?;
     // A shared monorepo lockfile may sit beside the root config (`.config/`)
     // while a stub lives in a sibling project, so climb out with `..`.
     let common = dir
@@ -5156,6 +5158,20 @@ fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {
         .components()
         .map(|c| c.as_os_str().to_string_lossy());
     Ok(ups.map(std::borrow::Cow::Borrowed).chain(down).join("/"))
+}
+
+/// `path` resolved, but from the first link to a network share on as written when safe mode must
+/// not contact the server.
+fn resolve_off_share(path: &Path) -> Result<PathBuf> {
+    if !config_is_on_share(path) {
+        return Ok(fs::canonicalize(path)?);
+    }
+    let path = std::path::absolute(path)?;
+    let dir = path
+        .ancestors()
+        .find(|dir| !config_is_on_share(dir))
+        .ok_or_else(|| eyre!("{} is on a network share", display_path(&path)))?;
+    Ok(fs::canonicalize(dir)?.join(path.strip_prefix(dir)?))
 }
 
 pub fn tool_stub_path(lockfile_path: &Path, reference: &str) -> PathBuf {
@@ -5802,13 +5818,14 @@ fn legacy_lockfile_path_for_config(config_path: &Path, monorepo_root: &Path) -> 
         .flatten()
 }
 
-/// The stubs a lockfile references that still exist, as paths.
+/// The stubs a lockfile references that still exist, or that safe mode does not look at because
+/// they lead to a network share, as paths.
 fn live_tool_stub_paths(lockfile: &Lockfile, lockfile_path: &Path) -> Vec<PathBuf> {
     lockfile
         .tool_stubs()
         .iter()
         .map(|reference| tool_stub_path(lockfile_path, reference))
-        .filter(|stub| !skip_config_on_share(stub) && stub.is_file())
+        .filter(|stub| skip_config_on_share(stub) || stub.is_file())
         .collect()
 }
 

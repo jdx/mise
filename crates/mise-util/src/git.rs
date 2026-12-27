@@ -1097,17 +1097,24 @@ fn looks_like_abbreviated_sha(s: &str) -> bool {
     (7..40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-static OFF_LIMITS: OnceLock<fn(&Path) -> bool> = OnceLock::new();
+static OFF_LIMITS: OnceLock<OffLimits> = OnceLock::new();
+
+struct OffLimits {
+    /// Whether any path is off limits at all.
+    active: fn() -> bool,
+    includes: fn(&Path) -> bool,
+}
 
 /// Register which paths must not be looked at. A `.git`, and the files in it that name other
 /// directories, can lead anywhere, and on Windows only asking whether a path on a network share
-/// exists signs in to the server, which mise's safe mode rules out.
-pub fn set_off_limits(f: fn(&Path) -> bool) {
-    let _ = OFF_LIMITS.set(f);
+/// exists signs in to the server, which mise's safe mode rules out. `active` tells whether that
+/// holds at all, and `includes` whether it does for a path.
+pub fn set_off_limits(active: fn() -> bool, includes: fn(&Path) -> bool) {
+    let _ = OFF_LIMITS.set(OffLimits { active, includes });
 }
 
 fn off_limits(path: &Path) -> bool {
-    OFF_LIMITS.get().is_some_and(|f| f(path))
+    OFF_LIMITS.get().is_some_and(|off| (off.includes)(path))
 }
 
 /// Whether `dotgit` is a directory. One that must not be looked at counts as one: the checkout
@@ -1123,24 +1130,51 @@ pub fn has_dot_git(dir: &Path) -> bool {
 }
 
 /// Whether git would look at a path that must not be looked at (see [`set_off_limits`]) when
-/// run in `dir`: the `.git` it finds, the git directory a `.git` file names, or the one that
-/// `commondir` names there.
+/// run in `dir`: a `.git` there or above, the git directory a `.git` file names, or the one that
+/// `commondir` names there. Also `true` when one of those files is there and mise cannot tell
+/// what it names, since git may still follow it: it reads files that [`read_pointer_file`] finds
+/// too long.
 pub fn repository_is_off_limits(dir: &Path) -> bool {
-    let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
+    if !OFF_LIMITS.get().is_some_and(|off| (off.active)()) {
         return false;
-    };
-    let dotgit = root.join(".git");
-    if off_limits(&dotgit) {
+    }
+    // Git goes on to the folders above a `.git` that is no repository.
+    dir.ancestors().any(|dir| {
+        let dotgit = dir.join(".git");
+        if off_limits(&dotgit) {
+            return true;
+        }
+        if dotgit.is_dir() {
+            return common_dir_is_off_limits(&dotgit);
+        }
+        if !is_there(&dotgit) {
+            return false;
+        }
+        gitdir_pointer(&dotgit)
+            .is_none_or(|gitdir| off_limits(&gitdir) || common_dir_is_off_limits(&gitdir))
+    })
+}
+
+/// [`repository_is_off_limits`] for the directory that `commondir` names in `gitdir`, which may
+/// be looked at.
+fn common_dir_is_off_limits(gitdir: &Path) -> bool {
+    let commondir = gitdir.join("commondir");
+    if off_limits(&commondir) {
         return true;
     }
-    let Some(gitdir) = gitdir_of(dotgit) else {
-        return false;
-    };
-    let commondir = gitdir.join("commondir");
-    off_limits(&gitdir)
-        || off_limits(&commondir)
-        || read_pointer_file(&commondir)
-            .is_some_and(|common| off_limits(&gitdir.join(common.trim())))
+    match read_pointer_file(&commondir) {
+        Some(common) => off_limits(&gitdir.join(common.trim())),
+        None => is_there(&commondir),
+    }
+}
+
+/// Whether something is at `path`, also a link that leads nowhere or what cannot be looked at.
+fn is_there(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind(), NotFound | NotADirectory),
+    }
 }
 
 /// The git directory that `dotgit` is, or names. The caller has to check both before looking at
@@ -1154,9 +1188,11 @@ fn gitdir_of(dotgit: PathBuf) -> Option<PathBuf> {
 }
 
 /// Whether the repository of `dir` may be a sparse checkout, from its own config files and
-/// without running git: they turn it on, include another file that could, or cannot be read. Git
-/// looks at any path these files name, so this answers for a repository nobody has reviewed. The
-/// caller has to rule out [`repository_is_off_limits`].
+/// without running git: they turn it on, include another file that could, or cannot be read. The
+/// user's own config can turn it on too, so without a setting there, this goes by whether there is
+/// a list of what to check out, without which git leaves nothing out. Git looks at any path the
+/// repository's config names, so this answers for one nobody has reviewed. The caller has to rule
+/// out [`repository_is_off_limits`].
 pub fn may_be_sparse_checkout(dir: &Path) -> bool {
     let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
         return false;
@@ -1166,43 +1202,54 @@ pub fn may_be_sparse_checkout(dir: &Path) -> bool {
     };
     let common = read_pointer_file(&gitdir.join("commondir"))
         .map_or_else(|| gitdir.clone(), |common| gitdir.join(common.trim()));
-    [common.join("config"), gitdir.join("config.worktree")]
-        .iter()
-        .any(|config| config_may_be_sparse(config))
+    let settings = [common.join("config"), gitdir.join("config.worktree")]
+        .map(|config| config_may_be_sparse(&config));
+    if settings == [None, None] {
+        let list = gitdir.join("info/sparse-checkout");
+        return off_limits(&list) || is_there(&list);
+    }
+    settings.contains(&Some(true))
 }
 
-/// [`may_be_sparse_checkout`] for one config file. One that is not there turns nothing on.
-fn config_may_be_sparse(path: &Path) -> bool {
+/// [`may_be_sparse_checkout`] for one config file. `None` when it says nothing about it.
+fn config_may_be_sparse(path: &Path) -> Option<bool> {
     use std::io::Read;
     /// Far longer than any repository's config.
     const CONFIG_LIMIT: u64 = 1024 * 1024;
     if off_limits(path) {
-        return true;
+        return Some(true);
     }
-    if !path.exists() {
-        return false;
+    if !is_there(path) {
+        return None;
     }
     let mut contents = String::new();
     let Ok(file) = crate::file::open_regular_file(path) else {
-        return true;
+        return Some(true);
     };
     match file.take(CONFIG_LIMIT + 1).read_to_string(&mut contents) {
         Ok(length) if length as u64 <= CONFIG_LIMIT => {}
-        _ => return true,
+        _ => return Some(true),
     }
     let Ok(config) = gix::config::File::try_from(contents.as_str()) else {
-        return true;
+        return Some(true);
     };
-    config.sections().any(|section| {
+    let mut setting = None;
+    for section in config.sections() {
         let name = section.header().name().to_string();
-        name.eq_ignore_ascii_case("include")
-            || name.eq_ignore_ascii_case("includeIf")
-            || name.eq_ignore_ascii_case("core")
-                && section.contains_value_name("sparseCheckout")
-                && section
-                    .value("sparseCheckout")
-                    .is_none_or(|value| !is_git_false(&value.to_string()))
-    })
+        if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeIf") {
+            return Some(true);
+        }
+        if name.eq_ignore_ascii_case("core") && section.contains_value_name("sparseCheckout") {
+            let on = section
+                .value("sparseCheckout")
+                .is_none_or(|value| !is_git_false(&value.to_string()));
+            if on {
+                return Some(true);
+            }
+            setting = Some(false);
+        }
+    }
+    setting
 }
 
 /// Whether git reads the config value as false.
