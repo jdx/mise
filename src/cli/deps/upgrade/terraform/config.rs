@@ -1,0 +1,383 @@
+//! What a project's `*.tf` files and lock files say about versions, with where
+//! they say it, so that an edit replaces those characters and no others.
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use eyre::{Result, bail, eyre};
+use hcl_edit::Span;
+use hcl_edit::expr::{Expression, ObjectKey};
+use hcl_edit::structure::Body;
+use semver::Version;
+
+use super::constraint;
+
+pub(super) const REGISTRIES: [&str; 2] = ["registry.terraform.io", "registry.opentofu.org"];
+
+/// The text of a string, and where it is between its quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Literal {
+    pub text: String,
+    pub span: Range<usize>,
+}
+
+impl Literal {
+    /// None for anything but a plain string: one with an escape or a template
+    /// is not a version to edit.
+    fn new(source: &str, value: &Expression) -> Option<Self> {
+        let text = value.as_str()?;
+        let span = value.span()?;
+        let span = span.start + 1..span.end.checked_sub(1)?;
+        (source.get(span.clone())? == text).then(|| Self {
+            text: text.to_owned(),
+            span,
+        })
+    }
+}
+
+/// The address of a provider or a module in a registry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Address {
+    /// None for the registry the project's own tool uses.
+    pub host: Option<String>,
+    /// `namespace/type`, or `namespace/name/provider` for a module.
+    pub path: String,
+}
+
+impl Address {
+    /// `source` as an address with `parts` parts after the host, or None when
+    /// it is something else, such as a directory or a Git repository.
+    fn parse(source: &str, parts: usize) -> Option<Self> {
+        let source = source.to_ascii_lowercase();
+        let mut names: Vec<&str> = source.split('/').collect();
+        let host = (names.len() == parts + 1).then(|| names.remove(0));
+        let word = |name: &&str| {
+            let inside = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+            !name.is_empty() && name.bytes().all(inside)
+        };
+        if names.len() != parts || !names.iter().all(word) {
+            return None;
+        }
+        if let Some(host) = host {
+            let inside = |b: u8| b.is_ascii_alphanumeric() || b"-.:".contains(&b);
+            if !host.contains('.') || !host.bytes().all(inside) {
+                return None;
+            }
+        }
+        Some(Self {
+            host: host.map(str::to_owned),
+            path: names.join("/"),
+        })
+    }
+
+    pub(super) fn provider(source: &str) -> Option<Self> {
+        match source.split('/').count() {
+            1 => Self::parse(&format!("hashicorp/{source}"), 2),
+            _ => Self::parse(source, 2),
+        }
+        // Built into the tool, so it has no versions.
+        .filter(|address| address.host.as_deref() != Some("terraform.io"))
+    }
+
+    fn module(source: &str) -> Option<Self> {
+        // `//` starts a directory inside the module.
+        let source = source.split_once("//").map_or(source, |(source, _)| source);
+        Self::parse(source, 3)
+            // Terraform reads these as Git repositories.
+            .filter(|a| !matches!(a.host.as_deref(), Some("github.com" | "bitbucket.org")))
+    }
+
+    /// What `--package` and a group call it. The same package has the same
+    /// name in both of the public registries.
+    pub(super) fn name(&self) -> String {
+        match self.host.as_deref() {
+            Some(host) if !REGISTRIES.contains(&host) => format!("{host}/{}", self.path),
+            _ => self.path.clone(),
+        }
+    }
+}
+
+/// A version constraint in a `*.tf` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Constraint {
+    pub address: Address,
+    pub literal: Literal,
+}
+
+/// What one `*.tf` file says.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Config {
+    pub providers: Vec<Constraint>,
+    pub modules: Vec<Constraint>,
+    /// The directories of the local modules it calls, as it writes them.
+    pub calls: Vec<String>,
+}
+
+fn parse(text: &str) -> Result<Body> {
+    // The parser counts from after a byte order mark.
+    if text.starts_with('\u{feff}') {
+        bail!("it starts with a byte order mark");
+    }
+    text.parse::<Body>()
+        .map_err(|err| eyre!("{}", err.to_string().trim_end()))
+}
+
+fn key(key: &ObjectKey) -> Option<&str> {
+    match key {
+        ObjectKey::Ident(ident) => Some(ident.as_str()),
+        ObjectKey::Expression(value) => value.as_str(),
+    }
+}
+
+impl Config {
+    pub(super) fn read(text: &str) -> Result<Self> {
+        let body = parse(text)?;
+        let mut config = Self::default();
+        let settings = body.get_blocks("terraform");
+        for block in settings.flat_map(|block| block.body.get_blocks("required_providers")) {
+            for provider in block.body.attributes() {
+                let mut source = provider.key.as_str().to_owned();
+                // `aws = "~> 5.0"` is the older way to write it.
+                let mut version = Literal::new(text, &provider.value);
+                for (name, value) in provider.value.as_object().into_iter().flatten() {
+                    let literal = Literal::new(text, value.expr());
+                    match (key(name), literal) {
+                        (Some("source"), Some(literal)) => source = literal.text,
+                        (Some("version"), literal) => version = literal,
+                        _ => {}
+                    }
+                }
+                if let (Some(address), Some(literal)) = (Address::provider(&source), version) {
+                    config.providers.push(Constraint { address, literal });
+                }
+            }
+        }
+        for block in body.get_blocks("module") {
+            let string = |name| {
+                let attribute = block.body.get_attribute(name)?;
+                Literal::new(text, &attribute.value)
+            };
+            let Some(source) = string("source") else {
+                continue;
+            };
+            if source.text.starts_with("./") || source.text.starts_with("../") {
+                config.calls.push(source.text);
+            } else if let (Some(address), Some(literal)) =
+                (Address::module(&source.text), string("version"))
+            {
+                config.modules.push(Constraint { address, literal });
+            }
+        }
+        Ok(config)
+    }
+}
+
+/// `path` below `dir`, or None where it leads out of the project.
+pub(super) fn below(dir: &Path, path: &str) -> Option<PathBuf> {
+    let mut dir = dir.to_owned();
+    for part in Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !dir.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => dir.push(name),
+            _ => return None,
+        }
+    }
+    Some(dir)
+}
+
+/// A provider in `.terraform.lock.hcl`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Locked {
+    pub address: Address,
+    pub host: String,
+    pub version: Version,
+    version_span: Range<usize>,
+    pub constraints: Option<Literal>,
+    pub hashes: Vec<String>,
+    hashes_span: Option<Range<usize>>,
+}
+
+impl Locked {
+    pub(super) fn read_all(text: &str) -> Result<Vec<Self>> {
+        let body = parse(text)?;
+        let blocks = body.get_blocks("provider");
+        blocks
+            .map(|block| {
+                let label = block.labels.first().map(|label| label.as_str());
+                let label = label.unwrap_or_default();
+                let read = || {
+                    let address = Address::provider(label)?;
+                    let host = address.host.clone()?;
+                    let string = |name| {
+                        let attribute = block.body.get_attribute(name)?;
+                        Literal::new(text, &attribute.value)
+                    };
+                    let version = string("version")?;
+                    let hashes = block.body.get_attribute("hashes");
+                    let list = match hashes {
+                        Some(hashes) => {
+                            let values = hashes.value.as_array()?.iter();
+                            let values = values.map(|hash| hash.as_str().map(str::to_owned));
+                            values.collect::<Option<Vec<_>>>()?
+                        }
+                        None => vec![],
+                    };
+                    Some(Self {
+                        address,
+                        host,
+                        version: constraint::version(&version.text)?.0,
+                        version_span: version.span,
+                        constraints: string("constraints"),
+                        hashes: list,
+                        hashes_span: hashes.and_then(|hashes| hashes.value.span()),
+                    })
+                };
+                read().ok_or_else(|| eyre!("cannot read its entry for {label:?}"))
+            })
+            .collect()
+    }
+
+    /// The edits that give it `version`, `constraints` and `hashes`.
+    pub(super) fn edits(
+        &self,
+        version: &Version,
+        constraints: Option<String>,
+        hashes: &[String],
+    ) -> Vec<(Range<usize>, String)> {
+        let mut edits = vec![(self.version_span.clone(), version.to_string())];
+        if let (Some(old), Some(new)) = (&self.constraints, constraints) {
+            edits.push((old.span.clone(), new));
+        }
+        if let Some(span) = &self.hashes_span {
+            let lines = hashes.iter().map(|hash| format!("    \"{hash}\",\n"));
+            edits.push((span.clone(), format!("[\n{}  ]", lines.collect::<String>())));
+        }
+        edits
+    }
+}
+
+/// `text` with each of `edits`, which do not overlap, made.
+pub(super) fn apply(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut text = text.to_owned();
+    for (span, new) in edits {
+        text.replace_range(span, &new);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAIN: &str = r#"# versions
+terraform {
+  required_version = ">= 1.8.0"
+
+  backend "azurerm" {
+    key = "production.tfstate"
+  }
+
+  required_providers {
+    azurerm = { # keep
+      source  = "hashicorp/AzureRM"
+      version = "~> 5.0" # and this
+    }
+    aws    = ">= 4.0"
+    docker = { source = "kreuzwerker/docker" }
+    odd    = { "source" = "example.com/team/odd", "version" = "1.0.0" }
+    core   = { source = "terraform.io/builtin/terraform", version = "1.0.0" }
+  }
+}
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws//modules/endpoints"
+  version = "~> 5.0"
+}
+module "local" { source = "./modules/x" }
+module "git" {
+  source = "git::https://example.com/vpc.git?ref=v1.2.0"
+}
+module "unpinned" { source = "terraform-aws-modules/s3-bucket/aws" }
+
+resource "null_resource" "a" {
+  triggers = { version = "1.0.0" }
+  script   = <<-EOT
+    version = "1.0.0" ${var.x}
+  EOT
+}
+"#;
+
+    #[test]
+    fn reads_the_versions_a_file_asks_for() {
+        let config = Config::read(MAIN).unwrap();
+        let read = |constraints: &[Constraint]| {
+            constraints
+                .iter()
+                .map(|c| format!("{} {}", c.address.name(), &MAIN[c.literal.span.clone()]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(&config.providers),
+            [
+                "hashicorp/azurerm ~> 5.0",
+                "hashicorp/aws >= 4.0",
+                "example.com/team/odd 1.0.0"
+            ]
+        );
+        assert_eq!(
+            read(&config.modules),
+            ["terraform-aws-modules/vpc/aws ~> 5.0"]
+        );
+        assert_eq!(config.calls, ["./modules/x"]);
+        let edits = vec![(config.providers[0].literal.span.clone(), "~> 6.1".into())];
+        let edited = apply(MAIN, edits);
+        assert_eq!(edited, MAIN.replace("\"~> 5.0\" # and", "\"~> 6.1\" # and"));
+        assert!(Config::read("terraform {").is_err());
+    }
+
+    #[test]
+    fn a_module_is_only_followed_inside_the_project() {
+        assert_eq!(below(Path::new("a/b"), "../c"), Some("a/c".into()));
+        assert_eq!(below(Path::new(""), "./c/"), Some("c".into()));
+        assert_eq!(below(Path::new("a"), "../../c"), None);
+    }
+
+    #[test]
+    fn edits_a_lock_file_as_terraform_writes_it() {
+        let lock = r#"# This file is maintained automatically by "terraform init".
+
+provider "registry.terraform.io/coder/coder" {
+  version     = "2.11.0"
+  constraints = "~> 2.0, >= 2.5.0"
+  hashes = [
+    "h1:old=",
+    "zh:old",
+  ]
+}
+
+provider "registry.terraform.io/coder/envbuilder" {
+  version = "1.0.0"
+}
+"#;
+        let locked = Locked::read_all(lock).unwrap();
+        assert_eq!(locked[0].address.name(), "coder/coder");
+        assert_eq!(locked[0].host, "registry.terraform.io");
+        assert_eq!(locked[0].hashes, ["h1:old=", "zh:old"]);
+        let hashes = ["h1:new=".to_owned(), "zh:new".into(), "zh:newer".into()];
+        let mut edits = locked[0].edits(&Version::new(3, 0, 0), Some("~> 3.0".into()), &hashes);
+        edits.extend(locked[1].edits(&Version::new(1, 1, 0), None, &[]));
+        let expected = lock
+            .replace("2.11.0", "3.0.0")
+            .replace("~> 2.0, >= 2.5.0", "~> 3.0")
+            .replace("h1:old=", "h1:new=")
+            .replace("    \"zh:old\",\n", "    \"zh:new\",\n    \"zh:newer\",\n")
+            .replace("\"1.0.0\"", "\"1.1.0\"");
+        assert_eq!(apply(lock, edits), expected);
+        assert!(Locked::read_all("provider \"x/y\" {\n version = \"1.0.0\"\n}\n").is_err());
+    }
+}

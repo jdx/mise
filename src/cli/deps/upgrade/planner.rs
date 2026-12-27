@@ -15,10 +15,14 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, terraform};
 
 /// Every planner, in the order mise's own groups run them.
-const PLANNERS: &[&dyn Planner] = &[&ci::actions::Actions, &ci::docker::Docker];
+const PLANNERS: &[&dyn Planner] = &[
+    &ci::actions::Actions,
+    &ci::docker::Docker,
+    &terraform::Terraform,
+];
 
 /// A provider that works out its edits ahead.
 #[async_trait(?Send)]
