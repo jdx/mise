@@ -126,10 +126,12 @@ pub(in crate::backend::nix_backend) fn got_no_answer(error: &io::Error) -> bool 
                 return true;
             }
         }
-        // Types that reqwest doesn't expose. The proxy did not connect, or the server
-        // closed the connection. Neither says anything about what was asked for.
+        // Types that reqwest doesn't expose, so only their messages tell them apart. The
+        // proxy was asked and did not connect, or the server closed the connection. Neither
+        // says anything about the package. If the proxy could not be asked, the tunnel error
+        // has a cause, which decides: a socket error, or a wrong certificate of the proxy.
         let said = source.to_string();
-        if said.starts_with("tunnel error: ")
+        if (said.starts_with("tunnel error: ") && source.source().is_none())
             || said == "connection closed before message completed"
         {
             return true;
@@ -162,7 +164,10 @@ pub(super) fn pointer(
 mod tests {
     use super::*;
     use std::fs;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn existing_or_untrusted_state_is_never_clean() -> Result<()> {
@@ -282,87 +287,147 @@ mod tests {
         Ok(())
     }
 
-    /// The error of asking a server on this machine that does `serve` with each connection.
-    async fn asking(
-        scheme: &str,
-        proxied: bool,
-        serve: impl Fn(std::net::TcpStream) + Send + 'static,
-    ) -> io::Error {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// Read a request, and answer it with `text`.
+    fn send(mut stream: impl Read + io::Write, text: &str) {
+        // A close without reading all of it would be a reset.
+        let _ = stream.read(&mut [0; 4096]);
+        let _ = stream.write_all(text.as_bytes());
+    }
+
+    /// The address of a server on this machine that does `serve` with each connection.
+    fn server(serve: impl Fn(TcpStream) + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                // A close without reading all of it would be a reset.
-                let _ = stream.read(&mut [0; 4096]);
-                serve(stream);
+                serve(stream.unwrap());
             }
         });
-        let mut http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_millis(500));
-        if proxied {
-            http = http.proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap());
-        }
-        let http = http.build().unwrap();
-        let answer = http.get(format!("{scheme}://{address}/")).send().await;
-        let error = match answer {
+        address
+    }
+
+    /// The error of asking `url` through `proxy`, as mise asks for Nix files.
+    async fn asking(url: &str, proxy: Option<&str>, timeout: Duration) -> io::Error {
+        let http = mise_tls::build_client(|| {
+            let http = reqwest::Client::builder().no_proxy().timeout(timeout);
+            match proxy {
+                Some(proxy) => http.proxy(reqwest::Proxy::all(proxy).unwrap()),
+                None => http,
+            }
+        })
+        .unwrap();
+        io::Error::other(match http.get(url).send().await {
             Ok(answer) => answer.bytes().await.unwrap_err(),
             Err(error) => error,
-        };
-        io::Error::other(error)
+        })
+    }
+
+    /// For what must not depend on how fast this machine is.
+    const LONG: Duration = Duration::from_secs(30);
+    const BEGUN: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf";
+
+    #[tokio::test]
+    async fn a_server_that_waits_too_long_gave_no_answer() {
+        for begun in ["", BEGUN] {
+            let waits = server(move |mut stream| {
+                send(&mut stream, begun);
+                std::thread::sleep(LONG);
+            });
+            let error = asking(
+                &format!("http://{waits}/"),
+                None,
+                Duration::from_millis(100),
+            )
+            .await;
+            assert!(got_no_answer(&error), "{error:?}");
+        }
     }
 
     #[tokio::test]
-    async fn only_a_connection_without_an_answer_got_none() -> Result<()> {
-        use std::io::Write;
-        use std::net::TcpStream;
-        fn send(mut stream: TcpStream, text: &str) -> TcpStream {
-            stream.write_all(text.as_bytes()).unwrap();
-            stream
-        }
-        const BEGUN: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf";
-        for error in [
-            asking("http", false, drop).await,
-            asking("http", false, |stream| {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                drop(stream);
-            })
-            .await,
-            // The answer began and stalls.
-            asking("http", false, |stream| {
-                let stream = send(stream, BEGUN);
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                drop(stream);
-            })
-            .await,
-            // The proxy does not connect.
-            asking("https", true, |stream| {
-                send(stream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
-            })
-            .await,
-        ] {
+    async fn only_a_connection_without_an_answer_got_none() {
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let closes = server(|stream| send(stream, ""));
+        for address in [closed, closes] {
+            let error = asking(&format!("http://{address}/"), None, LONG).await;
             assert!(got_no_answer(&error), "{error:?}");
         }
-        for error in [
-            asking("http", false, |stream| drop(send(stream, BEGUN))).await,
-            asking("http", false, |stream| {
-                drop(send(stream, "no HTTP\r\n\r\n"))
-            })
-            .await,
-            asking("https", false, |stream| {
-                drop(send(stream, "no TLS\r\n\r\n"))
-            })
-            .await,
+        let half = server(|stream| send(stream, BEGUN));
+        let other = server(|stream| send(stream, "neither HTTP nor TLS\r\n\r\n"));
+        for url in [
+            format!("http://{half}/"),
+            format!("http://{other}/"),
+            format!("https://{other}/"),
         ] {
+            let error = asking(&url, None, LONG).await;
             assert!(!got_no_answer(&error), "{error:?}");
         }
+    }
 
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let http = reqwest::Client::builder().no_proxy().build()?;
-        let refused = http.get(format!("http://{closed}/")).send().await;
-        assert!(got_no_answer(&io::Error::other(refused.unwrap_err())));
-        Ok(())
+    #[tokio::test]
+    async fn a_proxy_that_does_not_connect_is_no_answer_but_a_wrong_certificate_is_an_error() {
+        let key = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let tls = Arc::new(tls);
+        let unknown = server(move |stream| {
+            let connection = rustls::ServerConnection::new(tls.clone()).unwrap();
+            send(
+                rustls::StreamOwned::new(connection, stream),
+                "HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            );
+        });
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let closes = server(|stream| send(stream, ""));
+        let busy = server(|stream| send(stream, "HTTP/1.1 502 Bad Gateway\r\n\r\n"));
+        let login = server(|stream| {
+            send(stream, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+        });
+        for (proxy, no_answer) in [
+            (format!("http://{closed}"), true),
+            (format!("https://{closed}"), true),
+            (format!("http://{closes}"), true),
+            (format!("http://{busy}"), true),
+            (format!("http://{login}"), true),
+            // It has no TLS, or a certificate that nobody vouches for.
+            (format!("https://{busy}"), false),
+            (format!("https://{unknown}"), false),
+        ] {
+            let error = asking("https://cache.invalid/", Some(&proxy), LONG).await;
+            assert_eq!(got_no_answer(&error), no_answer, "{proxy}: {error:?}");
+        }
+        let error = asking(&format!("https://{unknown}/"), None, LONG).await;
+        assert!(!got_no_answer(&error), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_whose_name_is_not_found_gave_no_answer() {
+        struct Unresolved;
+        impl reqwest::dns::Resolve for Unresolved {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err(io::Error::from(io::ErrorKind::Other).into()) })
+            }
+        }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all("http://proxy.invalid").unwrap())
+            .dns_resolver(Unresolved)
+            .build()
+            .unwrap();
+        let error = http.get("https://cache.invalid/").send().await.unwrap_err();
+        assert!(got_no_answer(&io::Error::other(error)));
     }
 
     #[test]

@@ -43,7 +43,7 @@ impl Asked {
 
     fn note(&self, key: &str, err: &io::Error) {
         // The cache has a package whose archive it was asked for. That it doesn't have one
-        // is no refusal, as jdix tells which of the errors comes first.
+        // is no refusal: jdix reports the error of the first dependency in its own order.
         let harmless = key.ends_with(".narinfo") && (got_no_answer(err) || is_miss(key, err));
         if !harmless {
             self.refused.store(true, Ordering::Relaxed);

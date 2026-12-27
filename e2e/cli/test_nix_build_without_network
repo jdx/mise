@@ -3,10 +3,15 @@
 # What `mise nix build` and `mise nix run` built before still works while the
 # signed cache can't be reached. Only the first build needs a network, for the
 # static BusyBox that nixpkgs starts from (89 kB). Then a local proxy answers
-# for the cache.
+# for the cache. macOS has no such BusyBox and needs all of nixpkgs instead, so
+# it runs only with the slow tests.
 detect_platform
-[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
-if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+case $MISE_PLATFORM in
+  linux-x64) ;;
+  macos-arm64) [[ ${TEST_ALL:-} == 1 ]] || exit 0 ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
   echo "skipping: local Nix builds need a working Bubblewrap sandbox"
   exit 0
 fi
@@ -46,7 +51,36 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 touch tool
 chmod +x tool
 tar -cf tool.tar tool
-cat >flake.nix <<'NIX'
+if [[ $MISE_PLATFORM_OS == macos ]]; then
+  # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+  source "$TEST_ROOT/fixtures/nix_flake_workflow.sh"
+  cat >flake.nix <<'NIX'
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  outputs = { self, nixpkgs }:
+    let
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      package = name: pkgs.writeTextFile {
+        inherit name;
+        executable = true;
+        destination = "/tool";
+        text = "#!${pkgs.runtimeShell}\necho it ran\n";
+      };
+    in {
+      packages.aarch64-darwin = {
+        default = package "mise-e2e-first";
+        never = package "mise-e2e-never";
+      };
+      apps.aarch64-darwin.default = {
+        type = "app";
+        program = "${package "mise-e2e-first"}/tool";
+      };
+    };
+}
+NIX
+  git add .
+else
+  cat >flake.nix <<'NIX'
 {
   outputs = { self }:
     let
@@ -80,6 +114,7 @@ cat >flake.nix <<'NIX'
     };
 }
 NIX
+fi
 
 built=$(mise nix build)
 assert "'$built/tool'" "it ran"
@@ -107,7 +142,8 @@ answers 503
 works
 # A network that drops the packets.
 HTTPS_PROXY="http://127.0.0.1:$(cat ../proxy/silent-port)"
-MISE_HTTP_TIMEOUT=1s assert "timeout 20 mise nix build" "$built"
+# macOS has no timeout command.
+MISE_HTTP_TIMEOUT=1s assert "perl -e 'alarm shift; exec @ARGV' 20 mise nix build" "$built"
 # The cache still doesn't have it: nothing to say.
 answers 404
 assert "mise nix build 2>&1" "$built"
