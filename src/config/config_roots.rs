@@ -273,7 +273,7 @@ pub(super) fn skipped_task_include(
             if Settings::safe_mode()
                 && match is_glob {
                     true => task_glob_reaches_network_share(&resolve_dir, include),
-                    false => tree_reaches_network_share(&path, usize::MAX, TASK_DIR_ENTRY_LIMIT),
+                    false => tree_reaches_network_share(&path, TASK_DIR_ENTRY_LIMIT),
                 }
             {
                 return Some(spelled());

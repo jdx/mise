@@ -767,7 +767,9 @@ fn included_task_definitions(
         Ok(Some(own)) => {
             let root = cf.config_root();
             let own_excludes = match cf.task_config_excludes() {
-                Ok(Some(own_excludes)) => resolve_task_excludes(&root, &own_excludes),
+                Ok(Some(own_excludes)) => {
+                    resolve_task_excludes(&root, &own_excludes, is_global_config(cf.get_path()))
+                }
                 Ok(None) => excludes.clone(),
                 Err(err) => {
                     tracked_warn!(
@@ -793,7 +795,7 @@ fn included_task_definitions(
                 })
                 // An excluded include is dropped, and safe mode did not skip it.
                 .filter(|p| {
-                    !is_task_path_excluded(p, &own_excludes)
+                    !is_task_path_excluded(p, &own_excludes, bounds.as_deref())
                         && !skip_task_file_outside(p, bounds.as_deref())
                 })
                 .collect::<Vec<_>>();
@@ -824,7 +826,7 @@ fn included_task_definitions(
             .collect::<Vec<_>>();
         for include in includes {
             if !walked.insert((include.clone(), excludes.clone()))
-                || is_task_path_excluded(&include, &excludes)
+                || is_task_path_excluded(&include, &excludes, bounds.as_deref())
                 || skip_task_file_outside(&include, bounds.as_deref())
             {
                 continue;

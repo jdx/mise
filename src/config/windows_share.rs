@@ -10,6 +10,7 @@ use crate::config::config_file::config_root::is_link;
 use crate::dirs;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::hash::Hash;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
 use std::sync::LazyLock;
 
@@ -20,14 +21,14 @@ enum Share {
     Unc(OsString, OsString),
     /// A drive letter the user mapped to a share.
     Drive(u8),
-    /// Another device, such as `\\.\pipe`, which can also name a server.
+    /// Another device, such as `\\.\pipe`, which can also name a server, or a share not known.
     Device,
 }
 
-/// Whether `path` is on a network share that this process is not already working on.
-fn names_network_share(path: &Path) -> bool {
+/// The network share `path` is on, unless this process is already working on it.
+fn other_share(path: &Path) -> Option<Share> {
     share_of(path, is_remote_drive)
-        .is_some_and(|share| share == Share::Device || !current_shares().contains(&share))
+        .filter(|share| *share == Share::Device || !current_shares().contains(share))
 }
 
 /// The share `path` is on, if any. `is_remote` tells a mapped drive from a local one.
@@ -84,12 +85,32 @@ fn current_shares() -> &'static [Share] {
 }
 
 /// Whether opening `path` on Windows would reach a network share, by its own spelling or
-/// through a link on the way. The links are read one at a time, as Windows follows them, and
-/// none is followed before its target is known to be on a drive. A link that cannot be read
-/// counts as leading to a share. The share the current directory is on does not count.
+/// through a link on the way. The share the current directory is on does not count.
 pub(super) fn leads_to_network_share(path: &Path) -> bool {
+    share_led_to(path).is_some()
+}
+
+/// Whether `path` can be resolved without contacting a share that resolving `other` does not
+/// contact anyway. `other` is a path that may be resolved.
+pub(super) fn contacts_no_other_share(path: &Path, other: &Path) -> bool {
+    match share_led_to(path) {
+        None => true,
+        Some(Share::Device) => false,
+        Some(share) => {
+            share_led_to(other).as_ref() == Some(&share)
+                || other
+                    .canonicalize()
+                    .is_ok_and(|other| share_of(&other, is_remote_drive) == Some(share))
+        }
+    }
+}
+
+/// The network share that opening `path` would reach. The links on the way are read one at a
+/// time, as Windows follows them, and none is followed before its target is known to be on a
+/// drive. A link that cannot be read counts as [`Share::Device`], a share not known.
+fn share_led_to(path: &Path) -> Option<Share> {
     if !cfg!(windows) {
-        return false;
+        return None;
     }
     let mut path = path.to_path_buf();
     // as many links as Windows follows in one path
@@ -97,10 +118,10 @@ pub(super) fn leads_to_network_share(path: &Path) -> bool {
         // Windows takes out `..` before it looks at any link. This does the same, and reads
         // no file.
         let Ok(spelled) = absolute(&path) else {
-            return true;
+            return Some(Share::Device);
         };
-        if names_network_share(&spelled) {
-            return true;
+        if let Some(share) = other_share(&spelled) {
+            return Some(share);
         }
         let mut walked = PathBuf::new();
         let mut components = spelled.components();
@@ -111,23 +132,35 @@ pub(super) fn leads_to_network_share(path: &Path) -> bool {
                 continue;
             }
             let (Ok(target), Some(dir)) = (std::fs::read_link(&walked), walked.parent()) else {
-                return true;
+                return Some(Share::Device);
             };
             followed = Some(dir.join(target).join(components.as_path()));
             break;
         }
-        match followed {
-            Some(next) => path = next,
-            None => return false,
-        }
+        path = followed?;
     }
-    true
+    Some(Share::Device)
 }
 
-/// Whether going through `path` and the `depth` levels below it, links to other folders
-/// included, would reach a network share. Also `true` when that takes looking at more than
-/// `limit` entries, or one of them cannot be read.
-pub(super) fn tree_reaches_network_share(path: &Path, depth: usize, limit: usize) -> bool {
+/// What a walk does with an entry, see [`walk_reaches_network_share`].
+pub(super) enum Visit<S> {
+    /// Leaves it alone.
+    Skip,
+    /// Finds out what it is, which follows a link.
+    Look,
+    /// Goes through it if it is a folder. `S` is all that decides what the walk does below it.
+    Enter(S),
+}
+
+/// Whether a walk of the folder `path`, links to other folders included, would reach a network
+/// share. `visit` says what the walk does with an entry, given by its names below `path`. A
+/// folder that cannot be listed leads nowhere. Also `true` when there are more than `limit`
+/// entries to look at.
+pub(super) fn walk_reaches_network_share<S: Eq + Hash>(
+    path: &Path,
+    limit: usize,
+    visit: impl Fn(&[String]) -> Visit<S>,
+) -> bool {
     if !cfg!(windows) {
         return false;
     }
@@ -135,48 +168,47 @@ pub(super) fn tree_reaches_network_share(path: &Path, depth: usize, limit: usize
         return true;
     }
     let mut visited = 0;
+    // Links can lead back to a folder. It is gone through again only when the walk would do
+    // something else there.
     let mut seen = HashSet::new();
-    let mut folders = vec![(path.to_path_buf(), depth)];
-    while let Some((folder, depth)) = folders.pop() {
-        let resolved = match folder.canonicalize() {
-            Ok(resolved) => resolved,
-            // nothing to go through, as for a link whose target is missing
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return true,
+    let mut folders = vec![(path.to_path_buf(), vec![], None)];
+    while let Some((folder, names, state)) = folders.pop() {
+        let Ok(resolved) = folder.canonicalize() else {
+            continue;
         };
-        if !seen.insert((resolved, depth)) {
+        if !seen.insert((resolved, state)) {
             continue;
         }
-        let mut walk = walkdir::WalkDir::new(&folder).max_depth(depth).into_iter();
-        while let Some(entry) = walk.next() {
-            let Ok(entry) = entry else {
-                return true;
-            };
-            if entry.depth() == 0 {
-                continue;
-            }
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             visited += 1;
             if visited > limit {
                 return true;
             }
-            if is_link(entry.path()) {
-                if entry.file_type().is_dir() {
-                    // a junction that is taken for a plain folder
-                    walk.skip_current_dir();
-                }
-                if leads_to_network_share(entry.path()) {
-                    return true;
-                }
-                // without a depth to use up, a loop ends at a folder already seen
-                let left = match depth {
-                    usize::MAX => depth,
-                    _ => depth - entry.depth(),
-                };
-                folders.push((entry.into_path(), left));
+            let mut names = names.clone();
+            names.push(entry.file_name().to_string_lossy().into_owned());
+            let state = match visit(&names) {
+                Visit::Skip => continue,
+                Visit::Look => None,
+                Visit::Enter(state) => Some(state),
+            };
+            let path = entry.path();
+            if is_link(&path) && leads_to_network_share(&path) {
+                return true;
+            }
+            if state.is_some() && path.is_dir() {
+                folders.push((path, names, state));
             }
         }
     }
     false
+}
+
+/// [`walk_reaches_network_share`] for a walk through everything below `path`.
+pub(super) fn tree_reaches_network_share(path: &Path, limit: usize) -> bool {
+    walk_reaches_network_share(path, limit, |_| Visit::Enter(()))
 }
 
 #[cfg(all(test, windows))]
@@ -186,6 +218,7 @@ mod tests {
 
     #[test]
     fn a_network_share_is_told_from_a_drive() {
+        let names_network_share = |path: &Path| other_share(path).is_some();
         assert!(names_network_share(Path::new(r"\\server\share\a.toml")));
         assert!(names_network_share(Path::new("//server/share/a.toml")));
         assert!(names_network_share(Path::new(
@@ -210,6 +243,18 @@ mod tests {
     }
 
     #[test]
+    fn a_share_already_in_use_may_be_followed() {
+        let local = tempfile::tempdir().unwrap();
+        let of =
+            |path: &str, other: &str| contacts_no_other_share(Path::new(path), Path::new(other));
+        let share = r"\\mise-test.invalid\share\a";
+        assert!(of(share, r"\\mise-test.invalid\share\b"));
+        assert!(!of(share, r"\\mise-test.invalid\other\b"));
+        assert!(!contacts_no_other_share(Path::new(share), local.path()));
+        assert!(contacts_no_other_share(local.path(), local.path()));
+    }
+
+    #[test]
     fn a_junction_on_the_way_to_a_network_share_is_followed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -226,13 +271,13 @@ mod tests {
         }
         let tasks = root.join("tasks");
         assert!(!leads_to_network_share(&root.join(r"junction\share")));
-        assert!(!tree_reaches_network_share(&tasks, usize::MAX, 100));
+        assert!(!tree_reaches_network_share(&tasks, 100));
         if symlink_dir(r"\\mise-test.invalid\share", root.join(r"real\share")).is_err() {
             return; // this account may not create symlinks
         }
         assert!(leads_to_network_share(&root.join(r"junction\share")));
         assert!(leads_to_network_share(&root.join(r"junction\share\a")));
-        assert!(tree_reaches_network_share(&tasks, usize::MAX, 100));
+        assert!(tree_reaches_network_share(&tasks, 100));
     }
 
     #[test]
@@ -284,40 +329,13 @@ mod tests {
             return; // this account may not create symlinks
         }
         symlink_dir(root.join("tasks"), root.join("other/tasks")).unwrap();
-        assert!(!tree_reaches_network_share(
-            &root.join("plain"),
-            usize::MAX,
-            100
-        ));
-        assert!(!tree_reaches_network_share(
-            &root.join("tasks"),
-            usize::MAX,
-            100
-        ));
-        assert!(!tree_reaches_network_share(
-            &root.join("absent"),
-            usize::MAX,
-            100
-        ));
-        assert!(tree_reaches_network_share(
-            &root.join("tasks"),
-            usize::MAX,
-            1
-        ));
+        assert!(!tree_reaches_network_share(&root.join("plain"), 100));
+        assert!(!tree_reaches_network_share(&root.join("tasks"), 100));
+        assert!(!tree_reaches_network_share(&root.join("absent"), 100));
+        assert!(tree_reaches_network_share(&root.join("tasks"), 1));
 
         symlink_dir(r"\\mise-test.invalid\share", root.join("other/share")).unwrap();
-        assert!(tree_reaches_network_share(
-            &root.join("tasks"),
-            usize::MAX,
-            100
-        ));
-        assert!(!tree_reaches_network_share(
-            &root.join("plain"),
-            usize::MAX,
-            100
-        ));
-        // tasks/other/share is two levels down
-        assert!(!tree_reaches_network_share(&root.join("tasks"), 1, 100));
-        assert!(tree_reaches_network_share(&root.join("tasks"), 2, 100));
+        assert!(tree_reaches_network_share(&root.join("tasks"), 100));
+        assert!(!tree_reaches_network_share(&root.join("plain"), 100));
     }
 }

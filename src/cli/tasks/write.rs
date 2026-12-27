@@ -553,7 +553,9 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
     let (includes, bounds) = config::task_includes_and_bounds_for_dir(root, &config.config_files)?;
     let mut scripts = vec![];
     for include in includes {
-        if !include.is_dir() || config::is_task_path_excluded(&include, &excludes) {
+        if !include.is_dir()
+            || config::is_task_path_excluded(&include, &excludes, bounds.as_deref())
+        {
             continue;
         }
         let base = include.join(name.replace(':', MAIN_SEPARATOR_STR));
@@ -588,7 +590,7 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
                 && path.is_file()
                 && file::is_executable(&path)
                 && !is_toml(&path)
-                && !config::is_task_path_excluded(&path, &excludes)
+                && !config::is_task_path_excluded(&path, &excludes, bounds.as_deref())
                 // Unrendered: the name comes from the path, and rendering a header could run its
                 // templates before anyone trusted the file.
                 && Task::from_path_unrendered_with_cf(&path, &include, root, None)

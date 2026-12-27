@@ -1530,18 +1530,19 @@ fn resolve_task_include_plan(
     // is trusted by path, and so are the task files it includes.
     let require_local_task_include_trust = require_task_include_trust
         || (!is_global && Settings::try_get().is_ok_and(|settings| settings.paranoid.config()));
-    let (excludes, excludes_root) = first_task_config_list(configs, |cf| entries.excludes(cf))?
-        .map(|(excludes, cf)| (excludes, cf.config_root()))
-        .or_else(|| {
-            cascaded_task_config.and_then(|tc| {
-                tc.task_config
-                    .excludes
-                    .clone()
-                    .map(|excludes| (excludes, tc.excludes_root.clone()))
+    let (excludes, excludes_root, global_excludes) =
+        first_task_config_list(configs, |cf| entries.excludes(cf))?
+            .map(|(excludes, cf)| (excludes, cf.config_root(), is_global_config(cf.get_path())))
+            .or_else(|| {
+                cascaded_task_config.and_then(|tc| {
+                    tc.task_config
+                        .excludes
+                        .clone()
+                        .map(|excludes| (excludes, tc.excludes_root.clone(), false))
+                })
             })
-        })
-        .unwrap_or_default();
-    let excludes = resolve_task_excludes(&excludes_root, &excludes);
+            .unwrap_or_default();
+    let excludes = resolve_task_excludes(&excludes_root, &excludes, global_excludes);
     let bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, config_files);
     Ok(TaskIncludePlan {
         includes,

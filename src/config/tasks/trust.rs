@@ -359,7 +359,7 @@ pub(crate) fn safe_mode_task_include_bounds(
     }
     let dir = task_include_bound_dir(dir);
     let mut bounds = vec![dir.clone()];
-    if let Some(checkout) = dir.ancestors().find(|d| d.join(".git").exists())
+    if let Some(checkout) = dir.ancestors().find(|d| is_checkout(d))
         && holds_only_project_files(checkout)
     {
         bounds.push(checkout.to_path_buf());
@@ -414,6 +414,13 @@ fn resolve_within(path: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
         .iter()
         .any(|bound| resolved.starts_with(bound))
         .then_some(resolved)
+}
+
+/// Whether `dir` holds a `.git`. One that leads to a network share counts without being followed:
+/// looking further up for another could only widen the bounds.
+fn is_checkout(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    leads_to_network_share(&git) || git.exists()
 }
 
 /// The resolved directory that bounds the task includes of the config whose root is `dir`

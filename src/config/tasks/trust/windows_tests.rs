@@ -7,7 +7,7 @@ use super::*;
 use crate::config::tasks::include_glob::{
     expand_bounded_task_include, task_glob_reaches_network_share,
 };
-use crate::config::tasks::includes::collect_task_files_within;
+use crate::config::tasks::includes::{collect_task_files_within, may_follow_to_compare};
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use tempfile::TempDir;
@@ -114,6 +114,12 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     assert!(task_glob_reaches_network_share(&root, "tasks/*/x"));
     assert!(task_glob_reaches_network_share(&root, "tasks/*/../y"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/*"));
+    // A link counts only where `glob` follows it: these end at the link, or do not match it.
+    assert!(!task_glob_reaches_network_share(&root, "tasks/*"));
+    assert!(!task_glob_reaches_network_share(&root, "tasks/s*/x"));
+    assert!(task_glob_reaches_network_share(&root, "tasks/*/"));
+    assert!(task_glob_reaches_network_share(&root, "tasks/**/x"));
+    assert!(!task_glob_reaches_network_share(&root, "tasks/sub/**/x"));
     Ok(())
 }
 
@@ -133,5 +139,39 @@ fn the_walk_of_a_task_folder_does_not_enter_a_share() -> Result<()> {
             root.join("tasks/sub/b.toml"),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn an_exclude_is_followed_only_to_a_share_its_path_is_on() -> Result<()> {
+    let Some((_tmp, root)) = project()? else {
+        return Ok(());
+    };
+    let bounds = [root.clone()];
+    let share = Path::new(SHARE);
+    let local = root.join("tasks/a.toml");
+    // Neither side of a project's include may lead to a share.
+    assert!(may_follow_to_compare(&local, &root, Some(&bounds)));
+    assert!(!may_follow_to_compare(&local, share, Some(&bounds)));
+    assert!(!may_follow_to_compare(
+        &root.join("linked"),
+        share,
+        Some(&bounds)
+    ));
+    // Global config's include, which has no bounds, is on the share already.
+    assert!(may_follow_to_compare(&root.join("linked"), share, None));
+    assert!(!may_follow_to_compare(&local, share, None));
+    Ok(())
+}
+
+#[test]
+fn a_git_link_to_a_share_marks_a_checkout_without_being_followed() -> Result<()> {
+    let Some((_tmp, root)) = project()? else {
+        return Ok(());
+    };
+    assert!(!is_checkout(&root));
+    symlink_dir(SHARE, root.join(".git"))?;
+    // The share does not exist, so a link that was followed would not count.
+    assert!(is_checkout(&root));
     Ok(())
 }

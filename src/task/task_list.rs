@@ -41,7 +41,7 @@ pub fn find_non_executable_task_files(includes: &[PathBuf], excludes: &[PathBuf]
                 .filter(|e| {
                     e.file_type().is_file()
                         && !file::is_executable(e.path())
-                        && !config::is_task_path_excluded(e.path(), excludes)
+                        && !config::is_task_path_excluded(e.path(), excludes, None)
                 })
                 .map(|e| e.path().to_path_buf())
         })

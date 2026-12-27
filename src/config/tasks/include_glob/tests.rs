@@ -108,7 +108,7 @@ fn test_walk_task_include_glob_is_incomplete_when_a_loop_hides_an_excluded_folde
     let bounds = vec![root.clone()];
     let excludes = vec![root.join("tasks/a")];
     let longer = root.join("tasks/b/loop/a/t.toml");
-    assert!(!is_task_path_excluded(&longer, &excludes));
+    assert!(!is_task_path_excluded(&longer, &excludes, None));
     assert_eq!(glob(&root, "tasks/b/loop/a/*.toml")?, vec![longer]);
     let walk = |pattern: &str, excludes: &[PathBuf]| {
         walk_task_include_glob(&root, pattern, excludes, &bounds, 1_000).unwrap()
@@ -342,7 +342,7 @@ fn test_walk_task_include_glob_leaves_a_matching_link_out_to_the_caller() -> Res
     assert!(
         found
             .iter()
-            .all(|path| is_task_path_excluded(path, &excludes)),
+            .all(|path| is_task_path_excluded(path, &excludes, None)),
         "{found:?}"
     );
     Ok(())

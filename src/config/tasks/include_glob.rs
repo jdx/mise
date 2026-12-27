@@ -9,7 +9,7 @@ use super::includes::{TASK_DIR_ENTRY_LIMIT, is_task_path_excluded_as_written};
 use super::trust::{record_safe_mode_skip, skip_task_file_outside};
 use crate::config::config_file::config_root::is_link;
 use crate::config::discovery::{glob, glob_literal_parent};
-use crate::config::windows_share::{leads_to_network_share, tree_reaches_network_share};
+use crate::config::windows_share::{Visit, leads_to_network_share, walk_reaches_network_share};
 
 /// Check if a pattern contains glob metacharacters
 pub fn is_glob_pattern(pattern: &str) -> bool {
@@ -93,28 +93,40 @@ pub(crate) fn expand_bounded_task_include(
 }
 
 /// Whether expanding the glob `pattern` in `dir` with `glob` could reach a network share: it
-/// starts on one, a link below its fixed folder leads to one, or it climbs with `..` so that
-/// what it goes through is not known.
+/// starts on one, a link it goes through leads to one, or it climbs with `..` so that what it
+/// goes through is not known.
 pub(crate) fn task_glob_reaches_network_share(dir: &Path, pattern: &str) -> bool {
     if !cfg!(windows) {
         return false;
     }
     let pattern = file::replace_path(pattern);
-    let literal = glob_literal_parent(&pattern.to_string_lossy());
-    let wild = pattern
+    let pattern = pattern.to_string_lossy();
+    let literal = glob_literal_parent(&pattern);
+    let climbs = Path::new(pattern.as_ref())
         .components()
         .skip(literal.components().count())
-        .collect_vec();
-    let depth = match wild
-        .iter()
-        .any(|part| part.as_os_str().to_string_lossy().contains("**"))
-    {
-        true => usize::MAX,
-        false => wild.len(),
-    };
+        .any(|component| component == Component::ParentDir);
+    if climbs {
+        return true;
+    }
+    let segments = task_glob_segments(&pattern, &literal);
+    // With `**` or a trailing separator, `glob` finds out what each entry it lists is. Without,
+    // it only follows a link to go on below it.
+    let looks = pattern.contains("**") || pattern.ends_with(std::path::is_separator);
     // No limit on the entries: `glob` goes through as many.
-    wild.contains(&Component::ParentDir)
-        || tree_reaches_network_share(&dir.join(literal), depth, usize::MAX)
+    walk_reaches_network_share(&dir.join(literal), usize::MAX, |names| {
+        let Some(segments) = &segments else {
+            return Visit::Enter(vec![]);
+        };
+        let positions = task_glob_positions(names, segments);
+        if positions[..segments.len()].contains(&true) {
+            Visit::Enter(positions)
+        } else if looks {
+            Visit::Look
+        } else {
+            Visit::Skip
+        }
+    })
 }
 
 /// One component of a task include glob below its fixed folder.
@@ -124,6 +136,30 @@ enum TaskGlobSegment {
     /// A name with no wildcard, looked up rather than listed.
     Literal(String),
     Name(glob::Pattern),
+}
+
+/// The components of the task include glob `pattern` below its fixed folder `literal`. `None`
+/// when it climbs with `..` or has a name that `glob` matches differently.
+fn task_glob_segments(pattern: &str, literal: &Path) -> Option<Vec<TaskGlobSegment>> {
+    Path::new(pattern)
+        .components()
+        .skip(literal.components().count())
+        .map(|component| match component {
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name == "**" {
+                    Some(TaskGlobSegment::AnyFolders)
+                } else if name.contains("**") || (name.starts_with('.') && is_glob_pattern(name)) {
+                    None
+                } else if name.contains(['*', '?', '[', ']']) {
+                    glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
+                } else {
+                    Some(TaskGlobSegment::Literal(name.to_string()))
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// What [`walk_task_include_glob`] found.
@@ -182,25 +218,7 @@ fn walk_task_include_glob(
     limit: usize,
 ) -> Option<TaskGlobWalk> {
     let literal = glob_literal_parent(pattern);
-    let segments = Path::new(pattern)
-        .components()
-        .skip(literal.components().count())
-        .map(|component| match component {
-            Component::Normal(name) => {
-                let name = name.to_str()?;
-                if name == "**" {
-                    Some(TaskGlobSegment::AnyFolders)
-                } else if name.contains("**") || (name.starts_with('.') && is_glob_pattern(name)) {
-                    None
-                } else if name.contains(['*', '?', '[', ']']) {
-                    glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
-                } else {
-                    Some(TaskGlobSegment::Literal(name.to_string()))
-                }
-            }
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let segments = task_glob_segments(pattern, &literal)?;
     // Left to `glob`, which matches differently there: a wildcard that starts with a dot (which
     // also matches `.` and `..`, above) and a `**` at the end (only folders, its own included).
     if matches!(segments.last(), Some(TaskGlobSegment::AnyFolders) | None) {
