@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, WrapErr, bail};
@@ -8,6 +9,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::cmd::CmdLineRunner;
+use crate::config::config_file::ConfigFile;
 use crate::config::doctor::DoctorCheck;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
@@ -187,7 +189,16 @@ impl Project {
                 } else {
                     Ok(check.clone())
                 };
-                checks.insert(name, (path.clone(), root.clone(), check, rendered));
+                checks.insert(
+                    name,
+                    CheckEntry {
+                        source: path.clone(),
+                        root: root.clone(),
+                        config_file: cf.clone(),
+                        check,
+                        rendered,
+                    },
+                );
             }
         }
         let mut report = Report::default();
@@ -199,7 +210,7 @@ impl Project {
         let environment = async {
             if !checks
                 .values()
-                .any(|(_, _, check, _)| crate::config::doctor::applies(check))
+                .any(|entry| crate::config::doctor::applies(&entry.check))
             {
                 return Ok(EnvMap::default());
             }
@@ -233,12 +244,19 @@ impl Project {
             })
             .collect::<Vec<_>>();
         report.checks = stream::iter(ordered)
-            .map(|(name, (source, root, check, rendered))| {
+            .map(|(name, entry)| {
                 let environment = &environment;
                 let config = &config;
                 let outcomes = &outcomes;
                 let permits = &permits;
                 async move {
+                    let CheckEntry {
+                        source,
+                        root,
+                        config_file,
+                        check,
+                        rendered,
+                    } = entry;
                     let (check, render_error) = match rendered {
                         Ok(check) => (check, None),
                         Err(err) => (check, Some(err)),
@@ -290,7 +308,7 @@ impl Project {
                         match environment {
                             Ok(environment) => match async {
                                 let _permit = permits.acquire().await?;
-                                run_check(&check, &root, environment).await
+                                run_check(&check, &config_file, &root, environment).await
                             }
                             .await
                             {
@@ -329,13 +347,21 @@ impl Project {
     }
 }
 
-type CheckEntry = (PathBuf, PathBuf, DoctorCheck, Result<DoctorCheck, String>);
+struct CheckEntry {
+    source: PathBuf,
+    root: PathBuf,
+    /// The declaring file, whose context the check's commands are rendered with.
+    config_file: Arc<dyn ConfigFile>,
+    check: DoctorCheck,
+    /// `check` with its description and hint rendered.
+    rendered: Result<DoctorCheck, String>,
+}
 
 /// Check names with every check after the checks it depends on. Rejects unknown
 /// dependencies and cycles, since either would leave a check waiting forever.
 fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>> {
-    for (name, (_, _, check, _)) in checks {
-        for dep in &check.depends {
+    for (name, entry) in checks {
+        for dep in &entry.check.depends {
             if !checks.contains_key(dep) {
                 bail!("Check {name} depends on unknown check {dep}");
             }
@@ -346,8 +372,8 @@ fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>
     while order.len() < checks.len() {
         let ready = checks
             .iter()
-            .filter(|(name, (_, _, check, _))| {
-                !done.contains(*name) && check.depends.iter().all(|dep| done.contains(dep))
+            .filter(|(name, entry)| {
+                !done.contains(*name) && entry.check.depends.iter().all(|dep| done.contains(dep))
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
@@ -369,19 +395,21 @@ fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>
 }
 
 /// Run the check's `skip_if`, if it has one, then its `run` unless that says to skip.
+///
+/// Each command is rendered only when it is due: a template can run commands of its own, and
+/// the `run` of a skipped check may use a value that is missing where the check does not apply.
 async fn run_check(
     check: &DoctorCheck,
+    config_file: &Arc<dyn ConfigFile>,
     root: &Path,
     environment: &EnvMap,
 ) -> Result<(Status, Option<String>)> {
-    if check.run.trim().is_empty() {
-        bail!("Check command must not be empty");
-    }
     if let Some(skip_if) = &check.skip_if {
+        let skip_if = render_command(config_file, skip_if).await?;
         if skip_if.trim().is_empty() {
             bail!("Check skip_if must not be empty");
         }
-        let status = run_command(check, skip_if, root, environment)
+        let status = run_command(check, &skip_if, root, environment)
             .await
             .wrap_err("skip_if failed")?
             .status;
@@ -394,14 +422,24 @@ async fn run_check(
             bail!("skip_if failed: command ended with {status}");
         }
     }
-    let status = run_command(check, &check.run, root, environment)
-        .await?
-        .status;
+    let run = render_command(config_file, &check.run).await?;
+    if run.trim().is_empty() {
+        bail!("Check command must not be empty");
+    }
+    let status = run_command(check, &run, root, environment).await?.status;
     if status.success() {
         Ok((Status::Pass, None))
     } else {
         Ok((Status::Fail, Some(format!("Command exited with {status}"))))
     }
+}
+
+/// Render a command off the async thread, since a template's `exec` blocks and would hold up
+/// the checks running alongside this one.
+async fn render_command(config_file: &Arc<dyn ConfigFile>, command: &str) -> Result<String> {
+    let config_file = config_file.clone();
+    let command = command.to_string();
+    tokio::task::spawn_blocking(move || config_file.render_doctor_command(&command)).await?
 }
 
 /// Run one of the check's commands with its shell, directory and timeout.

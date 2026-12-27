@@ -82,3 +82,34 @@ assert_fail "mise doctor project --json > skip-if.json"
 assert "jq -c '[.checks[].status]' skip-if.json" '["error","pass","error","error"]'
 assert_contains "jq -r '.checks[3].message' skip-if.json" "skip_if failed"
 assert_fail "test -e no-answer-ran"
+
+# Commands are rendered only when they are due, so a template's exec() does not run for a
+# blocked or skipped check, and a skipped check's run may use a value that is missing.
+cat >mise.toml <<'TOML'
+[doctor.checks.a_fail]
+run = "exit 1"
+
+[doctor.checks.b_blocked]
+depends = "a_fail"
+skip_if = "{{ exec(command='touch rendered-blocked; echo false') }}"
+run = "{{ exec(command='touch rendered-blocked; echo true') }}"
+
+[doctor.checks.c_skipped]
+skip_if = "{{ exec(command='echo true') }}"
+run = "{{ exec(command='touch rendered-skipped; echo true') }}"
+
+[doctor.checks.d_missing_value]
+skip_if = "true"
+run = "test {{ vars.not_configured }} = value"
+
+[doctor.checks.e_bad_skip_if]
+skip_if = "test {{ vars.not_configured }} = value"
+run = "touch rendered-bad"
+
+[doctor.checks.f_runs]
+skip_if = "{{ exec(command='echo false') }}"
+run = "{{ exec(command='echo true') }}"
+TOML
+assert_fail "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["fail","blocked","skipped","skipped","error","pass"]'
+assert_fail "test -e rendered-blocked || test -e rendered-skipped || test -e rendered-bad"

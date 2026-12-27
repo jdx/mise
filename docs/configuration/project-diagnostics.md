@@ -150,6 +150,12 @@ missing `examplectl.json` makes `jq` exit with status 2, so the check runs. A
 `skip_if` that times out, writes too much output, fails to start or is killed by
 a signal makes the check an `error`.
 
+Templates follow the same order: `skip_if` is rendered once the `depends` pass,
+and `run` only when `skip_if` does not skip the check. `run` can therefore use a
+value that is missing where the check does not apply. A template that calls
+`exec()` runs that command as it is rendered, outside the check's `timeout` and
+output limit.
+
 ## What a check sees
 
 A check runs with the project's environment and tool `PATH`, as
