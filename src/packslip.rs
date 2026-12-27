@@ -677,22 +677,21 @@ async fn fetch_files_inner(
                             None => Ok(()),
                         };
                         let source = RepoCommit::github(&repo, commit);
+                        // mise-versions may leave out a skill inside this
+                        // one, which has to be there: its place is replaced.
+                        let check_mirrored = |dir: &Path| {
+                            check(dir)?;
+                            check_inner_skills(dir, rel, &listed_skills, true)
+                        };
                         // Only a skill whose files are signed can be checked.
                         let checked: Option<SkillCheck> =
-                            listed.is_some().then_some(&check as SkillCheck);
+                            listed.is_some().then_some(&check_mirrored as SkillCheck);
                         let built = fetch_skill_dir(source, rel, &staging, pr, checked)
                             .await
                             .and_then(|()| check(&staging))
                             // This replaces the skills inside it too.
                             .and_then(|()| {
-                                listed_skills.iter().try_for_each(|(dir, files)| {
-                                    match within_dir(dir, rel) {
-                                        Some(inner) if staging.join(inner).is_dir() => {
-                                            check_skill_files(&staging.join(inner), files)
-                                        }
-                                        _ => Ok(()),
-                                    }
-                                })
+                                check_inner_skills(&staging, rel, &listed_skills, false)
                             });
                         into_place(&staging, &dest, built)
                     }
@@ -1164,6 +1163,22 @@ fn check_skill_files(dir: &Path, files: &[ResourceFile]) -> Result<()> {
     Ok(())
 }
 
+/// Hold the skills of `skills` that are inside the skill `rel`, fetched into
+/// `dir`, to the files listed for each. With `required` they all have to be
+/// there; otherwise one whose directory is missing is passed over.
+fn check_inner_skills(
+    dir: &Path,
+    rel: &str,
+    skills: &[(&str, &[ResourceFile])],
+    required: bool,
+) -> Result<()> {
+    skills
+        .iter()
+        .filter_map(|(skill, files)| Some((dir.join(within_dir(skill, rel)?), files)))
+        .filter(|(inner, _)| required || inner.is_dir())
+        .try_for_each(|(inner, files)| check_skill_files(&inner, files))
+}
+
 fn check_skill_file(path: &Path, listed: &ResourceFile) -> Result<()> {
     let (actual, _) = packslip::digest_file(path)?;
     if actual != listed.digest.sha256 {
@@ -1298,21 +1313,55 @@ async fn fetch_mirrored_skill(
     let Some(files) = github::mirrored_skill(api_url, repo, commit, rel).await? else {
         return Ok(false);
     };
-    if files.len() > MAX_REPO_DIR_ENTRIES {
-        bail!("it has more than {MAX_REPO_DIR_ENTRIES} files");
+    // A listing's walk leaves the other names out, so that both ways of
+    // fetching a skill come to the same files.
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|skill_file| skill_file.path.split('/').all(file::is_plain_file_name))
+        .collect();
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|skill_file| skill_file.path.as_str())
+        .collect();
+    let dirs = mirrored_skill_dirs(&paths)?;
+    // A `url_replacements` rule can name a single file or directory, which is
+    // then not mise-versions' to give.
+    if let Some(path) = paths.iter().chain(&dirs).find(|path| {
+        let path = match rel {
+            "" => path.to_string(),
+            _ => format!("{rel}/{path}"),
+        };
+        is_rerouted(source, &path)
+    }) {
+        bail!("url_replacements sends requests for {path} elsewhere");
     }
-    for skill_file in files {
-        // The names a listing's walk leaves out, so that both ways of fetching
-        // a skill come to the same files.
-        if !skill_file.path.split('/').all(file::is_plain_file_name) {
-            continue;
-        }
+    for skill_file in &files {
         let path = dest.join(&skill_file.path);
         file::create_dir_all(path.parent().unwrap_or(dest))?;
         file::write(&path, &skill_file.content)?;
     }
     check(dest)?;
     Ok(true)
+}
+
+/// The directories that the files `paths` of a skill are in, each once. Fails
+/// when files and directories come to more than [`MAX_REPO_DIR_ENTRIES`]: a few
+/// long paths can name any number of directories.
+fn mirrored_skill_dirs<'a>(paths: &[&'a str]) -> Result<Vec<&'a str>> {
+    let mut dirs = BTreeSet::new();
+    let ancestors = paths
+        .iter()
+        .flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end]));
+    for dir in ancestors {
+        dirs.insert(dir);
+        if dirs.len() > MAX_REPO_DIR_ENTRIES {
+            break;
+        }
+    }
+    if paths.len() + dirs.len() > MAX_REPO_DIR_ENTRIES {
+        bail!("it names more than {MAX_REPO_DIR_ENTRIES} files and directories");
+    }
+    Ok(dirs.into_iter().collect())
 }
 
 /// Fetch the skill directory `rel` of the source repository at `commit` into
@@ -1460,6 +1509,14 @@ fn repo_file_url(source: RepoCommit<'_>, path: &str, private: bool) -> String {
     } else {
         format!("https://raw.githubusercontent.com/{repo}/{commit}/{path}")
     }
+}
+
+/// Whether a `url_replacements` rule reroutes a request [`fetch_repo_dir`] would make for the
+/// file or directory `path` of `source`.
+fn is_rerouted(source: RepoCommit<'_>, path: &str) -> bool {
+    [true, false].iter().any(|private| {
+        crate::versions_host::github_api_url_is_replaced(&repo_file_url(source, path, *private))
+    })
 }
 
 /// The text of the config file `path` of a github.com repository at `commit`, fetched as
@@ -3378,6 +3435,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_missing_inner_skill_fails_only_where_it_is_required() {
+        let files = [ResourceFile::new("SKILL.md", b"inner")];
+        let skills = [
+            ("skills/s", &files[..]),
+            ("skills/s/inner", &files[..]),
+            ("skills/other", &files[..]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let check = |required| check_inner_skills(dir.path(), "skills/s", &skills, required);
+        check(false).unwrap();
+        assert!(check(true).is_err());
+
+        let skill_md = dir.path().join("inner/SKILL.md");
+        file::create_dir_all(dir.path().join("inner")).unwrap();
+        assert!(check(false).is_err());
+        file::write(&skill_md, "inner").unwrap();
+        check(false).unwrap();
+        check(true).unwrap();
+        file::write(&skill_md, "changed").unwrap();
+        assert!(check(false).unwrap_err().is::<WrongSkillFile>());
+        assert!(check(true).is_err());
+    }
+
     #[tokio::test]
     async fn other_sources_do_not_get_around_a_skills_signed_files() {
         use crate::config::SettingsExt;
@@ -3664,7 +3745,11 @@ mod tests {
                 ["https://mise-versions.jdx.dev"]
                     .iter()
                     .chain(more)
-                    .map(|replaced| (replaced.to_string(), host.clone()))
+                    .map(|replaced| {
+                        // keeps the query a rule's match ends at
+                        let query = if replaced.ends_with('?') { "/?" } else { "" };
+                        (replaced.to_string(), format!("{host}{query}"))
+                    })
                     .collect(),
             );
             Settings::reset(Some(settings));
@@ -3684,8 +3769,16 @@ mod tests {
         })
         .collect();
         let bundle = serde_json::json!({ "files": files }).to_string();
+        // As many files as are allowed, but not with the directories they are in.
+        let scattered: Vec<_> = (0..600)
+            .map(|i| format!("d{i}/f"))
+            .chain(["SKILL.md".to_string()])
+            .map(|path| serde_json::json!({"path": path, "content": BASE64_STANDARD.encode("skill")}))
+            .collect();
+        let scattered = serde_json::json!({ "files": scattered }).to_string();
         let mut asked = vec![];
         for (dir, status, body) in [
+            ("skills/scattered", 200, scattered.as_str()),
             ("skills/s", 200, bundle.as_str()),
             ("skills/refused", 404, "No skill bundle: too-large"),
             ("skills/down", 503, ""),
@@ -3701,7 +3794,7 @@ mod tests {
                     .mock("GET", route.as_str())
                     .with_status(status)
                     .with_body(body)
-                    .expect(if dir == "skills/s" { 2 } else { 1 })
+                    .expect(if dir == "skills/s" { 4 } else { 1 })
                     .create_async()
                     .await,
             );
@@ -3714,7 +3807,7 @@ mod tests {
                 mockito::Matcher::Regex("^/(api/github/)?repos/o/r/contents/".into()),
             )
             .with_body(r#"[{"name":"README.md","type":"file"}]"#)
-            .expect(6)
+            .expect(9)
             .create_async()
             .await;
         let root = tempfile::tempdir().unwrap();
@@ -3746,7 +3839,12 @@ mod tests {
         assert_eq!(written, 2);
 
         from_github(fetch("skills/s", Some(&|_: &Path| bail!("not the files"))).await);
-        for dir in ["skills/refused", "skills/down", "skills/garbled"] {
+        for dir in [
+            "skills/refused",
+            "skills/down",
+            "skills/garbled",
+            "skills/scattered",
+        ] {
             from_github(fetch(dir, Some(&wanted)).await);
         }
         // With nothing to check the files against, mise-versions is not asked.
@@ -3754,6 +3852,14 @@ mod tests {
         // Nor when the user sends requests for GitHub's files elsewhere.
         replace(&["https://raw.githubusercontent.com"]);
         from_github(fetch("skills/s", Some(&wanted)).await);
+        // Even for one file, or one directory inside the skill.
+        for path in [
+            "contents/skills/s/refs/deep/notes.md",
+            "contents/skills/s/refs?",
+        ] {
+            replace(&[&format!("https://api.github.com/repos/o/r/{path}")]);
+            from_github(fetch("skills/s", Some(&wanted)).await);
+        }
         listing.assert_async().await;
         for mock in asked {
             mock.assert_async().await;
