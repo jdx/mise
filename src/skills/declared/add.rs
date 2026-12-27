@@ -661,7 +661,8 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
             );
         };
         ensure!(
-            !lockfile.exists() || Lockfile::read(lockfile)?.can_record_skills(),
+            !crate::lockfile::lockfile_exists(lockfile)
+                || Lockfile::read(lockfile)?.can_record_skills(),
             "`tool_config.locked` needs a lock entry for skill {name}, and {} cannot record \
              skills in its revision. Run `mise lock --upgrade` first",
             display_path(lockfile)

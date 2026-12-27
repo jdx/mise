@@ -696,6 +696,13 @@ These are skipped without an error, so resolution commands keep working:
   server, unless the current directory is on that share. After skipping either kind of task
   file, `mise lock` prunes no tool or version from `mise.lock` as unused, since it
   cannot tell which ones those tasks use.
+- On Windows, a config file, a version file such as `.nvmrc`, a lockfile, or a
+  folder of them such as `.mise` or `.mise/conf.d`, when it is a link that leads
+  to a network share. mise warns about each link and does not contact the server,
+  unless the current directory is on that share. `mise lock` and `mise prune`
+  then remove nothing as unused, and writing such a lockfile is an error. This
+  needs `MISE_SAFE=1`: with only `safe = true` in global config, mise looks for
+  project config before it has read that setting.
 - Project `[deps]` (global and system providers still run), project `[oci]`
   (`mise oci` names skipped files; `--from`, `--copy`, and global `[oci]` with
   `--include-global` still apply), and project daemon declarations (daemons also

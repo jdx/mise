@@ -1,5 +1,6 @@
 //! Lazy native dependency graphs and per-lockfile sidecar storage.
 use super::{AubeLock, UvLock, hash_canonical_toml};
+use crate::config::skip_config_on_share;
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -109,7 +110,8 @@ impl<T: NativeGraph> GraphRef<T> {
     pub(crate) fn warn_if_missing(&self) {
         if let Some(dir) = self.dir() {
             let path = dir.join(T::GRAPH_FILE);
-            if let Err(error) = std::fs::metadata(&path)
+            if !skip_config_on_share(&path)
+                && let Err(error) = std::fs::metadata(&path)
                 && error.kind() == std::io::ErrorKind::NotFound
             {
                 warn!(
@@ -413,7 +415,9 @@ fn kept_by_another(lockfile: &Path, candidate: &Path) -> bool {
         .into_iter()
         .filter(|layout| layout_root(lockfile, layout) == candidate)
         .filter_map(|layout| dir.join(layout).parent().map(|other| other.join(name)))
-        .any(|other| other.is_file() && sidecar_root(&other) == candidate)
+        .any(|other| {
+            super::lockfile_exists(&other) && other.is_file() && sidecar_root(&other) == candidate
+        })
 }
 
 pub(crate) fn variant_suffix(
@@ -735,7 +739,7 @@ impl SidecarWrites {
             .flat_map(|dir| [Some(dir), dir.parent()])
             .flatten()
             .map(|dir| dir.join(name))
-            .filter(|other| *other != this && other.is_file())
+            .filter(|other| *other != this && super::lockfile_exists(other) && other.is_file())
             .collect::<Vec<_>>();
         for other in neighbours {
             let Ok(other) = super::Lockfile::read(&other) else {

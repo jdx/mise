@@ -296,7 +296,7 @@ pub async fn leave_inactive_env_lockfile(path: &Path) -> Result<bool> {
     if loads_here && !on_there && !shared_with_env {
         return Ok(leave_differently_loaded_lockfile(path).await);
     }
-    if lockfile_path.exists() {
+    if lockfile::lockfile_exists(&lockfile_path) {
         let reason = if conf_d && !on_there && !shared_with_env {
             "`env_conf_d` is on here but not there".to_string()
         } else {
@@ -398,7 +398,7 @@ async fn leave_differently_loaded_lockfile(path: &Path) -> bool {
     // Without the config that declares a monorepo, `lockfile_path` misses its root's.
     let stale = [lockfile_path.clone(), lockfile_of(&file)]
         .into_iter()
-        .find(|lockfile| lockfile.exists());
+        .find(|lockfile| lockfile::lockfile_exists(lockfile));
     if let Some(lockfile_path) = stale {
         warn!(
             "not updating {}: {reason}, run `mise lock` in {}",
@@ -426,7 +426,7 @@ async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
                 let monorepo_root = monorepo_lockfile_root_from_dir(&config_root(&path));
                 let (lockfile_path, _) =
                     lockfile::lockfile_path_for_config(&path, monorepo_root.as_deref());
-                if lockfile_path.exists() {
+                if lockfile::lockfile_exists(&lockfile_path) {
                     warn!(
                         "not updating {}: lockfiles are disabled here, and its project \
                          could not be read: {err:#}, run `{}`",
@@ -441,7 +441,7 @@ async fn warn_lockfiles_left_elsewhere(config: &Arc<Config>) -> Result<()> {
             lockfile::lockfile_path_for_config(&path, view.monorepo_lockfile_root().as_deref());
         let wanted = match view.lockfile_setting() {
             Some(enabled) => enabled,
-            None => lockfile_path.exists(),
+            None => lockfile::lockfile_exists(&lockfile_path),
         };
         if wanted {
             warn!(

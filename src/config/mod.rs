@@ -72,8 +72,8 @@ pub use discovery::{
     load_config_paths, project_config_files, register_reset_hook,
 };
 pub(crate) use discovery::{
-    config_dir_is_ignored, config_path_is_ignored, glob, glob_in_dir, is_tool_versions_file,
-    load_config_paths_from,
+    config_dir_is_ignored, config_path_is_ignored, is_tool_versions_file, load_config_paths_from,
+    project_glob, project_glob_in_dir,
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
@@ -158,6 +158,7 @@ pub use trust::{
 };
 pub use warnings::warn_use_toml_disabled;
 use warnings::{warn_if_auto_env_files_exist, warn_if_use_toml_loads_home_tool_versions};
+pub use windows_share::skip_config_on_share;
 pub use write_target::{
     ALL_TOML_CONFIG_FILES, ConfigPathOptions, GlobalWriteSection, global_config_path,
     global_section_write_path, global_shared_config_path, local_toml_config_path,
@@ -1431,7 +1432,7 @@ impl Config {
                     // later, should_exit_early_fast() will notice the parent directory mtime
                     // change, force a slow-path run, and this watch set will then include the new
                     // lockfile on that recomputation.
-                    if lockfile.exists() {
+                    if crate::lockfile::lockfile_exists(&lockfile) {
                         watch_files.push(lockfile.into());
                     }
                 }

@@ -818,7 +818,7 @@ fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
         return None;
     }
     let (path, _) = lockfile::lockfile_path_for_tool_source(config, source)?;
-    (config.lockfile_creation_enabled() || path.exists()).then_some(path)
+    (config.lockfile_creation_enabled() || lockfile::lockfile_exists(&path)).then_some(path)
 }
 
 /// Whether two projects ask for the same thing by the same tool name.
@@ -1184,7 +1184,9 @@ fn monorepo_lockfiles_exist(config: &Config, monorepo_config: &ResolvedMonorepoC
         }
     }
 
-    lockfile_paths.iter().any(|path| path.exists())
+    lockfile_paths
+        .iter()
+        .any(|path| lockfile::lockfile_exists(path))
 }
 
 /// Monorepo roots that enclose the selected one.

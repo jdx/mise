@@ -6,8 +6,11 @@
 //! here before it looks at a path the project chose. Everything here is `false` on other
 //! systems, where a path names no server.
 
-use crate::config::config_file::config_root::is_link;
-use crate::dirs;
+use super::config_file::config_root::is_link;
+use super::settings::{Settings, SettingsExt, warn_while_loading_settings};
+use super::tasks::trust::record_safe_mode_skip;
+use crate::file::display_path;
+use crate::{dirs, env};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::hash::Hash;
@@ -140,6 +143,67 @@ fn share_led_to(path: &Path) -> Option<Share> {
         path = followed?;
     }
     Some(Share::Device)
+}
+
+/// Whether config discovery has to ask [`skip_config_on_share`] about the paths it looks for.
+pub(super) fn avoids_network_shares() -> bool {
+    cfg!(windows) && Settings::safe_mode()
+}
+
+/// Whether safe mode keeps mise from looking at `path`, where it would find a config file, a
+/// lockfile or a folder of them, because that leads to a network share. Callers ask this before
+/// they look at `path`. What the path holds is then unknown, so nothing may be removed as unused
+/// (see [`super::safe_mode_skipped_source`]). Always `false` outside safe mode and for global
+/// config.
+pub fn skip_config_on_share(path: &Path) -> bool {
+    avoids_network_shares() && skip_on_share(path)
+}
+
+/// [`skip_config_on_share`] for a caller that knows [`avoids_network_shares`]. This asks for no
+/// settings, so it can run under a lock that loading them takes.
+pub(super) fn skip_on_share(path: &Path) -> bool {
+    if is_spelled_as_global(path) || !leads_to_network_share(path) {
+        return false;
+    }
+    // The link itself, so that a linked `.mise` is reported once and not for each file mise
+    // looks for in it.
+    let link = path
+        .ancestors()
+        .take_while(|dir| leads_to_network_share(dir))
+        .last()
+        .unwrap_or(path);
+    record_safe_mode_skip(|| format!("{}, which leads to a network share", display_path(link)));
+    // Discovery also runs before the logger is up.
+    warn_while_loading_settings(format!(
+        "ignoring {}: it leads to a network share and safe mode (MISE_SAFE=1) is on; replace the link with the files to use them in safe mode",
+        display_path(link)
+    ));
+    true
+}
+
+/// Whether `path` is global or system config by its spelling, or a folder on the way there. The
+/// user chose where those lead, and finding out by resolving `path` is what must not happen. A
+/// folder deeper in the global config folder can be a checkout, so only what discovery reads
+/// there counts.
+fn is_spelled_as_global(path: &Path) -> bool {
+    if [
+        &*env::MISE_GLOBAL_CONFIG_FILE,
+        &*env::MISE_SYSTEM_CONFIG_FILE,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|file| file.starts_with(path))
+    {
+        return true;
+    }
+    [*dirs::CONFIG, *dirs::SYSTEM_CONFIG]
+        .into_iter()
+        .any(|global| {
+            global.starts_with(path)
+                || path
+                    .strip_prefix(global)
+                    .is_ok_and(|rest| rest.components().count() == 1 || rest.starts_with("conf.d"))
+        })
 }
 
 /// What a walk does with an entry, see [`walk_reaches_network_share`].

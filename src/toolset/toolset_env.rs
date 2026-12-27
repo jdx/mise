@@ -672,7 +672,7 @@ impl Toolset {
         for p in config.config_files.keys() {
             if let Some(parent) = p.parent() {
                 let lockfile = parent.join("mise.lock");
-                if lockfile.exists() {
+                if crate::lockfile::lockfile_exists(&lockfile) {
                     watch_files.push(lockfile);
                 }
             }

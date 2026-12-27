@@ -16,7 +16,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
-use crate::config::{Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file};
+use crate::config::{
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, skip_config_on_share,
+};
 use crate::env::PATH_KEY;
 use crate::env_diff::{
     ENV_STATE_VERSION, EnvDiffOperation, EnvDiffPatches, EnvMap, hash_env_value,
@@ -770,6 +772,9 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
             // is noticed here. The names for the active environments are finite,
             // so stat them rather than scanning the directory.
             for path in crate::lockfile::active_lockfile_paths_in_dir(&dir) {
+                if skip_config_on_share(&path) {
+                    continue;
+                }
                 if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
                     mtimes.push(modified);
                 }
@@ -784,11 +789,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                 // The names are glob patterns (literal names are glob-escaped),
                 // so a name with metacharacters is matched, not statted.
                 let matches: Vec<PathBuf> = if name.contains(['*', '?', '[']) {
-                    crate::config::glob_in_dir(&dir, name).unwrap_or_default()
+                    crate::config::project_glob_in_dir(&dir, name).unwrap_or_default()
                 } else {
                     vec![dir.join(name)]
                 };
                 for path in matches {
+                    if skip_config_on_share(&path) {
+                        continue;
+                    }
                     if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
                         mtimes.push(modified);
                     }
@@ -801,11 +809,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                 // `conf.d/*` names the folder fragments: a file added to one
                 // changes that folder's mtime, not conf.d's.
                 let check_dirs = if subdir.contains(['*', '?', '[']) {
-                    crate::config::glob_in_dir(&dir, subdir).unwrap_or_default()
+                    crate::config::project_glob_in_dir(&dir, subdir).unwrap_or_default()
                 } else {
                     vec![dir.join(subdir)]
                 };
                 for check_dir in check_dirs {
+                    if skip_config_on_share(&check_dir) {
+                        continue;
+                    }
                     if let Ok(Ok(modified)) = check_dir.metadata().map(|m| m.modified()) {
                         mtimes.push(modified);
                     }
@@ -1434,13 +1445,13 @@ mod tests {
             .unwrap()
             .flatten()
             .collect();
-            let mut actual = crate::config::glob_in_dir(&dir, pattern).unwrap();
+            let mut actual = crate::config::project_glob_in_dir(&dir, pattern).unwrap();
             expected.sort();
             actual.sort();
             assert_eq!(actual, expected, "{pattern}");
         }
         assert_eq!(
-            crate::config::glob_in_dir(&dir, ".config/mise/conf.d/*")
+            crate::config::project_glob_in_dir(&dir, ".config/mise/conf.d/*")
                 .unwrap()
                 .len(),
             3
@@ -1453,7 +1464,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::create_dir_all(dir.join("config[dev]").join("nested")).unwrap();
-        let found = crate::config::glob_in_dir(dir, "config[[]dev]\\nested").unwrap();
+        let found = crate::config::project_glob_in_dir(dir, "config[[]dev]\\nested").unwrap();
         assert_eq!(found, vec![dir.join("config[dev]").join("nested")]);
     }
 

@@ -797,8 +797,8 @@ impl Declaration {
     /// an existing one, or a project's that `lockfile = true` asks for.
     fn maintained_lockfile(&self, config: &Config) -> Option<&Path> {
         let path = self.lockfile.as_deref()?;
-        let maintained =
-            path.exists() || config.lockfile_creation_enabled() && !is_global_config(&self.config);
+        let maintained = crate::lockfile::lockfile_exists(path)
+            || config.lockfile_creation_enabled() && !is_global_config(&self.config);
         maintained.then_some(path)
     }
 
@@ -2446,7 +2446,7 @@ async fn upgrade(
             "it shares its lock entry with skills {label}; run `mise skills upgrade {label}` where that is declared"
         )
     };
-    if let Some(path) = lockfile.filter(|path| shared && path.exists())
+    if let Some(path) = lockfile.filter(|path| shared && crate::lockfile::lockfile_exists(path))
         && let Some(label) = group::holding(&Lockfile::read(path)?, name, &entry)
         // a dry run has not saved where a group would move to
         && !(dry_run && moved.contains(&label.as_str()))
@@ -2601,7 +2601,7 @@ fn check_lockable(config: &Config, declaration: &Declaration) -> Result<()> {
     // moved without an entry, the skill could be neither linked nor installed
     if declaration.in_locked_root
         && let Some(path) = declaration.maintained_lockfile(config)
-        && path.exists()
+        && crate::lockfile::lockfile_exists(path)
         && !Lockfile::read(path)?.can_record_skills()
     {
         bail!(

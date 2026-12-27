@@ -140,10 +140,10 @@ pub(crate) fn ensure_install_succeeded() -> Result<()> {
 }
 
 pub fn has_previous_file(config: &Config, path: &Path) -> bool {
-    path.exists()
+    lockfile_exists(path)
         || monorepo_lockfile_migration_paths(config)
             .iter()
-            .any(|(source, target)| target == path && source.exists())
+            .any(|(source, target)| target == path && lockfile_exists(source))
 }
 
 /// Tool maintenance must leave mixed legacy files for a native writer.
@@ -165,9 +165,9 @@ pub fn read_previous(
     tools_only: bool,
 ) -> Result<Lockfile> {
     let mut previous = Lockfile::read(path)?;
-    let mut exists = path.exists();
+    let mut exists = lockfile_exists(path);
     for (source, target) in migration_paths(config, tools_only) {
-        if target != path || !source.exists() {
+        if target != path || !lockfile_exists(&source) {
             continue;
         }
         let legacy = Lockfile::read(&source)?;
