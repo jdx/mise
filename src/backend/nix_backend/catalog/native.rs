@@ -243,6 +243,8 @@ impl Tools {
 /// for nodejs@22 and python312 for python3@3.12. Exact ones first.
 fn versioned_names(attr: &str, version: &str) -> Vec<String> {
     let base = attr.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    // A request for v22 also matches 22.22.3.
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     let numbers: Vec<_> = version
         .split('.')
         .take(2)

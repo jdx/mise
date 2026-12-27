@@ -45,6 +45,7 @@ for command in "mise install nix:nodejs@22" "mise use nix:nodejs@22" "mise x nix
   assert_fail_contains "$command" "Request that version, use nix:nodejs_22, which provides 22.22.3, or use another backend for 22"
 done
 assert_fail_contains "mise install nix:python3@3.12" "use nix:python312, which provides 3.12.9"
+assert_fail_contains "mise install nix:nodejs@v22" "use nix:nodejs_22, which provides 22.22.3, or use another backend for v22"
 # Nothing to name: one that nixpkgs refuses, and one that it doesn't have.
 for version in 20 18; do
   assert_fail_contains "mise install nix:nodejs@$version" "Request that version, or use another backend for $version"
