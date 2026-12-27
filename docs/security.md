@@ -717,11 +717,11 @@ These are skipped without an error, so resolution commands keep working:
   reads that config itself, and when it turns on a sparse checkout or includes
   another file, `mise lock` removes nothing from `mise.lock` as unused where that
   matters. The same goes for a repository with an `info/sparse-checkout` file
-  whose config does not say, as your own Git config may turn it on, or when
-  `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` is set. On other systems mise runs Git there for monorepo lockfiles and tool
-  stubs, and settings inside a `.git` directory apply. `git clone` never copies
-  those settings, but an unpacked archive can bring its own `.git`, so do not run
-  mise in one.
+  when its own config does not say, since yours may turn it on, or when
+  `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` is set. On other systems mise
+  runs Git there for monorepo lockfiles and tool stubs, and settings inside a
+  `.git` directory apply. `git clone` never copies those settings, but an
+  unpacked archive can bring its own `.git`, so do not run mise in one.
 - On Windows, a `[monorepo] config_roots` folder that is a link to a network
   share, or is reached through one. mise warns about each link.
 - On Windows, other project files that monorepo commands read, when they lead to a
