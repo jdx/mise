@@ -20,6 +20,10 @@ const PINS: &[(&str, &str)] = &[(
     "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
 )];
 
+#[derive(Debug, thiserror::Error)]
+#[error("nixpkgs evaluation is disabled in safe mode")]
+pub(super) struct SafeMode;
+
 #[derive(Clone, PartialEq, Eq)]
 enum Origin {
     GitHub(&'static str),
@@ -48,10 +52,9 @@ impl Source {
     // outage or miss, and lock replay. It comes from the user's environment
     // and its hash is checked against the archive, never against PINS.
     fn configured() -> Result<Self> {
-        ensure!(
-            !Settings::safe_mode(),
-            "nixpkgs evaluation is disabled in safe mode"
-        );
+        if Settings::safe_mode() {
+            return Err(SafeMode.into());
+        }
         Self::new(
             std::env::var_os("MISE_NIXPKGS_NAR").map(PathBuf::from),
             std::env::var_os("MISE_NIXPKGS_NAR_HASH"),

@@ -267,29 +267,50 @@ pub(super) async fn evaluate(
     from_tool(tool, platform, version, url)
 }
 
-/// The version that the pinned nixpkgs has on `platform`, if `error` is that it lacks
-/// `version` there while another platform has it.
+/// Why `mise lock` leaves out `platform`, if `error` is that it cannot provide `version` of
+/// the tool there while another platform can.
 ///
 /// One revision can give a package another version string per platform, such as openjdk
-/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. If no platform has `version`, it is from
-/// another revision instead. While the hosted index can't be reached, it may have `version`.
-pub(in super::super) async fn other_version(
+/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
+/// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
+/// from another revision instead. While the hosted index can't be reached, it may have
+/// `version`.
+pub(in super::super) async fn left_out(
     error: &eyre::Report,
     name: &str,
     platform: &str,
     version: &str,
 ) -> Option<String> {
-    if !error.is::<Refused>() || error.is::<hosted::Unavailable>() {
+    // Without evaluation, safe mode has only the hosted index to lock from.
+    let not_evaluated = error.is::<nixpkgs::SafeMode>();
+    let about_tool = error.is::<Refused>() || error.is::<SelectError>();
+    if !(about_tool || not_evaluated) || error.is::<hosted::Unavailable>() {
         return None;
     }
     let (platform, _) = target(name, platform).ok()?;
-    let provided = evaluate(name, platform, None, None).await.ok()?;
-    for other in ["linux-x64", "macos-arm64"] {
-        if other != platform && evaluate(name, other, Some(version), None).await.is_ok() {
-            return Some(provided.version().to_owned());
+    let mut elsewhere = false;
+    for other in ["linux-x64", "linux-arm64", "macos-arm64"] {
+        if other != platform && Output::fetch(name, other, version, None).await.is_ok() {
+            elsewhere = true;
+            break;
         }
     }
-    None
+    if !elsewhere {
+        return None;
+    }
+    let reason = if not_evaluated {
+        "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
+    } else if let Ok(provided) = evaluate(name, platform, None, None).await {
+        format!(
+            "pinned nixpkgs provides nix:{name}@{} there",
+            provided.version()
+        )
+    } else {
+        "pinned nixpkgs does not provide it there".into()
+    };
+    Some(format!(
+        "nix:{name}@{version} is not available for {platform}: {reason}"
+    ))
 }
 
 fn from_tool(

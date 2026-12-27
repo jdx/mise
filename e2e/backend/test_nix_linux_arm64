@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# The hosted catalog has no rows for Linux arm64, so its `nix:` tools come from the pinned nixpkgs.
+detect_platform
+if [[ $MISE_PLATFORM != linux-* && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+
+# `split` has another version on Linux arm64, and `absent` does not evaluate there.
+MISE_NIXPKGS_NAR="$PWD/arm64.nar"
+MISE_NIXPKGS_NAR_HASH="$(python3 - "$MISE_NIXPKGS_NAR" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+module = """{ system, ... }:
+let
+  arm = system == "aarch64-linux";
+  mk = name: version: derivation {
+    inherit name system;
+    builder = "/unused";
+    outputs = [ "out" "bin" ];
+  } // { inherit version; meta.mainProgram = name; };
+in {
+  sample = mk "sample" "2.3";
+  split = mk "split" (if arm then "1.1" else "1.0");
+  absent = if arm then throw "unsupported system" else mk "absent" "3.0";
+}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
+
+# Both the default source order and the explicit one list the versions of the pinned nixpkgs.
+arm="MISE_OS=linux MISE_ARCH=arm64"
+assert "$arm mise ls-remote nix:sample" "2.3"
+assert "$arm mise latest nix:split" "1.1"
+assert "$arm MISE_STATE_DIR=$PWD/state env -u MISE_NIX_INDEX mise ls-remote nix:sample" "2.3"
+
+platforms="--platform linux-x64,linux-arm64,linux-arm64-musl,macos-arm64"
+request() {
+  printf '[tools]\n"nix:%s" = "%s"\n' "$1" "$2" >mise.toml
+  rm -f mise.lock
+}
+
+request sample latest
+assert_succeed "mise lock $platforms"
+assert "grep -c '^nix_record = ' mise.lock" "4"
+assert_contains "cat mise.lock" 'platforms.linux-arm64"]'
+assert_succeed "mise lock --check"
+if [[ $MISE_PLATFORM == linux-arm64 ]]; then
+  assert_contains "mise install --locked --dry-run 2>&1" "nix:sample@2.3"
+fi
+
+# A tool that Linux arm64 cannot have at this version is still locked for the other platforms.
+request split 1.0
+assert_contains "mise lock $platforms 2>&1" "nix:split@1.0 is not available for linux-arm64: pinned nixpkgs provides nix:split@1.1 there"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+assert "grep -cE '^ +\"linux-arm64(-musl)?\",$' mise.lock" "2"
+request absent 3.0
+assert_contains "mise lock $platforms 2>&1" "nix:absent@3.0 is not available for linux-arm64: pinned nixpkgs does not provide it there"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+
+# A version that no platform has is still an error.
+request split 9.9
+assert_fail_contains "mise lock $platforms" "nix:split@9.9 is not available: pinned nixpkgs provides"
