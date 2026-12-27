@@ -13,7 +13,7 @@ Check [platform support](#requirements) and enable experimental features
 below before choosing a path.
 
 - **I need one package.** [Install jq](#install-tools) from nixpkgs on
-  Linux x64 or Apple Silicon macOS. You don't need a flake.
+  Linux x64/arm64 or Apple Silicon macOS. You don't need a flake.
 - **Our repository has a flake.** [Try its development shell](#try-flake)
   for one command before making it part of the project environment.
 - **A binary refers to `/nix/store`.** See how [jdix relocates packages](#private-store)
@@ -35,11 +35,11 @@ mise settings experimental=true
 
 ## Requirements and platform support {#requirements}
 
-| Feature                                                     | Supported platforms              | Extra requirements                                                                                        |
-| ----------------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `nix:` tools in `[tools]`                                   | Linux x64, Apple Silicon macOS   | None                                                                                                      |
-| Local flakes (`--flake`, `mise nix`)                        | Linux x64/arm64, macOS x64/arm64 | [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux for dev shells and local builds |
-| Optional `/nix/store` ([`nix.system_store`](#system-store)) | Linux x64/arm64, macOS x64/arm64 | `sudo` during `mise nix store setup`                                                                      |
+| Feature                                                     | Supported platforms                  | Extra requirements                                                                                        |
+| ----------------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `nix:` tools in `[tools]`                                   | Linux x64/arm64, Apple Silicon macOS | None                                                                                                      |
+| Local flakes (`--flake`, `mise nix`)                        | Linux x64/arm64, macOS x64/arm64     | [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux for dev shells and local builds |
+| Optional `/nix/store` ([`nix.system_store`](#system-store)) | Linux x64/arm64, macOS x64/arm64     | `sudo` during `mise nix store setup`                                                                      |
 
 Windows is not supported. On Linux, install Bubblewrap from your distribution's
 package manager (for example, `sudo apt install bubblewrap`) before running
@@ -95,7 +95,8 @@ When you resolve a `nix:` tool, mise checks two sources in order:
 1. The signed hosted catalog at `nix.jdx.dev`, which mise refreshes
    automatically. Catalog lookups are fast and require no local nixpkgs
    evaluation.
-2. For packages outside the catalog, the pinned `nixpkgs` revision embedded in
+2. For packages outside the catalog, and for every package on Linux arm64, which
+   the catalog does not cover yet, the pinned `nixpkgs` revision embedded in
    your mise release. The first lookup evaluates the attribute locally and
    usually provides a single version.
 

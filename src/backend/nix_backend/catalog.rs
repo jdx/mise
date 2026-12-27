@@ -42,7 +42,7 @@ impl Source {
 #[cfg(nix_store)]
 mod native;
 #[cfg(nix_store)]
-pub(super) use native::other_version;
+pub(super) use native::left_out;
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -72,6 +72,9 @@ pub(super) struct CatalogVersions {
 fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     match platform {
         "linux-x64" | "linux-x64-musl" => Ok(("linux-x64", "x86_64-linux")),
+        // The hosted catalog has no rows for this system yet, so its tools come
+        // from the pinned nixpkgs.
+        "linux-arm64" | "linux-arm64-musl" => Ok(("linux-arm64", "aarch64-linux")),
         "macos-arm64" => Ok(("macos-arm64", "aarch64-darwin")),
         _ => Err(unsupported(name, platform)),
     }
@@ -428,6 +431,8 @@ impl Output {
         ensure!(
             (self.platform == "linux-x64"
                 && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+                || (self.platform == "linux-arm64"
+                    && cfg!(all(target_os = "linux", target_arch = "aarch64")))
                 || (self.platform == "macos-arm64"
                     && cfg!(all(target_os = "macos", target_arch = "aarch64"))),
             "Nix installation for {} requires a matching native host",

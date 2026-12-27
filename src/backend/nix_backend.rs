@@ -245,16 +245,10 @@ impl Backend for NixBackend {
         let output = self.fetch(&platform, &tv.version, None).await;
         #[cfg(nix_store)]
         if let Err(error) = &output
-            && let Some(provided) =
-                catalog::other_version(error, &self.tool_name(), &platform, &tv.version).await
+            && let Some(message) =
+                catalog::left_out(error, &self.tool_name(), &platform, &tv.version).await
         {
             // Lock the platforms that have this version, instead of none.
-            let message = format!(
-                "nix:{name}@{} is not available for {platform}: pinned nixpkgs provides \
-                 nix:{name}@{provided} there",
-                tv.version,
-                name = self.tool_name(),
-            );
             warn_once!("{message}");
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
@@ -381,7 +375,10 @@ mod tests {
     use super::*;
 
     #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     #[tokio::test]
