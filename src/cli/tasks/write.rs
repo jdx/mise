@@ -559,7 +559,9 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
         let base = include.join(name.replace(':', MAIN_SEPARATOR_STR));
         // `build` is `build`, `build.sh` or `build/_default`, and the script's own name decides.
         let mut candidates = vec![base.clone(), base.join("_default")];
-        if let (Some(parent), Some(stem)) = (base.parent(), base.file_name()) {
+        if let (Some(parent), Some(stem)) = (base.parent(), base.file_name())
+            && !config::skip_task_file_outside(parent, bounds.as_deref())
+        {
             candidates.extend(
                 file::ls(parent)
                     .unwrap_or_default()
@@ -580,10 +582,10 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
                 })
             });
             if in_include
-                && path.is_file()
                 // Where the script resolves is checked before anything opens it, as discovery
                 // does: in safe mode a link out of the project is the user's file, not a task.
                 && !config::skip_task_file_outside(&path, bounds.as_deref())
+                && path.is_file()
                 && file::is_executable(&path)
                 && !is_toml(&path)
                 && !config::is_task_path_excluded(&path, &excludes)

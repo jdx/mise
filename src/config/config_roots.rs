@@ -1,4 +1,4 @@
-use super::settings::Settings;
+use super::settings::{Settings, SettingsExt};
 use crate::file;
 use crate::file::display_path;
 use eyre::{Context, Result, bail, eyre};
@@ -11,11 +11,14 @@ use super::ConfigMap;
 use super::discovery::load_config_glob;
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
 use super::monorepo::find_monorepo_config;
-use super::tasks::include_glob::{expand_task_include, is_glob_pattern};
+use super::tasks::include_glob::{
+    expand_task_include, is_glob_pattern, task_glob_reaches_network_share,
+};
 use super::tasks::includes::{
     TASK_DIR_ENTRY_LIMIT, default_task_includes, is_remote_task_include,
     task_include_patterns_for_dir, task_walk_skips_entry,
 };
+use super::windows_share::tree_reaches_network_share;
 
 pub(super) fn monorepo_config_root_dirs_for(
     config_files: &ConfigMap,
@@ -266,6 +269,15 @@ pub(super) fn skipped_task_include(
             // A glob loads from whatever it matches, and as a pattern also
             // matches what the checkout left out.
             let is_glob = is_glob_pattern(include);
+            // Not looked through in safe mode, as that would contact the server.
+            if Settings::safe_mode()
+                && match is_glob {
+                    true => task_glob_reaches_network_share(&resolve_dir, include),
+                    false => tree_reaches_network_share(&path, usize::MAX, TASK_DIR_ENTRY_LIMIT),
+                }
+            {
+                return Some(spelled());
+            }
             let matches = if is_glob {
                 expand_task_include(&resolve_dir, include)
             } else {

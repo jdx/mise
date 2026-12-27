@@ -691,7 +691,9 @@ These are skipped without an error, so resolution commands keep working:
   alone.
 - Project task files resolving outside the project (via `~`, an absolute path,
   `..`, or a link); mise warns about each one, while task files elsewhere in the
-  same git checkout or monorepo still load. After skipping either kind of task
+  same git checkout or monorepo still load. On Windows, a path or link that leads
+  to a network share is skipped without contacting the server, unless the
+  current directory is on that share. After skipping either kind of task
   file, `mise lock` prunes no tool or version from `mise.lock` as unused, since it
   cannot tell which ones those tasks use.
 - Project `[deps]` (global and system providers still run), project `[oci]`

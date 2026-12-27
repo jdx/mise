@@ -58,6 +58,7 @@ pub mod tracked_needs;
 pub mod tracking;
 mod trust;
 mod warnings;
+mod windows_share;
 mod write_target;
 
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};

@@ -23,6 +23,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::tasks::trust::record_safe_mode_skip;
+use crate::config::windows_share::leads_to_network_share;
 use crate::config::{ConfigMap, Settings, SettingsExt, is_global_config, resolve_in_safe_mode};
 use crate::file;
 use crate::http::BodyTooLarge;
@@ -270,63 +271,6 @@ impl GitHubFile {
             Ok(body)
         })
     }
-}
-
-/// Whether `path` is on a Windows network share. Resolving one already contacts the server
-/// it names, and signs in to it with the user's account.
-fn names_network_share(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
-        // a drive mounted in a folder has no letter
-        Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
-        _ => true,
-    }
-}
-
-/// Whether opening `path` on Windows would reach a network share, by its own spelling or
-/// through a link on the way. The links are read one at a time, as Windows follows them, and
-/// none is followed before its target is known to be on a drive. A link that cannot be read
-/// counts as leading to a share. Always `false` elsewhere, where a path names no server.
-fn leads_to_network_share(path: &Path) -> bool {
-    use std::path::{Component, absolute};
-    if !cfg!(windows) {
-        return false;
-    }
-    let mut path = path.to_path_buf();
-    // as many links as Windows follows in one path
-    for _ in 0..=63 {
-        // Windows takes out `..` before it looks at any link. This does the same, and reads
-        // no file.
-        let Ok(spelled) = absolute(&path) else {
-            return true;
-        };
-        if names_network_share(&spelled) {
-            return true;
-        }
-        let mut walked = PathBuf::new();
-        let mut components = spelled.components();
-        let mut followed = None;
-        while let Some(component) = components.next() {
-            walked.push(component);
-            if !matches!(component, Component::Normal(_)) || !walked.is_symlink() {
-                continue;
-            }
-            let (Ok(target), Some(dir)) = (std::fs::read_link(&walked), walked.parent()) else {
-                return true;
-            };
-            followed = Some(dir.join(target).join(components.as_path()));
-            break;
-        }
-        match followed {
-            Some(next) => path = next,
-            None => return false,
-        }
-    }
-    true
 }
 
 fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {
@@ -615,58 +559,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_network_share_is_told_from_a_drive() {
-        assert!(names_network_share(Path::new(r"\\server\share\a.toml")));
-        assert!(names_network_share(Path::new("//server/share/a.toml")));
-        assert!(names_network_share(Path::new(
-            r"\\?\UNC\server\share\a.toml"
-        )));
-        assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
-        assert!(!names_network_share(Path::new(r"\\?\Volume{0-1}\a.toml")));
-        assert!(!names_network_share(Path::new("shared/a.toml")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_link_to_a_network_share_is_found_without_following_it() {
+    fn a_local_include_on_a_network_share_is_skipped() {
         use std::os::windows::fs::{symlink_dir, symlink_file};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir(root.join("real")).unwrap();
-        std::fs::write(root.join("real/a.toml"), "").unwrap();
         // no such server: following one of these links would fail, and take seconds
         let share = r"\\mise-test.invalid\share";
         if symlink_file(format!(r"{share}\a.toml"), root.join("file.toml")).is_err() {
             return; // this account may not create symlinks
         }
         symlink_dir(share, root.join("dir")).unwrap();
-        symlink_file("file.toml", root.join("chain.toml")).unwrap();
-        symlink_dir("real", root.join("inside")).unwrap();
-        symlink_file(r"inside\..\file.toml", root.join("dots.toml")).unwrap();
-        symlink_file("loop.toml", root.join("loop.toml")).unwrap();
         for path in [
             "file.toml",
             "dir/a.toml",
-            "chain.toml",
-            "real/../file.toml",
-            "inside/../dir/a.toml",
-            "dots.toml",
-            "loop.toml",
+            "//mise-test.invalid/share/a.toml",
         ] {
-            assert!(leads_to_network_share(&root.join(path)), "{path}");
             assert_eq!(
                 SafeInclude::of(&root.join("mise.toml"), path),
                 None,
                 "{path}"
             );
-        }
-        for path in [
-            "real/a.toml",
-            "inside/a.toml",
-            "absent/a.toml",
-            "dir/../real/a.toml",
-        ] {
-            assert!(!leads_to_network_share(&root.join(path)), "{path}");
         }
     }
 
